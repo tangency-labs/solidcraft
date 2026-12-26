@@ -162,11 +162,11 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     solidcraft_kernel_solidcore::patch_region(plane, region)
 }
 
-/// [`solidcraft_kernel_solidcore::ruled_surface_with`], marking the Loft operation's family used.
+/// [`solidcraft_kernel_solidcore::ruled_surface_noted`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
-pub fn ruled_surface_with(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
+pub fn ruled_surface_noted(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Body, Vec<crate::RuledNote>)> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::ruled_surface_with(body, at, r, handles)
+    solidcraft_kernel_solidcore::ruled_surface_noted(body, at, r, handles)
 }
 
 /// [`solidcraft_kernel_solidcore::sew_touching_traced`], marking the Loft operation's family used.

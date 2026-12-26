@@ -1874,12 +1874,17 @@ pub fn meeting_edges(
 }
 
 /// A ruled surface along the picked edges, with the interior control points of free strips' far
-/// curves given.
+/// curves given, with what the caller may want to say about the strips.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn ruled_surface_with(_body: &Body, _at: &[Vec3], _r: &solidcraft_kernel_api::op_values::Ruled, _handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
-    refused("ruled surface with")
+pub fn ruled_surface_noted(
+    _body: &Body,
+    _at: &[Vec3],
+    _r: &solidcraft_kernel_api::op_values::Ruled,
+    _handles: &[Option<Vec<Vec3>>],
+) -> Result<(Body, Vec<crate::RuledNote>)> {
+    refused("ruled surface")
 }
 
 /// How far an extension goes, over the stub's body.

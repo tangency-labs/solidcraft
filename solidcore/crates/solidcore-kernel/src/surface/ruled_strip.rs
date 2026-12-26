@@ -13,10 +13,13 @@
 //!   than a tolerance ([`far_tolerance`]) from them at any of [`STRAY_SAMPLES`] parameters
 //!   ([`strays`]; sampled only, no whole-span bound: see its notes). The edge's spans are then
 //!   halved ([`crate::nurbs::knots::span_midpoints`]), at most [`MAX_HALVINGS`] times.
+//! - The widest strip: how wide a strip may be before it folds ([`fold_limit`]), and whether a
+//!   flat one runs into itself further along ([`flat_strip_crosses`]).
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
+use crate::eval::vec::VecExt;
 use crate::geom::vector3d::Vec3;
 
 /// The largest law-extension angle (radians, either way): a right angle, where the strip stands
@@ -82,6 +85,343 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>) -> Option<bo
         }
     }
     Some(false)
+}
+
+/// Parameters in each span of an edge, ends included, where [`fold_limit`] reads its bend.
+pub const BEND_SAMPLES: usize = 16;
+
+/// Most rounds of narrowing down the tightest bend between two of [`BEND_SAMPLES`]' parameters,
+/// and how near (in parts of the width) the widths at both sides come before it stops.
+const BEND_ROUNDS: usize = 60;
+const BEND_CLOSE: f64 = 1e-8;
+
+/// The golden section: the part of a range each of those rounds keeps.
+const GOLDEN: f64 = 0.618_033_988_749_894_9;
+
+/// How far a ruling turns (radians, about) over one step of the differences [`turning`] takes:
+/// far enough above rounding, and near enough that what they leave out (its fourth power) does
+/// not show.
+const TURN_STEP: f64 = 1e-3;
+
+/// Neighbouring rulings cross where the edge's step square to them runs along their turn, within
+/// this angle (its sine). Further off they pass each other at different heights, as the steps of
+/// a spiral stair do at its axis, and the strip twists there but does not fold.
+const CROSSING_ANGLE: f64 = 1e-3;
+
+/// How wide a strip may be where its edge runs along `along` and its unit ruling turns by `turn`
+/// (both by one parameter): at the width `w` the far edge runs along `along + w turn`, and the
+/// strip folds there once that no longer runs forward with the edge ([`folds`]). Infinite where
+/// the rulings spread or keep their distance.
+#[must_use]
+pub fn unfolded_width(along: Vec3, turn: Vec3) -> f64 {
+    let closing = -turn.dot(along);
+    if closing > 0.0 {
+        along.length_squared() / closing
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// The unit ruling at `t` and its derivative there, from differences of fourth order inside
+/// `a..=b`: central ones, or one-sided ones beside an end. Their step is shortened until the
+/// ruling turns no more than about [`TURN_STEP`] over it, so a tight bend in a long span is read
+/// as closely as a wide one. `None` where a ruling cannot be read.
+fn turning(
+    (a, b): (f64, f64),
+    t: f64,
+    ruling: &mut impl FnMut(f64) -> Option<Vec3>,
+) -> Option<(Vec3, Vec3)> {
+    let here = ruling(t)?;
+    let toward = if t - a < b - t { 1.0 } else { -1.0 };
+    let mut h = (b - a) * TURN_STEP;
+    let mut next = ruling(t + toward * h)?;
+    for _ in 0..40 {
+        let turned = (next - here).length();
+        if turned <= 1.5 * TURN_STEP {
+            break;
+        }
+        h *= (TURN_STEP / turned).clamp(0.05, 0.5);
+        next = ruling(t + toward * h)?;
+    }
+    let turn = if t - 2.0 * h >= a && t + 2.0 * h <= b {
+        let back = ruling(t - toward * h)?;
+        let (far, far_back) = (ruling(t + toward * 2.0 * h)?, ruling(t - toward * 2.0 * h)?);
+        (next - back) * 8.0 - (far - far_back)
+    } else {
+        let mut on = |k: f64| ruling(t + toward * k * h);
+        next * 48.0 - here * 25.0 - on(2.0)? * 36.0 + on(3.0)? * 16.0 - on(4.0)? * 3.0
+    };
+    Some((here, turn * (toward / (12.0 * h))))
+}
+
+/// How the rulings beside a parameter meet: the width they cross at ([`unfolded_width`]), and the
+/// sine of the angle, with its side, by which they pass each other there instead of crossing.
+fn meeting(along: Vec3, ruling: Vec3, turn: Vec3) -> (f64, f64) {
+    let step = along - ruling * along.dot(ruling);
+    let size = step.length() * turn.length();
+    let apart = if size > 0.0 {
+        step.cross(turn).dot(ruling) / size
+    } else {
+        0.0
+    };
+    (unfolded_width(step, turn), apart)
+}
+
+/// The widest strip an edge takes before it folds ([`unfolded_width`]) and the parameter where
+/// the edge bends that tightly; an infinite width where neighbouring rulings cross nowhere
+/// (they close in nowhere, or pass each other as on a spiral stair). `spans` are the edge's
+/// parameter spans, `along(t)` its tangent (by its parameter) and `ruling(t)` its unit ruling at
+/// `t`. `None` where one cannot be evaluated.
+///
+/// Each span is read on its own, just inside its ends: the curvature may jump from one to the
+/// next, and a cubic's is often tightest there. On a twisted strip, neighbouring rulings cross
+/// only where the side they pass each other on changes: those places are searched for too.
+/// Sampled, not a certificate: a bend that is tight between two neighbouring parameters only is
+/// missed.
+pub fn fold_limit(
+    spans: &[(f64, f64)],
+    mut along: impl FnMut(f64) -> Option<Vec3>,
+    mut ruling: impl FnMut(f64) -> Option<Vec3>,
+) -> Option<(f64, f64)> {
+    let mut least = (f64::INFINITY, spans.first().map_or(0.0, |s| s.0));
+    for &(from, to) in spans {
+        let inset = (to - from) * 1e-6;
+        let (a, b) = (from + inset, to - inset);
+        let mut read = |t: f64| {
+            let (r, turn) = turning((a, b), t, &mut ruling)?;
+            Some(meeting(along(t)?, r, turn))
+        };
+        let crossing = |(w, apart): (f64, f64)| {
+            if apart.abs() <= CROSSING_ANGLE {
+                w
+            } else {
+                f64::INFINITY
+            }
+        };
+        let step = (b - a) / BEND_SAMPLES as f64;
+        let mut here = (f64::INFINITY, a);
+        let mut before: Option<(f64, (f64, f64))> = None;
+        let mut widths = Vec::new();
+        for i in 0..=BEND_SAMPLES {
+            let t = (a + step * i as f64).min(b);
+            let now = read(t)?;
+            let w = crossing(now);
+            widths.push(w);
+            if w < here.0 {
+                here = (w, t);
+            }
+            if let Some((mut lo, was)) = before {
+                let passing = |m: (f64, f64)| m.0.is_finite() && m.1.abs() > CROSSING_ANGLE;
+                if passing(was) && passing(now) && (was.1 > 0.0) != (now.1 > 0.0) {
+                    let mut hi = t;
+                    for _ in 0..BEND_ROUNDS {
+                        let mid = 0.5 * (lo + hi);
+                        let m = read(mid)?;
+                        let w = crossing(m);
+                        if w < here.0 {
+                            here = (w, mid);
+                        }
+                        if m.1.abs() < CROSSING_ANGLE * 1e-3 {
+                            break;
+                        }
+                        if (m.1 > 0.0) == (was.1 > 0.0) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                }
+            }
+            before = Some((t, now));
+        }
+        if !here.0.is_finite() {
+            continue;
+        }
+        // A bend that spreads over the parameters beside its tightest is not much tighter
+        // between them: it can't set the limit where another span's is far tighter.
+        let spread = widths
+            .windows(3)
+            .any(|w| w.iter().all(|w| *w <= 4.0 * here.0) && w.contains(&here.0));
+        if spread && here.0 >= 2.0 * least.0 {
+            continue;
+        }
+        // Golden sections between the parameters on either side.
+        let (mut lo, mut hi) = ((here.1 - step).max(a), (here.1 + step).min(b));
+        let (mut t0, mut t1) = (hi - (hi - lo) * GOLDEN, lo + (hi - lo) * GOLDEN);
+        let (mut w0, mut w1) = (crossing(read(t0)?), crossing(read(t1)?));
+        for _ in 0..BEND_ROUNDS {
+            for found in [(w0, t0), (w1, t1)] {
+                if found.0 < here.0 {
+                    here = found;
+                }
+            }
+            if w0.max(w1) <= here.0 * (1.0 + BEND_CLOSE) || !w0.min(w1).is_finite() {
+                break;
+            }
+            if w0 < w1 {
+                hi = t1;
+                (t1, w1) = (t0, w0);
+                t0 = hi - (hi - lo) * GOLDEN;
+                w0 = crossing(read(t0)?);
+            } else {
+                lo = t0;
+                (t0, w0) = (t1, w1);
+                t1 = lo + (hi - lo) * GOLDEN;
+                w1 = crossing(read(t1)?);
+            }
+        }
+        if here.0 < least.0 {
+            least = here;
+        }
+    }
+    Some(least)
+}
+
+/// Whether a flat strip `width` wide runs into itself: `edge` the points of its edge and
+/// `rulings` its unit rulings there, `along` and `across` two directions its plane holds (the
+/// edge's and a ruling's). Its outline (the edge, the last ruling, the far edge back, the first
+/// ruling) crosses itself where two pieces pass more than `tol` through each other, or where it
+/// passes through itself at one of the points given. Pieces that only meet, touch or run along
+/// each other do not count, so neither does a closed edge's strip along the ruling where it
+/// starts and ends.
+#[must_use]
+pub fn flat_strip_crosses(
+    edge: &[Vec3],
+    rulings: &[Vec3],
+    width: f64,
+    along: Vec3,
+    across: Vec3,
+    tol: f64,
+) -> bool {
+    let (Some(&o), Some(x)) = (edge.first(), along.normalized()) else {
+        return false;
+    };
+    let Some(y) = (across - x * across.dot(x)).normalized() else {
+        return false;
+    };
+    let far = edge.iter().zip(rulings).rev().map(|(p, r)| *p + *r * width);
+    let outline: Vec<[f64; 2]> = edge
+        .iter()
+        .copied()
+        .chain(far)
+        .map(|p| [(p - o).dot(x), (p - o).dot(y)])
+        .collect();
+    let next = outline.iter().skip(1).chain(outline.first());
+    let mut pieces: Vec<Piece> = outline
+        .iter()
+        .zip(next)
+        .enumerate()
+        .map(|(at, (a, b))| Piece { at, a: *a, b: *b })
+        .collect();
+    let least = |p: &Piece| p.a[0].min(p.b[0]);
+    pieces.sort_by(|p, q| least(p).total_cmp(&least(q)));
+    pieces.iter().enumerate().any(|(i, p)| {
+        let end = p.a[0].max(p.b[0]) + tol;
+        pieces
+            .iter()
+            .skip(i + 1)
+            .take_while(|q| least(q) <= end)
+            .any(|q| {
+                (p.parts(q, tol) && q.parts(p, tol))
+                    || passes_at_start(&outline, p, q, tol)
+                    || passes_at_start(&outline, q, p, tol)
+            })
+    })
+}
+
+/// One straight piece of a flat outline, from its point `at` to the next.
+struct Piece {
+    at: usize,
+    a: [f64; 2],
+    b: [f64; 2],
+}
+
+impl Piece {
+    /// Whether the ends of `other` lie more than `tol` off this piece's line, on either side.
+    fn parts(&self, other: &Piece, tol: f64) -> bool {
+        let d = less(self.b, self.a);
+        let length = dot(d, d).sqrt();
+        if length <= 0.0 {
+            return false;
+        }
+        let left = |p: [f64; 2]| cross(d, less(p, self.a)) / length;
+        let (d0, d1) = (left(other.a), left(other.b));
+        (d0 > tol && d1 < -tol) || (d0 < -tol && d1 > tol)
+    }
+
+    /// The point of this piece nearest to `p`.
+    fn nearest(&self, p: [f64; 2]) -> [f64; 2] {
+        let d = less(self.b, self.a);
+        let size = dot(d, d);
+        let f = if size > 0.0 {
+            (dot(d, less(p, self.a)) / size).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        [self.a[0] + d[0] * f, self.a[1] + d[1] * f]
+    }
+}
+
+fn less(p: [f64; 2], q: [f64; 2]) -> [f64; 2] {
+    [p[0] - q[0], p[1] - q[1]]
+}
+
+fn dot(p: [f64; 2], q: [f64; 2]) -> f64 {
+    p[0] * q[0] + p[1] * q[1]
+}
+
+fn cross(p: [f64; 2], q: [f64; 2]) -> f64 {
+    p[0] * q[1] - p[1] * q[0]
+}
+
+/// Whether the closed `outline` passes through itself where the first point of its piece `p`
+/// lies on its piece `q` (within `tol`): the ways it comes to that point and leaves it lie on
+/// different sides of the ways it comes and leaves along `q`, each more than `tol` off them.
+fn passes_at_start(outline: &[[f64; 2]], p: &Piece, q: &Piece, tol: f64) -> bool {
+    let away = |to: [f64; 2]| {
+        let d = less(to, p.a);
+        dot(d, d) > 4.0 * tol * tol
+    };
+    let off = less(q.nearest(p.a), p.a);
+    if dot(off, off) > tol * tol {
+        return false;
+    }
+    let n = outline.len();
+    // The first point away from the meeting, back from the point `from` and on from `to`.
+    let back = |from: usize| {
+        let before = n.saturating_sub(from + 1);
+        let mut round = outline.iter().rev().cycle().skip(before).take(n);
+        round.find(|to| away(**to)).copied()
+    };
+    let on = |to: usize| {
+        let mut round = outline.iter().cycle().skip(to).take(n);
+        round.find(|to| away(**to)).copied()
+    };
+    let ways = (back(p.at), on(p.at), back(q.at), on(q.at + 1));
+    let (Some(from), Some(to), Some(q_from), Some(q_to)) = ways else {
+        return false;
+    };
+    let (q_from, q_to) = (less(q_from, p.a), less(q_to, p.a));
+    // How far a way's end lies off the ray along `ray`.
+    let clear = |v: [f64; 2], ray: [f64; 2]| {
+        let off = if dot(v, ray) > 0.0 {
+            cross(ray, v).abs() / dot(ray, ray).sqrt()
+        } else {
+            dot(v, v).sqrt()
+        };
+        off > tol
+    };
+    // Whether a way lies to the left of the bend from `q_from` to `q_to`.
+    let left = |v: [f64; 2]| {
+        let (after, before) = (cross(q_to, v) > 0.0, cross(v, q_from) > 0.0);
+        if cross(q_to, q_from) > 0.0 {
+            after && before
+        } else {
+            after || before
+        }
+    };
+    let ways = [less(from, p.a), less(to, p.a)];
+    ways.iter().all(|v| clear(*v, q_from) && clear(*v, q_to)) && left(ways[0]) != left(ways[1])
 }
 
 /// Whether a far edge strays more than `tol` from its rulings' ends at any of [`STRAY_SAMPLES`]
@@ -207,6 +547,163 @@ mod tests {
         assert_eq!(strip(11.6), Some(true));
         assert_eq!(strip(15.0), Some(true));
         assert_eq!(strip_folds(|_| None), None);
+    }
+
+    /// A parabola y = c x² (tightest at its foot, radius 1/(2c)) with rulings along its normal
+    /// on the inside: a strip up to that radius wide does not fold, read in one span whose
+    /// middle is off the foot or in two that meet there. On the outside the rulings spread.
+    #[test]
+    fn a_parabola_takes_a_strip_as_wide_as_its_tightest_bend() {
+        let c = 0.12;
+        let along = |x: f64| Some(Vec3::new(1.0, 2.0 * c * x, 0.0));
+        let inward = |x: f64| Vec3::new(-2.0 * c * x, 1.0, 0.0).normalized();
+        for spans in [vec![(-10.0, 7.3)], vec![(-10.0, 0.0), (0.0, 7.3)]] {
+            let (w, x) = fold_limit(&spans, along, inward).unwrap();
+            assert!((w - 1.0 / (2.0 * c)).abs() < 1e-5, "{spans:?}: {w}");
+            assert!(x.abs() < 1e-2, "{spans:?}: {x}");
+            let outward = |x: f64| inward(x).map(|n| n * -1.0);
+            assert_eq!(fold_limit(&spans, along, outward).unwrap().0, f64::INFINITY);
+        }
+        assert_eq!(fold_limit(&[(0.0, 1.0)], along, |_| None), None);
+    }
+
+    /// The parabola y = x² over 2000, its foot (radius 1/2) at a sampled parameter or off every
+    /// one: the bend is a tiny part of the span, and the limit is still the radius.
+    #[test]
+    fn a_tight_bend_in_a_long_span_sets_the_limit() {
+        let along = |x: f64| Some(Vec3::new(1.0, 2.0 * x, 0.0));
+        let inward = |x: f64| Vec3::new(-2.0 * x, 1.0, 0.0).normalized();
+        for spans in [[(-1000.0, 1000.0)], [(-1000.0, 1300.0)], [(0.0, 1000.0)]] {
+            let (w, x) = fold_limit(&spans, along, inward).unwrap();
+            assert!((w - 0.5).abs() < 1e-5, "{spans:?}: {w} at {x}");
+        }
+    }
+
+    /// Rulings that climb with their edge as a spiral stair's steps do pass each other at the
+    /// axis and never cross, so no width folds. On an edge that rises and comes down again, z =
+    /// 0.3 sin(a + 0.2), those on either side of its top meet at the axis: 1 wide there.
+    #[test]
+    fn a_strip_climbing_like_a_stair_does_not_fold() {
+        let strip = |rise: &dyn Fn(f64) -> f64| {
+            let turned = |a: f64| (det::sin(a), det::cos(a));
+            fold_limit(
+                &[(0.0, FRAC_PI_2), (FRAC_PI_2, 3.0)],
+                |a| Some(Vec3::new(-turned(a).0, turned(a).1, rise(a))),
+                |a| Some(Vec3::new(-turned(a).1, -turned(a).0, 0.0)),
+            )
+            .unwrap()
+        };
+        assert_eq!(strip(&|_| 1.0).0, f64::INFINITY);
+        assert_eq!(strip(&|_| -0.1).0, f64::INFINITY);
+        assert!((strip(&|_| 0.0).0 - 1.0).abs() < 1e-9);
+        let (w, a) = strip(&|a| 0.3 * det::cos(a + 0.2));
+        assert!((w - 1.0).abs() < 1e-5, "{w}");
+        assert!((a - (FRAC_PI_2 - 0.2)).abs() < 1e-2, "{a}");
+    }
+
+    /// An arc of radius 10 whose rulings lean in 60°: 10 / sin 60° wide, as
+    /// `an_arc_leaning_in_folds_past_its_axis` finds by trying widths. A straight run beside it
+    /// sets no limit, and the corner between the two is not read as a bend.
+    #[test]
+    fn an_arc_s_limit_is_where_its_rulings_cross() {
+        let (s, k) = (det::sin(FRAC_PI_3), det::cos(FRAC_PI_3));
+        let turned = |t: f64| (det::sin(t * FRAC_PI_2), det::cos(t * FRAC_PI_2));
+        let along = |t: f64| {
+            let (sn, cs) = turned(t);
+            Some(if t < 1.0 {
+                Vec3::new(-sn, cs, 0.0) * (10.0 * FRAC_PI_2)
+            } else {
+                Vec3::new(1.0, 0.0, 0.0)
+            })
+        };
+        let ruling = |t: f64| {
+            let (sn, cs) = turned(t);
+            Some(if t < 1.0 {
+                Vec3::new(-cs * s, -sn * s, k)
+            } else {
+                Vec3::new(0.0, 0.0, 1.0)
+            })
+        };
+        let (w, t) = fold_limit(&[(0.0, 1.0), (1.0, 2.0)], along, ruling).unwrap();
+        assert!((w - 10.0 / s).abs() < 1e-6, "{w}");
+        assert!(t < 1.0);
+    }
+
+    /// A strip inside a horseshoe of radius 10 whose legs lean in to a neck 8 wide: 3 wide it
+    /// stays clear of the other leg, 5 wide the two run through each other at the neck. A full
+    /// circle's strip only touches itself along the ruling it starts and ends on.
+    #[test]
+    fn a_horseshoe_s_strip_crosses_itself_at_the_neck() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let circle = |r: f64, open: f64| -> Vec<Vec3> {
+            let turn = 2.0 * std::f64::consts::PI - 2.0 * open;
+            (0..=200)
+                .map(|i| {
+                    let a = open + turn * f64::from(i) / 200.0;
+                    Vec3::new(r * det::cos(a), r * det::sin(a), 0.0)
+                })
+                .collect()
+        };
+        // Half the neck, 4, is 10 sin(open) at the arc's ends; a leg runs on from each.
+        let open = det::atan2(4.0, 84f64.sqrt());
+        let horseshoe = |w: f64| {
+            let mut p = circle(10.0 - w, open);
+            let leg = |y: f64| Vec3::new(20.0, y, 0.0);
+            p.insert(0, leg(4.0 - w));
+            p.push(leg(w - 4.0));
+            p
+        };
+        let strip = |edge: &[Vec3], far: &[Vec3], w: f64| {
+            let rulings: Vec<Vec3> = edge
+                .iter()
+                .zip(far)
+                .map(|(p, q)| (*q - *p) * (1.0 / w))
+                .collect();
+            flat_strip_crosses(edge, &rulings, w, x, y, 1e-6)
+        };
+        let crosses = |w: f64| strip(&horseshoe(0.0), &horseshoe(w), w);
+        assert!(!crosses(3.0));
+        assert!(crosses(5.0));
+        for w in [3.0, -3.0] {
+            assert!(!strip(&circle(10.0, 0.0), &circle(10.0 - w, 0.0), w));
+        }
+        assert!(!flat_strip_crosses(&[], &[], 1.0, x, y, 1e-6));
+    }
+
+    /// An arc of radius 10 from (8, 6) round to (8, -6) with legs running on along it to
+    /// (9.5, ±4), 7 wide inward: the legs' far edges cross at (3.75, 0), over the point
+    /// (9.35, ±4.2) of the edge. Found with that point given and without it. 6.5 wide the legs
+    /// end short of each other.
+    #[test]
+    fn a_crossing_on_a_point_of_the_outline_is_found() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let open = det::atan2(6.0, 8.0);
+        let turn = 2.0 * std::f64::consts::PI - 2.0 * open;
+        let arc = (0..=64).map(|i| {
+            let a = open + turn * f64::from(i) / 64.0;
+            let out = Vec3::new(det::cos(a), det::sin(a), 0.0);
+            (out * 10.0, out * -1.0)
+        });
+        let leg = |s: f64, side: f64| {
+            let p = Vec3::new(8.0 + 0.6 * s, side * (6.0 - 0.8 * s), 0.0);
+            (p, Vec3::new(-0.8, -0.6 * side, 0.0))
+        };
+        let crosses = |stops: &[f64], w: f64| {
+            let (edge, rulings): (Vec<_>, Vec<_>) = stops
+                .iter()
+                .rev()
+                .map(|s| leg(*s, 1.0))
+                .chain(arc.clone())
+                .chain(stops.iter().map(|s| leg(*s, -1.0)))
+                .unzip();
+            flat_strip_crosses(&edge, &rulings, w, x, y, 1e-6)
+        };
+        for stops in [&[2.25, 2.5][..], &[2.5], &[1.0, 2.0, 2.4, 2.5]] {
+            assert!(crosses(stops, 7.0), "{stops:?}");
+            assert!(!crosses(stops, 6.5), "{stops:?}");
+        }
+        // 20/3 wide the legs' far edges only touch, end to end, at (4 1/6, 0).
+        assert!(!crosses(&[2.25, 2.5], 20.0 / 3.0));
     }
 
     /// A far edge 1e-4 off its rulings' ends in the middle only (f = 1/2): it strays past 5e-5,

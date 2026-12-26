@@ -9076,6 +9076,38 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #40871: a strip wider than its edge's tightest bend is built, and the reply and the feature
+    /// say that it folds and how wide one fits there; so does a flat one that runs into itself at
+    /// the neck of a horseshoe. The arch's edge bends to a radius of 100 / 24 = 4.1666 at its top.
+    /// Off the outside of either bend, or narrow enough, nothing is said.
+    #[test]
+    fn a_ruled_strip_wider_than_its_edge_bends_says_so() {
+        let horseshoe = json!([[-12, 27.8], [-5, 14.6], [-7.7, 9.2], [-11.3, -4.1], [0, -12], [11.3, -4.1], [7.7, 9.2], [5, 14.6], [12, 27.8]]);
+        let folds = "the strip folds over itself, so it is not 6 mm wide all along: its edge bends too tightly for that at [10, 8, 20]. Up to 4.166 mm fits there";
+        let crosses = "the strip along the edge through [0, -12, 20] is 6 mm wide and runs into itself, so it may not be that wide all along: try a shorter distance";
+        for (points, at, flip, said) in
+            [(json!([[0, 0], [10, 8], [20, 0]]), json!([10, 8, 20]), false, folds), (horseshoe, json!([0, -12, 20]), true, crosses)]
+        {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": ["s1"], "distance": 20, "body_name": "P"}));
+            let strip = |d: f64, flip: bool| json!({"body": "P", "edges": [at], "mode": "normal", "distance": d, "flip": flip, "body_name": "R"});
+            let reply = run(&mut s, "surface.ruled", strip(6.0, flip));
+            assert_eq!(reply["warning"], said, "{reply}");
+            let feature = reply["feature"].as_u64().unwrap();
+            let mut again = |d: f64, flip: bool| {
+                run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.ruled", "params": strip(d, flip)}));
+                s.model.result(feature).unwrap().warning.clone()
+            };
+            assert_eq!(again(4.0, flip), None);
+            assert_eq!(again(6.0, !flip), None);
+            assert_eq!(again(6.0, flip).as_deref(), Some(said));
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
     /// A lip off the long edge of a skin lofted through three 3D sketch curves (at x = 0, 300 and
     /// 600, each through five points), 20 wide, along the skin's normal and continuing the skin.
     /// The skin's run repeats a knot at the middle curve, and the lip's far edge crosses it

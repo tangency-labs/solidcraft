@@ -1711,10 +1711,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(Vec3::from) };
             let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| crate::plain(pts))).collect();
+            let notes = std::cell::RefCell::new(Vec::new());
             let made = from_shown(doc, st, f, *shown_pick, |st| {
                 let mb = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-                Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &crate::plain(edges), &r, &handles)?, &[&mb.traced()]))
+                let (strip, said) = kernel::ruled_surface_noted(&mb.body, &crate::plain(edges), &r, &handles)?;
+                notes.replace(said);
+                Ok(Traced::step(strip, &[&mb.traced()]))
             })?;
+            // Never silent: a strip that can't be as wide as asked all along its edge (#40871).
+            for said in notes.take().iter().filter_map(|n| ruled_note(n, d)) {
+                super::append_warning(warning, said);
+            }
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);
@@ -3742,6 +3749,31 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
     }
 }
 
+/// What Ruled Surface says of a strip `d` wide that can't be that far out from its edge all along
+/// ([`kernel::RuledNote`]), naming the edge by a point on it to a thousandth of a mm; nothing for
+/// a note it does not know. The widest strip is rounded down, so it builds when typed.
+fn ruled_note(n: &kernel::RuledNote, d: f64) -> Option<String> {
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    let at = |p: &Vec3| format!("[{}, {}, {}]", mm(p.x), mm(p.y), mm(p.z));
+    match n {
+        kernel::RuledNote::Folds { at: tightest, up_to } => {
+            let widest = (up_to * 1000.0).floor() / 1000.0;
+            let said = format!(
+                "the strip folds over itself, so it is not {} mm wide all along: its edge bends too tightly for that at {}",
+                super::show_mm(d),
+                at(tightest)
+            );
+            Some(if widest > 0.0 { format!("{said}. Up to {} mm fits there", super::show_mm(widest)) } else { said })
+        }
+        kernel::RuledNote::CrossesItself { at: middle } => Some(format!(
+            "the strip along the edge through {} is {} mm wide and runs into itself, so it may not be that wide all along: try a shorter distance",
+            at(middle),
+            super::show_mm(d)
+        )),
+        _ => None,
+    }
+}
+
 /// What Surface Extend says about an extension that could not be checked for running back
 /// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
 /// built as asked, and the user is told it was not checked and what to do. The kernel's reason
@@ -3805,6 +3837,29 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// #40871: a ruled strip wider than its edge's tightest bend says so, with the widest that
+    /// fits rounded down; so does a flat one that runs into itself.
+    #[test]
+    fn a_ruled_strip_that_folds_says_so() {
+        let at = Vec3::new(10.0, 7.99999, -0.0001);
+        assert_eq!(
+            ruled_note(&kernel::RuledNote::Folds { at, up_to: 4.16679 }, 6.0).as_deref(),
+            Some(
+                "the strip folds over itself, so it is not 6 mm wide all along: its edge bends too tightly for that at [10, 8, 0]. Up to 4.166 mm fits there"
+            )
+        );
+        assert_eq!(
+            ruled_note(&kernel::RuledNote::Folds { at, up_to: 0.0004 }, 6.0).as_deref(),
+            Some("the strip folds over itself, so it is not 6 mm wide all along: its edge bends too tightly for that at [10, 8, 0]")
+        );
+        assert_eq!(
+            ruled_note(&kernel::RuledNote::CrossesItself { at }, 6.5).as_deref(),
+            Some(
+                "the strip along the edge through [10, 8, 0] is 6.5 mm wide and runs into itself, so it may not be that wide all along: try a shorter distance"
+            )
+        );
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.

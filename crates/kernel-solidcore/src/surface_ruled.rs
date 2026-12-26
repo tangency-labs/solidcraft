@@ -40,7 +40,7 @@ const SAMPLES: usize = 16;
 /// Rulings closer than this (as unit vectors) agree: their strips share a side edge.
 const SAME_RULING: f64 = 1e-7;
 
-pub use solidcraft_kernel_api::op_values::{Ruled, RuledCorners, RuledMode};
+pub use solidcraft_kernel_api::op_values::{Ruled, RuledCorners, RuledMode, RuledNote};
 
 /// A ruled surface hanging off the chain of `body`'s edges picked by the points `at` (open or
 /// closed), as one surface body. The history is over `[body]`: each strip is made in place of
@@ -55,7 +55,7 @@ pub fn ruled_surface(body: &Body, at: &[Vec3], r: &Ruled) -> Result<Body> {
 /// [`ruled_surface`] builds: the handles a caller may move and give back to
 /// [`ruled_surface_with`], which makes the same surface of them unmoved.
 pub fn ruled_far_handles(body: &Body, at: &[Vec3], r: &Ruled) -> Result<Vec<Option<Vec<Vec3>>>> {
-    Ok(chosen(body, at, r, &[])?.0)
+    Ok(chosen(body, at, r, &[])?.handles)
 }
 
 /// A list of far-curve handles per chain edge, as [`ruled_far_handles`] lists them.
@@ -96,6 +96,9 @@ struct Plan {
     free: Vec<bool>,
     /// Whether a default far curve follows its rulings' ends ([`followed`]).
     follows: bool,
+    /// The strips that fold or run into themselves ([`Rulings::note`]), of those that don't
+    /// follow their rulings' ends.
+    notes: Vec<RuledNote>,
 }
 
 /// [`ruled_surface`] with the interior control points of free strips' far curves given (in chain
@@ -104,30 +107,53 @@ struct Plan {
 ///
 /// Which far curves the other strips get is [`chosen`]'s.
 pub fn ruled_surface_with(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
-    chosen(body, at, r, handles)?.1
+    ruled_surface_noted(body, at, r, handles).map(|(out, _)| out)
 }
 
-/// The handles of the strips built ([`handles_of`]) and the surface made of them, or why none is.
+/// [`ruled_surface_with`], with what the caller may want to say about the strips: each one that
+/// can't be `r`'s distance out from its edge all along, because the edge bends tighter than that
+/// or the strip runs into itself ([`RuledNote`]). It is built all the same, on the smoother far
+/// curve [`chosen`] gives it. A strip that follows its rulings' ends is as wide as asked, and one
+/// whose handles are given is as its caller shaped it: neither is noted.
+pub fn ruled_surface_noted(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Body, Vec<RuledNote>)> {
+    let Chosen { surface, notes, .. } = chosen(body, at, r, handles)?;
+    Ok((surface?, notes))
+}
+
+/// What [`chosen`] settles on.
+struct Chosen {
+    /// The handles of the strips built ([`handles_of`]).
+    handles: Handles,
+    /// The surface made of them, or why none is.
+    surface: Result<Body>,
+    /// What to say of them ([`Plan::notes`]).
+    notes: Vec<RuledNote>,
+}
+
+/// The strips built and the surface made of them, or why none is.
 ///
 /// Strips that follow their rulings' ends may still make no valid surface: a flat strip whose far
 /// edge crosses itself, where its edge bends round towards itself (which the kernel's check lets
 /// pass), or corners that cut a strip away. The surface is then the one on the smoother far curves
-/// of [`far_curves`], where that one is valid.
-fn chosen(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Handles, Result<Body>)> {
-    let made = |follow: Follow| -> Result<(bool, Handles, Result<Body>)> {
-        let plan = planned(body, at, r, handles, follow)?;
-        Ok((plan.follows, handles_of(&plan), built(body, r, plan)))
+/// of [`far_curves`], where that one is valid. Either way a strip that runs into itself is noted.
+fn chosen(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Chosen> {
+    let made = |follow: Follow| -> Result<(bool, Chosen)> {
+        let mut plan = planned(body, at, r, handles, follow)?;
+        let (follows, notes, handles) = (plan.follows, std::mem::take(&mut plan.notes), handles_of(&plan));
+        Ok((follows, Chosen { handles, surface: built(body, r, plan), notes }))
     };
     let valid = |made: &Result<Body>| made.as_ref().is_ok_and(|b| b.crossed_face_loops().is_ok_and(|n| n == 0));
-    let (follows, listed, surface) = made(Follow::OrSmoother)?;
+    let (follows, mut first) = made(Follow::OrSmoother)?;
     if follows
-        && !valid(&surface)
-        && let Ok((_, listed, smoother)) = made(Follow::Smoother)
-        && valid(&smoother)
+        && !valid(&first.surface)
+        && let Ok((_, smoother)) = made(Follow::Smoother)
     {
-        return Ok((listed, smoother));
+        if valid(&smoother.surface) {
+            return Ok(smoother);
+        }
+        first.notes = smoother.notes;
     }
-    Ok((listed, surface))
+    Ok(first)
 }
 
 /// [`ruled_surface`] whose free strips' far curves pass within `tol` of their rulings' ends
@@ -405,6 +431,16 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
         fars.push(Some(Far { rulings: ru, a, b, given, index: start }));
     }
     let tops = far_curves(&fars, &known, &smooth, false)?;
+    // A close strip that folds is refused, one on handles is its caller's, and one that follows
+    // its rulings' ends is as wide as asked: the others are noted.
+    let notes = if matches!(follow, Follow::Within(_)) {
+        Vec::new()
+    } else {
+        let shaped = |k: usize| handles.get(k).is_some_and(Option::is_some) || known.get(k).is_some_and(Option::is_some);
+        let rulings = rulings_on(&bases, &sides, &field);
+        let left = rulings.iter().zip(&sampled).enumerate().filter(|(k, (_, s))| s.affine.is_some() || !shaped(*k));
+        left.filter_map(|(_, (ru, s))| ru.note(s, eps)).collect()
+    };
     let mut strips = Vec::with_capacity(n);
     let mut free = Vec::with_capacity(n);
     for (k, s) in sampled.iter().enumerate() {
@@ -434,7 +470,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
         free.push(s.affine.is_none());
         strips.push(Strip::new(base, top, s, d));
     }
-    Ok(Plan { chain, closed, mode, eps, strips, free, follows })
+    Ok(Plan { chain, closed, mode, eps, strips, free, follows, notes })
 }
 
 /// Whether the strip between `base` and its far edge `top` folds over itself
@@ -692,6 +728,46 @@ impl Rulings<'_> {
     fn end_at(&self, f: f64) -> Result<Vec3> {
         let (p, _, _, r) = self.at(f)?;
         Ok(p + r * self.field.distance)
+    }
+}
+
+/// How much wider than its edge's tightest bend, in parts of it, a strip is before it is said to
+/// fold: one exactly as wide ends in a point, and the bend is measured by differences.
+const FOLD_ROOM: f64 = 1e-6;
+/// Points along an edge, about, where a flat strip's outline is taken to see whether it crosses
+/// itself, and the fewest and most in one span.
+const OUTLINE_POINTS: usize = 256;
+const OUTLINE_PER_SPAN: [usize; 2] = [4, 32];
+
+impl Rulings<'_> {
+    /// What to say of the strip on this edge, as its rulings have it and whatever far curve it is
+    /// built to: that it folds ([`solidcore_ops::ruled_strip::fold_limit`]), or, a flat one, that
+    /// it runs into itself ([`solidcore_ops::ruled_strip::flat_strip_crosses`]). Nothing where the
+    /// rulings can't be read.
+    fn note(&self, sampled: &Sampled, eps: f64) -> Option<RuledNote> {
+        let d = self.field.distance;
+        let [t0, t1] = range(self.base);
+        let part = |t: f64| ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+        let spans: Vec<(f64, f64)> = self.base.knots.windows(2).filter(|w| w[1] > w[0] && w[0] >= t0 && w[1] <= t1).map(|w| (w[0], w[1])).collect();
+        let along = |t: f64| Some(a3(point_tangent(self.base, part(t))?.1));
+        let ruling = |t: f64| Some(a3(self.at(part(t)).ok()?.3));
+        let (up_to, t) = solidcore_ops::ruled_strip::fold_limit(&spans, along, ruling)?;
+        if d > up_to * (1.0 + FOLD_ROOM) {
+            return Some(RuledNote::Folds { at: point(self.base, part(t))?, up_to });
+        }
+        if !sampled.planar || spans.is_empty() {
+            return None;
+        }
+        let [fewest, most] = OUTLINE_PER_SPAN;
+        let per_span = (OUTLINE_POINTS / spans.len()).clamp(fewest, most);
+        let params = spans.iter().flat_map(|&(a, z)| (0..per_span).map(move |i| a + (z - a) * i as f64 / per_span as f64)).chain([t1]);
+        let (edge, across_edge): (Vec<_>, Vec<_>) =
+            params.map(|t| self.at(part(t)).map(|(p, _, _, r)| (a3(p), a3(r)))).collect::<Result<Vec<_>>>().ok()?.into_iter().unzip();
+        let (_, along, _, across) = sampled.first;
+        solidcore_ops::ruled_strip::flat_strip_crosses(&edge, &across_edge, d, a3(along), a3(across), eps)
+            .then(|| point(self.base, 0.5))
+            .flatten()
+            .map(|at| RuledNote::CrossesItself { at })
     }
 }
 
@@ -2153,6 +2229,82 @@ mod tests {
         let given = ruled_surface_with(&b, &edge, r, &ruled_far_handles(&b, &edge, r).unwrap()).unwrap();
         assert_eq!((crossed(&plain), crossed(&given)), (0, 0));
         assert!((area(&plain) - area(&given)).abs() < 1e-9, "{} and {} mm²", area(&plain), area(&given));
+    }
+
+    /// A wall 20 high on the natural spline through `points`, as the app extrudes a fit spline: one
+    /// face, the spline whole.
+    fn fit_wall(points: &[(f64, f64)]) -> Body {
+        let points: Vec<Vec2> = points.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+        let pieces = solidcore_ops::fit_projection::fit_beziers(&points, false).unwrap();
+        let chain = pieces.into_iter().map(|[p0, p1, p2, p3]| solidcore_record::Seg2::Cubic { p0, p1, p2, p3 }).collect();
+        crate::extrude_sheet_whole_curves(&Plane::named("XY").unwrap(), &[chain], 0.0, 20.0, &|_, _| true).unwrap()
+    }
+
+    /// The settings of a strip `d` wide along the face's normal.
+    fn normal_strip(d: f64, flip: bool) -> Ruled {
+        Ruled { distance: d, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None }
+    }
+
+    /// #40871: the parabola y = 8 - 0.08 (x - 10)² bends tightest at its top, to a radius of
+    /// 1 / 0.16 = 6.25. A strip on its inside folds once it is wider than that, and is built with
+    /// a note saying so; on the outside none does. Surface Extend's strip, held to its rulings,
+    /// is refused as folding from the same width on. Handles given shape the strip, and are not
+    /// noted.
+    #[test]
+    fn a_strip_wider_than_its_edge_s_tightest_bend_is_noted() {
+        let conic = solidcore_record::Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(10.0, 16.0), b: Vec2::new(20.0, 0.0), w: 1.0 };
+        let wall = crate::extrude_sheet(&Plane::named("XY").unwrap(), &[vec![conic]], 0.0, 20.0).unwrap();
+        let top = Vec3::new(10.0, 8.0, 20.0);
+        // The wall's normal points to the inside of its bend. The strips as planned: some can't be
+        // built yet for another reason (#40675).
+        let noted = |d: f64, flip: bool| planned(&wall, &[top], &normal_strip(d, flip), &[], Follow::OrSmoother).unwrap().notes;
+        for d in [1.0, 6.0, 6.24] {
+            assert_eq!(noted(d, false), [], "{d}");
+        }
+        for d in [6.26, 8.0, 14.0] {
+            let inside = noted(d, false);
+            let [RuledNote::Folds { at, up_to }] = inside.as_slice() else { panic!("{d}: {inside:?}") };
+            assert!((up_to - 6.25).abs() < 1e-4 && at.dist(top) < 0.05, "{d}: {inside:?}");
+        }
+        for d in [1.0, 6.24, 6.26, 14.0] {
+            assert_eq!(noted(d, true), [], "outside, {d}");
+        }
+        for (d, flip) in [(6.0, false), (6.5, false), (6.0, true), (6.5, true)] {
+            let closely = ruled_surface_close(&wall, &[top], &normal_strip(d, flip), 1e-3);
+            assert_eq!(!noted(d, flip).is_empty(), closely.is_err_and(|e| e.to_string().contains("fold over itself")), "{d} {flip}");
+        }
+        let r = normal_strip(8.0, false);
+        let handles = ruled_far_handles(&wall, &[top], &r).unwrap();
+        assert_eq!(planned(&wall, &[top], &r, &handles, Follow::OrSmoother).unwrap().notes, []);
+    }
+
+    /// #40871, the issue's two walls. The arch through (0, 0), (10, 8), (20, 0) bends to a radius
+    /// of 4.17 at its top (y'' = 3 · 8 / 10² there, the natural spline's): 6 wide the strip
+    /// inside folds. The horseshoe bends to 8.06 only, but its neck is 10 across: 6 wide the
+    /// strip inside runs into itself there, 4 wide it does not. Neither strip's shape changes:
+    /// the areas are 0.72.1's.
+    #[test]
+    fn a_strip_that_runs_into_itself_at_a_neck_is_noted() {
+        let arch = fit_wall(&[(0.0, 0.0), (10.0, 8.0), (20.0, 0.0)]);
+        let strip = |wall: &Body, at: Vec3, d: f64, flip: bool| {
+            let (strip, notes) = ruled_surface_noted(wall, &[at], &normal_strip(d, flip), &[]).unwrap();
+            (area(&strip), notes)
+        };
+        let top = Vec3::new(10.0, 8.0, 20.0);
+        let (inside, notes) = strip(&arch, top, 6.0, false);
+        assert!((inside - 144.20).abs() < 0.01, "{inside}");
+        let [RuledNote::Folds { up_to, .. }] = notes.as_slice() else { panic!("{notes:?}") };
+        assert!((up_to - 100.0 / 24.0).abs() < 1e-4, "{up_to}");
+        assert_eq!(strip(&arch, top, 6.0, true).1, []);
+        let horseshoe =
+            fit_wall(&[(-12.0, 27.8), (-5.0, 14.6), (-7.7, 9.2), (-11.3, -4.1), (0.0, -12.0), (11.3, -4.1), (7.7, 9.2), (5.0, 14.6), (12.0, 27.8)]);
+        let foot = Vec3::new(0.0, -12.0, 20.0);
+        let (inside, notes) = strip(&horseshoe, foot, 6.0, true);
+        assert!((inside - 489.78).abs() < 0.01, "{inside}");
+        let [RuledNote::CrossesItself { at }] = notes.as_slice() else { panic!("{notes:?}") };
+        assert!(at.dist(foot) < 1e-6, "{at:?}");
+        assert_eq!(strip(&horseshoe, foot, 6.0, false).1, []);
+        assert_eq!(strip(&horseshoe, foot, 4.0, true).1, []);
     }
 
     /// Each strip is made in place of the edge it stands on; a corner face in place of the two

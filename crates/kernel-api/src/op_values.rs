@@ -284,6 +284,25 @@ pub enum ExtendNote {
     TangentFollowsSurface,
 }
 
+/// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
+/// that can't be the asked width out from its edge all along.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RuledNote {
+    /// The edge bends tighter than the strip is wide, so the strip folds over itself.
+    Folds {
+        /// The point of the edge where it bends the tightest.
+        at: Vec3,
+        /// The widest strip that does not fold there.
+        up_to: f64,
+    },
+    /// The strip is flat and runs into itself further along: across the neck of a horseshoe.
+    CrossesItself {
+        /// The middle of the edge.
+        at: Vec3,
+    },
+}
+
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
 impl<B> Clone for ExtendLimit<'_, B> {
     fn clone(&self) -> Self {
