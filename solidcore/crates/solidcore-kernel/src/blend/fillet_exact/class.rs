@@ -68,6 +68,12 @@ pub struct BlendQuadric {
     pub side: f64,
     /// Not in the fork (solidcore #2403): torus, the tube's radius.
     pub tube: f64,
+    /// Not in the fork (solidcraft#39425): cone: the point of its axis level with the point it was
+    /// read at, and its radius there (below 0 past the apex, for an offset). A cone of half-angle
+    /// `a` has its apex `r / tan a` from where it is `r` wide: 2.3e10 mm for a rod of radius 25
+    /// leaning 1.1e-9, whose coordinates hold 4e-6 mm at best. Where the cone is read near a
+    /// station, it is read from here. `None` for the other kinds and a cone given by its apex.
+    pub level: Option<(Point3, f64)>,
 }
 
 impl Default for BlendQuadric {
@@ -80,6 +86,7 @@ impl Default for BlendQuadric {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         }
     }
 }
@@ -249,6 +256,9 @@ fn quadric_of_surface(k: &Kernel, surface: &Surface, uv: Point2, tol: f64) -> Re
             q.point = c.origin + z * (-r0 / tan_b);
             q.dir = if tan_b > 0.0 { z } else { -z };
             q.angle = det::atan(tan_b.abs());
+            // from the cone's own frame, not back from the apex
+            let up = (p - c.origin).dot(z);
+            q.level = Some((c.origin + z * up, (r0 + tan_b * up).abs()));
         }
         // the nappe the surface point is on
         if q.kind == QuadricKind::Cone && (p - q.point).dot(q.dir) < 0.0 {
@@ -379,6 +389,10 @@ impl BlendQuadric {
                 // the normal away from the axis is cos(a) radial - sin(a) d: the apex moves
                 // back along d
                 o.point = self.point - self.dir * (self.side * dist / det::sin(self.angle));
+                // level with the same point of the axis, wider by the offset across the slope
+                o.level = self
+                    .level
+                    .map(|(at, r)| (at, r + self.side * dist / det::cos(self.angle)));
             }
             // (solidcore #2403) a torus moved in by its tube radius is its tube's circle
             QuadricKind::Torus => {
@@ -456,10 +470,11 @@ impl BlendQuadric {
                 Some(centre + tube * self.tube)
             }
             QuadricKind::Cone => {
-                let w = m - self.point;
-                let radial = across(w, self.dir).unitize().ok()?;
+                let (at, r) = self.level.unwrap_or((self.point, 0.0));
+                let radial = across(m - at, self.dir).unitize().ok()?;
                 let nappe = radial * det::sin(self.angle) + self.dir * det::cos(self.angle);
-                Some(self.point + nappe * w.dot(nappe))
+                let on = at + radial * r;
+                Some(on + nappe * (m - on).dot(nappe))
             }
             QuadricKind::Line => Some(self.point + self.dir * (m - self.point).dot(self.dir)),
             QuadricKind::Point => Some(self.point),
@@ -534,9 +549,13 @@ impl BlendQuadric {
             QuadricKind::Cylinder | QuadricKind::Line => {
                 (across(w, self.dir).length() - self.radius).abs()
             }
-            QuadricKind::Cone => (across(w, self.dir).length() * det::cos(self.angle)
-                - w.dot(self.dir) * det::sin(self.angle))
-            .abs(),
+            QuadricKind::Cone => {
+                let (at, r) = self.level.unwrap_or((self.point, 0.0));
+                let w = point - at;
+                ((across(w, self.dir).length() - r) * det::cos(self.angle)
+                    - w.dot(self.dir) * det::sin(self.angle))
+                .abs()
+            }
             QuadricKind::Torus => (self.circle_distance(point) - self.tube).abs(),
             QuadricKind::Circle => self.circle_distance(point),
             QuadricKind::None => BIG_DOUBLE,
@@ -658,6 +677,13 @@ impl BlendQuadric {
             linear = linear.max(row);
         }
         [linear, constant]
+    }
+
+    /// Not in the fork (solidcraft#39425): a point of the axis of a quadric that has one: a cone's
+    /// level with where it was read ([`Self::level`]), else [`Self::point`].
+    #[must_use]
+    pub fn axis_point(&self) -> Point3 {
+        self.level.map_or(self.point, |(at, _)| at)
     }
 
     /// `SmBlendQuadric::IsRevolved`: a sphere, cylinder, cone or line.
@@ -845,6 +871,46 @@ pub fn lines_meet(p0: Point3, d0: Vec3, p1: Point3, d1: Vec3, tol: f64) -> Optio
     Some(q0 + (q1 - q0) * 0.5)
 }
 
+/// Not in the fork (solidcraft#39425): the sine two directions meant to be one can be read apart by,
+/// a few units in the last place of their components.
+const SAME_DIRECTION: f64 = 8.0 * f64::EPSILON;
+
+/// Not in the fork (solidcraft#39425): the reach [`coaxial`] decides the axis of a round between
+/// `a` and `b` over, a ball of radius `ball` rolling at `at`: how far `at` lies from the quadrics'
+/// points (at least the ball's radius), over which a lean of `tol / reach` moves a point by `tol`.
+///
+/// A plane and a cone so narrow that over the diameter of the circle the ball sweeps about its
+/// axis, `2 (rho + ball)`, its own wall leans by no more than `tol`: that diameter. A plane off
+/// square by a lean `s` crosses the circle's cylinder at heights at most `2 (rho + ball) s` apart,
+/// so within that reach every point of the round lies within `tol` of the circle's. How far off
+/// the cone's apex is has no part in it: that of a wall leaning 1e-9 is 2.5e10 mm away, `tol` over
+/// that is less than the rounding of two directions, and the plane that closes the wall was read
+/// as slanted by chance. A wider cone is judged from its apex, as before: there a plane off square
+/// gives a conic that is exact. But never over so far that `tol` leaves less lean than the rounding
+/// of two directions (`SAME_DIRECTION`): the apex of a disc 1 m in radius leaning 1.2e-8 is 8e10
+/// mm away, and its square end was read as slanted by chance as well.
+#[must_use]
+pub fn coaxial_reach(a: &BlendQuadric, b: &BlendQuadric, at: Point3, ball: f64, tol: f64) -> f64 {
+    use QuadricKind as Q;
+    let mut reach = tol.max(ball);
+    for q in [a, b] {
+        if q.kind != Q::Plane {
+            reach = reach.max(at.distance(q.point));
+        }
+    }
+    let cone = match (a.kind, b.kind) {
+        (Q::Plane, Q::Cone) => b,
+        (Q::Cone, Q::Plane) => a,
+        _ => return reach,
+    };
+    let circle = 2.0 * (across(at - cone.axis_point(), cone.dir).length() + ball);
+    if circle * det::sin(cone.angle) <= tol {
+        reach.min(circle.max(tol))
+    } else {
+        reach.min(circle.max(tol / SAME_DIRECTION))
+    }
+}
+
 /// `sm_Coaxial`: whether two quadrics of revolution (or a plane, or a sphere's centre)
 /// share their axis within `tol` at a distance `reach` from it; the axis.
 pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Option<(Point3, Vec3)> {
@@ -868,7 +934,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
         if across(p.point - x.point, x.dir).length() > tol {
             return None;
         }
-        return Some((x.point, x.dir));
+        return Some((x.axis_point(), x.dir));
     }
     if axis_a && axis_b {
         if a.dir.cross(b.dir).length() > ang_tol {
@@ -877,7 +943,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
         if across(b.point - a.point, a.dir).length() > tol {
             return None;
         }
-        return Some((a.point, a.dir));
+        return Some((a.axis_point(), a.dir));
     }
     // a plane square to an axis, or through a sphere's centre's normal line
     let (pl, x) = if a.kind == Q::Plane { (a, b) } else { (b, a) };
@@ -891,7 +957,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
         if pl.dir.cross(x.dir).length() > ang_tol {
             return None;
         }
-        return Some((x.point, x.dir));
+        return Some((x.axis_point(), x.dir));
     }
     None
 }
@@ -1118,14 +1184,8 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
         return;
     }
 
-    // the reach: how far the spine lies from the quadrics' points (at least the ball's
-    // radius), over which an angle of tol / reach moves a point by tol
-    let mut reach = tol.max(blend.radius);
-    for q in [&a, &b] {
-        if q.kind != Q::Plane {
-            reach = reach.max(centre.distance(q.point));
-        }
-    }
+    // the reach over which an angle of tol / reach moves a point by tol
+    let reach = coaxial_reach(&a, &b, centre, blend.radius, tol);
 
     // a common axis: circles (a plane square to it, a sphere's centre on it, the same axis)
     if let Some((axis_point, axis_dir)) = coaxial(&a, &b, tol, reach) {
@@ -1575,6 +1635,26 @@ pub fn classify_supports(
     Ok(classify_faces(faces, inputs))
 }
 
+/// Not the fork (solidcraft#39425): `blend`, a circle of a plane and a cone, as the conic it is
+/// too: a plane off square to the cone's axis within the tolerance meets the cone's offset in an
+/// ellipse all but a circle ([`coaxial_reach`]). A round built and saved as that conic keeps its
+/// definition, which is exact. Any other blend comes back as it is.
+#[must_use]
+pub fn circle_as_conic(mut blend: ExactBlend) -> ExactBlend {
+    let [a, b] = blend.offsets;
+    let plane = match (a.kind, b.kind) {
+        (QuadricKind::Plane, QuadricKind::Cone) => a,
+        (QuadricKind::Cone, QuadricKind::Plane) => b,
+        _ => return blend,
+    };
+    if blend.spine == BlendSpine::Circle {
+        blend.spine = BlendSpine::Conic;
+        blend.point = plane.point;
+        blend.dir = plane.dir;
+    }
+    blend
+}
+
 /// Not the fork (#2485): a quadric of revolution about the axis through `a` along the
 /// unit `d`, as its meridian in the half-plane `(rho, z)`, `rho` the distance from the
 /// axis and `z` the height along it from `a`: a line `p + t e` or a circle about `c` of
@@ -1627,9 +1707,13 @@ pub fn meridian(q: &BlendQuadric, a: Point3, d: Vec3) -> Option<Meridian> {
             c: Point2::new(q.radius, z(q.point)),
             r: q.tube,
         },
-        // a coaxial cone: the line from its apex at its half-angle into its nappe
+        // a coaxial cone: the line at its half-angle into its nappe, through its radius level
+        // with where it was read, else from its apex
         QuadricKind::Cone => Meridian::Line {
-            p: Point2::new(rho(q.point), z(q.point)),
+            p: q.level.map_or_else(
+                || Point2::new(rho(q.point), z(q.point)),
+                |(at, r)| Point2::new(r, z(at)),
+            ),
             e: Point2::new(det::sin(q.angle), det::cos(q.angle) * q.dir.dot(d).signum()),
         },
         _ => return None,

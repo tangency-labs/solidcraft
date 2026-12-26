@@ -3304,6 +3304,17 @@ impl Surface {
                         })
                     },
                 )?;
+                if readings.crossings().notes_every_dip() {
+                    let dips = super::plane_crossings::dips_between(
+                        k,
+                        curve,
+                        nurb,
+                        gap,
+                        (origin, normal),
+                        distance_tolerance,
+                    )?;
+                    readings.crossings().note_dips(&dips);
+                }
                 for crossing in left_out {
                     if !on_face(curve.evaluate_point(k, crossing.t)?) {
                         continue;
