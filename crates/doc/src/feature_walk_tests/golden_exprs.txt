@@ -771,6 +771,10 @@ surface_trim_mutual
     Angle = trim.angle (Angle)
     Offset = trim.offset (Length)
   expressions: trim.angle, trim.offset, 0, 0, 0
+surface_inset
+  inputs:
+    Distance = inset.distance (Length)
+  expressions: inset.distance
 move
   inputs:
     X distance = move.x (Length)

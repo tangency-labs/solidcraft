@@ -8,7 +8,8 @@
 //! any drawing's do. The session remembers the drawing's file ([`Session::drawing_files`]): saving
 //! the design writes the drawing back there, its source the design's file again, and leaves it out
 //! of the design's own file. `drawing.save_file` puts a drawing of the design in a file of its own
-//! the same way.
+//! the same way. Saving the design to another file (Save As) leaves the drawing files with the
+//! design they draw: the new file holds the drawings itself ([`Session::writes_drawing_files`]).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -194,22 +195,91 @@ pub(crate) fn file_bytes(s: &Session, id: u64, design: &str, file: &str) -> std:
     Ok(bytes)
 }
 
+/// What each drawing file held before a save wrote to it (`None`: there was no file), to put back
+/// when the save goes no further: a drawing file already written names the design where it was
+/// being saved, which may not be there.
+pub(crate) struct Written<'a>(Vec<(&'a str, Option<Vec<u8>>)>);
+
+impl Written<'_> {
+    /// Put the files back as they were. Returns what to add to the save's error: the files that
+    /// could not be.
+    pub(crate) fn put_back(self) -> String {
+        let mut left = String::new();
+        // Also after a cancelled save, whose watch would stop these writes too.
+        solidcraft_kernel::watch::scoped(None, || {
+            for (file, before) in self.0 {
+                if let Err(e) = restore(file, before) {
+                    left.push_str(&format!("; {file} was written and could not be put back: {e}"));
+                }
+            }
+        });
+        left
+    }
+}
+
+/// `file` as it was before the save: its earlier bytes, or nothing there. A file the save did not
+/// get to change is left alone.
+fn restore(file: &str, before: Option<Vec<u8>>) -> std::io::Result<()> {
+    let Some(before) = before else {
+        // The file the write made: where a link at `file` leads, not the link. When the link
+        // can't be followed, the write could not follow it either.
+        let Ok(made) = solidcraft_io::safe_write::atomic_write_path(Path::new(file)) else { return Ok(()) };
+        return match solidcraft_io::vfs::remove(&made.to_string_lossy()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    if solidcraft_io::vfs::read(file, solidcraft_io::MAX_DESIGN_BYTES).is_ok_and(|now| now == before) {
+        return Ok(());
+    }
+    solidcraft_io::write_atomic(Path::new(file), &before, false)
+}
+
 /// Write each of the design's drawings kept in a file of its own ([`Session::drawing_files`]) to
 /// that file, for the design saved at `design`: before the design's own file, which leaves them
-/// out ([`Session::design_saved`]). A drawing deleted since is not written.
-pub(crate) fn write_all(s: &Session, design: &str) -> Result<()> {
+/// out ([`Session::design_saved`]). A drawing deleted since is not written, and none is when
+/// `design` is another file than the one they draw ([`Session::writes_drawing_files`]). When one
+/// can't be written, those written before it are put back.
+pub(crate) fn write_all<'a>(s: &'a Session, design: &str) -> Result<Written<'a>> {
+    let mut written = Written(Vec::new());
+    if !s.writes_drawing_files(design) {
+        return Ok(written);
+    }
     for (&id, file) in &s.drawing_files {
         if s.doc.drawing(id).is_none() {
             continue;
         }
-        solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
-        let bytes = file_bytes(s, id, design, file).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
-        solidcraft_io::write_atomic(Path::new(file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+        if let Err(e) = write_one(s, id, design, file, &mut written) {
+            return Err(EngineError::Other(format!("{e}{}", written.put_back())));
+        }
         // This drawing is complete. A portal replacement cannot be interrupted, but
         // the next drawing and the design's own file can still be stopped.
         if let Some(progress) = solidcraft_doc::progress::current() {
             progress.next_save();
         }
     }
-    Ok(())
+    Ok(written)
+}
+
+fn write_one<'a>(s: &Session, id: u64, design: &str, file: &'a str, written: &mut Written<'a>) -> std::result::Result<(), String> {
+    solidcraft_io::vfs::check(file).map_err(|e| e.to_string())?;
+    let bytes = file_bytes(s, id, design, file).map_err(|e| format!("{file}: {e}"))?;
+    let before = match solidcraft_io::vfs::read(file, solidcraft_io::MAX_DESIGN_BYTES) {
+        Ok(before) => Some(before),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // A file that can't be read could not be put back, so it is not written over.
+        Err(e) => return Err(format!("{file}: {e}")),
+    };
+    // Kept before the write: one made in place (a document portal) can fail part way.
+    written.0.push((file, before));
+    solidcraft_io::write_atomic(Path::new(file), &bytes, false).map_err(|e| format!("{file}: {e}"))
+}
+
+impl Session {
+    /// Whether saving the design to `path` writes its drawing files ([`Session::drawing_files`]):
+    /// only its own file, however it is spelt, is the one they draw. A copy saved to another file
+    /// holds its drawings itself, and the drawing files stay the original's (#39388).
+    pub(crate) fn writes_drawing_files(&self, path: &str) -> bool {
+        !self.drawing_files.is_empty() && self.path.as_deref().is_none_or(|own| solidcraft_io::vfs::same_file(own, path))
+    }
 }

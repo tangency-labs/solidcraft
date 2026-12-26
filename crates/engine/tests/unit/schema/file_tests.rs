@@ -18,6 +18,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ExportStepParams>(),
         &[
+            "ap242_edition",
             "bodies",
             "face_names",
             "instance_suffix",
@@ -148,6 +149,17 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RecoveryListParams>(), &["dir"]);
     assert_keys(input_schema_for::<RecoverParams>(), &["dir", "discard", "id", "linked_bodies"]);
     assert_keys(input_schema_for::<RecoveryDiscardParams>(), &["all", "dir", "id"]);
+}
+
+/// The schema lists the AP242 editions the type reads: a number each, and nothing else.
+#[test]
+fn the_step_edition_schema_lists_what_the_type_reads() {
+    let schema = input_schema_for::<ExportStepParams>();
+    assert_eq!(schema.as_value()["$defs"]["StepEditionParam"]["enum"], json!([1, 3, 4]));
+    for (edition, reads) in [(json!(1), true), (json!(3), true), (json!(4), true), (json!(null), true), (json!(2), false), (json!("3"), false)] {
+        let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "ap242_edition": edition}));
+        assert_eq!(read.is_ok(), reads, "{edition}");
+    }
 }
 
 /// The words the open contract takes are the ones the handler's readers take, and its limits
