@@ -236,22 +236,23 @@ impl OpenSteps {
         if !evaluated && !self.model.stamps_hold(&self.doc) {
             self.model.evaluate_shared(&self.doc);
         }
-        let mut opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
-            .located_with(Some(&self.path), self.checked.chain.clone());
+        let mut opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) };
         // Names in another build's model are settled when its rebuild ends.
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
-        let keep = if rebuild {
-            None
-        } else {
+        let keep = if rebuild { None } else { OpenedEvaluation::settle(&mut opened, self.kept) };
+        let mut opened = opened.located_with(Some(&self.path), self.checked.chain.clone());
+        // The pieces a join of an older design split a body into, named as that design has them, as
+        // `doc.open` does it.
+        if !rebuild {
             let saved = self.stale.as_ref().or(self.taken.as_ref()).or(self.names.as_ref());
-            OpenedEvaluation::settle(&mut opened, self.kept, saved, &mut self.linked)
-        };
+            self.linked.extend(super::super::piece_names::settle_pieces(&mut opened, saved));
+        }
         // Another build's model that could not be taken after all (another check mode): the
         // design was evaluated here, and is compared with it as an open that rebuilt first is.
         // Never one saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
         let compare = self.stale.as_ref().or(self.taken.as_ref().filter(|m| evaluated && !m.is_unchecked()));
-        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
-        if let Some(keep) = keep {
+        let (reply, as_saved) = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
+        if let Some(keep) = keep.filter(|_| as_saved) {
             keep.write(s);
         }
         if rebuild {
