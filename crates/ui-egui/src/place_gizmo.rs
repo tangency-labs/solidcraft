@@ -443,14 +443,19 @@ fn marker_ids(ctx: &egui::Context, store: egui::Id, n: usize) -> Vec<u64> {
     ids
 }
 
+/// Drop the previous placement dialog's hit regions before handling other arrows.
+pub(crate) fn clear_drawn() {
+    DRAWN.with(|h| h.borrow_mut().clear());
+    RING_ABOUT.with(|c| c.set(None));
+}
+
 /// Draw the handles of the open dialog and take their drags (after the dialog's own arrow, so the
 /// marker wins the pointer near the base). The dialog stays in `app` while the pointer is picked
 /// under, so a drag snaps as a click does (its input's points, the hole's face and rim snaps);
 /// the pick and the move go by the place input (the first), whichever input is active, so a
 /// reference edge input waiting for its edge does not stop the marker.
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
-    DRAWN.with(|h| h.borrow_mut().clear());
-    RING_ABOUT.with(|c| c.set(None));
+    clear_drawn();
     let Some(sp) = app.dialog.as_ref().and_then(|d| spec(app, d)) else { return };
     let places = |app: &SolveApp| app.dialog.as_ref().map(|d| sp.places(app, d)).unwrap_or_default();
     let t = Tokens::get();

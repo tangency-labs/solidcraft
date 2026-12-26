@@ -28,6 +28,12 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 3. Click Rib. Click Curves and pick the line. Leave Direction on In plane and set Thickness to 0.25 in.
 4. Check the preview fills toward the corner; if not, turn on Flip. Click OK. A 0.25 in gusset fills the corner, centered on the bracket.
 
+#### Adjust the preview
+
+Drag the arrow across the wall to change Thickness. Drag the arrow toward the part to set Depth. Double-click the depth arrow to reverse a one-sided wall. Click either arrow and type an exact value in the box. Leave Depth empty for an automatic stop. In a Web the first line shows the controls for all the walls.
+
+The handles change the preview and the dialog together. Cancel discards the edits. Click OK to apply them as one feature.
+
 #### Tips and common mistakes
 
 - With Draft angle, the wall keeps its specified thickness in a plane perpendicular to the pull. That plane passes through the sketch origin for Normal, or through the midpoint between the line's ends for In plane.

@@ -91,6 +91,181 @@ pub fn draft_neutral_distances(heights: [f64; 2], angles: [f64; 2]) -> Option<[f
         .then_some(distances)
 }
 
+/// The directions and stations of a thin wall on a placed sketch path.
+/// The end directions point outward. Positive setbacks run against them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallFrame {
+    /// Point halfway along the sketch path.
+    pub middle: Vec3,
+    /// Unit direction across the wall.
+    pub across: Vec3,
+    /// Positive growth direction before choosing a support or reversing.
+    pub growth: Vec3,
+    /// The two open ends and their outward unit tangents.
+    pub ends: [(Vec3, Vec3); 2],
+}
+
+fn polyline_edges(points: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
+    points.iter().copied().zip(points.iter().copied().skip(1))
+}
+
+/// Halfway point by distance and its unit tangent, skipping repeated points.
+pub fn poly_mid(poly: &[Vec2]) -> Option<(Vec2, Vec2)> {
+    let total: f64 = polyline_edges(poly).map(|(a, b)| a.dist(b)).sum();
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let half = total / 2.0;
+    let mut walked = 0.0;
+    let mut last = None;
+    for (a, b) in polyline_edges(poly) {
+        let Some(dir) = (b - a).normalized() else {
+            continue;
+        };
+        let len = a.dist(b);
+        if walked + len >= half {
+            return Some((a + dir * (half - walked), dir));
+        }
+        walked += len;
+        last = Some((b, dir));
+    }
+    last
+}
+
+/// The point `d` along a polyline.
+pub fn point_on_polyline(pts: &[Vec2], d: f64) -> Vec2 {
+    let mut left = d.max(0.0);
+    for (a, b) in polyline_edges(pts) {
+        let l = a.dist(b);
+        if left <= l && l > 0.0 {
+            return a.lerp(b, left / l);
+        }
+        left -= l;
+    }
+    pts.last().copied().unwrap_or_default()
+}
+
+/// Positions along a wall used to check its support. Keep the same spacing
+/// for construction and for the direction of the depth handle.
+pub fn wall_samples(path: &[Vec2], width: f64, normal: bool) -> (f64, Vec<Vec2>) {
+    let len: f64 = polyline_edges(path).map(|(a, b)| a.dist(b)).sum();
+    let spacing = if normal {
+        width * 0.5
+    } else {
+        width.min(len) * 0.25
+    };
+    let samples = ((len / spacing.max(len / 400.0)).ceil() as usize).clamp(2, 400);
+    (
+        len,
+        (0..=samples)
+            .map(|k| point_on_polyline(path, len * k as f64 / samples as f64))
+            .collect(),
+    )
+}
+
+/// Normal walls use every station. In-plane walls probe a subset for direction.
+pub fn wall_probe_stride(count: usize, normal: bool) -> usize {
+    if normal { 1 } else { (count / 24).max(1) }
+}
+
+/// Prefer the side reached by more stations. Only in-plane walls break a tie
+/// by distance to the nearest support.
+pub fn wall_faces_back(normal: bool, front: (usize, f64), back: (usize, f64)) -> bool {
+    back.0 > front.0 || (!normal && back.0 == front.0 && back.1 < front.1)
+}
+
+impl WallFrame {
+    /// Build a frame along the line or curve, using the local tangent for
+    /// thickness and the end-to-end chord for in-plane growth.
+    pub fn from_path(plane: Plane, path: &[Vec2], normal: bool) -> Option<Self> {
+        let [first, second, ..] = path else {
+            return None;
+        };
+        let [.., before, last] = path else {
+            return None;
+        };
+        let (middle, tangent) = poly_mid(path)?;
+        let chord = (*last - *first).normalized()?;
+        let (growth, across) = if normal {
+            (plane.normal(), plane.dir_to_world(tangent.perp()))
+        } else {
+            (plane.dir_to_world(chord.perp()), plane.normal())
+        };
+        let end = |at: Vec2, inner: Vec2| {
+            Some((
+                plane.to_world(at),
+                plane.dir_to_world(Vec2Geom::normalized(at - inner)?),
+            ))
+        };
+        Some(Self {
+            middle: plane.to_world(middle),
+            across,
+            growth,
+            ends: [end(*first, *second)?, end(*last, *before)?],
+        })
+    }
+
+    /// Paired forward and backward rays at the construction stations.
+    pub fn support_rays(
+        self,
+        plane: Plane,
+        path: &[Vec2],
+        width: f64,
+        normal: bool,
+    ) -> Vec<(Vec3, Vec3)> {
+        let (_, along) = wall_samples(path, width, normal);
+        along
+            .iter()
+            .step_by(wall_probe_stride(along.len(), normal))
+            .flat_map(|q| {
+                let at = plane.to_world(*q);
+                [(at, self.growth), (at, -self.growth)]
+            })
+            .collect()
+    }
+
+    /// The two sides of the layout and the two outward end rays.
+    pub fn rays(self) -> [(Vec3, Vec3); 4] {
+        let [start, end] = self.ends;
+        [
+            (self.middle, self.growth),
+            (self.middle, -self.growth),
+            start,
+            end,
+        ]
+    }
+
+    /// The width arrow reaches halfway across the wall. The depth starts on the centerline.
+    /// The draft reference lies on the opposite side and the round starts at the root.
+    pub fn stations(self, width: f64, depth: f64, reverse: bool) -> WallStations {
+        let half = self.across * (width * 0.5);
+        let direction = if reverse { -self.growth } else { self.growth };
+        let span = direction * depth;
+        WallStations {
+            half_width: width * 0.5,
+            direction,
+            span,
+            edge: self.middle + half,
+            root: self.middle + span - half,
+        }
+    }
+}
+
+/// Stations of a wall section, in world coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallStations {
+    /// Distance from the center to either side.
+    pub half_width: f64,
+    /// Chosen unit growth direction.
+    pub direction: Vec3,
+    /// Displacement from the layout to the root.
+    pub span: Vec3,
+    /// Edge of the wall at the sketch.
+    pub edge: Vec3,
+    /// The opposite edge where the wall meets its support.
+    pub root: Vec3,
+}
+
 /// How far a wall leaning `draft` radians from straight, either way, has moved across the
 /// extrusion after `depth` along it.
 #[must_use]
@@ -157,6 +332,34 @@ mod tests {
         }
         assert!(draft_neutral_distances([0.0; 2], [0.1; 2]).is_none());
         assert!(draft_neutral_distances([f64::MAX, 1.0], [0.5, 0.1]).is_none());
+    }
+
+    #[test]
+    fn wall_frame_uses_distance_and_the_local_tangent_at_half_length() {
+        let path = [Vec2::ZERO, Vec2::X, Vec2::X, Vec2::new(1., 5.)];
+        let f = WallFrame::from_path(Plane::XY, &path, true).unwrap();
+        assert_eq!((f.middle, f.across), (Vec3::new(1., 2., 0.), -Vec3::X));
+        assert!(WallFrame::from_path(Plane::XY, &[Vec2::ZERO; 2], true).is_none());
+        assert!(wall_faces_back(true, (2, 1.), (10, 5.)));
+        assert!(!wall_faces_back(true, (2, 5.), (2, 1.)));
+        assert!(wall_faces_back(false, (2, 5.), (2, 1.)));
+    }
+
+    #[test]
+    fn wall_frame_separates_width_growth_and_the_two_path_ends() {
+        let path = [Vec2::ZERO, Vec2::new(40., 0.)];
+        let f = WallFrame::from_path(Plane::XY, &path, true).unwrap();
+        let s = f.stations(2., 12., true);
+        assert_eq!(s.half_width, 1.);
+        assert_eq!(s.edge, Vec3::new(20., 1., 0.));
+        assert_eq!(s.root, Vec3::new(20., -1., -12.));
+        assert_eq!(s.span, Vec3::new(0., 0., -12.));
+        assert_eq!(
+            f.ends,
+            [(Vec3::ZERO, -Vec3::X), (Vec3::new(40., 0., 0.), Vec3::X)]
+        );
+        let g = WallFrame::from_path(Plane::XY, &path, false).unwrap();
+        assert_eq!((g.growth, g.across), (Vec3::Y, Vec3::Z));
     }
 
     #[test]

@@ -27,6 +27,12 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 3. Click Web. Click Curves and pick both lines. Set Direction to Normal and Thickness to 0.1 in. Leave Depth empty.
 4. Check the preview runs down into the tray; if not, turn on Flip. Click OK. The tray now has four pockets.
 
+#### Adjust the preview
+
+Drag the arrow across the wall to change Thickness. Drag the arrow toward the part to set Depth. Double-click the depth arrow to reverse a one-sided wall. Click either arrow and type an exact value in the box. Leave Depth empty for an automatic stop. In a Web the first line shows the controls for all the walls.
+
+The handles change the preview and the dialog together. Cancel discards the edits. Click OK to apply them as one feature.
+
 #### Tips and common mistakes
 
 - With Draft angle, the wall keeps its specified thickness in a plane perpendicular to the pull. That plane passes through the sketch origin for Normal, or through the midpoint between the line's ends for In plane.

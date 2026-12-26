@@ -5,10 +5,12 @@
 //! command has its geometry, so typing a number sets the value at once; Enter applies, Tab
 //! moves on, Esc cancels.
 
+mod rib;
+
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
-use cad_values::{Vec2, Vec3};
+use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -145,7 +147,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
                 None => st.sketches.iter().rev().find(|ss| ss.sketch.curve_index(id).is_some())?,
             };
             let pts = ss.sketch.polyline(ss.sketch.curve_index(id)?);
-            let (mid, tangent) = poly_mid(&pts)?;
+            let (mid, tangent) = cad_geom::extrude::poly_mid(&pts)?;
             // An offset's drag arrow: the in-plane direction the distance grows along. The
             // command offsets a picked curve to its left, and the window's Flip row reverses it.
             // Symmetric hides Flip and offsets both ways, so the arrow keeps the left side.
@@ -290,30 +292,6 @@ fn pattern_dir2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
         _ => None,
     }
     .and_then(Vec3::normalized)
-}
-
-/// The point halfway along a polyline, with the unit tangent there. Indexing the middle sample
-/// instead would land on a two-point line's far end, putting the value box and its arrow on a
-/// corner. None for a polyline with no length.
-fn poly_mid(poly: &[Vec2]) -> Option<(Vec2, Vec2)> {
-    let total: f64 = poly.windows(2).map(|w| w[0].dist(w[1])).sum();
-    if !total.is_finite() || total <= 0.0 {
-        return None;
-    }
-    let half = total / 2.0;
-    let mut walked = 0.0;
-    let mut last = None;
-    for w in poly.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let Some(dir) = (b - a).normalized() else { continue };
-        let len = a.dist(b);
-        if walked + len >= half {
-            return Some((a + dir * (half - walked), dir));
-        }
-        walked += len;
-        last = Some((b, dir));
-    }
-    last
 }
 
 pub(crate) fn profile_plane(app: &SolveApp, sketch: u64) -> Option<cad_values::Plane> {
@@ -984,6 +962,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             let rect = egui::Rect::from_min_size(p + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
             painter.rect_filled(rect, 4.0, tk.panel);
             painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
+        }
+    }
+    if matches!(d.kind, Kind::Rib { .. }) {
+        crate::place_gizmo::clear_drawn();
+        if rib::show(app, ui, painter, proj, &mut d).is_some() {
+            app.dialog = Some(d);
+            return;
         }
     }
     weld_extent_arrows(app, ui, painter, proj, &mut d);
