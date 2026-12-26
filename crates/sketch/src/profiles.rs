@@ -4526,6 +4526,19 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     if out.is_empty() { regions.to_vec() } else { out }
 }
 
+/// A single lens left inside a merged profile where two curves meet twice, narrower
+/// than a solid can reliably hold. Keep it in the sketch and try the exact profile first.
+/// If several holes qualify there is no unique hole to retry without.
+pub fn hairline_lens(region: &Region2) -> Option<usize> {
+    let mut lenses = region.holes.iter().enumerate().filter(|(_, hole)| {
+        let [a, b] = hole.segs.as_slice() else { return false };
+        let area = area_about_start(&hole.segs).abs();
+        area < SLIVER_AREA && 2.0 * area < LOBE_WIDTH * (a.length() + b.length())
+    });
+    let (index, _) = lenses.next()?;
+    lenses.next().is_none().then_some(index)
+}
+
 /// How thin a region is a hairline sliver to [`with_slivers_between`]: 5 µm (sketch units are
 /// mm), far below what a part can hold as a wall, far above the gaps profiles close by
 /// themselves.

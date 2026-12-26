@@ -24084,6 +24084,30 @@ fn extrude_cap_names(
     (caps, cap_synonyms)
 }
 
+/// Under per-feature validation a straight extrude can return a tool whose cap fails
+/// the coincident-edge check only after the chance to retry with slivers has passed.
+/// Check just the suspect tool here. Never fill other thin slots beside the selection.
+fn extrude_with_lens(region: &Region2, warning: &mut Option<String>, build: impl Fn(&Region2) -> Result<Vec<Traced>>) -> Result<Vec<Traced>> {
+    let exact = build(region)?;
+    if EVAL_VALIDATION.get() == kernel::Validation::EachFeature
+        && let [tool] = exact.as_slice()
+        && let Some(index) = solidcraft_sketch::hairline_lens(region)
+        && let Some(failure) = kernel::failing_check(&tool.body)?.failure()
+        && let [test] = failure.tests.as_slice()
+        && test.number == Some(33)
+        && test.owners == ["SmFace"]
+        && !kernel::watch::cancelled()
+        && !crate::progress::cancelled()
+    {
+        let mut filled = region.clone();
+        filled.holes.remove(index);
+        let retry = build(&filled)?;
+        append_warning(warning, "Extrude filled a hairline gap between two sketch curves because its edges coincide in the solid.".into());
+        return Ok(retry);
+    }
+    Ok(exact)
+}
+
 fn centered_extrude(
     plane: &Plane,
     region: &Region2,
@@ -25462,16 +25486,23 @@ fn feature_tools_with_constructor(
                 extrude_within_reach([run_lo + off, run_hi + off])?;
                 for r in &regions {
                     let cap_roles = if extent.distance2.is_some() { CapRoles::TwoSided } else { CapRoles::ByHeight };
-                    tools.extend(centered_extrude(
-                        &ss.plane,
-                        r,
-                        run_lo + off,
-                        run_hi + off,
-                        Some(&ss),
-                        thin_roles.as_ref(),
-                        cap_roles,
-                        extent.one_sided_direction.filter(|_| direction == crate::Direction::Symmetric && extent.distance2.is_none()),
-                    )?);
+                    let build = |region: &Region2| {
+                        centered_extrude(
+                            &ss.plane,
+                            region,
+                            run_lo + off,
+                            run_hi + off,
+                            Some(&ss),
+                            thin_roles.as_ref(),
+                            cap_roles,
+                            extent.one_sided_direction.filter(|_| direction == crate::Direction::Symmetric && extent.distance2.is_none()),
+                        )
+                    };
+                    if thin.is_none() && from_to.is_none() && from_slope.is_none() && matches!(operation, Operation::NewBody | Operation::Cut) {
+                        tools.extend(extrude_with_lens(r, warning, build)?);
+                    } else {
+                        tools.extend(build(r)?);
+                    }
                 }
                 if let Some((fp, tp, d)) = &from_to {
                     tools = trim_between_planes(tools, fp, tp, n, d.signum())?;

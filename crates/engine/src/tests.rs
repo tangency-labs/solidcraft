@@ -15720,6 +15720,54 @@ fn a_picked_region_whose_outline_folds_back_for_micrometres_extrudes() {
     }
 }
 
+/// The arc and the cubic meet at x = 0 and x = d. Selecting both large regions leaves
+/// a lens-shaped hole. At d = 0.02 the coincident cap edges fail the deferred check,
+/// while at d = 0.03 the narrow hole is valid and must stay open.
+#[test]
+fn extrude_retries_only_a_refused_hairline_lens() {
+    for (d, cut, filled) in [(0.02, false, true), (0.02, true, true), (0.03, false, false)] {
+        let mut s = Session::default();
+        if cut {
+            run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 5}));
+        }
+        let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-4, -4], "p1": [4, 4]}));
+        let y = |x: f64| 4.0 - (16.0 + d * x - x * x).sqrt();
+        let a = [-1.0, y(-1.0)];
+        let b = [1.0, 0.01 * (1.0 - d)];
+        run(&mut s, "sketch.arc.three_point", json!({"start": a, "through": [-0.5, y(-0.5)], "end": [d, 0], "connect": false}));
+        let points = json!([b, [2.0 / 3.0, 0.01 * (1.0 - 2.0 * d) / 3.0], [1.0 / 3.0, -0.01 * d / 3.0], [0, 0]]);
+        run(&mut s, "sketch.spline.control_point", json!({"points": points, "connect": false}));
+        run(&mut s, "sketch.line", json!({"points": [a, [-1, 1], [1, 1], b], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let state = s.model.state();
+        let profiles = &state.sketch(id).unwrap().profiles;
+        assert_eq!(profiles.len(), 3);
+        assert!(profiles[2].area > 0.0 && profiles[2].area < 1e-6);
+        let hole = if filled { 0.0 } else { profiles[2].area };
+        let op = if cut { "cut" } else { "new" };
+        let result = run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 3, "profiles": [0, 1], "exact_regions": true, "operation": op}));
+        assert_eq!(result["warning"].as_str().is_some_and(|w| w.contains("hairline")), filled, "{result}");
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        assert_eq!(
+            body.face_count(),
+            if cut {
+                11
+            } else if filled {
+                6
+            } else {
+                8
+            }
+        );
+        let want = if cut { 308.0 } else { 192.0 - 3.0 * hole };
+        let volume = body.volume_at(1e-8).unwrap();
+        assert!((volume - want).abs() < 1e-8, "{volume} vs {want}");
+        assert_eq!(state.sketch(id).unwrap().profiles.len(), 3);
+    }
+}
+
 /// A ring (circles of radius 124 and 120) with 40 teeth by a circular pattern, each tooth a 6 x 30
 /// rectangle from radius 90 to 120 whose outer side touches the inner circle at its middle
 /// (tangency-labs/solidcore#3448). The outer side's ends lie just outside the circle, so two
