@@ -200,6 +200,46 @@ mod tests {
     }
 
     #[test]
+    fn optical_clearance_tracks_packed_coordinate_scale_in_both_orders() {
+        // Form the vertices at upload precision, then widen them as validate does.
+        let unit_box = |x: f32, y: f32| {
+            let p = [
+                [x, y, 0.0],
+                [x + 1.0, y, 0.0],
+                [x + 1.0, y + 1.0, 0.0],
+                [x, y + 1.0, 0.0],
+                [x, y, 1.0],
+                [x + 1.0, y, 1.0],
+                [x + 1.0, y + 1.0, 1.0],
+                [x, y + 1.0, 1.0],
+            ]
+            .map(|v| v.map(f64::from));
+            let faces =
+                [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+            ((p[0], p[6]), faces.map(|face| face.map(|i| p[i])))
+        };
+
+        // The boxes share Y and Z intervals, so their signed separation is the X gap.
+        // Translating along Y leaves it unchanged. At the origin the 0.001 mm floor
+        // applies. At Y=800, 32 f32 epsilons at scale 801 give about 0.0031 mm.
+        let cancel = CancelToken::default();
+        for (y, near_needs_check) in [(0.0, false), (800.0, true)] {
+            let a = unit_box(0.0, y);
+            for (gap, needs_check) in [(-0.025, true), (0.0, true), (0.0005, true), (0.002, near_needs_check), (0.030, false)] {
+                let b = unit_box(1.0 + gap, y);
+                for ((bounds_a, first), (bounds_b, second)) in [(&a, &b), (&b, &a)] {
+                    let clearance = clearance_if_close(*bounds_a, *bounds_b);
+                    assert_eq!(clearance.is_some(), needs_check, "Y={y}, gap={gap}");
+                    if let Some(clearance) = clearance {
+                        let error = certify_pair(first, second, true, clearance, &mut SeparationBudget::default(), &cancel).unwrap_err();
+                        assert_eq!(error.code, ErrorCode::InvalidScene, "Y={y}, gap={gap}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn contact_near_contact_and_query_budget_fail_closed() {
         let a = tetra(0.0, 1.0);
         let c = CancelToken::default();
