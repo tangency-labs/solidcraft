@@ -5523,27 +5523,38 @@ pub(super) fn keep_connectors_nearest_for_the_same_points(before: &FeatureKind, 
     }
 }
 
-/// A reduced fillet that keeps the radii another version saved it with (`saved_radii`) keeps them
-/// through an edit or a redefine that leaves its radius, its fit and how many edges are picked as
-/// they were. Which edges the picks take is not compared here, since a window sends another point
-/// of the same edge: the rebuild uses the radii only where it rounds edges of the shape they were
-/// saved for ([`solidcraft_doc::SavedRadii`]). True where they were dropped.
+/// Keep a reduced fillet's saved radii through an edit or redefine that preserves its radius,
+/// style, fit, turn, tangent chain, overflow and pick counts. A window can send a different
+/// point on the same edge, so the rebuild checks the shape of the picked edges instead
+/// ([`solidcraft_doc::SavedRadii`]). Returns true if the edit dropped the saved radii.
 fn keep_saved_radii_for_the_same_round(s: &Session, before: &Feature, after: &mut Feature) -> bool {
-    let FeatureKind::Fillet { faces: f0, edges: e0, radius: r0, style: s0, fit: t0, turn: u0, tangent_chain: c0, saved_radii: saved, .. } =
-        &before.kind
+    let FeatureKind::Fillet {
+        faces: f0,
+        edges: e0,
+        radius: r0,
+        style: s0,
+        fit: t0,
+        turn: u0,
+        tangent_chain: c0,
+        overflow: o0,
+        saved_radii: saved,
+        ..
+    } = &before.kind
     else {
         return false;
     };
     if saved.is_empty() {
         return false;
     }
-    let FeatureKind::Fillet { faces, edges, radius, style, fit, turn, tangent_chain, saved_radii, .. } = &mut after.kind else { return true };
+    let FeatureKind::Fillet { faces, edges, radius, style, fit, turn, tangent_chain, overflow, saved_radii, .. } = &mut after.kind else {
+        return true;
+    };
     // The radius by its value: `5` and `5 mm` ask for the same round.
     let length = |e: &str| super::features::built_length(s, e).ok();
     let same = faces.len() == f0.len()
         && edges.len() == e0.len()
         && (radius == r0 || length(radius).is_some_and(|r| length(r0) == Some(r)))
-        && (&*style, &*fit, &*turn, &*tangent_chain) == (s0, t0, u0, c0);
+        && (&*style, &*fit, &*turn, &*tangent_chain, &*overflow) == (s0, t0, u0, c0, o0);
     *saved_radii = if same { saved.clone() } else { Vec::new() };
     !same
 }

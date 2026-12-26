@@ -1713,10 +1713,9 @@ pub enum FeatureKind {
         /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
-        /// The radii a fillet with `fit: reduce` was saved with by another version, each with what
-        /// it rounded; it keeps them where it rounds the same ([`crate::SavedRadii`],
-        /// `format/pending/fillet-saved-radii.rs`). Empty for a new fillet and one whose radius,
-        /// fit or number of picks an edit changed: those get the largest radius that fits now.
+        /// The radii another version saved for `fit: reduce` and the shapes they rounded
+        /// ([`crate::SavedRadii`]). Changing the radius, style, fit, turn, tangent chain,
+        /// overflow or pick counts clears them so the fillet finds the largest size that fits.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         saved_radii: Vec<crate::SavedRadii>,
     },

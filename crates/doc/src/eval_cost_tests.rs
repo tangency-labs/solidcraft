@@ -18706,6 +18706,39 @@ fn copies_of_a_round_on_one_shared_face_are_blended_together_without_extra_work(
     assert_eq!(faces, holes_only + 5);
 }
 
+/// Keep Edges is the default for new rounds. None of these rims reaches a far edge.
+#[test]
+fn default_fillet_copies_on_hole_rims_are_blended_together() {
+    for count in [12, 48, 96] {
+        let mut doc = Document::new("rounded rims");
+        block(&mut doc, "Plate", Vec3::ZERO, [12.0 * count as f64 + 8.0, 20.0, 10.0]);
+        let row = |feature: u64| {
+            serde_json::from_value(serde_json::json!({
+                "type": "pattern", "features": [feature], "blend_copies_together": true,
+                "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": count.to_string(), "spacing1": "12"},
+            }))
+            .unwrap()
+        };
+        let bore = doc.add_feature(hole(Vec3::new(10.0, 10.0, 10.0), -Vec3::Z, 6.0), None).unwrap();
+        doc.add_feature(row(bore), None).unwrap();
+        let round = serde_json::from_value(serde_json::json!({
+            "type": "fillet", "edges": [[13, 10, 10]], "radius": "1", "turn": "auto", "overflow": crate::FilletOverflow::NEW,
+        }))
+        .unwrap();
+        let rim = doc.add_feature(round, None).unwrap();
+        doc.add_feature(row(rim), None).unwrap();
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+        let mut model = Model::new();
+        let work = counted(|| model.evaluate(&doc));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        // The source and first copy are rounded separately, then all remaining rims at once.
+        assert_eq!(work.blends, 3, "{work:?}");
+        assert_eq!(super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), count - 2);
+        assert_eq!(super::FILLET_FIRST_COPIES_REDONE.with(Cell::get), 0);
+    }
+}
+
 /// #6478: rim rounds of copies on one shared face, blended together, give the body the one-by-one
 /// blends give: the same face count, the same volume within 1e-9 of it, and each copy's round
 /// named by its history, at its own hole. The one-by-one body is the same design with

@@ -290,14 +290,10 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
     }
 }
 
-/// Whether Keep Edges changes what the fillet `extra` asks for builds today (#30466): a constant
-/// round of the radius asked, whichever way it turns (convex, or concave once a concave round
-/// keeps its edges too). A variable, chord-width or curvature fillet, or a radius reduced or
-/// tapered to fit, rolls past the edge whatever it says (#30612). The one place that decides
-/// where the toggle is live: a kind of fillet that learns to keep its edges is added here.
+/// Keep Edges applies to a lone constant round with any Face limits choice (#30466).
+/// A taper first tries a constant round, then narrows inside the faces if needed.
 pub(super) fn keep_edges_applies(extra: &serde_json::Map<String, Value>) -> bool {
     extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant")
-        && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
 }
 
 fn lone_fillet_edge(s: &Session, items: &[Sel], between: bool) -> bool {
@@ -1496,9 +1492,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 }
             }
             if !*chamfer && !full_round {
-                // Greyed where it has no effect yet: a fillet other than a constant round of the
-                // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
-                // still saves `keep_edges`, so the fillet keeps the edge once those land.
+                // Nonconstant styles and multiple picks still roll past (#30612, #30568).
                 // (not an option `fillet_option_applies` drops: a fillet's saved `overflow` is
                 // always sent, so editing it never changes its choice)
                 let lone = lone_fillet_edge(&app.session, selection::items(&d.inputs, 0), between);
@@ -4363,8 +4357,12 @@ mod tests {
         assert!(scenario::handle_at("dialog:section:Advanced").is_none(), "no Advanced section: its one row sits with Type");
         choose(&mut h, "ui.fillet_fit", "ui.fillet_fit_reduce");
         assert_eq!(parameters(&h)["fit"], json!("reduce"));
+        h.step(&json!({"click":{"handle":"dialog:Keep Edges"}})).unwrap();
+        assert_eq!(parameters(&h)["overflow"], "roll_past");
         choose(&mut h, "ui.fillet_fit", "ui.fillet_fit_taper");
         assert_eq!(parameters(&h)["fit"], json!("taper"));
+        h.step(&json!({"click":{"handle":"dialog:Keep Edges"}})).unwrap();
+        assert_eq!(parameters(&h)["overflow"], "keep_edges");
         choose(&mut h, "ui.fillet_fit", "ui.fillet_fit_exact");
         assert!(parameters(&h).get("fit").is_none());
         choose(&mut h, "Type", "Chord length");
@@ -4514,9 +4512,7 @@ mod tests {
         }
     }
 
-    /// Keep Edges is live for a constant round of the radius asked and greyed for the fillets that
-    /// roll past whatever it says (#30612): variable, chord-width, curvature, spline and two
-    /// distances, and a reduced or tapered radius.
+    /// Changing Face limits leaves Keep Edges available for constant rounds only.
     #[test]
     fn keep_edges_is_live_only_where_it_has_an_effect() {
         let with = |pairs: &[(&str, &str)]| {
@@ -4532,7 +4528,8 @@ mod tests {
             assert!(!with(&[("type", t)]), "{t}");
         }
         for fit in ["reduce", "taper"] {
-            assert!(!with(&[("fit", fit)]), "{fit}");
+            assert!(with(&[("fit", fit)]), "{fit}");
+            assert!(!with(&[("type", "variable"), ("fit", fit)]), "{fit}");
         }
     }
 

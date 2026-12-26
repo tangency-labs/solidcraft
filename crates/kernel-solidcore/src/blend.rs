@@ -1894,6 +1894,8 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
     let one =
         || -> Result<Option<(Vec<f64>, Body)>> { Ok(fillet_max_why(body, edges, radius, turn, hint)?.found.map(|(r, b)| (vec![r; edges.len()], b))) };
     let Some(groups) = interacting_groups(body, edges).filter(|g| g.len() > 1 && g.len() <= MAX_GROUPS) else { return one() };
+    // Even a group of one must fit the way the final multi-edge blend rolls past.
+    let _overflow = fillet_overflow_scope(FilletOverflow::RollPast);
     let mut radii = vec![radius; edges.len()];
     let mut searches = 0;
     for g in &groups {

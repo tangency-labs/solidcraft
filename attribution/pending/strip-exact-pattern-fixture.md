@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/strip-before-overflow-0.72.0.sc` | SolidCraft | Two stepped strips with a patterned 2 mm Exact fillet, made from boxes and saved with SolidCraft CLI 0.72.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/strip-exact-pattern-0.72.0.sc` | SolidCraft | Two stepped strips with a patterned 7.5 mm Exact fillet, made from boxes and saved with SolidCraft CLI 0.72.0 | MIT OR Apache-2.0 |
