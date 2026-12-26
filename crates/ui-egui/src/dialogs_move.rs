@@ -152,7 +152,7 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
 /// Change the Move Type to `m`, keeping the move made so far.
 fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // A type switch would discard a refused increment along with its expression.
-    if parameter_after_zero(d) && matches!(constraint(app, d), MoveConstraint::Free) {
+    if parameter_after_zero(app, d) && matches!(constraint(app, d), MoveConstraint::Free) {
         return;
     }
     // Free Move without a turn is a translation, as Translate is: its X, Y and Z go on as typed,
@@ -1889,7 +1889,7 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
 
 /// The current type's own move, from where the earlier types leave the bodies.
 fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
-    if parameter_after_zero(d) {
+    if parameter_after_zero(app, d) && chain(d).is_some() {
         return Err(solidcraft_ui_text::tr_by_id("move.zero_fields_parameter").to_string());
     }
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Err("not a move".into()) };
@@ -2613,20 +2613,25 @@ pub fn for_feature(
     );
 }
 
-/// A matrix cannot retain parameter links. Check the original angles before step combines
-/// several turns, including parameters that happen to evaluate to zero.
-fn parameter_after_zero(d: &Dialog) -> bool {
-    if !d.extra.contains_key("zeroed") || chain(d).is_none() {
+/// A type switch folds the current step into a matrix even if earlier increments cancel.
+/// Check the expressions before that loses their links, including zero-valued parameters.
+fn parameter_after_zero(app: &SolveApp, d: &Dialog) -> bool {
+    use solidcraft_engine::doc::expr;
+    if !d.extra.contains_key("zeroed") {
         return false;
     }
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return false };
-    let values: &[&String] = match *mode {
-        FREE => &[x, y, z, rx, ry, rz],
-        TRANSLATE | POINT_TO_POSITION => &[x, y, z],
-        ROTATE => &[angle],
-        _ => return false,
-    };
-    check_no_inline_defs(d).is_err() || values.iter().any(|v| !solidcraft_engine::doc::expr::references(v).is_empty())
+    let linked = |s: &str| expr::definition(s).is_some() || !expr::references(s).is_empty();
+    match *mode {
+        FREE => [x, y, z, rx, ry, rz].into_iter().any(|s| linked(s)),
+        TRANSLATE | POINT_TO_POSITION => [x, y, z].into_iter().any(|s| linked(s)),
+        ROTATE => {
+            // Only Rotate has pivot fields on a new move. A resolved pick wins as in rotate_pivot.
+            let picked = sel_point(app, d, items(d, 2).first()).is_some();
+            linked(angle) || (!picked && typed_pivot(&d.extra).iter().any(|s| linked(s)))
+        }
+        _ => false,
+    }
 }
 
 /// Only a new Free Move has six relative offsets. Use the same step and transform as the
