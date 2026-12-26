@@ -392,20 +392,35 @@ impl Measure {
         let at_right = piece.high.right - piece.low.right;
         match *self {
             Measure::Flat { stretch } => 0.5 * (at_left + at_right) * width * stretch,
-            // With s the distance in x from the axis, the integral of
-            // (k0 + k1 s) radius / sqrt(radius² - s²), over the sine.
+            // With s the distance in x from the axis and h the piece's height in y, the
+            // integral of h radius / sqrt(radius² - s²), over the sine. A nearly upright
+            // edge can make a strip a hair wide with a very steep side, so it is written
+            // without the difference of two large terms.
             Measure::Round {
                 axis_x,
                 radius,
                 stretch,
             } => {
-                let from = ((strip.left - axis_x) / radius).clamp(-1.0, 1.0);
-                let to = ((strip.right - axis_x) / radius).clamp(-1.0, 1.0);
-                let k1 = (at_right - at_left) / width;
-                let k0 = at_left - k1 * (strip.left - axis_x);
-                let turn = det::asin(to) - det::asin(from);
-                let rise = det::sqrt(1.0 - to * to) - det::sqrt(1.0 - from * from);
-                stretch * (k0 * turn - k1 * radius * rise)
+                let from = (strip.left - axis_x).clamp(-radius.abs(), radius.abs());
+                let to = (strip.right - axis_x).clamp(-radius.abs(), radius.abs());
+                let run = to - from;
+                if run <= 0.0 {
+                    return 0.0;
+                }
+                // The circle's height over the line through the axis, and how it changes.
+                let over = |s: f64| det::sqrt(((radius - s) * (radius + s)).max(0.0));
+                let both = over(from) + over(to);
+                let rise = if both > 0.0 {
+                    -run * (from + to) / both
+                } else {
+                    0.0
+                };
+                // The angle round the axis, from the chord.
+                let chord = det::sqrt(run * run + rise * rise);
+                let turn = 2.0 * det::asin((chord / (2.0 * radius)).min(1.0));
+                let mean = 0.5 * (at_left + at_right);
+                let tilt = (at_right - at_left) / width;
+                stretch * (mean * turn - tilt * (rise + 0.5 * (from + to) * turn))
             }
         }
     }
@@ -440,21 +455,13 @@ mod tests {
         Vec3::new(x, y, z)
     }
 
-    fn ring(corners: &[Vec3]) -> Vec<[Vec3; 2]> {
-        corners
-            .iter()
-            .zip(corners.iter().cycle().skip(1))
-            .map(|(a, b)| [*a, *b])
-            .collect()
-    }
-
     /// A flat face of solid 0 with these corners, its normal out of the material.
     fn flat(normal: Vec3, corners: &[Vec3]) -> Patch {
         Patch {
             face: 0,
             solid: 0,
             shape: Shape::Plane { normal },
-            outline: ring(corners),
+            rings: vec![corners.to_vec()],
             error: 0.0,
         }
     }
@@ -479,16 +486,12 @@ mod tests {
             .collect()
     }
 
-    fn lines(points: &[Vec3]) -> impl Iterator<Item = [Vec3; 2]> + '_ {
-        points.windows(2).map(|w| [w[0], w[1]])
-    }
-
     fn cylinder(
         origin: Vec3,
         axis: Vec3,
         radius: f64,
         outward: f64,
-        outline: Vec<[Vec3; 2]>,
+        rings: Vec<Vec<Vec3>>,
     ) -> Patch {
         Patch {
             face: 0,
@@ -499,43 +502,47 @@ mod tests {
                 radius,
                 outward,
             },
-            outline,
+            rings,
             error: SAG,
         }
     }
 
-    /// A whole cylinder with square ends, its seam drawn twice at the angle `seam`.
+    /// A whole cylinder with square ends, its one loop running out and back along the seam
+    /// at the angle `seam`.
     fn whole_cylinder(axis: Vec3, radius: f64, length: f64, seam: f64) -> Patch {
         let e1 = v(1.0, 0.0, 0.0);
         let e2 = axis.cross(e1);
-        let far = axis * length;
-        let mut outline = Vec::new();
-        for centre in [v(0.0, 0.0, 0.0), far] {
-            outline.extend(lines(&arc(centre, radius, e1, e2, seam, seam + TAU)));
-        }
-        let start = (e1 * det::cos(seam) + e2 * det::sin(seam)) * radius;
-        outline.push([start, start + far]);
-        outline.push([start + far, start]);
-        cylinder(v(0.0, 0.0, 0.0), axis, radius, 1.0, outline)
+        // Round one end, along the seam, back round the other end and along the seam again.
+        let mut ring = arc(v(0.0, 0.0, 0.0), radius, e1, e2, seam, seam + TAU);
+        ring.extend(arc(axis * length, radius, e1, e2, seam + TAU, seam));
+        cylinder(v(0.0, 0.0, 0.0), axis, radius, 1.0, vec![ring])
+    }
+
+    fn sum(region: &Seen, blockers: &[&Seen], view: &View) -> Covered {
+        let stopped = || false;
+        let mut poll = Poll::new(&stopped, None);
+        covered(region, blockers, view, &tolerances(), &mut poll).unwrap()
+    }
+
+    fn seen(patch: &Patch, view: &View, side: f64) -> Seen {
+        Seen::new(patch, view, side).unwrap().unwrap()
     }
 
     /// Measures the side `side` of `region` under `patches`, choosing the blockers as a caller
     /// does: of its own solid what faces the other way, of other solids everything.
     fn under(region: &Patch, patches: &[Patch], view: &View, side: f64) -> Covered {
-        let region = Seen::new(region, view, side).unwrap().unwrap();
-        let seen: Vec<(f64, Seen)> = patches
+        let region = seen(region, view, side);
+        let others: Vec<(f64, Seen)> = patches
             .iter()
             .flat_map(|p| [1.0, -1.0].map(|s| Seen::new(p, view, s).unwrap().map(|seen| (s, seen))))
             .flatten()
             .collect();
-        let blockers: Vec<&Seen> = seen
+        let blockers: Vec<&Seen> = others
             .iter()
-            .filter(|(s, seen)| seen.solid != region.solid || *s != side)
-            .map(|(_, seen)| seen)
+            .filter(|(s, other)| other.solid != region.solid || *s != side)
+            .map(|(_, other)| other)
             .collect();
-        let stopped = || false;
-        let mut poll = Poll::new(&stopped, None);
-        covered(&region, &blockers, view, &tolerances(), &mut poll).unwrap()
+        sum(&region, &blockers, view)
     }
 
     fn upright() -> View {
@@ -628,11 +635,9 @@ mod tests {
         let along = v(0.0, 30.0, 0.0);
         let first = arc(v(0.0, 0.0, 0.0), 10.0, x, z, 0.0, PI);
         let second = arc(along, 10.0, x, z, PI, 0.0);
-        let mut outline: Vec<[Vec3; 2]> = lines(&first).chain(lines(&second)).collect();
-        outline.push([*first.last().unwrap(), second[0]]);
-        outline.push([*second.last().unwrap(), first[0]]);
+        let ring = [first, second].concat();
         let view = View::across(z, v(0.0, 1.0, 0.0)).unwrap();
-        let boss = cylinder(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 10.0, 1.0, outline);
+        let boss = cylinder(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 10.0, 1.0, vec![ring]);
         // Half of 2π × 10 × 30.
         near(under(&boss, &[], &view, 1.0).total, 942.478, 0.01);
 
@@ -645,7 +650,7 @@ mod tests {
                 radius: 10.0,
                 outward: -1.0,
             },
-            outline: boss.outline.clone(),
+            rings: boss.rings.clone(),
             ..boss
         };
         let top = Seen::new(&boss, &view, 1.0).unwrap().unwrap();
@@ -713,7 +718,7 @@ mod tests {
         near(got.unsure, 25.0, 1e-9);
         assert!(got.by.is_empty());
 
-        // The same box given by all twelve of its edges. A region that faces down meets it
+        // The same box given by all eight of its corners. A region that faces down meets it
         // only from above it, at its bottom.
         let at = |z: f64| {
             [
@@ -724,12 +729,9 @@ mod tests {
             ]
         };
         let (low, high) = (at(-7.0), at(-5.0));
-        let mut outline = ring(&low);
-        outline.extend(ring(&high));
-        outline.extend(low.iter().zip(high).map(|(a, b)| [*a, b]));
         let below = Patch {
             shape: Shape::Box,
-            outline,
+            rings: vec![low.to_vec(), high.to_vec()],
             ..rect(0.0, 0.0, 1.0, 0.0, 1.0, false)
         };
         let down = rect(0.0, 0.0, 10.0, 0.0, 10.0, false);
@@ -800,28 +802,20 @@ mod tests {
     }
 
     /// The half under its axis of a cylinder of radius 4 and length 30 along Y, the corners
-    /// of its end arcs lifted by `noise` and those of its straight edges lowered by it.
+    /// at the ends of its arcs lifted and lowered by `noise` in turn.
     fn lower_half(noise: f64) -> Patch {
         let (x, z) = (v(1.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
         let along = v(0.0, 30.0, 0.0);
         let mut first = arc(v(0.0, 0.0, 0.0), 4.0, x, z, PI, TAU);
         let mut second = arc(along, 4.0, x, z, TAU, PI);
-        let ends = [
-            first[0],
-            *first.last().unwrap(),
-            second[0],
-            *second.last().unwrap(),
-        ];
         let lift = v(0.0, 0.0, noise);
         for points in [&mut first, &mut second] {
             let last = points.len() - 1;
             points[0] += lift;
             points[last] -= lift;
         }
-        let mut outline: Vec<[Vec3; 2]> = lines(&first).chain(lines(&second)).collect();
-        outline.push([ends[1] + lift, ends[2] - lift]);
-        outline.push([ends[3] - lift, ends[0] + lift]);
-        cylinder(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 4.0, 1.0, outline)
+        let ring = [first, second].concat();
+        cylinder(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 4.0, 1.0, vec![ring])
     }
 
     fn floor_under_it() -> Patch {
@@ -869,16 +863,19 @@ mod tests {
     fn a_blocker_that_does_not_close_is_unsure_not_free() {
         let region = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
         // The edges of a 5 × 5 square, each left out in turn.
+        let view = square_on();
+        let region = seen(&region, &view, 1.0);
+        let without = |gone: usize| {
+            let mut lid = seen(&rect(5.0, 2.0, 7.0, 2.0, 7.0, false), &view, -1.0);
+            lid.edges.remove(gone);
+            sum(&region, &[&lid], &view)
+        };
         for gone in 0..4 {
-            let mut lid = rect(5.0, 2.0, 7.0, 2.0, 7.0, false);
-            lid.outline.remove(gone);
-            let got = under(&region, &[lid], &square_on(), 1.0);
+            let got = without(gone);
             near(got.blocked + got.unsure, 25.0, 1e-9);
         }
         // Without its edge along y = 2, which runs across the strips, nothing is certain.
-        let mut lid = rect(5.0, 2.0, 7.0, 2.0, 7.0, false);
-        lid.outline.remove(0);
-        let got = under(&region, &[lid], &square_on(), 1.0);
+        let got = without(0);
         near(got.blocked, 0.0, 0.0);
         near(got.unsure, 25.0, 1e-9);
         assert!(got.by.is_empty());
@@ -932,17 +929,17 @@ mod tests {
     }
 
     #[test]
-    fn a_sliver_along_the_turn_over_line_faces_neither_way() {
-        // 1e-4 radians to each side of the line: 4e-4 from it, within the outline's error.
+    fn a_sliver_across_the_turn_over_line_faces_both_ways() {
+        // 1e-4 radians to each side of the line: half of it faces up and half down.
         let (x, y, z) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
         let low = arc(v(0.0, 0.0, 0.0), 4.0, x, z, -1e-4, 1e-4);
         let high = arc(y * 30.0, 4.0, x, z, 1e-4, -1e-4);
-        let mut outline: Vec<[Vec3; 2]> = lines(&low).chain(lines(&high)).collect();
-        outline.push([*low.last().unwrap(), high[0]]);
-        outline.push([*high.last().unwrap(), low[0]]);
-        let sliver = cylinder(v(0.0, 0.0, 0.0), y, 4.0, 1.0, outline);
+        let ring = [low, high].concat();
+        let sliver = cylinder(v(0.0, 0.0, 0.0), y, 4.0, 1.0, vec![ring]);
+        let view = View::across(z, y).unwrap();
         for side in [1.0, -1.0] {
-            assert!(matches!(Seen::new(&sliver, &square_on(), side), Ok(None)));
+            // 4 × 1e-4 × 30.
+            near(under(&sliver, &[], &view, side).total, 0.012, 1e-9);
         }
     }
 
@@ -972,17 +969,20 @@ mod tests {
 
     #[test]
     fn a_region_that_does_not_close_is_told() {
-        let mut region = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
-        assert!(!under(&region, &[], &square_on(), 1.0).open);
-        region.outline.remove(0);
-        assert!(under(&region, &[], &square_on(), 1.0).open);
+        let view = square_on();
+        let mut region = seen(&rect(0.0, 0.0, 10.0, 0.0, 10.0, true), &view, 1.0);
+        assert!(!sum(&region, &[], &view).open);
+        region.edges.remove(0);
+        assert!(sum(&region, &[], &view).open);
     }
 
     #[test]
     fn a_turn_over_line_crossed_an_odd_number_of_times_is_unusable() {
-        // Without the arc at y = 0 each straight line of the turn-over is crossed once.
-        let mut half = lower_half(0.0);
-        half.outline.retain(|[a, b]| a.y + b.y > 0.0);
+        // A face with one end loop only: it goes once round the axis, and so crosses each
+        // straight line of the turn-over an odd number of times.
+        let (x, z) = (v(1.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
+        let end = arc(v(0.0, 30.0, 0.0), 4.0, x, z, 0.0, TAU);
+        let half = cylinder(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 4.0, 1.0, vec![end]);
         assert!(matches!(
             Seen::new(&half, &square_on(), -1.0),
             Err(Unusable)
@@ -994,7 +994,7 @@ mod tests {
         let good = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
         let corner = |value: f64| {
             let mut patch = good.clone();
-            patch.outline[1][0].z = value;
+            patch.rings[0][1].z = value;
             patch
         };
         let shaped = |shape: Shape| Patch {
@@ -1076,6 +1076,84 @@ mod tests {
                 overlap: f64::INFINITY,
                 ..tol
             }
+        ));
+    }
+
+    #[test]
+    fn a_trim_at_any_distance_from_the_turn_over_line_keeps_its_whole_shadow() {
+        let (x, z) = (v(1.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
+        let axis = v(0.0, 1.0, 0.0);
+        let across = View::across(z, axis).unwrap();
+        // The straight edges `depth` under the plane of the axis: on the line, and at the
+        // outline's error and a hair to each side of it.
+        for depth in [0.0, 0.000_999_9, 0.001, 0.001_000_1] {
+            let turn = det::asin(depth / 4.0);
+            for noise in [1e-12, 1e-9, 1e-6] {
+                for seed in 0..40u32 {
+                    let mut state = seed.wrapping_mul(2_654_435_761);
+                    let mut wobble = |p: Vec3| {
+                        let mut next = || {
+                            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                            (f64::from((state >> 16) % 5) - 2.0) / 2.0 * noise
+                        };
+                        p + v(next(), next(), next())
+                    };
+                    let low = arc(v(0.0, 0.0, 0.0), 4.0, x, z, PI + turn, TAU - turn);
+                    let high = arc(axis * 30.0, 4.0, x, z, TAU - turn, PI + turn);
+                    // The loop closes on its first corner again, a hair apart.
+                    let again = low[0];
+                    let ring: Vec<Vec3> = low
+                        .into_iter()
+                        .chain(high)
+                        .chain([again])
+                        .map(&mut wobble)
+                        .collect();
+                    let half = [cylinder(v(0.0, 0.0, 0.0), axis, 4.0, 1.0, vec![ring])];
+                    // 2 × √(4² − depth²) wide and 30 long: 240 less 7.5 × depth², under
+                    // 1e-5. Noise moves the loop's 76 mm by at most 1e-6.
+                    let want = 60.0 * det::sqrt(16.0 - depth * depth);
+                    for view in [square_on(), turned(FRAC_PI_2), turned(FRAC_PI_4)] {
+                        let got = under(&floor_under_it(), &half, &view, 1.0);
+                        near(got.blocked, want, TIPS + 80.0 * noise);
+                        near(got.unsure, 0.0, 0.0);
+                        assert!(!got.open);
+                    }
+                    // Its own area is 4 × (π − 2 asin(depth / 4)) × 30. So near the line, a
+                    // corner `noise` to the side moves it √(noise / 2) radians round, along
+                    // each of the two straight edges, 4 × 30 mm² to the radian.
+                    let got = under(&half[0], &[], &across, -1.0);
+                    let area = 120.0 * (PI - 2.0 * turn);
+                    near(got.total, area, 1e-4 + 240.0 * det::sqrt(noise / 2.0));
+                    assert!(!got.open);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_thin_band_beside_the_turn_over_line_is_measured() {
+        // From the plane of the axis to 0.0005 above it.
+        let (x, y, z) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+        let turn = det::asin(0.0005 / 4.0);
+        let low = arc(v(0.0, 0.0, 0.0), 4.0, x, z, 0.0, turn);
+        let high = arc(y * 30.0, 4.0, x, z, turn, 0.0);
+        let band = cylinder(v(0.0, 0.0, 0.0), y, 4.0, 1.0, vec![[low, high].concat()]);
+        let view = View::across(z, y).unwrap();
+        // 4 × asin(0.0005 / 4) × 30.
+        near(under(&band, &[], &view, 1.0).total, 0.015, 1e-9);
+        assert!(matches!(Seen::new(&band, &view, -1.0), Ok(None)));
+    }
+
+    #[test]
+    fn a_loop_of_two_corners_is_a_seam_and_of_one_is_unusable() {
+        let mut region = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        // Out and back, inside the face: it takes nothing away.
+        region.rings.push(vec![v(2.0, 2.0, 0.0), v(8.0, 7.0, 0.0)]);
+        near(under(&region, &[], &square_on(), 1.0).total, 100.0, 1e-9);
+        region.rings.push(vec![v(5.0, 5.0, 0.0)]);
+        assert!(matches!(
+            Seen::new(&region, &square_on(), 1.0),
+            Err(Unusable)
         ));
     }
 }

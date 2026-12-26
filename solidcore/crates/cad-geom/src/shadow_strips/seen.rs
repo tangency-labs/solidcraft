@@ -3,7 +3,7 @@
 
 use cad_values::Vec3;
 
-use super::{Patch, Shape, View};
+use super::{Patch, Shape, View, around};
 use crate::det;
 use crate::vec_geom::{EPS, Vec3Geom as _};
 
@@ -11,8 +11,8 @@ use crate::vec_geom::{EPS, Vec3Geom as _};
 pub(super) type Edge = [[f64; 2]; 2];
 
 /// A patch that can't be read: a number that is not finite, a direction, a radius or an
-/// outward side that is degenerate, or a line where a round face turns over that the outline
-/// crosses an odd number of times.
+/// outward side that is degenerate, a loop of fewer than two corners, or a line where a
+/// round face turns over that the outline crosses an odd number of times.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Unusable;
 
@@ -47,17 +47,22 @@ impl Seen {
     /// [`Unusable`] when the patch or the view can't be read. It may still cover others, so
     /// it must not be left out as if it faced neither way.
     pub(super) fn new(patch: &Patch, view: &View, side: f64) -> Result<Option<Seen>, Unusable> {
-        if !(patch.is_finite() && view.is_finite() && side.is_finite()) {
+        let short = patch.rings.iter().any(|ring| ring.len() < 2);
+        if short || !(patch.is_finite() && view.is_finite() && side.is_finite()) {
             return Err(Unusable);
         }
         let mut shape = patch.shape;
-        let outline = match &mut shape {
+        let edges_as_given = || {
+            let edges = patch.rings.iter().flat_map(|ring| around(ring));
+            edges.map(|(a, b)| [*a, *b]).collect()
+        };
+        let outline: Vec<[Vec3; 2]> = match &mut shape {
             Shape::Plane { normal } => {
                 *normal = normal.normalized().ok_or(Unusable)?;
                 if normal.dot(view.up) * side <= EPS {
                     return Ok(None);
                 }
-                patch.outline.clone()
+                edges_as_given()
             }
             Shape::Cylinder {
                 origin,
@@ -70,18 +75,17 @@ impl Seen {
                     return Err(Unusable);
                 }
                 let part = facing_part(
-                    &patch.outline,
+                    &patch.rings,
                     *origin,
                     *axis,
                     *radius,
                     *outward * side,
                     view.up,
-                    patch.error.max(EPS),
                 )?;
                 let Some(part) = part else { return Ok(None) };
                 part
             }
-            Shape::Box => patch.outline.clone(),
+            Shape::Box => edges_as_given(),
         };
         let see = |p: Vec3| [p.dot(view.x), p.dot(view.y)];
         let edges: Vec<Edge> = if matches!(shape, Shape::Box) {
@@ -167,47 +171,45 @@ impl Seen {
 
 /// The outline of the part of a cylindrical face whose normal out of the material has a share
 /// along `up`, of the sign `sign` gives it (`outward` times the side asked for). `None` where
-/// the axis runs along `up`, so that no part has. A point within `band` of the lines where the
-/// face turns over is on them.
+/// the axis runs along `up`, so that no part has.
 fn facing_part(
-    outline: &[[Vec3; 2]],
+    rings: &[Vec<Vec3>],
     origin: Vec3,
     axis: Vec3,
     radius: f64,
     sign: f64,
     up: Vec3,
-    band: f64,
 ) -> Result<Option<Vec<[Vec3; 2]>>, Unusable> {
     let Some(towards) = (up - axis * axis.dot(up)).normalized() else {
         return Ok(None);
     };
     let sideways = axis.cross(towards);
-    // Positive on the wanted half; zero along the two straight lines where it turns over. A
-    // point near them is taken as exactly on them: the bare sign there is rounding noise,
-    // and copies of one corner that disagreed would lose a crossing.
-    let wanted = |p: Vec3| {
-        let height = (p - origin).dot(towards) * sign;
-        if height.abs() <= band { 0.0 } else { height }
-    };
+    // Positive on the wanted half; zero along the two straight lines where it turns over.
+    let wanted = |p: Vec3| (p - origin).dot(towards) * sign;
 
     let mut part = Vec::new();
     // Where the outline crosses each turn-over line, by position along the axis.
     let mut left: Vec<(f64, Vec3)> = Vec::new();
     let mut right: Vec<(f64, Vec3)> = Vec::new();
-    for &[p, q] in outline {
-        let (at_p, at_q) = (wanted(p), wanted(q));
-        let (p_in, q_in) = (at_p > 0.0, at_q > 0.0);
-        if p_in && q_in {
-            part.push([p, q]);
-        } else if p_in != q_in {
-            let cut = p.lerp(q, at_p / (at_p - at_q));
-            // The straight piece cuts the corner: move the crossing out to the true radius,
-            // or the area near the turn-over line is lost.
-            let off = (cut - origin).dot(sideways);
-            let cut = cut + sideways * (radius.copysign(off) - off);
-            part.push(if p_in { [p, cut] } else { [cut, q] });
-            let line = if off > 0.0 { &mut left } else { &mut right };
-            line.push(((cut - origin).dot(axis), cut));
+    for ring in rings {
+        // Each corner is classed once, so the two edges that meet there cannot disagree.
+        // Near a turn-over line its class may be rounding noise. Either class gives nearly the
+        // same area, and the loop still crosses the lines in pairs.
+        let corners: Vec<(Vec3, f64)> = ring.iter().map(|&p| (p, wanted(p))).collect();
+        for (&(p, at_p), &(q, at_q)) in around(&corners) {
+            let (p_in, q_in) = (at_p > 0.0, at_q > 0.0);
+            if p_in && q_in {
+                part.push([p, q]);
+            } else if p_in != q_in {
+                let cut = p.lerp(q, at_p / (at_p - at_q));
+                // The straight piece cuts the corner: move the crossing out to the true
+                // radius, or the area near the turn-over line is lost.
+                let off = (cut - origin).dot(sideways);
+                let cut = cut + sideways * (radius.copysign(off) - off);
+                part.push(if p_in { [p, cut] } else { [cut, q] });
+                let line = if off > 0.0 { &mut left } else { &mut right };
+                line.push(((cut - origin).dot(axis), cut));
+            }
         }
     }
     // Along a turn-over line the face lies between each pair of crossings.
@@ -249,8 +251,5 @@ fn hull(mut points: Vec<[f64; 2]>) -> Vec<Edge> {
     if ring.len() < 3 {
         return Vec::new();
     }
-    ring.iter()
-        .zip(ring.iter().cycle().skip(1))
-        .map(|(a, b)| [*a, *b])
-        .collect()
+    around(&ring).map(|(a, b)| [*a, *b]).collect()
 }

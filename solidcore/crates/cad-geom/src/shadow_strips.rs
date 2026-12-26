@@ -101,11 +101,13 @@ pub struct Patch {
     pub solid: usize,
     /// The surface it lies on.
     pub shape: Shape,
-    /// Its edges as straight pieces, in any order. An edge the face uses twice (a seam) is
-    /// given twice. For [`Shape::Box`], any pieces whose ends include the corners of the box.
-    pub outline: Vec<[Vec3; 2]>,
-    /// How far the outline may lie from the true edge. A point this near a line where a
-    /// round face turns over, to face the other way, counts as on it.
+    /// Its outline as closed loops, each corner once, in order along the loop, the last
+    /// joining the first. The caller closes any small gap between two edges as it makes a
+    /// loop. A loop runs out and back along a seam, so it may have as few as two corners; a
+    /// loop of fewer makes the patch unusable. For [`Shape::Box`], any loops whose corners
+    /// include those of the box.
+    pub rings: Vec<Vec<Vec3>>,
+    /// How far the outline may lie from the true edge.
     pub error: f64,
 }
 
@@ -122,8 +124,13 @@ impl Patch {
             } => finite(origin) && finite(axis) && radius.is_finite() && outward.is_finite(),
             Shape::Box => true,
         };
-        shape && self.error.is_finite() && self.outline.iter().flatten().all(|p| finite(*p))
+        shape && self.error.is_finite() && self.rings.iter().flatten().all(|p| finite(*p))
     }
+}
+
+/// The edges of a closed loop: each corner with the next, the last with the first.
+fn around<T>(ring: &[T]) -> impl Iterator<Item = (&T, &T)> {
+    ring.iter().zip(ring.iter().cycle().skip(1))
 }
 
 fn finite(v: Vec3) -> bool {
