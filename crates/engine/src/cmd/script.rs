@@ -466,6 +466,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
         if let Some(names) = names
             && names.iter().any(|n| !n.is_empty())
         {
+            f.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&st, &f.kind, &names);
             f.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &st, &f.kind, &names, f.component);
             f.face_names = names;
         }
@@ -659,7 +660,7 @@ script_fields! {
     ],
     other: [
         // File, load, naming and allocation state.
-        load_warnings, faces_renumbered, pieces_named_before, pieces_never_asked, kept_faces, joins_saved_as_one, body_name_log,
+        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, kept_faces, joins_saved_as_one, body_name_log,
         newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.

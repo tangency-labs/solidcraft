@@ -5188,6 +5188,172 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A STEP file of 10 mm cubes, each a solid of this name whose shell has no top face, side by
+    /// side along X.
+    fn cubes_without_tops(names: &[&str]) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let mut add = |entity: String| {
+            lines.push(format!("#{}={entity};\n", lines.len() + 1));
+            format!("#{}", lines.len())
+        };
+        let solids: Vec<String> = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| {
+                let x = 20.0 * n as f64;
+                let corners: Vec<[f64; 3]> =
+                    [0.0, 10.0].iter().flat_map(|z| [[x, 0.0, *z], [x + 10.0, 0.0, *z], [x + 10.0, 10.0, *z], [x, 10.0, *z]]).collect();
+                let point = |p: [f64; 3]| format!("CARTESIAN_POINT('',({:.1},{:.1},{:.1}))", p[0], p[1], p[2]);
+                let direction = |d: [f64; 3]| format!("DIRECTION('',({:.1},{:.1},{:.1}))", d[0], d[1], d[2]);
+                let points: Vec<String> = corners.iter().map(|p| add(point(*p))).collect();
+                let vertices: Vec<String> = points.iter().map(|p| add(format!("VERTEX_POINT('',{p})"))).collect();
+                let mut edges: std::collections::BTreeMap<(usize, usize), String> = Default::default();
+                // Corners counter-clockwise about the outward normal, and that normal: the top is left out.
+                let faces: [([usize; 4], [f64; 3]); 5] = [
+                    ([0, 3, 2, 1], [0.0, 0.0, -1.0]),
+                    ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+                    ([1, 2, 6, 5], [1.0, 0.0, 0.0]),
+                    ([2, 3, 7, 6], [0.0, 1.0, 0.0]),
+                    ([3, 0, 4, 7], [-1.0, 0.0, 0.0]),
+                ];
+                let mut shell = Vec::new();
+                for (at, normal) in faces {
+                    let mut uses = Vec::new();
+                    for k in 0..4 {
+                        let (from, to) = (at[k], at[(k + 1) % 4]);
+                        let (a, b) = (from.min(to), from.max(to));
+                        let edge = edges.entry((a, b)).or_insert_with(|| {
+                            let along = add(direction(std::array::from_fn(|i| (corners[b][i] - corners[a][i]) / 10.0)));
+                            let vector = add(format!("VECTOR('',{along},1.)"));
+                            let line = add(format!("LINE('',{},{vector})", points[a]));
+                            add(format!("EDGE_CURVE('',{},{},{line},.T.)", vertices[a], vertices[b]))
+                        });
+                        uses.push(add(format!("ORIENTED_EDGE('',*,*,{edge},{})", if from < to { ".T." } else { ".F." })));
+                    }
+                    let edge_loop = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+                    let bound = add(format!("FACE_OUTER_BOUND('',{edge_loop},.T.)"));
+                    let axis = add(direction(normal));
+                    let frame = add(format!("AXIS2_PLACEMENT_3D('',{},{axis},$)", points[at[0]]));
+                    let plane = add(format!("PLANE('',{frame})"));
+                    shell.push(add(format!("ADVANCED_FACE('',({bound}),{plane},.T.)")));
+                }
+                let shell = add(format!("CLOSED_SHELL('',({}))", shell.join(",")));
+                add(format!("MANIFOLD_SOLID_BREP('{name}',{shell})"))
+            })
+            .collect();
+        let mm = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+        let radian = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+        let accuracy = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),{mm},'','')"));
+        let context = add(format!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(({accuracy}))GLOBAL_UNIT_ASSIGNED_CONTEXT(({mm},{radian}))REPRESENTATION_CONTEXT('',''))"
+        ));
+        add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('Cubes',({}),{context})", solids.join(",")));
+        format!(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t','',(''),(''),'','hand','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
+            lines.concat()
+        )
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #36200: the Import step says which parts came in as surfaces until Repair Part closes them,
+    /// each on its own: from the design as it is, so undoing, suppressing or rolling back the
+    /// repair brings the warning back, and a design opened again says the same.
+    #[test]
+    fn an_imports_warning_leaves_out_the_parts_repaired_since() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-36200-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubes.step");
+        std::fs::write(&path, cubes_without_tops(&["Left", "Right"])).unwrap();
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        assert_eq!(r["created_bodies"], json!(["Left", "Right"]), "{r}");
+        let id = r["feature"].as_u64().unwrap();
+        // The parts the Import step's warning, its report and the Browser's marks name.
+        let named = |s: &mut Session| {
+            let seen = run(s, "document.inspect", json!({"timeline": "summary", "bodies": "names"}));
+            let row = seen["timeline"].as_array().unwrap().iter().find(|row| row["id"] == id).unwrap().clone();
+            let warning = row["warning"].as_str().unwrap_or_default().to_string();
+            let report = s.model.result(id).and_then(|r| r.import_report.clone());
+            let issues = report.map(|r| r.issues.iter().map(|i| i.detail.clone()).collect::<Vec<_>>()).unwrap_or_default();
+            assert_eq!(warning, issues.join("; "), "the warning and the report say the same");
+            ["Left", "Right"].into_iter().filter(|part| warning.contains(&format!("'{part}': imported as surfaces"))).collect::<Vec<_>>()
+        };
+        let reopen = |s: &Session| {
+            let saved = s.model.saved(&s.doc).unwrap();
+            let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+            let (doc, cache) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+            let model = solidcraft_doc::Model::adopt(&doc, &cache.expect("saved model cache")).unwrap();
+            Session::with_model(std::sync::Arc::new(doc), s.visibility.clone(), model)
+        };
+        assert_eq!(named(&mut s), ["Left", "Right"]);
+
+        // One of the two closed: the other still needs it.
+        let repaired = run(&mut s, "body.repair", json!({"body": "Left", "patch_holes": true}));
+        assert_eq!((&repaired["repair"]["closed"], &repaired["warning"]), (&json!(true), &Value::Null), "{repaired}");
+        assert!((repaired["repair"]["volume"].as_f64().unwrap() - 1000.0).abs() < 1e-6, "{repaired}");
+        assert_eq!(named(&mut s), ["Right"]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(named(&mut s), ["Left", "Right"], "undone");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(named(&mut s), ["Right"], "done again");
+
+        // Opened again with its saved model and without: the same, and suppressing the repair
+        // there brings back what the file said.
+        let mut opened = reopen(&s);
+        assert_eq!(named(&mut opened), ["Right"], "opened with its saved model");
+        assert_eq!(opened.model.last_recomputed, 0, "nothing was evaluated again");
+        run(&mut opened, "timeline.suppress", json!({"feature": repaired["feature"], "suppressed": true}));
+        assert_eq!(named(&mut opened), ["Left", "Right"], "the repair suppressed");
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(named(&mut cold), ["Right"], "opened without a saved model");
+
+        // Both closed: no warning is left, until the marker is put before the repairs.
+        run(&mut s, "body.repair", json!({"body": "Right", "patch_holes": true}));
+        assert_eq!(named(&mut s), Vec::<&str>::new());
+        assert!(s.model.result(id).is_some_and(|r| r.warning.is_none() && r.import_report.is_none()));
+        assert_eq!(named(&mut reopen(&s)), Vec::<&str>::new(), "opened again");
+        run(&mut s, "timeline.roll_to", json!({"position": 1}));
+        assert_eq!(named(&mut s), ["Left", "Right"], "rolled back before the repairs");
+        run(&mut s, "timeline.roll_to", json!({"position": 3}));
+        assert_eq!(named(&mut s), Vec::<&str>::new(), "rolled forward");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #36200: SMLib's check of the parts can end after one was repaired. What it finds of that part
+    /// as it was read is not said any more; what it finds of the others is.
+    #[test]
+    fn an_import_check_that_ends_after_a_repair_names_only_the_other_parts() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-36200-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubes.step");
+        std::fs::write(&path, cubes_without_tops(&["Left", "Right"])).unwrap();
+        let mut s = Session::default();
+        let id = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}))["feature"].as_u64().unwrap();
+        let read = s.model.result(id).and_then(|r| r.import_report.clone()).unwrap().issues.clone();
+        assert_eq!(read.len(), 2, "{read:?}");
+        let end = s.model.running_import_check_for_tests(id);
+        run(&mut s, "body.repair", json!({"body": "Left", "patch_holes": true}));
+        assert!(s.model.checking_imports(), "the check still runs");
+        end(read
+            .iter()
+            .map(|i| solidcraft_kernel::ImportIssue {
+                kind: solidcraft_kernel::IssueKind::NeedsRepair,
+                detail: i.detail.replace("imported as surfaces", "needs repair"),
+                ..i.clone()
+            })
+            .collect());
+        s.settle_import_checks();
+        assert!(!s.model.checking_imports());
+        let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warning.contains("'Right': imported as surfaces") && warning.contains("'Right': needs repair"), "{warning}");
+        assert!(!warning.contains("'Left'"), "{warning}");
+        run(&mut s, "edit.undo", json!({}));
+        let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warning.contains("'Left': imported as surfaces") && warning.contains("'Left': needs repair"), "{warning}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn body_repair_partial_keeps_warning_and_needs_repair_until_resolved() {
         let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
@@ -5255,6 +5421,12 @@ mod tests {
         let reopened_row = reopened_inspect["timeline"].as_array().unwrap().iter().find(|row| row["id"] == repair1_id).unwrap();
         assert_eq!(reopened_row["warning"], json!(partial_warning));
 
+        // The part still fails its check, so the import still says that it needs repair, here and
+        // as opened again.
+        let import_warning = |s: &Session| s.model.result(import_id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(import_warning(&s).contains("needs repair"), "{}", import_warning(&s));
+        assert!(import_warning(&reopened).contains("needs repair"), "{}", import_warning(&reopened));
+
         // Full repair: 0.2 mm covers the remaining 8e-3 mm gap to 0 failures and clears both.
         let full = run(&mut s, "body.repair", json!({"body": "Bloco", "gap": "0.2 mm"}));
         assert!(full["repair"]["gap_repaired"].as_str().is_some_and(|m| m.contains("fails 0 tests")), "{full}");
@@ -5266,6 +5438,7 @@ mod tests {
         let repair2_id = full["feature"].as_u64().unwrap();
         let repair2_row = full_inspect["timeline"].as_array().unwrap().iter().find(|row| row["id"] == repair2_id).unwrap();
         assert!(repair2_row["warning"].is_null(), "{repair2_row}");
+        assert!(!import_warning(&s).contains("needs repair"), "{}", import_warning(&s));
 
         let joined =
             s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [18, 28, 8], "operation": "join", "targets": ["Bloco"]}));
@@ -5384,6 +5557,134 @@ mod tests {
             assert!(s.execute("body.repair", &p).is_err(), "{p}");
             assert_eq!(s.doc.features.len(), n, "{p}");
         }
+    }
+
+    /// A bowl as STEP: the paraboloid z = (x² + y²)/40 up to a flat lid at z = 10 (a disc of radius
+    /// 20), with a hole in the paraboloid whose six sides stand over a regular hexagon 10 from the axis
+    /// to its corners. Each side is a quadratic B-spline on the paraboloid with a knot at its
+    /// middle, on `[0.1, 0.7]` and `[1.1, 3.7]` in turn.
+    #[cfg(feature = "solidcore")]
+    fn bowl_with_a_six_sided_hole_step() -> String {
+        use cad_geom::det::DetMath;
+        struct Out(String, usize);
+        impl Out {
+            fn add(&mut self, entity: String) -> usize {
+                self.1 += 1;
+                self.0 += &format!("#{}={entity};\n", self.1);
+                self.1
+            }
+            fn point(&mut self, [x, y, z]: [f64; 3]) -> usize {
+                self.add(format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))"))
+            }
+            fn vertex(&mut self, p: [f64; 3]) -> usize {
+                let p = self.point(p);
+                self.add(format!("VERTEX_POINT('',#{p})"))
+            }
+            fn edges(&mut self, edges: &[usize], forward: bool) -> usize {
+                let way = if forward { ".T." } else { ".F." };
+                let uses: Vec<String> = edges.iter().map(|e| format!("#{}", self.add(format!("ORIENTED_EDGE('',*,*,#{e},{way})")))).collect();
+                self.add(format!("EDGE_LOOP('',({}))", uses.join(",")))
+            }
+        }
+        let mut out = Out(String::new(), 0);
+        let hexagon: Vec<[f64; 2]> = (0..6)
+            .map(|k| {
+                let a = 0.3 + k as f64 * std::f64::consts::TAU / 6.0;
+                [10.0 * a.det_cos(), 10.0 * a.det_sin()]
+            })
+            .collect();
+        let corners: Vec<usize> = hexagon.iter().map(|[x, y]| out.vertex([*x, *y, (x * x + y * y) / 40.0])).collect();
+        let sides: Vec<usize> = (0..6)
+            .map(|k| {
+                // Over the straight side L(s) the height is quadratic: its control points are its
+                // polar form's values L(s)·L(t)/40 at successive knots s, t.
+                let on = |s: f64| [0, 1].map(|i| hexagon[k][i] + (hexagon[(k + 1) % 6][i] - hexagon[k][i]) * s);
+                let points: Vec<String> = [(0.0, 0.0), (0.0, 0.5), (0.5, 1.0), (1.0, 1.0)]
+                    .into_iter()
+                    .map(|(s, t)| {
+                        let ([x, y], [a, b], [c, d]) = (on(0.5 * (s + t)), on(s), on(t));
+                        format!("#{}", out.point([x, y, (a * c + b * d) / 40.0]))
+                    })
+                    .collect();
+                let knots = if k % 2 == 0 { "0.1,0.4,0.7" } else { "1.1,2.4,3.7" };
+                let curve =
+                    out.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,({}),.UNSPECIFIED.,.F.,.F.,(3,1,3),({knots}),.UNSPECIFIED.)", points.join(",")));
+                out.add(format!("EDGE_CURVE('',#{},#{},#{curve},.T.)", corners[k], corners[(k + 1) % 6]))
+            })
+            .collect();
+        // The lid: its plane and its circle about the same axes.
+        let (centre, start) = (out.point([0.0, 0.0, 10.0]), out.vertex([20.0, 0.0, 10.0]));
+        let (up, x) = (out.add("DIRECTION('',(0.,0.,1.))".into()), out.add("DIRECTION('',(1.,0.,0.))".into()));
+        let axes = out.add(format!("AXIS2_PLACEMENT_3D('',#{centre},#{up},#{x})"));
+        let plane = out.add(format!("PLANE('',#{axes})"));
+        let circle = out.add(format!("CIRCLE('',#{axes},20.)"));
+        let rim = out.add(format!("EDGE_CURVE('',#{start},#{start},#{circle},.T.)"));
+        let around = out.edges(&[rim], true);
+        let bound = out.add(format!("FACE_OUTER_BOUND('',#{around},.T.)"));
+        let lid = out.add(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"));
+        // The paraboloid over the square of half-width 24: x² there has the control values 576, −576,
+        // 576. Its u × v normal is up, into the bowl, so the face runs against it, with the
+        // lid's rim backwards and the hole (seen from below) forwards.
+        let (at, square) = ([-24.0, 0.0, 24.0], [576.0, -576.0, 576.0]);
+        let net: Vec<String> = (0..3)
+            .map(|i| {
+                let row: Vec<String> = (0..3).map(|j| format!("#{}", out.point([at[i], at[j], (square[i] + square[j]) / 40.0]))).collect();
+                format!("({})", row.join(","))
+            })
+            .collect();
+        let paraboloid = out.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            net.join(",")
+        ));
+        let (outside, hole) = (out.edges(&[rim], false), out.edges(&sides, true));
+        let (outside, hole) = (out.add(format!("FACE_OUTER_BOUND('',#{outside},.T.)")), out.add(format!("FACE_BOUND('',#{hole},.T.)")));
+        let bowl = out.add(format!("ADVANCED_FACE('',(#{outside},#{hole}),#{paraboloid},.F.)"));
+        let shell = out.add(format!("OPEN_SHELL('',(#{bowl},#{lid}))"));
+        let model = out.add(format!("SHELL_BASED_SURFACE_MODEL('Bowl',(#{shell}))"));
+        let mm = out.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+        let radian = out.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+        let steradian = out.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())".into());
+        let accuracy = out.add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#{mm},'distance_accuracy_value','')"));
+        let context = out.add(format!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{accuracy}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{radian},#{steradian}))REPRESENTATION_CONTEXT('',''))"
+        ));
+        out.add(format!("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#{model}),#{context})"));
+        format!(
+            "ISO-10303-21;\nHEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('bowl','',(''),(''),'','','');FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
+            out.0
+        )
+    }
+
+    /// Repair closes a six-sided hole whose edges are splines with a knot at their middle, on
+    /// intervals that halve to a rounding error beside it: refused before as "the knot spaces are
+    /// invalid or incompatible". A paraboloid of radius R filled to the height h holds πR²h/2, here
+    /// 2000π mm³. A lid across the hole that ignored the bowl's slope would lose what is between
+    /// it and the paraboloid: at the hole's lowest rim, z = 75/40 (the middles of its sides), the
+    /// circle inside the hexagon (radius² 75) alone holds π·75·1.875/2 ≈ 221 mm³ below that
+    /// level. The patch is tangent to the bowl all round, so it follows the paraboloid across: it
+    /// is asked to be within a quarter of that.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn repair_part_patches_a_six_sided_hole_of_spline_edges() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-six-sided-hole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bowl.step");
+        std::fs::write(&path, bowl_with_a_six_sided_hole_step()).unwrap();
+        let mut s = Session::default();
+        let imported = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_dir_all(&dir);
+        let name = imported["created_bodies"][0].as_str().unwrap_or_else(|| panic!("{imported}")).to_string();
+        assert!(s.model.state().body(&name).is_some_and(|b| b.body.is_surface()));
+        let v = run(&mut s, "body.repair", json!({"body": name, "patch_holes": true}));
+        let done = &v["repair"];
+        assert_eq!(done["holes"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(done["holes"][0]["patched"], json!(true), "{v}");
+        assert_eq!(done["holes"][0]["continuity"], json!("g1"), "{v}");
+        // The bowl and its lid, and a patch to each corner of the hole.
+        assert_eq!(done["faces"], json!([2, 8]), "{v}");
+        assert_eq!((done["closed"].clone(), done["modelling"].clone()), (json!(true), json!(true)), "{v}");
+        let (volume, whole) = (done["volume"].as_f64().unwrap(), 2000.0 * std::f64::consts::PI);
+        assert!((volume - whole).abs() < 55.0, "{volume} against {whole}");
     }
 
     #[test]

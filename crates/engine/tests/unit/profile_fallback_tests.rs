@@ -4,6 +4,7 @@
 //! trimmed into the outline. The feature falls back to the best match and warns; it no longer
 //! fails and takes its body (and everything after it) with it.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
@@ -809,4 +810,172 @@ fn whole_boundaries_extrude_follows_sketch_trim_with_warning() {
     assert!(warning.contains("shares 4 of its 4 curves"), "expected fallback warning: {warning}");
     // (100*60 - 0.5*30*30) * 10 = 55_500 mm^3
     assert!((volume(&s) - 55_500.0).abs() < 1.0, "trimmed volume: {}", volume(&s));
+}
+
+/// The area of the hole of [`plate`] (radius 4) on the plate's side of its right edge, when the
+/// hole's centre is `h` inside that edge (negative: outside it).
+fn hole_area_inside(h: f64) -> f64 {
+    let r: f64 = 4.0;
+    let h = h.clamp(-r, r);
+    std::f64::consts::PI * r * r - (r * r * (h / r).det_acos() - h * (r * r - h * h).sqrt())
+}
+
+/// Places the centre of the circle `c1` at (`X`, 10), `X` = 30 mm as it was picked.
+fn dimension_hole(s: &mut Session) {
+    run(s, "parameters.change", json!({"name": "X", "expression": "30 mm"}));
+    let from_origin = |axis: &str, value: &str| json!({"entities": ["origin", "c1.center"], "type": axis, "value": value});
+    edit(s, &[("sketch.dimension", from_origin("distance_x", "X")), ("sketch.dimension", from_origin("distance_y", "10 mm"))]);
+}
+
+fn move_hole(s: &mut Session, x: f64) {
+    run(s, "parameters.change", json!({"name": "X", "expression": format!("{x} mm")}));
+}
+
+fn reopen(s: &Session) -> Session {
+    crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// A hole of the picked region that a parameter moves over the outline's edge stays out, as a
+/// notch (#40937): the region is not the whole plate.
+#[test]
+fn a_hole_moved_over_the_edge_stays_out_as_a_notch() {
+    let mut s = plate();
+    dimension_hole(&mut s);
+    let saved = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap().to_string();
+    assert!(saved.contains(r#""holes":[[["c1"]]]"#), "{saved}");
+    // The centre over the edge, on it, outside it, the whole hole outside, and back.
+    for x in [38.0, 40.0, 42.0, 50.0, 30.0] {
+        move_hole(&mut s, x);
+        let expected = (800.0 - hole_area_inside(40.0 - x)) * 10.0;
+        for session in [&s, &reopen(&s)] {
+            if x == 50.0 || x == 30.0 {
+                assert_eq!(result(session, "E1"), (None, None), "X = {x}");
+                assert!((volume(session) - expected).abs() < 0.5, "X = {x}: {} (expected {expected})", volume(session));
+            } else {
+                let says = "using the 1 pieces inside it (islands inside it stay holes); the hole of `c1` stays out";
+                assert_survives(session, "E1", expected, says);
+            }
+        }
+    }
+}
+
+/// Of two holes, the one that crosses the edge stays out and the other stays a hole.
+#[test]
+fn a_hole_over_the_edge_leaves_the_other_hole_alone() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 10], "radius": 4}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"point": [20, 10]}], "name": "E1"}));
+    dimension_hole(&mut s);
+    move_hole(&mut s, 38.0);
+    let expected = (800.0 - hole_area_inside(2.0) - std::f64::consts::PI * 9.0) * 10.0;
+    assert_survives(&s, "E1", expected, "using the 1 pieces inside it (islands inside it stay holes); the hole of `c1` stays out");
+}
+
+/// A line drawn across the plate after the hole moved over the edge: both halves are taken, and
+/// the hole still stays out.
+#[test]
+fn a_line_across_a_notched_plate_keeps_both_pieces_and_the_notch() {
+    let mut s = plate();
+    dimension_hole(&mut s);
+    move_hole(&mut s, 38.0);
+    edit(&mut s, &[("sketch.line", json!({"points": [[20, 0], [20, 20]]}))]);
+    let expected = (800.0 - hole_area_inside(2.0)) * 10.0;
+    assert_survives(&s, "E1", expected, "using the 2 pieces inside it (islands inside it stay holes); the hole of `c1` stays out");
+}
+
+/// A design saved without the picked holes builds as it did: the pieces inside the outline, the
+/// hole's among them.
+#[test]
+fn a_pick_saved_without_its_holes_builds_as_before() {
+    let mut s = plate();
+    dimension_hole(&mut s);
+    move_hole(&mut s, 38.0);
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = file["features"].as_array_mut().unwrap();
+    let removed = features.iter_mut().filter_map(|f| f.get_mut("profiles")?.as_object_mut()?.remove("holes")).count();
+    assert_eq!(removed, 1);
+    let old = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    assert_survives(&old, "E1", 8000.0, "using the 2 pieces inside it (islands inside it stay holes)");
+    assert!(!result(&old, "E1").1.unwrap().contains("stays out"));
+}
+
+/// [`plate`]'s pick after its hole moved over the edge, with `change` made to its `holes` as saved.
+fn with_saved_holes(s: &Session, change: impl FnOnce(&mut Value)) -> Session {
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = file["features"].as_array_mut().unwrap();
+    change(features.iter_mut().find_map(|f| f.get_mut("profiles")?.get_mut("holes")).unwrap());
+    crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap())
+}
+
+/// A release before the picked holes keeps their list as it was when the pick is made again, so
+/// it may have fewer entries than the pick has loops: the design opens and builds without it.
+#[test]
+fn a_hole_list_that_does_not_count_the_loops_is_left_unused() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 10], "radius": 4}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 30], "p1": [10, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let picks = json!([{"point": [10, 10]}, {"point": [5, 35]}]);
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": picks, "name": "E1"}));
+    dimension_hole(&mut s);
+    move_hole(&mut s, 38.0);
+    let expected = 9000.0 - hole_area_inside(2.0) * 10.0;
+    assert!((volume(&s) - expected).abs() < 0.5, "{} (expected {expected})", volume(&s));
+    let old = with_saved_holes(&s, |holes| {
+        assert_eq!(holes.as_array().unwrap().len(), 2);
+        holes.as_array_mut().unwrap().truncate(1);
+    });
+    let (error, warning) = result(&old, "E1");
+    assert_eq!(error, None);
+    assert!(!warning.unwrap_or_default().contains("stays out"));
+    assert!((volume(&old) - 9000.0).abs() < 0.5, "{}", volume(&old));
+}
+
+/// A saved hole with a curve of the loop's own outline (`l2`) is from a list for other loops.
+#[test]
+fn a_saved_hole_on_the_loops_own_outline_is_left_unused() {
+    let mut s = plate();
+    dimension_hole(&mut s);
+    move_hole(&mut s, 38.0);
+    let stale = with_saved_holes(&s, |holes| *holes = json!([[["c1", "l2"]]]));
+    assert_survives(&stale, "E1", 8000.0, "using the 2 pieces inside it (islands inside it stay holes)");
+    assert!(!result(&stale, "E1").1.unwrap().contains("stays out"));
+}
+
+/// A hole made of two circles that overlap bounds three regions when picked, each with both
+/// circles around it: all of them stay out when the two move over the edge together, and both
+/// circles do when only one moves there and they no longer overlap.
+#[test]
+fn a_hole_of_two_overlapping_circles_stays_out_over_the_edge() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.change", json!({"name": "X", "expression": "30 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "X2", "expression": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 7], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 13], "radius": 5}));
+    for (circle, x, y) in [("c1.center", "X", "7 mm"), ("c2.center", "X2", "13 mm")] {
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", circle], "type": "distance_x", "value": x}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", circle], "type": "distance_y", "value": y}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"point": [10, 10]}], "name": "E1"}));
+    let saved = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap().to_string();
+    assert!(saved.contains(r#""holes":[[["c1","c2"]]]"#), "{saved}");
+    move_hole(&mut s, 40.0);
+    // The first circle alone on the edge: its half disc and the whole second disc are out.
+    let apart = 800.0 - 37.5 * std::f64::consts::PI;
+    let says = "using the 1 pieces inside it (islands inside it stay holes); the hole of `c1`, `c2` stays out";
+    assert_survives(&s, "E1", apart * 10.0, says);
+    run(&mut s, "parameters.change", json!({"name": "X2", "expression": "40 mm"}));
+    // Both centres on the edge: half of both discs less their lens is on the plate. Two radius 5
+    // discs 6 apart share 50 acos(0.6) - 24.
+    let half = 25.0 * std::f64::consts::PI - (50.0 * 0.6f64.det_acos() - 24.0) / 2.0;
+    assert_survives(&s, "E1", (800.0 - half) * 10.0, says);
 }

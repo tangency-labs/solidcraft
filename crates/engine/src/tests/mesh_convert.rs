@@ -3605,6 +3605,68 @@ fn two_equally_long_cones_are_right_or_the_conversion_says_so() {
     }
 }
 
+/// #39761: stacks of cones whose facets are on other faces too, within the tolerance.
+///
+/// Four circles, 12 round: the first three are on one ball, so its two rows came back as a ball, 6.3 % over the cones'
+/// 1450.20 mm³, with no message. Nothing in the mesh tells the two apart, so the conversion says that it may be cones.
+///
+/// In the other two, one row of facets came back as several cones side by side, each bulging its own way: 0.5 % under
+/// 460.04 and 7177.70 mm³, with no message. The flat end says which axis the rows are round, so each is one cone.
+/// Every volume is what is between the circles listed (`frusta`).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_stack_of_cones_comes_back_as_its_cones_or_the_conversion_says_so() {
+    let on_a_ball = [(0.0, 9.7068), (2.7637, 8.6985), (6.9693, 4.3544), (11.4652, 1.5)];
+    let exact = frusta(&on_a_ball);
+    assert!((exact - 1450.20).abs() < 0.01, "{exact}");
+    for from_a_corner in [false, true] {
+        for (got, faces, notes) in converted_and_told(&on_a_ball, 12, Some("0.05 mm"), from_a_corner) {
+            let told = notes.iter().any(|n| n.contains("could also be two bands of cylinders or cones"));
+            assert!(told || (got / exact - 1.0).abs() < 0.003, "{got} against {exact}, {faces:?}, {notes:?}");
+            assert!((got / exact - 1.0).abs() < 0.07, "{got} against {exact}, {faces:?}");
+        }
+    }
+    let three = [(0.0, 4.7586), (4.5257, 3.3832), (11.664, 2.9059)];
+    let five = [(-17.9539, 16.621), (-13.2326, 12.7788), (-8.5082, 11.0763), (-3.2412, 7.193), (0.0, 5.8992)];
+    for (rings, n, volume) in [(&three[..], 72, 460.04), (&five[..], 48, 7177.70)] {
+        let exact = frusta(rings);
+        assert!((exact - volume).abs() < 0.01, "{exact}");
+        for from_a_corner in [false, true] {
+            for (got, faces, notes) in converted_and_told(rings, n, Some("0.05 mm"), from_a_corner) {
+                assert!((got / exact - 1.0).abs() < 1e-5, "{got} against {exact}, {faces:?}");
+                assert_eq!(
+                    (faces.get("cone"), faces.get("plane"), faces.values().sum::<usize>()),
+                    (Some(&(rings.len() - 1)), Some(&2), rings.len() + 1),
+                    "{faces:?}"
+                );
+                assert!(notes.is_empty(), "{notes:?}");
+            }
+        }
+    }
+}
+
+/// `reconstruct-five-circles-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the five circles
+/// above, upside down, converted with Reconstruct at 0.05 mm. 0.73.0 left one row as 44 facets: 174 faces. Opened, it is
+/// shown as saved and said to come out differently; undo shows the rebuild, the four cones and two flat ends, with the
+/// 7177.70 mm³ between the circles.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_stack_of_cones_0_73_0_saved_with_a_row_in_facets_says_so_when_opened() {
+    let exact = frusta(&[(-17.9539, 16.621), (-13.2326, 12.7788), (-8.5082, 11.0763), (-3.2412, 7.193), (0.0, 5.8992)]);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-five-circles-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let faces = |s: &Session| s.model.state().bodies.iter().map(|b| b.body.face_count()).collect::<Vec<_>>();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(faces(&s), [174], "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("five10") && said.contains("came out differently"), "{said}");
+    assert_eq!(faces(&s), [174], "kept");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(faces(&s), [6], "rebuilt");
+    let got = volume(&mut s);
+    assert!((got / exact - 1.0).abs() < 1e-5, "rebuilt: {got} against {exact}");
+}
+
 /// #39152: a long, slightly sloping wall and one row of the round beside it have three circles, and any two circles
 /// round one axis are on a sphere: the wall came back as a ball, bulging up to 10 mm out between its two circles, with
 /// no message.
