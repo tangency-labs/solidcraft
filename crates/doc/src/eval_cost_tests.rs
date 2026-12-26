@@ -15414,6 +15414,111 @@ fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
     edit_and_undo(&mut model, &doc, "a transfer of the edited body", 2, longer("18"));
 }
 
+/// #41612: a Body Transfer that leaves a body where it stands changes only whose it is. Taken from
+/// a saved model, it was noted as changing nothing, and the first edit after opening gave the body
+/// back to the component it came from. Opened, a design is edited as in the session, and the
+/// transfers of bodies the edit leaves alone are not built again there either.
+#[test]
+fn a_body_transfer_taken_from_a_saved_model_still_gives_its_body_away() {
+    let mut doc = Document::new("transfers after opening");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let next = doc.add_component(Some("Next"), 0).unwrap();
+    for (i, name) in ["Edited", "Kept", "Passed on", "Turned"].into_iter().enumerate() {
+        block(&mut doc, name, Vec3::new(30.0 * i as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    let turn = rigid(Vec3::new(12.0, -4.0, 3.0), Vec3::ZERO, Vec3::Z, 0.2);
+    for (name, from, to, transform) in [
+        ("Kept", 0, part, crate::IDENTITY),
+        ("Passed on", 0, part, crate::IDENTITY),
+        ("Passed on", part, next, crate::IDENTITY),
+        ("Turned", 0, next, turn),
+    ] {
+        let kind = FeatureKind::BodyTransfer { bodies: vec![crate::BodyName(name.into())], from, to, transform };
+        let id = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(id).unwrap().component = to;
+    }
+    let evaluated = || {
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        model
+    };
+    let saved = evaluated().saved(&doc).unwrap();
+    let longer = |name: &str| {
+        let mut edited = doc.clone();
+        let id = edited.features.iter().find(|f| f.body_names.iter().any(|n| n == name)).unwrap().id;
+        let FeatureKind::Box { length, .. } = &mut edited.feature_mut(id).unwrap().kind else { panic!("box") };
+        *length = "14".into();
+        edited
+    };
+    let mut without = doc.clone();
+    let first = doc.features.first().unwrap().id;
+    without.feature_mut(first).unwrap().suppressed = true;
+    // What each edit builds, in the session and opened: the box, and the transfers of that box.
+    for (what, edited, mut built) in [
+        ("another body", longer("Edited"), Some(1)),
+        ("a body given away", longer("Kept"), Some(2)),
+        ("a body given away twice", longer("Passed on"), Some(3)),
+        ("a body turned", longer("Turned"), Some(2)),
+        ("another body gone", without, None),
+    ] {
+        for (how, mut model) in [("in the session", evaluated()), ("opened", Model::adopt(&doc, &saved).unwrap())] {
+            model.evaluate(&edited);
+            assert_as_fresh(&model, &edited, &format!("{what}, {how}"));
+            let owner = |name: &str| model.state().body(name).map(|b| (b.component, b.transferred));
+            assert_eq!([owner("Kept"), owner("Passed on"), owner("Turned")], [Some((part, true)), Some((next, true)), Some((next, true))]);
+            assert_eq!(model.last_recomputed, *built.get_or_insert(model.last_recomputed), "{what}, {how}");
+        }
+    }
+}
+
+/// A feature left a body as it was only when all that is recorded of it stands, not only its shape
+/// and key (#41612); a value read from a file twice is the same value.
+#[test]
+fn a_body_is_untouched_only_when_all_that_is_recorded_of_it_stands() {
+    let solid = |size: f64| kernel::box_solid(Vec3::ZERO, Vec3::new(size, 10.0, 10.0)).unwrap();
+    let body = ModelBody::new("Part".into(), solid(10.0), 1);
+    assert!(body.clone().is_untouched(&body));
+    let issue = |b: &mut ModelBody| {
+        b.repair_issue = Some(Arc::new(kernel::ImportIssue {
+            kind: kernel::IssueKind::NeedsRepair,
+            item: None,
+            part: "Part".into(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: String::new(),
+        }));
+    };
+    let changes: [(&str, fn(&mut ModelBody)); 16] = [
+        ("key", |b| b.key = 7),
+        ("name", |b| b.name = "Other".into()),
+        ("feature", |b| b.feature = 2),
+        ("component", |b| b.component = 2),
+        ("transferred", |b| b.transferred = true),
+        ("kept_removed", |b| b.kept_removed = true),
+        ("envelope", |b| b.envelope = true),
+        ("sheet", |b| b.sheet = true),
+        ("source_name", |b| b.source_name = Some("Part".into())),
+        ("split_from", |b| b.split_from = Some("Part".into())),
+        ("separated_from", |b| b.separated_from = Some(("Part".into(), 1))),
+        ("frame_member_line", |b| b.frame_member_line = Some("c1".into())),
+        ("source_transform", |b| b.source_transform = rigid(Vec3::X, Vec3::ZERO, Vec3::Z, 0.0).into()),
+        ("support_frame", |b| b.support_frame = Some(Arc::new(crate::IDENTITY))),
+        ("sketch_frames", |b| b.sketch_frames = Some(Arc::new(vec![None]))),
+        ("imported", |b| b.imported = Some(Arc::default())),
+    ];
+    for (field, change) in changes.into_iter().chain([("repair_issue", issue as fn(&mut ModelBody))]) {
+        let (mut changed, mut again) = (body.clone(), body.clone());
+        change(&mut changed);
+        change(&mut again);
+        assert!(!changed.is_untouched(&body) && !body.is_untouched(&changed), "{field}");
+        assert!(changed.is_untouched(&again), "{field}, the same value");
+    }
+    let mut reshaped = body.clone();
+    reshaped.body = solid(20.0);
+    assert!(!reshaped.is_untouched(&body), "body");
+}
+
 /// #33250 review: a Body Transfer's metadata step moves the moved bodies' own threads and sheets,
 /// and counts every thread and sheet of the design against a budget. So a transfer whose body has
 /// a thread, or one past that budget, says it reads everything (`None`) and is built again as
