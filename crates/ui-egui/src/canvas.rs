@@ -1911,6 +1911,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         Kind::Extrude { direction: 0 | 1, taper, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => Some(taper.clone()),
         _ => None,
     };
+    let keep_clear = matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }));
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -1958,6 +1959,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 l: half + baseline,
                 signed,
                 clear_px: clear,
+                keep_clear,
                 look: look1,
                 max: blend_cap,
                 head_on_value,
@@ -3111,6 +3113,7 @@ fn extent_arrow(
         l: l * scale,
         signed: false,
         clear_px: 0.0,
+        keep_clear: false,
         look: ArrowLook::Plain,
         max: None,
         head_on_value: false,
@@ -3153,7 +3156,7 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false };
+    let line = ArrowLine { base, bs, n, l, signed, clear_px, keep_clear: false, look, max: None, head_on_value, give_way: None, base_dot: false };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -3211,6 +3214,7 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             l: length,
             signed: false,
             clear_px: 0.0,
+            keep_clear: false,
             look: ArrowLook::Plain,
             max: None,
             head_on_value: false,
@@ -3552,6 +3556,7 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         l: span.length,
         signed: false,
         clear_px: 0.0,
+        keep_clear: false,
         look: ArrowLook::Plain,
         max: Some(high - begin),
         head_on_value: false,
@@ -3589,6 +3594,8 @@ struct ArrowLine {
     l: f64,
     signed: bool,
     clear_px: f32,
+    /// The head stays past `clear_px` on screen in a slanted view too: the arrow is drawn longer.
+    keep_clear: bool,
     look: ArrowLook,
     /// The most a drag may reach: a blend's largest size that fits ([`blend_drag_cap`]).
     max: Option<f64>,
@@ -3679,9 +3686,18 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, keep_clear, look, max, head_on_value, give_way, base_dot } = line;
     let mut stopped = None;
-    let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
+    let mut min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
+    // Seen at a slant the shortest arrow is shorter on screen, and its head would cover what it is
+    // to keep clear: it is drawn as long as it would be seen square on, or not at all end on.
+    if keep_clear {
+        let seen = f64::from((proj.to_screen(base + n * min)? - bs).length()) / f64::from(40.0 + clear_px);
+        if seen < 0.05 {
+            return None;
+        }
+        min /= seen.min(1.0);
+    }
     // The arrow's tail and head on screen for a value.
     let ends = |length: f64| {
         let (tail, head) = arrow_ends(base, n, length, min, head_on_value);

@@ -1247,7 +1247,11 @@ pub(crate) fn corner_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> 
     let sk = &solved.sketch;
     let picked = match corner_ids(app, &d.inputs, 0).into_iter().next() {
         Some(point) => PickedCorner::Point(point),
-        None => picked_corners(app, &curve_ids(&app.session, &d.inputs, 0), !*chamfer).ok()?.into_iter().next()?,
+        // Two lines name their corner in the order they were picked, as the command takes them.
+        None => match line_ids(&app.session, &d.inputs, 0).as_slice() {
+            [a, b] => PickedCorner::Lines(a.clone(), b.clone()),
+            lines => picked_corners(app, lines, !*chamfer).ok()?.into_iter().next()?,
+        },
     };
     let (point, sides) = match picked {
         PickedCorner::Point(id) => {
