@@ -1061,6 +1061,12 @@ pub(crate) mod doc_copies {
     }
 }
 
+thread_local! {
+    /// How many times this thread placed a design's bodies (`Session::world_state`) rather than reusing the
+    /// ones it had placed.
+    pub(crate) static WORLDS_PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How many times this thread worked out a drawing view's hardware holes rather than reusing the list
 /// (`drawing_hardware_callout::holes`), for the perf tests.
 pub(crate) mod hardware_holes_read {
