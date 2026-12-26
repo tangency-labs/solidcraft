@@ -4753,7 +4753,7 @@ fn plan_face_split(
     // An extruded spline side known to need them: its columns, on its edges' nodes alone.
     let columns = match purpose {
         Purpose::Mesh(shape) if shape.sides == Sides::Columns && ranges.len() == 1 && !seamed => {
-            knots::straight_side(s).and_then(|(_, d)| grid::columns(&uvs, d))
+            knots::straight_side(s).and_then(|(_, d)| grid::columns(&uvs, &fixed, d))
         }
         _ => None,
     };
@@ -5120,6 +5120,7 @@ fn plan_face_split(
                 strip.map(|t| (Vec::new(), t)).or_else(|| {
                     grid::structured(
                         &uvs,
+                        &fixed,
                         &q,
                         &grid::interior(lu, bbox[0]),
                         &grid::interior(lv, bbox[1]),
@@ -5127,6 +5128,7 @@ fn plan_face_split(
                     .or_else(|| {
                         grid::structured(
                             &uvs,
+                            &fixed,
                             &q,
                             &grid::interior(division.lines(0).to_vec(), bbox[0]),
                             &grid::interior(division.lines(1).to_vec(), bbox[1]),
@@ -5271,14 +5273,14 @@ fn plan_face_split(
                 return Ok(Planned::Split(sides));
             }
         }
-        let refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
+        let mut refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
         if refinement.capped {
             caps.push(crate::Cap::Refine);
         }
         // The mesh path's triangles are the surface's Delaunay ones, shaped in 3D: flips toward
         // the surface's normals, for shading, would undo their shape.
         if matches!(purpose, Purpose::Display) {
-            sag::flip_with_pos(s, tol, &poles, &refinement.pos, &all, &mut triangles);
+            refinement.flip(s, tol, &poles, &all, &mut triangles);
         }
         // Measure finished triangles with their held positions when a bound or a remaining
         // departure involving the shared boundary can leave them outside the tolerance.
