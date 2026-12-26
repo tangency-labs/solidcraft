@@ -16595,6 +16595,7 @@ fn a_post_barely_proud_under_a_sloping_top_still_shells() {
 }
 
 /// How far the vertices of `b` within 0.05 of `p` are from it.
+#[allow(clippy::disallowed_methods)] // a test's measurement, not ops geometry
 fn vertices_about(b: &Body, p: [f64; 3]) -> Vec<f64> {
     use solidcore::topology::vertex;
     let mut about = session::read_body("vertices about", b, |_, brep| {
