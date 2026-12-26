@@ -1616,7 +1616,7 @@ fn rolled_cap_split(
         // Split only if the old cap vertex is genuinely off the new support.
         // In particular, two patches of the same cylinder need no split, even
         // when the vertex is outside the new patch's angular trim interval.
-        if crate::blend::fillet_tangent_rollover::prismatic_support_contains_point(
+        if crate::blend::fillet_tangent_rollover::support_contains_point(
             k, target, rolled, point, direction, at,
         )? != Some(false)
         {
