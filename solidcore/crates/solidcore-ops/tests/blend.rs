@@ -45644,3 +45644,294 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// tangency-labs/solidcraft#41236: a round boss on a disc with a blind cross hole opening on
+/// `+X` only. Before the fix, `past_opening` extruded the opening's column `4 * radius` past its
+/// floor at `x = x0`, punching out the `-X` side of the boss into empty air so the cut-back tool
+/// carved a notch out of the `-X` side of the round (and failed at `r = 5` where `x0 - 4*r = -20`
+/// grazed the boss wall).
+///
+/// Expected volumes match the same features built in the other order (fillet the boss's foot
+/// first, then subtract the blind cross hole) to 1e-6 mm^3, across:
+/// - radii 3, 4, 5, 5.5, 6, 8 at `x0 = 0`;
+/// - hole starts `-19.5` (0.5 mm back wall), `-10`, `0`, `5`, `10` at `r = 6`;
+/// - the `-X` cutout box `[-29, -19] x [-10, 10] x [0, 25]` at `r = 6` (whole, no notch);
+/// - a rotated 3D placement with a 2 mm back wall (`x0 = -18`, where an AABB floor level would
+///   overshoot `-20`);
+/// - a 30-degree tilted blind-hole floor near the `-X` side (`floor_bound` plane cut);
+/// - a second flange standing past the hole mouth at `x = 45..52` (multi-lump `col - snapshot`
+///   filtered by `opening_lump`).
+#[test]
+fn boss_foot_round_keeps_side_without_blind_cross_hole_whole() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+
+    let make_disc_boss = || {
+        let disc = make_cylinder([0.0, 0.0, 0.0], 40.0, 12.0).unwrap();
+        let boss = make_cylinder([0.0, 0.0, 12.0], 20.0, 30.0).unwrap();
+        boolean(disc, boss, BooleanOp::Union).unwrap().unwrap()
+    };
+    let make_hole = |x0: f64| {
+        let hole = make_cylinder([0.0, 0.0, 0.0], 5.0, 60.0).unwrap();
+        hole.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [x0, 0.0, 9.0, 1.0],
+        ])
+        .unwrap();
+        hole
+    };
+
+    for (x0, r) in [
+        (0.0, 3.0),
+        (0.0, 4.0),
+        (0.0, 5.0),
+        (0.0, 5.5),
+        (0.0, 6.0),
+        (0.0, 8.0),
+        (-19.5, 6.0),
+        (-10.0, 6.0),
+        (5.0, 6.0),
+        (10.0, 6.0),
+    ] {
+        // Expected: fillet first, then cut the blind cross hole.
+        let ref_body = make_disc_boss();
+        let ref_e = nearest_edge(&ref_body, [-20.0, 0.0, 12.0]);
+        blend(
+            &ref_body,
+            Blend::Round,
+            &[ref_e],
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let expected_body = boolean(ref_body, make_hole(x0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let expected = volume(&expected_body);
+
+        // Actual: cut the blind cross hole first, then fillet the boss's foot.
+        let b = boolean(make_disc_boss(), make_hole(x0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e = nearest_edge(&b, [-20.0, 0.0, 12.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("x0={x0} r={r}: {err:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "x0={x0} r={r}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "x0={x0} r={r}");
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "x0={x0} r={r}: got={got} expected={expected}"
+        );
+        // Probe inside the -X fillet (z = 12 + r*(1 - sqrt(1/2)) ≈ 12 + 0.29r, r_xy = 20 + 0.29r):
+        // must stay solid; +X hole mouth at (21, 0, 12.5) stays open.
+        assert_eq!(
+            b.classify_point([-20.5, 0.0, 12.5]).unwrap(),
+            Inside,
+            "x0={x0} r={r}: -X round notched"
+        );
+        assert_eq!(
+            b.classify_point([21.0, 0.0, 12.5]).unwrap(),
+            Outside,
+            "x0={x0} r={r}: +X hole filled"
+        );
+        if (x0 - 0.0).abs() < 1e-12 && (r - 6.0).abs() < 1e-12 {
+            // Exact -X side cutout from the issue report: x in [-29, -19], z > 12.
+            let probe_box = || make_box([-29.0, -10.0, 12.0], [10.0, 20.0, 13.0]).unwrap();
+            let got_side = boolean(b.copy().unwrap(), probe_box(), BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            let exp_side = boolean(
+                expected_body.copy().unwrap(),
+                probe_box(),
+                BooleanOp::Intersect,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                (volume(&got_side) - volume(&exp_side)).abs() < 1e-6,
+                "-X cutout: {} vs {}",
+                volume(&got_side),
+                volume(&exp_side)
+            );
+        }
+    }
+
+    // Rotated 3D placement with a 2 mm back wall (x0 = -18): an axis-aligned box of the tilted
+    // circular floor face extends more than 2 mm behind the floor plane, so only the exact plane
+    // level keeps the column inside the boss.
+    {
+        let (cz, sz) = (37.0_f64.to_radians().cos(), 37.0_f64.to_radians().sin());
+        let (cx, sx) = (23.0_f64.to_radians().cos(), 23.0_f64.to_radians().sin());
+        // Row-vector rotation Rz(37 deg) * Rx(23 deg).
+        let rot = [
+            [cz, sz * cx, sz * sx, 0.0],
+            [-sz, cz * cx, cz * sx, 0.0],
+            [0.0, -sx, cx, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let xform_pt = |p: [f64; 3]| {
+            [
+                p[0] * rot[0][0] + p[1] * rot[1][0] + p[2] * rot[2][0],
+                p[0] * rot[0][1] + p[1] * rot[1][1] + p[2] * rot[2][1],
+                p[0] * rot[0][2] + p[1] * rot[1][2] + p[2] * rot[2][2],
+            ]
+        };
+        let pick = xform_pt([-20.0, 0.0, 12.0]);
+        let ref_body = make_disc_boss();
+        ref_body.transform(&rot).unwrap();
+        let ref_e = nearest_edge(&ref_body, pick);
+        blend(
+            &ref_body,
+            Blend::Round,
+            &[ref_e],
+            &[6.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let hole = make_hole(-18.0);
+        hole.transform(&rot).unwrap();
+        let expected = volume(
+            &boolean(ref_body, hole, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap(),
+        );
+
+        let b = boolean(make_disc_boss(), make_hole(-18.0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        b.transform(&rot).unwrap();
+        let e = nearest_edge(&b, pick);
+        blend(&b, Blend::Round, &[e], &[6.0], &[], Corners::Filled).unwrap();
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "tilted floor: got={got} expected={expected} diff={}",
+            expected - got
+        );
+    }
+
+    // Blind cross hole with a 30-degree tilted planar floor near the -X side of the boss
+    // (exercises `floor_bound` trimming a tilted planar floor).
+    {
+        let make_tilted_hole = || {
+            let hole = make_cylinder([0.0, 0.0, 0.0], 5.0, 80.0).unwrap();
+            hole.transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-25.0, 0.0, 9.0, 1.0],
+            ])
+            .unwrap();
+            // Half-space box rotated 30 deg about Z, passing through (-12, 0, 9), keeping the
+            // +X side so the floor tilts from x ≈ -14.9 to -9.1 while staying inside the boss.
+            let half = make_box([0.0, -100.0, -100.0], [200.0, 200.0, 200.0]).unwrap();
+            let (c, s) = (30.0_f64.to_radians().cos(), 30.0_f64.to_radians().sin());
+            half.transform(&[
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [-12.0, 0.0, 9.0, 1.0],
+            ])
+            .unwrap();
+            boolean(hole, half, BooleanOp::Intersect).unwrap().unwrap()
+        };
+        let ref_body = make_disc_boss();
+        let ref_e = nearest_edge(&ref_body, [-20.0, 0.0, 12.0]);
+        blend(
+            &ref_body,
+            Blend::Round,
+            &[ref_e],
+            &[6.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let expected = volume(
+            &boolean(ref_body, make_tilted_hole(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap(),
+        );
+
+        let b = boolean(make_disc_boss(), make_tilted_hole(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e = nearest_edge(&b, [-20.0, 0.0, 12.0]);
+        blend(&b, Blend::Round, &[e], &[6.0], &[], Corners::Filled).unwrap();
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "tilted floor: got={got} expected={expected} diff={}",
+            expected - got
+        );
+    }
+
+    // A second wall standing past the +X mouth of the hole (x = 46..52, bridged beneath the disc)
+    // splits `col - snapshot` into two lumps (the hole + air gap, and space past x = 52):
+    // `opening_lump` keeps only the opening's lump.
+    {
+        let make_with_wall = || {
+            let base = make_disc_boss();
+            let bridge = make_box([30.0, -10.0, -4.0], [22.0, 20.0, 4.0]).unwrap();
+            let wall = make_box([46.0, -10.0, 0.0], [6.0, 20.0, 20.0]).unwrap();
+            let b = boolean(base, bridge, BooleanOp::Union).unwrap().unwrap();
+            boolean(b, wall, BooleanOp::Union).unwrap().unwrap()
+        };
+        // Short blind hole ending at x = 42 (before the wall at x = 46).
+        let make_short_hole = || {
+            let hole = make_cylinder([0.0, 0.0, 0.0], 5.0, 42.0).unwrap();
+            hole.transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 9.0, 1.0],
+            ])
+            .unwrap();
+            hole
+        };
+        let ref_body = make_with_wall();
+        let ref_e = nearest_edge(&ref_body, [-20.0, 0.0, 12.0]);
+        blend(
+            &ref_body,
+            Blend::Round,
+            &[ref_e],
+            &[6.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let expected = volume(
+            &boolean(ref_body, make_short_hole(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap(),
+        );
+
+        let b = boolean(make_with_wall(), make_short_hole(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e = nearest_edge(&b, [-20.0, 0.0, 12.0]);
+        blend(&b, Blend::Round, &[e], &[6.0], &[], Corners::Filled).unwrap();
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "tilted floor: got={got} expected={expected} diff={}",
+            expected - got
+        );
+    }
+}

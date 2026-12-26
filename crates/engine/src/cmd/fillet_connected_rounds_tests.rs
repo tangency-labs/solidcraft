@@ -1949,6 +1949,45 @@ fn a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket_through_the_command
     }
 }
 
+/// #41236: rounding a boss's foot with a blind cross hole opening on `+X` only must leave the
+/// `-X` side of the round whole and match fillet-first-then-hole (95790.41 mm^3 at 5 mm,
+/// 96106.24 mm^3 at 6 mm, 96933.32 mm^3 at 8 mm).
+#[test]
+fn boss_foot_round_with_blind_cross_hole_leaves_opposite_side_whole() {
+    for radius in [5.0_f64, 6.0, 8.0] {
+        // Reference: fillet first, then cut the blind cross hole.
+        let mut ref_s = Session::default();
+        run(
+            &mut ref_s,
+            "solid.cylinder",
+            json!({"base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "radius": 40, "height": 12, "operation": "new", "body_name": "Part"}),
+        );
+        run(
+            &mut ref_s,
+            "solid.cylinder",
+            json!({"base": [0.0, 0.0, 12.0], "axis": [0.0, 0.0, 1.0], "radius": 20, "height": 30, "operation": "join"}),
+        );
+        run(&mut ref_s, "solid.fillet", json!({"edges": [[-20.0, 0.0, 12.0]], "radius": radius}));
+        run(&mut ref_s, "solid.cylinder", json!({"base": [0.0, 0.0, 9.0], "axis": [1.0, 0.0, 0.0], "radius": 5.0, "height": 60, "operation": "cut"}));
+        let expected = valid_volume(&mut ref_s, "Part");
+
+        // Actual: cut the blind cross hole first, then fillet the boss's foot.
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "radius": 40, "height": 12, "operation": "new", "body_name": "Part"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": [0.0, 0.0, 12.0], "axis": [0.0, 0.0, 1.0], "radius": 20, "height": 30, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0.0, 0.0, 9.0], "axis": [1.0, 0.0, 0.0], "radius": 5.0, "height": 60, "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[-20.0, 0.0, 12.0]], "radius": radius}));
+        let actual = valid_volume(&mut s, "Part");
+        assert!((actual - expected).abs() < 1e-4, "r={radius}: actual={actual} vs expected={expected}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}));
+        assert_eq!(measured["bodies"][0]["closed"], true, "r={radius}");
+    }
+}
+
 /// Refs #7235: adding a boss must not prevent rounding the untouched cylinder rim.
 #[test]
 fn cylinder_rim_round_with_a_boss_on_its_top() {
