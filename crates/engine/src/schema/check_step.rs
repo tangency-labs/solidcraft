@@ -68,7 +68,7 @@ pub enum StepCheckStatus {
     Incomplete,
     /// The file states no such value for any part.
     NoCheckValues,
-    /// It could not be checked at all, as the file could not be read.
+    /// There was nothing to check it on: the file could not be read, or no part of it is a solid.
     NotChecked,
     /// SolidCraft does not check this in any file yet.
     NotCheckedYet,

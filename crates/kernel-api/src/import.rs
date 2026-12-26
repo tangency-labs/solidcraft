@@ -278,17 +278,18 @@ pub struct StatedChecks {
     /// The parts and assemblies the file states no value for: nothing about them was checked.
     pub not_stated: usize,
     /// How far a value may be from what came in and still match, as a fraction of the file's value,
-    /// or of the part's size for a centre (0: a report saved before it was kept).
-    #[serde(default)]
+    /// or of the part's size for a centre. Not saved: only a fresh read has it.
+    #[serde(skip)]
     pub limit: f64,
-    /// How many parts the file has, and how many it states a volume, an area or a centre for.
-    #[serde(default)]
+    /// How many parts the file has, and how many it states a volume, an area or a centre for. Not
+    /// saved either.
+    #[serde(skip)]
     pub parts: StatedParts,
 }
 
 /// The parts of a file, and how many of them it states each value for, whatever came of it. A part
 /// is a product with solids or surfaces of its own, counted once however often the file places it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatedParts {
     /// Every part.
     pub all: usize,
