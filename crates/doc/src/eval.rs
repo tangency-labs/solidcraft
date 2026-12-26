@@ -12263,7 +12263,9 @@ impl Model {
             if fresh {
                 told.push((r.id, run.clone()));
             }
-            let settled = report.current().into_owned();
+            // The run has said all it will, whether or not it found something: what is kept of
+            // the report has none left to settle.
+            let settled = kernel::ImportReport { checks: Default::default(), ..report.current().into_owned() };
             r.warning = import_warning(&settled.issues.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>());
             r.import_report = settled.says_something().then(|| Arc::new(settled));
             if fresh {

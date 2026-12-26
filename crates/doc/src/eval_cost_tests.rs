@@ -7689,6 +7689,28 @@ fn an_imports_healed_parts_come_from_the_read_it_made() {
     assert!(!model.holds_import_read(import), "let go once its check is settled");
 }
 
+/// A report kept for the holes its file describes is kept without its check, once that has ended
+/// and found nothing: there is nothing left to settle, or to hold the check's parts for.
+#[test]
+fn a_report_kept_for_its_holes_lets_its_ended_check_go() {
+    let doc = placed_imports(1);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let import = doc.features[0].id;
+    let end = model.running_import_check_for_tests(import);
+    let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
+    let mut report = (**r.import_report.as_ref().unwrap()).clone();
+    report.holes.not_read = vec!["a hole on no part".into()];
+    r.import_report = Some(Arc::new(report));
+    model.settle_import_checks();
+    let kept = |model: &Model| model.result(import).and_then(|r| r.import_report.clone()).expect("the report");
+    assert!(kept(&model).checking(), "it runs still");
+    end(Vec::new());
+    assert!(!model.settle_import_checks());
+    assert!(kept(&model).checks.is_empty(), "the ended check is let go");
+    assert_eq!(kept(&model).holes.not_read.len(), 1);
+}
+
 /// #17708 review: when the checks of the import's read end with the heals the model already has
 /// (a file read again, whose checks heal it again), the import is not news: the window is told
 /// of the heal once, and nothing goes stale.

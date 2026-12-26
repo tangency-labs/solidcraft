@@ -99,8 +99,8 @@ pub fn angle_rad(ex: &Exchange, id: u64) -> Option<f64> {
 }
 
 /// [`unit_factor`]; `strict`: `None`, rather than 1, for a unit whose size is not stated, for an
-/// `SI_UNIT` whose base is not its kind's (the metre for a length, the radian for an angle), and
-/// for a conversion to a unit of another kind; and a conversion factor read from its measure
+/// `SI_UNIT` whose base is not its kind's (the metre for a length, the radian for an angle) or
+/// whose prefix is none STEP defines, and for a conversion to a unit of another kind; and a conversion factor read from its measure
 /// record wherever a complex factor lists it.
 fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKind, f64)> {
     if depth > 4 {
@@ -125,7 +125,12 @@ fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKin
         if strict && of != kind {
             return None;
         }
-        return Some((kind, si_prefix(si.first()) * base));
+        // Nor has one with a prefix STEP does not define; geometry reads it as having none.
+        let prefix = si.first().filter(|p| !matches!(p, Param::Null | Param::Derived));
+        if strict && prefix.is_some_and(|p| !is_si_prefix(p)) {
+            return None;
+        }
+        return Some((kind, si_prefix(prefix) * base));
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
         let m = ex.get(cb.get(1)?.as_ref_id()?)?;

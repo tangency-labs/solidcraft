@@ -45,6 +45,9 @@ pub const MAX_HOLES: usize = 100_000;
 const MAX_STEPS: usize = 64;
 /// Most faces, shells and lists followed for a file's holes, in all.
 const MAX_FACE_WORK: usize = 5_000_000;
+/// Deepest nesting of lists, shells and oriented faces followed to a hole's face; a set of
+/// oriented shells of oriented faces has them 6 deep.
+const MAX_FACE_DEPTH: usize = 12;
 /// Most lines of [`FileHoles::not_read`].
 const MAX_NOTES: usize = 200;
 
@@ -102,6 +105,11 @@ const OCCURRENCES: [&str; 5] = [
     "COUNTERDRILL_HOLE_OCCURRENCE",
     "SPOTFACE_OCCURRENCE",
 ];
+
+/// Whether record `name` puts a hole on a part.
+fn is_occurrence(name: &str) -> bool {
+    OCCURRENCES.contains(&name.strip_suffix("_IN_ASSEMBLY").unwrap_or(name))
+}
 
 /// Records named after a hole that are not one: a part of a hole's description, or a solid's
 /// construction.
@@ -173,7 +181,7 @@ impl<'a> Found<'a> {
                 // Nearly every entity of a file is geometry or topology and is done with here.
                 if !(name.contains("HOLE") || name.starts_with("SPOTFACE_")) {
                     match name {
-                        "SHAPE_ASPECT_OCCURRENCE" if !e.records.iter().any(|r| r.name.contains("HOLE_OCCURRENCE")) => out.others.push(*id),
+                        "SHAPE_ASPECT_OCCURRENCE" if !e.records.iter().any(|r| is_occurrence(&r.name)) => out.others.push(*id),
                         "THREAD" => *out.threads.entry("THREAD").or_default() += 1,
                         "EXTERNALLY_DEFINED_FEATURE_DEFINITION" if text(characterized(e).get(1)) == "thread" => {
                             *out.threads.entry("EXTERNALLY_DEFINED_FEATURE_DEFINITION").or_default() += 1;
@@ -187,7 +195,7 @@ impl<'a> Found<'a> {
                 }
                 if let Some(definition) = definition(e) {
                     out.definitions.insert(*id, definition);
-                } else if OCCURRENCES.contains(&name.strip_suffix("_IN_ASSEMBLY").unwrap_or(name)) {
+                } else if is_occurrence(name) {
                     // A subtype's complex entity holds several of these records.
                     if out.occurrences.last() != Some(id) {
                         out.occurrences.push(*id);
@@ -330,16 +338,17 @@ pub fn read(ex: &Exchange, contexts: &mut dyn FnMut(u64) -> Vec<u64>) -> FileHol
     FileHoles { holes, not_read }
 }
 
-/// A face two holes list says so on both.
+/// A face two holes of a part list says so on both. Two parts can have one shape, and each its own
+/// holes on it.
 fn note_shared_faces(holes: &mut [(u64, StatedHole)]) {
-    let mut first: HashMap<u64, usize> = HashMap::new();
+    let mut first: HashMap<(u64, u64), usize> = HashMap::new();
     let mut shared: Vec<(usize, usize, u64)> = Vec::new();
-    for (i, (_, hole)) in holes.iter().enumerate() {
+    for (i, (part, hole)) in holes.iter().enumerate() {
         for face in &hole.faces {
-            match first.get(face) {
+            match first.get(&(*part, *face)) {
                 Some(other) => shared.push((*other, i, *face)),
                 None => {
-                    first.insert(*face, i);
+                    first.insert((*part, *face), i);
                 }
             }
         }
@@ -407,7 +416,8 @@ impl Book<'_> {
                 _ => {}
             }
         }
-        for id in self.found.occurrences.iter().chain(&self.found.others) {
+        let of_a_hole = self.found.occurrences.iter().map(|id| (id, true));
+        for (id, of_a_hole) in of_a_hole.chain(self.found.others.iter().map(|id| (id, false))) {
             let Some(e) = ex.get(*id) else { continue };
             let aspect = shape_aspect(e);
             let of = e
@@ -418,7 +428,7 @@ impl Book<'_> {
             let known = of.and_then(|d| Some((d, *definitions.get(&d)?)));
             let Some((definition, kind)) = known else {
                 // An occurrence of something that is no hole is none of this reader's business.
-                if self.found.occurrences.contains(id) {
+                if of_a_hole {
                     not_read.push(format!("{}: its definition is no hole this reader knows", called(ex, *id)));
                 }
                 continue;
@@ -740,55 +750,63 @@ impl Book<'_> {
     /// The faces the file ties to the hole: those of `aspects` and of the parts they are made of.
     fn tie_faces(&mut self, aspects: &[u64], hole: &mut StatedHole) {
         let mut seen: HashSet<u64> = HashSet::new();
+        let mut deeper = false;
         for aspect in aspects {
             let composite = self.ex.get(*aspect).is_some_and(|e| e.is_complex() && e.has("COMPOSITE_SHAPE_ASPECT"));
             let parts = if composite { Index::of(&self.index.relates, *aspect) } else { &[] };
             for aspect in std::iter::once(aspect).chain(parts) {
                 for item in Index::of(&self.index.usages, *aspect) {
-                    self.faces_of(item, &mut seen, &mut hole.faces, 0);
+                    deeper |= self.faces_of(item, &mut seen, &mut hole.faces, 0);
                 }
                 for shape in self.index.shapes(*aspect).collect::<Vec<_>>() {
                     for item in self.ex.get(shape).and_then(representation).map_or(&[][..], |(items, _)| items) {
-                        self.faces_of(item, &mut seen, &mut hole.faces, 0);
+                        deeper |= self.faces_of(item, &mut seen, &mut hole.faces, 0);
                     }
                 }
             }
+        }
+        if deeper {
+            hole.find(HoleFindingKind::NotRead, format!("faces of it are nested more than {MAX_FACE_DEPTH} deep: they are left out"));
         }
         if hole.faces.is_empty() {
             hole.find(HoleFindingKind::NoFace, "the file ties no face to it");
         }
     }
 
-    /// The faces `item` is, or holds: a face, a shell, or a list or set of them.
-    fn faces_of(&mut self, item: &Param, seen: &mut HashSet<u64>, out: &mut Vec<u64>, depth: usize) {
+    /// The faces `item` is, or holds: a face, a shell, or a list or set of them. Whether some are
+    /// nested deeper than is followed.
+    fn faces_of(&mut self, item: &Param, seen: &mut HashSet<u64>, out: &mut Vec<u64>, depth: usize) -> bool {
         self.face_work += 1;
-        if depth > 4 {
-            return;
-        }
         if self.face_work > MAX_FACE_WORK {
             self.faces_cut = true;
-            return;
+            return false;
         }
         let ex = self.ex;
-        match item {
-            Param::List(items) | Param::Typed(_, items) => {
-                for item in items {
-                    self.faces_of(item, seen, out, depth + 1);
-                }
-            }
+        let held = match item {
+            Param::List(items) | Param::Typed(_, items) => items.as_slice(),
             Param::Ref(id) => {
-                let Some(e) = ex.get(*id).filter(|_| seen.insert(*id)) else { return };
+                let Some(e) = ex.get(*id).filter(|_| seen.insert(*id)) else { return false };
+                let one = |i: usize| e.params().get(i).map_or(&[][..], std::slice::from_ref);
                 match e.name() {
-                    "ADVANCED_FACE" | "FACE_SURFACE" => out.push(*id),
-                    "ORIENTED_FACE" => e.params().get(2).into_iter().for_each(|f| self.faces_of(f, seen, out, depth + 1)),
-                    "OPEN_SHELL" | "CLOSED_SHELL" | "CONNECTED_FACE_SET" => {
-                        e.params().get(1).into_iter().for_each(|f| self.faces_of(f, seen, out, depth + 1));
+                    "ADVANCED_FACE" | "FACE_SURFACE" => {
+                        out.push(*id);
+                        return false;
                     }
-                    _ => {}
+                    "ORIENTED_FACE" | "ORIENTED_OPEN_SHELL" | "ORIENTED_CLOSED_SHELL" => one(2),
+                    "OPEN_SHELL" | "CLOSED_SHELL" | "CONNECTED_FACE_SET" | "CONNECTED_FACE_SUB_SET" => one(1),
+                    _ => return false,
                 }
             }
-            _ => {}
+            _ => return false,
+        };
+        if depth >= MAX_FACE_DEPTH {
+            return !held.is_empty();
         }
+        let mut deeper = false;
+        for item in held {
+            deeper |= self.faces_of(item, seen, out, depth + 1);
+        }
+        deeper
     }
 
     /// The holes a `COMPOSITE_HOLE` is made of.

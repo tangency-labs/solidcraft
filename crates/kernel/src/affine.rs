@@ -114,6 +114,18 @@ pub fn solve_banded(size: usize, band: usize, rows: &[f64], right: &[f64], least
     }
 }
 
+/// The point `on` and the unit direction of `axis` under `matrix`: `None` where that leaves the
+/// direction no length or a number that is not finite.
+pub fn carried_axis(matrix: &Matrix, on: [f64; 3], axis: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    cad_geom::affine::carried_axis(matrix, on, axis)
+}
+
+/// Whether two lines, each a point and a direction, are one: parallel within `angle` radians,
+/// either way along, the first passing the second's point within `tol`.
+pub fn is_one_line(line: ([f64; 3], [f64; 3]), other: ([f64; 3], [f64; 3]), tol: f64, angle: f64) -> bool {
+    cad_geom::affine::is_one_line(line, other, tol, angle)
+}
+
 /// `point` under `matrix`.
 pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
     cad_geom::affine::apply_point(matrix, point)

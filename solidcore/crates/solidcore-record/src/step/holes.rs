@@ -61,15 +61,17 @@ pub struct HoleSize {
 pub const SAME_LENGTH_MM: f64 = 1e-3;
 
 impl HoleSize {
-    /// Whether a length of `value` is this one: its nominal value, or one its deviations allow. A
-    /// class of fit is not worked out.
+    /// Whether a length of `value` is this one: its nominal value, or one within its deviations.
+    /// The nominal value need not lie within them (6 mm, +0.1/+0.3), and what is between the two
+    /// is neither. A class of fit is not worked out.
     #[must_use]
     pub fn allows(&self, value: f64) -> bool {
-        let (lower, upper) = match self.tolerance {
-            Some(HoleTolerance::Deviations { lower, upper }) => (lower.min(0.0), upper.max(0.0)),
-            _ => (0.0, 0.0),
+        let within = |lower: f64, upper: f64| {
+            (self.value + lower - SAME_LENGTH_MM..=self.value + upper + SAME_LENGTH_MM)
+                .contains(&value)
         };
-        (self.value + lower - SAME_LENGTH_MM..=self.value + upper + SAME_LENGTH_MM).contains(&value)
+        within(0.0, 0.0)
+            || matches!(self.tolerance, Some(HoleTolerance::Deviations { lower, upper }) if within(lower, upper))
     }
 }
 
