@@ -1,0 +1,1 @@
+blend: a short piece of a very long line is cut at the line's own points, as in a wall's (#38685)

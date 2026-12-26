@@ -145,7 +145,7 @@
 
 pub mod edge_form;
 
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{ignore_status, EntityRef, Failure, Result, SolidError};
 use crate::geom::a_object;
@@ -694,8 +694,31 @@ pub(crate) fn create_trimmed_nurbs_curve_in_interval(
         }
     };
     let mut copy = Curve::from(base);
-    let status = copy.trim(k, &mut ivl, TrimMode::Notify);
+    let status = copy
+        .trim(k, &mut ivl, TrimMode::Notify)
+        .and_then(|()| cut_ends_onto_line(c, &mut copy));
     trimmed_nurbs_result(status, copy)
+}
+
+/// Puts the ends at which `trimmed`, a B-spline copy of `c`, was cut on the points `c` has
+/// there, where `c` is a line. The B-spline of an unbounded line runs between its points at
+/// parameters ±1234567, and a cut interpolates between those two: at 50000 mm a unit of the
+/// parameter they are 6e10 mm away, where doubles are 8e-6 mm apart, and the cut's ends came out
+/// up to 1.5e-5 mm along the line from their place (solidcraft#38685).
+fn cut_ends_onto_line(c: &Curve, trimmed: &mut Curve) -> Result<()> {
+    let CurveKind::Line(line) = c.kind() else {
+        return Ok(());
+    };
+    let (whole, cut) = (line.natural_interval(), trimmed.natural_interval());
+    if let CurveKind::BSpline(segment) = trimmed.kind_mut() {
+        if cut.min() > whole.min() {
+            segment.edit_end_point(line.evaluate_point(cut.min()), true, None)?;
+        }
+        if cut.max() < whole.max() {
+            segment.edit_end_point(line.evaluate_point(cut.max()), false, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// A failed trim has no curve; control errors leave before the copy is selected.
@@ -4296,5 +4319,32 @@ mod tests {
         let q1 = Point3::new(8.5, 2.0, 3.0);
         assert!(sub.evaluate_point(&k, sub_ivl.min()).unwrap().distance(q0) < 1e-12);
         assert!(sub.evaluate_point(&k, sub_ivl.max()).unwrap().distance(q1) < 1e-12);
+    }
+
+    /// solidcraft#38685: a short piece of a line that takes 51374.7 mm for one unit of its
+    /// parameter, as Surface Extend leaves one, is cut where the line has it. The piece is the
+    /// report's: a sheet 50 below the axis of a pipe of radius 150, so its ends are at
+    /// ±sqrt(150² − 50²) = ±141.4213562373095. The cut put them 1.1e-5 mm along the line.
+    #[test]
+    fn a_short_piece_of_a_long_line_is_cut_at_the_lines_own_points() {
+        use crate::curve::line::Line;
+
+        let k = Kernel::default();
+        let (from, to) = (-25_708.086_808_480_184, 25_666.614_073_166_907);
+        let start = Point3::new(from, 390.0, 78.778_642_371_670_07);
+        let long = Line::create_canonical(start, Vec3::new(to - from, 0.0, 0.0));
+        let span = Extent1d::from_min_max(0.497_650_886_788_446_8, 0.503_156_373_100_205_7);
+        let cut = create_trimmed_nurbs_curve_in_interval(&k, &C::from(long), span)
+            .unwrap()
+            .expect("a line has a B-spline form");
+        let ends = cut.natural_interval();
+        for (t, x) in [
+            (ends.min(), -141.421_356_237_309_5),
+            (ends.max(), 141.421_356_237_309_5),
+        ] {
+            let p = cut.evaluate_point(&k, t).unwrap();
+            let off = p.distance(Point3::new(x, start.y, start.z));
+            assert!(off < 1e-9, "{p:?} is {off} from its place");
+        }
     }
 }

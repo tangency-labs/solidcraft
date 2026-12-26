@@ -9221,6 +9221,45 @@ mod tests {
         assert!((area(&s, "Sheet") - 300.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
     }
 
+    /// #38685: a flat sheet 480 long inside a half pipe of radius 150, 50 under the pipe's axis,
+    /// extended at both sides up to the pipe: it then reaches ±√(150² − 50²) = ±√20000, and
+    /// thickened by 0.6 it is a plate of 480 · 2√20000 · 0.6 = 81458.7013 mm³ with its corners
+    /// there. Three pairs of sides to start from, the report's first; the kernel's check refused
+    /// all three, whose corners along the sheet came out 1.1e-5 mm beside the walls.
+    #[test]
+    fn a_sheet_extended_at_two_opposite_sides_thickens() {
+        let reach = 20_000f64.sqrt();
+        let z = 78.77864237167007;
+        for (left, right) in
+            [(109.77215435589422, 68.29941904261798), (52.14047209127769, 125.37971775798347), (53.270094290896544, 130.56996872925959)]
+        {
+            let mut s = Session::default();
+            let plane = |y: f64| json!({"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            run(&mut s, "sketch.create", json!({"name": "SU", "plane": plane(390.0)}));
+            run(&mut s, "sketch.line", json!({"points": [[-left, z], [right, z]], "ids": ["w1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SU", "curves": ["w1"], "distance": 480, "body_name": "U"}));
+            run(&mut s, "sketch.create", json!({"name": "SL", "plane": plane(300.0)}));
+            let arc = json!({"center": [0, z + 50.0], "start": [-150, z + 50.0], "sweep": 180, "id": "w1"});
+            run(&mut s, "sketch.arc.center_point", arc);
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SL", "curves": ["w1"], "distance": 300, "body_name": "L"}));
+            let up_to = json!({"body": "L", "point": [0, 150, z - 100.0]});
+            let edges = json!([[-left, 150, z], [right, 150, z]]);
+            run(&mut s, "surface.extend", json!({"body": "U", "edges": edges, "mode": "natural", "up_to": up_to}));
+            run(&mut s, "surface.thicken", json!({"bodies": ["U"], "thickness": 0.6, "body_name": "T"}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+            let (got, want) = (volume(&s, "T"), 480.0 * 2.0 * reach * 0.6);
+            assert!((got - want).abs() < 1e-5, "{left} {right}: {got} against {want}");
+            let state = s.world_state().unwrap();
+            let corners = &state.body("T").unwrap().body.record().vertices;
+            assert_eq!(corners.len(), 8, "{left} {right}");
+            for v in corners {
+                assert!((v.point[0].abs() - reach).abs() < 1e-8, "{left} {right}: a corner at {:?}", v.point);
+            }
+        }
+    }
+
     /// The script of #31077: the sheet 0…20 × 0…20 extended up to the whole box `Stop` (x 30…34,
     /// y 5…11, z −2…2), which stands in front of the middle of its edge x = 20 only: the plane of
     /// the face it meets first, x = 30, is extended across the whole edge, 20 × 30 = 600, as up
