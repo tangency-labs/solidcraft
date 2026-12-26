@@ -162,7 +162,20 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "angle needs `angle`"));
         }
         check_round(s, c, b, cmd)?;
-        let flip = facing(s, &rule, a, b, turn, cmd)?;
+        let flip = if c == Constraint::Tangent && was == Constraint::Tangent {
+            j.flip != turn
+        } else if c == Constraint::Tangent && super::is_model_round_wall_axis(&b.snap) {
+            // A matched wall's Flip selects its contact side. A new tangent starts
+            // on the wall's current side of the plane, unless explicitly turned over.
+            let st = s.model.state();
+            let plane = s.doc.origin_world(&st, a).map_err(|e| bad(cmd, e.to_string()))?;
+            let wall = s.doc.origin_world(&st, b).map_err(|e| bad(cmd, e.to_string()))?;
+            let inverse = solidcraft_doc::mat_inverse(&plane).ok_or_else(|| bad(cmd, "joint origin transform"))?;
+            let relative = solidcraft_doc::mat_mul(&inverse, &wall);
+            (relative[3][2] < -1e-9) != turn
+        } else {
+            facing(s, &rule, a, b, turn, cmd)?
+        };
         q.insert("type".into(), serde_json::to_value(rule.kind).map_err(|e| bad(cmd, e.to_string()))?);
         q.insert("flip".into(), json!(flip));
         // The gap carries over to the new rule.

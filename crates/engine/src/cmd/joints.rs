@@ -5316,13 +5316,18 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
             Some(local_shift(s, j, world, cmd)?)
         }
     };
-    // A cylindrical joint kept as geometry axes continues to use those when a round
-    // wall is picked again; its unchanged side still keeps its saved origin.
+    // Keep geometry axes when a round wall is picked again, including a matched
+    // tangent whose signed gap depends on its wall axis.
     let previous = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
     let read = |key, old: &JointOrigin| {
         p.get(key)
             .map(|v| {
-                let mode = if kind.unwrap_or(previous.kind) == JointKind::Cylindrical && is_model_round_axis(&old.snap) {
+                let kept_kind = kind.unwrap_or(previous.kind);
+                let keep_axis = (kept_kind == JointKind::Cylindrical && is_model_round_axis(&old.snap))
+                    || (kept_kind == JointKind::LineOnPlane
+                        && previous.constraint == Some(joints::Constraint::Tangent)
+                        && is_model_round_wall_axis(&old.snap));
+                let mode = if keep_axis {
                     CircleOriginMode::Axis
                 } else {
                     CircleOriginMode::End

@@ -1048,6 +1048,79 @@ fn a_tangent_keeps_its_gap_through_an_edit() {
     assert!((axis(&s) - 8.0).abs() < 1e-6, "{}", axis(&s));
 }
 
+/// A matched wall starts on the underside of a plate at z = 6, either by its
+/// initial placement or by flipping from above. Its radius is 4 and its gap is 1.
+fn matched_tangent_on_far_side(flipped: bool) -> (Session, Vec3) {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 6, "corner": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = occ(&s, "Plate");
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    run(&mut s, "component.create", json!({"name": "Rod"}));
+    let z = if flipped { 20.0 } else { -10.0 };
+    run(&mut s, "solid.cylinder", json!({"base": [0, 10, z], "axis": [1, 0, 0], "radius": 4, "height": 10, "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"name": "WallMate", "type": "line_on_plane", "match_tangent_faces": true,
+            "a": {"occurrence": "Plate", "face": [10, 10, 6]},
+            "b": {"occurrence": "Rod", "face": [5, 14, z]}, "offset": 1, "flip": flipped}),
+    );
+    assert!(clean(&r), "{r}");
+    let local_axis = Vec3::new(5.0, 10.0, z);
+    assert_matched_tangent_side(&s, local_axis, 1.0, true);
+    (s, local_axis)
+}
+
+fn assert_matched_tangent_side(s: &Session, axis: Vec3, expected_z: f64, flip: bool) {
+    use solidcraft_doc::joints::{Constraint, JointKind};
+    let joint = s.doc.assembly.joints.iter().find(|j| j.name == "WallMate").unwrap();
+    assert_eq!((joint.kind, joint.constraint, joint.flip), (JointKind::LineOnPlane, Some(Constraint::Tangent), flip));
+    assert!(super::is_model_round_wall_axis(&joint.b.snap));
+    let center = place(s, "Rod", axis);
+    assert!((center.z - expected_z).abs() < 1e-6, "axis: {center:?}, expected z = {expected_z}");
+    let other = place(s, "Rod", Vec3::new(axis.x + 2.0, axis.y, axis.z));
+    assert!((other.z - expected_z).abs() < 1e-6, "axis is no longer parallel: {other:?}");
+}
+
+#[test]
+fn a_matched_tangent_keeps_its_far_side_when_the_wall_is_picked_again() {
+    for flipped in [false, true] {
+        let (mut s, axis) = matched_tangent_on_far_side(flipped);
+        let pick = place(&s, "Rod", Vec3::new(axis.x, axis.y + 4.0, axis.z));
+        let r = run(&mut s, "joint.edit", json!({"joint": "WallMate", "b": {"occurrence": "Rod", "face": [pick.x, pick.y, pick.z]}}));
+        assert!(clean(&r), "{r}");
+        assert_matched_tangent_side(&s, axis, 1.0, true);
+    }
+}
+
+#[test]
+fn a_matched_tangent_keeps_its_far_side_when_the_rule_is_set_again() {
+    for flipped in [false, true] {
+        let (mut s, axis) = matched_tangent_on_far_side(flipped);
+        let r = edit_rule(&mut s, json!({"constraint": "WallMate", "type": "tangent"}));
+        assert!(clean(&r), "{r}");
+        assert_matched_tangent_side(&s, axis, 1.0, true);
+        let r = edit_rule(&mut s, json!({"constraint": "WallMate", "type": "tangent", "flip": true}));
+        assert!(clean(&r), "{r}");
+        assert_matched_tangent_side(&s, axis, 11.0, false);
+    }
+}
+
+#[test]
+fn a_matched_tangent_keeps_its_current_side_after_changing_to_parallel_and_back() {
+    for flipped in [false, true] {
+        let (mut s, axis) = matched_tangent_on_far_side(flipped);
+        let r = edit_rule(&mut s, json!({"constraint": "WallMate", "type": "parallel"}));
+        assert!(clean(&r), "{r}");
+        let r = edit_rule(&mut s, json!({"constraint": "WallMate", "type": "tangent"}));
+        assert!(clean(&r), "{r}");
+        assert_matched_tangent_side(&s, axis, 1.0, true);
+    }
+}
+
 /// A rule changed to one kept as another kind of joint (a mate is planar, a parallel rule is not)
 /// keeps a tag, with the new rule; the same change through joint.edit makes it a plain joint.
 #[test]
