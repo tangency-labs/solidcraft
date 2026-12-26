@@ -1223,10 +1223,21 @@ impl Surface {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         self.check_evaluation_copy_depth(0)?;
+        Ok(self.snapshot_copy_checked())
+    }
+
+    /// [`Surface::snapshot_copy`] of a surface whose nesting the caller has checked
+    /// ([`Surface::check_evaluation_copy_depth`]).
+    pub(crate) fn snapshot_copy_checked(&self) -> Self {
         let mut copy = self.clone_exact_bounded();
-        copy.cache_slot = CacheSlot::default();
+        copy.start_cache_again();
         copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        copy
+    }
+
+    /// Gives this surface an empty cache slot, as a snapshot's surfaces have.
+    pub(crate) fn start_cache_again(&mut self) {
+        self.cache_slot = CacheSlot::default();
     }
 
     /// Exact recursive copy after the caller has validated the complete geometry graph.
@@ -3989,6 +4000,7 @@ impl Surface {
                     crate::surface::plane::p2::PlaneOwner::NoFace,
                     other_uv_domain,
                     approx_tol_3d,
+                    &mut Vec::new(),
                 )
                 .map(|x| {
                     (
@@ -5011,6 +5023,47 @@ impl Surface {
     /// special-case intersection appended before it.
     #[allow(clippy::too_many_arguments)]
     fn global_surface_intersect_into<O: SolutionObject + Copy + PartialEq>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        other: &Self,
+        other_uv_domain: &Extent2d,
+        use_surface_edges: [bool; 2],
+        approx_tol_3d: Option<f64>,
+        ang_tol_rad: Option<f64>,
+        context: Option<SurfaceIntersectContext<'_, O>>,
+        out: &mut SurfaceIntersection,
+    ) -> Result<()> {
+        use crate::surface::plane::spline_section::add_lost_crossings;
+        self.find_surface_intersection_into(
+            k,
+            uv_domain,
+            other,
+            other_uv_domain,
+            use_surface_edges,
+            approx_tol_3d,
+            ang_tol_rad,
+            context,
+            out,
+        )?;
+        // A spline wall that runs along a plane meets it in rulings. A crossing of the two that
+        // was lost beside a touch is added, and everything found stays as it is.
+        let added = match (self.kind(), other.kind()) {
+            (SurfaceKind::BSpline(s), SurfaceKind::Plane(p)) => {
+                add_lost_crossings(k, s, uv_domain, p, other_uv_domain, approx_tol_3d, out)
+            }
+            (SurfaceKind::Plane(p), SurfaceKind::BSpline(s)) => {
+                add_lost_crossings(k, s, other_uv_domain, p, uv_domain, approx_tol_3d, out)
+            }
+            _ => Ok(()),
+        };
+        native_failure(added)?;
+        Ok(())
+    }
+
+    /// [`Self::global_surface_intersect_into`] before the crossings it lost are added.
+    #[allow(clippy::too_many_arguments)]
+    fn find_surface_intersection_into<O: SolutionObject + Copy + PartialEq>(
         &self,
         k: &Kernel,
         uv_domain: &Extent2d,

@@ -1,6 +1,8 @@
 //! SMLib's check of an import's parts, run after the parts are read: on worker threads beside
-//! whatever the caller does next (the design opens at the speed of the read), or as further
-//! steps of a read with no threads ([`super::StepReading::step`]).
+//! whatever the caller does next (the design opens at the speed of the read), later on the
+//! reading thread between a window's frames when that thread asks for it (the browser's page:
+//! [`ImportChecks::defer_on_this_thread`]), or as further steps of a read with no threads
+//! ([`super::StepReading::step`]).
 //!
 //! Each part is checked once per class of the placements of its instances
 //! ([`super::check_class`]): a part placed many times rigidly is checked once, and its warning
@@ -279,7 +281,7 @@ fn heal_parts(
     if let Some(progress) = progress {
         progress.begin(ImportCheckStage::Healing, items.len());
     }
-    let done: Vec<ItemHeal> = {
+    let done: Vec<Option<ItemHeal>> = {
         let outcomes: &[Outcome] = outcomes;
         crate::par::map_on_threads(&items, workers.max(1), |(item, of)| {
             let done = heal_item(jobs, outcomes, *item, of, heals);
@@ -288,24 +290,33 @@ fn heal_parts(
             }
             done
         })
-        .into_iter()
-        .zip(&items)
-        .map(|(done, (item, _))| {
-            done.unwrap_or_else(|| {
-                let label = jobs.iter().find(|j| j.item == *item).map(|j| j.label.clone()).unwrap_or_default();
-                ItemHeal {
-                    note: Some((IssueKind::NeedsRepair, format!("{label}: the tolerance heal failed: it failed in the kernel"))),
-                    ..ItemHeal::default()
-                }
-            })
-        })
-        .collect()
     };
+    healed_parts(jobs, outcomes, &items, done)
+}
+
+/// What healing `items` did ([`heal_item`] on each, `None` where the heal panicked), taken into
+/// the outcomes, the notes, the heals and whether a token stopped it, as [`heal_parts`] returns
+/// them.
+fn healed_parts(
+    jobs: &[Job],
+    outcomes: &mut [Outcome],
+    items: &[(u64, Vec<usize>)],
+    done: Vec<Option<ItemHeal>>,
+) -> (HashMap<u64, (IssueKind, String)>, Option<Arc<ImportHeals>>, bool) {
+    let done = done.into_iter().zip(items).map(|(done, (item, _))| {
+        done.unwrap_or_else(|| {
+            let label = jobs.iter().find(|j| j.item == *item).map(|j| j.label.clone()).unwrap_or_default();
+            ItemHeal {
+                note: Some((IssueKind::NeedsRepair, format!("{label}: the tolerance heal failed: it failed in the kernel"))),
+                ..ItemHeal::default()
+            }
+        })
+    });
     let mut notes = HashMap::new();
     let mut bodies = Vec::new();
     // A heal the token stopped may have ended as no heal: the run is stopped, whatever finished.
     let mut stopped = solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
-    for (done, (item, _)) in done.into_iter().zip(&items) {
+    for (done, (item, _)) in done.zip(items) {
         stopped |= done.stopped;
         for (k, outcome) in done.rechecked {
             if let Some(slot) = outcomes.get_mut(k) {
@@ -335,13 +346,25 @@ struct Settled {
 /// Heal what the checks of `jobs` fail ([`heal_parts`]) and say what they found: the issues of
 /// `jobs` given their outcomes (in the same order), each healed item's note before its first.
 fn settle(jobs: &[Job], mut outcomes: Vec<Outcome>, heals: &Heals, workers: usize, progress: Option<&Shared>) -> Settled {
-    let (mut notes, healed, mut stopped) = if outcomes.iter().any(|o| matches!(o, Outcome::Stopped)) {
+    let (notes, healed, stopped) = if outcomes.iter().any(|o| matches!(o, Outcome::Stopped)) {
         (HashMap::new(), None, true)
     } else {
         heal_parts(jobs, &mut outcomes, heals, workers, progress)
     };
+    settled_as(jobs, &outcomes, notes, healed, stopped)
+}
+
+/// The issues of `jobs` given their outcomes, after the heal ([`settle`]): each healed item's
+/// note (`notes`) before its first.
+fn settled_as(
+    jobs: &[Job],
+    outcomes: &[Outcome],
+    mut notes: HashMap<u64, (IssueKind, String)>,
+    healed: Option<Arc<ImportHeals>>,
+    mut stopped: bool,
+) -> Settled {
     let mut issues = Vec::new();
-    for (job, outcome) in jobs.iter().zip(&outcomes) {
+    for (job, outcome) in jobs.iter().zip(outcomes) {
         if let Some((kind, detail)) = notes.remove(&job.item) {
             issues.push(ImportIssue { kind, item: Some(job.item), part: job.part.clone(), paths: Vec::new(), faces: 0, times: 1, detail });
         }
@@ -412,6 +435,125 @@ fn run(
 /// Held for writing by a test that keeps the check runs open ([`ImportChecks::hold_open_for_tests`]).
 static HOLD_OPEN: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// A run whose checks wait to run on the thread that started it, a part at a time, between the
+/// frames of a window with no other thread to run them on ([`ImportChecks::defer_on_this_thread`]):
+/// the work [`run`] does, in the same order and under the same tokens and validation mode (and
+/// the rigor the read ran under), with what is done so far.
+struct Deferred {
+    jobs: Vec<Job>,
+    heals: Heals,
+    scope: Option<Arc<crate::validation::Scope>>,
+    /// The rigor the read ran under (its design's "Certify geometry"): the frames that run the
+    /// checks are outside the evaluation, and a heal run at another rigor can make other faces
+    /// than the read's own thread would have.
+    rigor: crate::rigor::Rigor,
+    over: Option<solidcraft_smlib::stop::Stop>,
+    /// The outcomes of the jobs checked so far, in job order.
+    outcomes: Vec<Outcome>,
+    /// Once every job is checked and some fail: the items to heal and what healing each did.
+    healing: Option<(Vec<(u64, Vec<usize>)>, Vec<Option<ItemHeal>>)>,
+    /// The kernel forms the jobs' bodies and their parts' bodies had when the read ended (an
+    /// import's part keeps the form SMLib made of the file), held so the checks and heals run
+    /// on them, as they would have in the read: the model that shows the import may let them
+    /// go before the checks run ([`Body::release_kernel_form`]), and a form made again from the
+    /// record is not always the same form. By item; once the checks end, only those of the items
+    /// to heal are held on.
+    forms: Vec<(u64, Body, crate::body::HeldKernelForms)>,
+}
+
+/// The kernel forms of `jobs`' bodies and of their parts' bodies, each body once, by item.
+fn held_forms(jobs: &[Job]) -> Vec<(u64, Body, crate::body::HeldKernelForms)> {
+    let mut seen = std::collections::HashSet::new();
+    jobs.iter()
+        .flat_map(|job| [(job.item, &job.body), (job.item, &job.source.body)])
+        .filter(|(_, body)| seen.insert(Arc::as_ptr(&body.smlib) as usize))
+        .map(|(item, body)| (item, body.clone(), body.held_kernel_forms()))
+        .collect()
+}
+
+impl Deferred {
+    /// Check or heal one part, then the next while `more` says so; what the run found once the
+    /// last is done. Under the run's tokens, validation mode and rigor ([`Shared::run_deferred`]).
+    fn advance(&mut self, shared: &Shared, more: &mut dyn FnMut() -> bool) -> Option<Settled> {
+        loop {
+            // Stopped (a Cancel, or the caller's token): a stopped run keeps nothing it found, so
+            // the parts left are not run one by one to say so.
+            if shared.stop.is_stopped() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+                return Some(settled_as(&self.jobs, &self.outcomes, HashMap::new(), None, true));
+            }
+            match &mut self.healing {
+                None => match self.jobs.get(self.outcomes.len()) {
+                    // As `run`'s `map_on_threads` checks it: guarded, under the caller's scopes.
+                    Some(job) => {
+                        let outcome = crate::par::map_on_threads(std::slice::from_ref(job), 1, check).pop().flatten();
+                        self.outcomes
+                            .push(outcome.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())));
+                        shared.item_finished();
+                    }
+                    // Every job checked: what `settle` does next, a part at a time.
+                    None => {
+                        if self.outcomes.iter().any(|o| matches!(o, Outcome::Stopped)) {
+                            return Some(settled_as(&self.jobs, &self.outcomes, HashMap::new(), None, true));
+                        }
+                        let items = if self.heals.as_read { Vec::new() } else { to_heal(&self.jobs, &self.outcomes) };
+                        if items.is_empty() {
+                            return Some(settled_as(&self.jobs, &self.outcomes, HashMap::new(), None, false));
+                        }
+                        shared.begin(ImportCheckStage::Healing, items.len());
+                        self.forms.retain(|(item, _, _)| items.iter().any(|(to_heal, _)| to_heal == item));
+                        self.healing = Some((items, Vec::new()));
+                        continue;
+                    }
+                },
+                Some((items, done)) => match items.get(done.len()) {
+                    Some(next) => {
+                        let (jobs, outcomes, heals) = (&self.jobs, &self.outcomes, &self.heals);
+                        let one = crate::par::map_on_threads(std::slice::from_ref(next), 1, |(item, of)| heal_item(jobs, outcomes, *item, of, heals));
+                        done.push(one.into_iter().next().flatten());
+                        // As `heal_parts`'s map: a panic in one heal is that item's failure note.
+                        shared.item_finished();
+                    }
+                    None => {
+                        let (notes, healed, stopped) = healed_parts(&self.jobs, &mut self.outcomes, items, std::mem::take(done));
+                        return Some(settled_as(&self.jobs, &self.outcomes, notes, healed, stopped));
+                    }
+                },
+            }
+            if !more() {
+                return None;
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's import checks wait to be run ([`ImportChecks::defer_on_this_thread`]).
+    static DEFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The runs this thread deferred, oldest first, with the [`TICKS`] at which each was deferred.
+    static DEFERRED: std::cell::RefCell<Vec<(u64, std::sync::Weak<Shared>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How many times this thread has called [`ImportChecks::run_deferred`].
+    static TICKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's import checks wait to be run ([`ImportChecks::defer_on_this_thread`]).
+pub(super) fn defers() -> bool {
+    DEFERS.with(std::cell::Cell::get)
+}
+
+/// Count one more call of [`ImportChecks::run_deferred`] or [`ImportChecks::hold_deferred`]: a frame.
+fn next_tick() -> u64 {
+    TICKS.with(|t| {
+        t.set(t.get().saturating_add(1));
+        t.get()
+    })
+}
+
+/// Drop the deferred runs nobody holds any more (their checks stopped with them) and those that
+/// ended (a waiter ran them).
+fn keep_deferred(runs: &mut Vec<(u64, std::sync::Weak<Shared>)>) {
+    runs.retain(|(_, run)| run.upgrade().is_some_and(|run| run.is_deferred()));
+}
+
 /// How a run of the checks ended, for what is kept of its import ([`ImportChecks::after_end`]).
 #[derive(Clone, Debug)]
 pub(super) enum Ended {
@@ -452,6 +594,9 @@ struct Shared {
     after: Mutex<Vec<AfterEnd>>,
     /// The stage under way and how far it is ([`ImportChecks::progress`]).
     progress: Mutex<Progress>,
+    /// The checks still to run, when they wait for the thread that started them
+    /// ([`ImportChecks::defer_on_this_thread`]); `None` once they run, or when a thread runs them.
+    deferred: Mutex<Option<Box<Deferred>>>,
 }
 
 /// What [`Shared::progress`] reports, kept together so a window never sees a stage's new
@@ -530,7 +675,48 @@ impl Shared {
         self.settled.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The checks wait to be run on this thread ([`Self::run_deferred`]).
+    fn is_deferred(&self) -> bool {
+        self.deferred.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    /// Run the deferred checks a part at a time while `more` says so (one part at least), as
+    /// [`run`] runs them: under the caller's token given when they started, the run's own, and the
+    /// validation mode and rigor they started under, a panic ending the run as stopped. Whether
+    /// they have ended (also when none were deferred).
+    fn run_deferred(&self, more: &mut dyn FnMut() -> bool) -> bool {
+        let taken = self.deferred.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(mut deferred) = taken else { return true };
+        for (_, body, forms) in &deferred.forms {
+            body.restore_kernel_forms(forms);
+        }
+        let own = self.stop.clone();
+        let (over, scope, rigor) = (deferred.over.clone(), deferred.scope.clone(), deferred.rigor);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            solidcraft_smlib::stop::scoped(over, || {
+                own.within(|| crate::validation::within(scope, || crate::rigor::with_rigor(rigor, || deferred.advance(self, more))))
+            })
+        }));
+        let mut settled = match ran {
+            Ok(Some(settled)) => settled,
+            Ok(None) => {
+                *self.deferred.lock().unwrap_or_else(PoisonError::into_inner) = Some(deferred);
+                return false;
+            }
+            Err(_) => Settled { issues: Arc::default(), stopped: true, heals: None },
+        };
+        // As in `run`: a Cancel after the last part is a stopped run, nothing it found kept.
+        if self.stop.is_stopped() {
+            settled.stopped = true;
+            settled.heals = None;
+        }
+        self.finish(settled);
+        true
+    }
+
     fn wait(&self) -> Settled {
+        // Deferred checks have no thread to wait for: the waiter runs them.
+        self.run_deferred(&mut || true);
         let mut g = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(s) = g.as_ref() {
@@ -543,6 +729,14 @@ impl Shared {
     /// Wait for the run to settle, polling `stop` every [`WAIT_POLL`] so a caller that cancels
     /// returns `None` without stopping a run other sessions share.
     fn wait_until(&self, mut stop: impl FnMut() -> bool) -> Option<Settled> {
+        // Deferred checks have no thread to wait for: the waiter runs them, a part at a time,
+        // until they end or it stops (leaving the rest deferred). They run under the run's own
+        // tokens, which replace the waiter's, so the waiter's token is read here first.
+        let waiter = solidcraft_smlib::stop::current();
+        let waiter_stopped = || waiter.as_ref().is_some_and(|s| s.is_stopped());
+        if self.is_deferred() && (stop() || !self.run_deferred(&mut || !stop() && !waiter_stopped())) {
+            return None;
+        }
         let mut g = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(s) = g.as_ref() {
@@ -616,6 +810,7 @@ impl ImportChecks {
             wake: Mutex::new(None),
             after: Mutex::new(Vec::new()),
             progress: Mutex::new(Progress { stage: ImportCheckStage::Checking, done: 0, total: 0 }),
+            deferred: Mutex::new(None),
         });
         (ImportChecks(Some(Arc::new(Handle(shared.clone())))), shared)
     }
@@ -666,8 +861,10 @@ impl ImportChecks {
 
     /// Start checking `jobs` on up to `workers` threads, then healing the parts they fail
     /// ([`Heals`]), under the calling thread's validation mode, and under `over` too when given
-    /// (a token that stops them with the caller's work). With no threads (the browser, or none
-    /// can start), they run here before this returns.
+    /// (a token that stops them with the caller's work). On a thread whose checks wait
+    /// ([`Self::defer_on_this_thread`]: the browser's page) they are kept for it to run later,
+    /// between frames ([`Self::run_deferred`]); with no threads otherwise (a browser worker, or
+    /// none can start), they run here before this returns.
     pub(super) fn start(jobs: Vec<Job>, heals: Heals, workers: usize, over: Option<solidcraft_smlib::stop::Stop>) -> ImportChecks {
         if jobs.is_empty() {
             return ImportChecks::default();
@@ -676,6 +873,14 @@ impl ImportChecks {
         // Before the worker starts: the operations panel shows the check from the first frame.
         shared.begin(ImportCheckStage::Checking, jobs.len());
         let scope = crate::validation::current();
+        if defers() {
+            let forms = held_forms(&jobs);
+            *shared.deferred.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(Box::new(Deferred { jobs, heals, scope, rigor: crate::rigor::rigor(), over, outcomes: Vec::new(), healing: None, forms }));
+            let tick = TICKS.with(std::cell::Cell::get);
+            DEFERRED.with(|d| d.borrow_mut().push((tick, Arc::downgrade(&shared))));
+            return checks;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let input = Arc::new((jobs, heals));
@@ -687,6 +892,57 @@ impl ImportChecks {
         #[cfg(target_arch = "wasm32")]
         run(&shared, &jobs, &heals, workers, scope, over);
         checks
+    }
+
+    /// From now on (`true`), the import checks this thread starts wait for it to run them: a
+    /// window with no other thread to run them on (the browser's page) shows an import as soon as
+    /// its parts are read, as the desktop does, and runs SMLib's check of them and their heal
+    /// between its frames ([`Self::run_deferred`]). Anything that waits for them
+    /// ([`Self::wait`], [`Self::wait_until`], [`Self::wait_heals`]) runs what is left there and
+    /// then. Returns whether they waited before. A thread that never asks (the desktop's, the
+    /// CLI's, a browser worker's) keeps running them as it did.
+    pub fn defer_on_this_thread(defer: bool) -> bool {
+        DEFERS.with(|d| d.replace(defer))
+    }
+
+    /// Run the import checks this thread deferred ([`Self::defer_on_this_thread`]), oldest first, a
+    /// part at a time while `more` says so (one part at least): a window calls it once a frame.
+    /// A run deferred since the last call is left for the next, so the frame in between draws the
+    /// import before its checks begin. Whether any deferred run is left: the window asks for
+    /// another frame then.
+    pub fn run_deferred(mut more: impl FnMut() -> bool) -> bool {
+        let tick = next_tick();
+        loop {
+            let next = DEFERRED.with(|d| {
+                let mut d = d.borrow_mut();
+                keep_deferred(&mut d);
+                d.first().map(|(since, run)| (*since, run.upgrade()))
+            });
+            let Some((since, run)) = next else { return false };
+            if since.saturating_add(1) >= tick {
+                return true;
+            }
+            let Some(run) = run else { continue };
+            if !run.run_deferred(&mut more) || !more() {
+                return DEFERRED.with(|d| d.borrow().iter().any(|(_, run)| run.upgrade().is_some_and(|run| run.is_deferred())));
+            }
+        }
+    }
+
+    /// Keep the import checks this thread deferred waiting, in place of [`Self::run_deferred`] for a
+    /// frame that has other work first: a window still opening a file a frame at a time, whose
+    /// imports show only once the whole file is read. They begin from the second frame after the
+    /// last such call, so the frame in between draws what the file opened. Whether any are left.
+    pub fn hold_deferred() -> bool {
+        let tick = next_tick();
+        DEFERRED.with(|d| {
+            let mut d = d.borrow_mut();
+            keep_deferred(&mut d);
+            for (since, _) in d.iter_mut() {
+                *since = tick;
+            }
+            !d.is_empty()
+        })
     }
 
     /// The checks ended stopped by a token: their list is not complete.
