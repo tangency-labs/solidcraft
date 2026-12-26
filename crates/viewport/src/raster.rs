@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use crate::vec::Vec3Ops;
+use cad_geom::view_light::{light_turn, turned_over};
 use cad_values::Vec3;
 
 use crate::Camera;
@@ -87,8 +88,12 @@ pub(crate) struct Light {
 }
 
 impl Light {
-    pub(crate) fn new(view_dir: Vec3) -> Self {
-        let key = (view_dir * 0.8 + Vec3::new(-0.3, 0.2, 0.6)).normalized().unwrap_or(view_dir);
+    /// The key light: 0.8 toward the eye plus (-0.3, 0.2, 0.6), whose part along the world's `up`
+    /// turns over as the view goes below level ([`light_turn`]), so an underside seen from below is
+    /// lit as a top seen from above. The GPU's is `key_light` in viewport.wgsl.
+    pub(crate) fn new(view_dir: Vec3, up: Vec3) -> Self {
+        let offset = turned_over(Vec3::new(-0.3, 0.2, 0.6), up, light_turn(view_dir, up, LIGHT_TURN));
+        let key = (view_dir * 0.8 + offset).normalized().unwrap_or(view_dir);
         let half = (key + view_dir).normalized().unwrap_or(view_dir);
         Self { view_dir, key, half }
     }
@@ -103,10 +108,14 @@ impl Light {
     }
 }
 
+/// How far below level a view has to be (the sine of its angle) to light the model as its mirror
+/// image ([`light_turn`]); the GPU's is `LIGHT_TURN` in viewport.wgsl.
+const LIGHT_TURN: f64 = 0.25;
+
 /// The CPU rasterizer's shading of colour `base` (linear 0..1) on a surface with normal `n` seen
-/// along `view_dir`: the light every picture without a GPU is lit by.
+/// along `view_dir`: the light every picture without a GPU is lit by, in a world whose up is +Z.
 pub fn shade(n: Vec3, view_dir: Vec3, base: [f64; 3]) -> [f64; 3] {
-    Light::new(view_dir).shade(n, base)
+    Light::new(view_dir, Vec3::Z).shade(n, base)
 }
 
 /// Render a scene with the camera into an RGBA canvas of `w × h` pixels.
@@ -160,7 +169,7 @@ fn render_over<const DRAW: bool>(
         Some([(q[0] / q[3] + 1.0) * 0.5 * sw as f64, (1.0 - q[1] / q[3]) * 0.5 * sh as f64, q[2] / q[3]])
     };
     let view_dir = cam.back();
-    let light = Light::new(view_dir);
+    let light = Light::new(view_dir, cam.up.dir());
     // Where the section cap is the visible surface: the depth of the section plane on that
     // pixel's view ray. Written into the depth buffer once the solids are drawn, so the cut face
     // hides see-through faces and edges inside the body, while holes through the cut stay open
@@ -682,8 +691,8 @@ pub fn render_picture(scene: &Scene, cam: &Camera, w: usize, h: usize) -> Canvas
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StandardView;
     use crate::scene::{MAX_SECTION_PLANES, SECTION_HATCH_ANGLES, SceneLine, SceneMesh};
+    use crate::{StandardView, UpAxis};
     use cad_mesh::Mesh;
     use std::sync::Arc;
 
@@ -705,6 +714,44 @@ mod tests {
         // A segment lying on a plane stays, within the slack.
         let on = clip_segment(Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 5.0, 0.0), &both, 1e-9);
         assert_eq!(on, Some((Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 5.0, 0.0))));
+    }
+
+    /// Seen from below, a model is lit as the mirror image of it seen from above, about the world's
+    /// up (Z or Y): an underside toward the eye as bright as a top, and every view from above or
+    /// level lit as before. Orbiting below level, the light turns over smoothly, with no jump.
+    #[test]
+    fn a_model_seen_from_below_is_lit_as_seen_from_above() {
+        for up in [UpAxis::Z, UpAxis::Y] {
+            let back = |view: StandardView| {
+                let mut cam = Camera { up, ..Camera::default() };
+                cam.set_view(view);
+                cam.back()
+            };
+            let u = up.dir();
+            let toward_eye = |view_dir: Vec3| Light::new(view_dir, u).shade(view_dir, [0.5; 3]);
+            let (bottom, top) = (toward_eye(back(StandardView::Bottom)), toward_eye(back(StandardView::Top)));
+            assert!((0..3).all(|k| (bottom[k] - top[k]).abs() < 1e-9), "{up:?}: from below {bottom:?}, from above {top:?}");
+            let mirror = |v: Vec3| v - u * (2.0 * v.dot(u));
+            let (view, n) = (Vec3::new(0.5, -0.6, 0.62).normalized().unwrap(), Vec3::new(0.3, -0.2, 0.93).normalized().unwrap());
+            // a view from above, whichever axis is up
+            let view = if view.dot(u) < 0.0 { mirror(view) } else { view };
+            let below = Light::new(mirror(view), u).shade(mirror(n), [0.5; 3]);
+            let above = Light::new(view, u).shade(n, [0.5; 3]);
+            assert!((0..3).all(|k| (below[k] - above[k]).abs() < 1e-9), "{up:?}: mirrored {below:?}, {above:?}");
+            for view in [StandardView::Top, StandardView::Front, StandardView::Right, StandardView::Iso] {
+                let v = back(view);
+                let before = (v * 0.8 + Vec3::new(-0.3, 0.2, 0.6)).normalized().unwrap();
+                assert_eq!(Light::new(v, u).key, before, "{up:?} {view:?} is lit as before");
+            }
+            // a slope seen through level: each small step of the orbit changes its shade a little
+            let side = if up == UpAxis::Z { Vec3::new(0.0, -1.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
+            let slope = (side + u).normalized().unwrap();
+            let shade_at = |below: f64| Light::new((side - u * below).normalized().unwrap(), u).shade(slope, [0.5; 3])[0];
+            for k in 0..40 {
+                let (a, b) = (k as f64 * 0.01 - 0.05, (k + 1) as f64 * 0.01 - 0.05);
+                assert!((shade_at(a) - shade_at(b)).abs() < 0.03, "{up:?}: a jump between {a} and {b} below level");
+            }
+        }
     }
 
     #[test]
