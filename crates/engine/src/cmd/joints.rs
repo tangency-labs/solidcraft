@@ -255,7 +255,8 @@ pub static COMMANDS: &[CommandSpec] = &[
 pub fn resolve(s: &mut Session) -> joints::Solution {
     reexpress(s);
     recouple(s);
-    resolve_holding(s, &BTreeMap::new())
+    let sol = resolve_holding(s, &BTreeMap::new());
+    settle_cams(s, sol, |s| resolve_holding(s, &BTreeMap::new()))
 }
 
 /// Update placements after an edit without computing a DOF report that the caller discards.
@@ -263,7 +264,8 @@ pub fn resolve(s: &mut Session) -> joints::Solution {
 pub fn place(s: &mut Session) -> joints::Solution {
     reexpress(s);
     recouple(s);
-    place_holding(s, &BTreeMap::new())
+    let sol = place_holding(s, &BTreeMap::new());
+    settle_cams(s, sol, |s| place_holding(s, &BTreeMap::new()))
 }
 
 /// After a Move/Copy moved bodies inside `components` (#26624): the joints with a side on one of
@@ -457,7 +459,7 @@ fn link_offset(doc: &Document, params: &joints::Params, l: &MotionLink) -> Optio
 }
 
 /// The coupled motion links whose ratio or cam table came out otherwise: (index, new ones).
-type Recoupled = Vec<(usize, (f64, Vec<f64>))>;
+pub(super) type Recoupled = Vec<(usize, (f64, Vec<f64>))>;
 
 /// The coupled motion links of `doc` whose ratio or cam table, worked out again from `st`, came
 /// out otherwise than the ones stored.
@@ -473,8 +475,64 @@ fn recoupled(doc: &Document, st: &ModelState) -> Recoupled {
         .collect()
 }
 
+/// The cam links of `doc` whose table a solve left behind: a table holds where the follower
+/// stands seen from the part the cam turns on, so once the solve moves that part against the
+/// follower's guide, it is another one (#41448). A table that differs by rounding alone is the
+/// one the solve used: the follower's tip is read from where it stands, to the last bit.
+pub(super) fn cams_left_behind(doc: &Document, st: &ModelState) -> Recoupled {
+    /// The most a table worked out twice for the same places differs by (mm or radians).
+    const ROUNDING: f64 = 1e-9;
+    let links = doc.assembly.links.iter().enumerate();
+    links
+        .filter(|(_, l)| matches!(l.coupling, Some(joints::Coupling::Cam(_))))
+        .filter_map(|(i, l)| joints::coupling_values(doc, st, l)?.ok().map(|v| (i, l, v)))
+        .filter(|(_, l, (_, t))| t.len() != l.lift.len() || t.iter().zip(&l.lift).any(|(a, b)| (a - b).abs() > ROUNDING))
+        .map(|(i, _, v)| (i, v))
+        .collect()
+}
+
+/// How many times a design is solved again for its cams at most: a cam may turn on a part that
+/// another cam's follower carries, and so on through all of them.
+pub(super) fn cam_rounds(doc: &Document) -> usize {
+    const MOST: usize = 16;
+    doc.assembly.links.iter().filter(|l| matches!(l.coupling, Some(joints::Coupling::Cam(_)))).count().min(MOST)
+}
+
+/// `sol`, the solve that placed the design of `s`, or the one `again` makes where that solve moved
+/// the part a cam turns on: with the cam's table for where the part stands now.
+fn settle_cams(s: &mut Session, mut sol: joints::Solution, mut again: impl FnMut(&mut Session) -> joints::Solution) -> joints::Solution {
+    for _ in 0..cam_rounds(&s.doc) {
+        let behind = cams_left_behind(&s.doc, &s.model.state());
+        if behind.is_empty() {
+            break;
+        }
+        set_recoupled(s.doc_mut(), behind);
+        sol = again(s);
+    }
+    sol
+}
+
+/// Solves `doc`, a design no session holds, for its placements and moves it there, as [`place`]
+/// does a session's: once more for each cam whose bearing the solve moved.
+fn place_in(doc: &mut Document, st: &ModelState) {
+    for round in 0..=cam_rounds(doc) {
+        if round > 0 {
+            let behind = cams_left_behind(doc, st);
+            if behind.is_empty() {
+                break;
+            }
+            set_recoupled(doc, behind);
+        }
+        let sol = joints::solve_holding_with_analysis(doc, st, &joints::Held::new(), joints::Analysis::Placement);
+        // As `apply_solution`, which writes nothing for a solve that places nothing.
+        if !sol.world.is_empty() || !sol.placed.is_empty() {
+            doc.apply_joint_solution(&sol);
+        }
+    }
+}
+
 /// Store the ratios and cam tables [`recoupled`] worked out.
-fn set_recoupled(doc: &mut Document, changed: Recoupled) {
+pub(super) fn set_recoupled(doc: &mut Document, changed: Recoupled) {
     for (i, (r, t)) in changed {
         if let Some(l) = doc.assembly.links.get_mut(i) {
             l.ratio = r;
@@ -532,7 +590,8 @@ fn same_as_a_solve_of_its_own(s: &Session, held: &joints::Held, sol: &joints::So
 fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
     reexpress(s);
     recouple(s);
-    resolve_with_analysis(s, &BTreeMap::new(), analysis, false)
+    let sol = resolve_with_analysis(s, &BTreeMap::new(), analysis, false);
+    settle_cams(s, sol, |s| resolve_with_analysis(s, &BTreeMap::new(), analysis, false))
 }
 
 fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joints::Solution {
@@ -4112,11 +4171,7 @@ fn placed_with_values(s: &Session, values: &BTreeMap<u64, Vec<f64>>) -> Document
     reexpress_and_recouple(&mut doc, &st);
     #[cfg(test)]
     solve_counts::record(joints::Analysis::Placement);
-    let sol = joints::solve_holding_with_analysis(&doc, &st, &joints::Held::new(), joints::Analysis::Placement);
-    // As `apply_solution`, which writes nothing for a solve that places nothing.
-    if !sol.world.is_empty() || !sol.placed.is_empty() {
-        doc.apply_joint_solution(&sol);
-    }
+    place_in(&mut doc, &st);
     doc
 }
 
@@ -4180,10 +4235,7 @@ pub fn reach_preview(
     set_reexpressed(doc, changed);
     let changed = recoupled(doc, st);
     set_recoupled(doc, changed);
-    let sol = joints::solve_holding_with_analysis(doc, st, &joints::Held::new(), joints::Analysis::Placement);
-    if !sol.world.is_empty() {
-        doc.apply_joint_solution(&sol);
-    }
+    place_in(doc, st);
     follow_mirrors_in_pose(doc, st);
     reached
 }
@@ -4225,8 +4277,9 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
     }
     let baseline = doc.clone();
     let held = joints::Held::from([((id, index), from)]);
-    let try_at = |t: f64| {
+    let try_with = |t: f64, tables: Recoupled| {
         let mut trial = baseline.clone();
+        set_recoupled(&mut trial, tables);
         let mut val = from + (clamped - from) * t;
         if let Some(j) = trial.assembly.joints.iter_mut().find(|j| j.id == id) {
             let mut q = j.values.clone();
@@ -4248,6 +4301,20 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
             trial.apply_joint_solution(&sol);
         }
         (trial, sol, val)
+    };
+    // Solved again from the start for each cam whose bearing the drive moves.
+    let try_at = |t: f64| {
+        let mut tried = try_with(t, Vec::new());
+        let mut tables = BTreeMap::new();
+        for _ in 0..cam_rounds(&baseline) {
+            let behind = cams_left_behind(&tried.0, st);
+            if behind.is_empty() {
+                break;
+            }
+            tables.extend(behind);
+            tried = try_with(t, tables.clone().into_iter().collect());
+        }
+        tried
     };
     let (best_doc, sol, best_val) = try_at(1.0);
     if !sol.conflicts.is_empty() {
