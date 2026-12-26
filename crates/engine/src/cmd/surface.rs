@@ -10669,7 +10669,8 @@ mod tests {
     /// keeps its own: with the picks as they were or in another order the area stays
     /// 3200 + 40·√(40² + 1.5²), and the name of the size at x = 80 still sets it: 2.5 there
     /// and on the third face gives 3200 + 40·√(40² + 0.5²). The middle pick alone is the leaning
-    /// face alone. A new box, 5, moves every face by it: 4800, and nothing varies.
+    /// face alone, and then the same face picked at another point goes by the box, flat, and says so.
+    /// A new box, 5, moves every face by it: 4800, and nothing varies.
     #[cfg(feature = "solidcore")]
     #[test]
     fn a_varying_offset_distance_stays_with_its_pick_through_an_edit() {
@@ -10707,6 +10708,14 @@ mod tests {
         edit(&mut s, json!([two]), json!("3"));
         is(&s, leaning(40.0, 1.5), "the middle pick alone");
         assert!(s.doc.find_feature("Off").unwrap().param_names.contains(&next), "the size at x = 80 keeps its name");
+        // the leaning face is the only one left; picked at another point of it, it takes the box's
+        // distance, as a pick of three does, and that is said
+        let reply = edit(&mut s, json!([at(70.0, 10.0)]), json!("3"));
+        is(&s, 1600.0, "the middle face picked at another point");
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("is picked at another point now") && warning.contains("1.5"), "{reply}");
+        run(&mut s, "edit.undo", json!({}));
+        is(&s, leaning(40.0, 1.5), "the middle pick alone, undone");
         run(&mut s, "edit.undo", json!({}));
         edit(&mut s, json!([one, two, three]), json!("5"));
         is(&s, 4800.0, "a new distance");
@@ -10727,6 +10736,11 @@ mod tests {
         let params = json!({"body": "W", "faces": [[20, 0, 20], [60, 0, 20]], "distance": "1", "body_name": "O"});
         run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
         assert!((area(&s, "O") - leaning(80.0, 2.0)).abs() < 1e-6, "{}", area(&s, "O"));
+        // it goes for every pick, so one at another point drops nothing and nothing is said
+        let params = json!({"body": "W", "faces": [[30, 0, 10], [60, 0, 20]], "distance": "1", "body_name": "O"});
+        let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        assert!((area(&s, "O") - leaning(80.0, 2.0)).abs() < 1e-6, "{}", area(&s, "O"));
+        assert!(!reply.to_string().contains("another point"), "{reply}");
         run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"distance": 2}}));
         assert!((area(&s, "O") - 3200.0).abs() < 1e-6, "{}", area(&s, "O"));
         assert!(feature_in_file(&s, "Off").get("varying").is_none());

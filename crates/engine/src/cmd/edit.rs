@@ -6355,8 +6355,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 solidcraft_doc::VaryingFaceDistance::of(varying, pick).map_or_else(|| stored_length(own), |v| varies(own, v))
             };
             // the one for every pick goes for the new ones too
-            let every = varying.iter().find(|v| v.face.is_none()).filter(|_| face_distances.is_empty() && varying.len() == 1);
-            let given_back = every.map_or_else(|| Value::Array(kept.from.iter().map(own).collect()), |v| varies(distance, v));
+            let given_back = varies_on_every_pick(face_distances, varying)
+                .map_or_else(|| Value::Array(kept.from.iter().map(own).collect()), |v| varies(distance, v));
             parameters.insert("distance".into(), given_back);
         }
         offset_picks = Some((given, kept));
@@ -7438,6 +7438,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// The one of `varying` a Surface Offset moves every pick by, new ones too: typed for all of them
+/// (#34045). One an edit kept beside a list of distances is its own pick's, though it is saved
+/// without a face where no other pick is left.
+fn varies_on_every_pick<'a>(
+    face_distances: &[solidcraft_doc::Expr],
+    varying: &'a [solidcraft_doc::VaryingFaceDistance],
+) -> Option<&'a solidcraft_doc::VaryingFaceDistance> {
+    match varying {
+        [one] if one.face.is_none() && face_distances.is_empty() => Some(one),
+        _ => None,
+    }
+}
+
 /// What an edit of a Surface Offset with a distance per face (`old`) drops though its face stays
 /// picked: a distance goes with the pick it was set on, so a face picked at a new point instead
 /// of its saved one takes the window's distance. A pick taken away, its face picked nowhere else,
@@ -7445,10 +7458,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
 /// ones they are, both in the world; `trial` holds the model before the feature.
 fn dropped_face_distances(trial: &Session, old: &FeatureKind, given: &[cad_values::Vec3], kept: &crate::frames::KeptPicks) -> Option<String> {
     let FeatureKind::SurfaceOffset { distance, face_distances, varying, faces, body, .. } = old else { return None };
-    // each pick's own distance, and the last size of one that varies; one that varies the same on
-    // every pick goes on to the new ones
+    if varies_on_every_pick(face_distances, varying).is_some() {
+        return None;
+    }
+    // each pick's own distance, and the last size of one that varies
     let own = |i: usize| {
-        let next = varying.iter().find(|v| v.face == Some(i)).and_then(|v| v.places.then.last()).map(|last| &last.size);
+        let next = solidcraft_doc::VaryingFaceDistance::of(varying, i).and_then(|v| v.places.then.last()).map(|last| &last.size);
         (face_distances.get(i).unwrap_or(distance), next)
     };
     let new: Vec<cad_values::Vec3> = given.iter().zip(&kept.from).filter(|(_, from)| from.is_none()).map(|(p, _)| *p).collect();
