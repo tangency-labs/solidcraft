@@ -3445,9 +3445,12 @@ impl Sketch {
                 group.length = sg.length;
             }
         }
-        if !adopted_copy_groups.is_empty() {
+        let adopted_seed_groups: std::collections::HashSet<String> =
+            self.groups.iter().filter(|b| !b.is_open() && b.texts.iter().any(|t| changed_links.contains(&t.link))).map(|b| b.id.clone()).collect();
+        if !adopted_copy_groups.is_empty() || !adopted_seed_groups.is_empty() {
             for pat in &mut self.patterns {
-                if pat.instances.iter().any(|inst| inst.groups.iter().any(|(_, c)| adopted_copy_groups.contains(c)))
+                if (pat.groups.iter().any(|g| adopted_seed_groups.contains(g))
+                    || pat.instances.iter().any(|inst| inst.groups.iter().any(|(_, c)| adopted_copy_groups.contains(c))))
                     && let Some(sp) = solved.patterns.iter().find(|p| p.id == pat.id)
                 {
                     pat.entities.clone_from(&sp.entities);

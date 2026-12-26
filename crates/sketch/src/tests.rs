@@ -6639,6 +6639,69 @@ fn a_closed_group_patterns_rectangularly_and_circularly_with_exact_dof() {
     let single = sk.patterns.iter().find(|p| p.id == single_pat_id).unwrap();
     assert!(single.entities.contains(&plain_id), "count-1 plain sibling must survive group edit: {:?}", single.entities);
 
+    // Two-level chained group pattern A -> B -> C: removing one member curve from A updates both
+    // B and C cleanly without retiring the B -> C pattern before B is processed.
+    let mut chain = Sketch::new();
+    let la = chain.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let lb = chain.add_line(v(0.0, 4.0), v(10.0, 4.0), None, None, None).unwrap();
+    let la_id = chain.curves[la].id.clone();
+    let lb_id = chain.curves[lb].id.clone();
+    let ga = chain.make_group(&[la_id.clone(), lb_id.clone()], GroupScale::Fixed, None, None).unwrap().group;
+    let rect_kind = |dx: f64, dy: f64| SketchPatternKind::Rectangular {
+        dir: v(dx, dy).normalized().unwrap(),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: v(dx, dy).len(),
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    let p_ab = chain.fresh("pat").unwrap();
+    let k_ab = rect_kind(20.0, 0.0);
+    chain.patterns.push(SketchPattern {
+        id: p_ab,
+        entities: vec![la_id.clone(), lb_id.clone()],
+        kind: k_ab.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![ga.clone()],
+    });
+    let idx_ab = chain.patterns.len() - 1;
+    chain.update_pattern(idx_ab, k_ab).unwrap();
+    let gb = chain.patterns[idx_ab].instances[0].groups[0].1.clone();
+    let gb_curves = chain.groups.iter().find(|b| b.id == gb).unwrap().curves.clone();
+    let p_bc = chain.fresh("pat").unwrap();
+    let k_bc = rect_kind(0.0, 20.0);
+    chain.patterns.push(SketchPattern {
+        id: p_bc,
+        entities: gb_curves,
+        kind: k_bc.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![gb.clone()],
+    });
+    let idx_bc = chain.patterns.len() - 1;
+    chain.update_pattern(idx_bc, k_bc).unwrap();
+    let gc = chain.patterns[idx_bc].instances[0].groups[0].1.clone();
+    chain.open_group(&ga).unwrap();
+    let drop_i = chain.curve_index(&lb_id).unwrap();
+    chain.remove_curves(&[drop_i]);
+    chain.close_group(&ga).unwrap();
+    assert_eq!(chain.patterns.len(), 2, "both A->B and B->C patterns survive deleting a curve from A");
+    assert_eq!(chain.groups.iter().find(|b| b.id == gb).unwrap().curves.len(), 1);
+    assert_eq!(chain.groups.iter().find(|b| b.id == gc).unwrap().curves.len(), 1);
+    assert!(chain.validate_groups().is_ok());
+    assert!(chain.validate_patterns().is_ok());
+
     // `sync_group_sources` is atomic: a collapsed pattern group leaves an earlier text group's
     // link source unchanged when sync returns `false`.
     let mut atomic = text_sketch("AB", v(0.0, 0.0), 8.0);

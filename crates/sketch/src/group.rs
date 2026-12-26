@@ -2129,6 +2129,8 @@ impl Sketch {
         let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::from([seed_id.to_string()]);
         let mut visited: HashSet<String> = HashSet::from([seed_id.to_string()]);
         let mut old_curves_by_group: HashMap<String, Vec<String>> = HashMap::new();
+        let mut deferred_drop_curves: Vec<String> = Vec::new();
+        let mut deferred_drop_pts: Vec<String> = Vec::new();
         if let Some(old) = old_seed_curves_hint {
             old_curves_by_group.insert(seed_id.to_string(), old.to_vec());
         }
@@ -2264,10 +2266,8 @@ impl Sketch {
                 }
 
                 // Update every instance cleanly, resolving fresh indices from stable ids on each
-                // pass, and defer removals until all instances of `pat` are written back so
-                // `remove_curves` / `remove_points` never prune `pat` mid-update.
-                let mut deferred_drop_curves: Vec<String> = Vec::new();
-                let mut deferred_drop_pts: Vec<String> = Vec::new();
+                // pass, and defer all removals until the entire BFS propagation finishes so
+                // downstream chained patterns (`A -> B -> C`) are never pruned before their turn.
                 for inst_idx in 0..pat.instances.len() {
                     let Some(copy_id) =
                         pat.instances.get(inst_idx).and_then(|inst| inst.groups.iter().find(|(s, _)| s == &cur_seed)).map(|(_, c)| c.clone())
@@ -2512,17 +2512,17 @@ impl Sketch {
                 if let Some(slot) = self.patterns.iter_mut().find(|p| p.id == pat_id) {
                     *slot = pat;
                 }
-                let drop_curves: Vec<usize> = deferred_drop_curves.iter().filter_map(|cid| self.curve_index(cid)).collect();
-                if !drop_curves.is_empty() {
-                    self.remove_curves(&drop_curves);
-                }
-                let used: HashSet<usize> = self.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
-                let orphan_pts: Vec<usize> =
-                    deferred_drop_pts.iter().filter_map(|pid| self.point_index(pid)).filter(|pi| *pi != 0 && !used.contains(pi)).collect();
-                if !orphan_pts.is_empty() {
-                    self.remove_points(&orphan_pts);
-                }
             }
+        }
+        let drop_curves: Vec<usize> = deferred_drop_curves.iter().filter_map(|cid| self.curve_index(cid)).collect();
+        if !drop_curves.is_empty() {
+            self.remove_curves(&drop_curves);
+        }
+        let used: HashSet<usize> = self.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
+        let orphan_pts: Vec<usize> =
+            deferred_drop_pts.iter().filter_map(|pid| self.point_index(pid)).filter(|pi| *pi != 0 && !used.contains(pi)).collect();
+        if !orphan_pts.is_empty() {
+            self.remove_points(&orphan_pts);
         }
         Ok(())
     }

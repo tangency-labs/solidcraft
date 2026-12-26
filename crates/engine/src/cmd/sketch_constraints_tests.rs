@@ -4907,6 +4907,24 @@ fn patterning_a_closed_group_keeps_shape_syncs_edits_and_round_trips() {
         sk.validate_patterns().unwrap();
     }
 
+    // Count-1 pattern of a text-bearing group updates `pat.entities` when text outlines rebuild
+    // so the pattern association survives at count == 1.
+    let mut one_txt = new_sketch();
+    run(&mut one_txt, "parameters.add", json!({"name": "tag", "expression": "\"I\"", "unit": "text"}));
+    let ot = run(&mut one_txt, "sketch.text", json!({"at": [0, 0], "text_expression": "tag", "height": 8}));
+    let oc = ids(&ot["curves"])[0].clone();
+    let og = run(&mut one_txt, "sketch.group.make", json!({"curves": [&oc], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    run(&mut one_txt, "sketch.pattern.rectangular", json!({"entities": [&og], "count": 1, "spacing": 30}));
+    run(&mut one_txt, "parameters.change", json!({"name": "tag", "expression": "\"AB\""}));
+    {
+        let sk = sketch(&one_txt);
+        assert_eq!(sk.patterns.len(), 1, "count-1 text-group pattern survives text rebuild");
+        let seed_curves = &sk.groups.iter().find(|b| b.id == og).unwrap().curves;
+        assert_eq!(&sk.patterns[0].entities, seed_curves);
+        sk.validate_groups().unwrap();
+        sk.validate_patterns().unwrap();
+    }
+
     // Saving a design while a group is open with a newly added pattern inside it must still pass
     // format validation and close cleanly on reopen without splitting the untrusted pattern across
     // the group boundary (`close_open_groups_as_saved` takes nothing drawn while open).

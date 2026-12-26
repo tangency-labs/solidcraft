@@ -3102,9 +3102,8 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", icon).with(json!({"pattern":pattern.id})));
         }
     }
-    // The group of the selected members, axis line, or text entity (when all grouped curves belong
-    // to a single group, so selecting multiple patterned copy groups does not act on an arbitrary
-    // first one).
+    // The group of the selected members, axis line, or text entity (when members of more than one
+    // group are selected, offer the first group's items once).
     let text_entity = crate::sketch_text::selected_entity(app);
     let mut touched_groups = Vec::new();
     for g in curves.iter().filter_map(|c| ss.sketch.group_of(c)).chain(text_entity.as_deref().and_then(|e| ss.sketch.group_of(e))) {
@@ -3113,7 +3112,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         }
     }
     let any_group = !touched_groups.is_empty();
-    let in_group = if touched_groups.len() == 1 { touched_groups.first().copied() } else { None };
+    let in_group = touched_groups.first().copied();
     if let Some(group) = in_group {
         v.extend(group_items(app, sid, &group.id, true));
     }
