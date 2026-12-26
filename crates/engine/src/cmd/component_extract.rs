@@ -222,6 +222,16 @@ fn prune_params(doc: &mut Document) {
             }
         }
         used.extend(doc.assembly.exprs().into_iter().flat_map(|(_, _, e)| references(e)));
+        // So do a motion study's curves, where `step` and `t` are their own variables, and its
+        // parameter keys.
+        used.extend(doc.assembly.study_curve_exprs().into_iter().flat_map(references).filter(|name| name != "step" && name != "t"));
+        for key in doc.assembly.studies.iter().flat_map(|study| &study.params) {
+            used.insert(key.name.clone());
+            used.extend(match solidcraft_doc::text_params::is_built(&key.value) {
+                true => solidcraft_doc::text_params::references(&key.value),
+                false => references(&key.value),
+            });
+        }
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
         // A quantity and a built part number name parameters too.
         for m in std::iter::once(&doc.metadata).chain(doc.components.iter().map(|c| &c.metadata)) {
@@ -1652,7 +1662,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
-        f.link_faces = faces;
+        f.link_faces = faces.into();
     }
     let path = stored(s.path.as_deref(), file);
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
@@ -2272,6 +2282,38 @@ mod tests {
         let cable = row(&mut new);
         assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1450.0), &json!("CAB-9")), "{cable}");
         assert!(!new.doc.params.iter().any(|p| p.name == "unused"), "a parameter nothing names still stays behind");
+    }
+
+    /// Motion study curves and parameter keys name parameters too.
+    #[test]
+    fn the_new_design_keeps_the_parameters_its_motion_study_curves_and_parameter_keys_name() {
+        let dir = folder("study-parameters");
+        let (mut s, plate, _) = assembly();
+        for (name, value) in [("lift", "2 mm"), ("sweep", "3 mm"), ("scale", "2")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+        }
+        run(&mut s, "component.activate", json!({"component": plate}));
+        let base = s.doc.occurrences.iter().find(|o| o.parent == plate).unwrap().id;
+        let slider = run(&mut s, "component.create", json!({"name": "Slide", "parent": plate, "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "SlideBody"}));
+        let rail = run(&mut s, "joint.as_built", json!({"type": "slider", "a": base, "b": slider, "name": "Rail"}))["joint"].as_u64().unwrap();
+        run(
+            &mut s,
+            "motion.study",
+            json!({"name": "Travel", "steps": 10,
+                "keys": [{"joint": rail, "points": [[0, 0], [10, 4]], "curves": ["lift * t"]}],
+                "params": [{"step": 0, "name": "sweep", "value": "scale * 2"}]}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let path = dir.join("plate.solidcraft");
+        run(&mut s, "component.extract", json!({"component": plate, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        let held: Vec<&str> = new.doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+        assert_eq!(held, ["plate_h", "lift", "sweep", "scale"], "what nothing names still stays behind");
+        run(&mut new, "motion.play", json!({"study": "Travel", "step": 5}));
+        assert_eq!(new.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values, vec![1.0]);
     }
 
     #[test]
