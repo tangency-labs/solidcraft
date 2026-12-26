@@ -193,6 +193,16 @@ pub fn annotated_faces(b: &crate::ModelBody, name: &str) -> Vec<usize> {
     crate::drawing::dimension::faces_named(b, name).0
 }
 
+/// The edge of `b` that a model annotation's edge `name` finds, as [`Document::finds_one`] reads it:
+/// the one with that name, else the one left between the faces it names, which a later change can
+/// have cut and named anew.
+pub fn annotated_edge(b: &crate::ModelBody, name: &str) -> Option<usize> {
+    match crate::name_lookup::BodyEdges::new(b).matching(name) {
+        Some(crate::name_lookup::EdgeMatch::Edge(edge)) => Some(edge),
+        _ => None,
+    }
+}
+
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }

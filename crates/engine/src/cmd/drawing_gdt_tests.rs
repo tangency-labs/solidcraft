@@ -1347,6 +1347,26 @@ fn annotation_compare_does_not_trust_an_id_on_two_things_that_have_nothing_in_co
     assert_eq!((wall["change"].as_str(), reasons(&wall)), (Some("unresolved"), vec![reason("datum_feature", "unresolved")]), "{wall}");
 }
 
+/// A cut through a neighbouring face names an edge anew. An edge that is still one is the same edge;
+/// one that is in two pieces stays open.
+#[test]
+fn annotation_compare_follows_an_edge_whose_face_was_cut_in_two() {
+    let (mut s, plane, size, _) = annotated_plate();
+    let edge =
+        json!({"plane": plane, "controls": {"edge": {"edge": [20, 0, 30]}}, "at": [20, 55], "characteristic": "straightness", "tolerance_mm": 0.05});
+    let edge = run(&mut s, "annotation.frame.add", edge)["id"].as_u64().unwrap();
+    let saved = SavedVersion::of(&s, "sawn");
+    // From x 55 to 57, clear of the hole (34 to 46): the front is two faces now, and the hole's rim
+    // on it is where it was.
+    run(&mut s, "solid.box", json!({"corner": [55, -1, -1], "length": 2, "width": 42, "height": 32, "operation": "cut", "name": "Saw"}));
+    let reply = run(&mut s, "annotation.compare", json!({"path": saved.path}));
+    let row = compared(&reply, "dimension", size.as_str());
+    assert_eq!((row["change"].as_str(), row["causes"].is_null()), (Some("unchanged"), true), "{row}");
+    // The top's front edge, 80 long, is 55 and 23 long pieces.
+    let row = compared(&reply, "frame", edge);
+    assert_eq!((row["change"].as_str(), reasons(&row)), (Some("unresolved"), vec![reason("reference", "unresolved")]), "{row}");
+}
+
 /// A pattern's copies are numbered along its second direction first: another quantity there gives a
 /// copy's name to another hole, so a frame on one stays open; along the first it doesn't.
 #[test]

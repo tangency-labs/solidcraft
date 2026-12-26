@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cad_values::Region2;
-use solidcraft_doc::annotations::annotated_faces;
+use solidcraft_doc::annotations::{annotated_edge, annotated_faces};
 use solidcraft_doc::persistent_name::{EdgeName, FaceName, Suffix};
 use solidcraft_doc::{FeatureKind, ModelBody, ModelState, PatternKind, naming};
 use solidcraft_geom::prelude::*;
@@ -143,7 +143,7 @@ impl<'a> Scopes<'a> {
             return Scope::Same;
         }
         if !self.room() {
-            return Scope::Open(format!("more than {MAX_MEASURED} faces and edges differ, and this one was not measured"));
+            return not_measured();
         }
         let change = match measure_faces(a, &old, b, &new) {
             Scope::Changed(change) => change,
@@ -182,8 +182,7 @@ impl<'a> Scopes<'a> {
         let (Some(a), Some(b)) = (before.bodies.get(pair.0), after.bodies.get(pair.1)) else { return false };
         let (Ok(ra), Ok(rb)) = (a.body.try_record(), b.body.try_record()) else { return false };
         if kind == "edge" {
-            let (names, names_now) = (self.names_of_edges(0, pair.0), self.names_of_edges(1, pair.1));
-            return one_named(&names, old).zip(one_named(&names_now, new)).is_some_and(|(e, f)| same_edge(ra, e, rb, f));
+            return self.edge_named(0, pair.0, old).zip(self.edge_named(1, pair.1, new)).is_some_and(|(e, f)| same_edge(ra, e, rb, f));
         }
         match (annotated_faces(a, old).as_slice(), annotated_faces(b, new).as_slice()) {
             ([f], [g]) if kind == "face" => same_face(ra, *f, rb, *g) || (self.room() && measure_faces(a, &[*f], b, &[*g]) == Scope::Same),
@@ -201,10 +200,25 @@ impl<'a> Scopes<'a> {
         names
     }
 
+    /// The edge `name` finds on a body: the one with that name, else the one its faces lead to
+    /// after a later change cut and renamed them. Only the second is looked up a limited number of
+    /// times.
+    fn edge_named(&mut self, side: usize, index: usize, name: &str) -> Option<usize> {
+        let names = self.names_of_edges(side, index);
+        if let Some(edge) = one_named(&names, name) {
+            return Some(edge);
+        }
+        if names.iter().any(|n| n == name) || !self.room() {
+            return None;
+        }
+        self.body(side, index).and_then(|b| annotated_edge(b, name))
+    }
+
     fn compare_edge(&mut self, pair: Pair, name: &str) -> Scope {
         let one_body = self.same_body(pair);
-        let (old_names, new_names) = (self.names_of_edges(0, pair.0), self.names_of_edges(1, pair.1));
-        let (Some(e), Some(f)) = (one_named(&old_names, name), one_named(&new_names, name)) else { return Scope::NotFound };
+        let (Some(e), Some(f)) = (self.edge_named(0, pair.0, name), self.edge_named(1, pair.1, name)) else {
+            return if self.measured > MAX_MEASURED { not_measured() } else { Scope::NotFound };
+        };
         if one_body && e == f {
             return Scope::Same;
         }
@@ -217,10 +231,10 @@ impl<'a> Scopes<'a> {
             return Scope::Same;
         }
         if !self.room() {
-            return Scope::Open(format!("more than {MAX_MEASURED} faces and edges differ, and this one was not measured"));
+            return not_measured();
         }
         if let Some(m) = (0..rb.edges.len()).find(|m| *m != f && same_edge(ra, e, rb, *m)) {
-            let other = new_names.get(m).cloned().unwrap_or_default();
+            let other = self.names_of_edges(1, pair.1).get(m).cloned().unwrap_or_default();
             return Scope::Open(format!(
                 "edge `{name}` is at another place now, and edge `{other}` is where it was: the names may have changed over"
             ));
@@ -263,6 +277,10 @@ impl<'a> Scopes<'a> {
                 .then(|| format!("it is a copy of pattern `{label}`, whose second quantity changed, and with it the numbers of its copies"))
         })
     }
+}
+
+fn not_measured() -> Scope {
+    Scope::Open(format!("more than {MAX_MEASURED} faces and edges differ, and this one was not measured"))
 }
 
 /// Where `name` is in `names`, when it is there once.
