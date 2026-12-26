@@ -247,8 +247,9 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
-    /// Each datum, frame or dimension not written, with why, and one line with how many notes
-    /// were left out (notes are not written to STEP).
+    /// Each datum, frame or dimension not written, with why, and how many notes were left out
+    /// (notes are not written to STEP): one line for the notes that are part of the requirements,
+    /// one for the personal ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }

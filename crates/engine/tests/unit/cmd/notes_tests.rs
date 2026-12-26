@@ -154,3 +154,48 @@ fn deleting_a_component_takes_its_notes_and_annotation_planes() {
     assert_eq!(run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().len(), 4, "one step, which Undo brings back");
     assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"].as_array().unwrap().len(), 2);
 }
+
+/// #36559: a note is personal unless `requirement` is set, on adding or later; `note.list` lists
+/// both kinds or one, each change is one undo step, and a design keeps the flag when saved.
+#[test]
+fn a_note_can_be_part_of_the_requirements() {
+    let mut s = crate::session();
+    let personal = run(&mut s, "note.add", json!({"anchor": [0.0, 0.0, 0.0], "text": "Ask about the finish"}))["note"].as_u64().unwrap();
+    let required =
+        run(&mut s, "note.add", json!({"anchor": [1.0, 0.0, 0.0], "text": "Ream after plating", "requirement": true}))["note"].as_u64().unwrap();
+    let ids = |s: &mut Session, params: Value| -> Vec<u64> {
+        run(s, "note.list", params)["notes"].as_array().unwrap().iter().map(|n| n["id"].as_u64().unwrap()).collect()
+    };
+    let listed = run(&mut s, "note.list", json!({}));
+    assert_eq!((&listed["notes"][0]["requirement"], &listed["notes"][1]["requirement"]), (&json!(false), &json!(true)));
+    assert_eq!(ids(&mut s, json!({})), [personal, required], "without the filter, every note");
+    assert_eq!(ids(&mut s, json!({"requirement": true})), [required]);
+    assert_eq!(ids(&mut s, json!({"requirement": false})), [personal]);
+
+    // Changing the text leaves the flag; changing the flag leaves the text, and Undo takes it back.
+    run(&mut s, "note.update", json!({"note": required, "text": "Ream after plating, both holes"}));
+    assert_eq!(ids(&mut s, json!({"requirement": true})), [required]);
+    run(&mut s, "note.update", json!({"note": personal, "requirement": true}));
+    assert_eq!(ids(&mut s, json!({"requirement": true})), [personal, required]);
+    assert_eq!(s.doc.notes[0].text, "Ask about the finish");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(ids(&mut s, json!({"requirement": true})), [required]);
+    run(&mut s, "note.update", json!({"note": required, "requirement": false}));
+    assert!(ids(&mut s, json!({"requirement": true})).is_empty(), "a personal note again");
+    run(&mut s, "edit.undo", json!({}));
+
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_str(&saved).unwrap());
+    assert_eq!(ids(&mut reopened, json!({"requirement": true})), [required]);
+
+    // Only true or false: a caller that has its parameters checked is refused anything else.
+    s.param_check = crate::schema::ParamCheck::Strict;
+    for (id, params) in [
+        ("note.add", json!({"text": "x", "requirement": "yes"})),
+        ("note.update", json!({"note": required, "requirement": 1})),
+        ("note.list", json!({"requirement": "all"})),
+    ] {
+        assert!(s.execute(id, &params).is_err(), "{id} {params}");
+    }
+    assert_eq!(s.doc.notes.len(), 2);
+}

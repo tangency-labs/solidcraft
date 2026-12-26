@@ -6293,7 +6293,15 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         report.not_written.extend(gone);
         // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
         // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
-        match s.doc.notes.len() {
+        // Those that are part of the requirements (#36559) are not written yet either, and counted
+        // on their own line.
+        let required = s.doc.notes.iter().filter(|n| n.requirement).count();
+        match required {
+            0 => {}
+            1 => report.not_written.push("1 requirement note: requirement notes are not written to STEP".to_owned()),
+            n => report.not_written.push(format!("{n} requirement notes: requirement notes are not written to STEP")),
+        }
+        match s.doc.notes.len() - required {
             0 => {}
             1 => report.not_written.push("1 note: notes are not written to STEP".to_owned()),
             n => report.not_written.push(format!("{n} notes: notes are not written to STEP")),

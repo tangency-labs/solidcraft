@@ -2463,6 +2463,29 @@ fn step_export_with_pmi_lists_the_notes_it_leaves_out() {
     assert_eq!(reply["pmi"]["not_written"], json!(["2 notes: notes are not written to STEP"]), "{reply}");
 }
 
+/// #36559: notes that are part of the requirements are not written either yet, and the reply counts
+/// them apart from the personal ones.
+#[test]
+fn step_export_with_pmi_counts_requirement_notes_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-requirement-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Noted.step");
+    let left_out = |s: &mut Session| {
+        let reply = run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("Ream after plating"));
+        reply["pmi"]["not_written"].clone()
+    };
+    run(&mut s, "note.add", json!({"text": "Ream after plating", "anchor": [10, 5, 10], "requirement": true}));
+    assert_eq!(left_out(&mut s), json!(["1 requirement note: requirement notes are not written to STEP"]));
+    run(&mut s, "note.add", json!({"text": "Ask about the finish", "anchor": [0, 0, 10]}));
+    run(&mut s, "note.add", json!({"text": "Break sharp edges", "anchor": [0, 5, 10], "requirement": true}));
+    let both = left_out(&mut s);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(both, json!(["2 requirement notes: requirement notes are not written to STEP", "1 note: notes are not written to STEP"]));
+}
+
 /// RFC 0025 S4: export with PMI, insert the file with `pmi: true`, export again: the datums
 /// (on faces and an edge) and the frames come back on the imported faces and edges, with their
 /// letters, characteristics, zones, modifiers and datums, every reference found; the second

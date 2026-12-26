@@ -3777,6 +3777,42 @@ fn a_note_callout_edits_deletes_and_hides_like_the_rest_of_the_model() {
     assert!(h.at(&callout).is_err(), "a hidden note has no callout");
 }
 
+/// #36559: Part of the requirements, in Add Note's panel: off for a new note, which is personal;
+/// switched on, the note is added with it; a double-click on the note shows it as it is, and
+/// switching it off makes the note personal again, one undo step each. Typing goes on after a
+/// click on the switch.
+#[test]
+fn the_note_panels_switch_makes_a_note_part_of_the_requirements() {
+    let mut h = notes_block();
+    let flags = |h: &Harness| h.app.session.doc.notes.iter().map(|n| (n.text.clone(), n.requirement)).collect::<Vec<_>>();
+    let switch = json!({"handle": "dialog:note_requirement"});
+    let on = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Note(k)) => k.requirement,
+        _ => panic!("the note tool is open"),
+    };
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [15, 10, 10]}}, {"text": "Personal"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h), [("Personal".to_string(), false)], "off unless switched on");
+
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [30, 20, 10]}}, {"text": "Ream after"}, {"click": switch.clone()}])).unwrap();
+    assert!(on(&h));
+    h.run(&json!([{"text": " plating"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h)[1], ("Ream after plating".to_string(), true));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+    let callout = json!({"handle": format!("note:{}", h.app.session.doc.notes[1].id)});
+    h.run(&json!([{"click": callout.clone()}, {"click": callout, "double": true}])).unwrap();
+    assert!(on(&h), "the switch shows what the note is");
+    h.run(&json!([{"click": switch}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h)[1], ("Ream after plating".to_string(), false), "a personal note again, its text as it was");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(flags(&h)[1].1);
+}
+
 /// Add Note Here, in the view's right-click menu over the model, starts the tool with its point
 /// at the exact place right-clicked, so typing and Enter add the note there.
 #[test]
