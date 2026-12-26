@@ -12,6 +12,7 @@ use crate::topology::brep::trim_extend::curved::extend_trim_on_surface;
 use crate::topology::brep::trim_extend::extend_trim;
 
 mod narrow;
+mod one_curve;
 mod seam;
 
 const TOL: f64 = 1e-6;
@@ -878,10 +879,8 @@ fn a_round_hole_is_shrunk_and_grown() {
 }
 
 /// The same hole in two arcs, as an import has it: both picked, they move as one circle (the
-/// corners smooth, end to end). The upper one alone 2 in: the other bends the same way, and the
-/// moved half circle of radius 3 is carried on down its tangents x = 7 and x = 13 to it, two
-/// edges added: 4.5 pi and what the lower half circle holds between them, 12 + 25 asin(3/5). 2
-/// out, the other bends away and never meets it: refused.
+/// corners smooth, end to end). The upper one alone, 2 in or out, would leave the lower one where
+/// it was: refused, saying to pick it too.
 #[test]
 fn a_round_hole_of_two_arcs_moves_whole() {
     let mut k = Kernel::default();
@@ -896,15 +895,19 @@ fn a_round_hole_of_two_arcs_moves_whole() {
         assert!((a - (400.0 - r * r * PI)).abs() < 1e-6, "{d}: {a}");
         assert_eq!(added, 0);
     }
-    let (a, added) = moved(&mut k, &s, &both[..1], 2.0);
-    let want = 400.0 - (4.5 * PI + 12.0 + 25.0 * det::asin(0.6));
-    assert!((a - want).abs() < 1e-6, "{a}");
-    assert_eq!(added, 2);
     let one = edges_at(&k, &s.0, &both[..1]);
-    assert!(matches!(
+    for out in [
         shrink_trim(&mut k, &s.0, s.1, &one, 2.0),
-        Err(SolidError::Unsupported { .. })
-    ));
+        extend_hole_trim(&mut k, &s.0, s.1, &one, 2.0),
+    ] {
+        match out {
+            Err(SolidError::Unsupported { reason, .. }) => {
+                assert!(reason.contains("pick the others too"), "{reason}");
+            }
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("half a circle moved"),
+        }
+    }
 }
 
 /// A square hole of side 10 in the 20 square (100 of 400 cut out). Its side x = 15 moved 2 into

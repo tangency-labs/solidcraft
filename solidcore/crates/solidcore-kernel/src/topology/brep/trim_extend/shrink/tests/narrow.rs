@@ -9,7 +9,7 @@ use crate::surface::plane::Plane;
 
 /// A step of an outline drawn from a point in a direction.
 #[derive(Clone, Copy)]
-enum Go {
+pub(super) enum Go {
     /// Straight on this far.
     On(f64),
     /// A quarter turn to the left or to the right, from tangent to tangent this long: on a plane
@@ -21,7 +21,7 @@ use Go::{Left, On, Right};
 
 /// The points where the steps `go` from `at` in the direction `way` start and end, and between
 /// each two the middle of a straight one or the corner of the tangents of a turn (`true`).
-fn drawn(mut at: [f64; 2], mut way: [f64; 2], go: &[Go]) -> Vec<([f64; 2], bool)> {
+pub(super) fn drawn(mut at: [f64; 2], mut way: [f64; 2], go: &[Go]) -> Vec<([f64; 2], bool)> {
     let mut out = vec![(at, false)];
     for step in go {
         let (len, next, turns) = match *step {
@@ -270,7 +270,7 @@ fn a_closed_edge_with_a_waist_is_pulled_back_half_its_width() {
 /// (0, 10) and y up it: exactly on it. With `u` the tangent of half the angle `x / 10`, a
 /// quadratic of the parameter as `y` is, its point is (-20 u, 10 (1 - u^2), y (1 + u^2)) over
 /// 1 + u^2: rational of degree 6.
-fn on_half_cylinder(drawn: &[([f64; 2], bool)]) -> Curve {
+pub(super) fn on_half_cylinder(drawn: &[([f64; 2], bool)]) -> Curve {
     let choose = |n: usize, i: usize| (0..i).fold(1.0, |c, j| c * (n - j) as f64 / (j + 1) as f64);
     // the product of two polynomials by their Bezier coefficients
     let times = |a: &[f64], b: &[f64]| -> Vec<f64> {
@@ -494,12 +494,12 @@ fn a_curve_that_crosses_itself_is_told() {
 }
 
 /// The face on `surface` bounded by `outline`, with the hole `hole` drawn round counter-clockwise
-/// (so its loop runs the other way along it), one edge.
-fn with_hole(
+/// (so its loop runs the other way along it), in one edge or several, each from the last one's end.
+pub(super) fn with_hole(
     k: &mut Kernel,
     surface: Surface,
     outline: Vec<(Curve, OrientType)>,
-    hole: Curve,
+    hole: Vec<Curve>,
 ) -> (Brep, FaceId) {
     let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
@@ -507,10 +507,10 @@ fn with_hole(
     let g = Grown {
         surface,
         domain,
-        counts: vec![outline.len(), 1],
+        counts: vec![outline.len(), hole.len()],
         curves: outline
             .into_iter()
-            .chain([(hole, OrientType::Opposite)])
+            .chain(hole.into_iter().rev().map(|c| (c, OrientType::Opposite)))
             .map(|(curve, orientation)| NewCurve {
                 from: None,
                 curve,
@@ -537,7 +537,7 @@ fn sheet_with(k: &mut Kernel, hole: Curve) -> (Brep, FaceId) {
         .into_iter()
         .map(|c| (c, OrientType::Same))
         .collect();
-    with_hole(k, surface, outline, hole)
+    with_hole(k, surface, outline, vec![hole])
 }
 
 /// The hole of [`a_closed_edge_with_a_waist_is_pulled_back_half_its_width`]'s outline, one edge
@@ -684,7 +684,7 @@ fn a_hole_in_a_tube_is_refused_where_it_reaches_the_seam() {
     let surface = seam::round_surface(&k, 10.0, 10.0, 20.0);
     let hole = on_half_cylinder(&hole);
     let long = hole.length(&k, &hole.natural_interval(), 1e-9).unwrap();
-    let (mut b, f) = with_hole(&mut k, surface, outline, hole);
+    let (mut b, f) = with_hole(&mut k, surface, outline, vec![hole]);
     let whole = area(&k, &mut b, f);
     let side = [10.0 * det::sin(1.0), 10.0 * det::cos(1.0), 10.0];
     let e = edge_at(&k, &b, side);

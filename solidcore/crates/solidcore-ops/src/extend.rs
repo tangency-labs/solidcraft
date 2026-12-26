@@ -536,9 +536,10 @@ fn extend_sheet_with_splits(
 ///   record's list; the kernel's refusal of an edge given twice as its calls are worded;
 /// - [`Error::Unsupported`] (with what): a sheet of no face or of several faces, and the
 ///   kernel's refusals of the face ([`shrink_trim`]: a seam, an edge curve it cannot offset, a
-///   picked edge with a corner within it or, a loop of its own, where it closes, an edge that runs
-///   on smoothly into one not picked that the moved one never meets, a closed one that turns at
-///   the seam of its surface, one that ends on the seam with the face going on beside it);
+///   picked edge with a corner within it or, a loop of its own, where it closes, some but not all
+///   pieces of a curve kept in several edges, an edge that runs on smoothly into one not picked
+///   that the moved one never meets, a closed one that turns at the seam of its surface, one that
+///   ends on the seam with the face going on beside it);
 /// - [`Error::TooFar`], with the kernel's reason and the longest distance that builds where one
 ///   does: a moved edge reaching the face's far side (it passes a neighbour's far end, the
 ///   neighbours meet before it, or it crosses the face's other edges, a hole's included), one

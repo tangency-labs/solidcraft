@@ -25,6 +25,8 @@
 //!   geodesic) to the moved edge: a straight one lengthened, any other kept with an edge added.
 //!   One the picked edge runs on into smoothly is cut where it bends the way the edge moves;
 //!   bending away or not at all it never meets the moved edge: refused, saying to pick it too.
+//!   So is a run that ends within a curve kept in several edges (an ellipse's quarters, a spline's
+//!   spans: [`parts_a_curve`]): the rest of the curve would be left behind.
 //!   Where the moved edge passes a neighbour shorter than the distance, the next corner of the
 //!   loop is judged the same way ([`run_end`]): the edge that leaves it is carried on only where
 //!   the region the run moves through goes on past the corner (a re-entrant one), and one the
@@ -98,10 +100,12 @@ use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
 
 mod crossings;
+mod one_curve;
 
 use crossings::{
     bends_within, crosses, crosses_nothing, no_corner, pieces_of, starts_at, MovedLoop,
 };
+use one_curve::parts_a_curve;
 
 const OP: &str = "topology::brep::trim_extend::shrink_trim";
 
@@ -154,9 +158,10 @@ fn too_far(refusal: ExtendRefusal) -> SolidError {
 /// - `Unsupported`: a vertex loop, an edge the outer loop runs along twice (a seam), a face whose
 ///   outer loop does not run round it counter-clockwise about its normal, an edge curve that
 ///   cannot be offset, a picked edge with a corner within it (or where it closes, a loop's only
-///   edge), a neighbour the edge runs on into smoothly that never meets the moved edge, a closed
-///   edge that turns at the seam of its surface, an edge that ends on the seam with the face going
-///   on beside it, a face rebuilt that is not valid for any other reason;
+///   edge), some but not all pieces of a curve kept in several edges ([`parts_a_curve`]), a
+///   neighbour the edge runs on into smoothly that never meets the moved edge, a closed edge that
+///   turns at the seam of its surface, an edge that ends on the seam with the face going on beside
+///   it, a face rebuilt that is not valid for any other reason;
 /// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance, or a moved
 ///   edge not proved clear of itself;
 /// - those of the curve, intersection and face constructors.
@@ -1760,6 +1765,12 @@ fn moved_loop(k: &Kernel, g: &Ground, uses: &[Use], at: usize, m: usize) -> Resu
     let past = || too_far(ExtendRefusal::PastFarSide);
     let n = uses.len();
     let from_run = || uses.iter().cycle().skip(at).take(n);
+    // told before an edge is moved, as a corner within one is: at no distance would it build
+    if parts_a_curve(k, (&g.surf, &g.dom), g.plane, uses, (at, m), g.tol)? {
+        return Err(unsupported(
+            "it is one piece of a curve kept in several edges, which only move together: pick the others too",
+        ));
+    }
     let mut run = from_run()
         .take(m)
         .map(|u| {
