@@ -59,6 +59,7 @@ pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
+pub(crate) mod annotation_rules;
 pub(crate) mod assemble_mode;
 pub mod assembly_stability;
 mod bend_notes;
@@ -119,6 +120,7 @@ mod drawing_ui;
 mod drawing_view;
 mod edit;
 pub use edit::convert_blend_refusal;
+pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
 mod export_stamp;
@@ -255,6 +257,7 @@ pub(crate) use file::import::realign_imports;
 pub(crate) use file::mesh_crease_angle;
 pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
+pub(crate) use file::refuse_step_placement;
 pub use file::runs_plugin_exporter;
 pub use file::runs_plugin_importer;
 pub use file::staged_step_body_index;
@@ -306,6 +309,9 @@ pub use sketch_create::tangent_arc_starts_at;
 pub use sketch_extend_freeform::{extend_conic_preview, extend_spline_preview};
 pub(crate) use sketch_group::close_unedited;
 pub use sketch_import::drawing_import_command;
+pub use sketch_modify::BREAK_NEEDS_A_PLACE;
+pub use sketch_modify::BREAK_NEEDS_TWO_PLACES;
+pub use sketch_modify::BREAK_OR_POINTS;
 pub use sketch_modify::TrimHover;
 pub use sketch_modify::break_shared_end;
 pub use sketch_modify::extend_arc_preview;
@@ -322,7 +328,7 @@ mod component_link;
 pub(crate) use component_link::kept_changed;
 pub use component_link::resolve_design_links;
 pub use design_link::resolve as resolve_design_link_path;
-mod config;
+pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
@@ -359,6 +365,7 @@ pub mod mass_properties;
 mod material_properties;
 mod materials;
 mod measure_exact;
+mod measure_moments;
 pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
@@ -398,6 +405,7 @@ mod section;
 mod selection;
 pub mod settings;
 mod shaft_spline;
+pub(crate) use clipboard::CopiedProfile;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
 pub(crate) use component::base_transform;
@@ -973,10 +981,7 @@ fn family(key: &str) -> &'static [CommandSpec] {
     match FAMILIES.get() {
         Some(families) => families.iter().find(|(k, _)| *k == key).map(|(_, c)| *c).unwrap_or(&[]),
         None if cfg!(test) => &[],
-        None => panic!(
-            "solidcraft_engine_app::install() was not called before the first command lookup \
-             (a test binary gets it by listing solidcraft-engine-app under [dev-dependencies] with the `test-support` feature)"
-        ),
+        None => panic!("no command families installed: add `solidcraft_engine_app::install();` as the first line of `main`, or of the test"),
     }
 }
 
@@ -1210,8 +1215,8 @@ pub fn normalize_command_id(id: &str) -> Option<&str> {
 ///
 /// An id that is the start of real ids (`sketch.rectangle`, of `sketch.rectangle.center`) names
 /// those first, the shortest first: nothing is a few letters from it, and it ends in another word
-/// (#31963). An MCP tool that is no command (`body_topology`) says so, with the commands a script
-/// uses in its place where there are some.
+/// (#31963). An MCP tool that is no command (`body_topology`) says so and to call the tool itself,
+/// with the commands a script uses in its place where there are some (#38024).
 pub(crate) fn did_you_mean(id: &str) -> String {
     let id = id.to_ascii_lowercase();
     if id.len() > 64 {
@@ -1220,10 +1225,8 @@ pub(crate) fn did_you_mean(id: &str) -> String {
     let tool_name = id.replace(['-', ' '], "_");
     let tool = crate::agent_tools::tool_command(&tool_name);
     if tool.is_none() && crate::agent_tools::MESSAGE_TOOLS.contains(&tool_name.as_str()) {
-        return match tool_name.as_str() {
-            "body_topology" => " (`body_topology` is an MCP tool, not a command: use `model.edges` {body} and `model.faces` {body})".to_string(),
-            _ => format!(" (`{tool_name}` is an MCP tool, not a command)"),
-        };
+        let instead = crate::agent_tools::commands_instead(&tool_name).map(|c| format!(", or use {c} in a script")).unwrap_or_default();
+        return format!(" (`{tool_name}` is an MCP tool, not a command: call the tool itself{instead})");
     }
     let last = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
     let near = (id.chars().count() / 4).max(2);

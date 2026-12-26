@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.section_stack_not_extruded": "Section Stack: sections drawn but not extruded: {count}. {reason}"
+  },
+  "ar": {
+    "ui.section_stack_not_extruded": "مجموعة مقاطع: مقاطع رُسمت ولم تُبثق: {count}. {reason}"
+  },
+  "de": {
+    "ui.section_stack_not_extruded": "Schnittstapel: Gezeichnete, aber nicht extrudierte Schnitte: {count}. {reason}"
+  },
+  "he": {
+    "ui.section_stack_not_extruded": "ערימת חתכים: חתכים ששורטטו ולא שוחלו: {count}. {reason}"
+  },
+  "ja": {
+    "ui.section_stack_not_extruded": "断面スタック: 作成されたが押し出されなかった断面: {count}。{reason}"
+  },
+  "ko": {
+    "ui.section_stack_not_extruded": "단면 스택: 그렸지만 돌출하지 않은 단면: {count}개. {reason}"
+  },
+  "vi": {
+    "ui.section_stack_not_extruded": "Chồng mặt cắt: số mặt cắt đã vẽ nhưng không đùn: {count}. {reason}"
+  },
+  "zh": {
+    "ui.section_stack_not_extruded": "截面堆叠：已绘制但未拉伸的截面数：{count}。{reason}"
+  }
+}
