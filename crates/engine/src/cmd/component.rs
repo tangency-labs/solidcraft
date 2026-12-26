@@ -1220,13 +1220,21 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let mut groups: std::collections::BTreeMap<(u64, Option<Vec<u64>>), Vec<String>> = std::collections::BTreeMap::new();
     let mut placed_bodies = None;
     for name in &names {
-        if let Some(body) = state.body(name) {
-            groups.entry((s.doc.model_body_component(body), None)).or_default().push(name.clone());
-            continue;
+        let (group, source) = if let Some(body) = state.body(name) {
+            ((s.doc.model_body_component(body), None), name)
+        } else {
+            let placed = placed_bodies.get_or_insert_with(|| s.doc.body_frames_with_source(&state));
+            let (_, source, component, path, _) =
+                placed.iter().find(|(shown, ..)| shown == name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+            ((*component, Some(path.clone())), source)
+        };
+        let copied = groups.entry(group).or_default();
+        // Given twice it would be copied twice in the same place (#41338). The same body in another
+        // placement is another pick.
+        if copied.contains(source) {
+            return Err(bad(cmd, format!("body `{name}` was listed more than once")));
         }
-        let placed = placed_bodies.get_or_insert_with(|| s.doc.body_frames_with_source(&state));
-        let (_, source, component, path, _) = placed.iter().find(|(shown, ..)| shown == name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
-        groups.entry((*component, Some(path.clone()))).or_default().push(source.clone());
+        copied.push(source.clone());
     }
     drop(state);
     // A body copied with the history rolled back skips the names bodies get after the marker.
