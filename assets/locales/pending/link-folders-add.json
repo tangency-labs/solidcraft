@@ -1,0 +1,29 @@
+{
+  "en": {
+    "prefs.link_folders_add": "Add folder…"
+  },
+  "fr": {
+    "prefs.link_folders_add": "Ajouter un dossier…"
+  },
+  "de": {
+    "prefs.link_folders_add": "Ordner hinzufügen…"
+  },
+  "ko": {
+    "prefs.link_folders_add": "폴더 추가…"
+  },
+  "ar": {
+    "prefs.link_folders_add": "إضافة مجلد…"
+  },
+  "he": {
+    "prefs.link_folders_add": "הוסף תיקייה…"
+  },
+  "ja": {
+    "prefs.link_folders_add": "フォルダーを追加…"
+  },
+  "vi": {
+    "prefs.link_folders_add": "Thêm thư mục…"
+  },
+  "zh": {
+    "prefs.link_folders_add": "添加文件夹…"
+  }
+}

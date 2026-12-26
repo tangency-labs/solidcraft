@@ -2171,10 +2171,13 @@ pub struct Snapshot {
     toolbar: serde_json::Value,
     favourites: Vec<String>,
     profile: Option<String>,
+    /// This snapshot's own number: a new one is taken when the dialog opens and at each Apply.
+    serial: u64,
 }
 
 impl Snapshot {
     fn take(app: &SolveApp) -> Snapshot {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let panel_layout = crate::panel_runtime::preferences_value(app);
         let panel_layout_deferred = panel_layout.is_none().then(|| app.panel_layout_preferences.clone());
         // A Touchpad preset the app borrowed is not a choice (#22442): the settings file keeps the
@@ -2213,6 +2216,7 @@ impl Snapshot {
             toolbar: app.toolbar_custom.prefs(),
             favourites: app.sbox.pinned.clone(),
             profile: app.settings_profiles.active.clone(),
+            serial: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
     /// Restore ordinary preferences after the panel transaction has succeeded.
@@ -2335,6 +2339,7 @@ impl Snapshot {
             toolbar,
             favourites,
             profile,
+            serial: _,
         } = self;
         // Update bookkeeping isn't a setting and Cancel keeps it (`restore_other_preferences`), so it isn't a change.
         let same_prefs = {
@@ -2479,6 +2484,14 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
         m.insert(key.to_string(), value);
     }
     Some(m)
+}
+
+/// The number of the snapshot the open dialog holds, none while it is closed. A picker asked from
+/// the dialog keeps it: once the dialog closed (Cancel, OK) or holds another snapshot, the
+/// picker's answer belongs to nothing any more.
+pub(crate) fn open_snapshot(app: &SolveApp) -> Option<u64> {
+    let shell = &app.prefs_window.shell;
+    shell.snapshot().filter(|_| shell.open).map(|snapshot| snapshot.serial)
 }
 
 /// The outer option means the dialog owns a snapshot; the inner option keeps
@@ -8995,6 +9008,104 @@ mod tests {
     }
 
     #[test]
+    fn linked_file_folders_add_button_adds_without_duplicates_and_clears() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let picked = std::sync::Arc::new(std::sync::Mutex::new(Some("/work/parts".to_string())));
+        let p_clone = std::sync::Arc::clone(&picked);
+        h.app.services.pick_folder = Some(Box::new(move |_| {
+            let value = p_clone.lock().ok().and_then(|g| g.clone());
+            Box::pin(std::future::ready(value))
+        }));
+        super::open_at(&mut h.app, super::PAGE_GENERAL);
+        h.frames(4);
+
+        super::reveal_preference(&mut h, "prefs:link_folders:add");
+        h.step(&json!({"click": {"handle": "prefs:link_folders:add"}})).unwrap();
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        h.frames(3);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts"]);
+
+        // Picking the same folder again does not add a duplicate.
+        h.step(&json!({"click": {"handle": "prefs:link_folders:add"}})).unwrap();
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        h.frames(3);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts"]);
+
+        // Picking a second folder appends it; Remove and Forget all stay functional.
+        *picked.lock().unwrap() = Some("/work/assemblies".to_string());
+        super::reveal_preference(&mut h, "prefs:link_folders:add");
+        h.step(&json!({"click": {"handle": "prefs:link_folders:add"}})).unwrap();
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        h.frames(3);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts", "/work/assemblies"]);
+
+        super::reveal_preference(&mut h, "prefs:link_folder:0:remove");
+        h.step(&json!({"click": {"handle": "prefs:link_folder:0:remove"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/assemblies"]);
+
+        super::reveal_preference(&mut h, "prefs:link_folders:clear");
+        h.step(&json!({"click": {"handle": "prefs:link_folders:clear"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.preferences.linked_file_folders.is_empty());
+    }
+
+    /// A folder picked after Preferences closed is not trusted: Cancel put the list back, and the
+    /// folder dialog's late answer adds nothing, even once Preferences opened again. An answer
+    /// while the same dialog is still open adds the folder as before.
+    #[test]
+    fn linked_file_folder_picked_after_cancel_is_not_added() {
+        let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let pending = answer.clone();
+        h.app.services.pick_folder = Some(Box::new(move |_| {
+            let pending = pending.clone();
+            Box::pin(std::future::poll_fn(move |_| {
+                pending.borrow_mut().take().map_or(std::task::Poll::Pending, |path| std::task::Poll::Ready(Some(path)))
+            }))
+        }));
+        h.app.preferences.linked_file_folders = vec!["/work/parts".to_string()];
+        let click_add = |h: &mut crate::scenario::Harness| {
+            super::open_at(&mut h.app, super::PAGE_GENERAL);
+            h.frames(4);
+            super::reveal_preference(h, "prefs:link_folders:add");
+            h.step(&json!({"click": {"handle": "prefs:link_folders:add"}})).unwrap();
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            assert!(h.app.file_picker.is_some(), "the folder dialog has not answered yet");
+        };
+
+        // Cancel while the folder dialog is open, then the dialog answers.
+        click_add(&mut h);
+        prefs_window::close(&mut *h.app, true);
+        assert!(!h.app.prefs_window.shell.open);
+        *answer.borrow_mut() = Some("/untrusted".to_string());
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert!(h.app.file_picker.is_none());
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts"], "a late answer after Cancel adds nothing");
+
+        // Cancel, open Preferences again, then the dialog answers: the new dialog does not take it.
+        click_add(&mut h);
+        prefs_window::close(&mut *h.app, true);
+        super::open_at(&mut h.app, super::PAGE_GENERAL);
+        h.frames(2);
+        *answer.borrow_mut() = Some("/untrusted".to_string());
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert!(h.app.file_picker.is_none());
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts"], "a late answer from a closed dialog adds nothing");
+        prefs_window::close(&mut *h.app, true);
+
+        // The dialog stays open until the answer: the folder is added.
+        click_add(&mut h);
+        *answer.borrow_mut() = Some("/work/assemblies".to_string());
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts", "/work/assemblies"]);
+        prefs_window::close(&mut *h.app, true);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts"]);
+    }
+
+    #[test]
     fn tools_ghost_and_pointer_tiles_edit_only_their_state_and_preserve_transactions() {
         for theme in ["light", "dark"] {
             let mut h = crate::scenario::Harness::new();
@@ -12702,7 +12813,9 @@ mod tests {
                     h.app.preferences.print_face_highlight
                 );
                 super::reveal_preference(&mut h, "prefs:check_now");
-                assert!(body.contains_rect(crate::scenario::rect_of("prefs:check_now").unwrap()));
+                let body = crate::scenario::rect_of("prefs:page_body").unwrap();
+                let check_now = crate::scenario::rect_of("prefs:check_now").unwrap();
+                assert!(body.expand(1.0).contains_rect(check_now), "{theme} {width}: check_now {check_now:?} outside {body:?}");
                 assert!(h.app.prefs_window.shell.open);
                 h.step(&json!({"click":{"handle":"prefs:cancel"}})).unwrap();
                 assert_eq!((h.app.preferences.max_step_file_mb, h.app.preferences.max_design_file_mb), (DEFAULT_STEP_MB, DEFAULT_DESIGN_MB));
