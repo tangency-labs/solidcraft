@@ -97,6 +97,7 @@ pub const LOCALES: &[&Catalog] = &[
     &GREEK,
     &ENGLISH_UK,
     &SPANISH,
+    &ESTONIAN,
     &BASQUE,
     &PERSIAN,
     &FINNISH,
