@@ -1534,9 +1534,28 @@ impl Session {
         !self.visibility.hidden_joint_origins.iter().any(|hidden| hidden == name)
     }
 
-    /// Is the joint's glyph drawn: shown itself, in a shown Joints folder?
+    /// Is the joint's glyph drawn: shown itself, with the design's Joints folder shown, and the
+    /// one of the subassembly that owns it?
     pub fn joint_drawn(&self, id: u64) -> bool {
-        self.joint_visible(id) && !self.folder_hidden("c0/joints")
+        if !self.joint_visible(id) || self.folder_hidden("c0/joints") {
+            return false;
+        }
+        if !self.placed_joints_hidden() {
+            return true;
+        }
+        let owner = self.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&self.doc)).unwrap_or_default();
+        !self.folder_hidden(&Session::joints_folder(&owner))
+    }
+
+    /// The key of the Joints folder of the assembly placed at `path` (the design's own when empty).
+    pub fn joints_folder(path: &[u64]) -> String {
+        format!("{}/joints", Session::folder_scope(path))
+    }
+
+    /// Is the Joints folder of any placement hidden? While none is, no joint's owner has to be
+    /// worked out to know whether the joint is drawn.
+    pub fn placed_joints_hidden(&self) -> bool {
+        self.visibility.hidden_folders.iter().any(|key| key.starts_with("o:") && key.ends_with("/joints"))
     }
 
     /// Is a named joint origin's triad drawn: shown itself, its occurrence shown (with its
@@ -1550,11 +1569,26 @@ impl Session {
         if o.origin.occurrence == 0 {
             return true;
         }
-        let Some(occ) = self.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
-        // The origin's own placement, not its component's first one (copies hide separately).
+        let Some(path) = self.joint_origin_placement(name) else { return false };
+        self.occurrence_visible(&path) && !self.folder_hidden(&Session::joints_folder(&path))
+    }
+
+    /// Do the Joints folders that hold a named joint origin show: the design's, and that of the
+    /// placement it sits on?
+    pub fn joint_origin_folders_shown(&self, name: &str) -> bool {
+        !self.folder_hidden("c0/joints")
+            && !(self.placed_joints_hidden()
+                && self.joint_origin_placement(name).is_some_and(|path| self.folder_hidden(&Session::joints_folder(&path))))
+    }
+
+    /// The placement a named joint origin sits on: its own, not its component's first one (copies
+    /// hide separately). `None` for one on the design's own bodies.
+    fn joint_origin_placement(&self, name: &str) -> Option<Vec<u64>> {
+        let at = self.doc.assembly.origins.iter().find(|o| o.name == name)?.origin.occurrence;
+        let occ = self.doc.occurrences.iter().find(|x| x.id == at)?;
         let mut path = self.doc.first_path(occ.parent);
         path.push(occ.id);
-        self.occurrence_visible(&path) && !self.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
+        Some(path)
     }
 
     /// The scope of a placement's browser folders and groups: `c0` for the design (an empty

@@ -3806,11 +3806,13 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
 }
 
 /// A named joint origin is selected by name, independently of any body or joint of the same name.
-pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>, hidden: Option<&str>) {
+pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>) {
     for name in names {
         let key = format!("joint-origin:{name}");
         app.tree.remember(&key);
         let visible = app.session.joint_origin_visible(&name);
+        // The Joints folder of the subassembly it sits on hides it too, not only the design's.
+        let hidden = crate::dialogs_assembly::joint_eye_note(app.session.joint_origin_folders_shown(&name));
         let sel = Sel::JointOrigin { name: name.clone() };
         let selected = app.session.selection.contains(&sel);
         let r = node_row(
@@ -3824,7 +3826,7 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
                 name: true,
                 selected,
                 dim: !visible || hidden.is_some(),
-                eye_note: hidden.filter(|_| visible),
+                eye_note: hidden.as_deref().filter(|_| visible),
                 emphasis: app.tree.search.hits().and_then(|h| h.span(&name)),
                 ..Default::default()
             },
