@@ -1807,6 +1807,189 @@ fn section_pivot_fields_move_the_handle_in_cut_coordinates_without_clipping_agai
     assert!((moved - origin).dot(normal).abs() < 1e-8);
 }
 
+#[test]
+fn section_follow_keeps_draft_angles_and_refuses_a_moved_support() {
+    use crate::dialogs;
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    h.app.run("parameters.add", json!({"name":"station","expression":"10 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","name":"Datum","offset":"station"})).unwrap();
+    let datum = h.app.session.doc.find_feature("Datum").unwrap().id;
+    h.app.session.selection = vec![Sel::Plane { name: "Datum".into(), feature: Some(datum) }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    click(&mut h, "section:follow");
+    if let dialogs::Kind::Section { rx, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *rx = "30 deg".into();
+    }
+    ok(&mut h);
+    dialogs::edit_section(&mut h.app);
+    h.frames(3);
+    assert_eq!(section_angles(&h).0, "30 deg");
+    let d = h.app.dialog.take().unwrap();
+    assert!(dialogs::apply_commands(&h.app, &d).is_ok());
+    h.app.run("parameters.change", json!({"name":"station","expression":"20 mm"})).unwrap();
+    assert!(dialogs::apply_commands(&h.app, &d).is_err());
+}
+
+#[test]
+fn section_toggle_keeps_an_incomplete_cut_visible_but_cannot_save_it() {
+    let mut h = bore_block();
+    h.app.start("inspect.section");
+    let mut d = h.app.dialog.take().unwrap();
+    let point = section_point(0., 26., 20.);
+    for pick in [section_point(0., 10., 10.), section_point(60., 10., 10.), point.clone()] {
+        d.pick(&h.app.session, pick);
+    }
+    let before = crate::viewport::section_preview(&h.app, &d);
+    assert_eq!(before.len(), 1);
+    d.pick(&h.app.session, point);
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_err());
+    assert_eq!(crate::viewport::section_preview(&h.app, &d), before);
+}
+
+#[test]
+fn section_removing_the_leading_bore_changes_the_follow_reference() {
+    use crate::dialogs;
+    use cad_values::Vec3;
+    let mut h = bore_block();
+    let first = dialogs::face_sel(&h.app.session, Vec3::new(30., 10., 14.)).unwrap();
+    let second = dialogs::edge_sel(&h.app.session, Vec3::new(60., 26., 24.)).unwrap();
+    h.app.session.selection = vec![first.clone(), second];
+    h.app.start("inspect.section");
+    h.frames(3);
+    click(&mut h, "section:follow");
+    let mut d = h.app.dialog.take().unwrap();
+    d.remove_listed(&h.app.session, 0, 0, &first);
+    d.pick(&h.app.session, section_point(60., 10., 10.));
+    let commands = dialogs::apply_commands(&h.app, &d).unwrap();
+    assert!(commands[0].1["follow"]["edge"].is_number());
+}
+
+#[test]
+fn section_reattach_previews_local_settings_cancels_and_can_keep_world_position() {
+    use crate::dialogs::{self, section};
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    for (name, z) in [("Lower", 10), ("Upper", 20)] {
+        h.app.run("construct.plane.offset", json!({"base":"XY","name":name,"offset":z})).unwrap();
+    }
+    let lower = h.app.session.doc.find_feature("Lower").unwrap().id;
+    let upper = h.app.session.doc.find_feature("Upper").unwrap().id;
+    let pick = Sel::Plane { name: "Upper".into(), feature: Some(upper) };
+    h.app.run("inspect.section", json!({"plane":"Lower","follow":true,"save":"Inside","pivot":[3,4,10],"offset":"2 mm","flip":true})).unwrap();
+    let before = h.app.session.doc.saved_sections.clone();
+    for (keep, cancel, expected) in [(false, true, 18.), (true, false, 8.), (false, false, 18.)] {
+        dialogs::edit_saved_section(&mut h.app, "Inside");
+        h.frames(3);
+        click(&mut h, "dialog:action:section_reattach");
+        if keep {
+            click(&mut h, "dialog:checkbox:section.keep_world");
+        }
+        let d = h.app.dialog.as_mut().unwrap();
+        let ghost = section::ghost(&h.app.session, d, &pick).unwrap().0;
+        assert_eq!(ghost.origin.z, expected);
+        d.pick(&h.app.session, pick.clone());
+        let preview = crate::viewport::section_preview(&h.app, h.app.dialog.as_ref().unwrap());
+        assert_eq!(preview[0].origin.z, expected);
+        assert_eq!(preview[0].normal, ghost.normal());
+        assert_eq!(h.app.session.doc.saved_sections, before);
+        if cancel {
+            dialogs::cancel(&mut h.app);
+            assert_eq!(h.app.session.doc.saved_sections, before);
+            continue;
+        }
+        ok(&mut h);
+        let saved = &h.app.session.doc.saved_sections[0];
+        let a = saved.planes[0].attachment.as_ref().unwrap();
+        assert_eq!(saved.id, before[0].id);
+        assert_eq!(a.support.feature, upper);
+        assert_eq!(a.placed(&a.last_support).unwrap().1.unwrap().z, expected + 2.);
+        assert_eq!(only_cut(&h).0.z, expected);
+        assert!(a.flip);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.saved_sections, before);
+    }
+    h.app.run("timeline.suppress", json!({"feature":lower,"suppressed":true})).unwrap();
+    dialogs::edit_saved_section(&mut h.app, "Inside");
+    h.frames(3);
+    assert!(dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    click(&mut h, "dialog:action:section_detach");
+    let commands = dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(commands[0].1.get("pivot").is_none());
+    assert!(commands[0].1.get("follow").is_none());
+    ok(&mut h);
+    assert_eq!(only_cut(&h).0.z, 8.);
+    assert!(h.app.session.doc.saved_sections[0].planes[0].attachment.is_none());
+}
+
+/// An exploded view shows the part, and the cut that follows it, elsewhere. Edit works on the cut
+/// as shown, on show already or not, and the design keeps it where it places the part.
+#[test]
+fn section_edited_in_an_exploded_view_is_kept_where_the_design_places_it() {
+    let mut h = harness();
+    let part = h.app.run("component.create", json!({"name":"Housing","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","name":"Bore","offset":10})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    // An exploded view pulls components apart, so the design needs two.
+    h.app.run("component.create", json!({"name":"Lid"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"Bore","follow":true,"save":"Inside"})).unwrap();
+    h.app.run("explode.create", json!({"name":"Apart","moves":[{"occurrence":part["occurrence"],"translate":[0,0,50]}]})).unwrap();
+    h.app.run("explode.show", json!({"view":"Apart"})).unwrap();
+    for (on_show, distance) in [(true, 2.), (false, 3.)] {
+        if !on_show {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Inside");
+        h.frames(3);
+        set_offset(&mut h, &format!("{distance} mm"));
+        ok(&mut h);
+        assert!((only_cut(&h).0.z - (60. - distance)).abs() < 1e-8, "{:?}", only_cut(&h));
+        let kept = &h.app.session.doc.saved_sections[0].planes[0];
+        assert!((kept.origin.z - (10. - distance)).abs() < 1e-8, "{:?}", kept.origin);
+        assert!(!kept.attachment.as_ref().unwrap().stale);
+    }
+}
+
+#[test]
+fn section_follow_binds_a_multi_reference_cut_to_the_picked_occurrence() {
+    use crate::dialogs;
+    use cad_values::Vec3;
+    let mut h = harness();
+    let part = h.app.run("component.create", json!({"name":"Housing","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30,"body_name":"Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base":[-1,18,10],"axis":"X","radius":5,"height":62,"operation":"cut"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"component":part["component"],"translate":[100,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let bore = dialogs::face_sel_shown(&h.app.session, Vec3::new(130., 18., 15.)).unwrap();
+    let next = dialogs::face_sel_shown(&h.app.session, Vec3::new(30., 4., 30.)).unwrap();
+    h.app.session.selection = vec![bore, section_point(130., 4., 10.)];
+    h.app.start("inspect.section");
+    h.frames(3);
+    click(&mut h, "section:follow");
+    ok(&mut h);
+    let at = &h.app.session.doc.saved_sections[0].planes[0];
+    assert_eq!(at.attachment.as_ref().unwrap().support.path, [second]);
+    assert!((at.origin.z - 10.).abs() < 1e-8);
+    h.app.run("occurrence.move", json!({"occurrence":second,"translate":[0,0,8]})).unwrap();
+    assert!((only_cut(&h).0.z - 18.).abs() < 1e-8);
+    let poses = h.app.session.doc.occurrences.clone();
+    dialogs::edit_section(&mut h.app);
+    h.frames(3);
+    click(&mut h, "dialog:action:section_reattach");
+    click(&mut h, "dialog:checkbox:section.keep_world");
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, next);
+    ok(&mut h);
+    let a = h.app.session.doc.saved_sections[0].planes[0].attachment.as_ref().unwrap();
+    assert_eq!(a.support.path, [part["occurrence"].as_u64().unwrap()]);
+    assert!((only_cut(&h).0.z - 18.).abs() < 1e-8);
+    assert_eq!(h.app.session.doc.occurrences, poses);
+}
+
 /// A 60 x 40 x 30 box cut at X = 20, in the open Section Analysis dialog at Distance -20 mm: 0.25 mm
 /// a pixel at the cut, seen `degrees` off the straight view at it, in a parallel or a perspective view.
 fn section_seen(degrees: f64, perspective: bool) -> Harness {
