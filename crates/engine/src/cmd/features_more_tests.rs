@@ -13951,3 +13951,32 @@ fn a_primitive_given_a_radius_and_a_diameter_that_disagree_is_refused() {
     let e = s.execute("solid.cylinder", &json!({"radius": 5, "diameter": 10.01, "height": 10})).unwrap_err().to_string();
     assert!(e.contains("diameter"), "{e}");
 }
+
+/// #40429: `offset-face-copies-split-sides-0.61.0.sc` is a 40 x 40 x 10 block whose sides are split
+/// at z = 5, the upper half of each pushed out 1 mm (16820 mm^3 rebuilt). Split at x = 0, each half's
+/// eight walls drafted by 1°, pulled away from the cut from a neutral plane at the half's far end,
+/// is one closed solid of 8813.954454 mm^3, the -x half as the +x one. 0.72.0 refused the -x half:
+/// "the local operation's body fails its check where its input did not".
+#[test]
+fn each_half_of_a_block_with_stepped_sides_drafts_away_from_the_cut() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-copies-split-sides-0.61.0.sc");
+    for side in [1.0, -1.0] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let _ = s.settle_recheck(true);
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = body_volume(&s, "Block");
+        assert!((rebuilt - 16820.0).abs() < 1e-6, "rebuilt block: {rebuilt}");
+        run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}, "name": "Halves"}));
+        let half = if side > 0.0 { "Block" } else { "Block (1)" };
+        let x = 10.0 * side;
+        let faces = json!([[x, 0, 10], [x, 0, 0], [x, 21, 7.5], [x, 20, 2.5], [x, -21, 7.5], [x, -20, 2.5], [x, 20.5, 5], [x, -20.5, 5]]);
+        let neutral = json!({"origin": [21.0 * side, 0, 0], "normal": [side, 0, 0]});
+        run(&mut s, "solid.draft", json!({"body": half, "faces": faces, "neutral": neutral, "pull": [side, 0, 0], "angle": 1, "name": "D"}));
+        let st = s.model.state();
+        let body = &st.body(half).unwrap_or_else(|| panic!("no {half}")).body;
+        assert!(!body.is_surface(), "{half} stays a solid");
+        let drafted = body_volume(&s, half);
+        assert!((drafted - 8813.954454).abs() < 1e-5, "{half}: {drafted}");
+    }
+}

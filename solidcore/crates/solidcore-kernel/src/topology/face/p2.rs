@@ -4139,11 +4139,46 @@ pub fn fix_uv_trim_curves_notified(
     for (edge, raise) in [(curr_edge, curr_raise), (prev_edge, prev_raise)] {
         if let Some(raise) = raise {
             crate::topology::edge::set_tolerance(b, edge, raise, true, true)?;
+            cover_edge_end_at_vertex(k, b, edge, vertex)?;
         }
     }
 
     // all done
     Ok(true)
+}
+
+/// Not upstream (solidcraft#40429): the vertex `v` an edge raised by [`fix_uv_trim_curves_notified`]
+/// ends at grows to cover the edge curve's own end, as the tolerance update grows it: to twice
+/// the gap between the vertex and the nearer end of the edge's curve over its interval, where
+/// that is more than the vertex has. The raise covers the moved trims at the edge's scale and
+/// cascades that tolerance onto the vertex, while the check passes a vertex/edge gap only up to
+/// half the vertex's tolerance: a drafted wall's edge whose end stays where its walls carry the
+/// old corner, 1 - cos 1° from the vertex on the undrafted face beside it, failed that check
+/// with the vertex's tolerance at exactly the gap. The growth is bounded as the update bounds
+/// it (`GROWTH_PAST_RATIO` times the size ratio of the B-rep's tolerance): a gap needing more
+/// is left over its vertex for the check to report.
+///
+/// # Errors
+///
+/// Those of evaluating the edge's curve and setting the tolerance.
+fn cover_edge_end_at_vertex(k: &Kernel, b: &mut Brep, e: EdgeId, v: VertexId) -> Result<()> {
+    use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
+    use crate::topology::brep::validation::GROWTH_PAST_RATIO;
+    let edge = b.edge(e)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(());
+    };
+    let interval = edge.interval;
+    let point = b.vertex(v)?.point;
+    let start = curve.evaluate_point(k, interval.min())?.distance(point);
+    let end = curve.evaluate_point(k, interval.max())?.distance(point);
+    let need = zone_tol3d(k, 2.0 * start.min(end));
+    if need > b.vertex(v)?.tolerance
+        && need < GROWTH_PAST_RATIO * LARGE_SMALL_SIZE_RATIO * b.tolerance()
+    {
+        crate::topology::vertex::set_tolerance(b, v, need, true, true)?;
+    }
+    Ok(())
 }
 
 /// Not upstream (solidcraft#38397): a UV trim whose end is to meet its neighbour's at a vertex
