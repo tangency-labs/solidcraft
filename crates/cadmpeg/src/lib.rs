@@ -657,7 +657,7 @@ pub struct Structure {
     pub components: Vec<Component>,
     pub placements: Vec<ExportPlacement>,
     /// Each model body in its component's frame; empty when the writer does not hold the structure
-    /// or the placements are not all rigid ([`Structure::unplaced`]), when [`ExportModel::shown`] is read.
+    /// or the placements cannot be written ([`Structure::unplaced`]), when [`ExportModel::shown`] is read.
     pub parts: Vec<Part>,
     /// The occurrence paths the design's own walk reaches, and whether that walk reached them all.
     pub walked: std::collections::HashSet<Vec<u64>>,
@@ -666,8 +666,9 @@ pub struct Structure {
     pub shown: std::collections::HashMap<u64, Vec<Vec<u64>>>,
     /// The paths of the placements the view hides itself.
     pub hidden_placements: std::collections::HashSet<Vec<u64>>,
-    /// The name of the first placement that is not a rigid one (a mirror, or a number that is not
-    /// finite): the bodies are then written where the design shows them.
+    /// Why the placements cannot be written, naming the first that stops it (a mirror, a number
+    /// that is not finite, or a part two copies of a flexible subassembly show in different
+    /// places): the bodies are then written where the design shows them.
     pub unplaced: Option<String>,
 }
 

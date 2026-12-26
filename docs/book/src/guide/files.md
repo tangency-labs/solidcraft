@@ -67,8 +67,8 @@ its bodies' materials, and a physics scene. Gears between two revolute joints an
 PhysX gear and rack-and-pinion joints that couple the two joints. PhysX's gears turn opposite ways and its
 rack moves with the pinion's turn, so gears that turn the same way (an internal gear, or reversed
 gears), a rack that moves against the pinion's turn, other joint kinds, suppressed joints, screws, cams
-and other motion links are left out with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
-warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
+and other motion links are left out with a warning. With bodies chosen, a placement that is not rigid, or
+copies of a flexible subassembly in different poses, no physics is written, and a warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
 With `images: true` and a `.usdz` path, each picture shown on the model (a decal or a placed image) goes

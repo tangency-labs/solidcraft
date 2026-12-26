@@ -572,6 +572,77 @@ fn together(a: Vec<[i64; 6]>, b: Vec<[i64; 6]>) -> Vec<[i64; 6]> {
     all
 }
 
+/// The boxes (in micrometres) of the bodies a mesh file holds, read back into a new design. Mesh
+/// points are single precision, so they are rounded to 0.01 mm.
+fn boxes_in(file: &Path) -> Vec<[i64; 6]> {
+    let mut back = Session::default();
+    run(&mut back, "file.insert_mesh", json!({"path": file}));
+    let world = back.world_state().unwrap();
+    let mut out: Vec<[i64; 6]> = world
+        .bodies
+        .iter()
+        .map(|b| {
+            let x = solidcraft_kernel::measure(&b.body).unwrap().bbox;
+            [x.min.x, x.min.y, x.min.z, x.max.x, x.max.y, x.max.z].map(|v| (v * 100.0).round() as i64 * 10)
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// A step a motion study previews turns an ordinary joint's part without changing the design; GLB
+/// and OpenUSD files have the part where the preview shows it.
+#[test]
+fn glb_and_openusd_files_have_the_step_a_study_previews() {
+    let dir = scratch("mesh-preview");
+    let mut s = open(&save_hinge(&dir));
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
+    run(&mut s, "motion.play", json!({"study": "Swing", "step": 10, "preview": true}));
+    let turned = mm(&[[0, 0, 0, 40, 20, 5], [-2, 10, 5, 2, 40, 9]]);
+    assert_eq!(boxes(&s), turned, "the preview shows the arm turned");
+    for name in ["step.glb", "step.usda"] {
+        let file = dir.join(name);
+        run(&mut s, "file.export", json!({"path": file}));
+        assert_eq!(boxes_in(&file), turned, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GLB and OpenUSD files have the parts of a flexible subassembly where its joints turn them, as
+/// a STEP file does. GLB has a node for each copy. OpenUSD places a component's contents once for
+/// all its placements: copies that stand alike keep the components, and copies in different poses
+/// are written body by body, with a warning naming the part.
+#[test]
+fn glb_and_openusd_files_have_each_flexible_copy_in_its_pose() {
+    let dir = scratch("mesh-files");
+    let (glb, usd) = (dir.join("line.glb"), dir.join("line.usda"));
+    let (mut s, top, first, second) = two_hinges(&dir);
+    let (one, other) = (joint_of(&s, top, first).1, joint_of(&s, top, second).1);
+
+    // Both arms a quarter turn about the vertical line through (0, 10): one pose for both.
+    run(&mut s, "joint.drive", json!({"joint": one, "value": 90}));
+    run(&mut s, "joint.drive", json!({"joint": other, "value": 90}));
+    let up = mm(&[[0, 0, 50, 40, 20, 55], [-2, 10, 55, 2, 40, 59]]);
+    let alike = together(up.clone(), shifted(&up, [0, 100, 0]));
+    assert_eq!(boxes(&s), alike);
+    run(&mut s, "file.export", json!({"path": glb}));
+    assert_eq!(boxes_in(&glb), alike, "GLB, both turned alike");
+    let reply = run(&mut s, "file.export", json!({"path": usd}));
+    assert!(reply.get("warnings").is_none_or(|w| w.as_array().is_some_and(Vec::is_empty)), "{reply}");
+    assert_eq!(boxes_in(&usd), alike, "OpenUSD, both turned alike");
+
+    // The second the other way.
+    run(&mut s, "joint.drive", json!({"joint": other, "value": -90}));
+    let apart = together(up, mm(&[[0, 100, 50, 40, 120, 55], [-2, 80, 55, 2, 110, 59]]));
+    assert_eq!(boxes(&s), apart);
+    run(&mut s, "file.export", json!({"path": glb}));
+    assert_eq!(boxes_in(&glb), apart, "GLB, each in its own pose");
+    let reply = run(&mut s, "file.export", json!({"path": usd}));
+    assert!(reply["warnings"].to_string().contains("copies of the subassembly it is in show it in different places"), "{reply}");
+    assert_eq!(boxes_in(&usd), apart, "OpenUSD, each in its own pose");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The joint an occurrence of a linked component has for the linked design's joint: its id and name.
 fn joint_of(s: &Session, top: u64, occurrence: u64) -> (u64, String) {
     let id =

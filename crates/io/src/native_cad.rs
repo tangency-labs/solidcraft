@@ -736,9 +736,10 @@ pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};
 impl CadmpegOptions {
     /// Whether an export of `bodies` (all when empty) of `doc` writes the physics
     /// [`Self::physics`] asks for: only the whole design, with its components, each placed
-    /// rigidly. Otherwise each body is written where the world shows it, without physics.
+    /// rigidly and the same way in every copy of what holds it. Otherwise each body is written
+    /// where the world shows it, without physics.
     pub fn physics_fits(doc: &solidcraft_doc::Document, bodies: &[String]) -> bool {
-        bodies.is_empty() && !doc.occurrences.is_empty() && doc.occurrences.iter().all(|o| solidcraft_doc::is_placement(&o.transform))
+        bodies.is_empty() && !doc.occurrences.is_empty() && cadir_out::shown_transforms(doc).is_ok()
     }
 }
 

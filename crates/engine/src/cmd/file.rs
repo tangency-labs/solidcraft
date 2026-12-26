@@ -6404,23 +6404,10 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
         }
     }
     let glass = super::render::glass_bodies(s, cmd, bodies)?;
-    // The occurrences as the world state placed them: a part moved but not yet committed is where
-    // the move left it, so its node and its mesh's frame agree with the world.
-    let moved;
-    let doc = if s.pending_moves.is_empty() {
-        &*s.doc
-    } else {
-        let mut d = (*s.doc).clone();
-        for o in &mut d.occurrences {
-            if let Some(m) = s.pending_moves.get(&o.id) {
-                o.transform = *m;
-            }
-        }
-        moved = d;
-        &moved
-    };
+    // The occurrences as the world state placed them, so a body's node and its mesh's frame agree
+    // with the world.
     let bytes = solidcraft_io::export_glb(
-        doc,
+        &shown_document(s),
         &s.model.state(),
         &world,
         bodies,
@@ -6807,7 +6794,7 @@ fn export_cadmpeg(
     let jointed = if physics { Some(jointed_document(s)) } else { None };
     let (doc, held) = match jointed {
         Some((doc, held)) if solidcraft_io::CadmpegOptions::physics_fits(&doc, bodies) => (doc, held),
-        _ => (s.placed_document(), Vec::new()),
+        _ => (shown_document(s), Vec::new()),
     };
     let hidden = solidcraft_io::Hidden {
         bodies: world.bodies.iter().filter(|b| !s.body_visible(&b.name)).map(|b| b.name.clone()).collect(),
@@ -6846,6 +6833,28 @@ fn export_cadmpeg(
     write_export_file(path, &bytes)?;
     let reply = ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The design with its occurrences where [`Session::world_state`] shows them:
+/// [`Session::placed_document`] with the frame a previewed study or a joint drag shows over it.
+fn shown_document(s: &Session) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
+    let mut doc = s.placed_document();
+    let frame = s.drag_moves();
+    if !frame.is_empty() {
+        let doc = doc.to_mut();
+        for o in &mut doc.occurrences {
+            if let Some(m) = frame.get(&o.id) {
+                o.transform = *m;
+            }
+        }
+        // A move comes before the pose a flexible occurrence has for the part, as in the world.
+        for pose in &mut doc.assembly.poses {
+            if let Some(m) = frame.get(&pose.inner) {
+                pose.transform = *m;
+            }
+        }
+    }
+    doc
 }
 
 /// The design with its uncaptured moves (not the exploded view, which is shown only), except
