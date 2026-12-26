@@ -970,6 +970,9 @@ and may report an unsupported coincident-surface operation atomically.
 `remove`, `add` or `new`. A body has one role. Remove and Add bodies must be closed
 solids; mesh bodies are refused. Remove runs before Add whenever the tool is placed.
 The tag changes no geometry. Its `name` distinguishes it from other tags in the design.
+A Remove body is drawn see-through in magenta, so the Add and New bodies inside it show. It
+keeps its own appearance, which comes back when the tag no longer removes it. A theme file
+can set the colour as `amalgam_remove`.
 
 The optional `seat` uses the same frame picks as Align's `from_frame`: a sketch point,
 a sketch circle's centre or a joint origin. Without it, the seat is the design origin.

@@ -38,6 +38,21 @@ pub fn roles<'a>(remove: &'a [BodyName], add: &'a [BodyName], new: &'a [BodyName
     remove.iter().map(|b| (b, Role::Remove)).chain(add.iter().map(|b| (b, Role::Add))).chain(new.iter().map(|b| (b, Role::New)))
 }
 
+/// The names of the bodies the design's tags label Remove, over the tags that are not suppressed and
+/// that `active` says the model holds (a feature past the timeline marker is not).
+pub fn removed_bodies(doc: &Document, active: impl Fn(u64) -> bool) -> std::collections::HashSet<String> {
+    let tags = doc.features.iter().filter(|f| !f.suppressed);
+    let mut names = std::collections::HashSet::new();
+    for f in tags {
+        if let crate::FeatureKind::AmalgamTag { remove, .. } = &f.kind
+            && active(f.id)
+        {
+            names.extend(remove.iter().map(|b| b.0.clone()));
+        }
+    }
+    names
+}
+
 /// Checks an Amalgam Tag against the model `st` where it stands in the timeline: it tags at least
 /// one body and at most [`MAX_TAGGED`], each an existing body with one role, no mesh body, and
 /// only bodies that enclose a volume for Remove and Add (they are cut and joined); its seat, when
