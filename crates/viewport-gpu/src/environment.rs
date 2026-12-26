@@ -5,7 +5,8 @@
 //! seen through a GGX lobe of perceptual roughness `k / (SPECULAR_LEVELS - 1)`, and a small diffuse
 //! irradiance map (cosine-weighted), plus the GGX environment-BRDF table (`dfg`) the shader weights
 //! them with. A face looking up gets about unit light, upright faces less, and a metal reflects
-//! soft bright panels against a darker room, so a part reads by its shading (#19994).
+//! soft bright panels against a darker room, so a part reads by its shading (#19994). The specular
+//! map's alpha holds how much brighter the room is that an assigned metal reflects ([`metal_room`]).
 //!
 //! Both maps are equirectangular in the shader's frame, the view's (x right, y up, z toward the
 //! eye): a direction `(x, y, z)` sits at `u = 0.5 + atan2(x, -z) / 2π`, `v = acos(y) / π`.
@@ -28,11 +29,12 @@ const IRRADIANCE_WIDTH: usize = 32;
 /// GGX samples per texel of each rough level.
 const SAMPLES: u32 = 128;
 
-/// An equirectangular image in linear RGB, `width` × `width / 2`.
+/// An equirectangular image in linear RGB, `width` × `width / 2`. The fourth number is the extra
+/// light of [`metal_room`], filtered as the colours are.
 #[derive(Clone)]
 pub(crate) struct Equirect {
     pub width: usize,
-    pub rgb: Vec<[f32; 3]>,
+    pub rgba: Vec<[f32; 4]>,
 }
 
 impl Equirect {
@@ -40,25 +42,25 @@ impl Equirect {
         self.width / 2
     }
 
-    fn at(&self, x: usize, y: usize) -> [f32; 3] {
-        self.rgb.get(y.min(self.height() - 1) * self.width + x % self.width).copied().unwrap_or([0.0; 3])
+    fn at(&self, x: usize, y: usize) -> [f32; 4] {
+        self.rgba.get(y.min(self.height() - 1) * self.width + x % self.width).copied().unwrap_or([0.0; 4])
     }
 
     /// Half the size, each texel the mean of four.
     fn halved(&self) -> Equirect {
         let width = (self.width / 2).max(2);
-        let mut rgb = Vec::with_capacity(width * width / 2);
+        let mut rgba = Vec::with_capacity(width * width / 2);
         for y in 0..width / 2 {
             for x in 0..width {
                 let q = [self.at(2 * x, 2 * y), self.at(2 * x + 1, 2 * y), self.at(2 * x, 2 * y + 1), self.at(2 * x + 1, 2 * y + 1)];
-                rgb.push(std::array::from_fn(|c| q.iter().map(|t| t[c]).sum::<f32>() / 4.0));
+                rgba.push(std::array::from_fn(|c| q.iter().map(|t| t[c]).sum::<f32>() / 4.0));
             }
         }
-        Equirect { width, rgb }
+        Equirect { width, rgba }
     }
 
     /// Bilinear radiance along the unit direction `d`.
-    fn sample(&self, d: [f32; 3]) -> [f32; 3] {
+    fn sample(&self, d: [f32; 3]) -> [f32; 4] {
         let (u, v) = uv(d);
         let (w, h) = (self.width as f32, self.height() as f32);
         let (fx, fy) = (u * w - 0.5, (v * h - 0.5).clamp(0.0, h - 1.0));
@@ -105,14 +107,14 @@ fn hammersley(i: u32, n: u32) -> (f32, f32) {
 /// direction (the split-sum's prefiltered radiance, with n = v = r), at `width`.
 fn prefiltered(source: &Equirect, rough: f32, width: usize) -> Equirect {
     let a = (rough * rough).max(1e-4);
-    let mut rgb = Vec::with_capacity(width * width / 2);
+    let mut rgba = Vec::with_capacity(width * width / 2);
     for y in 0..width / 2 {
         for x in 0..width {
             let n = direction(x, y, width);
             let helper = if n[1].abs() < 0.999 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
             let t = normalized(cross(helper, n));
             let b = cross(n, t);
-            let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
+            let (mut sum, mut weight) = ([0.0f32; 4], 0.0f32);
             for i in 0..SAMPLES {
                 let (e1, e2) = hammersley(i, SAMPLES);
                 let phi = 2.0 * PI * e1;
@@ -124,22 +126,22 @@ fn prefiltered(source: &Equirect, rough: f32, width: usize) -> Equirect {
                 let nl = dot(n, l);
                 if nl > 0.0 {
                     let s = source.sample(l);
-                    for c in 0..3 {
+                    for c in 0..4 {
                         sum[c] += s[c] * nl;
                     }
                     weight += nl;
                 }
             }
-            rgb.push(sum.map(|s| s / weight.max(1e-6)));
+            rgba.push(sum.map(|s| s / weight.max(1e-6)));
         }
     }
-    Equirect { width, rgb }
+    Equirect { width, rgba }
 }
 
 /// `source` read (bilinear) at each texel's direction of a `width` map: a mirror's view.
 fn resampled(source: &Equirect, width: usize) -> Equirect {
-    let rgb = (0..width / 2).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| source.sample(direction(x, y, width))).collect();
-    Equirect { width, rgb }
+    let rgba = (0..width / 2).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| source.sample(direction(x, y, width))).collect();
+    Equirect { width, rgba }
 }
 
 /// Cosine-weighted irradiance over π (so a Lambertian face's radiance is albedo × this) at
@@ -153,24 +155,24 @@ fn irradiance(source: &Equirect, width: usize) -> Equirect {
             (direction(x, y, sw), (2.0 * PI / sw as f32) * (PI / (sw / 2) as f32) * theta.sin())
         })
         .collect();
-    let mut rgb = Vec::with_capacity(width * width / 2);
+    let mut rgba = Vec::with_capacity(width * width / 2);
     for y in 0..width / 2 {
         for x in 0..width {
             let n = direction(x, y, width);
-            let mut sum = [0.0f32; 3];
+            let mut sum = [0.0f32; 4];
             for (k, (d, omega)) in texels.iter().enumerate() {
                 let c = dot(n, *d);
                 if c > 0.0 {
                     let l = source.at(k % sw, k / sw);
-                    for i in 0..3 {
+                    for i in 0..4 {
                         sum[i] += l[i] * c * omega;
                     }
                 }
             }
-            rgb.push(sum.map(|s| s / PI));
+            rgba.push(sum.map(|s| s / PI));
         }
     }
-    Equirect { width, rgb }
+    Equirect { width, rgba }
 }
 
 /// Which studio lights the view.
@@ -282,10 +284,16 @@ impl SoftBox {
     }
 }
 
-/// The radiance the studio shows along the unit direction `d` (the view's frame, see the module).
-fn studio_radiance(d: [f32; 3]) -> [f32; 3] {
+/// The studio's room along the unit direction `d`: the light of its wall and of its floor.
+fn room(d: [f32; 3]) -> (f32, f32) {
     let wall = HORIZON + (CEILING - HORIZON) * d[1].max(0.0).powf(0.6);
     let floor = FLOOR_EDGE + (FLOOR_BELOW - FLOOR_EDGE) * (-d[1]).max(0.0).sqrt();
+    (wall, floor)
+}
+
+/// The radiance the studio shows along the unit direction `d` (the view's frame, see the module).
+fn studio_radiance(d: [f32; 3]) -> [f32; 3] {
+    let (wall, floor) = room(d);
     let above = smoothstep(-0.06, 0.06, d[1]);
     let lights = SOFTBOXES.each_ref().map(|b| (b.radiance * b.seen(d), b.tint));
     std::array::from_fn(|c| {
@@ -294,21 +302,45 @@ fn studio_radiance(d: [f32; 3]) -> [f32; 3] {
     })
 }
 
-/// The studio as an equirectangular map in the view's frame, each texel the mean of 2 × 2 samples.
+/// The room an assigned metal reflects: this bright at the horizon and this much straight down, with
+/// the studio's own [`CEILING`] straight up. A metal has no diffuse light, so an upright face in the
+/// iso view shows only the patch of floor about 35° down that it mirrors (#21976). The room stays
+/// bright until high up: a brushed metal's flat top reflects about 55° up there, and is to stay
+/// lighter than its sides.
+const METAL_HORIZON: f32 = 1.0;
+const METAL_BELOW: f32 = 0.3;
+
+/// How much more light than [`studio_radiance`] an assigned metal's room shows along the unit
+/// direction `d`: never less, and grey (the room's tints are within 4% of it). The shader adds it to
+/// the metal of a face with a material of its own, so every other face keeps the studio's look.
+fn metal_room(d: [f32; 3]) -> f32 {
+    let (wall, floor) = room(d);
+    let (up, down) = (d[1].max(0.0), (-d[1]).max(0.0));
+    let metal_wall = METAL_HORIZON + (CEILING - METAL_HORIZON) * up.powi(2);
+    let metal_floor = METAL_BELOW + (METAL_HORIZON - METAL_BELOW) * (1.0 - down).powi(2);
+    let above = smoothstep(-0.06, 0.06, d[1]);
+    STUDIO_GAIN * (above * (metal_wall - wall) + (1.0 - above) * (metal_floor - floor)).max(0.0)
+}
+
+/// The studio as an equirectangular map in the view's frame, each texel the mean of 2 × 2 samples,
+/// with [`metal_room`] beside it (none in the classic look).
 fn studio(light: Light) -> Equirect {
-    let radiance = match light {
-        Light::Studio => studio_radiance,
-        Light::Classic => classic_radiance,
+    let shown = |d: [f32; 3]| {
+        let ([r, g, b], more) = match light {
+            Light::Studio => (studio_radiance(d), metal_room(d)),
+            Light::Classic => (classic_radiance(d), 0.0),
+        };
+        [r, g, b, more]
     };
     let fine = 2 * STUDIO_WIDTH;
-    let mut rgb = Vec::with_capacity(STUDIO_WIDTH * STUDIO_WIDTH / 2);
+    let mut rgba = Vec::with_capacity(STUDIO_WIDTH * STUDIO_WIDTH / 2);
     for y in 0..STUDIO_WIDTH / 2 {
         for x in 0..STUDIO_WIDTH {
-            let seen = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| radiance(direction(2 * x + i, 2 * y + j, fine)));
-            rgb.push(std::array::from_fn(|c| seen.iter().map(|l| l[c]).sum::<f32>() / 4.0));
+            let seen = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| shown(direction(2 * x + i, 2 * y + j, fine)));
+            rgba.push(std::array::from_fn(|c| seen.iter().map(|l| l[c]).sum::<f32>() / 4.0));
         }
     }
-    Equirect { width: STUDIO_WIDTH, rgb }
+    Equirect { width: STUDIO_WIDTH, rgba }
 }
 
 /// The specular mips (`SPECULAR_LEVELS`, mip 0 at `SPECULAR_WIDTH`) and the irradiance map of
@@ -329,7 +361,7 @@ pub(crate) fn prefilter(studio: Equirect) -> (Vec<Equirect>, Equirect) {
             .find(|e| e.width >= 2 * width)
             .or(pyramid.first())
             .cloned()
-            .unwrap_or_else(|| Equirect { width: 4, rgb: vec![[0.0; 3]; 8] })
+            .unwrap_or_else(|| Equirect { width: 4, rgba: vec![[0.0; 4]; 8] })
     };
     let mut levels = Vec::new();
     for k in 0..SPECULAR_LEVELS {
@@ -370,10 +402,14 @@ fn dfg_at(nv: f32, roughness: f32, samples: u32) -> [f32; 2] {
 }
 
 /// The environment-BRDF table: row `y` at roughness `(y + ½) / DFG_SIZE`, column `x` at n·v
-/// `(x + ½) / DFG_SIZE`, (A, B, 0) per texel.
-fn dfg() -> Vec<[f32; 3]> {
+/// `(x + ½) / DFG_SIZE`, (A, B, 0, 1) per texel.
+fn dfg() -> Vec<[f32; 4]> {
     let at = |i: usize| (i as f32 + 0.5) / DFG_SIZE as f32;
-    (0..DFG_SIZE).flat_map(|y| (0..DFG_SIZE).map(move |x| (x, y))).map(|(x, y)| dfg_at(at(x), at(y), DFG_SAMPLES)).map(|[a, b]| [a, b, 0.0]).collect()
+    (0..DFG_SIZE)
+        .flat_map(|y| (0..DFG_SIZE).map(move |x| (x, y)))
+        .map(|(x, y)| dfg_at(at(x), at(y), DFG_SAMPLES))
+        .map(|[a, b]| [a, b, 0.0, 1.0])
+        .collect()
 }
 
 /// The IEEE half-float bits nearest `f` (non-negative radiance; past the largest half, the
@@ -390,9 +426,9 @@ fn half(f: f32) -> u16 {
     ((exp as u32) << 10 | mantissa).saturating_add(round).min(0x7bff) as u16
 }
 
-/// The texels as RGBA half floats (alpha 1).
-fn half_bytes(rgb: &[[f32; 3]]) -> Vec<u8> {
-    rgb.iter().flat_map(|p| [p[0], p[1], p[2], 1.0]).flat_map(|c| half(c).to_le_bytes()).collect()
+/// The texels as RGBA half floats.
+fn half_bytes(rgba: &[[f32; 4]]) -> Vec<u8> {
+    rgba.iter().flatten().flat_map(|c| half(*c).to_le_bytes()).collect()
 }
 
 /// What the studio's textures hold: the specular mips, the irradiance map and the BRDF table.
@@ -400,7 +436,7 @@ pub(crate) struct Tables {
     light: Light,
     levels: Vec<Equirect>,
     diffuse: Equirect,
-    dfg: Vec<[f32; 3]>,
+    dfg: Vec<[f32; 4]>,
 }
 
 /// Draw and prefilter the studio and build the environment-BRDF table: about 0.23 s of CPU (M-series,
@@ -409,6 +445,15 @@ pub(crate) fn tables() -> Tables {
     let light = if CLASSIC_FIRST.load(std::sync::atomic::Ordering::Relaxed) { Light::Classic } else { Light::Studio };
     let (levels, diffuse) = prefilter(studio(light));
     Tables { light, levels, diffuse, dfg: dfg() }
+}
+
+#[cfg(test)]
+impl Tables {
+    /// The maps without [`metal_room`].
+    pub fn without_metal_room(mut self) -> Tables {
+        self.levels.iter_mut().flat_map(|l| &mut l.rgba).for_each(|p| p[3] = 0.0);
+        self
+    }
 }
 
 /// Whether [`tables`] builds the classic light ([`expect_classic`]).
@@ -495,18 +540,18 @@ impl Environment {
             None => (None, None),
         };
         let (levels, diffuse) = maps.unwrap_or_else(|| prefilter(studio(light)));
-        let write = |t: &wgpu::Texture, mip: u32, width: usize, height: usize, rgb: &[[f32; 3]]| {
+        let write = |t: &wgpu::Texture, mip: u32, width: usize, height: usize, rgba: &[[f32; 4]]| {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                &half_bytes(rgb),
+                &half_bytes(rgba),
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8 * width as u32), rows_per_image: Some(height as u32) },
                 wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 },
             );
         };
         for (k, level) in levels.iter().enumerate() {
-            write(&self.specular_t, k as u32, level.width, level.height(), &level.rgb);
+            write(&self.specular_t, k as u32, level.width, level.height(), &level.rgba);
         }
-        write(&self.diffuse_t, 0, diffuse.width, diffuse.height(), &diffuse.rgb);
+        write(&self.diffuse_t, 0, diffuse.width, diffuse.height(), &diffuse.rgba);
         // The table is the same in every light.
         if before == 0 {
             write(&self.dfg_t, 0, DFG_SIZE, DFG_SIZE, &table.unwrap_or_else(dfg));
@@ -611,10 +656,10 @@ mod tests {
 
     #[test]
     fn a_furnace_comes_back_white_at_every_mip_and_in_the_irradiance() {
-        let (levels, diffuse) = prefilter(Equirect { width: 64, rgb: vec![[1.0; 3]; 64 * 32] });
+        let (levels, diffuse) = prefilter(Equirect { width: 64, rgba: vec![[1.0; 4]; 64 * 32] });
         assert_eq!(levels.len(), SPECULAR_LEVELS as usize);
         for (k, e) in levels.iter().chain([&diffuse]).enumerate() {
-            for p in &e.rgb {
+            for p in &e.rgba {
                 assert!(p.iter().all(|c| (c - 1.0).abs() < 0.01), "map {k}: {p:?}");
             }
         }
@@ -645,7 +690,7 @@ mod tests {
         // An upright mirror in the iso view looks about 35° below the horizon, at the floor, which
         // stays above black so its edges still read.
         let (levels, _) = prefilter(studio(Light::Studio));
-        let mirror = &levels[0].rgb;
+        let mirror = &levels[0].rgba;
         let (lo, hi) = mirror.iter().fold((f32::MAX, 0.0f32), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])));
         let e = (-35f32).to_radians();
         let seen: f32 =
@@ -654,6 +699,43 @@ mod tests {
         eprintln!("mirror from {lo} to {hi}; at -35° {seen}; a flat top reflects {top}");
         assert!(hi > 20.0 * lo, "{lo} {hi}");
         assert!(seen > 0.05, "{seen}");
+    }
+
+    /// Metallic 1 on a box in the iso view (#21976). A side face is 45° off the eye and upright,
+    /// and the eye is asin(1/√3) up, so the face mirrors the direction as far below the horizon.
+    /// The metal's room shows a mirror 0.73 (0.3 + 0.7 (1 - 1/√3)²) = 0.310 there, and the softboxes
+    /// only add light. A rough lobe about that direction sees no less: the floor is convex in the
+    /// height below the horizon, and the lobe's mean height is at most the mirror's. The studio's
+    /// own floor gives 0.73 (0.52 - 0.4 / 3^¼) = 0.158.
+    #[test]
+    fn an_upright_metal_face_in_the_iso_view_is_not_near_black() {
+        let (levels, _) = prefilter(studio(Light::Studio));
+        let down = 1.0 / 3.0f32.sqrt();
+        let v = [0.0, down, (1.0 - down * down).sqrt()];
+        for side in [-1.0f32, 1.0] {
+            let n = normalized([side, 0.0, 1.0]);
+            let nv = dot(n, v);
+            let d: [f32; 3] = std::array::from_fn(|c| 2.0 * nv * n[c] - v[c]);
+            assert!((d[1] + down).abs() < 1e-6, "{d:?}");
+            for level in [0, 1, 2, 3] {
+                let [_, green, _, more] = levels[level].sample(d);
+                assert!(green + more > 0.305, "side {side} in mip {level}: {green} + {more}");
+            }
+        }
+    }
+
+    /// The metal's room is nowhere darker than the studio's, and the classic look has none.
+    #[test]
+    fn the_metal_room_only_adds_light() {
+        for k in 0..=1000 {
+            let y = k as f32 / 500.0 - 1.0;
+            let d = [(1.0 - y * y).max(0.0).sqrt(), y, 0.0];
+            let (wall, floor) = room(d);
+            let (up, down) = (y.max(0.0), (-y).max(0.0));
+            assert!(1.0 - 0.84 * up * up >= wall - 1e-6 && 0.3 + 0.7 * (1.0 - down).powi(2) >= floor - 1e-6, "height {y}");
+            assert!(metal_room(d) >= 0.0);
+        }
+        assert!(studio(Light::Classic).rgba.iter().all(|p| p[3] == 0.0));
     }
 
     #[test]
@@ -687,6 +769,6 @@ mod tests {
     fn the_studio_prefilters_to_finite_levels() {
         let (levels, diffuse) = prefilter(studio(Light::Studio));
         assert_eq!(levels.first().map(|l| l.width), Some(SPECULAR_WIDTH));
-        assert!(levels.iter().chain([&diffuse]).all(|l| l.rgb.iter().flatten().all(|c| c.is_finite() && *c >= 0.0)));
+        assert!(levels.iter().chain([&diffuse]).all(|l| l.rgba.iter().flatten().all(|c| c.is_finite() && *c >= 0.0)));
     }
 }

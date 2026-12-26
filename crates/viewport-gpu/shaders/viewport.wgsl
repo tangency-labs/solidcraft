@@ -1345,12 +1345,16 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let lod = roughness * (STUDIO_MIPS - 1.0);
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
-    let specular = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod).rgb * specular_ao;
+    let reflected = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod);
+    let specular = reflected.rgb * specular_ao;
+    // The metal of a face with a material of its own reflects a brighter room (`metal_room` in
+    // environment.rs, the map's alpha); any other face keeps the studio's.
+    let metal_specular = (reflected.rgb + select(0.0, reflected.a, pbr)) * specular_ao;
     let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
     let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
     let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr || old))));
-    let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);
+    let metal = metal_specular * ibl_ggx_fresnel(nv, roughness, albedo);
     let mapped = pbr_neutral(select(STUDIO_EXPOSURE, 1.0, old) * mix(dielectric, metal, metallic));
     if (u.back.w > 0.5) { return vec4<f32>(mapped, base.a); }
     return vec4<f32>(srgb_encode(mapped), base.a);
