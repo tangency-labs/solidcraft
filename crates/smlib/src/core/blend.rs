@@ -761,6 +761,35 @@ fn fillet_variable_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: 
     Ok(w)
 }
 
+/// The `[position, radius, reach]` points of the rolling-ball law along the chain `edges` whose
+/// round touches the face nearer `on` along the hold line `hold`, 0 at the chain's end nearest
+/// `start` ([`solidcore_ops::hold_line_radii`]): the law [`fillet_variable_chain`] takes.
+fn hold_line_radii(body: &Body, edges: Edges<'_>, start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+    if !edges.is_ok() || !start.iter().chain(&on).all(|x| x.is_finite()) || hold.len() < 2 || hold.len() > MAX_POINTS {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_hold_line_radii";
+    let picked = resolve_edges(CALL, body, edges)?;
+    ops(CALL, body, || solidcore_ops::hold_line_radii(body, &picked.entities, start, hold, on))
+}
+
+/// [`hold_line_radii`] of the edges nearest `points`, each within `tolerance`.
+pub(crate) fn hold_line_radii_near(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    start: [f64; 3],
+    hold: &[[f64; 3]],
+    on: [f64; 3],
+) -> Result<Vec<[f64; 3]>> {
+    hold_line_radii(body, Edges::Nearest { points, tolerance }, start, hold, on)
+}
+
+/// [`hold_line_radii`] of SMLib's edges `edges`.
+pub(crate) fn hold_line_radii_edges(body: &Body, edges: &[usize], start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+    hold_line_radii(body, Edges::Native(edges), start, hold, on)
+}
+
 /// The edges nearest `points`, one tangent chain, rounded with one radius law of `degree`,
 /// `knots` and `radii` along the whole chain, 0 at the chain's end nearest `start`
 /// ([`solidcore_ops::fillet_variable_chain_from`], on a copy of the body).
@@ -773,7 +802,7 @@ pub(crate) fn fillet_variable_chain(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, degree, knots, radii)
+    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, (degree, knots, radii), false)
 }
 
 /// [`fillet_variable_chain`] taking SMLib edge indices directly instead of picking by 3D points.
@@ -785,10 +814,43 @@ pub(crate) fn fillet_variable_chain_edges(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    fillet_variable_chain_with(body, Edges::Native(edges), start, degree, knots, radii)
+    fillet_variable_chain_with(body, Edges::Native(edges), start, (degree, knots, radii), false)
 }
 
-fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+/// [`fillet_variable_chain`] with the law of [`hold_line_radii_near`]
+/// ([`solidcore_ops::fillet_measured_chain_from`]).
+pub(crate) fn fillet_measured_chain(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, (degree, knots, radii), true)
+}
+
+/// [`fillet_measured_chain`] of SMLib's edges `edges`.
+pub(crate) fn fillet_measured_chain_edges(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    fillet_variable_chain_with(body, Edges::Native(edges), start, (degree, knots, radii), true)
+}
+
+/// The chain rounded with the law (degree, knots, radii), one `measured` along it or not.
+fn fillet_variable_chain_with(
+    body: &Body,
+    edges: Edges<'_>,
+    start: [f64; 3],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    measured: bool,
+) -> Result<Body> {
     if !edges.is_ok() || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
@@ -798,7 +860,10 @@ fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], de
     const CALL: &str = "smlib_fillet_variable_chain";
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
-    ops(CALL, &w, || solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii))?;
+    ops(CALL, &w, || {
+        let round = if measured { solidcore_ops::fillet_measured_chain_from } else { solidcore_ops::fillet_variable_chain_from };
+        round(&w, &picked.entities, start, degree, knots, radii)
+    })?;
     Ok(w)
 }
 

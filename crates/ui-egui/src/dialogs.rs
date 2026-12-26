@@ -620,14 +620,17 @@ crate::dialog_descriptor::dialog_descriptors! {
                 slice: bool,
                 thickness: String,
             },
-            /// Measure one or two picked items (vertices, edges, faces), or the spacing of several
-            /// round ones: the result of the last measurement and the items it was for.
+            /// Measure one or two picked items (vertices, edges, faces), the spacing of several round
+            /// ones or the area inside several edges: the result of the last measurement and the items it was for.
             Measure {
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
                 /// Picks add up past two, to measure the spacing of round edges and holes along
                 /// a row or round a bolt circle (#10170). Off, a third pick starts over.
                 spacing: bool,
+                /// Picks add up past two, to measure the area inside the edges of a closed loop
+                /// (#37717). One of this and `spacing` is on at a time.
+                enclosed: bool,
                 result: Option<Value>,
                 of: Vec<Sel>,
                 /// The design `result` measured ([`measured_design`]).
@@ -1940,7 +1943,16 @@ impl Dialog {
                 vec![section::input()],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), at: None, show: None, labels: Default::default() },
+                Kind::Measure {
+                    dual_units: false,
+                    spacing: false,
+                    enclosed: false,
+                    result: None,
+                    of: Vec::new(),
+                    at: None,
+                    show: None,
+                    labels: Default::default(),
+                },
                 vec![SelInput::new(
                     "Items",
                     FACES
@@ -3881,8 +3893,10 @@ impl Dialog {
         }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
-        // the panel's spacing option on, picks add up instead, as far as one measurement takes.
-        let most = if matches!(self.kind, Kind::Measure { spacing: true, .. }) { MEASURE_SPACING_ITEMS } else { 2 };
+        // the panel's spacing or area option on, picks add up instead, as far as one measurement
+        // takes.
+        let most =
+            if matches!(self.kind, Kind::Measure { spacing: true, .. } | Kind::Measure { enclosed: true, .. }) { MEASURE_SEVERAL_ITEMS } else { 2 };
         if matches!(self.kind, Kind::Measure { .. }) && inp.items.len() > most {
             let keep = inp.items.split_off(inp.items.len() - 1);
             inp.items = keep;
@@ -8217,8 +8231,8 @@ fn fill_cells_between(
     out
 }
 
-/// The most picks Measure keeps with its spacing option on: what `inspect.measure` takes.
-const MEASURE_SPACING_ITEMS: usize = 64;
+/// The most picks Measure keeps with its spacing or area option on: what `inspect.measure` takes.
+const MEASURE_SEVERAL_ITEMS: usize = 64;
 
 /// Measure again when the picked items or the design changed (a parameter edited, undo, a script
 /// or an agent), as the quick readout does: the panel never shows the design as it was.
@@ -9618,7 +9632,22 @@ pub(crate) fn remember(app: &mut SolveApp, dialog: &Dialog) {
     if !app.preferences.remember_dialog_values {
         return;
     }
-    let kind = &dialog.kind;
+    let mut kind = dialog.kind.clone();
+    // A network takes no Fullness: the value typed for a loop before the picks made a network was
+    // not applied, so the last loop's stays.
+    if let Kind::Surface(crate::dialogs_surface::Surf::Boundary { crown, join, .. }) = &mut kind
+        && crate::dialogs_surface::boundary_loop(&app.session, *join, &dialog.inputs).is_none()
+    {
+        *crown = app
+            .remembered_commands
+            .iter()
+            .find_map(|last| match &last.kind {
+                Kind::Surface(crate::dialogs_surface::Surf::Boundary { crown, .. }) => Some(*crown),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+    }
+    let kind = &kind;
     // Constrain keeps its rule and that rule's value, never its picks (#27345).
     if let Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)) = kind {
         crate::dialogs_constrain::remember(app, f, &dialog.inputs);
@@ -10000,6 +10029,8 @@ pub(crate) struct ModeDrafts {
     picks: std::collections::BTreeMap<&'static str, SelInput>,
     extend_to_face: Option<Value>,
     second_to_object: bool,
+    /// Patch and Boundary Surface: what decides Fullness and stands in `extra`.
+    pub(crate) kept_shape: crate::dialogs_surface::KeptShape,
     /// The Start offset while Profile Plane hides it (or Profile Plane's own while it is shown).
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
@@ -14501,16 +14532,17 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
             solidcraft_engine::doc::profile_selection_indices_lenient(ss, sel).map(|(found, _)| found).unwrap_or_default()
         }
-        ProfileSel::Curves { loops, sides } => loops
+        ProfileSel::Curves { loops, sides, holes } => loops
             .iter()
             .enumerate()
             .flat_map(|(k, l)| {
                 // Each loop with its own saved sides, which pick its region when a change made a
                 // twin bounded by the same curves (#23291).
                 let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
+                let holes = if holes.len() == loops.len() { holes.get(k).cloned().into_iter().collect() } else { Vec::new() };
                 // A loop no region has exactly any more shows what the feature builds from it (#29098),
                 // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
-                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
+                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides, holes }) {
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),
                 }
@@ -15928,6 +15960,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { style, .. } = &f.kind {
                 match style {
                     FilletStyle::Constant => {}
+                    FilletStyle::AcrossChamfer => {
+                        d.extra.insert("between_faces".into(), json!(true));
+                    }
                     FilletStyle::FullRound => {
                         d.extra.insert("type".into(), json!("full_round"));
                         dense::fillet_input(&mut d.inputs, &mut d.picked_edges, true);
@@ -15959,6 +15994,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                                 d.extra.insert("radii".into(), json!(radii));
                             }
                             FilletStyle::Constant
+                            | FilletStyle::AcrossChamfer
                             | FilletStyle::FullRound
                             | FilletStyle::Chord
                             | FilletStyle::Curvature
@@ -16026,7 +16062,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { faces, .. } = &f.kind
                 && let Some(input) = d.inputs.first_mut()
             {
-                for (i, face) in faces.iter().enumerate() {
+                // The third face is the saved bevel, never an additional user pick.
+                let count = if d.extra.contains_key("between_faces") { 2 } else { faces.len() };
+                for (i, face) in faces.iter().take(count).enumerate() {
                     if let Some(sel) = f
                         .face_names
                         .get(i)
