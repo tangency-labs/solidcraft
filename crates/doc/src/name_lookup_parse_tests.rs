@@ -2,6 +2,8 @@
 //! it with the faces of the bodies it can be on only: parity with the loop that read it for each
 //! face of every body, and the counts.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::history_names::FaceInfo;
 use crate::naming::NameCell;
@@ -355,4 +357,77 @@ fn bench_reads_of_the_wanted_name() {
     println!("| FaceName::parse calls | {old} | {new} | {}x |", old / new.max(1));
     assert_eq!(new, searches);
     assert_eq!(old, bodies * faces * searches);
+}
+
+/// The edge names in the quoted strings of `text`, each without its body and its own number.
+fn edge_names_in(text: &str) -> impl Iterator<Item = &str> {
+    let quoted = text.split('"').filter(|s| s.contains('|') && s.contains(':') && !s.contains(|c: char| c.is_whitespace() || "\\{}".contains(c)));
+    let named = |s: &str| s.split(['|', '(', '[', ',']).any(|face| crate::persistent_name::made_by(face).is_some());
+    quoted.map(|s| strip_edge_number(s.rsplit_once('/').map_or(s, |(_, edge)| edge).trim_start_matches('?'))).filter(move |s| named(s))
+}
+
+/// The names of the test files are split as they were before, at every `|`, so they find what they found.
+/// A long one is split between its two faces only: over the same names, no body has a face for each half
+/// of a split that leaves out. The faces are those of the names around it, with their stems, and each has
+/// all the others beside it.
+#[test]
+fn an_edge_name_finds_the_faces_it_found_split_at_every_bar() {
+    let rounds = "F13:side:l5@F14.1|F4:inner(F2:start)#[F4:inner(F2:side:l1),F4:inner(F3:blend(F2:side:l1|F2:side:l2)),F4:inner(F3:blend(F2:side:l3|F2:side:l4))]";
+    let files = [
+        include_str!("clipboard.rs"),
+        include_str!("drawing/dimension_tests.rs"),
+        include_str!("history_names_tests.rs"),
+        include_str!("name_lookup.rs"),
+        include_str!("named_projection_tests.rs"),
+        include_str!("persistent_name/tests.rs"),
+        include_str!("../../../tests/action_matrix/baseline.json"),
+    ];
+    let names: Vec<&str> = files.into_iter().flat_map(edge_names_in).chain([rounds]).collect::<BTreeSet<_>>().into_iter().collect();
+    let mut left_out = 0;
+    for some in names.chunks(16) {
+        let sides = some.iter().filter_map(|name| naming::edge_sides(name)).flat_map(|(x, y)| [x, y]);
+        let faces: BTreeSet<String> = sides.flat_map(|face| [face.to_string(), strip_piece(face).to_string()]).collect();
+        let beside = FaceInfo { bounds: faces.iter().cloned().collect(), ..FaceInfo::default() };
+        let body = Names::new(faces.iter().cloned().collect(), vec![beside; faces.len()]);
+        let answered = |half: &str| (0..faces.len()).any(|face| crate::history_names::matches(&body, face, half).is_some());
+        for name in some {
+            assert_eq!(face_splits(name), every_split(name).collect::<Vec<_>>(), "a name in the test files is past MAX_SPLIT_TEXT");
+            let Some(two) = naming::edge_sides(name) else { continue };
+            for (x, y) in every_split(name).filter(|split| *split != two) {
+                left_out += 1;
+                assert!(!(answered(x) && answered(y)), "{name}: `{x}` and `{y}`");
+            }
+        }
+    }
+    assert!(names.len() > 1000 && left_out > 100, "{} names, {left_out} splits left out", names.len());
+}
+
+/// A long name is compared no more often than one ten times as long: the neighbours a piece is named after
+/// hold a `|` each where they are fillets. It still finds its edge, and a name of nothing but `|` finds
+/// nothing without a comparison.
+#[test]
+fn a_long_edge_name_is_compared_once_for_each_edge() {
+    let work = || (crate::history_names::COMPARED.with(|n| n.get()), parses());
+    let near = Vec3::new(5., 0., 0.);
+    let cost = |body: &ModelBody, name: &str| {
+        let before = work();
+        let _ = successor_edge(body, name, near, Vec3::X, &[]);
+        let hit = locate_edge(body, name, near).ok().map(|hit| hit.edge);
+        let after = work();
+        (hit, after.0 - before.0, after.1 - before.1)
+    };
+    let engraved = |neighbours: usize| {
+        let around: Vec<String> = (1..=neighbours).map(|i| format!("F5:blend(F2:side:l{i}|F2:top)")).collect();
+        let top = format!("F1:+z#[{}]", around.join(","));
+        let body = named_body("Box", &["F1:-x", "F1:+x", "F1:-y", "F1:+y", "F1:-z", &top]);
+        [format!("{top}|F1:-y"), format!("F1:-y|{top}"), format!("{top}|F1:gone")].map(|name| cost(&body, &name))
+    };
+    let [one, other, gone] = engraved(300);
+    assert!(one.0.is_some() && one.0 == other.0 && gone.0.is_none(), "{one:?}, {other:?}, {gone:?}");
+    assert_eq!([one, other, gone], engraved(3000));
+    let body = named_body("Box", &["F1:-x", "F1:+x", "F1:-y", "F1:+y", "F1:-z", "F1:+z#[F1:-x]"]);
+    for many in ["|".repeat(20_000), vec!["a"; 20_001].join("|"), vec!["F1:+z#[F1:-x]"; 20_001].join("|")] {
+        let (hit, compared, read) = cost(&body, &many);
+        assert_eq!((hit, compared, read), (None, 0, 0), "{} bytes", many.len());
+    }
 }

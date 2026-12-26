@@ -687,7 +687,7 @@ fn blend_mark(name: &str) -> Option<(usize, &str)> {
 /// replaced (`F<feature>:blend(<face>|<face>)`), so a side's name can hold `|` too: the split is the
 /// one `|` outside every blend face's edge (`F1:+y` and `F3:blend(F1:+z|F2:side)` for
 /// `F1:+y|F3:blend(F1:+z|F2:side)`). `None` for a name that is not two faces.
-fn edge_sides(edge: &str) -> Option<(&str, &str)> {
+pub(crate) fn edge_sides(edge: &str) -> Option<(&str, &str)> {
     let first = face_name_end(edge, 0)?;
     if edge.as_bytes().get(first) != Some(&b'|') || face_name_end(edge, first + 1)? != edge.len() {
         return None;
