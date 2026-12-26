@@ -2001,7 +2001,7 @@ fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
 fn a_box_side_a_hair_beside_a_balls_axis_builds() {
     for (r, a, op) in [(100.0_f64, 20.0_f64, BoolOp::Intersect), (300.0, 60.0, BoolOp::Cut)] {
         let off = 2e-5;
-        let cap = PI * (r - a).powi(2) * (2.0 * r + a) / 3.0;
+        let cap = PI * (r - a) * (r - a) * (2.0 * r + a) / 3.0;
         let section = r * r * (a / r).det_acos() - a * (r * r - a * a).sqrt();
         let common = cap / 2.0 + off * section;
         let want = if op == BoolOp::Cut { 4.0 / 3.0 * PI * r * r * r - common } else { common };
