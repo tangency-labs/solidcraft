@@ -2994,6 +2994,30 @@ impl FilletBrep {
         Ok(nearest)
     }
 
+    /// Whether the fillet B-rep edge recorded for any rail of `geom` is mated to an edge of the
+    /// target.
+    ///
+    /// # Errors
+    ///
+    /// Those of the rail lookups.
+    fn any_rail_mated(
+        &self,
+        geom: &super::p1::FilletGeom,
+        env: &TrimOriginalSurfacesEnv<'_>,
+    ) -> Result<bool> {
+        let rails = (0..2).filter_map(|side| geom.rail(side));
+        let others = geom.other_rails1.iter().chain(&geom.other_rails2).copied();
+        for rail in rails.chain(others) {
+            let rail = self.fillet_edge(rail)?;
+            if rail.fillet_edge_type() == FilletEdgeType::Rail
+                && rail.fillet_brep_edge1.and_then(env.brep_mate).is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn trim_original_surfaces_resolved<'s>(
         &self,
@@ -3022,6 +3046,7 @@ impl FilletBrep {
 
         let mut del_faces: Vec<FaceId> = Vec::new();
         let mut collected_faces: Vec<FaceId> = Vec::new();
+        let pieces_wanted = !self.any_rail_mated(geom, env)?;
 
         // For both Fillet sides (both rails):
         for ii in 0..2usize {
@@ -3043,6 +3068,7 @@ impl FilletBrep {
             let splt_faces = self.fillet_edge(main_rail)?.split_faces().to_vec();
 
             // for every rail on this fillet side - usually 1 sometimes more
+            let mut rail_edges = Vec::new();
             for rail in all_rails {
                 let rail_rec = self.fillet_edge(rail)?;
 
@@ -3055,7 +3081,13 @@ impl FilletBrep {
                 let Some(fb_edge) = rail_rec.fillet_brep_edge1 else {
                     continue;
                 };
-
+                if pieces_wanted {
+                    rail_edges.extend(mated_rail_pieces(k, fillet_brep, fb_edge, env)?);
+                } else {
+                    rail_edges.push(fb_edge);
+                }
+            }
+            for fb_edge in rail_edges {
                 // Get mated m_pTargetBrep->Edge for this m_pFilletBrep->Edge
                 let mut brep_edge = (env.brep_mate)(fb_edge);
 
@@ -3419,6 +3451,78 @@ impl FilletBrep {
         }
         Ok(())
     }
+}
+
+/// Not upstream: the pieces mated to an edge of the target of the rail whose recorded fillet
+/// B-rep edge is `recorded`: that edge and the free edges that carry it straight on past each
+/// split.
+///
+/// A fillet that runs on past the body at both its ends (a chamfer larger than the rounds its
+/// edge ends on) has each rail split twice, where it leaves the body. The rail's record stays
+/// with one piece, which one follows the way the edge runs, and a piece past the body is mated
+/// to nothing. Where that befell both rails the trim found no face to take off, the fillet's
+/// faces were dropped as unused, and the body came back whole as if blended; its mirror image
+/// was cut.
+///
+/// # Errors
+///
+/// Those of the edge lookups and the curve evaluations.
+fn mated_rail_pieces(
+    k: &Kernel,
+    fillet_brep: &Brep,
+    recorded: EdgeId,
+    env: &TrimOriginalSurfacesEnv<'_>,
+) -> Result<Vec<EdgeId>> {
+    let mut run = vec![recorded];
+    let mut next = 0;
+    while let Some(&piece) = run.get(next) {
+        next += 1;
+        for v in edge::vertices(fillet_brep, piece, None)?
+            .into_iter()
+            .flatten()
+        {
+            let Some(back) = direction_leaving(k, fillet_brep, piece, v)? else {
+                continue;
+            };
+            for on in crate::topology::vertex::edges(fillet_brep, v, None)? {
+                if run.contains(&on) || edge::faces(fillet_brep, on, None)?.len() != 1 {
+                    continue;
+                }
+                // the pieces of one curve leave their split opposite ways
+                if direction_leaving(k, fillet_brep, on, v)?
+                    .is_some_and(|ahead| (ahead + back).length() <= EFF_ZERO_SQRT)
+                {
+                    run.push(on);
+                }
+            }
+        }
+    }
+    run.retain(|&piece| (env.brep_mate)(piece).is_some());
+    Ok(run)
+}
+
+/// The unit direction in which edge `e` leaves its vertex `v`; `None` without a curve, at a
+/// vertex that is not its end, or where its derivative vanishes.
+///
+/// # Errors
+///
+/// Those of the edge lookups and the curve evaluation.
+fn direction_leaving(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>> {
+    let Some(curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(None);
+    };
+    let (start, end) = edge::start_end_vertices(b, e)?;
+    let interval = edge::interval(b, e)?;
+    let (t, sign) = if start == Some(v) {
+        (interval.min(), 1.0)
+    } else if end == Some(v) {
+        (interval.max(), -1.0)
+    } else {
+        return Ok(None);
+    };
+    let (_, d) = evaluate_tangent(k, curve, t, OP_TRIM)?;
+    let length = d.length();
+    Ok((length > EFF_ZERO).then(|| d * (sign / length)))
 }
 
 /// The fillet B-rep face that holds geometry `geom`'s fillet surface (`GetFilletSurface()`

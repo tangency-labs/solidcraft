@@ -23,7 +23,7 @@
 
 use super::certificate::{
     arc_rows, gn_certify_span_reusing, law_series, CertifiedLevel, GnLaw, GnVarying, NurbsCurve,
-    SpanReuse,
+    SpanReuse, SPAN_MAX_LEVEL,
 };
 use super::definition_box::{definition_enclosable, gn_def_face_of, GnDefs};
 use super::form::{
@@ -52,7 +52,7 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
-use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
 use crate::surface::procedural_blend::{
     count_area_root, BlendCounts, BlendDefinitionInput, ProceduralBlend,
 };
@@ -223,6 +223,8 @@ pub struct GnSectionFsg {
     pub certified_bound: f64,
     /// `m_lCertifiedSpans`: and its number of spans along the rails.
     pub certified_spans: usize,
+    /// Whether its certificate proved every span with room ([`with_room`]).
+    pub(crate) proved_with_room: bool,
     /// The span certifications its certificate made (`sm_GnCertifySpan` calls, the
     /// halves' included). Not upstream.
     pub certifications: usize,
@@ -1369,6 +1371,10 @@ impl NetForm {
     }
 }
 
+/// What [`GnSectionFsg::certify`] gives: the stations, the largest bound, the number of spans, the
+/// span certifications made and spans halved, and whether every span was proved with room.
+type CertifiedSpans = (Vec<GnStation>, f64, usize, [usize; 2], bool);
+
 impl GnSectionFsg {
     /// `SmGnSectionFSG(lOrder, dThumbweight)`.
     #[must_use]
@@ -1378,6 +1384,7 @@ impl GnSectionFsg {
             thumbweight,
             certified_bound: -1.0,
             certified_spans: 0,
+            proved_with_room: false,
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
@@ -1401,6 +1408,7 @@ impl GnSectionFsg {
             thumbweight: 0.0,
             certified_bound: -1.0,
             certified_spans: 0,
+            proved_with_room: false,
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
@@ -1424,6 +1432,7 @@ impl GnSectionFsg {
             thumbweight: 0.0,
             certified_bound: -1.0,
             certified_spans: 0,
+            proved_with_room: false,
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
@@ -2082,10 +2091,11 @@ impl GnSectionFsg {
             &mut pieces,
         );
         self.pieces = pieces;
-        let (mut stations, bound, spans, [certifications, halvings]) = certified?;
+        let (mut stations, bound, spans, [certifications, halvings], with_room) = certified?;
         self.certified_bound = bound;
         self.certified_spans = spans;
         self.certifications = certifications;
+        self.proved_with_room = with_room;
         self.halvings = halvings;
         let ss: Vec<f64> = stations.iter().map(|st| st.s).collect();
 
@@ -2337,9 +2347,16 @@ impl GnSectionFsg {
         // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
         // A chamfer held at every station is proved either way (T-7073): its stations are
         // solved from the feet's normals, which sampling the rails does not check
-        if k.uncertified() && chamfer.and_then(ChamferDefinition::station_size).is_none() {
+        // (a size only tried is sampled: [`Kernel::trying_size`])
+        let sampled = match chamfer.and_then(ChamferDefinition::station_size) {
+            None => k.uncertified(),
+            Some(StationSize::Angle(_)) => k.trying_size,
+            Some(StationSize::Setbacks(_)) => false,
+        };
+        if sampled {
             blend.mark_uncertified();
         }
+        blend.def.proved_with_room = self.proved_with_room && !blend.is_uncertified();
         Ok(Some((Surface::from(blend), new_center)))
     }
 
@@ -2366,12 +2383,17 @@ impl GnSectionFsg {
         law: Option<&GnLaw<'_>>,
         net_law: bool,
         pieces: &mut usize,
-    ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
+    ) -> Result<CertifiedSpans> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
         // (T-7073): sampled, its section can stand off its feet's setbacks unseen
-        let uncertified =
-            k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_) | GnLaw::HeldAngle(_)));
+        // An angle's is sampled where the size is only tried ([`Kernel::trying_size`]): near the
+        // largest that fits one setback grows without bound, and the proof takes seconds a strip.
+        let uncertified = match law {
+            Some(GnLaw::EqualSetback(_)) => false,
+            Some(GnLaw::HeldAngle(_)) => k.trying_size,
+            _ => k.uncertified(),
+        };
         let sampled_sys = StationSystem {
             faces,
             leader: center,
@@ -2749,6 +2771,8 @@ impl GnSectionFsg {
         let mut unproved_rounds = UnprovedRounds::default();
         // the span certifications made, and the spans halved (against the budget)
         let (mut certifications, mut halvings) = (0_usize, 0_usize);
+        // whether every span certified so far was with room ([`with_room`]): no sample is
+        let mut room = !uncertified;
         let budget = bounds
             .len()
             .saturating_mul(GN_HALVINGS_PER_SPAN)
@@ -2930,6 +2954,9 @@ impl GnSectionFsg {
                         }
                     }
                     let within = *bj <= target;
+                    if within {
+                        room &= with_room(reads, reuse.kept.as_ref());
+                    }
                     *lj = if within {
                         None
                     } else {
@@ -3040,7 +3067,7 @@ impl GnSectionFsg {
         }
         // (the fork's SM_ERR_MESSAGE report of the spans and the bound is not logged)
         let spans = bounds.len();
-        Ok((stations, bound, spans, [certifications, halvings]))
+        Ok((stations, bound, spans, [certifications, halvings], room))
     }
 
     /// `ContactOrderAt`: the order of contact k of this section with face `rail` (0 or 1)
@@ -3152,6 +3179,16 @@ impl GnSectionFsg {
 /// one before or one coarser without the levels below.
 fn start_after(first: Option<u32>) -> u32 {
     first.map_or(0, |f| f.saturating_sub(1))
+}
+
+/// Whether a span proved at `level` leaves a reader's proof of the same net nothing to miss
+/// ([`super::recertify`]): it was proved from its own pieces (`own`), which the reader makes again,
+/// not from ones cut for the longer span it is a half of, which the reader has not; and before the
+/// last level, so a reader whose bounds round a little wider has one more. Of 1,839 chamfers'
+/// proofs run again, most of rims nearly tangent, none so proved was refused (1,476), and 15 of the
+/// others were (#38239).
+fn with_room(own: bool, level: Option<&CertifiedLevel>) -> bool {
+    own && level.is_some_and(|l| l.level < SPAN_MAX_LEVEL)
 }
 
 /// A span's certificate ([`gn_certify_span_reusing`]) worked out ahead of the section
@@ -3418,6 +3455,20 @@ mod tests {
     use crate::geom::extent2d::Extent2d;
     use crate::math::Vec2;
     use crate::surface::plane::Plane;
+
+    /// #38239: a span's proof has room only from its own pieces, and before the last level.
+    #[test]
+    fn a_span_is_proved_with_room_from_its_own_pieces_before_the_last_level() {
+        let at = |level| CertifiedLevel {
+            level,
+            pieces: Vec::new(),
+        };
+        assert!(with_room(true, Some(&at(0))));
+        assert!(with_room(true, Some(&at(SPAN_MAX_LEVEL - 1))));
+        assert!(!with_room(true, Some(&at(SPAN_MAX_LEVEL))));
+        assert!(!with_room(false, Some(&at(0))));
+        assert!(!with_room(true, None));
+    }
 
     /// #32976: the spans left unproved round by round, as measured on variable rounds. A proof
     /// that does not close in is given up after three rounds of halving that did not help, or
