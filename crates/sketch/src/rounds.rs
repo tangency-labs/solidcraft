@@ -12,11 +12,18 @@ use crate::{ConstraintKind, CurveKind, Sketch};
 /// A radius this close (mm) to its dimension is there already.
 const SAME_RADIUS: f64 = 1e-9;
 
+/// How many radii the centre of a rounded corner may be from the point where its two lines meet for
+/// the arc to be scaled about that point: lines at 29 degrees or more. The arc's centre moves by as
+/// many times the change of the radius. The round end of a tab whose sides are nearly parallel would
+/// slide far along it, the lines meeting far away.
+const CORNER_REACH: f64 = 4.0;
+
 impl Sketch {
     /// Puts each arc that rounds the corner of two lines, tangent to both at its ends, at the radius
     /// its dimension gives (its own, or through Equal constraints), and the ends of the two lines
     /// with it: the arc is scaled about the point where the lines meet, so the lines only get longer
-    /// or shorter. Returns whether any arc changed. Where a line has no room for the new arc, or a
+    /// or shorter. An arc more than [`CORNER_REACH`] radii from that point is left as it is.
+    /// Returns whether any arc changed. Where a line has no room for the new arc, or a
     /// point that would move is held, nothing does and the answer is `false`.
     ///
     /// Other constraints are not looked at: solve the sketch afterwards.
@@ -33,6 +40,9 @@ impl Sketch {
             }
             let (Some(first), Some(second)) = (self.tangent_line_at(arc, a), self.tangent_line_at(arc, b)) else { continue };
             let Some(corner) = self.lines_corner(first, second) else { continue };
+            if self.point(c).is_none_or(|at| at.dist(corner) > CORNER_REACH * now) {
+                continue;
+            }
             for p in [c, a, b] {
                 let Some(at) = self.point(p) else { return false };
                 let to = corner + (at - corner) * (radius / now);
