@@ -1058,18 +1058,61 @@ impl crate::Feature {
 }
 
 impl crate::FeatureKind {
-    /// The axis a revolve or coil turns its profile about.
+    /// The axis a revolve or coil turns its profile about, and a Form Revolve that follows its
+    /// profile.
     pub fn turning_axis(&self) -> Option<&crate::AxisRef> {
         match self {
             Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            Self::Form { definition, .. } => definition.pipe.as_deref().filter(|pipe| pipe.follow_path)?.axis(),
+            _ => None,
+        }
+    }
+
+    /// The axis of a revolve or coil, to change: also of a Form Revolve that no longer follows its
+    /// profile.
+    pub(crate) fn turning_axis_mut(&mut self) -> Option<&mut crate::AxisRef> {
+        match self {
+            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            Self::Form { definition, .. } => definition.pipe.as_mut()?.axis_mut(),
             _ => None,
         }
     }
 
     /// Give a revolve or coil another axis to turn about. Any other feature has none.
     pub fn set_turning_axis(&mut self, new: crate::AxisRef) {
-        if let Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } = self {
+        if let Some(axis) = self.turning_axis_mut() {
             *axis = new;
+        }
+    }
+
+    /// The axis and settings of a Form Revolve.
+    pub fn form_revolve(&self) -> Option<&crate::forms::Revolve> {
+        let Self::Form { definition, .. } = self else { return None };
+        match definition.pipe.as_deref()?.generator.as_ref()? {
+            crate::forms::Generator::Revolve(revolve) => Some(revolve),
+            crate::forms::Generator::Extrude(_) => None,
+        }
+    }
+
+    /// [`Self::form_revolve`], to change.
+    pub fn form_revolve_mut(&mut self) -> Option<&mut crate::forms::Revolve> {
+        let Self::Form { definition, .. } = self else { return None };
+        match definition.pipe.as_deref_mut()?.generator.as_mut()? {
+            crate::forms::Generator::Revolve(revolve) => Some(revolve),
+            crate::forms::Generator::Extrude(_) => None,
+        }
+    }
+
+    /// The sketch a revolve or coil turns. `None` for a coil without one, and for a Form Revolve
+    /// of the edges of a body.
+    pub fn turned_sketch(&self) -> Option<crate::SketchId> {
+        match self {
+            Self::Revolve { sketch, .. } | Self::SurfaceRevolve { sketch, .. } | Self::Coil { sketch: Some(sketch), .. } => Some(*sketch),
+            Self::Form { definition, .. } => match definition.pipe.as_deref()?.source {
+                crate::forms::PipeSource::Sketch { sketch, .. } => Some(sketch),
+                crate::forms::PipeSource::Edges { .. } => None,
+            },
+            _ => None,
         }
     }
 
