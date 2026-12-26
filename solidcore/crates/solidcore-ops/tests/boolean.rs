@@ -21351,6 +21351,181 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
     }
 }
 
+/// tangency-labs/solidcraft#17597 and #33918: Press Pull +2.5 mm (a join) on the side face of a
+/// rib of an imported part (`CADGenBench` task 249, `input.step`, ODC-BY 1.0, `HuggingAI4Engineering`;
+/// the issue's pick at (-69.73, 1.74, -11.45)). The two operands are SolidCraft's, as it hands
+/// them to the union: the part and the 2.5 mm slab on the rib's side face. The join built on
+/// 0.57.0 and has been refused since 0.58.0 in `set_relationships` ("another entity is already
+/// related to the other one": an edge of the part related to one edge of the slab was asked
+/// for a second edge of the slab between the same two vertices). The union of two solids
+/// holds each of them and no more than both, so its volume lies between the larger operand's
+/// and the sum of the two; it is one closed solid.
+#[test]
+fn a_slab_pressed_onto_an_imported_rib_side_joins_the_part() {
+    rib_side_slab_joins(include_bytes!("data/issue_17597_rib_side_slab.smb.gz"));
+}
+
+/// tangency-labs/solidcraft#17597: the same Press Pull +2.5 mm on the far side of the same rib
+/// (the issue's pick at (-69.69, -23.26, -11.47), the side that built before 0.58.0), its
+/// slab as SolidCraft hands it to the union; the same checks.
+#[test]
+fn a_slab_pressed_onto_the_far_side_of_an_imported_rib_joins_the_part() {
+    rib_side_slab_joins(include_bytes!("data/issue_17597_rib_side_slab_far.smb.gz"));
+}
+
+/// The union of #17597's imported part with `slab` (a gzipped `.smb`) is one solid holding
+/// both, whose geometry report adds nothing to the part's.
+fn rib_side_slab_joins(slab: &[u8]) {
+    all_fixes();
+    let part = smb_gz(include_bytes!("data/issue_17597_ribbed_part.smb.gz"));
+    let slab = smb_gz(slab);
+    let (vp, vs) = (volume(&part), volume(&slab));
+    let joined = union_copies(&part, &slab).unwrap().unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    // The imported part alone fails nine geometry tests far from the slab (a cylinder's
+    // midpoint, two B-spline control nets that double back, curve warnings on two edges):
+    // the union is held to adding none, each line of its report one of the part's.
+    let findings = |b: &Body| {
+        let mut lines: Vec<String> = b
+            .check(CheckLevel::Geometry)
+            .unwrap()
+            .text
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let (of_part, of_union) = (findings(&part), findings(&joined));
+    assert_eq!(of_part.len(), 9, "{of_part:#?}");
+    assert_eq!(of_union, of_part, "the union adds or changes a finding");
+    // Those that name an edge of the union lie away from the slab: no point of the edge
+    // within 1e-3 of the slab's box (the box of its edges' points). The others name a
+    // surface or curve kind only (a cylinder, two B-spline nets), which the report does
+    // not place.
+    let corners = |b: &Body| {
+        let order = b.own_order();
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for i in 0..order.edges.len() {
+            for p in b.edge_points(&order, i, 17).unwrap() {
+                for c in 0..3 {
+                    lo[c] = lo[c].min(p[c]);
+                    hi[c] = hi[c].max(p[c]);
+                }
+            }
+        }
+        (lo, hi)
+    };
+    let (lo, hi) = corners(&slab);
+    let order = joined.own_order();
+    let mut named = 0;
+    for line in &of_union {
+        let Some(n) = line
+            .rsplit_once("[edge ")
+            .and_then(|(_, n)| n.strip_suffix(']'))
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        named += 1;
+        let at = order
+            .edges
+            .iter()
+            .position(|e| usize::try_from(e.index()).ok() == Some(n))
+            .unwrap();
+        for p in joined.edge_points(&order, at, 64).unwrap() {
+            assert!(
+                (0..3).any(|c| p[c] < lo[c] - 1e-3 || p[c] > hi[c] + 1e-3),
+                "edge {n} at {p:?} is by the slab {lo:?} {hi:?}"
+            );
+        }
+    }
+    assert_eq!(named, 6, "{of_union:#?}");
+    let v = volume(&joined);
+    assert!(
+        v >= vp.max(vs) * (1.0 - 1e-7) && v <= (vp + vs) * (1.0 + 1e-7),
+        "{v} vs {vp} + {vs}"
+    );
+    // Independently, by inclusion and exclusion: the union holds what the two hold less what
+    // they share, which the kernel's intersection measures (none: 0). Every face of the result
+    // lies within its tolerance of the operand face it comes from, and only the slab's faces
+    // and the part's faces under it are cut, so the two volumes differ at most by a band of
+    // the largest tolerance at stake here (the part edge's 2.58e-4 along the slab, the
+    // vertices beside it within 1e-3; 2e-3 taken) over the slab's surface.
+    let vi = solidcore_ops::boolean::intersect_copies(&part, &slab)
+        .unwrap()
+        .map_or(0.0, |common| volume(&common));
+    let band = slab.area(1e-8).unwrap() * 2e-3;
+    let expected = vp + vs - vi;
+    println!("#33918: union {v}, part {vp}, slab {vs}, common {vi}, band {band}");
+    assert!(
+        (v - expected).abs() <= band,
+        "{v} vs {expected} within {band}"
+    );
+}
+
+/// tangency-labs/solidcraft#17597: Press Pull -1 mm (a cut) on the flat strip of the same part at
+/// (79.137, -180.450, 20.089), 3 mm wide between rounds that leave it smoothly on every side,
+/// its slab as SolidCraft hands it to the cut. The curve of the torus round at one end with the
+/// slab's top runs beside their common edge, whose vertex stands 3.4e-3 off the slab; the curve
+/// along the strip's next edge at that vertex is read as ending on the slab's edge, 2.8e-3 short
+/// of the slab's corner. Dropped as a copy of the edge, the first curve no longer brought that
+/// end to the corner, the slab's edge was split beside it, and the cut was refused ("a merged
+/// vertex needs tolerance 0.0138"). The cut is one closed solid, the part less the slab.
+#[test]
+fn a_slab_cut_out_of_a_strip_between_rounds_is_cut_out_of_the_part() {
+    all_fixes();
+    let part = smb_gz(include_bytes!("data/issue_17597_ribbed_part.smb.gz"));
+    let slab = smb_gz(include_bytes!("data/issue_17597_strip_slab.smb.gz"));
+    let (vp, vs) = (volume(&part), volume(&slab));
+    // the strip's 165.30 mm² by 1 mm
+    assert!((vs - 165.3).abs() < 0.05, "{vs}");
+    // (a band of the edges' largest tolerance along the strip, 2.0e-3, over the slab's surface)
+    let band = slab.area(1e-8).unwrap() * 2e-3;
+    let cut = boolean(part, slab, BooleanOp::Subtract).unwrap().unwrap();
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    let v = volume(&cut);
+    assert!(
+        (v - (vp - vs)).abs() <= band,
+        "{v} vs {vp} - {vs} within {band}"
+    );
+}
+
+/// A block joined on the side of a box, its foot inside the box's face: the rule that drops a
+/// second copy of an edge beside a coincident pair's copy on an edge of the other face
+/// (`coincident_copy_run`, "Tangent along E") does not act, as the foot lies on no edge of that
+/// face. The foot's two edges along y keep the curves of the walls with the face, which the
+/// intersection runs over [0, 1]; a drop leaves the block's own edges there instead, which run
+/// over their length [0, 10].
+#[test]
+fn a_block_joined_on_a_larger_face_keeps_its_intersection_curves() {
+    all_fixes();
+    let plate = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+    let block = make_box([20.0, 5.0, 2.0], [5.0, 10.0, 5.0]).unwrap();
+    let joined = union_copies(&plate, &block).unwrap().unwrap();
+    // the box's 6 faces and the block's 5 free ones; 12 edges and 8 vertices of each
+    assert_eq!(joined.counts().unwrap(), [11, 24, 16]);
+    // (read on the kernel's edges: a record gives a line its own scale)
+    let (_, brep) = common::kernel_copy(&joined);
+    let on_the_foot = |p: solidcore::Point3| {
+        near(p.x, 20.0) && (near(p.y, 5.0) || near(p.y, 15.0)) && (near(p.z, 2.0) || near(p.z, 7.0))
+    };
+    let mut along_y = Vec::new();
+    for e in brep.edges().ids() {
+        let [p, q] = [
+            solidcore::topology::edge::start_vertex(&brep, e),
+            solidcore::topology::edge::end_vertex(&brep, e),
+        ]
+        .map(|v| brep.vertex(v.unwrap().unwrap()).unwrap().point);
+        if on_the_foot(p) && on_the_foot(q) && near(p.z, q.z) {
+            let interval = brep.edge(e).unwrap().interval;
+            along_y.push([interval.min(), interval.max()]);
+        }
+    }
+    assert_eq!(along_y, [[0.0, 1.0], [0.0, 1.0]]);
+}
+
 /// #38174: a block with two leaning sides (`LEANING_SIDES`) and a cylinder of radius 4.5 and
 /// length 8 about a leaning axis. The axis leans 0.000106 and 0.0000996 from the two sides, so over
 /// the cylinder's length its wall runs from 0.00033 past the first side to 0.00052 short of it, and

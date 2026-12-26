@@ -151,6 +151,62 @@ fn a_chamfer_over_two_bodies_leaves_the_fast_runs_blend_failure_to_its_certified
     });
 }
 
+/// #17597: the round of a boss's foot changes its radius with "Certify geometry" off, the default,
+/// and a feature made after it still finds its face. The part is a 48.5 x 10.5 x 100 plate with
+/// one long edge rounded 16, a boss of radius 12.903 half through its front and the plate cut away
+/// under it; the G2 round of 5 on the boss's foot runs past the front's end from about 6.5 on. A
+/// Boolean of that build drops a curve traced inside the band where the round touches the boss,
+/// by the bound the round states: read as no bound (a fast round's is sampled, not proved) the
+/// join was refused, and the build that took over kept no face history: the boss's wall was no
+/// longer `F3:side`, so a Thread on it and a Delete Face on the round both failed.
+#[test]
+fn a_fast_g2_round_keeps_its_faces_names_as_its_radius_changes() {
+    const RADII: [f64; 6] = [5.75, 6.5, 7.25, 7.5, 8.5, 9.0];
+    let (axis, r) = ([14.388009991673611, -14.038301415494109], 12.90348790056394);
+    let on_the_wall = json!([axis[0] - 0.6 * r, axis[1] - 0.8 * r, -12]);
+    let boss = |certify: bool| {
+        let mut s = Session::default();
+        run(&mut s, "document.certify_geometry", json!({"on": certify}));
+        run(&mut s, "solid.box", json!({"length": 48.5, "width": 10.5, "height": 100, "corner": [0, -10.5, -100], "body_name": "Part"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[48.5, -5.25, 0]], "radius": 16}));
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 24, "base": [axis[0], axis[1], -24], "operation": "join"}));
+        run(&mut s, "solid.box", json!({"length": 27.796894836538296, "width": 12, "height": 40, "corner": [-1, -11, -64], "operation": "cut"}));
+        let sharp = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[26.796894836538296, -10.5, -12]], "radius": 5, "type": "g2", "name": "Foot"}));
+        (s, sharp)
+    };
+    let names = |s: &mut Session| -> Vec<String> {
+        let faces = run(s, "model.faces", json!({"body": "Part"}));
+        faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_owned()).collect()
+    };
+    let errors =
+        |s: &Session| -> Vec<(String, String)> { s.model.results.iter().filter_map(|x| x.error.clone().map(|e| (x.name.clone(), e))).collect() };
+    solidcraft_kernel::rigor::following_designs(|| {
+        for certify in [false, true] {
+            let (mut threaded, _) = boss(certify);
+            run(&mut threaded, "solid.thread", json!({"face": on_the_wall}));
+            let (mut healed, sharp) = boss(certify);
+            let round = names(&mut healed).into_iter().find(|n| n.starts_with("F5:blend(")).unwrap();
+            run(&mut healed, "face.delete", json!({"faces": [round]}));
+            assert!((volume(&mut healed) - sharp).abs() < 1e-6 * sharp);
+            for radius in RADII {
+                let what = format!("radius {radius}, certified: {certify}");
+                for s in [&mut threaded, &mut healed] {
+                    run(s, "timeline.edit", json!({"feature": "Foot", "set": {"radius": radius}}));
+                    let failed = errors(s);
+                    assert!(failed.is_empty(), "{what}: {failed:?}");
+                }
+                let names = names(&mut threaded);
+                assert_eq!(names.iter().filter(|n| *n == "F3:side").count(), 1, "{what}: {names:?}");
+                assert_eq!(names.iter().filter(|n| n.starts_with("F5:blend(")).count(), 1, "{what}: {names:?}");
+                // the round taken away again leaves the part as it was before it
+                let v = volume(&mut healed);
+                assert!((v - sharp).abs() < 1e-6 * sharp, "{what}: {v}, before the round {sharp}");
+            }
+        }
+    });
+}
+
 /// #199's bar, 14 x 6 x 10, its four upright edges rounded: past a full round of its 6 mm ends
 /// the two rounds on each end would cross. Refused, naming 3 mm: the kernel's refusal carries a
 /// size and the edge it was found for (`SolidError::FilletRefused`), and the message names the

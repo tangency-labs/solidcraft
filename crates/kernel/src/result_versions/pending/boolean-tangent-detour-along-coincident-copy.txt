@@ -1,0 +1,1 @@
+boolean: a surface curve along an edge whose face touches a coincident face of the other body tangentially, straying off that edge or off the other body's edge along it, is that edge, copied once, not refused (#17597)

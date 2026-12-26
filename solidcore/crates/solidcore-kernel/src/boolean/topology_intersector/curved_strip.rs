@@ -50,7 +50,10 @@
 //!
 //! The decision is a certificate over A's strip, not a sample. A's surface `S` is its net
 //! (a B-spline face's own surface, or a blend's or sweep's certified net) plus the net's
-//! certified distance from its definition, `ε` (0 for a plain B-spline face). The strip is
+//! certified distance from its definition, `ε` (0 for a plain B-spline face). A round built
+//! with "Certify geometry" off states a sampled `ε`: [`drop_strip_crossings`] takes it as
+//! stated, so its certificate then holds given that bound; the rule for a detour beside a
+//! coincident copy asks for a proved one ([`detour_faces`]). The strip is
 //! the region of A's parameter plane bounded by E's trim on A, C's UV curve on A over the
 //! curve's interval, and the piece of N's trim on A between V and C's end. E's trim and
 //! N's are A's own boundary (a face is the region its trims bound), so that region is A's
@@ -144,6 +147,7 @@ use crate::nurbs::srf_basic::Surface as NurbSurface;
 use crate::nurbs::srf_tool::p1::{extract_patch, snap as patch_snap};
 use crate::query::curve_surface_gap::curve_uv_gap_bound;
 use crate::surface::implicit::{off_surface_bound, AnalyticSupport, Implicit};
+use crate::surface::offset_wall::kept_bound_proved;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p1::uv_copy_3d;
@@ -1351,6 +1355,218 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
     }
 }
 
+/// Not upstream (#33918): face A of a tangent chain and the implicit equation of the other
+/// face's surface B (a plane or a cone), looked up once per chain for [`detour_within`].
+pub(super) struct DetourFaces<'b> {
+    a: FaceA<'b>,
+    implicit: Implicit,
+}
+
+/// [`DetourFaces`] of faces `fa` (A) and `fb` (B): `None` when B's surface is not a plane or
+/// a cone, or A has no certified net ([`net_of`], its bound proved: a blend or offset sheet
+/// built with "Certify geometry" off, or a weld bead's shaped end, only states one, and the
+/// strip's certificate rests on it).
+///
+/// # Errors
+///
+/// Those of the topology reads.
+pub(super) fn detour_faces<O: ClassObject + SolutionObject + Ord>(
+    brep: &impl IntersectorBrepP2<O>,
+    fa: O,
+    fb: O,
+) -> Result<Option<DetourFaces<'_>>> {
+    let Some(implicit) = brep
+        .face_surface(fb)
+        .flatten()
+        .and_then(|s| ClassGeometry::surface(brep, s))
+        .and_then(AnalyticSupport::of)
+        .map(|s| s.implicit())
+    else {
+        return Ok(None);
+    };
+    if !matches!(implicit, Implicit::Plane { .. } | Implicit::Cone { .. }) {
+        return Ok(None);
+    }
+    let Some((b, EntityRef::Face(fa))) = ClassGeometry::topology_entity(brep, fa) else {
+        return Ok(None);
+    };
+    let Some(surface) = b.face(fa)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    if !kept_bound_proved(surface) {
+        return Ok(None);
+    }
+    let Some((net, net_bound)) = net_of(surface) else {
+        return Ok(None);
+    };
+    Ok(Some(DetourFaces {
+        a: FaceA {
+            b,
+            fa,
+            surface,
+            net,
+            net_bound,
+        },
+        implicit,
+    }))
+}
+
+/// Not upstream (#33918): whether the interval `ivl` of `curve` (its UV curve `uv` on face
+/// A of `faces`), as A's classification reads it, leaves an edge E of A and comes back to it
+/// over a strip of A within `tol` of B's surface: both ends of the interval lie on one edge
+/// E of A (classified to E, or to an end of E that is not also its other end; at least one
+/// classified to E itself, which names E: a detour from one vertex of E to the other is
+/// refused), E's trim on
+/// A and the curve's UV curve meet their 3D points at those ends (a cheap filter), and
+/// [`detour_strip_within`] certifies the strip between the interval and E's trim between
+/// those two points. Nothing is made on the B-rep.
+///
+/// What it does not decide: whether E is imprinted on B by a coincident pair, which the
+/// caller checks (`coincident_copy_run`).
+///
+/// # Errors
+///
+/// Those of the evaluations, the topology walks and the enclosure; cancellation.
+pub(super) fn detour_within<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    brep: &impl IntersectorBrepP2<O>,
+    faces: &DetourFaces<'_>,
+    ivl: &CurveInterval<O>,
+    curve: &Curve,
+    uv: &Curve,
+    tol: f64,
+) -> Result<bool> {
+    let a = &faces.a;
+    let b = a.b;
+    // E, and its parameter at each end of the interval: an end classified to E at the
+    // classification's parameter on it, or to an end vertex of E at E's end there
+    let edge_at = |end: &PointClassification<O>| -> Option<EdgeId> {
+        (end.point_class() == PointClassType::Edge)
+            .then(|| end.object().and_then(|o| edge_of(brep, b, o)))
+            .flatten()
+    };
+    let Some(e) = edge_at(&ivl.start).or_else(|| edge_at(&ivl.end)) else {
+        return Ok(false);
+    };
+    let e_ivl = b.edge(e)?.interval;
+    let (e_start, e_end) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+    let param_on_e = |end: &PointClassification<O>| -> Option<f64> {
+        match end.point_class() {
+            PointClassType::Edge => (edge_at(end) == Some(e)).then(|| end.t_param()),
+            PointClassType::Vertex => {
+                let v = end.object().and_then(|o| vertex_of(brep, b, o))?;
+                end_at(e_start, e_end, v).map(
+                    |at_start| {
+                        if at_start {
+                            e_ivl.min()
+                        } else {
+                            e_ivl.max()
+                        }
+                    },
+                )
+            }
+            _ => None,
+        }
+    };
+    let (Some(e_from), Some(e_to)) = (param_on_e(&ivl.start), param_on_e(&ivl.end)) else {
+        return Ok(false);
+    };
+    if ![e_from, e_to]
+        .iter()
+        .all(|&t| e_ivl.min() <= t && t <= e_ivl.max())
+    {
+        return Ok(false);
+    }
+    let (c_from, c_to) = (ivl.interval.min(), ivl.interval.max());
+    for t in [c_from, c_to] {
+        let p = curve.evaluate_point(k, t)?;
+        if !uv_meets(k, a.surface, uv, t, p, tol)? {
+            return Ok(false);
+        }
+    }
+    // E's trim on A (A's own boundary there), checked at both ends against E's curve or
+    // vertex
+    let Some(e_trim) = trim_on(b, e, a.fa)? else {
+        return Ok(false);
+    };
+    for t in [e_from, e_to] {
+        if !trim_meets(k, b, e, a.surface, e_trim, t, tol)? {
+            return Ok(false);
+        }
+    }
+    detour_strip_within(
+        k,
+        a,
+        &faces.implicit,
+        (curve, uv, [c_from, c_to]),
+        (e_trim, [e_from, e_to]),
+        tol,
+    )
+}
+
+/// The certificate of [`detour_within`], on no B-rep: whether the region of A's parameter
+/// plane bounded by `uv` over `c` (the detour's UV curve, its start meeting E at `e[0]` and
+/// its end at `e[1]`) and by E's trim `e_trim` between `e[0]` and `e[1]` lies, on A's net,
+/// within `tol` of B's surface (`implicit`), and the detour's 3D `curve` lies within `tol` of
+/// A at its UV curve. The two pieces' certified hull boxes and the boxes of their two
+/// junctions bound the region (a junction a half domain or more apart is refused: across a
+/// seam the segment is not the region's side); [`strip_within`] encloses A's net over every
+/// slab of them against `implicit` (plus the net's bound `ε`), and [`gap_within`] ties the
+/// curve to its UV curve. The two pieces must have distinct ends (`c[0] < c[1]`,
+/// `e[0] != e[1]`).
+///
+/// # Errors
+///
+/// Those of the evaluations and the enclosure; cancellation.
+fn detour_strip_within(
+    k: &Kernel,
+    a: &FaceA<'_>,
+    implicit: &Implicit,
+    (curve, uv, [c_from, c_to]): (&Curve, &Curve, [f64; 2]),
+    (e_trim, [e_from, e_to]): (&Curve, [f64; 2]),
+    tol: f64,
+) -> Result<bool> {
+    if !(e_from != e_to && c_from < c_to) {
+        return Ok(false);
+    }
+    let domain = a.net.natural_uv_domain();
+    let Some(c_boxes) = piece_boxes(uv, Extent1d::from_min_max(c_from, c_to), &domain)? else {
+        return Ok(false);
+    };
+    let (c_at_from, c_at_to) = ends(&c_boxes, true);
+    let piece = Extent1d::from_min_max(e_from.min(e_to), e_from.max(e_to));
+    let Some(e_boxes) = piece_boxes(e_trim, piece, &domain)? else {
+        return Ok(false);
+    };
+    let (e_at_from, e_at_to) = ends(&e_boxes, e_from <= e_to);
+    // the two junctions, the detour's start with E at `e_from` and its end at `e_to`
+    let (Some(j_from), Some(j_to)) = (
+        junction(
+            c_at_from,
+            e_at_from,
+            uv_at(k, uv, c_from)?,
+            uv_at(k, e_trim, e_from)?,
+            &domain,
+        ),
+        junction(
+            c_at_to,
+            e_at_to,
+            uv_at(k, uv, c_to)?,
+            uv_at(k, e_trim, e_to)?,
+            &domain,
+        ),
+    ) else {
+        return Ok(false);
+    };
+    let mut boxes = vec![j_from, j_to];
+    boxes.extend(c_boxes);
+    boxes.extend(e_boxes);
+    if !strip_within(k, &a.net, a.net_bound, &boxes, implicit, tol)? {
+        return Ok(false);
+    }
+    gap_within(k, a, curve, uv, [c_from, c_to], tol, 0.01 * tol)
+}
+
 /// Where an interval's end lies on A's B-rep: on an edge at its parameter, at a vertex,
 /// or elsewhere (another B-rep, a face, nothing).
 #[derive(Clone, Copy, Debug)]
@@ -1729,7 +1945,8 @@ enum Far {
 /// net, `ε` the bound of the definition it is kept as the net of (a round's, a corner's, a
 /// draft's, a section blend's or a sweep's) or 0 for a plain one; a procedural blend its
 /// net with the net's bound. `None` for every other kind, and for a bound that is not a
-/// finite number at least 0.
+/// finite number at least 0. The bound may be stated, not proved: a caller whose decision
+/// needs a proved one asks [`kept_bound_proved`] itself ([`detour_faces`] does).
 pub fn net_of(surface: &Surface) -> Option<(BSplineSurface, f64)> {
     let net = match surface.kind() {
         SurfaceKind::BSpline(b) => b,
@@ -2218,6 +2435,94 @@ mod tests {
         assert!(tied(&face(0.0), 5e-6));
         assert!(!tied(&face(0.0), 1e-7));
         assert!(!tied(&face(5e-6), 5e-6));
+    }
+
+    /// [`detour_strip_within`] on the patch z = 1e-3 u over the unit square (the plane
+    /// z = 0 its B, tangent to it nowhere but within 5e-4 of it for u up to 0.5): a detour
+    /// leaving E's trim u = 0 at v = 0.2 for (0.5, 0.5) and coming back at v = 0.8, its 3D
+    /// curve the patch's image of its UV polyline, bounds a strip reaching 5e-4 off the
+    /// plane. It is within 1e-3, not within 4e-4; a 3D curve lifted 2e-3 off its UV image is
+    /// not tied to it; and with E's trim a whole domain away (u = 1) the junctions are
+    /// refused.
+    #[test]
+    fn a_detour_over_a_strip_within_the_tolerance_is_certified() {
+        use crate::nurbs::b_spline_curve::{BSplineCurve, KnotType};
+        use crate::nurbs::b_spline_surface::{BSplineSurfaceForm, CanonicalSurfaceData};
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &[
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(1.0, 0.0, 1e-3),
+                Point3::new(1.0, 1.0, 1e-3),
+            ],
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0; 4]),
+            uv_domain: None,
+        })
+        .unwrap();
+        let surface = Surface::from(net.clone());
+        let plane = Implicit::Plane {
+            origin: crate::math::Vec3::ZERO,
+            normal: crate::math::Vec3::Z,
+        };
+        let polyline = |points: &[[f64; 3]], knots: Vec<f64>| {
+            let c = NurbCurve::new(
+                points
+                    .iter()
+                    .map(|p| CPoint::new(p[0], p[1], p[2], NOW))
+                    .collect(),
+                1,
+                knots,
+            )
+            .unwrap();
+            Curve::from(BSplineCurve::from_nurb(c, 3, false))
+        };
+        let knots = || vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let uv = polyline(
+            &[[0.0, 0.2, 0.0], [0.5, 0.5, 0.0], [0.0, 0.8, 0.0]],
+            knots(),
+        );
+        let lifted = |z: f64| {
+            polyline(
+                &[[0.0, 0.2, z], [0.5, 0.5, 5e-4 + z], [0.0, 0.8, z]],
+                knots(),
+            )
+        };
+        let trim_at = |u: f64| polyline(&[[u, 0.0, 0.0], [u, 1.0, 0.0]], vec![0.0, 0.0, 1.0, 1.0]);
+        let b = Brep::new();
+        let a = FaceA {
+            b: &b,
+            fa: FaceId::from_index(0),
+            surface: &surface,
+            net,
+            net_bound: 0.0,
+        };
+        let within = |curve: &Curve, trim: &Curve, tol| {
+            detour_strip_within(
+                &k,
+                &a,
+                &plane,
+                (curve, &uv, [0.0, 1.0]),
+                (trim, [0.2, 0.8]),
+                tol,
+            )
+            .unwrap()
+        };
+        let (exact, e) = (lifted(0.0), trim_at(0.0));
+        assert!(within(&exact, &e, 1e-3));
+        assert!(!within(&exact, &e, 4e-4));
+        assert!(!within(&lifted(2e-3), &e, 1e-3));
+        assert!(!within(&exact, &trim_at(1.0), 1e-3));
     }
 
     /// A box past the net's domain by more than the extraction's snapping (a boundary

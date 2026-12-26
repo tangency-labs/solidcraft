@@ -3420,6 +3420,26 @@ mod tests {
         );
     }
 
+    /// A blend built with "Certify geometry" off has its net with the bound it states, as a
+    /// certified one has: the older strip rule (`drop_strip_crossings`) takes it. Its bound does
+    /// not read as proved, which is what the tangent-detour certificate asks for besides the net.
+    #[test]
+    fn an_uncertified_blend_gives_its_net_with_an_unproved_bound() {
+        use crate::boolean::topology_intersector::curved_strip::net_of;
+        use crate::surface::offset_wall::kept_bound_proved;
+        let k = Kernel::default();
+        let mut pb = blend(&k, 1, [1.0, -1.0], [2.0, 2.0], 1e-6).unwrap();
+        let bound = pb.bound();
+        let net_bound = |s: &Surface| net_of(s).map(|(_, b)| b.to_bits());
+        let certified = Surface::from(pb.clone());
+        assert_eq!(net_bound(&certified), Some(bound.to_bits()));
+        assert!(kept_bound_proved(&certified));
+        pb.mark_uncertified();
+        let stated = Surface::from(pb);
+        assert_eq!(net_bound(&stated), Some(bound.to_bits()));
+        assert!(!kept_bound_proved(&stated));
+    }
+
     #[test]
     fn the_crease_threshold_is_a_lower_bound_on_the_g1_sine() {
         let library = det::sin(crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0));
