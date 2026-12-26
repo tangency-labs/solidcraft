@@ -2772,6 +2772,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let leap = windowed && file.model.is_none() && !kept_current && stale_model_taken();
     let another = file.stale.as_ref().or_else(|| kept.as_ref().and_then(|k| k.model.as_ref())).filter(|_| leap);
     let from_file = another.is_some() && file.stale.is_some();
+    // A model too large for its file has states left out (#3220), whose features are evaluated again
+    // before it is the design's, whichever build saved it. Where that takes long, a window shows the
+    // design as saved meanwhile, view-only (#41291).
+    let long = file.model.as_ref().or(another).filter(|model| windowed && model.left_out_ms() >= SHOWN_MEANWHILE_MS);
+    if let Some(provisional) = long.and_then(|model| Session::provisional_showing(doc.clone(), model)) {
+        show_meanwhile(s, provisional, path, &checked, disk);
+    }
     let (leapt, doc) = match another {
         Some(model) => match Session::opened_from_another_build(doc, model, s.validation()) {
             Ok(session) => (Some(session), None),
@@ -2793,10 +2800,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
                 (None, Some(shown)) => Session::provisional_showing(doc.clone(), shown),
                 (None, None) => None,
             };
-            if let (Some(mut provisional), Some(show)) = (provisional, s.open_stale.take()) {
-                provisional = provisional.located_with(Some(path), checked.chain.clone());
-                provisional.disk = disk;
-                show(provisional);
+            if let Some(provisional) = provisional {
+                show_meanwhile(s, provisional, path, &checked, disk);
             }
             let saved = file.model.as_ref().or_else(|| kept.as_ref().filter(|k| k.current).and_then(|k| k.model.as_ref()));
             Session::opened_validating(doc, saved, s.validation())
@@ -2850,6 +2855,18 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         };
     }
     Ok(reply)
+}
+
+/// A design whose left-out features took this long to evaluate is shown while they are evaluated again.
+const SHOWN_MEANWHILE_MS: f64 = 1000.0;
+
+/// Give the window that asked for it ([`Session::open_stale`]) the view-only design to show while the
+/// design at `path` is evaluated: once for each open.
+fn show_meanwhile(s: &mut Session, provisional: Session, path: &str, checked: &OpenChecks, disk: Option<solidcraft_io::design_lock::FileStamp>) {
+    let Some(show) = s.open_stale.take() else { return };
+    let mut provisional = provisional.located_with(Some(path), checked.chain.clone());
+    provisional.disk = disk;
+    show(provisional);
 }
 
 /// Whether a window opens a design from the model another build computed for it (its

@@ -1886,7 +1886,8 @@ pub struct Session {
     /// One-shot during `doc.open` of a design whose file keeps a model cache another build
     /// computed ([`solidcraft_io::CacheStanding::Stale`]): it is given the design as that cache
     /// has it, a [`Session::provisional`] one, before this build evaluates the design. An
-    /// interactive loader shows it until the evaluated design takes its place.
+    /// interactive loader shows it until the evaluated design takes its place. So is a design of any
+    /// build whose file left out states that take long to evaluate again (#41291).
     pub open_stale: Option<Box<dyn Fn(Session) + Send + Sync>>,
     /// Shows a model another build computed, while this build evaluates the design
     /// ([`Session::open_stale`]): view only. Commands that would change the design, save it or
