@@ -36,6 +36,11 @@ pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, boo
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_uncovered)
 }
 
+/// [`stitch`] of the faces a file's import read ([`solidcore_ops::stitch::stitch_imported`]).
+pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_imported)
+}
+
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.
 fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
     if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
