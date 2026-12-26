@@ -602,7 +602,7 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
             }
             mapped_name(body, bodies);
         }
-        LinkSource::Intersection { a, b } => {
+        LinkSource::Intersection { a, b, .. } => {
             remap_link(a, ids, bodies, depth + 1);
             remap_link(b, ids, bodies, depth + 1);
         }
@@ -1195,7 +1195,7 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
         return Err(crate::DocError::Invalid("copy link nesting exceeds 64".into()));
     }
     match source {
-        solidcraft_sketch::LinkSource::Intersection { a, b } => {
+        solidcraft_sketch::LinkSource::Intersection { a, b, .. } => {
             checked_link(a, depth + 1)?;
             checked_link(b, depth + 1)?;
         }

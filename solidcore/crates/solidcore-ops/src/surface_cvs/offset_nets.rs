@@ -1,6 +1,6 @@
-//! Faces kept as an offset ([`Surface::Blend`] with [`BlendDefinition::Offset`]: a base, a
-//! distance and a bound, the certified net beside them), read and edited on that net
-//! (tangency-labs/solidcraft#32919).
+//! Faces kept as an offset ([`Face::keeps_offset`]: a base, a distance and a bound, the certified
+//! net beside them), read and edited on that net, the surface such a face counts as everywhere
+//! ([`Face::modelled`]; tangency-labs/solidcraft#32919).
 //!
 //! A net read or edit is of the net a face lies on. Such a face lies on its certified net, within
 //! the stated bound of the offset, so [`on_offset_nets`] gives the body with each of them a plain
@@ -12,18 +12,13 @@
 
 use std::borrow::Cow;
 
-use solidcore_record::brep::blend::BlendDefinition;
-use solidcore_record::brep::{Brep, Face, Surface};
+use solidcore_record::brep::{Brep, Face};
 
-/// Whether `face` is kept as an offset with its certified net beside the definition.
+/// Whether `face` is kept as an offset with its certified net beside the definition
+/// ([`Face::keeps_offset`]).
 #[must_use]
 pub fn keeps_offset(face: &Face) -> bool {
-    match &face.surface {
-        Surface::Blend { definition } => {
-            matches!(definition.as_ref(), BlendDefinition::Offset(_)) && face.nurbs.is_some()
-        }
-        _ => false,
-    }
+    face.keeps_offset()
 }
 
 /// `body` with every face kept as an offset ([`keeps_offset`]) a plain spline face on its

@@ -8073,7 +8073,7 @@ impl PlacementReads {
                 }
                 self.body(doc, st, body);
             }
-            L::Intersection { a, b } => {
+            L::Intersection { a, b, .. } => {
                 self.link_with_pins(doc, st, a, pinned_sketches);
                 self.link_with_pins(doc, st, b, pinned_sketches);
             }
@@ -8665,7 +8665,7 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
             read.sketches.push(*sketch);
             body(b, read)
         }
-        L::Intersection { a, b } => {
+        L::Intersection { a, b, .. } => {
             link_reads(st, a, read)?;
             link_reads(st, b, read)
         }

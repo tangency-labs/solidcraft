@@ -571,7 +571,7 @@ fn projection_body(s: &Session, id: u64, src: &LinkSource, name: &str, path: Opt
 
 /// Reference tools and named point snaps can construct links without going through `pick`.
 fn check_link_source(s: &Session, id: u64, src: &LinkSource, cmd: &str) -> Result<()> {
-    if let LinkSource::Intersection { a, b } = src {
+    if let LinkSource::Intersection { a, b, .. } = src {
         check_link_source(s, id, a, cmd)?;
         return check_link_source(s, id, b, cmd);
     }
@@ -976,7 +976,7 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
                 false
             }
         }
-        LinkSource::Intersection { a, b } => rename_link_body(a, renames) | rename_link_body(b, renames),
+        LinkSource::Intersection { a, b, .. } => rename_link_body(a, renames) | rename_link_body(b, renames),
         LinkSource::FaceOffset { body, from, .. } => {
             let mut changed = false;
             if let Some(new) = renames.get(body.as_str()) {
@@ -1979,7 +1979,7 @@ fn intersection_curve(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let (a, b) = (side("a")?, side("b")?);
-    let made = one_link(s, cmd, LinkKind::Include, LinkSource::Intersection { a: Box::new(a), b: Box::new(b) })?;
+    let made = one_link(s, cmd, LinkKind::Include, LinkSource::Intersection { a: Box::new(a), b: Box::new(b), offset_face_alone: false })?;
     reply(cmd, SketchLinkResult { made, created: None, param_warnings: Vec::new() })
 }
 

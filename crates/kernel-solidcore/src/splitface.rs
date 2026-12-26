@@ -658,18 +658,24 @@ pub(crate) fn not_continued_into(tool: &SplitTool, body: &Body, solid: bool) -> 
 /// cut by its certified net, which stands for the definition over the net's own box only, so
 /// the net continued past it would put a bare B-spline in the definition's place. It cuts as it
 /// reaches, as before continuing was asked.
+///
+/// A face that keeps its offset counts as its net and is continued on it like any spline face.
+/// Continuing its base and offsetting that would not give the same surface: a tool runs on
+/// straight from its edge, and the offset of a straight continuation is straight only where the
+/// surface does not twist along that edge. The net continued is what the same offset cuts with
+/// when it is not kept, and what extending the sheet itself makes.
 fn not_past_definition(sheet: &Body, face: usize, reached: solidcore_ops::split::Reached) -> solidcore_ops::split::Reached {
     use solidcore_ops::split::{NotContinued, Reached};
-    let held = sheet.record().faces.get(face).is_some_and(|f| held_by_definition(&f.surface));
+    let held = sheet.record().faces.get(face).is_some_and(|f| held_by_definition(f.modelled()));
     match reached {
         Reached::Continued(_) if held => Reached::Refused(NotContinued::HeldByDefinition),
         r => r,
     }
 }
 
-/// Whether a face on `surface` is held by its definition, its net a certified approximation of
-/// it (a round, a sweep, a ball patch): such a face has no (u, v) of its own, and a split takes
-/// its net ([`face_patch`]).
+/// Whether a face that counts as `surface` ([`solidcore_record::brep::Face::modelled`]) is held by
+/// its definition, its net a certified approximation of it (a round, a sweep, a ball patch):
+/// such a face has no (u, v) of its own, and a split takes its net ([`face_patch`]).
 fn held_by_definition(surface: &Surface) -> bool {
     matches!(surface, Surface::Blend { .. } | Surface::Sweep { .. } | Surface::BallPatch { .. })
 }
@@ -720,8 +726,10 @@ fn face_patch(body: &Body, face: usize) -> Result<Patch> {
     // The surface's own parameter box, unbounded where it is: of `surface` itself, not of its
     // NURBS form (SMLib's cylinder is held on one, parameterised otherwise). A label (a round's
     // definition, a ball patch) has no (u, v) of its own: its face's NURBS form is the surface,
-    // over its knot box, as a round's face was before it kept its definition.
-    let surface = if held_by_definition(&f.surface) { f.parameters() } else { &f.surface };
+    // over its knot box, as a round's face was before it kept its definition. A face that keeps
+    // its offset counts as its net.
+    let counted = f.modelled();
+    let surface = if held_by_definition(counted) { f.parameters() } else { counted };
     let dom = ExactSurface::new(surface).map_err(|e| invalid(format!("the split tool's surface: {e}")))?.domain();
     let range = |k: usize| dom.range[k].map_or(ALL, |(a, b)| [a, b]);
     Ok(Patch { surface: surface.clone(), domain: [range(0), range(1)], flip: !forward })

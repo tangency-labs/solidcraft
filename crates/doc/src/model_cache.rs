@@ -1386,6 +1386,11 @@ impl SavedModel {
                 if faces.iter().any(|&(f, tol)| f >= b.body.face_count() || !(tol.is_finite() && tol > 0.0)) {
                     return Err(bad("saved model: fitted faces"));
                 }
+                // A face that keeps its offset is that offset, not a fit of it: the record's word
+                // goes before a mark a saved model carries for it.
+                let record = b.body.try_record().ok();
+                let keeps = |f: usize| record.and_then(|r| r.faces.get(f)).is_some_and(|f| f.keeps_offset());
+                let faces = faces.into_iter().filter(|&(f, _)| !keeps(f)).collect();
                 b.body = b.body.clone().with_fitted_faces(faces);
             }
             // Measured once here, so every state holding it adds it up for the cache's budget.

@@ -268,3 +268,329 @@ fn new_offset_read_and_edited(certify: bool) {
     assert!(shapes(&mut back) == was, "saved and opened");
     assert!(back.doc.to_json().contains("keeps_definition"));
 }
+
+/// A cubic Bézier profile `p` in XY that turns only one way, moved by `d` to its right (into the
+/// hollow of an arch drawn from left to right): the hand values of what its offset cuts.
+struct Arch {
+    p: [[f64; 2]; 4],
+}
+
+impl Arch {
+    /// The profile's point and derivative at `t`.
+    fn at(&self, t: f64) -> ([f64; 2], [f64; 2]) {
+        let [a, b, c, d] = self.p;
+        let s = 1.0 - t;
+        let point = [0, 1].map(|k| s * s * s * a[k] + 3.0 * s * s * t * b[k] + 3.0 * s * t * t * c[k] + t * t * t * d[k]);
+        let along = [0, 1].map(|k| 3.0 * (s * s * (b[k] - a[k]) + 2.0 * s * t * (c[k] - b[k]) + t * t * (d[k] - c[k])));
+        (point, along)
+    }
+
+    /// The profile moved by `d`, S + d (y', -x') / |S'|: its point at `t`.
+    fn moved(&self, t: f64, d: f64) -> [f64; 2] {
+        let ([x, y], [u, v]) = self.at(t);
+        let l = u.det_hypot(v);
+        [x + d * v / l, y - d * u / l]
+    }
+
+    /// The length of the profile moved by `d` and the area between it and y = `floor`, summed over
+    /// 20 000 chords: each within 1e-8 of the curve's own.
+    fn measures(&self, d: f64, floor: f64) -> (f64, f64) {
+        let n = 20_000;
+        let points: Vec<[f64; 2]> = (0..=n).map(|i| self.moved(f64::from(i) / f64::from(n), d)).collect();
+        points.windows(2).fold((0.0, 0.0), |(length, area), w| {
+            let ([x0, y0], [x1, y1]) = (w[0], w[1]);
+            (length + (x1 - x0).det_hypot(y1 - y0), area + (x1 - x0) * (0.5 * (y0 + y1) - floor))
+        })
+    }
+
+    /// The area between y = `floor` and the profile moved by `d` and carried on straight from both
+    /// ends, `steep` down for one along, out to x = ±`out` or down to the floor, and the length of
+    /// each straight end. The profile is the same either side of x = 0.
+    fn carried_on(&self, d: f64, floor: f64, out: f64) -> (f64, f64) {
+        let [x, y] = self.moved(0.0, d);
+        let (_, [u, v]) = self.at(0.0);
+        let steep = v / u;
+        let run = (x + out).min((y - floor) / steep);
+        let ends = run * (2.0 * (y - floor) - steep * run);
+        (self.measures(d, floor).1 + ends, run * steep.det_hypot(1.0))
+    }
+}
+
+/// The world, or the world turned about the origin by the rotation whose columns are thirds of
+/// (2, 2, -1), (-1, 2, 2) and (2, -1, 2): no axis is left along another.
+#[derive(Clone, Copy)]
+struct Placed(bool);
+
+impl Placed {
+    fn at(self, p: [f64; 3]) -> Value {
+        if !self.0 {
+            return json!(p);
+        }
+        let images = [[2.0, 2.0, -1.0], [-1.0, 2.0, 2.0], [2.0, -1.0, 2.0]];
+        json!([0, 1, 2].map(|k| p.iter().zip(&images).map(|(x, i)| x * i[k] / 3.0).sum::<f64>()))
+    }
+
+    /// The sketch `name` on the plane through `origin` along `x` and Y, with `curves` drawn.
+    fn sketch(self, s: &mut Session, name: &str, origin: [f64; 3], x: [f64; 3], curves: &[(&str, Value)]) {
+        let plane = json!({"origin": self.at(origin), "x_dir": self.at(x), "y_dir": self.at([0.0, 1.0, 0.0])});
+        run(s, "sketch.create", json!({"name": name, "plane": plane}));
+        for (command, params) in curves {
+            run(s, command, params.clone());
+        }
+        run(s, "sketch.finish", json!({}));
+    }
+
+    /// The flat sheet `name` through `origin` along `x` and Y, over `[x0, x1, y0, y1]` from it.
+    fn flat(self, s: &mut Session, name: &str, origin: [f64; 3], x: [f64; 3], over: [f64; 4]) {
+        let sketch = format!("{name} outline");
+        self.sketch(s, &sketch, origin, x, &[("sketch.line", rectangle(over))]);
+        run(s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+    }
+
+    /// The sheet `name` of the cubic control-point splines `profiles`, one face each, from 5 below
+    /// `z` to 25 above it.
+    fn wall(self, s: &mut Session, name: &str, z: f64, profiles: &[[[f64; 2]; 4]]) {
+        let sketch = format!("{name} profile");
+        let curves: Vec<_> = profiles.iter().map(|p| ("sketch.spline.control_point", json!({"points": p}))).collect();
+        self.sketch(s, &sketch, [0.0, 0.0, z - 5.0], [1.0, 0.0, 0.0], &curves);
+        let ids: Vec<String> = (1..=profiles.len()).map(|i| format!("s{i}")).collect();
+        run(s, "surface.extrude", json!({"sketch": sketch, "distance": 30, "body_name": name, "curves": ids}));
+    }
+
+    /// `body`'s faces at `at` offset by 2 into `name`, every one kept as its offset.
+    fn offset(self, s: &mut Session, body: &str, name: &str, at: &[[f64; 3]]) {
+        let faces: Vec<Value> = at.iter().map(|p| self.at(*p)).collect();
+        run(s, "surface.offset", json!({"body": body, "faces": faces, "distance": 2, "body_name": name}));
+        for face in 0..at.len() {
+            let info = run(s, "inspect.face_kernel_info", json!({"body": name, "face": face}));
+            assert_eq!((info["kind"].as_str(), info["blend"].as_str()), (Some("blend"), Some("offset")), "{name}: {info}");
+        }
+    }
+}
+
+fn rectangle([x0, x1, y0, y1]: [f64; 4]) -> Value {
+    json!({"points": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "closed": true})
+}
+
+/// `field` of each face of `body`, as `model.faces` gives it.
+fn of_faces(s: &mut Session, body: &str, field: &str) -> Vec<Value> {
+    let faces = run(s, "model.faces", json!({"body": body}));
+    faces["faces"].as_array().unwrap().iter().map(|f| f[field].clone()).collect()
+}
+
+/// The two pieces `body`'s faces are cut into have these areas, in either order.
+fn cut_into(s: &mut Session, body: &str, mut want: [f64; 2]) {
+    let mut now: Vec<f64> = of_faces(s, body, "area").iter().map(|a| a.as_f64().unwrap()).collect();
+    now.sort_by(f64::total_cmp);
+    want.sort_by(f64::total_cmp);
+    assert!(now.len() == 2 && now.iter().zip(want).all(|(a, b)| rel(*a, b) < NEAR), "{body}: {now:?}, not {want:?}");
+}
+
+/// How near a cut by an offset's net comes to the hand value: the net lies within the body's
+/// tolerance of the exact offset, a few hundred-thousandths of these areas.
+const NEAR: f64 = 2e-5;
+
+/// The arch that cuts: it turns down 3 for 2 along at both ends.
+const CUTTER: Arch = Arch { p: [[-6.0, 0.0], [-2.0, 6.0], [2.0, 6.0], [6.0, 0.0]] };
+
+/// The areas the arch [`CUTTER`] moved by 2 cuts [-10, 10] x [-5, 15] into. It ends at x = ∓4.336,
+/// y = -1.109, and carried on straight it meets y = -5 before the sides: 64.036 is below it.
+fn cutters_areas() -> [f64; 2] {
+    let (below, _) = CUTTER.carried_on(2.0, -5.0, 10.0);
+    assert!((below - 64.0360863).abs() < 1e-6, "{below}");
+    [below, 400.0 - below]
+}
+
+/// A new Surface Offset keeps its offset as its definition and counts as the spline face its net
+/// is (tangency-labs/solidcraft#32919): it cuts, holds a round and is crossed as the same offset
+/// did when it was the net alone. 0.73.0's offsets give every one of these numbers; its faces kept
+/// as an offset (Thicken's) were refused by the four that carry the tool on past its edges, and
+/// gave half the crossing.
+///
+/// The cutter is [`CUTTER`] moved by 2, which ends inside the sheet and the block and goes on
+/// straight. Split Face cuts the 20 x 20 sheet into [`cutters_areas`], Split Body the block 20 high
+/// on it into 20 times those, and Trim keeps the piece below.
+///
+/// Surface Fillet, r = 2 with extend, runs between an arch moved by 2 (it turns down 3 for 5 at both
+/// ends; L is its length moved) and the flat sheet x, y in ±20. The wall keeps 23 of its 25 above
+/// the sheet: 23 L. The round is a quarter tube whose centre runs along the arch moved by 4, a
+/// section at angle a from the wall lying 2 (1 - cos a) further in than L: π L - 4 (π/2 - 1) θ, θ
+/// the angle the arch turns through, 2 atan 0.6. The sheet keeps what is below the arch moved by 4,
+/// carried on straight to x = ±20, and where the round ends, at the wall's ends, the strip 2 wide
+/// between that and the arch moved by 2, two trapezoids.
+///
+/// An intersection curve of a face with a sheet tilted by 1 in 20 takes the face joined smoothly
+/// to it too. The pair's ends turn down 3 for 5, so they are at x = ±(15 - 6/√34), y = -10/√34.
+#[test]
+fn a_new_offset_cuts_and_is_crossed_as_its_net_does() {
+    for placed in [Placed(false), Placed(true)] {
+        following_designs(|| offset_cuts_and_is_crossed(placed));
+        offset_cuts_and_is_crossed(placed);
+    }
+}
+
+/// [`a_new_offset_cuts_and_is_crossed_as_its_net_does`], the model where `placed` puts it.
+fn offset_cuts_and_is_crossed(placed: Placed) {
+    let x = [1.0, 0.0, 0.0];
+    let mut s = Session::default();
+    let s = &mut s;
+
+    placed.wall(s, "Wall", 0.0, &[CUTTER.p]);
+    placed.offset(s, "Wall", "Cutter", &[[0.0, 4.5, 10.0]]);
+    let square = [-10.0, 10.0, -5.0, 15.0];
+    placed.flat(s, "Face", [0.0; 3], x, square);
+    placed.flat(s, "Sheet", [0.0; 3], x, square);
+    placed.sketch(s, "Block outline", [0.0; 3], x, &[("sketch.line", rectangle(square))]);
+    run(s, "solid.extrude", json!({"sketch": "Block outline", "distance": 20, "body_name": "Block"}));
+    let tool = json!({"body": "Cutter", "point": placed.at([0.0, 2.5, 10.0])});
+    let below = placed.at([0.0, -4.0, 0.0]);
+    run(s, "solid.split_face", json!({"body": "Face", "faces": [below], "tool": tool}));
+    run(s, "solid.split_body", json!({"body": "Block", "tool": tool}));
+    run(s, "surface.trim", json!({"body": "Sheet", "tool": tool, "keep": below}));
+    let [small, large] = cutters_areas();
+    cut_into(s, "Face", [small, large]);
+    let left = area(s, "Sheet");
+    assert!(rel(left, small) < NEAR, "Trim: {left}, not {small}");
+    let measured = run(s, "inspect.measure", json!({}));
+    let mut volumes: Vec<f64> = measured["bodies"].as_array().unwrap().iter().filter_map(|b| b["volume_mm3"].as_f64()).collect();
+    volumes.sort_by(f64::total_cmp);
+    assert_eq!(volumes.len(), 2, "Split Body: {measured}");
+    assert!(rel(volumes[0], 20.0 * small) < NEAR && rel(volumes[1], 20.0 * large) < NEAR, "Split Body: {volumes:?}");
+
+    let arch = Arch { p: [[-15.0, 0.0], [-5.0, 6.0], [5.0, 6.0], [15.0, 0.0]] };
+    placed.wall(s, "Arch", 100.0, &[arch.p]);
+    placed.offset(s, "Arch", "Side", &[[0.0, 4.5, 110.0]]);
+    placed.flat(s, "Ground", [0.0, 0.0, 100.0], x, [-20.0, 20.0, -20.0, 20.0]);
+    let (a, b) = (json!({"body": "Side", "point": placed.at([0.0, 2.5, 118.0])}), json!({"body": "Ground", "point": placed.at([0.0, -2.5, 100.0])}));
+    run(s, "surface.fillet", json!({"a": a, "b": b, "radius": 2, "extend": true}));
+    let pi = std::f64::consts::PI;
+    let (length, _) = arch.measures(2.0, 0.0);
+    let ((_, near), (ground, far)) = (arch.carried_on(2.0, -20.0, 20.0), arch.carried_on(4.0, -20.0, 20.0));
+    let want = 23.0 * length + pi * length - 4.0 * (0.5 * pi - 1.0) * 2.0 * 0.6f64.det_atan() + ground + 2.0 * (near + far);
+    assert!((want - 1501.1325).abs() < 1e-3, "{want}");
+    let filleted = area(s, "Side");
+    assert!(rel(filleted, want) < NEAR, "Surface Fillet: {filleted}, not {want}");
+
+    let pair = [[[-15.0, 0.0], [-10.0, 3.0], [-5.0, 5.0], [0.0, 5.0]], [[0.0, 5.0], [5.0, 5.0], [10.0, 3.0], [15.0, 0.0]]];
+    placed.wall(s, "Pair", 200.0, &pair);
+    placed.offset(s, "Pair", "Both", &[[3.0, 4.7, 210.0], [-3.0, 4.7, 210.0]]);
+    placed.flat(s, "Tilted", [0.0, 0.0, 210.0], [1.0, 0.0, 0.05], [-22.0, 22.0, -12.0, 12.0]);
+    crossing(s, "Crossing", "Both", placed.at([3.0, 2.7317, 210.0]), "Tilted");
+    let ends = PAIR_ENDS.map(|[x, y]| placed.at([x, y, 210.0 + 0.05 * x]));
+    crossed_between(s, "Crossing", &ends);
+
+    assert_eq!(of_faces(s, "Cutter", "surface_type"), ["spline"]);
+    assert_eq!(of_faces(s, "Both", "surface_type"), ["spline", "spline"]);
+}
+
+/// Where the pair of profiles that end at (±15, 0) turning down 3 for 5 ends moved by 2 inward:
+/// 15 - 2 · 3/√34 and -2 · 5/√34.
+const PAIR_ENDS: [[f64; 2]; 2] = [[13.971008489, -1.714985851], [-13.971008489, -1.714985851]];
+
+/// The sketch `name` of the intersection curve of the face of `body` at `at` with the sheet `with`.
+fn crossing(s: &mut Session, name: &str, body: &str, at: Value, with: &str) {
+    run(s, "sketch.create", json!({"name": name, "plane": "XY"}));
+    run(s, "sketch.intersection_curve", json!({"a": {"body": body, "face": at}, "b": {"body": with}}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The sketch `name` is one curve between the points `ends`.
+fn crossed_between(s: &mut Session, name: &str, ends: &[Value; 2]) {
+    let read = run(s, "sketch.inspect", json!({"sketch": name}));
+    let [wire] = read["wires"].as_array().unwrap().as_slice() else { panic!("{name}: one curve: {read}") };
+    let near = |a: &Value, b: &Value| (0..3).all(|k| (a[k].as_f64().unwrap() - b[k].as_f64().unwrap()).abs() < 1e-3);
+    let [a, b] = ends;
+    let either = (near(&wire["start"], a) && near(&wire["end"], b)) || (near(&wire["start"], b) && near(&wire["end"], a));
+    assert!(either, "{name}: from {a} to {b}: {wire}");
+}
+
+/// What `model.faces` says of a new offset is what it said of the net alone: the offset by 2 of a
+/// flat net is a spline that is flat, facing as it did; that of a quarter of a torus's outer side,
+/// ring 20 and tube 5, held as a rational net, is the torus of tube 7.
+#[test]
+fn a_new_offset_is_named_by_its_net() {
+    let knots = |k: [i32; 2]| json!({"u": k.map(|v| vec![v; 4]).concat(), "v": k.map(|v| vec![v; 4]).concat()});
+    let flat: Vec<Vec<[i32; 3]>> = (0..4).map(|i| (0..4).map(|j| [10 * i, 10 * j, 0]).collect()).collect();
+    let w = 0.5f64.sqrt();
+    let quarter = [[1.0, 0.0, 1.0], [1.0, 1.0, w], [0.0, 1.0, 1.0]];
+    let tube = [[25.0, 0.0, 1.0], [25.0, 5.0, w], [20.0, 5.0, 1.0]];
+    let points = quarter.map(|[a, b, _]| tube.map(|[r, z, _]| [a * r, b * r, z]));
+    let weights = quarter.map(|[.., v]| tube.map(|[.., t]| v * t));
+    let mut s = Session::default();
+    let net = json!({"degree": {"u": 3, "v": 3}, "knots": knots([0, 1]), "control_points": flat});
+    run(&mut s, "surface.from_net", json!({"net": net, "body_name": "Flat"}));
+    let half = [0, 0, 0, 1, 1, 1];
+    let net = json!({"degree": {"u": 2, "v": 2}, "knots": {"u": half, "v": half}, "control_points": points, "weights": weights});
+    run(&mut s, "surface.from_net", json!({"net": net, "body_name": "Ring"}));
+    let world = Placed(false);
+    world.offset(&mut s, "Flat", "Flat moved", &[[15.0, 15.0, 0.0]]);
+    world.offset(&mut s, "Ring", "Ring moved", &[[25.0 * w, 25.0 * w, 0.0]]);
+    assert_eq!(of_faces(&mut s, "Flat moved", "surface_type"), ["spline"]);
+    let (was, now) = (of_faces(&mut s, "Flat", "plane_normal"), of_faces(&mut s, "Flat moved", "plane_normal"));
+    let z = |n: &[Value]| n[0][2].as_f64().unwrap_or_else(|| panic!("flat: {n:?}"));
+    assert!((z(&now) - z(&was)).abs() < 1e-9 && z(&now).abs() > 1.0 - 1e-9, "{was:?} {now:?}");
+    assert_eq!(of_faces(&mut s, "Ring moved", "surface_type"), ["torus"]);
+    let torus = &of_faces(&mut s, "Ring moved", "torus")[0];
+    let (major, minor) = (torus["major"].as_f64().unwrap(), torus["minor"].as_f64().unwrap());
+    assert!((major - 20.0).abs() < 1e-3 && (minor - 7.0).abs() < 1e-3, "{torus}");
+}
+
+/// `offset-cut-and-crossed-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`):
+/// the pair of profiles of [`a_new_offset_cuts_and_is_crossed_as_its_net_does`] offset by 2 ("Q",
+/// the net alone) and thickened by 2 ("T", whose inner faces that release already kept as offsets),
+/// each crossed by the tilted sheet "H" from the same point: "On Offset" is the whole curve, "On
+/// Thicken" stops at the joint (0, 3, 10). [`CUTTER`]'s sheet is offset ("Moved") and thickened
+/// ("Thick") too, and Moved has cut "Floor".
+///
+/// Opened and rebuilt, it is what was saved, the half curve too, which the design may be built on.
+/// A crossing made in it now is whole on both, and Thick's inner face cuts a sheet as Moved cut
+/// Floor, which 0.73.0 refused.
+#[test]
+fn cuts_and_crossings_0_73_0_saved_on_offsets_stay_as_they_were() {
+    following_designs(|| {
+        let mut s = opened("offset-cut-and-crossed-0.73.0.sc");
+        sampled(&s);
+        let whole = PAIR_ENDS.map(|[x, y]| json!([x, y, 10.0 + 0.05 * x]));
+        let half = [whole[0].clone(), json!([0, 3, 10])];
+        for _ in 0..2 {
+            crossed_between(&mut s, "On Offset", &whole);
+            crossed_between(&mut s, "On Thicken", &half);
+            cut_into(&mut s, "Floor", cutters_areas());
+            rebuilt_the_same(&mut s);
+        }
+        // every feature evaluated again from the design alone, no saved model read
+        let mut fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        builds(&fresh);
+        crossed_between(&mut fresh, "On Offset", &whole);
+        crossed_between(&mut fresh, "On Thicken", &half);
+
+        for body in ["Q", "T"] {
+            let name = format!("New on {body}");
+            crossing(&mut s, &name, body, json!([3, 2.7317, 10]), "H");
+            crossed_between(&mut s, &name, &whole);
+        }
+        Placed(false).flat(&mut s, "Second", [0.0, 0.0, -60.0], [1.0, 0.0, 0.0], [-10.0, 10.0, -5.0, 15.0]);
+        let tool = json!({"body": "Thick", "point": [0, 2.5, -50]});
+        run(&mut s, "solid.split_face", json!({"body": "Second", "faces": [[0, -4, -60]], "tool": tool}));
+        cut_into(&mut s, "Second", cutters_areas());
+        builds(&s);
+    });
+}
+
+/// A saved model that marks a face as a net fitted to its offset while the face's record keeps the
+/// offset: the record's word goes, and the mark is dropped. The mark on the plain spline sheet it
+/// was offset from is kept.
+#[test]
+fn a_saved_fitted_mark_on_a_kept_offset_is_dropped() {
+    let mut s = Session::default();
+    let world = Placed(false);
+    world.wall(&mut s, "Wall", 0.0, &[CUTTER.p]);
+    world.offset(&mut s, "Wall", "Cutter", &[[0.0, 4.5, 10.0]]);
+    let mut saved = s.model.saved(&s.doc).expect("the model saves");
+    for body in saved.records["model_bodies"].as_array_mut().unwrap() {
+        body["fitted_faces"] = json!([[0, 0.5]]);
+    }
+    let adopted = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("adopted");
+    let fitted = |body: &str| adopted.state().body(body).unwrap().body.fitted_faces();
+    assert_eq!((fitted("Wall"), fitted("Cutter")), (vec![(0, 0.5)], Vec::new()));
+}

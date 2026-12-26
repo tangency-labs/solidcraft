@@ -2457,13 +2457,14 @@ impl Body {
 
     /// Exact current planar surface for an explicitly fixed snapshot, without source lineage: the
     /// face's plane as the face faces (out of the material in a closed shell). A plane surface,
-    /// or a B-spline face the kernel finds flat ([`Body::flat_spline_face`], #14346).
+    /// or a B-spline face the kernel finds flat ([`Body::flat_spline_face`], #14346), an offset
+    /// kept with its net among them.
     pub fn planar_face(&self, index: usize) -> Option<solidcore_record::Plane> {
         if let Some(given) = self.held_face_answer("face plane", index, None, |b, id| b.face_plane(id)) {
             return given.map(|p| solidcore_record::Plane { origin: Vec3::from(p.origin), x: Vec3::from(p.x), y: Vec3::from(p.y) });
         }
         let face = self.record.faces.get(index)?;
-        let (o, u, v) = match &face.surface {
+        let (o, u, v) = match face.modelled() {
             Surface::Plane { origin, u_axis, v_axis } => (v3(*origin), v3(*u_axis), v3(*v_axis)),
             Surface::PlaneThrough { origin, u_point, v_point } => {
                 let o = v3(*origin);

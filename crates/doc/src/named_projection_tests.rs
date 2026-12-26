@@ -1299,7 +1299,7 @@ fn ring_and_sheet() -> ModelState {
 fn meets_sheet(state: &ModelState, body: &str, at: Vec3) -> crate::Result<Vec<[Vec3; 2]>> {
     use solidcraft_kernel::api::eval::CurveEval as _;
     let face = LinkSource::Face { body: body.into(), at };
-    let source = LinkSource::Intersection { a: Box::new(face), b: Box::new(LinkSource::Body { body: "Sheet".into() }) };
+    let source = LinkSource::Intersection { a: Box::new(face), b: Box::new(LinkSource::Body { body: "Sheet".into() }), offset_face_alone: false };
     let found = crate::project::resolve(&Document::default(), &BTreeMap::new(), state, &Plane::XY, LinkKind::Include, &source)?;
     assert_eq!(found.wires.len(), found.exact.len());
     let line = |(drawn, exact): (&Vec<Vec3>, &Vec<solidcraft_sketch::WireCurve>)| {

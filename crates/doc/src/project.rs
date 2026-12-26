@@ -66,7 +66,7 @@ pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet
             LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } | LinkSource::OnSurface { sketch, .. } => {
                 sketches.insert(*sketch);
             }
-            LinkSource::Intersection { a, b } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
+            LinkSource::Intersection { a, b, .. } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
             LinkSource::FaceOffset { from, .. } => pending.push((from.as_ref(), depth + 1)),
             _ => {}
         }
@@ -453,7 +453,7 @@ enum CacheQuery {
     Vertex { at: [u64; 3] },
     Iso { at: [u64; 3], dir: String },
     Spun { origin: [u64; 3], dir: [u64; 3] },
-    Intersection { a: CachedSide, b: CachedSide },
+    Intersection { a: CachedSide, b: CachedSide, offset_face_alone: bool },
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: Vec<usize> },
     FaceIndices { indices: Vec<usize>, skip: Vec<usize> },
@@ -467,7 +467,7 @@ enum CacheQueryRef<'a> {
     Vertex { at: [u64; 3] },
     Iso { at: [u64; 3], dir: &'a str },
     Spun { origin: [u64; 3], dir: [u64; 3] },
-    Intersection { a: CachedSide, b: CachedSide },
+    Intersection { a: CachedSide, b: CachedSide, offset_face_alone: bool },
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
     FaceIndices { indices: &'a [usize], skip: &'a std::collections::BTreeSet<usize> },
@@ -483,7 +483,10 @@ impl CacheQuery {
             (Self::Vertex { at }, CacheQueryRef::Vertex { at: q_at }) => at == q_at,
             (Self::Iso { at, dir }, CacheQueryRef::Iso { at: q_at, dir: q_dir }) => at == q_at && dir.as_str() == *q_dir,
             (Self::Spun { origin, dir }, CacheQueryRef::Spun { origin: q_origin, dir: q_dir }) => origin == q_origin && dir == q_dir,
-            (Self::Intersection { a, b }, CacheQueryRef::Intersection { a: q_a, b: q_b }) => a == q_a && b == q_b,
+            (
+                Self::Intersection { a, b, offset_face_alone },
+                CacheQueryRef::Intersection { a: q_a, b: q_b, offset_face_alone: q_offset_face_alone },
+            ) => a == q_a && b == q_b && offset_face_alone == q_offset_face_alone,
             (Self::NamedEdge { index, near }, CacheQueryRef::NamedEdge { index: q_index, near: q_near }) => index == q_index && near == q_near,
             (Self::NamedFace { index, at, skip }, CacheQueryRef::NamedFace { index: q_index, at: q_at, skip: q_skip }) => {
                 index == q_index && at == q_at && skip_matches(skip, q_skip)
@@ -528,10 +531,11 @@ impl CacheQueryRef<'_> {
                 origin.hash(state);
                 dir.hash(state);
             }
-            Self::Intersection { a, b } => {
+            Self::Intersection { a, b, offset_face_alone } => {
                 6u8.hash(state);
                 a.hash(state);
                 b.hash(state);
+                offset_face_alone.hash(state);
             }
             Self::NamedEdge { index, near } => {
                 7u8.hash(state);
@@ -567,7 +571,7 @@ impl CacheQueryRef<'_> {
             Self::Vertex { at } => CacheQuery::Vertex { at: *at },
             Self::Iso { at, dir } => CacheQuery::Iso { at: *at, dir: (*dir).to_string() },
             Self::Spun { origin, dir } => CacheQuery::Spun { origin: *origin, dir: *dir },
-            Self::Intersection { a, b } => CacheQuery::Intersection { a: *a, b: *b },
+            Self::Intersection { a, b, offset_face_alone } => CacheQuery::Intersection { a: *a, b: *b, offset_face_alone: *offset_face_alone },
             Self::NamedEdge { index, near } => CacheQuery::NamedEdge { index: *index, near: *near },
             Self::NamedFace { index, at, skip } => CacheQuery::NamedFace { index: *index, at: *at, skip: skip.iter().copied().collect() },
             Self::FaceIndices { indices, skip } => CacheQuery::FaceIndices { indices: indices.to_vec(), skip: skip.iter().copied().collect() },
@@ -945,10 +949,10 @@ fn cache_lookup<'a>(
         LinkSource::Iso { body, at, dir } => (st.body(body)?, None, CacheQueryRef::Iso { at: vec3_bits(*at), dir: dir.as_str() }),
         LinkSource::Spun { body, origin, dir } => (st.body(body)?, None, CacheQueryRef::Spun { origin: vec3_bits(*origin), dir: vec3_bits(*dir) }),
         // An intersection with a sketch curve (#11048) changes with that sketch, not with body identity.
-        LinkSource::Intersection { a, b } => {
+        LinkSource::Intersection { a, b, offset_face_alone } => {
             let (first, side_a) = intersection_side(st, a)?;
             let (second, side_b) = intersection_side(st, b)?;
-            (first, Some(second), CacheQueryRef::Intersection { a: side_a, b: side_b })
+            (first, Some(second), CacheQueryRef::Intersection { a: side_a, b: side_b, offset_face_alone: *offset_face_alone })
         }
         // An offset from a sketch curve changes with that sketch; one from an edge of the face's
         // own body changes only with that body. Flip is refused from an edge: never cached, so the
@@ -1304,11 +1308,11 @@ fn resolve_uncached(
             }
             Vec::new()
         }
-        LinkSource::Intersection { a, b } => {
+        LinkSource::Intersection { a, b, offset_face_alone } => {
             // Where the bodies, faces or other sketches' curves meet, as the edges SMLib's imprint
             // of one by the other makes: each its exact record curve, its points at the display
             // tolerance.
-            for (pts, curves) in crate::project3d::meeting(st, a, b)? {
+            for (pts, curves) in crate::project3d::meeting(st, a, b, *offset_face_alone)? {
                 wires.push(pts);
                 exact.push(curves);
             }

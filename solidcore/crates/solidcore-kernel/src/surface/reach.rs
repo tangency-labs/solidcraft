@@ -107,7 +107,8 @@ pub enum NotContinued {
     /// The face is held by its definition (a round, a sweep, a ball patch), its net a certified
     /// approximation of it over the net's own box only: the net continued would stand a bare
     /// B-spline in for the definition past the box. [`continued_across`], which sees only a
-    /// net, never finds this: a caller that knows the face gives it.
+    /// net, never finds this: a caller that knows the face gives it. A face that keeps its offset
+    /// is not one of these: it counts as its net, and that is continued.
     HeldByDefinition,
 }
 

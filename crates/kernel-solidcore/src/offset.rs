@@ -67,37 +67,24 @@ pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
         if let (Some(Some(si)), Some(Some(sj))) = (surfs.get(i), surfs.get(j)) {
             return si.same(sj, tol);
         }
+        let same = |a: &Surface, sense_a: bool, c: &Surface, sense_c: bool| {
+            let turned = |s: &Surface| matches!(s, Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. });
+            turned(a) && turned(c) && solidcore_ops::face_surface::same_revolution(a, sense_a, c, sense_c, tol).unwrap_or(false)
+        };
+        // An offset kept with its net is compared as its net (`Face::modelled`).
         if b.held_body().is_some() {
-            match (b.face_exact(i), b.face_exact(j), b.face_sense(i), b.face_sense(j)) {
-                (Some(a), Some(c), Some(sa), Some(sb))
-                    if matches!(
-                        (&a.surface, &c.surface),
-                        (
-                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
-                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
-                        )
-                    ) =>
-                {
-                    solidcore_ops::face_surface::same_revolution(&a.surface, sa, &c.surface, sb, tol).unwrap_or(false)
-                }
-                _ => false,
-            }
+            let (Some(a), Some(c), Some(sa), Some(sc)) = (b.face_exact(i), b.face_exact(j), b.face_sense(i), b.face_sense(j)) else {
+                return false;
+            };
+            same(a.surface.modelled_on(a.form.as_ref()), sa, c.surface.modelled_on(c.form.as_ref()), sc)
         } else {
             let record = b.record();
-            match (record.faces.get(i), record.faces.get(j), record_face_sense(record, i), record_face_sense(record, j)) {
-                (Some(a), Some(c), Some(sa), Some(sb))
-                    if matches!(
-                        (&a.surface, &c.surface),
-                        (
-                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
-                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
-                        )
-                    ) =>
-                {
-                    solidcore_ops::face_surface::same_revolution(&a.surface, sa, &c.surface, sb, tol).unwrap_or(false)
-                }
-                _ => false,
-            }
+            let (Some(a), Some(c), Some(sa), Some(sc)) =
+                (record.faces.get(i), record.faces.get(j), record_face_sense(record, i), record_face_sense(record, j))
+            else {
+                return false;
+            };
+            same(a.modelled(), sa, c.modelled(), sc)
         }
     };
     let mut out: Vec<usize> = chosen.to_vec();

@@ -52,3 +52,36 @@ fn a_mirrored_hole_is_still_a_bore() {
         assert!([h.at.z, end].iter().all(|z| z.abs() < 1e-6 || (z - 20.).abs() < 1e-6) && (end - h.at.z).abs() > 19., "{what}: {h:?}");
     }
 }
+
+/// A hole's entry on a face that keeps its offset rises as on the same face held as its net alone
+/// (tangency-labs/solidcraft#32919). An arched sheet, z = 24 t (1 - t) over x = 30 t, thickened by
+/// 2 keeps its far face so. A hole along z entering it 2 off the arch at t = 1/4, where the arch
+/// climbs 0.4 for 1 along, finds the face at most about 2 x 0.4 = 0.8 higher within 2 of its axis:
+/// less over the arch, which bends away, more under it.
+#[test]
+fn the_entry_rise_on_a_kept_offset_is_its_nets() {
+    use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2};
+    let mut p = [Vec2::ZERO; MAX_BEZIER_CTRL];
+    for (at, (x, y)) in p.iter_mut().zip([(0., 0.), (10., 8.), (20., 8.), (30., 0.)]) {
+        *at = Vec2::new(x, y);
+    }
+    let upright = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let sheet = solidcraft_kernel::extrude_sheet(&upright, &[vec![Seg2::Bezier { n: 3, p }]], 0., 30.).unwrap();
+    let kept = solidcraft_kernel::thicken(&sheet, 2.0, false).unwrap();
+    let face = kept.record().faces.iter().position(|f| f.keeps_offset()).expect("the far face keeps its offset");
+    let mut record = kept.record().clone();
+    let net = record.faces[face].nurbs.take().unwrap();
+    record.faces[face].surface = net;
+    let plain = solidcraft_kernel::Body::from_record(record).unwrap();
+
+    let off = 2.0 / 1.16f64.sqrt();
+    let (at, way) = [1.0, -1.0]
+        .map(|way| (Vec3::new(7.5 - 0.4 * off * way, -15., 4.5 + off * way), way))
+        .into_iter()
+        .find(|(at, _)| matches!(kept.point_lies_on_face(face, *at, 1e-3), Ok(Some(_))))
+        .expect("the face is 2 off the arch on one side");
+    let rise = |body| crate::entry_rise_body::body_entry_rise(body, at, Vec3::new(0., 0., way), 2.0, 1e-3);
+    let (now, was) = (rise(&kept), rise(&plain));
+    assert!((now - was).abs() < 1e-9, "{now} on the kept offset, {was} on its net");
+    assert!(if way > 0. { (0.5..0.8).contains(&was) } else { (0.8..1.2).contains(&was) }, "{was}, {way}");
+}

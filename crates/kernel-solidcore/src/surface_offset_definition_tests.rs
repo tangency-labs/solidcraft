@@ -720,3 +720,83 @@ fn a_copy_of_a_bodys_faces_keeps_its_fitted_marks() {
     bounds.sort_by(f64::total_cmp);
     assert_eq!(bounds, [0.001, 0.002], "each piece its own");
 }
+
+/// A face that keeps its offset counts as the spline face its net is, wherever a face's kind is
+/// asked: the dome moved 2 is labelled as the same offset held as a net alone, and no analytic
+/// surface is found on either. A flat net moved 2 is flat, on the plane 2 up, as its plain offset
+/// is. A round keeps its own kind: its net only draws it.
+#[test]
+fn a_kept_offset_counts_as_its_net() {
+    use crate::surface_kind::{FaceLabel, FaceSurfaceKind, face_label, face_surface_kind};
+    let kinds = |b: &Body| (face_label(b, 0), face_surface_kind(b, 0));
+    let kept = offset_surface(&dome(), &[0], 2.0, 0.01).unwrap();
+    assert!(kept.record().faces[0].keeps_offset());
+    assert_eq!(kinds(&kept), (FaceLabel::Spline, FaceSurfaceKind::Spline));
+    assert_eq!(kinds(&kept), kinds(&plain_offset(&dome(), &[0], 2.0, 0.01).unwrap()));
+
+    let points: Vec<Vec3> = (0..16).map(|k| Vec3::new(10.0 * f64::from(k % 4), 10.0 * f64::from(k / 4), 1.0)).collect();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let net = NurbsSurface::new([3, 3], [knots.clone(), knots], &points, &[1.0; 16]).unwrap();
+    let flat = crate::surfaces::tensor_sheet(&net).unwrap();
+    let up = offset_surface(&flat, &[0], 2.0, 0.01).unwrap();
+    assert!(up.record().faces[0].keeps_offset());
+    let plain = plain_offset(&flat, &[0], 2.0, 0.01).unwrap();
+    for (what, body) in [("kept", &up), ("plain", &plain)] {
+        let plane = body.planar_face(0).unwrap_or_else(|| panic!("{what}: flat"));
+        let normal = plane.normal();
+        assert!((plane.origin.z - 1.0).abs() > 2.0 - 1e-9 && normal.z.abs() > 1.0 - 1e-9, "{what}: {plane:?}");
+    }
+
+    let rod = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let rounded = crate::fillet(&rod, &[Vec3::new(5.0, 0.0, 10.0)], 2.0).unwrap();
+    for face in &rounded.record().faces {
+        assert!(!face.keeps_offset() && face.modelled() == &face.surface);
+    }
+}
+
+/// The two halves of a turned face, offset, are one surface still: the profile of
+/// [`a_turned_spline_keeps_its_offset_as_its_definition`] turned 0-90 and 90-180 degrees about x,
+/// sewn along the edge they share and moved 0.5, each half kept as its offset on a rational net.
+/// A pick of one is the pick of both, as it is where each half is a plain net.
+#[test]
+fn the_offset_halves_of_a_turned_face_are_one_surface() {
+    use solidcore_record::{Plane, Seg2, Vec2};
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    for (at, (x, y)) in p.iter_mut().zip([(-10.0, 2.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)]) {
+        *at = Vec2::new(x, y);
+    }
+    let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let turned = |from: f64| crate::surfaces::revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), from, quarter).unwrap();
+    let halves = crate::surfaces::stitch(&[&turned(0.0), &turned(quarter)], 0.01).unwrap();
+    assert_eq!(halves.face_count(), 2);
+    let kept = offset_surface(&halves, &[0, 1], 0.5, 0.01).unwrap();
+    assert!(kept.record().faces.len() == 2 && kept.record().faces.iter().all(|f| f.keeps_offset()));
+    let plain = plain_offset(&halves, &[0, 1], 0.5, 0.01).unwrap();
+    for (what, body) in [("kept", &kept), ("plain", &plain)] {
+        let mut same = crate::with_same_surface(body, &[0]);
+        same.sort_unstable();
+        assert_eq!(same, [0, 1], "{what}");
+    }
+}
+
+/// A sheet that keeps its offset ends inside a block: Split Body carries it on, on its net, as it
+/// does the same offset held as a net alone. The dome's rim moved 2 is within [-2, 32]², so it ends inside a block over [-10, 40]²; both cuts give
+/// two pieces of the same volumes, which make up the block.
+#[test]
+fn a_kept_offset_that_ends_inside_a_block_cuts_as_its_net_does() {
+    use crate::splitface::SplitTool;
+    let block = crate::box_solid(Vec3::new(-10.0, -10.0, -20.0), Vec3::new(40.0, 40.0, 20.0)).unwrap();
+    let cut = |sheet: &Body| {
+        let parts = crate::splitface::split_body(&block, &SplitTool::Face { body: sheet, face: 0 }).unwrap();
+        let mut volumes: Vec<f64> = parts.iter().map(|p| measure(p).unwrap().volume).collect();
+        volumes.sort_by(f64::total_cmp);
+        volumes
+    };
+    let kept = offset_surface(&dome(), &[0], 2.0, 0.01).unwrap();
+    assert!(kept.record().faces[0].keeps_offset());
+    let (now, was) = (cut(&kept), cut(&plain_offset(&dome(), &[0], 2.0, 0.01).unwrap()));
+    assert_eq!((now.len(), was.len()), (2, 2));
+    assert!(now.iter().zip(&was).all(|(a, b)| (a - b).abs() < 1e-4 * b), "{now:?}, {was:?} by the net alone");
+    assert!((now.iter().sum::<f64>() - 100_000.0).abs() < 1e-3, "{now:?}");
+}

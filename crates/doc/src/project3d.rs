@@ -12,15 +12,15 @@ use crate::hole_reference::{exact_face_distances, nearest_exact_face, not_stoppe
 /// The body of a body or face reference and, for a face reference, the faces (indices in the
 /// body's face order) of the freeform surface its face is part of ([`smooth_patch`]), on the named
 /// body or else the one picked ([`picked_face`]), so a spline wall of one face per span meets as a
-/// whole (#9009). A mesh body has no faces to choose from: it is taken whole, for the kernel to refuse.
-fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> crate::Result<Option<(&'a crate::ModelBody, Option<Vec<usize>>)>> {
+/// whole (#9009); `offset_alone` as in [`smooth_patch`]. A mesh body has no faces to choose from: it is taken whole, for the kernel to refuse.
+fn part_of<'a>(st: &'a ModelState, src: &LinkSource, offset_alone: bool) -> crate::Result<Option<(&'a crate::ModelBody, Option<Vec<usize>>)>> {
     Ok(match src {
         LinkSource::Body { body } => st.body(body).map(|b| (b, None)),
         LinkSource::Face { body, at } => match st.body(body) {
             Some(b) if b.body.is_mesh() => Some((b, None)),
             named => {
                 let among: Vec<&crate::ModelBody> = named.map_or_else(|| st.bodies.iter().filter(|b| !b.body.is_mesh()).collect(), |b| vec![b]);
-                picked_face(&among, *at)?.map(|(b, f)| (b, Some(smooth_patch(&b.body, f))))
+                picked_face(&among, *at)?.map(|(b, f)| (b, Some(smooth_patch(&b.body, f, offset_alone))))
             }
         },
         _ => None,
@@ -83,10 +83,13 @@ fn nearest_in_one_pass(b: &crate::ModelBody, at: Vec3) -> Option<(f64, usize)> {
 /// it at least tangentially (G1, measured on the exact surfaces), never across a crease. A
 /// fit-point spline's wall is one face per span, and a pick on any span means the whole wall; a
 /// plane, a fillet or any other analytic face is the face alone, as are faces whose seams cannot
-/// be measured.
-fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
+/// be measured. A face that keeps its offset is a spline face like any other, but `offset_alone`
+/// (a design saved before it was, `LinkSource::Intersection`'s `offset_face_alone`) it is alone.
+fn smooth_patch(body: &crate::kernel::Body, face: usize, offset_alone: bool) -> Vec<usize> {
+    // The record is asked only for an old design: its label alone tells a spline face.
+    let alone = |f: usize| offset_alone && body.try_record().is_ok_and(|r| r.faces.get(f).is_some_and(|f| f.keeps_offset()));
     // The kernel's own label: no surface is read or copied to tell a spline face.
-    let freeform = |f: usize| crate::kernel::face_label(body, f) == crate::kernel::FaceLabel::Spline;
+    let freeform = |f: usize| crate::kernel::face_label(body, f) == crate::kernel::FaceLabel::Spline && !alone(f);
     if !freeform(face) {
         return vec![face];
     }
@@ -137,10 +140,10 @@ enum Side<'a> {
     Curve { plane: Plane, segs: Vec<Seg2>, pts: Vec<Vec3> },
 }
 
-fn side_of<'a>(st: &'a ModelState, src: &LinkSource) -> crate::Result<Option<Side<'a>>> {
+fn side_of<'a>(st: &'a ModelState, src: &LinkSource, offset_alone: bool) -> crate::Result<Option<Side<'a>>> {
     Ok(match src {
         LinkSource::SketchCurve { sketch, curve } => curve_side(st, *sketch, curve),
-        _ => part_of(st, src)?.map(|(b, f)| Side::Part(b, f)),
+        _ => part_of(st, src, offset_alone)?.map(|(b, f)| Side::Part(b, f)),
     })
 }
 
@@ -173,10 +176,10 @@ fn span_over(plane: &Plane, n: Vec3, lo: Vec3, hi: Vec3) -> (f64, f64) {
 /// SMLib's imprint of each by the other makes, each its exact record curve, its points at the
 /// display tolerance. A sketch curve stands in for its extrusion along its sketch's normal, both
 /// ways and as far as the other side reaches: a sheet made here for this alone and never added to
-/// the model (#11048).
-pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate::Result<Vec<(Vec<Vec3>, Vec<WireCurve>)>> {
+/// the model (#11048). `offset_alone` as in [`smooth_patch`].
+pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource, offset_alone: bool) -> crate::Result<Vec<(Vec<Vec3>, Vec<WireCurve>)>> {
     let lost = |s: &LinkSource| crate::DocError::Unknown(format!("{} no longer exists", s.describe()));
-    let (sa, sb) = (side_of(st, a)?.ok_or_else(|| lost(a))?, side_of(st, b)?.ok_or_else(|| lost(b))?);
+    let (sa, sb) = (side_of(st, a, offset_alone)?.ok_or_else(|| lost(a))?, side_of(st, b, offset_alone)?.ok_or_else(|| lost(b))?);
     let unit = |p: &Plane, s: &LinkSource| p.normal().normalized().ok_or_else(|| lost(s));
     // How far each curve is swept: across the other side's bounds, or for two curves as far as a
     // crossing can lie (a + s·na = b + t·nb with a, b within the curves' bounds, so |s|·sin ≤ |a − b|).
