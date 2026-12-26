@@ -4175,7 +4175,8 @@ fn cancel_opposite_pairs(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], 
 /// loops share: a side touches a circle, and beside the touch one region is bounded by the arc and
 /// the other by the line (#40652). Left in the outline of the two together, the kernel has two
 /// edges in one place and refuses it. Two regions that share nothing else there stay apart.
-fn cancel_thin_lenses(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], tol: f64) {
+/// Whether any went.
+fn cancel_thin_lenses(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], tol: f64) -> bool {
     let is_alive = |alive: &[bool], i: usize| alive.get(i).copied().unwrap_or(false);
     let mut arc_ends = PointGrid::new(tol, segs.len());
     let mut gone_ends = PointGrid::new(tol, segs.len());
@@ -4204,6 +4205,7 @@ fn cancel_thin_lenses(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], tol
         });
     }
     // One lens can go on from another, so look again after each that went.
+    let mut closed = false;
     let mut again = !lenses.is_empty();
     while again {
         again = false;
@@ -4232,8 +4234,10 @@ fn cancel_thin_lenses(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], tol
                 }
             }
             again = true;
+            closed = true;
         }
     }
+    closed
 }
 
 /// Whether two free-form overlap sub-segments stay within `carrier_tol` across their interior.
@@ -4474,6 +4478,11 @@ fn split_partial_overlaps(segs: &mut Vec<Seg2>, loop_ids: &mut Vec<usize>, alive
 /// Union of regions that touch along shared boundary segments (one extrude of several adjacent
 /// profiles makes one body). Disjoint regions stay separate.
 pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
+    merged_regions(regions).0
+}
+
+/// [`merge_regions`], and whether it closed a thin lens between two of them ([`cancel_thin_lenses`]).
+fn merged_regions(regions: &[Region2]) -> (Vec<Region2>, bool) {
     // A region drawn again on top of another is one region (#5543): a circle drawn twice at one
     // place is two profiles, and extruded as two coincident tools a cut through a grid of holes
     // with four such circles retried with the tool nudged and took fifty times as long.
@@ -4502,7 +4511,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
         }
     }
     if segs.len() > MAX_EDGES {
-        return regions.to_vec();
+        return (regions.to_vec(), false);
     }
     // Drop pairs that run against each other (shared boundaries and exact slits), splitting any
     // partially overlapping opposite segments between distinct loops first when needed (#25609).
@@ -4512,9 +4521,9 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
         shared |= cancel_opposite_pairs(&segs, &loop_ids, &mut alive, tol);
     }
     if !shared {
-        return regions.to_vec();
+        return (regions.to_vec(), false);
     }
-    cancel_thin_lenses(&segs, &loop_ids, &mut alive, tol);
+    let closed = cancel_thin_lenses(&segs, &loop_ids, &mut alive, tol);
     // Where the shared boundaries ended, the outline is left split in two: the lines on either
     // side are one edge again (else they make split faces and vertices that booleans trip on).
     let ends: Vec<Vec2> = segs.iter().zip(&alive).filter(|(_, a)| !**a).flat_map(|(s, _)| [s.start(), s.end()]).collect();
@@ -4640,7 +4649,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             }
         }
     }
-    if out.is_empty() { regions.to_vec() } else { out }
+    if out.is_empty() { (regions.to_vec(), false) } else { (out, closed) }
 }
 
 /// How thin a region is a hairline sliver to [`with_slivers_between`]: 5 µm (sketch units are
@@ -4677,6 +4686,22 @@ pub fn with_slivers_between(all: &[Region2], picked: &[Region2]) -> Vec<Region2>
         }
     }
     out
+}
+
+/// `picked`, merged ([`merge_regions`]) for an extrude. Where that closes a thin lens between two of
+/// them and a hairline sliver goes on from it, the slivers are taken along
+/// ([`with_slivers_between`]): with the lens closed the extrude would build, and leave them.
+pub fn merged_with_slivers_at_a_lens(all: impl FnOnce() -> Vec<Region2>, picked: &[Region2]) -> Vec<Region2> {
+    let (merged, closed) = merged_regions(picked);
+    if !closed {
+        return merged;
+    }
+    let with = with_slivers_between(&all(), picked);
+    let wider = |r: &Region2| {
+        let length: f64 = std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).map(Seg2::length).sum();
+        2.0 * r.area() >= LOBE_WIDTH * length
+    };
+    if with.iter().skip(picked.len()).any(wider) { merge_regions(&with) } else { merged }
 }
 
 #[cfg(test)]
@@ -5985,6 +6010,10 @@ mod tests {
         assert_eq!(merged.len(), 1);
         let picked: f64 = with.iter().map(Region2::area).sum();
         assert!((merged[0].area() - picked).abs() < 1e-9, "{} {picked}", merged[0].area());
+        // Merged for an extrude, they come along at once (the halves share a lens 1 nm wide too).
+        let extruded = merged_with_slivers_at_a_lens(|| all.clone(), &halves);
+        assert_eq!(extruded.len(), 1);
+        assert!((extruded[0].area() - picked).abs() < 1e-9, "{} {picked}", extruded[0].area());
         // Picked again, a sliver is not added twice, and a pick of everything adds nothing.
         assert_eq!(with_slivers_between(&all, &with).len(), with.len());
         assert_eq!(with_slivers_between(&all, &all).len(), all.len());
