@@ -70,6 +70,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
+use super::end_past_valley::end_faces;
 use super::law_corners::RoundBody;
 use super::{invalid, FilletBody, FilletExecutive, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::{
@@ -141,6 +142,11 @@ fn input_missing(input: OverflowInput) -> SolidError {
 /// and a face it rolls past whole reaches past the box with its far edge (the side of a thin
 /// disc tilted off the axes, #32370). A part standing on the band is reached through them and
 /// touches neither, so its faces are still sampled.
+/// `cut` holds the faces an open end ends on too: its end face and those that carry it on under
+/// the blend ([`end_faces`]). They hold the end of the blended edge or run on from it over the
+/// section, so none is a part standing on the band. One smaller than the blend's end is taken
+/// whole, and a crest taken with it is higher than the edge and the creases, out of the box (a
+/// corner cut off by a slope, the ridge between them inside the blend).
 fn takes_off_past_the_sheet<'a>(
     k: &Kernel,
     target: &Brep,
@@ -1872,7 +1878,7 @@ impl SolutionObject for CapSectionOperand {
 }
 
 /// Unit tangent of `e` leaving vertex `v`, or `None` if the curve is missing or degenerate.
-fn edge_unit_dir_leaving(
+pub(super) fn edge_unit_dir_leaving(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -1905,7 +1911,7 @@ fn edge_unit_dir_leaving(
 /// Crossing of `curve` with the plane `(plane_origin, plane_unit_normal)` nearest `anchor`,
 /// or `None` if they do not meet.
 #[allow(clippy::too_many_arguments)]
-fn curve_plane_crossing(
+pub(super) fn curve_plane_crossing(
     k: &Kernel,
     curve: &Curve,
     plane: &Surface,
@@ -2451,7 +2457,7 @@ impl SessionObjects<'_> {
             let mut section_ends: Vec<(SectionEnd, bool)> = Vec::new();
             // each section end's solver, whose round it ends (#2314)
             let mut section_solvers: Vec<FilletObject> = Vec::new();
-            for end in &open_ends {
+            for (index, end) in open_ends.iter().enumerate() {
                 let FilletObject::Solver(id) = end.solver else {
                     return Err(invalid("open end solver is not a solver"));
                 };
@@ -2499,6 +2505,26 @@ impl SessionObjects<'_> {
                     let several = executive.took_concave_overflow_trim && !executive.roll_over_pass;
                     let fit_tol = smos_min(solver_tol, self.target.tolerance()) * SECTION_FIT;
                     let on_tol = 10.0 * approx.iter().fold(0.0, |tol, &a| smos_max(tol, a));
+                    // not the fork's (#39951): an end face that meets another in a valley under
+                    // the blend lies in the body past it: the sheet is cut above both, and the
+                    // trim ends it on each
+                    let ends_on = match end_faces(
+                        k,
+                        &mut *self.target,
+                        fil_edge,
+                        v,
+                        end_face,
+                        &sheet,
+                        &sheet_faces,
+                        solver_tol,
+                    ) {
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        found => found.ok().flatten(),
+                    };
+                    let valley = ends_on.as_ref().and_then(|on| on.cut);
+                    if let (Some(noted), Some(on)) = (executive.open_ends.get_mut(index), ends_on) {
+                        noted.ends_on = on.faces;
+                    }
                     // an end this cannot tell, or cannot cap, is cut by its end face as before
                     let narrow_cap = match narrow_end_cap_section(
                         k,
@@ -2513,6 +2539,7 @@ impl SessionObjects<'_> {
                         tangency_tol,
                     ) {
                         Err(e) if e.is_cancelled() => return Err(e),
+                        _ if valley.is_some() => None,
                         Ok(Some(cap))
                             if cap_section_closes(
                                 k,
@@ -2530,7 +2557,18 @@ impl SessionObjects<'_> {
                         }
                         _ => None,
                     };
-                    if let Some(cap) = narrow_cap {
+                    if let Some(cut) = valley {
+                        if !cut.reached {
+                            executive.note_trim_refusal(refusal(
+                                FilletErrorType::NoRoom,
+                                Some(NoRoomReason::CliffEndNotCut),
+                                "Fillet Error: a blend does not run far enough past its end to end on every face there",
+                            ));
+                            return Err(no_room(NoRoomReason::CliffEndNotCut));
+                        }
+                        cut_vertex_point = cut.at;
+                        Surface::from(Plane::from_normal(cut.at, cut.away))
+                    } else if let Some(cap) = narrow_cap {
                         section_ends.push((cap, false));
                         section_solvers.push(end.solver);
                         cut_vertex_point = cap.at;
@@ -4264,6 +4302,14 @@ impl FilletSession<'_> {
         let mut front: Vec<FaceId> = Vec::new();
         // the faces the blend cuts: they hold a blended edge or the sheet's boundary
         let mut cut: BTreeSet<FaceId> = BTreeSet::new();
+        // not the fork's (#39951): and the faces the blend ends on, which it takes whole where
+        // they are smaller than its end, whether a valley or a ridge lies past them
+        for end in self.executive.open_ends.iter().filter(|end| !end.section) {
+            if let FilletObject::Topology(FilletBody::Target, EntityRef::Face(f)) = end.end_face {
+                cut.insert(f);
+            }
+            cut.extend(&end.ends_on);
+        }
         for &e in &target_edges {
             let curve =
                 edge::curve(target, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;

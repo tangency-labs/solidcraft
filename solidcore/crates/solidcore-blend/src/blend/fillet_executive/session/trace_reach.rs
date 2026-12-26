@@ -22,6 +22,7 @@
 //! is not the fork's. There is no recursion and no unbounded loop (7 and 65 fixed samples,
 //! the 65 at most 33 times).
 
+use super::end_past_valley::{reach_past_valleys, BlendSize};
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
@@ -524,7 +525,8 @@ fn along_edge_reach(
 /// the largest over the trace's whole length (a variable round's law as it runs past
 /// the edge's ends, 65 samples), in the parameter directions that run across the edge
 /// (not mostly along it, by the edge's UV direction at its middle scaled to 3D). Along
-/// the edge they reach as far as the side edges at its ends ask ([`along_edge_reach`]). A
+/// the edge they reach as far as the side edges at its ends ask ([`along_edge_reach`]), and an
+/// end whose faces meet in a valley under the blend ([`reach_past_valleys`]). A
 /// solver the default reach covers is left as it is. `target` holds the solver's edge
 /// uses; their UV trim curves are made when missing.
 ///
@@ -644,6 +646,31 @@ pub(crate) fn extend_trace_to_its_rails(
         length,
         run_on,
     )?;
+    // Not the fork's: and as far as an end past a valley is cut, at the largest size on the edge
+    let size = match &mut *solver {
+        SolverObject::VariableRadius(vr) => {
+            let law_ivl = vr.fillet_law_interval();
+            BlendSize::Radius(largest_law_radius(vr, &law_ivl, middle)?)
+        }
+        SolverObject::ConstantDistance(cd) => {
+            if let Some([a, b]) = cd.solver.station_setbacks() {
+                BlendSize::Setback(smos_max(a, b))
+            } else if let Some(setback) = cd.solver.station_setback() {
+                BlendSize::Setback(setback)
+            } else if cd.solver.station_size().is_some() {
+                BlendSize::Radius(middle)
+            } else {
+                BlendSize::Chord(cd.distance)
+            }
+        }
+        _ => BlendSize::Radius(middle),
+    };
+    let past_valleys = match reach_past_valleys(k, target, edge_id, size) {
+        Ok(reach) => reach,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => 0.0,
+    };
+    let along_reach = smos_max(along_reach, past_valleys);
 
     // Each base surface's parameter directions that run across or along the edge (by the
     // edge's direction on it in 3D proportions), and whether the default reaches.
