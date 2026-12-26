@@ -105,8 +105,9 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
                 .chain(sketch.wire_point_exprs());
             pending.extend(text_and_points.flat_map(|(_, e)| solidcraft_doc::expr::references(e)));
             for equation in &sketch.equations {
-                pending
-                    .extend(equation.list().into_iter().flat_map(|(_, e)| solidcraft_doc::expr::references(e)).filter(|n| n != equation.variable()));
+                for (what, e) in equation.list() {
+                    pending.extend(solidcraft_doc::expr::references(e).into_iter().filter(|n| !equation.hides(what, n)));
+                }
             }
             texts.extend(sketch.text_word_exprs().into_iter().flat_map(|e| solidcraft_doc::text_params::references(e)));
         }
@@ -179,6 +180,30 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     Ok(())
 }
 
+/// Length expression `e` with the design's `units` (`scale` mm) written into what it reads in them:
+/// a number added to a length, or a result with no unit. `values` are the parameters it reads.
+/// `None` where nothing is to be written, or the unit can't be (`max(w, 1)`).
+pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> Option<String> {
+    use solidcraft_doc::expr;
+    // A radius saved from a bare diameter before #779, `(20) / 2`, opens as that diameter in
+    // the design's units, so it follows them as the bare number did.
+    let halved = e.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(") / 2")).is_some_and(expr::is_bare_number);
+    if halved || expr::is_literal(e) {
+        return None;
+    }
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    // One that doesn't read here is left for the rebuild to report.
+    let value = expr::eval_with(e, &look).ok()?;
+    // A length that adds a bare number (`w + 1`) reads the number in the design's units: it
+    // keeps the old unit by naming it.
+    if !value.unitless() {
+        return expr::with_unit_on_added_numbers(e, units.trim(), scale, &look).filter(|written| written.len() <= 4096);
+    }
+    let written = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e));
+    // As long as an expression may be.
+    (written.len() <= 4096).then_some(written)
+}
+
 /// A length typed as a sum or a parameter with no unit (`w`, `1+1`) is read in its design's
 /// display units. Before such a feature meets other units, write the old `units` into it: its
 /// lengths, the points that place it, and a sketch's typed point and text places. `values` are
@@ -187,25 +212,7 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
 pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> bool {
     use solidcraft_doc::expr::{self, Kind};
     let Some((Kind::Length, scale)) = expr::unit_info(units.trim()) else { return false };
-    let rewritten = |e: &str| -> Option<String> {
-        // A radius saved from a bare diameter before #779, `(20) / 2`, opens as that diameter in
-        // the design's units, so it follows them as the bare number did.
-        let halved = e.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(") / 2")).is_some_and(expr::is_bare_number);
-        if halved || expr::is_literal(e) {
-            return None;
-        }
-        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
-        // One that doesn't read here is left for the rebuild to report.
-        let value = expr::eval_with(e, &look).ok()?;
-        // A length that adds a bare number (`w + 1`) reads the number in the design's units: it
-        // keeps the old unit by naming it.
-        if !value.unitless() {
-            return expr::with_unit_on_added_numbers(e, units.trim(), scale, &look).filter(|written| written.len() <= 4096);
-        }
-        let written = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e));
-        // As long as an expression may be.
-        (written.len() <= 4096).then_some(written)
-    };
+    let rewritten = |e: &str| length_with_unit(e, units, scale, values);
     let mut changed = false;
     for (_, e, input) in kind.inputs_mut() {
         if input == Kind::Length
@@ -234,6 +241,20 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
         }
     }
     changed
+}
+
+/// [`keep_length_units`] for a feature that moves into another design. Its equation curves keep
+/// their size too: each is marked with the unit its plain numbers were typed in
+/// (`EquationCurve::units`), since a formula such as `h + x` cannot have the unit written into it.
+/// Changing a design's own units leaves its curves unmarked: there a plain number follows the
+/// unit (#9333).
+pub(super) fn keep_foreign_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) {
+    keep_length_units(kind, units, values);
+    if let FeatureKind::Sketch { sketch, .. } = kind {
+        for equation in &mut sketch.equations {
+            equation.units.get_or_insert_with(|| units.trim().to_string());
+        }
+    }
 }
 
 /// Rename the parameters (`mapped`, old to new) a sketch's patterns and text words name: their
@@ -337,8 +358,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             added.plate_face_history = feature.plate_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
-            // A pasted cut chooses anew which piece keeps a body's name (#29302).
-            added.name_kept_by = solidcraft_doc::names_pieces_by_size(added).then(Vec::new);
+            // A pasted cut or join chooses anew which piece keeps a body's name (#29302).
+            added.name_kept_by = solidcraft_doc::records_kept_piece(added).then(Vec::new);
             for name in &mut added.param_names {
                 if text_names.contains(name) {
                     *name = model_parameter_name(&mut taken)?;
@@ -364,7 +385,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut feature = original.clone();
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
         if copy.doc.units != s.doc.units {
-            keep_length_units(&mut feature.kind, &copy.doc.units, &source_values);
+            keep_foreign_units(&mut feature.kind, &copy.doc.units, &source_values);
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             let source = |id| transforms.get(&id).copied().unwrap_or(solidcraft_doc::IDENTITY);

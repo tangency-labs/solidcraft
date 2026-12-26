@@ -38,6 +38,13 @@ const KNOB_FCSTD: &[u8] = include_bytes!("fixtures/knob.FCStd");
 /// FreeCAD 26.3).
 const PLATE_FCSTD: &[u8] = include_bytes!("fixtures/plate.FCStd");
 
+/// Two PartDesign bodies that each start from a BaseFeature, a copy of a Part box, saved from
+/// FreeCAD's window: "Bracket" copies the hidden 40 × 20 × 10 mm box "Blank", with a 10 × 10 mm
+/// square padded 25 mm through the base and a 6 mm circle pocketed 4 mm into its top; "Stock"
+/// holds only its BaseFeature, a copy of the shown 10 × 10 × 30 mm box "Bar"
+/// (`fixtures/make_based_fcstd.py`, FreeCAD 1.0.0).
+const BASED_FCSTD: &[u8] = include_bytes!("fixtures/based.FCStd");
+
 /// STEP text, which these importers refuse.
 const STEP_TEXT: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
 
@@ -330,7 +337,7 @@ fn decoding_is_capped() {
     assert_eq!(solidcraft_cadmpeg::DEFAULT_MAX_BYTES, crate::MAX_STEP_BYTES as u64);
 }
 
-/// A raised "Largest file to open" limit is the limit cadmpeg reads with on every route
+/// A raised "File size limits" limit is the limit cadmpeg reads with on every route
 /// ([`cadmpeg_limit`]), which raises every decode cap in proportion (`crates/cadmpeg`'s tests), not
 /// only the input size.
 #[test]
@@ -481,6 +488,30 @@ fn freecad_hole_on_a_face_keeps_the_saved_solid() {
     assert!(history.features.iter().any(|f| f.pointer("/definition/operation/kind").is_some_and(|k| k == "hole")));
 }
 
+/// #37556: a file with two drawing views of its Body ([`crate::bracket_with_drawing_views`]). The
+/// Body comes in as it does without them, with a warning about the drawings.
+#[test]
+fn a_freecad_file_with_a_drawing_of_its_body_opens() {
+    let bytes = crate::bracket_with_drawing_views();
+    let warned = |sf: &crate::StepFeature| sf.warnings.iter().any(|w| w.contains("drawings are not imported"));
+    for reader in READERS {
+        let plain = read(BRACKET_FCSTD, "bracket.FCStd", reader);
+        // Under the same file name: a lone body is named after its file.
+        let drawn = read(&bytes, "bracket.FCStd", reader);
+        assert_eq!((plain.import.bodies.len(), drawn.import.bodies.len()), (1, 1), "{reader:?}");
+        assert_eq!(drawn.import.bodies[0].name, plain.import.bodies[0].name, "{reader:?}");
+        let volume = solidcraft_kernel::measure(&drawn.import.bodies[0].body).unwrap().volume;
+        assert!((volume - (7840.0 - 50.0 * std::f64::consts::PI)).abs() < 0.05, "{reader:?}: volume {volume}");
+        assert_eq!((warned(&plain), warned(&drawn)), (false, true), "{reader:?}: {:?}", drawn.warnings);
+    }
+    // Its history comes over too.
+    let d = native_cad_design(&bytes, "drawn.FCStd").unwrap();
+    assert_eq!(types(&d), ["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "FilletFeature"]);
+    let notes = |d: &NativeDesign| d.warnings.iter().filter(|w| w.contains("drawings are not imported")).count();
+    assert_eq!(notes(&d), 1, "{:?}", d.warnings);
+    assert_eq!(notes(&native_cad_design(BRACKET_FCSTD, "bracket.FCStd").unwrap()), 0);
+}
+
 /// A PartDesign file's solids are its bodies' own shapes: FreeCAD keeps each pad's, pocket's and
 /// tool's shape hidden in the file, and those are not imported (they were before).
 #[test]
@@ -566,7 +597,7 @@ fn detects_freecad_from_contents() {
 /// The history rebuild reads hostile files without a panic.
 #[test]
 fn hostile_freecad_history_never_panics() {
-    for good in [BRACKET_FCSTD, KNOB_FCSTD] {
+    for good in [BRACKET_FCSTD, KNOB_FCSTD, BASED_FCSTD] {
         for i in (0..good.len()).step_by((good.len() / 40).max(1)) {
             let mut b = good.to_vec();
             b[i] ^= 0x5a;
@@ -591,6 +622,136 @@ fn freecad_patterns_and_mirrors_rebuild() {
     let m = measured(&d);
     assert_eq!(m.len(), 1);
     assert!((m[0].volume - 7818.009).abs() < 0.05, "volume {}", m[0].volume);
+}
+
+/// `m` has `volume` (mm³) and the bounding box from `lo` to `hi` (mm).
+fn measures(m: &solidcraft_kernel::BodyMeasure, volume: f64, lo: [f64; 3], hi: [f64; 3]) -> bool {
+    let (a, b) = (m.bbox.min, m.bbox.max);
+    (m.volume - volume).abs() < 0.05 && [a.x, a.y, a.z, b.x, b.y, b.z].iter().zip(lo.iter().chain(&hi)).all(|(got, want)| (got - want).abs() < 1e-6)
+}
+
+/// A body that starts from a BaseFeature: the base comes in as the solid the file stores for it,
+/// an Import feature, and the pad and the pocket after it are rebuilt on that solid. "Bracket"
+/// has the volume FreeCAD built (8000 + 1500 − 36π mm³) where FreeCAD puts it, 30 mm along y.
+/// "Stock", whose BaseFeature is its last feature, is the 3000 mm³ copy of "Bar" at (60, 30, 0),
+/// beside "Bar" itself. The hidden box "Blank", which "Bracket" copies, is left out with a
+/// warning, as the file's solids come in without it.
+#[test]
+fn freecad_features_rebuild_on_a_base_feature() {
+    let d = native_cad_design(BASED_FCSTD, "based.FCStd").unwrap();
+    let names: Vec<&str> = d.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["BaseFeature", "PostSketch", "Pad", "HoleSketch", "Pocket", "BaseFeature001", "Bar"]);
+    assert_eq!(types(&d), ["BaseFeature", "Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "BaseFeature", "BoxFeature"]);
+    assert_eq!(d.doc.features[0].body_names, ["Bracket"], "the base makes the body FreeCAD calls Bracket");
+    assert_eq!(d.doc.features[5].body_names, ["Stock"]);
+    assert!(matches!(&d.doc.features[0].kind, solidcraft_doc::FeatureKind::Import { file, records: Some(_), .. } if file == "based.FCStd"));
+    assert_eq!(d.warnings, ["Blank: hidden in FreeCAD, where a body starts from a copy of it; left out"]);
+    // The base alone is the box the BaseFeature copies, where the body puts it: not the body's
+    // finished shape, which the pad and the pocket would leave as it is.
+    let mut alone = d.doc.clone();
+    for f in alone.features.iter_mut().skip(1) {
+        f.suppressed = true;
+    }
+    let base = design::evaluate(&alone).unwrap();
+    assert_eq!(base.len(), 1);
+    let base = solidcraft_kernel::measure(&base[0]).unwrap();
+    assert!(measures(&base, 8000.0, [0.0, 30.0, 0.0], [40.0, 50.0, 10.0]), "{base:?}");
+    let m = measured(&d);
+    assert_eq!(m.len(), 3, "{m:?}");
+    let bracket = 9500.0 - 36.0 * std::f64::consts::PI;
+    assert!(m.iter().any(|b| measures(b, bracket, [0.0, 30.0, 0.0], [40.0, 50.0, 25.0])), "Bracket: {m:?}");
+    assert!(m.iter().any(|b| measures(b, 3000.0, [60.0, 30.0, 0.0], [70.0, 40.0, 30.0])), "Stock: {m:?}");
+    assert!(m.iter().any(|b| measures(b, 3000.0, [60.0, 0.0, 0.0], [70.0, 10.0, 30.0])), "Bar: {m:?}");
+}
+
+/// A history that cannot be rebuilt says every feature type that stops it, each with its
+/// features, not only the first: here two types that are not rebuilt, and then a pad with no
+/// profile before one of them, which stops the rebuild first.
+#[test]
+fn every_feature_type_that_is_not_rebuilt_is_named() {
+    let feature = |name: &str, kind: &str| {
+        let id = format!("fcstd:design:feature#{name}");
+        serde_json::json!({"id": id, "name": name, "definition": {"operation": {"kind": kind, "value": {}}}})
+    };
+    let bracket = convert::history("bracket.FCStd", BRACKET_FCSTD).unwrap();
+    let mut history = bracket.clone();
+    for (name, kind, tag) in [
+        ("Hole", "hole", "PartDesign::Hole"),
+        ("Shell", "shell", "PartDesign::Thickness"),
+        ("Hole001", "hole", "PartDesign::Hole"),
+        ("Hole002", "hole", "PartDesign::Hole"),
+    ] {
+        history.features.push(feature(name, kind));
+        history.types.insert(format!("fcstd:design:feature#{name}"), tag.to_string());
+    }
+    let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
+    assert_eq!(
+        e,
+        "Hole, Hole001 and Hole002: FreeCAD PartDesign::Hole (hole) is not rebuilt yet; Shell: FreeCAD PartDesign::Thickness (shell) is not rebuilt yet"
+    );
+    history.features.push(feature("Hole003", "hole"));
+    history.types.insert("fcstd:design:feature#Hole003".to_string(), "PartDesign::Hole".to_string());
+    let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
+    assert!(e.starts_with("Hole, Hole001 and 2 more: FreeCAD PartDesign::Hole (hole) is not rebuilt yet; "), "{e}");
+    // A feature of a type that is rebuilt stops it first; the types after it are still named.
+    let mut history = bracket;
+    history.features.extend([feature("Pad001", "extrude"), feature("Hole", "hole"), feature("Pad002", "extrude")]);
+    let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
+    assert_eq!(e, "Pad001: no profile; Hole: FreeCAD feature (hole) is not rebuilt yet");
+    // A feature that is not rebuilt after a base feature that is.
+    let mut history = convert::history("based.FCStd", BASED_FCSTD).unwrap();
+    history.features.push(feature("Hole", "hole"));
+    let e = design::rebuild(&history, "based.FCStd").err().unwrap();
+    assert_eq!(e, "Hole: FreeCAD feature (hole) is not rebuilt yet");
+}
+
+/// A body starts from its base only when the file stores one solid for the base, and the base is
+/// the body's first solid. What else is refused, saying why.
+#[test]
+fn a_base_feature_that_cannot_start_a_body_is_refused_with_why() {
+    let based = convert::history("based.FCStd", BASED_FCSTD).unwrap();
+    let solid = based.stored.after("fcstd:design:feature#BaseFeature").unwrap().unwrap();
+    assert_eq!(design::one_solid("Base", &solid), Ok(()));
+    let mut none = solid.clone();
+    none.bodies.clear();
+    assert_eq!(design::one_solid("Base", &none).unwrap_err(), "Base: its stored shape could not be read");
+    let mut two = solid.clone();
+    two.bodies.extend(solid.bodies.first().cloned());
+    assert_eq!(design::one_solid("Base", &two).unwrap_err(), "Base: a copied shape of 2 bodies is not rebuilt yet");
+    let mut open = solid.clone();
+    open.bodies[0].sheet = true;
+    assert_eq!(design::one_solid("Base", &open).unwrap_err(), "Base: a copied shape that is not a solid is not rebuilt yet");
+
+    let copy = |name: &str| {
+        let id = format!("fcstd:design:feature#{name}");
+        serde_json::json!({"id": id, "name": name, "definition": {"operation": {"kind": "extract", "value": {}}}})
+    };
+    // A second copy in the body, after the base.
+    let mut history = based.clone();
+    history.features.insert(1, copy("Later"));
+    history.bodies.insert("fcstd:design:feature#Later".to_string(), ("Bracket".to_string(), "Body".to_string()));
+    let e = design::rebuild(&history, "based.FCStd").err().unwrap();
+    assert_eq!(e, "Later: a copied shape after its body's first solid is not rebuilt yet");
+    // The hidden object a body copies is left out whatever its type; a shown one of a type that
+    // is not rebuilt stops the rebuild, named.
+    let retyped = |object: &str| {
+        let mut history = based.clone();
+        let id = format!("fcstd:design:feature#{object}");
+        for f in history.features.iter_mut().filter(|f| f["id"] == id.as_str()) {
+            f["definition"]["operation"] = serde_json::json!({"kind": "stored", "value": {}});
+        }
+        history
+    };
+    let d = design::rebuild(&retyped("Blank"), "based.FCStd").unwrap();
+    assert_eq!(d.warnings, ["Blank: hidden in FreeCAD, where a body starts from a copy of it; left out"]);
+    let e = design::rebuild(&retyped("Bar"), "based.FCStd").err().unwrap();
+    assert_eq!(e, "Bar: FreeCAD feature (stored) is not rebuilt yet");
+    // A copy that starts another body, for which the file stores no shape.
+    let mut history = based;
+    history.features.push(copy("Lone"));
+    history.bodies.insert("fcstd:design:feature#Lone".to_string(), ("Other".to_string(), "Other".to_string()));
+    let e = design::rebuild(&history, "based.FCStd").err().unwrap();
+    assert_eq!(e, "Lone: the file stores no shape for it");
 }
 
 /// In a file saved from FreeCAD's window the tip feature's shape is shown, and so is a binder;
@@ -753,14 +914,15 @@ const IGES_CASES: [&str; 7] = [
 ];
 
 /// Each IGES kernel case read by SolidCraft's reader builds what the case expects (its bodies,
-/// faces, area, volume and, where given, box). cadmpeg's IGES decoder (0.7.0) projects none of
-/// these hand-written trimmed surfaces (144): it takes a composite curve's pieces and a trimmed
-/// surface's carrier only when their directory entries mark them physically dependent, and does
-/// not sew trimmed surfaces into a solid, so with the cadmpeg reader the file is refused with a
-/// message naming it, never imported as something else; should cadmpeg read one, it must build
-/// the same bodies.
+/// faces, area, volume and, where given, box). cadmpeg's IGES decoder (0.7.12) reads trimmed
+/// surfaces (144), but these files are written by hand, with numbers that run from one card on to
+/// the next, which IGES does not allow: it leaves each such surface out with a warning naming it.
+/// With the cadmpeg reader a file is therefore refused with a message naming it, read in part
+/// with every missing face named, or read whole as the same bodies; never imported as something
+/// else without saying so.
 #[test]
 fn iges_kernel_cases_with_either_reader() {
+    const UNREAD: &str = "iges/parameter.data-quarantined";
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernel-cases/import");
     for c in IGES_CASES {
         let expected: serde_json::Value = serde_json::from_slice(&std::fs::read(cases.join(c).join("expected.json")).unwrap()).unwrap();
@@ -786,6 +948,12 @@ fn iges_kernel_cases_with_either_reader() {
         }
         match crate::step_import_feature_read(&bytes, &file, crate::StepNames::default(), crate::StepReader::Cadmpeg) {
             Err(e) => assert!(e.to_string().contains(&format!("{c}.igs")), "{c}: the message names the file: {e}"),
+            Ok(theirs) if theirs.warnings.iter().any(|w| w.contains(UNREAD)) => {
+                // Read in part: the faces that came in and the ones named as unread are all of them.
+                let read: usize = built(&theirs.import).iter().map(|b| b.1).sum();
+                let unread = theirs.warnings.iter().filter(|w| w.contains(UNREAD)).count();
+                assert_eq!((read + unread) as u64, expected["faces"].as_u64().unwrap(), "{c}: {:?}", theirs.warnings);
+            }
             Ok(theirs) => assert!(same_bodies(&built(&theirs.import), &built(&sf.import)), "{c}: cadmpeg built different bodies"),
         }
     }

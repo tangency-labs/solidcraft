@@ -1822,6 +1822,92 @@ fn link_of(j: &Joint, q: &[f64]) -> Mat {
     mat_mul(&mat_mul(&motion(j.kind, q), &flip_of(j)), &tail(j, q))
 }
 
+/// One factor of a joint's link (`link_of`): a fixed transform, or a turn about or a move along
+/// one of the frame's axes (0, 1, 2: x, y, z) by one of the joint's values.
+#[derive(Clone, Copy)]
+enum LinkFactor {
+    Fixed(Mat),
+    Turn(usize, usize),
+    Move(usize, usize),
+}
+
+/// The link's factors in order, their product `link_of` (a move along several axes split into
+/// one per axis, which leaves the product as it is).
+fn link_factors(j: &Joint) -> Vec<LinkFactor> {
+    use LinkFactor::{Fixed, Move, Turn};
+    let mut f = match j.kind {
+        JointKind::Rigid => vec![],
+        JointKind::Revolute => vec![Turn(2, 0)],
+        JointKind::Slider => vec![Move(2, 0)],
+        JointKind::Cylindrical => vec![Turn(2, 0), Move(2, 1)],
+        JointKind::PinSlot => vec![Move(0, 1), Turn(2, 0)],
+        JointKind::Planar | JointKind::LineOnPlane => vec![Move(0, 0), Move(1, 1), Turn(2, 2)],
+        JointKind::Ball => vec![Turn(2, 0), Turn(1, 1), Turn(2, 2)],
+        JointKind::Parallel | JointKind::Perpendicular | JointKind::Angle => vec![Move(0, 0), Move(1, 1), Move(2, 2), Turn(2, 3)],
+        JointKind::PointOnPlane => vec![Move(0, 0), Move(1, 1)],
+        JointKind::PointOnLine => vec![Move(2, 0)],
+    };
+    f.push(Fixed(flip_of(j)));
+    f.extend(match j.kind {
+        JointKind::Perpendicular => vec![Fixed(rot_x(std::f64::consts::FRAC_PI_2)), Turn(2, 4)],
+        JointKind::Angle => vec![Fixed(rot_x(j.angle)), Turn(2, 4)],
+        JointKind::LineOnPlane => vec![Fixed(rot_y(std::f64::consts::FRAC_PI_2)), Turn(2, 3)],
+        JointKind::PointOnPlane => vec![Turn(2, 2), Turn(1, 3), Turn(0, 4)],
+        JointKind::PointOnLine => vec![Turn(2, 1), Turn(1, 2), Turn(0, 3)],
+        _ => vec![],
+    });
+    f
+}
+
+/// A factor's transform for the values `q`, and, when it turns or moves by value `i`, its
+/// derivative by that value.
+fn link_factor(f: LinkFactor, q: &[f64], i: usize) -> (Mat, Option<Mat>) {
+    let v = |k: usize| q.get(k).copied().unwrap_or(0.0);
+    match f {
+        LinkFactor::Fixed(m) => (m, None),
+        LinkFactor::Turn(axis, k) => {
+            let a = v(k);
+            let (s, c) = a.det_sin_cos();
+            let o = [0.0; 4];
+            // The turn (as `rot_x`, `rot_y`, `rot_z` build it) and its rate: each cosine's place
+            // taken by minus the sine, each sine's by the cosine, the axis's own row and column 0.
+            let (m, d) = match axis {
+                0 => (rot_x(a), [o, [0.0, -s, c, 0.0], [0.0, -c, -s, 0.0], o]),
+                1 => (rot_y(a), [[-s, 0.0, -c, 0.0], o, [c, 0.0, -s, 0.0], o]),
+                _ => (rot_z(a), [[-s, c, 0.0, 0.0], [-c, -s, 0.0, 0.0], o, o]),
+            };
+            (m, (k == i).then_some(d))
+        }
+        LinkFactor::Move(axis, k) => {
+            let mut m = IDENTITY;
+            let mut d = [[0.0; 4]; 4];
+            if let (Some(t), Some(dt)) = (m[3].get_mut(axis), d[3].get_mut(axis)) {
+                *t = v(k);
+                *dt = 1.0;
+            }
+            (m, (k == i).then_some(d))
+        }
+    }
+}
+
+/// The derivative of the joint's link (`link_of`) by its value `i`, by the product rule over its
+/// factors.
+fn link_slope(j: &Joint, q: &[f64], i: usize) -> Mat {
+    let factors: Vec<(Mat, Option<Mat>)> = link_factors(j).into_iter().map(|f| link_factor(f, q, i)).collect();
+    let mut sum = [[0.0; 4]; 4];
+    for (k, (_, d)) in factors.iter().enumerate() {
+        let Some(d) = d else { continue };
+        let mut term = IDENTITY;
+        for (l, (m, _)) in factors.iter().enumerate() {
+            term = mat_mul(&term, if l == k { d } else { m });
+        }
+        for (s, t) in sum.iter_mut().flatten().zip(term.iter().flatten()) {
+            *s += t;
+        }
+    }
+    sum
+}
+
 /// Bodies of a component in the model (its own frame).
 fn component_bodies<'a>(doc: &Document, st: &'a ModelState, component: u64) -> Vec<&'a crate::ModelBody> {
     st.bodies.iter().filter(|b| doc.model_body_component(b) == component).collect()
@@ -2084,7 +2170,7 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Err(failed);
         }
-        let made = match resolve_snap(doc, st, o, side, params) {
+        let made = match resolve_snap(doc, st, o, side, params, false) {
             Ok(made) => made,
             Err(e) => {
                 #[cfg(test)]
@@ -2101,7 +2187,7 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         }
         return Ok(made);
     }
-    resolve_snap(doc, st, o, side, params)
+    resolve_snap(doc, st, o, side, params, false)
 }
 
 /// What [`ModelState::origin_frames`] keys an origin by: its definition, its component, and each
@@ -2129,11 +2215,28 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     Some(((format!("{:?}", o.snap), comp, bodies), kept))
 }
 
+/// Resolve both directions for Align. A legacy joint may substitute an
+/// arbitrary perpendicular when an explicit secondary direction is parallel.
+/// Bypass that cache so a frame match can reject the same pick. Body features
+/// use the designed placement, assembly picks the current world placement.
+pub fn resolve_for_align(doc: &Document, st: &ModelState, side: &JointOrigin, world: bool) -> Result<Mat> {
+    let part = JointOrigin::new(side.part(), side.snap.clone());
+    let mut m = resolve_snap(doc, st, &part, side, &Params::new(doc), true)?;
+    if !side.inside.is_empty() {
+        m = mat_mul(&inside_transform(doc, side.occurrence, &side.inside, !world)?, &m);
+    }
+    if world && side.occurrence != 0 {
+        m = mat_mul(&occurrence_world(doc, side.occurrence), &m);
+    }
+    Ok(m)
+}
+
 /// [`resolve_origin`] of an origin on one part, from the bodies.
-fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOrigin, params: &Params) -> Result<Mat> {
+fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOrigin, params: &Params, matching: bool) -> Result<Mat> {
+    let strict = |x: &Option<XRef>| o.snap.strict_alignment() || (matching && x.is_some());
     let bad = || {
         DocError::Invalid(
-            if o.snap.strict_alignment() {
+            if matching || o.snap.strict_alignment() {
                 "secondary alignment: the direction is parallel to the primary axis or the frame is degenerate"
             } else {
                 "joint origin: degenerate frame"
@@ -2142,8 +2245,8 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
         )
     };
     match &o.snap {
-        Snap::Frame { origin, z, x } => frame(*origin, *z, *x).ok_or_else(bad),
-        Snap::Point { point, z, x } => frame(*point, z.unwrap_or(Vec3::Z), *x).ok_or_else(bad),
+        Snap::Frame { origin, z, x } => frame_with_x_policy(*origin, *z, *x, matching && x.is_some()).ok_or_else(bad),
+        Snap::Point { point, z, x } => frame_with_x_policy(*point, z.unwrap_or(Vec3::Z), *x, matching && x.is_some()).ok_or_else(bad),
         Snap::FaceCenter { pick, face, x } => {
             // A named planar face gives its own centre and normal; a named round face (e.g. from
             // a design saved before cylindrical `face` picks became `circle_center`) gives its
@@ -2162,18 +2265,13 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                 }
                 None => nearest_plane(doc, st, o, *pick)?,
             };
-            frame_with_x_policy(c, n, face::x_axis(doc, st, comp, x.as_ref(), c)?, o.snap.strict_alignment()).ok_or_else(bad)
+            frame_with_x_policy(c, n, face::x_axis(doc, st, comp, x.as_ref(), c)?, strict(x)).ok_or_else(bad)
         }
         Snap::Edge { .. } => edge::edge_frame(doc, st, component_of(doc, o.occurrence)?, &o.snap),
         Snap::CircleCenter { x, .. } => {
             let r = round_of(doc, st, o)?;
-            frame_with_x_policy(
-                r.centre,
-                r.z,
-                face::x_axis(doc, st, component_of(doc, o.occurrence)?, x.as_ref(), r.centre)?,
-                o.snap.strict_alignment(),
-            )
-            .ok_or_else(bad)
+            frame_with_x_policy(r.centre, r.z, face::x_axis(doc, st, component_of(doc, o.occurrence)?, x.as_ref(), r.centre)?, strict(x))
+                .ok_or_else(bad)
         }
         Snap::Plane { plane, pick, x } => {
             let comp = component_of(doc, o.occurrence)?;
@@ -2204,7 +2302,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                 Some(_) => face::x_axis(doc, st, comp, x.as_ref(), origin)?,
                 None => Some(pl.x),
             };
-            frame_with_x_policy(origin, n, x_axis, o.snap.strict_alignment()).ok_or_else(bad)
+            frame_with_x_policy(origin, n, x_axis, strict(x)).ok_or_else(bad)
         }
         Snap::BetweenFaces { a, b, snap } => {
             let comp = component_of(doc, o.occurrence)?;
@@ -2224,10 +2322,10 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                         return Err(DocError::Invalid("between-faces snap cannot nest another between-faces reference".into()));
                     }
                     let inner_origin = JointOrigin::new(o.occurrence, inner.as_ref().clone());
-                    let inner_frame = resolve_snap(doc, st, &inner_origin, side, params)?;
+                    let inner_frame = resolve_snap(doc, st, &inner_origin, side, params, matching)?;
                     let at = Vec3::new(inner_frame[3][0], inner_frame[3][1], inner_frame[3][2]);
                     let inner_x = Vec3::new(inner_frame[0][0], inner_frame[0][1], inner_frame[0][2]);
-                    (at, Some(inner_x), inner.strict_alignment())
+                    (at, Some(inner_x), matching || inner.strict_alignment())
                 }
                 None => (Vec3::new(a.pick.x.midpoint(b.pick.x), a.pick.y.midpoint(b.pick.y), a.pick.z.midpoint(b.pick.z)), None, false),
             };
@@ -2247,7 +2345,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                 None => line_origin,
             };
             let x_axis = face::x_axis(doc, st, comp, x.as_ref(), origin)?;
-            frame_with_x_policy(origin, z, x_axis, o.snap.strict_alignment()).ok_or_else(bad)
+            frame_with_x_policy(origin, z, x_axis, strict(x)).ok_or_else(bad)
         }
         Snap::SketchPoint { sketch, point, x } => {
             let comp = component_of(doc, o.occurrence)?;
@@ -2266,7 +2364,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                 Some(_) => face::x_axis(doc, st, comp, x.as_ref(), origin)?,
                 None => Some(ss.plane.x),
             };
-            frame_with_x_policy(origin, z, x_axis, o.snap.strict_alignment()).ok_or_else(bad)
+            frame_with_x_policy(origin, z, x_axis, strict(x)).ok_or_else(bad)
         }
     }
 }
@@ -2331,9 +2429,12 @@ fn round_of(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<face::Ro
     if let Some(cyl) = cyl {
         let s = (pick - cyl.axis_point).dot(cyl.axis);
         let (at, dir) = if (s - cyl.start).abs() <= (cyl.end - s).abs() { (cyl.start, -1.0) } else { (cyl.end, 1.0) };
-        return Ok(face::Round { cylinder: cyl, centre: cyl.axis_point + cyl.axis * at, z: cyl.axis * dir });
+        return Ok(face::Round { cylinder: Some(cyl), centre: cyl.axis_point + cyl.axis * at, z: cyl.axis * dir });
     }
     if let Some(r) = face::cone_round_at(doc, st, comp, pick) {
+        return Ok(r);
+    }
+    if let Some(r) = face::torus_round_at(doc, st, comp, pick) {
         return Ok(r);
     }
     Err(DocError::Invalid("joint origin: no cylindrical face there".into()))
@@ -2341,7 +2442,7 @@ fn round_of(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<face::Ro
 
 /// The cylindrical face of a circle-centre snap (component coordinates).
 fn circle_at(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<solidcraft_kernel::CylinderFace> {
-    round_of(doc, st, o).map(|r| r.cylinder)
+    round_of(doc, st, o)?.cylinder.ok_or_else(|| DocError::Invalid("joint origin: a torus face has no single cylinder radius".into()))
 }
 
 /// The radius of the round face a circle-centre origin names, found by that name alone (`None`:
@@ -2351,7 +2452,7 @@ pub fn named_round_radius(doc: &Document, st: &ModelState, o: &JointOrigin) -> O
     let Snap::CircleCenter { pick, face: Some(name), .. } = &o.snap else { return None };
     let comp = component_of(doc, o.part()).ok()?;
     // The end does not change the radius: none is looked for.
-    face::named_round(doc, st, comp, *pick, name, None).ok().flatten().map(|r| r.cylinder.radius)
+    face::named_round(doc, st, comp, *pick, name, None).ok().flatten().and_then(|r| r.cylinder).map(|c| c.radius)
 }
 
 /// Whether a circle-centre origin still takes the end it names: `Some(true)` when a rim of its
@@ -2837,6 +2938,106 @@ impl Placements<'_, '_, '_> {
         }
         Some(())
     }
+
+    /// How each of the values `vars` the mask `sloped` marks moves what a tree joint places: for
+    /// a value of a tree joint, the world rate `D` with d(world)/d(value) = `D` · world for every
+    /// occurrence placed through that joint (a point fixed to one moves at `D` applied to it: the
+    /// joint's axis crossed with the point's offset from it for a turn, the axis for a move).
+    /// `None` for a value of any other joint, and for one not marked.
+    fn rates(&mut self, vars: &[(u64, usize)], sloped: &[bool]) -> Option<Vec<Option<Mat>>> {
+        let tree = self.workspace.tree;
+        let wanted: BTreeSet<u64> = vars.iter().zip(sloped).filter(|(_, s)| **s).map(|((id, _), _)| *id).collect();
+        // The occurrence each of those joints places.
+        let placed_by: BTreeMap<u64, u64> =
+            tree.parent.iter().filter(|(_, (_, joint, _))| wanted.contains(joint)).map(|(occ, (_, joint, _))| (*joint, *occ)).collect();
+        let mut rates = Vec::with_capacity(vars.len());
+        for ((id, i), s) in vars.iter().zip(sloped) {
+            let Some(child) = placed_by.get(id).filter(|_| *s) else {
+                rates.push(None);
+                continue;
+            };
+            let &(from, _, from_a) = tree.parent.get(child)?;
+            let (parent, placed) = (self.world(from)?, self.world(*child)?);
+            let (joint, frames) = (tree.joints.get(id)?, tree.frames.get(id)?);
+            let q = self.values.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            let inverse_b = frames.inverse_b.as_ref()?;
+            // The step's derivative, the step as `JointFrames::through` takes it.
+            let slope = mat_mul(&link_slope(joint, q, *i), inverse_b);
+            let step = if from_a {
+                mat_mul(&mat_mul(&parent, &frames.a), &slope)
+            } else {
+                // d(L⁻¹) = −L⁻¹ · dL · L⁻¹.
+                let back = mat_inverse(&mat_mul(&link_of(joint, q), inverse_b))?;
+                let mut d = mat_mul(&mat_mul(&back, &slope), &back);
+                for v in d.iter_mut().flatten() {
+                    *v = -*v;
+                }
+                mat_mul(&mat_mul(&parent, &d), frames.inverse_a.as_ref()?)
+            };
+            rates.push(Some(mat_mul(&step, &mat_inverse(&placed)?)));
+        }
+        Some(rates)
+    }
+
+    /// The Jacobian of `closure_gaps` over the values `vars`, times `weight`, into the rows from
+    /// `row` on of `jac` (row-major, `vars.len()` columns): the columns `sloped` marks, from the
+    /// joints' motion at these values (`rates`), the others left as they are. A gap is a point
+    /// of the closing joint's B frame where the joint puts it from A less where the tree puts B:
+    /// a value on A's path moves the first, one on B's the second, a closing joint's own value
+    /// only the first through its link.
+    fn closure_slopes(
+        &mut self,
+        closing: &[u64],
+        scale: f64,
+        vars: &[(u64, usize)],
+        sloped: &[bool],
+        rates: &[Option<Mat>],
+        weight: f64,
+        row: usize,
+        jac: &mut [f64],
+    ) -> Option<()> {
+        let n = vars.len();
+        let tree = self.workspace.tree;
+        for (c, id) in closing.iter().enumerate() {
+            let (joint, frames) = (tree.joints.get(id)?, tree.frames.get(id)?);
+            let tb = self.world(joint.b.occurrence)?;
+            let ta = self.world(joint.a.occurrence)?;
+            let want = tree.step(*id, true, &ta, self.values)?;
+            let on = |occ: u64| -> BTreeSet<u64> { tree.path(occ).1.iter().map(|(k, _)| *k).collect() };
+            let (on_a, on_b) = (on(joint.a.occurrence), on(joint.b.occurrence));
+            let q = self.values.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            for (p, point) in [Vec3::ZERO, Vec3::X * scale, Vec3::Y * scale].into_iter().enumerate() {
+                let at = apply_point(&frames.b, point);
+                let (wanted, there) = (apply_point(&want, at), apply_point(&tb, at));
+                for (k, (((var, i), s), rate)) in vars.iter().zip(sloped).zip(rates).enumerate() {
+                    if !*s {
+                        continue;
+                    }
+                    let d = if var == id {
+                        let slope = mat_mul(&mat_mul(&mat_mul(&ta, &frames.a), &link_slope(joint, q, *i)), frames.inverse_b.as_ref()?);
+                        apply_point(&slope, at)
+                    } else if let Some(rate) = rate {
+                        let a = if on_a.contains(var) { apply_point(rate, wanted) } else { Vec3::ZERO };
+                        let b = if on_b.contains(var) { apply_point(rate, there) } else { Vec3::ZERO };
+                        a - b
+                    } else {
+                        Vec3::ZERO
+                    };
+                    for (axis, v) in [d.x, d.y, d.z].into_iter().enumerate() {
+                        *jac.get_mut((row + c * 9 + p * 3 + axis) * n + k)? = v * weight;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// The values among `vars` whose Jacobian columns come from the joints' motion: all but the ones
+/// a motion link reads (they move the values the link sets as well), which are taken by central
+/// differences.
+fn sloped_values(asm: &Assembly, vars: &[(u64, usize)]) -> Vec<bool> {
+    vars.iter().map(|(id, i)| !asm.links.iter().any(|l| l.a == *id && l.ia == *i)).collect()
 }
 
 /// Values the loop solver moves at most in one group of loops, and loop-closing joints it takes
@@ -3269,10 +3470,15 @@ fn loose_gap(scale: f64) -> f64 {
 /// parallel, leave a gap no value of a planar loop takes out (the second one that grows as the
 /// loop turns); the loop still moves, as closed as it comes. `None` when they can't close.
 fn close_within(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol: f64, loose: f64) -> Option<f64> {
-    if least_squares(f, x, bounds, tol) {
+    close_within_by(&mut |y, _| f(y), x, bounds, tol, loose, false)
+}
+
+/// `close_within` on a residual that gives the columns of its Jacobian it can (`sloped`).
+fn close_within_by(f: &mut Sloped, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol: f64, loose: f64, sloped: bool) -> Option<f64> {
+    if least_squares_by(f, x, bounds, tol, sloped) {
         return Some(tol);
     }
-    let left = largest(&f(x)?);
+    let left = largest(&f(x, None)?);
     (left <= loose).then(|| (4.0 * left).clamp(tol, loose.max(tol)))
 }
 
@@ -3926,29 +4132,56 @@ fn close_group_by(
     }
     let mut workspace = PlacementWorkspace::new(tree);
     let mut placing = vals.clone();
+    // The Jacobian's columns taken from the joints' motion: not a ball joint's turn (`balls`),
+    // nor a value a motion link reads.
+    let mut sloped = sloped_values(asm, &vars);
+    for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
+        if let Some(s) = sloped.get_mut(k) {
+            *s = false;
+        }
+    }
+    let slopes = sloped.iter().filter(|s| **s).count();
     // How far each closing joint is from meeting with the held values `t` of the way along:
     // three points of B's joint frame, where the joint wants them against where the tree puts them.
-    let mut gaps = |x: &[f64], t: f64| -> Option<Vec<f64>> {
+    // Asked for the Jacobian too, it spends the work the central differences of those columns
+    // would have spent, so the solve's budget runs out where it did.
+    let mut gaps = |x: &[f64], t: f64, jac: Option<&mut [f64]>| -> Option<Vec<f64>> {
         if !work.spend() {
             return None;
         }
         place(&mut placing, x, t);
         let mut out = Vec::with_capacity(closing.len() * 9);
-        closure_gaps(&mut workspace, closing, &placing, scale, &mut out)?;
+        let mut placed = workspace.at(&placing);
+        placed.closure_gaps(closing, scale, &mut out)?;
+        if let Some(jac) = jac {
+            #[cfg(test)]
+            tests::SLOPED_JACOBIANS.with(|n| n.set(n.get() + 1));
+            if let Some(rates) = placed.rates(&vars, &sloped) {
+                // Columns it can't work out stay NaN, and are taken by differences.
+                if placed.closure_slopes(closing, scale, &vars, &sloped, &rates, 1.0, 0, jac).is_none() {
+                    jac.fill(f64::NAN);
+                }
+            }
+            for _ in 1..2 * slopes {
+                if !work.spend() {
+                    return None;
+                }
+            }
+        }
         out.iter().all(|v| v.is_finite()).then_some(out)
     };
     // Already closed, with no held value moving. (A moving one is followed all the way: a
     // rocker driven a full turn ends where it started, but can't get there.)
-    if moves.is_empty() && gaps(&x0, 1.0).is_some_and(|r| largest(&r) <= tol) {
+    if moves.is_empty() && gaps(&x0, 1.0, None).is_some_and(|r| largest(&r) <= tol) {
         return Some(BTreeMap::new());
     }
     // A loop open at the start closes first. One that comes only to within the conflict check
     // (`close_within`) moves on as closed as it is; with nothing held moving, one that started
     // that close is left as it is.
     let mut x = x0;
-    let start = largest(&gaps(&x, 0.0)?);
+    let start = largest(&gaps(&x, 0.0, None)?);
     let loose = loose_gap(scale);
-    let tol = match close_within(&mut |x| gaps(x, 0.0), &mut x, &free, tol, loose)? {
+    let tol = match close_within_by(&mut |x, jac| gaps(x, 0.0, jac), &mut x, &free, tol, loose, slopes > 0)? {
         t if t > tol && moves.is_empty() && start <= t => return Some(BTreeMap::new()),
         t => t,
     };
@@ -3962,7 +4195,7 @@ fn close_group_by(
         let mut trial = x.clone();
         // Each step as closed as the start, or within the conflict check where the loop's gap
         // grows as it moves (axes a hair out of parallel, #6211).
-        if close_within(&mut |x| gaps(x, t1), &mut trial, &free, tol, loose).is_some() {
+        if close_within_by(&mut |x, jac| gaps(x, t1, jac), &mut trial, &free, tol, loose, slopes > 0).is_some() {
             // A step that moved some loop value too far (through a link and a limit, or close to
             // a dead point) is taken again in halves.
             let next = effective(&trial, t1);
@@ -3977,7 +4210,7 @@ fn close_group_by(
             dt *= 0.5;
         }
     }
-    if largest(&gaps(&x, 1.0)?) > tol.max(loose) {
+    if largest(&gaps(&x, 1.0, None)?) > tol.max(loose) {
         return None;
     }
     // The values that changed from what is stored.
@@ -3995,33 +4228,73 @@ fn largest(r: &[f64]) -> f64 {
     r.iter().fold(0.0f64, |m, v| m.max(v.abs()))
 }
 
-/// Levenberg–Marquardt: move `x` (kept within `bounds`) until every value of `f` is within
-/// `tol` of zero. False when it can't get there.
 /// The Jacobian of `f` (`m` values) at `x` by central differences, row-major.
 fn jacobian(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &[f64], m: usize) -> Option<Vec<f64>> {
-    const H: f64 = 1e-6;
-    let n = x.len();
-    let mut jac = vec![0.0; m * n];
-    for k in 0..n {
-        let (mut xp, mut xm) = (x.to_vec(), x.to_vec());
-        if let (Some(p), Some(q)) = (xp.get_mut(k), xm.get_mut(k)) {
-            *p += H;
-            *q -= H;
-        }
-        let (rp, rm) = (f(&xp)?, f(&xm)?);
-        for (i, (a, b)) in rp.iter().zip(&rm).enumerate().take(m) {
-            if let Some(slot) = jac.get_mut(i * n + k) {
-                *slot = (a - b) / (2.0 * H);
-            }
-        }
+    let mut jac = vec![0.0; m * x.len()];
+    for k in 0..x.len() {
+        difference_column(f, x, m, k, &mut jac)?;
     }
     Some(jac)
 }
 
+/// Column `k` of the Jacobian of `f` (`m` values) at `x` by central differences, into `jac`
+/// (row-major, `x.len()` columns).
+fn difference_column(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &[f64], m: usize, k: usize, jac: &mut [f64]) -> Option<()> {
+    const H: f64 = 1e-6;
+    let n = x.len();
+    let (mut xp, mut xm) = (x.to_vec(), x.to_vec());
+    if let (Some(p), Some(q)) = (xp.get_mut(k), xm.get_mut(k)) {
+        *p += H;
+        *q -= H;
+    }
+    let (rp, rm) = (f(&xp)?, f(&xm)?);
+    for (i, (a, b)) in rp.iter().zip(&rm).enumerate().take(m) {
+        if let Some(slot) = jac.get_mut(i * n + k) {
+            *slot = (a - b) / (2.0 * H);
+        }
+    }
+    Some(())
+}
+
+/// A residual of the loop solves that can give its Jacobian: `f(x, None)` is its values at `x`;
+/// `f(x, Some(jac))` its values too, with the Jacobian's columns it works out from the joints'
+/// motion written into `jac` (row-major, every entry NaN until written).
+type Sloped<'a> = dyn FnMut(&[f64], Option<&mut [f64]>) -> Option<Vec<f64>> + 'a;
+
+/// The Jacobian of `f` (`m` values) at `x`: the columns `f` works out itself when `sloped`, the
+/// rest (every column otherwise) by central differences, as `jacobian` takes them.
+fn sloped_jacobian(f: &mut Sloped, x: &[f64], m: usize, sloped: bool) -> Option<Vec<f64>> {
+    let n = x.len();
+    if !sloped {
+        return jacobian(&mut |y| f(y, None), x, m);
+    }
+    let mut jac = vec![f64::NAN; m * n];
+    f(x, Some(&mut jac))?;
+    for k in 0..n {
+        if (0..m).all(|i| jac.get(i * n + k).is_some_and(|v| v.is_finite())) {
+            continue;
+        }
+        for i in 0..m {
+            if let Some(slot) = jac.get_mut(i * n + k) {
+                *slot = 0.0;
+            }
+        }
+        difference_column(&mut |y| f(y, None), x, m, k, &mut jac)?;
+    }
+    Some(jac)
+}
+
+/// Levenberg–Marquardt: move `x` (kept within `bounds`) until every value of `f` is within
+/// `tol` of zero. False when it can't get there.
 fn least_squares(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol: f64) -> bool {
+    least_squares_by(&mut |y, _| f(y), x, bounds, tol, false)
+}
+
+/// `least_squares` on a residual that gives the columns of its Jacobian it can (`sloped`).
+fn least_squares_by(f: &mut Sloped, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol: f64, sloped: bool) -> bool {
     let n = x.len();
     let norm = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
-    let Some(mut r) = f(x) else { return false };
+    let Some(mut r) = f(x, None) else { return false };
     if n == 0 {
         return largest(&r) <= tol;
     }
@@ -4030,9 +4303,10 @@ fn least_squares(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &mut Vec<f64>
         if largest(&r) <= tol {
             return true;
         }
-        // The Jacobian by central differences, then the normal equations JᵀJ δ = −Jᵀr.
+        // The Jacobian (from the joints' motion where `f` gives it, by central differences
+        // otherwise), then the normal equations JᵀJ δ = −Jᵀr.
         let m = r.len();
-        let Some(jac) = jacobian(f, x, m) else { return false };
+        let Some(jac) = sloped_jacobian(f, x, m, sloped) else { return false };
         let mut jtj = linalg::Mat::zeros(n, n);
         let mut g = vec![0.0; n];
         for (i, ri) in r.iter().enumerate() {
@@ -4059,7 +4333,7 @@ fn least_squares(f: &mut dyn FnMut(&[f64]) -> Option<Vec<f64>>, x: &mut Vec<f64>
             }
             if let Some(d) = bounded_step(&damped, &g, x, bounds) {
                 let next: Vec<f64> = x.iter().zip(&d).zip(bounds).map(|((v, dv), (lo, hi))| (v + dv).max(*lo).min(*hi)).collect();
-                if let Some(rn) = f(&next)
+                if let Some(rn) = f(&next, None)
                     && norm(&rn) < norm(&r)
                 {
                     stalled = if norm(&rn) > STALLED * norm(&r) { stalled + 1 } else { 0 };
@@ -4842,7 +5116,12 @@ fn build<'a>(
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
-            if !(keep_first && nth == 0) {
+            // A flexible subassembly joined to nothing but its own parts stays where the design
+            // has it, so its joints move those parts as they do in the subassembly's own design:
+            // it is not afloat, whichever joint comes first (#36275). Its parts are the solver's
+            // copies: the subassembly's is the group's one occurrence the design has.
+            let on_its_own = group.len() > 1 && worlds.has(hold) && group.iter().filter(|occ| worlds.has(**occ)).count() == 1;
+            if !(on_its_own || keep_first && nth == 0) {
                 afloat.insert(hold);
             }
         }
@@ -5240,8 +5519,8 @@ pub use reach::ball_values_from_rotation_vector;
 #[path = "joints_face.rs"]
 mod face;
 pub use face::{
-    between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_edge_axis_at,
-    round_end_at, round_ends_at, round_face_end_near,
+    between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_off_surface_torus, face_is_round, face_name_at, face_names_holding,
+    named_face_spot, pin_end, round_edge_axis_at, round_end_at, round_ends_at, round_face_end_near, single_rim_end, torus_flat_rim_centre,
 };
 #[path = "joints_relations.rs"]
 mod relations;
@@ -5726,15 +6005,21 @@ mod tests {
             b.mesh_cell().upgrade().unwrap().set(Arc::new(mesh)).unwrap();
             for (z, expected, axis) in [(4.0, Vec3::new(20.0, 20.0, 0.0), -Vec3::Z), (7.0, Vec3::new(20.0, 20.0, 8.0), Vec3::Z)] {
                 let pick = Vec3::new(23.0, 20.0, z);
-                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY, pieces: Vec::new() };
+                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false };
                 let end = nf.round(pick).unwrap();
                 assert_eq!(end.centre, expected, "chord {chord}, pick {z}");
                 assert_eq!(end.z, axis);
                 // Named-face lookup projects onto display triangles. Even if that
                 // projection shifts axially, the saved pick must choose the end.
                 for shift in [-0.01, 0.01] {
-                    let projected =
-                        face::NamedFace { body: nf.body, face: nf.face, point: pick + Vec3::Z * shift, offset: nf.offset, pieces: Vec::new() };
+                    let projected = face::NamedFace {
+                        body: nf.body,
+                        face: nf.face,
+                        point: pick + Vec3::Z * shift,
+                        offset: nf.offset,
+                        pieces: Vec::new(),
+                        whole_of_piece: false,
+                    };
                     let end = projected.round(pick).unwrap();
                     assert_eq!(end.centre, expected, "chord {chord}, pick {z}, shift {shift}");
                     assert_eq!(end.z, axis);
@@ -5776,9 +6061,38 @@ mod tests {
         assert!(direction.dist(Vec3::new(-5.0, -4.0, 0.0)) < 1e-8);
     }
 
+    /// A hole that opens into a cross bore has a circle at its top only: its origin still names
+    /// the face and that end, so it follows the plate (#34468).
+    #[test]
+    fn round_origin_names_the_circular_end_of_a_hole_into_a_cross_bore() {
+        let cut = |a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body| {
+            solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
+        };
+        let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 6.0)).unwrap();
+        let cross = solidcraft_kernel::cylinder(Vec3::new(30.0, -1.0, 3.0), Vec3::Y, 1.55, 22.0).unwrap();
+        let drill = solidcraft_kernel::cylinder(Vec3::new(30.0, 10.0, 3.0), Vec3::Z, 1.25, 4.0).unwrap();
+        let shape = cut(&cut(&plate, &cross), &drill);
+        let wall = (0..shape.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 1.25).abs() < 1e-9))
+            .unwrap();
+        assert!(solidcraft_kernel::cylinder_between_rims(&shape, wall).is_none());
+        let mut st = ModelState::default();
+        st.bodies.push(crate::ModelBody::new("Plate".into(), shape, 1));
+        let names = crate::naming::face_names(&st.bodies[0]);
+        let doc = Document::default();
+        let pick = Vec3::new(31.25, 10.0, 5.8);
+        let Some(Snap::CircleCenter { face: Some(face), end: Some(end), .. }) = face::single_rim_end(&doc, &st, 0, pick, &names[wall]) else {
+            panic!("the circular end is named");
+        };
+        let round = face::named_round(&doc, &st, 0, pick, &face, Some(&end)).unwrap().unwrap();
+        assert!(round.centre.dist(Vec3::new(30.0, 10.0, 6.0)) < 1e-8);
+        assert!(round.z.dist(Vec3::Z) < 1e-8);
+    }
+
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PLACEMENT_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static SLOPED_JACOBIANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// A joint belongs to the deepest placement both its sides are inside (#10878): one between
@@ -5934,6 +6248,192 @@ mod tests {
             assert_eq!(closure_gaps(&mut workspace, &[u64::MAX], &values, 37.0, &mut actual), None);
             assert_eq!(actual, expected, "an unresolved joint does not insert a zero residual");
         }
+    }
+
+    const EVERY_KIND: [JointKind; 13] = [
+        JointKind::Rigid,
+        JointKind::Revolute,
+        JointKind::Slider,
+        JointKind::Cylindrical,
+        JointKind::PinSlot,
+        JointKind::Planar,
+        JointKind::Ball,
+        JointKind::Parallel,
+        JointKind::Perpendicular,
+        JointKind::Angle,
+        JointKind::PointOnPlane,
+        JointKind::PointOnLine,
+        JointKind::LineOnPlane,
+    ];
+
+    /// Values for a joint of `kind` away from any special pose (a ball's pitch off 0).
+    fn some_values(kind: JointKind, id: u64) -> Vec<f64> {
+        (0..kind.dofs().len())
+            .map(|i| if kind.is_angle(i) { 0.4 + 0.3 * i as f64 - 0.07 * id as f64 } else { 2.5 - 1.5 * i as f64 + 0.6 * id as f64 })
+            .collect()
+    }
+
+    /// The Jacobian worked out from the joints' motion equals the central-difference one (`n`
+    /// columns): each entry within a millionth of its size, give or take the differences'
+    /// rounding (a billionth of the largest value of `f` or of the Jacobian, or 1e-9).
+    pub(super) fn assert_jacobians_agree(sloped: &[f64], differences: &[f64], f: &[f64], what: &str) {
+        assert_eq!(sloped.len(), differences.len(), "{what}");
+        let noise = 1e-9 * f.iter().chain(differences).fold(1.0f64, |m, v| m.max(v.abs()));
+        for (k, (a, d)) in sloped.iter().zip(differences).enumerate() {
+            assert!((a - d).abs() <= 1e-6 * a.abs().max(d.abs()) + noise, "{what}: entry {k}: {a} from the motion, {d} by differences");
+        }
+    }
+
+    /// A link's slope by each of its values is the derivative of the link, for every kind,
+    /// flipped or not, and its factors multiply up to the link itself.
+    #[test]
+    fn link_slopes_are_the_derivatives_of_the_link_for_every_kind() {
+        let mut joint = chain(1, 0.0).joints.remove(0);
+        joint.offset = 2.7;
+        joint.angle = -0.41;
+        let h = 1e-6;
+        for kind in EVERY_KIND {
+            joint.kind = kind;
+            for flip in [false, true] {
+                joint.flip = flip;
+                for id in [1, 4] {
+                    let q = some_values(kind, id);
+                    let factors = link_factors(&joint).into_iter().fold(IDENTITY, |m, f| mat_mul(&m, &link_factor(f, &q, usize::MAX).0));
+                    let (t, r) = mismatch(&factors, &link_of(&joint, &q));
+                    assert!(t < 1e-12 && r < 1e-12, "{kind:?}: the factors are the link");
+                    for i in 0..q.len() {
+                        let at = |dv: f64| {
+                            let mut q = q.clone();
+                            q[i] += dv;
+                            link_of(&joint, &q)
+                        };
+                        let (up, down) = (at(h), at(-h));
+                        let differences: Vec<f64> = up.iter().flatten().zip(down.iter().flatten()).map(|(a, b)| (a - b) / (2.0 * h)).collect();
+                        let slope: Vec<f64> = link_slope(&joint, &q, i).iter().flatten().copied().collect();
+                        assert_jacobians_agree(&slope, &differences, &[], &format!("{kind:?}, flip {flip}, value {i}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Jacobian of a loop's gaps over `vars` at `x`, from the joints' motion (`sloped_jacobian`)
+    /// and by central differences (`jacobian`), on the test tree with joint 6 closing a loop
+    /// from occurrence 3 to occurrence 4.
+    fn loop_jacobians(asm: &Assembly, vars: &[(u64, usize)], x: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let tree = placement_tree(asm);
+        let base = joint_values(asm);
+        let sloped = sloped_values(asm, vars);
+        let mut workspace = PlacementWorkspace::new(&tree);
+        let mut f = |x: &[f64], jac: Option<&mut [f64]>| -> Option<Vec<f64>> {
+            let mut vals = base.clone();
+            for ((id, i), v) in vars.iter().zip(x) {
+                *vals.get_mut(id)?.get_mut(*i)? = *v;
+            }
+            apply_links(asm, &mut vals);
+            let mut out = Vec::new();
+            let mut placed = workspace.at(&vals);
+            placed.closure_gaps(&[6], 37.0, &mut out)?;
+            if let Some(jac) = jac {
+                let rates = placed.rates(vars, &sloped)?;
+                placed.closure_slopes(&[6], 37.0, vars, &sloped, &rates, 1.0, 0, jac)?;
+            }
+            Some(out)
+        };
+        let from_motion = sloped_jacobian(&mut f, x, 9, true).unwrap();
+        let by_differences = jacobian(&mut |y| f(y, None), x, 9).unwrap();
+        (from_motion, by_differences, f(x, None).unwrap())
+    }
+
+    /// A linkage with joints `kinds` (1 to 6), joint 6 closing a spatial loop from occurrence 3
+    /// (placed through joints 1, 2 reversed, and 3) to occurrence 4 (through 1 and 4); joint 5
+    /// places a part off the loop. No motion links.
+    fn spatial_loop(kinds: [JointKind; 6]) -> (Assembly, Vec<(u64, usize)>, Vec<f64>) {
+        let mut asm = chain(6, 0.0);
+        asm.links.clear();
+        for (j, kind) in asm.joints.iter_mut().zip(kinds) {
+            j.kind = kind;
+            j.values = some_values(kind, j.id);
+            j.limits = vec![None; kind.dofs().len()];
+            j.offset = 0.3 * j.id as f64;
+            j.angle = 0.2 - 0.05 * j.id as f64;
+            j.flip = j.id % 2 == 0;
+        }
+        asm.joints[5].a.occurrence = 3;
+        asm.joints[5].b.occurrence = 4;
+        let vars: Vec<(u64, usize)> = asm.joints.iter().flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))).collect();
+        let x = vars.iter().map(|(id, i)| asm.joints[*id as usize - 1].values[*i]).collect();
+        (asm, vars, x)
+    }
+
+    /// The loop's Jacobian from the joints' motion equals the central-difference one for every
+    /// kind of joint around a spatial loop, with a joint placed from its B side, one on both
+    /// sides' paths and one off the loop; and for a loop that mixes kinds, sliders among them.
+    #[test]
+    fn a_loops_jacobian_from_the_joints_motion_matches_central_differences() {
+        for kind in EVERY_KIND.into_iter().filter(|k| *k != JointKind::Rigid) {
+            let (asm, vars, x) = spatial_loop([kind; 6]);
+            let (from_motion, by_differences, gaps) = loop_jacobians(&asm, &vars, &x);
+            assert!(from_motion.iter().any(|v| v.abs() > 1e-3), "{kind:?}: the loop moves");
+            assert_jacobians_agree(&from_motion, &by_differences, &gaps, &format!("{kind:?}"));
+        }
+        use JointKind::{Ball, Cylindrical, Planar, PointOnLine, Revolute, Rigid, Slider};
+        for kinds in [
+            [Revolute, Slider, Revolute, Slider, Revolute, Slider],
+            [Slider, Revolute, Rigid, Cylindrical, Ball, Planar],
+            [Ball, Rigid, Slider, Revolute, Revolute, PointOnLine],
+        ] {
+            let (asm, vars, x) = spatial_loop(kinds);
+            let (from_motion, by_differences, gaps) = loop_jacobians(&asm, &vars, &x);
+            assert_jacobians_agree(&from_motion, &by_differences, &gaps, &format!("{kinds:?}"));
+        }
+    }
+
+    /// A value a motion link reads moves the values the link sets as well: its column is taken
+    /// by central differences, exactly as `jacobian` takes it, and the other columns still
+    /// match.
+    #[test]
+    fn a_value_a_motion_link_reads_takes_its_column_by_differences() {
+        let (mut asm, _, _) = spatial_loop([JointKind::Revolute; 6]);
+        asm.links.push(MotionLink {
+            a: 1,
+            ia: 0,
+            b: 2,
+            ib: 0,
+            ratio: 2.0,
+            offset: 0.1,
+            coupling: None,
+            lift: Vec::new(),
+            carried_cam: false,
+            offset_expr: None,
+        });
+        let vars = vec![(1, 0), (3, 0), (4, 0), (6, 0)];
+        assert_eq!(sloped_values(&asm, &vars), vec![false, true, true, true]);
+        let x: Vec<f64> = vars.iter().map(|(id, i)| asm.joints[*id as usize - 1].values[*i]).collect();
+        let (from_motion, by_differences, gaps) = loop_jacobians(&asm, &vars, &x);
+        assert_jacobians_agree(&from_motion, &by_differences, &gaps, "linked");
+        for row in 0..9 {
+            assert_eq!(from_motion[row * 4], by_differences[row * 4], "row {row}: the linked column is the differences' own");
+        }
+    }
+
+    /// A loop solve takes its Jacobian from the joints' motion, and still closes the loop.
+    #[test]
+    fn a_loop_solve_takes_its_jacobian_from_the_joints_motion() {
+        use JointKind::{Parallel, PointOnPlane, Revolute};
+        let (asm, _, _) = spatial_loop([Revolute, Parallel, Parallel, Parallel, Revolute, PointOnPlane]);
+        let tree = placement_tree(&asm);
+        let mut vals = joint_values(&asm);
+        let mut gaps = Vec::new();
+        closure_gaps(&mut PlacementWorkspace::new(&tree), &[6], &vals, 37.0, &mut gaps).unwrap();
+        assert!(largest(&gaps) > 1.0, "the loop starts open: {gaps:?}");
+        SLOPED_JACOBIANS.with(|n| n.set(0));
+        let (moved, stuck, _) = close_loops(&tree, &[6], &asm, &Held::new(), &mut vals);
+        assert!(stuck.is_empty() && !moved.is_empty(), "the loop moves: {moved:?}");
+        assert!(SLOPED_JACOBIANS.with(|n| n.get()) > 0, "its Jacobian came from the joints' motion");
+        gaps.clear();
+        closure_gaps(&mut PlacementWorkspace::new(&tree), &[6], &vals, 37.0, &mut gaps).unwrap();
+        assert!(largest(&gaps) < 1e-6, "closed: {gaps:?}");
     }
 
     /// The parameter values kept between expressions give what evaluating each expression on

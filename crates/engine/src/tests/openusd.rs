@@ -659,6 +659,289 @@ fn physics_writes_gears_and_racks_as_couplings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A leg as a simulator needs it: a grounded base, a hinge K1 with limits, K2 turning with it the
+/// same way (internal gears of equal radii, a rolling joint's second half), T1 turning against it
+/// (external gears, a pantograph) and T2 following T1 the same way (a chain of links).
+fn coupled_leg(s: &mut Session) {
+    let part = |s: &mut Session, name: &str, x: f64| {
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "component.create", json!({"name": name, "grounded": false}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    };
+    for (name, x) in [("Base", 0.0), ("K1", 20.0), ("K2", 40.0), ("T1", 60.0), ("T2", 80.0)] {
+        part(s, name, x);
+    }
+    run(s, "component.activate", json!({"component": "root"}));
+    let base = s.doc.occurrence_of(s.doc.find_component("Base").unwrap()).unwrap().id;
+    run(s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let hinge = |s: &mut Session, name: &str, a: &str, b: &str, x: f64, limits: Value| {
+        let at = |o: &str| json!({"occurrence": o, "point": [x, 5.0, 5.0], "z": [0.0, 1.0, 0.0]});
+        run(s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": name, "limits": limits}));
+    };
+    hinge(s, "J_K1", "Base", "K1", 15.0, json!([[-30.0, 60.0]]));
+    hinge(s, "J_K2", "K1", "K2", 35.0, Value::Null);
+    hinge(s, "J_T1", "Base", "T1", 55.0, Value::Null);
+    hinge(s, "J_T2", "T1", "T2", 75.0, Value::Null);
+    run(s, "joint.gear", json!({"a": "J_K1", "b": "J_K2", "ra": 5, "rb": 5, "internal": true}));
+    run(s, "joint.gear", json!({"a": "J_K1", "b": "J_T1", "ra": 5, "rb": 5}));
+    run(s, "joint.gear", json!({"a": "J_T1", "b": "J_T2", "ra": 5, "rb": 5, "internal": true}));
+}
+
+/// The block of the prim `def <kind> "<name>"` in `text`: its head and its braces, balanced, so
+/// no sibling's lines are read as its own.
+fn prim_block<'t>(text: &'t str, kind: &str, name: &str) -> &'t str {
+    let head = format!("def {kind} \"{name}\"");
+    let at = text.find(&head).unwrap_or_else(|| panic!("no {head}:\n{text}"));
+    let rest = &text[at..];
+    let open = rest.find('{').unwrap_or_else(|| panic!("{head} has no body:\n{text}"));
+    let mut depth = 0usize;
+    for (i, c) in rest[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[..open + i + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("{head}'s braces do not close:\n{text}")
+}
+
+/// With `couplings: mimic`, each motion link is a mimic constraint on its follower joint, inside
+/// the articulation, not a PhysX gear joint beside it: the follower's value is ratio × the leader's,
+/// so PhysX's `gearing` is −ratio. Its signs are the MJCF export's (`polycoef`'s linear term is
+/// the ratio). A chain is composed down to its first driver: T2 follows K1 through T1, turning
+/// against it. Each follower without limits gets its leader's range through the coupling, widened
+/// by `follower_margin`. Same-sense gears are kept, with no warning. Each mimic is also Newton's
+/// (`NewtonMimicAPI`: coef1 is the ratio, the leader its relationship), with MuJoCo's stiff
+/// equality parameters.
+#[test]
+fn physics_writes_motion_links_as_mimics_with_follower_limits() {
+    let dir = temp_dir("mimic");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    let path = dir.join("leg.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "mimic", "follower_margin": 2}));
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(!warnings.iter().any(|w| w.contains("motion link") || w.contains("PhysX")), "{warnings:?}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("GearJoint"), "{text}");
+    assert_eq!(text.matches("PhysxMimicJointAPI:rotZ").count(), 3, "{text}");
+    let mjcf = solidcraft_io::mjcf(&s.doc, &s.doc.painted(&s.model.state()), "leg").unwrap().xml;
+    for (follower, leader, ratio) in [("J_K2", "J_K1", 1.0), ("J_T1", "J_K1", -1.0), ("J_T2", "J_K1", -1.0)] {
+        let joint = prim_block(&text, "PhysicsRevoluteJoint", follower);
+        let gearing = value_after(joint, 0, "float physxMimicJoint:rotZ:gearing = ");
+        assert!((gearing[0] + ratio).abs() < 1e-6, "{follower}: {joint}");
+        let reference = joint.lines().find(|l| l.contains("rel physxMimicJoint:rotZ:referenceJoint")).unwrap_or_else(|| panic!("{joint}"));
+        assert!(reference.contains(&format!("/{leader}>")), "{reference}");
+        assert!(joint.contains("uniform token physxMimicJoint:rotZ:referenceJointAxis = \"rotZ\""), "{joint}");
+        assert!(joint.contains("\"NewtonMimicAPI\"") && joint.contains("\"MjcEqualityJointAPI\""), "{follower}: {joint}");
+        let coef1 = value_after(joint, 0, "float newton:mimicCoef1 = ");
+        assert!((coef1[0] - ratio).abs() < 1e-6, "{follower}: {joint}");
+        assert!(value_after(joint, 0, "float newton:mimicCoef0 = ")[0].abs() < 1e-9, "{follower}: {joint}");
+        let newton_leader = joint.lines().find(|l| l.contains("rel newton:mimicJoint")).unwrap_or_else(|| panic!("{joint}"));
+        assert!(newton_leader.contains(&format!("/{leader}>")), "{newton_leader}");
+        assert!(joint.contains("uniform double[] mjc:solref = [0.005, 1]"), "{follower}: {joint}");
+        assert!(joint.contains("uniform double[] mjc:solimp = [0.9999, 0.9999, 0.001, 0.5, 2]"), "{follower}: {joint}");
+        // The leader's −30..60 through the ratio, 2° wider each way.
+        let (lo, hi) = if ratio > 0.0 { (-32.0, 62.0) } else { (-62.0, 32.0) };
+        let (lower, upper) = (value_after(joint, 0, "float physics:lowerLimit = "), value_after(joint, 0, "float physics:upperLimit = "));
+        assert!((lower[0] - lo).abs() < 1e-4 && (upper[0] - hi).abs() < 1e-4, "{follower}: {lower:?} {upper:?}");
+        // MJCF's equality for the direct links: the same sign.
+        if follower != "J_T2" {
+            let line = mjcf.lines().find(|l| l.contains(&format!("joint1=\"{follower}\""))).unwrap_or_else(|| panic!("{mjcf}"));
+            let coef: Vec<f64> =
+                line.split("polycoef=\"").nth(1).unwrap().split('"').next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
+            assert_eq!(coef[1].signum(), ratio, "{line}");
+        }
+    }
+    // By default, PhysX gear joints as before.
+    let joints = dir.join("joints.usda");
+    run(&mut s, "file.export", json!({"path": joints.to_string_lossy(), "physics": true}));
+    let text = std::fs::read_to_string(&joints).unwrap();
+    assert_eq!(text.matches("def PhysxPhysicsGearJoint").count(), 3, "{text}");
+    assert!(!text.contains("PhysxMimicJointAPI"), "{text}");
+}
+
+/// PhysX applies a mimic only between two joints of one articulation: a gear between hinges of
+/// two separately grounded assemblies is written as a PhysX gear joint beside them instead, with
+/// a warning, while the links inside one articulation stay mimics.
+#[test]
+fn a_link_between_two_articulations_is_a_gear_joint() {
+    let dir = temp_dir("mimic-apart");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    for (name, x) in [("Base2", 0.0), ("P2", 20.0)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 40.0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = s.doc.occurrence_of(s.doc.find_component("Base2").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": [15.0, 45.0, 5.0], "z": [0.0, 1.0, 0.0]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Base2"), "b": at("P2"), "flip": true, "name": "J_P2"}));
+    run(&mut s, "joint.gear", json!({"a": "J_K1", "b": "J_P2", "ra": 5, "rb": 5}));
+    let path = dir.join("apart.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "mimic"}));
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(warnings.iter().any(|w| w.contains("`J_P2`") && w.contains("not in one articulation")), "{warnings:?}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("def PhysxPhysicsGearJoint").count(), 1, "{text}");
+    assert!(!prim_block(&text, "PhysicsRevoluteJoint", "J_P2").contains("PhysxMimicJointAPI"), "{text}");
+    assert_eq!(text.matches("PhysxMimicJointAPI:rotZ\"").count(), 3, "{text}");
+}
+
+/// A slider follows a revolute driver, and a revolute joint a slider driver, through racks: each
+/// mimic is PhysX's `rotZ` instance with a `rotZ` reference axis (the only tokens PhysX takes,
+/// whatever the joint), its gearing the rack's millimetres per radian or radians per millimetre.
+#[test]
+fn slider_mimics_use_physx_rot_tokens() {
+    let dir = temp_dir("mimic-slider");
+    let mut s = Session::default();
+    let part = |s: &mut Session, name: &str, x: f64| {
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "component.create", json!({"name": name, "grounded": false}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    };
+    for (name, x) in [("Base", 0.0), ("Pinion", 20.0), ("Rack", 40.0), ("Rail", 60.0), ("Wheel", 80.0)] {
+        part(&mut s, name, x);
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = s.doc.occurrence_of(s.doc.find_component("Base").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let pin = |s: &mut Session, kind: &str, name: &str, b: &str, x: f64, z: [f64; 3], limits: Value| {
+        let at = |o: &str| json!({"occurrence": o, "point": [x, 5.0, 5.0], "z": z});
+        run(s, "joint.create", json!({"type": kind, "a": at("Base"), "b": at(b), "flip": true, "name": name, "limits": limits}));
+    };
+    pin(&mut s, "revolute", "Turn", "Pinion", 25.0, [0.0, 1.0, 0.0], json!([[-30.0, 30.0]]));
+    pin(&mut s, "slider", "Slide", "Rack", 45.0, [1.0, 0.0, 0.0], Value::Null);
+    pin(&mut s, "slider", "Push", "Rail", 65.0, [1.0, 0.0, 0.0], json!([[-5.0, 5.0]]));
+    pin(&mut s, "revolute", "Spin", "Wheel", 85.0, [0.0, 1.0, 0.0], Value::Null);
+    run(&mut s, "joint.rack_pinion", json!({"a": "Turn", "b": "Slide", "radius": 10}));
+    run(&mut s, "joint.rack_pinion", json!({"a": "Push", "b": "Spin", "radius": 10}));
+    let path = dir.join("racks.usda");
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "mimic"}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    for (follower, kind) in [("Slide", "PhysicsPrismaticJoint"), ("Spin", "PhysicsRevoluteJoint")] {
+        let joint = prim_block(&text, kind, follower);
+        assert!(joint.contains("\"PhysxMimicJointAPI:rotZ\""), "{joint}");
+        assert!(joint.contains("uniform token physxMimicJoint:rotZ:referenceJointAxis = \"rotZ\""), "{joint}");
+        assert!(!joint.contains("trans"), "{joint}");
+        assert!(joint.contains("physxMimicJoint:rotZ:gearing"), "{joint}");
+    }
+    assert!(!text.contains("GearJoint") && !text.contains("RackAndPinionJoint"), "{text}");
+}
+
+/// A screw between a revolute joint and a slider whose turning driver has no limits gets no mimic:
+/// it is written as PhysX's rack and pinion of the same travel per turn, with a warning, rather
+/// than left out.
+#[test]
+fn a_screw_with_an_unlimited_driver_is_a_rack_and_pinion_joint() {
+    let dir = temp_dir("mimic-screw");
+    let mut s = Session::default();
+    for (name, x) in [("Base", 0.0), ("Spindle", 20.0), ("Nut", 40.0)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = s.doc.occurrence_of(s.doc.find_component("Base").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let pin = |s: &mut Session, kind: &str, name: &str, b: &str, x: f64| {
+        let at = |o: &str| json!({"occurrence": o, "point": [x, 5.0, 5.0], "z": [1.0, 0.0, 0.0]});
+        run(s, "joint.create", json!({"type": kind, "a": at("Base"), "b": at(b), "flip": true, "name": name}));
+    };
+    pin(&mut s, "revolute", "Turn", "Spindle", 25.0);
+    pin(&mut s, "slider", "Feed", "Nut", 45.0);
+    run(&mut s, "joint.screw", json!({"a": "Turn", "b": "Feed", "pitch": 2}));
+    let path = dir.join("screw.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "mimic"}));
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(warnings.iter().any(|w| w.contains("`Feed`") && w.contains("has no limits")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("def PhysxPhysicsRackAndPinionJoint").count(), 1, "{text}");
+    assert!(!text.contains("PhysxMimicJointAPI"), "{text}");
+    // 2 mm a turn is 2/(2π) mm per radian: the rack's ratio is the pinion's radians per mm, which
+    // the stage writes in degrees per metre.
+    let rack = text.find("def PhysxPhysicsRackAndPinionJoint").unwrap();
+    let want = std::f64::consts::TAU / 2.0 * 1000.0 * 180.0 / std::f64::consts::PI;
+    assert!((value_after(&text, rack, "float physics:ratio = ")[0].abs() - want).abs() < 1e-3 * want, "{text}");
+}
+
+/// A chain of links stops at its farthest written driver: with K1 suppressed, T2 follows T1 (the
+/// link between them) rather than being left free. A driver with no limits gets no mimic, which
+/// PhysX would not apply: its link is a PhysX gear joint, with a warning naming it.
+#[test]
+fn mimics_stop_at_a_written_driver_and_need_a_limited_one() {
+    let dir = temp_dir("mimic-chain");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    run(&mut s, "joint.limits", json!({"joint": "J_T1", "index": 0, "min": -40, "max": 40}));
+    run(&mut s, "joint.edit", json!({"joint": "J_K1", "suppressed": true}));
+    let path = dir.join("chain.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "mimic"}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let t2 = prim_block(&text, "PhysicsRevoluteJoint", "J_T2");
+    let reference = t2.lines().find(|l| l.contains("rel physxMimicJoint:rotZ:referenceJoint")).unwrap_or_else(|| panic!("{t2}"));
+    assert!(reference.contains("/J_T1>"), "{reference}");
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(!warnings.iter().any(|w| w.contains("`J_T2`")), "{warnings:?}");
+    // With K1 back but unlimited, K2 and T1 follow an unlimited driver: gear joints, with warnings.
+    run(&mut s, "joint.edit", json!({"joint": "J_K1", "suppressed": false}));
+    run(&mut s, "joint.limits", json!({"joint": "J_K1", "index": 0}));
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "mimic"}));
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    for follower in ["J_K2", "J_T1", "J_T2"] {
+        assert!(warnings.iter().any(|w| w.contains(&format!("`{follower}`")) && w.contains("has no limits")), "{follower}: {warnings:?}");
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("PhysxMimicJointAPI"), "{text}");
+    assert_eq!(text.matches("def PhysxPhysicsGearJoint").count(), 3, "{text}");
+}
+
+/// A robot for a simulator: `floating_base` leaves the grounded base free (no fixed joint to the
+/// world) and keeps the articulation rooted there; `physics_scene: false` leaves the scene out;
+/// `name` names the root prim and `link_names: component` names each part placed once after its
+/// component. The joints keep their names.
+#[test]
+fn physics_for_a_simulator_floats_names_and_leaves_the_scene_out() {
+    let dir = temp_dir("float");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    let path = dir.join("leg.usda");
+    let options = json!({"path": path.to_string_lossy(), "physics": true, "purpose": "distribution", "physics_scene": false, "floating_base": true, "name": "bird", "link_names": "component"});
+    run(&mut s, "file.export", options);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("PhysicsFixedJoint"), "{text}");
+    assert!(!text.contains("PhysicsScene"), "{text}");
+    assert!(text.contains("def Xform \"bird\""), "{text}");
+    for part in ["Base", "K1", "K2", "T1", "T2"] {
+        assert!(text.contains(&format!("\"{part}\"")) && !text.contains(&format!("\"{part}_1\"")), "{part}:\n{text}");
+    }
+    assert!(text.contains("def PhysicsRevoluteJoint \"J_K1\""), "{text}");
+    let base = text.find("\"Base\"").unwrap();
+    assert!(text[base..base + text[base..].find('{').unwrap()].contains("PhysicsArticulationRootAPI"), "{text}");
+    assert_eq!(text.matches("PhysicsArticulationRootAPI").count(), 1, "{text}");
+    // A scene is written unless asked not to, for either purpose.
+    for (options, scene) in [(json!({"purpose": "interchange"}), true), (json!({"purpose": "distribution"}), true)] {
+        let mut p = json!({"path": path.to_string_lossy(), "physics": true});
+        p.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        run(&mut s, "file.export", p);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().contains("def PhysicsScene"), scene);
+    }
+    // The physics options need `physics`, and OpenUSD.
+    let e = s.execute("file.export", &json!({"path": path.to_string_lossy(), "floating_base": true})).unwrap_err().to_string();
+    assert!(e.contains("physics: true"), "{e}");
+    let stl = dir.join("leg.stl");
+    let e = s.execute("file.export", &json!({"path": stl.to_string_lossy(), "couplings": "mimic"})).unwrap_err().to_string();
+    assert!(e.contains("for OpenUSD"), "{e}");
+}
+
 /// A gear coupling joins the two gears, the parts its hinges turn, whichever side of each hinge
 /// the grounded base is on: here B of one hinge and A of the other.
 #[test]
@@ -898,6 +1181,180 @@ fn a_distribution_export_is_meshes_with_pictures() {
     assert!(refused.unwrap_err().to_string().contains("`purpose` is for OpenUSD"));
     let refused = s.execute("file.export", &json!({"path": dir.join("y.usda").to_string_lossy(), "purpose": "print"}));
     assert!(refused.unwrap_err().to_string().contains("`purpose` must be interchange or distribution"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every local file header of the ZIP archive `bytes` in order, read from the bytes themselves: its
+/// name, its compression method and where its data starts. The sizes stand in the headers, as a
+/// `.usdz` package's do.
+fn zip_headers(bytes: &[u8]) -> Vec<(String, u16, usize)> {
+    let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    let mut headers = Vec::new();
+    let mut at = 0;
+    while bytes[at..].starts_with(b"PK\x03\x04") {
+        let size = u32::from_le_bytes(bytes[at + 18..at + 22].try_into().unwrap()) as usize;
+        let (name, extra) = (usize::from(u16_at(at + 26)), usize::from(u16_at(at + 28)));
+        let data = at + 30 + name + extra;
+        headers.push((String::from_utf8(bytes[at + 30..at + 30 + name].to_vec()).unwrap(), u16_at(at + 8), data));
+        at = data + size;
+    }
+    headers
+}
+
+/// The corners of the box around mesh `name` of the text layer `text` as the stage has them, in
+/// its units: its points turned by the one transform written above it (USD's matrices act on row
+/// vectors).
+fn stage_box(text: &str, name: &str) -> [[f64; 3]; 2] {
+    let numbers = |s: &str| -> Vec<f64> { s.split(['(', ')', ',', '[', ']']).filter_map(|v| v.trim().parse().ok()).collect() };
+    assert_eq!(text.matches("xformOp:transform = ").count(), 1, "one transform:\n{text}");
+    let turn = value_after(text, 0, "matrix4d xformOp:transform = ");
+    assert_eq!(turn.len(), 16, "{turn:?}");
+    let mesh = &text[text.find(&format!("def Mesh \"{name}\"")).unwrap_or_else(|| panic!("no {name} mesh:\n{text}"))..];
+    let points = mesh.split("point3f[] points = [").nth(1).unwrap().split(']').next().unwrap();
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in numbers(points).chunks(3) {
+        for k in 0..3 {
+            let v = p[0] * turn[k] + p[1] * turn[4 + k] + p[2] * turn[8 + k] + turn[12 + k];
+            lo[k] = lo[k].min(v);
+            hi[k] = hi[k].max(v);
+        }
+    }
+    [lo, hi]
+}
+
+/// `purpose: distribution` writes the `.usdz` a phone's viewer opens at true size (#33370): a ZIP
+/// archive of uncompressed members, each one's data at a multiple of 64 bytes and the root layer
+/// first; a stage in metres with Y up and a default prim; each body one mesh with normals and its
+/// look's material. A 100 mm cube is 0.1 on each side. The 100 × 60 × 30 mm plate beside it, at
+/// x = 200, y = 0 and z = 10 mm, tells the axes apart: the design's Z (10 to 40 mm) is the stage's
+/// Y, and its Y (0 to 60 mm) the stage's -Z.
+#[test]
+fn a_distribution_package_is_true_size_with_y_up() {
+    let dir = temp_dir("viewer");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 100, "body_name": "Cube"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "corner": [200, 0, 10], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Plate"], "color": "#ff0000"}));
+    let path = dir.join("part.usdz");
+    let out = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "purpose": "distribution"}));
+    assert!(out.get("warnings").is_none_or(|w| w.as_array().is_some_and(Vec::is_empty)), "{out}");
+
+    let bytes = std::fs::read(&path).unwrap();
+    let headers = zip_headers(&bytes);
+    assert_eq!(headers.len(), usdz_members(&bytes).len(), "every member has a header: {headers:?}");
+    assert!(headers[0].0.ends_with(".usda"), "the root layer is first: {headers:?}");
+    for (name, method, data) in &headers {
+        assert_eq!((*method, data % 64), (0, 0), "{name} is stored, its data at a multiple of 64 bytes: {headers:?}");
+    }
+
+    let text = String::from_utf8(usdz_members(&bytes)[&headers[0].0].clone()).unwrap();
+    let head = text.split("def ").next().unwrap();
+    assert!(head.contains("metersPerUnit = 1\n") && head.contains("upAxis = \"Y\"") && head.contains("defaultPrim = \""), "{text}");
+    assert_eq!((text.matches("def Mesh").count(), text.matches("normal3f[] normals").count()), (2, 2), "{text}");
+    assert!(!text.contains("BrepArray"), "{text}");
+    assert_eq!(text.matches("rel material:binding = ").count(), 2, "the red plate's and the cube's default:\n{text}");
+    for (name, want) in [("Cube", [[0.0, 0.0, -0.1], [0.1, 0.1, 0.0]]), ("Plate", [[0.2, 0.01, -0.06], [0.3, 0.04, 0.0]])] {
+        let got = stage_box(&text, name);
+        for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+            assert!((g - w).abs() < 1e-7, "{name}: {got:?} is not {want:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The inputs of the preview surface bound to the mesh of body `name` of the text layer `text`: its
+/// diffuse colour, metallic and roughness (`None` when the file does not state one). `None` when the
+/// mesh has no material bound. The mesh is named after the body, or is in a prim that is, beside
+/// the body's exact shape.
+fn bound_surface(text: &str, name: &str) -> Option<[Option<Vec<f64>>; 3]> {
+    let own = text.find(&format!("def Mesh \"{name}\""));
+    let beside = || text.find(&format!("def Xform \"{name}\"")).and_then(|at| Some(at + text[at..].find("def Mesh ")?));
+    let at = own.or_else(beside).unwrap_or_else(|| panic!("no {name} mesh:\n{text}"));
+    let mesh = &text[at..];
+    let mesh = &mesh[..mesh[1..].find("def ").map_or(mesh.len(), |end| end + 1)];
+    let path = mesh.split("rel material:binding = <").nth(1)?.split('>').next().unwrap();
+    let material = format!("def Material \"{}\"", path.rsplit('/').next().unwrap());
+    let body = text.split(&material).nth(1).unwrap_or_else(|| panic!("no {material}:\n{text}"));
+    let body = body.split("def Material").next().unwrap();
+    assert!(body.contains("info:id = \"UsdPreviewSurface\""), "{body}");
+    Some(
+        ["color3f inputs:diffuseColor = ", "float inputs:metallic = ", "float inputs:roughness = "]
+            .map(|line| body.contains(line).then(|| value_after(body, 0, line))),
+    )
+}
+
+/// A distribution export gives a body with no colour a material of the app's default body colour
+/// (sRGB 176, 186, 198), not a metal and half rough, so a phone's viewer does not show it in a look
+/// of its own (#33370). A body with a colour keeps it, and an interchange export adds no material.
+/// The file's values are linear: ((c / 255 + 0.055) / 1.055)^2.4 is 0.43415, 0.49102 and 0.56471.
+#[test]
+fn a_distribution_export_gives_an_uncoloured_body_the_default_grey() {
+    let dir = temp_dir("viewer-grey");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plain"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "Red"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Red"], "color": "#ff0000"}));
+    let mut export = |name: &str, purpose: Value| {
+        let path = dir.join(name);
+        let mut p = purpose;
+        p["path"] = json!(path.to_string_lossy());
+        run(&mut s, "file.export", p);
+        std::fs::read_to_string(&path).unwrap()
+    };
+    let viewer = export("viewer.usda", json!({"purpose": "distribution"}));
+    let [colour, metallic, roughness] = bound_surface(&viewer, "Plain").unwrap_or_else(|| panic!("no material on the plain box:\n{viewer}"));
+    let colour = colour.unwrap();
+    assert_eq!(colour.len(), 3, "{colour:?}");
+    for (got, want) in colour.iter().zip([0.434_15, 0.491_02, 0.564_71]) {
+        assert!((got - want).abs() < 1e-4, "{colour:?}");
+    }
+    assert_eq!((metallic, roughness), (Some(vec![0.0]), Some(vec![0.5])), "{viewer}");
+    let red = bound_surface(&viewer, "Red").unwrap_or_else(|| panic!("no material on the red box:\n{viewer}"));
+    assert_eq!(red[0], Some(vec![1.0, 0.0, 0.0]), "{viewer}");
+
+    for (name, purpose) in [("plain.usda", json!({})), ("interchange.usda", json!({"purpose": "interchange"}))] {
+        let cad = export(name, purpose);
+        assert_eq!(bound_surface(&cad, "Plain"), None, "{name}:\n{cad}");
+        assert_eq!(bound_surface(&cad, "Red").unwrap()[0], Some(vec![1.0, 0.0, 0.0]), "{name}:\n{cad}");
+        assert_eq!(cad.matches("def Material").count(), 1, "{name}: the red one only:\n{cad}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A distribution export of an assembly, or of chosen bodies, has Y up in each encoding and reads
+/// back, turned to stand Z up, where the design places its bodies. An interchange export keeps Z
+/// up, and so does one with physics, whose world is the design's.
+#[test]
+fn a_distribution_export_reads_back_in_place_and_physics_keeps_z_up() {
+    let dir = temp_dir("viewer-back");
+    let mut s = bracket();
+    let up = |text: &str| text.split("upAxis = \"").nth(1).and_then(|t| t.chars().next());
+    for file in ["y.usda", "y.usdc", "y.usdz"] {
+        let path = dir.join(file).to_string_lossy().to_string();
+        run(&mut s, "file.export", json!({"path": path, "purpose": "distribution"}));
+        let mut back = Session::default();
+        let r = run(&mut back, "file.insert_mesh", json!({"path": path}));
+        assert!(r["stand_up"].as_u64().is_some(), "{file}: the stage says Y is up: {r}");
+        assert_eq!(shown_boxes(&back), bracket_boxes(), "{file}");
+    }
+    let path = dir.join("chosen.usda").to_string_lossy().to_string();
+    run(&mut s, "file.export", json!({"path": path, "purpose": "distribution", "bodies": ["Loose"]}));
+    assert_eq!(up(&std::fs::read_to_string(&path).unwrap()), Some('Y'));
+    let mut back = Session::default();
+    run(&mut back, "file.insert_mesh", json!({"path": path}));
+    assert_eq!(shown_boxes(&back), vec![mm([-30.0, 0.0, 0.0, -20.0, 10.0, 10.0])]);
+
+    let first = s.doc.occurrences.iter().find(|o| o.name.starts_with("Bracket")).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": first, "grounded": true}));
+    for (name, options) in [("z.usda", json!({})), ("physics.usda", json!({"purpose": "distribution", "physics": true}))] {
+        let path = dir.join(name);
+        let mut p = options;
+        p["path"] = json!(path.to_string_lossy());
+        run(&mut s, "file.export", p);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(up(&text), Some('Z'), "{name}:\n{text}");
+        assert_eq!(text.contains("def PhysicsFixedJoint"), name == "physics.usda", "{name}:\n{text}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

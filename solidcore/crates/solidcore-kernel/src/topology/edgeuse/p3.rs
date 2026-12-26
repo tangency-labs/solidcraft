@@ -695,11 +695,15 @@ fn surface_local_point_solve(
 /// `None` for any failing status, soft [`SolidError::InvalidInput`] and
 /// [`SolidError::NotFound`] included (`DropCurve`, `DropAndTrimCurve` and
 /// `CreateByJoining` report their bad arguments as statuses);
-/// errors with no fallback (including a drop's work limit) propagate.
+/// [`SolidError::Unported`] propagates.
 fn status<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(
+            e @ (SolidError::Unported { .. }
+            | SolidError::Cancelled { .. }
+            | SolidError::OutOfFuel { .. }),
+        ) => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -984,6 +988,7 @@ fn uv_drop_key(
     d.f64(fit_tol);
     d.f64(accept);
     d.bool(want_deviation);
+    d.bool(k.contact_readings().poles().reading() == crate::kernel::PoleReading::ByDerivatives);
     surface.eval_content(&mut d)?;
     match face_zone_tol {
         Some(tol) => {
@@ -1420,6 +1425,8 @@ fn create_uv_trim_curve_fitted(
         }
         // whether the first `DropCurve` made one curve, the drop the memo keeps
         let mut one_first_drop = false;
+        // (a drop that read a point beside a pole is not kept: a hit would not count it)
+        let beside_poles = k.contact_readings().poles().beside();
 
         // (not upstream: the fit tolerance, [`fit_tolerance`], for the edge tolerance)
         let mut zone_tol = fit_tol;
@@ -1705,6 +1712,7 @@ fn create_uv_trim_curve_fitted(
                 // trim was proved at the tolerance its key names (the edge's, not raised since)
                 if let Some(key) = memo_key
                     .filter(|_| ii == 0 && one_first_drop && !attached && accept == memo_accept)
+                    .filter(|_| k.contact_readings().poles().beside() == beside_poles)
                 {
                     k.caches
                         .uv_drop_memo
@@ -2608,8 +2616,8 @@ pub struct UvTrimCurveFetch {
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; [`SolidError::InvalidInput`] where
-/// upstream dereferences null. Errors that rule out a fallback (including
-/// a drop's work limit) propagate. Other failures are in [`UvTrimCurveFetch::status`].
+/// upstream dereferences null; [`SolidError::Unported`] from `CreateUVTrimCurve`. Other
+/// failures are in [`UvTrimCurveFetch::status`].
 pub fn get_or_create_uv_trim_curve(
     k: &Kernel,
     b: &mut Brep,
@@ -2640,9 +2648,11 @@ pub fn get_or_create_uv_trim_curve(
     // CreateUVTrimCurve err return value
     let created = match create_uv_trim_curve(k, b, eu, want_deviation, None) {
         Ok(c) => c,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(
-            e @ (SolidError::InvalidInput { .. }
+            e @ (SolidError::Unported { .. }
+            | SolidError::Cancelled { .. }
+            | SolidError::OutOfFuel { .. }
+            | SolidError::InvalidInput { .. }
             | SolidError::PortInvariant { .. }
             | SolidError::NotFound { .. }),
         ) => return Err(e),
@@ -2938,6 +2948,50 @@ fn refit_raising_trim(
     })
 }
 
+/// Not upstream: the knots an edge's curve may have before the proof of a new trim's distance from
+/// it ([`trim_raise_distance`]) is held to a budget of pieces.
+const LONG_EDGE_KNOTS: usize = 4_096;
+
+/// Not upstream: the knots an edge may have before its trims are sampled, not proved, where a
+/// file's import sews a part that [`has_very_long_edges`]. The import cuts a long edge where
+/// others end on it, so its pieces are shorter than [`LONG_EDGE_KNOTS`], and there are many.
+const SEWN_EDGE_KNOTS: usize = 256;
+
+/// Not upstream: the knots the edges longer than [`SEWN_EDGE_KNOTS`] may have between them before
+/// a part [`has_very_long_edges`].
+const SEWN_PART_KNOTS: usize = 16_384;
+
+/// Not upstream: how many knots edge `e`'s curve has, 0 for one that is no B-spline.
+fn edge_knots(b: &Brep, e: EdgeId) -> Result<usize> {
+    let Some(CurveKind::BSpline(rail)) = b.edge(e)?.curve.as_ref().map(Curve::kind) else {
+        return Ok(0);
+    };
+    Ok(rail.gw_nurb().map_or(0, |net| net.knots().len()))
+}
+
+/// Not upstream (tangency-labs/solidcraft#37409): whether `b` has an edge of more than 4,096 knots,
+/// or edges of more than 256 with more than 16,384 between them: proving how far each of their
+/// trims lies from them, each time a sewing asks, takes most of the time a file takes to open.
+///
+/// # Errors
+///
+/// A dangling edge id.
+pub fn has_very_long_edges(b: &Brep) -> Result<bool> {
+    let knots: Vec<usize> = b
+        .edge_list()
+        .iter()
+        .map(|&e| edge_knots(b, e))
+        .collect::<Result<_>>()?;
+    Ok(are_very_long(&knots))
+}
+
+/// Not upstream: [`has_very_long_edges`] of edges with these many knots.
+fn are_very_long(knots: &[usize]) -> bool {
+    let long = knots.iter().filter(|&&n| n > SEWN_EDGE_KNOTS);
+    knots.iter().any(|&n| n > LONG_EDGE_KNOTS)
+        || long.fold(0_usize, |sum, &n| sum.saturating_add(n)) > SEWN_PART_KNOTS
+}
+
 /// Not upstream (#18162, #18009): the distance `SetUVTrimCurve` raises an edge's tolerance to
 /// cover (to twice it) for the new trim `trim` of `eu`, given upstream's distance `upstream`
 /// (the drop's reported error, or what the caller passes): the trim's proved distance from
@@ -3007,10 +3061,17 @@ pub fn trim_raise_distance(
     if !raises || !k.caches.prove_lazy_trim_raise {
         return Ok(upstream);
     }
-    // "Certify geometry" off: the trim's distance is sampled, not proved
-    // ([`sampled_trim_raise_distance`]); proved as with the setting on where it is not sampled.
-    if k.uncertified() {
-        if let Some(distance) = sampled_trim_raise_distance(k, b, eu, e, trim, upstream)? {
+    let knots = edge_knots(b, e)?;
+    let long = knots > LONG_EDGE_KNOTS;
+    // "Certify geometry" off, or a long edge a file's import sews
+    // ([`Kernel::with_long_trims_sampled`]): the trim's distance is sampled, not proved
+    // ([`sampled_trim_raise_distance`]). Where it is not sampled, it is proved as with the
+    // setting on, but for the import, which takes upstream's raise there as it does everywhere
+    // else. Neither is a bound: the sewn body's check measures the edge's gaps at samples too.
+    let sewn_import = knots > SEWN_EDGE_KNOTS && k.caches.sample_long_trim_raise;
+    if sewn_import || k.uncertified() {
+        let sampled = sampled_trim_raise_distance(k, b, eu, e, trim, upstream)?;
+        if let Some(distance) = sampled.or_else(|| sewn_import.then_some(upstream)) {
             return Ok(distance);
         }
     }
@@ -3034,11 +3095,10 @@ pub fn trim_raise_distance(
     // lower the bound below: without one, each piece along the whole trim is cut until its
     // second-order term is a thousandth of the fit tolerance, about a second a trim for a
     // fillet bead's foot. A gap the pieces run out on while still possibly within `enough` is
-    // then not enclosed, so `upstream`. Elsewhere the bound is as before, to the last digit.)
-    let budget = k
-        .caches
-        .close_trim_proofs_at_largest_gap
-        .get()
+    // then not enclosed, so `upstream`. An edge of more than [`LONG_EDGE_KNOTS`] has that budget
+    // too: it is cut at each of its knots to begin with, and a thread's edge of 8,192 arcs took
+    // minutes a trim. Elsewhere the bound is as before, to the last digit.)
+    let budget = (long || k.caches.close_trim_proofs_at_largest_gap.get())
         .then_some(crate::query::curve_surface_gap::MAX_PIECES);
     let bound_at = |enough| match trim.kind() {
         CurveKind::Line(line) => line_trim_bound(k, b, eu, line, fit, [enough, over]),
@@ -3122,6 +3182,8 @@ fn sampled_trim_raise_distance(
         Ok(lowered_covers_rounding(b, e, need, zone)?
             && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| 2.0 * gap <= zone))
     };
+    // (but for rounding)
+    let doubles = seen < upstream && upstream >= tol * (1.0 - 1e-9);
     let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
     let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
     let distance = if seen > upstream {
@@ -3137,6 +3199,16 @@ fn sampled_trim_raise_distance(
         seen
     } else if seen < upstream && covers(tol.max(need))? {
         seen
+    } else if let Some(zone) = rounded_up_zone(b, e, need, tol)?.filter(|_| doubles) {
+        // (the tolerance an import gives an edge off its face is twice its gap, the same as
+        // `2 s` but for rounding: upstream's raise would double it, #38238. A smaller raise is
+        // taken, as for a stitched blend's edges: left narrower, they were raised by the sewn
+        // body's next import, past the tolerance the body has to cover them, #39099)
+        if covers(zone)? {
+            0.5 * zone
+        } else {
+            upstream
+        }
     } else {
         upstream
     };
@@ -3555,20 +3627,45 @@ fn single_screw_wall_for_fit(k: &Kernel, b: &Brep, e: EdgeId, eu: EdgeuseId) -> 
 ///
 /// [`SolidError::NotFound`] for a dangling id.
 fn lowered_covers_rounding(b: &Brep, e: EdgeId, bound: f64, lowered: f64) -> Result<bool> {
+    Ok(with_curve_rounding(b, e, bound)?.is_some_and(|need| need <= lowered))
+}
+
+/// Not upstream (#38238): `need` with the edge curve's evaluation rounding added
+/// ([`with_curve_rounding`]), for an edge whose tolerance `tol` is `need` already but for
+/// rounding. `None` for any other edge.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn rounded_up_zone(b: &Brep, e: EdgeId, need: f64, tol: f64) -> Result<Option<f64>> {
+    const SAME: f64 = 1e-9;
+    if (tol - need).abs() > SAME * need {
+        return Ok(None);
+    }
+    Ok(with_curve_rounding(b, e, need)?.filter(|zone| *zone <= need * (1.0 + SAME)))
+}
+
+/// `bound` plus the evaluation rounding of `e`'s curve, rounded up; `None` without a curve or
+/// a bound of it, or where the sum is not finite.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn with_curve_rounding(b: &Brep, e: EdgeId, bound: f64) -> Result<Option<f64>> {
     let rec = b.edge(e)?;
     let Some(curve) = rec.curve.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Some(e0), Some(e1)) = (
         curve.point_error_bound(rec.interval.min()),
         curve.point_error_bound(rec.interval.max()),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     // (each of the sum's two roundings and the product's is at most one `EPSILON` relative:
     // `4 EPSILON` covers them, rounding the total up)
     let need = (bound + e0.max(e1) * 3.0_f64.sqrt()) * (1.0 + 4.0 * f64::EPSILON);
-    Ok(need.is_finite() && need <= lowered)
+    Ok(need.is_finite().then_some(need))
 }
 
 /// Not upstream (#19910): the UV trims of a B-rep's edges as they were before a rigid move
@@ -6679,16 +6776,6 @@ mod tests {
     use crate::math::det;
     use crate::topology::Edgeuse;
 
-    #[test]
-    fn exhausting_a_drop_cannot_select_a_different_trim() {
-        let spent = SolidError::NotConverged {
-            operation: crate::error::OP_DROP_SHORT_SPANS,
-            iterations: 8001,
-        };
-        assert!(status::<()>(Err(spent)).unwrap_err().is_drop_work_limit());
-        assert_eq!(status::<()>(Err(null("bad drop input"))).unwrap(), None);
-    }
-
     fn lone() -> (Brep, EdgeuseId) {
         let mut b = Brep::new();
         let eu = b.add_edgeuse_record(Edgeuse::default()).unwrap();
@@ -6916,6 +7003,38 @@ mod tests {
             }
         });
         assert!(k.caches.prove_lazy_trim_raise);
+    }
+
+    /// One edge past 4,096 knots makes a part's edges very long, and so do the ones past 256 with
+    /// more than 16,384 between them. Edges of 256 or fewer never do, however many.
+    #[test]
+    fn a_part_has_very_long_edges_by_one_or_by_all_together() {
+        use super::are_very_long;
+        assert!(!are_very_long(&[]));
+        assert!(are_very_long(&[8, 4_097]));
+        assert!(!are_very_long(&[4_096; 4]));
+        assert!(are_very_long(&[4_096; 5]));
+        assert!(!are_very_long(&[257; 63]));
+        assert!(are_very_long(&[257; 64]));
+        assert!(!are_very_long(&[256; 1_000]));
+    }
+
+    /// While a file's import sews its faces, only long edges are raised by a sampled
+    /// distance: a sphere's edges are raised as the proof raises them, and the mode ends with
+    /// the call.
+    #[test]
+    fn sampling_long_trims_leaves_the_raise_of_other_edges_proved() {
+        let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
+        assert!(!edges.is_empty());
+        assert!(!has_very_long_edges(&b).unwrap());
+        for (e, eu, trim) in &edges {
+            assert!(edge_knots(&b, *e).unwrap() <= SEWN_EDGE_KNOTS);
+            let proved = trim_raise_distance(&k, &mut b, *eu, trim, 1.0).unwrap();
+            let sewn =
+                k.with_long_trims_sampled(|k| trim_raise_distance(k, &mut b, *eu, trim, 1.0));
+            assert_eq!(sewn.unwrap(), proved);
+        }
+        assert!(!k.caches.sample_long_trim_raise);
     }
 
     /// #18166: a lowering must cover the evaluation's rounding where the edge lies. gen1157's
