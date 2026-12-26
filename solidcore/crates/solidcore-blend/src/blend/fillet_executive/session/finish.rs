@@ -49,6 +49,7 @@ use crate::blend::fillet_executive::p3::{
     StitchSettings,
 };
 use crate::blend::fillet_geom::p1::FilletErrorType;
+use crate::blend::law_corners::corners_after_the_trim;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior, TagData};
@@ -1540,7 +1541,9 @@ impl FilletSession<'_> {
                 // (not the fork's, tangency-labs/solidcraft#29652) an overflow's creases may
                 // cross its radius law's corners, so the exact round is built there first: the
                 // joined surface is off it there, and a corner the trim cut could not be built
-                let result = if session.executive.cliff_overflow {
+                // (after it on the second try of a refused blend, `with_corners_after_the_trim`)
+                let before_the_trim = session.executive.cliff_overflow && !corners_after_the_trim();
+                let result = if before_the_trim {
                     session.build_law_corners_in_sheet(k)
                 } else {
                     Ok(())

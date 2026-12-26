@@ -183,6 +183,8 @@ pub enum Mod {
         tolerance: String,
         range_unit: bool,
         radians_trig: bool,
+        /// The unit a curve brought from another design reads its plain numbers in, or empty.
+        units: String,
         three_d: bool,
     },
     /// `sketch.point.divide` (#8969): the curves picked are each divided into `count` pieces of equal
@@ -394,6 +396,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             tolerance: "0.01 mm".into(),
             range_unit: false,
             radians_trig: false,
+            units: String::new(),
             three_d: sketch_is_3d(app),
         },
         "sketch.point.divide" => Mod::Divide { count: "4".into() },
@@ -461,6 +464,7 @@ pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
         tolerance: format!("{} mm", eq.tolerance),
         range_unit: eq.x.is_some() && eq.variable_unit == VariableUnit::Range,
         radians_trig: eq.radians_trig,
+        units: eq.units.unwrap_or_default(),
         three_d,
     };
     let mut dialog = Dialog::new(Kind::SketchModify(kind), Vec::new());
@@ -1143,6 +1147,7 @@ pub fn rows(
             tolerance,
             range_unit,
             radians_trig,
+            units,
         } => {
             let note = if *radians_trig { "ui.equation_angles_legacy" } else { "ui.equation_angles_degrees" };
             let parametric = *form == 0;
@@ -1152,8 +1157,12 @@ pub fn rows(
                 ("x_start", "x_end", "x_unit", x_start, x_end, explicit_range_unit)
             };
             let uses_range_unit = *range_unit;
-            let mut fields =
-                vec![Field::hint("angle_units", solidcraft_ui_text::tr_by_id(note)), Field::choice("equation_form", "Form", form, &EQUATION_FORMS)];
+            let mut fields = vec![Field::hint("angle_units", solidcraft_ui_text::tr_by_id(note))];
+            let unit_note = (!units.is_empty()).then(|| tr!("ui.equation_copied_units", unit = units.as_str()));
+            if let Some(unit_note) = &unit_note {
+                fields.push(Field::hint("number_units", unit_note));
+            }
+            fields.push(Field::choice("equation_form", "Form", form, &EQUATION_FORMS));
             if parametric {
                 fields.push(Field::text("parametric_x", "x(t)", x, ""));
                 fields.push(Field::text("parametric_y", "y(t)", y, ""));
@@ -1235,6 +1244,33 @@ pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
         // pattern takes the value box alone until that manipulator is made general.
         _ => None,
     }
+}
+
+/// Where Fillet's radius and Chamfer's distance have their drag arrow (#38923): the first picked
+/// corner, pointing into it halfway between its two sides. `None` while the picks make no corner,
+/// or where the sides run straight on into each other.
+pub(crate) fn corner_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
+    let Kind::SketchModify(Mod::Corner { chamfer, .. }) = &d.kind else { return None };
+    let state = crate::open_meshing::session_world(&app.session);
+    let solved = state.sketch(app.session.active_sketch?)?;
+    let sk = &solved.sketch;
+    let picked = match corner_ids(app, &d.inputs, 0).into_iter().next() {
+        Some(point) => PickedCorner::Point(point),
+        None => picked_corners(app, &curve_ids(&app.session, &d.inputs, 0), !*chamfer).ok()?.into_iter().next()?,
+    };
+    let (point, sides) = match picked {
+        PickedCorner::Point(id) => {
+            let point = sk.resolve_point(&id)?;
+            (point, crate::sketch_tools::corner_curves(sk, point, !*chamfer)?)
+        }
+        PickedCorner::Lines(a, b) => {
+            let sides = (sk.curve_index(&a)?, sk.curve_index(&b)?);
+            let ends = |ci: usize| sk.curves.get(ci).and_then(|c| c.kind.ends());
+            let ((a0, a1), (b0, b1)) = (ends(sides.0)?, ends(sides.1)?);
+            ([a0, a1].into_iter().find(|p| [b0, b1].contains(p))?, sides)
+        }
+    };
+    Some((solved.plane.to_world(sk.point(point)?), solved.plane.dir_to_world(sk.corner_bisector(point, sides)?)))
 }
 
 /// The rectangular pattern's first direction in the sketch: the picked one, or the sketch's x axis.

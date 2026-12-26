@@ -306,13 +306,19 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The index of the cloud `key` (an id or a name) stands for, `None` when there is none.
+pub(super) fn index_of(s: &Session, key: &Value, cmd: &str) -> Result<Option<usize>> {
+    crate::params::item_index(cmd, "point cloud", key, s.doc.point_clouds.iter().map(|c| (c.id, c.name.as_str())))
+}
+
+/// The index of the cloud a command's `cloud` stands for.
 pub(super) fn find(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    let key = match p.get("cloud") {
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(x)) => x.clone(),
+    let (key, text) = match p.get("cloud") {
+        Some(v @ Value::Number(n)) => (v, n.to_string()),
+        Some(v @ Value::String(x)) => (v, x.clone()),
         _ => return Err(bad(cmd, "`cloud` must be an id or name")),
     };
-    s.doc.point_clouds.iter().position(|c| c.id.to_string() == key || c.name == key).ok_or_else(|| bad(cmd, format!("no point cloud `{key}`")))
+    index_of(s, key, cmd)?.ok_or_else(|| bad(cmd, format!("no point cloud `{text}`")))
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -595,6 +601,46 @@ mod tests {
             let opened = solidcraft_io::read_design(&file).unwrap();
             assert_eq!(opened.point_clouds, s.doc.point_clouds);
         }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A name two clouds share is refused with their ids by every command that takes a cloud, and
+    /// nothing changes; their ids and a name of one cloud alone still work (#9738).
+    #[test]
+    fn a_name_two_clouds_share_is_refused_and_an_id_is_never_read_as_a_name() {
+        let d = dir("shared-name");
+        let path = ply(&d, "scan.ply", &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], false);
+        let mut s = Session::default();
+        let mut insert = |name: &str| s.execute("pointcloud.insert", &json!({"path": path, "name": name})).unwrap()["cloud"].as_u64().unwrap();
+        let (first, second, alone) = (insert("Scan"), insert("Scan"), insert("Alone"));
+        let before = s.doc.clone();
+        let ids = format!("matching IDs: {first}, {second};");
+        for (command, params) in [
+            ("pointcloud.edit", json!({"cloud": "Scan", "point_size": 5})),
+            ("pointcloud.reload", json!({"cloud": "Scan"})),
+            ("pointcloud.delete", json!({"cloud": "Scan"})),
+            ("selection.delete", json!({"point_clouds": ["Scan"]})),
+            // Once the first is gone the name fits one cloud, but it did not when it was given.
+            ("selection.delete", json!({"point_clouds": [first, "Scan"]})),
+            ("selection.delete", json!({"point_clouds": ["Alone", "Scan"]})),
+        ] {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("ambiguous point cloud `Scan`") && e.contains(&ids), "{command} {params}: {e}");
+            assert_eq!(s.doc, before, "{command} {params}");
+        }
+        // The first cloud, named like the second one's id, is not taken for it.
+        s.execute("pointcloud.edit", &json!({"cloud": first, "name": second.to_string()})).unwrap();
+        let left = |s: &Session| s.doc.point_clouds.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        for (command, params) in [("pointcloud.delete", json!({"cloud": second})), ("selection.delete", json!({"point_clouds": [second]}))] {
+            s.execute(command, &params).unwrap();
+            assert_eq!(left(&s), [first, alone], "{command}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        // The same id as a text is a name first, as `pointcloud.deviation` reads it.
+        s.execute("pointcloud.delete", &json!({"cloud": second.to_string()})).unwrap();
+        assert_eq!(left(&s), [second, alone]);
+        s.execute("selection.delete", &json!({"point_clouds": ["Alone", second.to_string()]})).unwrap();
+        assert!(s.doc.point_clouds.is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
 
