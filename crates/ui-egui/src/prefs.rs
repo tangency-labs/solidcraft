@@ -6450,6 +6450,24 @@ mod tests {
         assert!(!app.preferences.invert_curved_roll_arrows);
     }
 
+    /// #35729: on by default, persists, and the Plugins page's Defaults restores it.
+    #[test]
+    fn full_speed_when_unfocused_is_on_by_default_and_round_trips() {
+        use super::*;
+        assert!(Prefs::default().plugin_animations_full_speed_unfocused);
+        assert!(!Prefs::default().plugin_animations_limit_30fps, "the 30 frame limit is off by default");
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.plugin_animations_full_speed_unfocused = false;
+        app.preferences.plugin_animations_limit_30fps = true;
+        let mut restored = SolveApp::new(Default::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert!(!restored.preferences.plugin_animations_full_speed_unfocused);
+        assert!(restored.preferences.plugin_animations_limit_30fps);
+        defaults(&mut app, PAGE_PLUGINS);
+        assert!(app.preferences.plugin_animations_full_speed_unfocused, "Plugins' Defaults restores it");
+        assert!(!app.preferences.plugin_animations_limit_30fps, "Plugins' Defaults restores the limit to off");
+    }
+
     #[test]
     fn browser_leave_recovery_defaults_to_preserving_work_and_roundtrips() {
         use super::*;

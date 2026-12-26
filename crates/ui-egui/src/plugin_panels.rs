@@ -112,8 +112,11 @@ pub(crate) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let Some(active) = &app.plugin_panels.active else { return };
     let time = if active.shader.animated {
-        let focused = ctx.input(|i| i.focused);
-        ctx.request_repaint_after(std::time::Duration::from_millis(if focused { 33 } else { 100 }));
+        crate::plugin_shaders::request_animation_frame(
+            ctx,
+            app.preferences.plugin_animations_full_speed_unfocused,
+            app.preferences.plugin_animations_limit_30fps,
+        );
         (ctx.input(|i| i.time) % 3600.0) as f32
     } else {
         0.0

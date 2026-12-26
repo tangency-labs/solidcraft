@@ -295,6 +295,27 @@ fn mips(bytes: &[u8], limit: u32) -> Result<Vec<([u32; 2], Vec<u8>)>, String> {
     }
 }
 
+/// The gap between an animated shader's frames when it runs at full speed: at most about 250
+/// frames a second. With vsync the display sets the pace, so this matches it at common refresh
+/// rates; the gap only caps a present that does not wait for the display (a pop-out view).
+const FULL_SPEED_GAP: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Asks for the next frame of an animated plugin shader (background, panel or tint): at the
+/// full speed while the window is focused, and also behind another window unless
+/// `keep_full_speed_unfocused` is off, which keeps the old 10 frames a second there.
+/// `limit_30fps` caps the full speed at about 30 frames a second. The limit on and
+/// full speed unfocused off is the old 30 / 10 frames a second. A window that is hidden or minimized is spaced by the runner,
+/// whatever is asked here. A static shader never calls this.
+pub(crate) fn request_animation_frame(ctx: &egui::Context, keep_full_speed_unfocused: bool, limit_30fps: bool) {
+    if !keep_full_speed_unfocused && !ctx.input(|i| i.focused) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    } else if limit_30fps {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    } else {
+        ctx.request_repaint_after(FULL_SPEED_GAP);
+    }
+}
+
 pub(crate) fn paint(app: &mut SolveApp, painter: &egui::Painter, rect: egui::Rect, tokens: &solidcraft_theme::Tokens) {
     if !allowed(app) {
         return;
@@ -370,9 +391,7 @@ pub(crate) fn paint(app: &mut SolveApp, painter: &egui::Painter, rect: egui::Rec
     let max = rs.device.limits().max_texture_dimension_2d;
     let size = [((rect.width() * ppp).round() as u32).clamp(1, max), ((rect.height() * ppp).round() as u32).clamp(1, max)];
     let time = if active.animated {
-        let focused = ctx.input(|i| i.focused);
-        // Slower behind another window, where nobody is working.
-        ctx.request_repaint_after(std::time::Duration::from_millis(if focused { 33 } else { 100 }));
+        request_animation_frame(&ctx, app.preferences.plugin_animations_full_speed_unfocused, app.preferences.plugin_animations_limit_30fps);
         (ctx.input(|i| i.time) % 3600.0) as f32
     } else {
         0.0
@@ -875,6 +894,51 @@ fn draw(
 
 #[cfg(test)]
 mod tests {
+    /// How soon the next frame is asked for by one call of the animation request, in a frame
+    /// whose window is focused or not.
+    fn next_frame_delay(focused: bool, keep_full_speed_unfocused: bool, limit_30fps: bool) -> std::time::Duration {
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { focused, ..Default::default() };
+        // A new context asks for repaints by itself for its first passes: run empty ones until it
+        // asks for none, so the delay measured below is the helper's alone.
+        let settled = (0..10).any(|_| {
+            let mut out = ctx.run_ui(input(), |_| {});
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay == std::time::Duration::MAX
+        });
+        assert!(settled, "an empty context stops asking for repaints");
+        let mut out = ctx.run_ui(input(), |ui| super::request_animation_frame(ui.ctx(), keep_full_speed_unfocused, limit_30fps));
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    #[test]
+    fn an_animated_shader_runs_at_full_speed_focused_or_not() {
+        let full = std::time::Duration::from_millis(4);
+        assert!(next_frame_delay(true, true, false) <= full, "focused: full speed");
+        assert!(next_frame_delay(true, false, false) <= full, "focused: the setting does not matter");
+        assert!(next_frame_delay(false, true, false) <= full, "unfocused, full speed kept: not slower behind another window");
+    }
+
+    #[test]
+    fn the_30_frame_limit_caps_the_rate_focused_and_unfocused_when_full_speed_is_kept() {
+        let thirty = std::time::Duration::from_millis(33);
+        assert_eq!(next_frame_delay(true, true, true), thirty, "focused");
+        assert_eq!(next_frame_delay(false, true, true), thirty, "unfocused, full speed kept");
+        assert_eq!(next_frame_delay(true, false, true), thirty, "focused: the unfocused setting does not matter");
+    }
+
+    #[test]
+    fn limit_on_and_keep_unfocused_off_is_exactly_the_old_33_and_100_ms() {
+        assert_eq!(next_frame_delay(true, false, true), std::time::Duration::from_millis(33));
+        assert_eq!(next_frame_delay(false, false, true), std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn an_animated_shader_keeps_the_old_slow_rate_unfocused_when_full_speed_is_off() {
+        assert_eq!(next_frame_delay(false, false, false), std::time::Duration::from_millis(100));
+    }
+
     #[test]
     fn a_picture_gets_every_mip_level_down_to_one_pixel_and_fits_the_limit() {
         let mut png = std::io::Cursor::new(Vec::new());
