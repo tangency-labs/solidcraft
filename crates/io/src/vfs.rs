@@ -808,6 +808,18 @@ impl PathScope {
         self.with_design_root(dir)
     }
 
+    /// Also the one file at `file`, to read and never to write: where [`destination`] found the
+    /// path of a file led before the app wrote it for a bridged server. Its folder does not join.
+    /// `file` is taken as it is, never resolved again, so a link put in its place since leads out
+    /// of the scope and is refused. Anything but a file there adds nothing.
+    pub fn with_file_to_read(mut self, file: &std::path::Path) -> PathScope {
+        if std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()) && !self.contains(file) {
+            self.roots.push(file.to_path_buf());
+            self.read_only.push(file.to_path_buf());
+        }
+        self
+    }
+
     fn with_design_root(mut self, dir: &std::path::Path) -> PathScope {
         if design_folder_refusal(dir).is_none()
             && let Some(d) = canonical(dir)
@@ -963,8 +975,9 @@ impl PathScope {
             || self.design_roots.iter().filter(writable).any(|r| p.strip_prefix(r).is_ok_and(visible))
     }
 
-    /// Whether the resolved path `p` lies inside one of the folders.
-    fn contains(&self, p: &std::path::Path) -> bool {
+    /// Whether the resolved path `p` ([`destination`]) lies inside one of the folders, to read. It
+    /// touches no file and is not a refusal ([`refused_paths`]).
+    pub fn contains(&self, p: &std::path::Path) -> bool {
         let visible = |rel: &std::path::Path| !rel.components().any(|c| hidden(c.as_os_str()));
         let inside_design = || self.design_roots.iter().any(|r| p.strip_prefix(r).is_ok_and(visible));
         self.roots.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel))) || inside_design()
@@ -1510,6 +1523,16 @@ fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// Where a file written to `path` (given in full) goes, links resolved: the file there now, or a
+/// new one in a folder that exists. `None` for a relative path, one Windows refuses to an agent,
+/// or one that leads nowhere. It says nothing about whether the caller may read or write there.
+pub fn destination(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") || (cfg!(windows) && windows_refusal(path).is_some()) || !std::path::Path::new(path).is_absolute() {
+        return None;
+    }
+    resolve(std::path::Path::new(path)).ok()
 }
 
 /// Resolve a future destination without following a dangling symlink or normalizing missing `..`.
@@ -2958,6 +2981,54 @@ mod tests {
         assert!(err.contains("temporary folder"), "{err}");
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Scratch\Temp\project"), home_p, temp, Some(b'C')), None);
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Projects\CAD"), home_p, temp, Some(b'C')), None);
+    }
+
+    /// #39798: a file added to read is read and never written, and nothing beside it is
+    /// reached; a folder and a missing file add nothing, and a link put in the file's place after
+    /// its destination was taken is not followed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_added_to_read_brings_nothing_else_into_reach() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, design) = (root.path().join("mine"), root.path().join("design"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&design).unwrap();
+        for name in ["shot.png", "beside.txt"] {
+            std::fs::write(design.join(name), b"keep").unwrap();
+        }
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let scope = super::PathScope::new([mine.clone()]).without_hidden();
+        let shot = text(&design.join("shot.png"));
+        let at = super::destination(&shot).unwrap();
+        super::scoped(Some(scope.clone().with_file_to_read(&at)), || {
+            assert_eq!(super::read(&shot, 16).unwrap(), b"keep");
+            assert!(super::write(&shot, b"lost").is_err() && super::remove(&shot).is_err());
+            assert!(super::read(&text(&design.join("beside.txt")), 16).is_err());
+            super::write(&text(&mine.join("out.txt")), b"ok").unwrap();
+        });
+        assert_eq!(std::fs::read(design.join("shot.png")).unwrap(), b"keep");
+        assert!(super::destination("shot.png").is_none(), "a relative path has no destination");
+        let missing = super::destination(&text(&design.join("missing.png"))).unwrap();
+        for nothing in [super::destination(&text(&design)).unwrap(), missing] {
+            let same = scope.clone().with_file_to_read(&nothing);
+            assert!(same.check(&shot).is_err() && same.check(&text(&design.join("beside.txt"))).is_err(), "{nothing:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(design.join("shot.png")).unwrap();
+            std::os::unix::fs::symlink(design.join("beside.txt"), design.join("shot.png")).unwrap();
+            // Swapped before the file joins, and after.
+            let joined_before = {
+                std::fs::rename(design.join("shot.png"), design.join("link")).unwrap();
+                std::fs::write(design.join("shot.png"), b"keep").unwrap();
+                let joined = scope.clone().with_file_to_read(&at);
+                std::fs::rename(design.join("link"), design.join("shot.png")).unwrap();
+                joined
+            };
+            for swapped in [scope.clone().with_file_to_read(&at), joined_before] {
+                assert!(super::scoped(Some(swapped), || super::read(&shot, 16)).is_err());
+            }
+        }
     }
 
     /// A folder granted for reading only (a plugin's) is read, but nothing in it is written,
