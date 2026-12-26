@@ -44,6 +44,13 @@ fn plane_paths(p: &mut PlaneRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize
     }
 }
 
+/// Whether plane `p` names a placement path `test` picks (a datum of a placement, or an edge on one).
+pub(in crate::cmd) fn reads_placements(p: &PlaneRef, mut test: impl FnMut(&[u64]) -> bool) -> bool {
+    let mut found = false;
+    plane_paths(&mut p.clone(), &mut |path| found |= test(path), 0);
+    found
+}
+
 /// [`plane_paths`] for a construct reference: an origin datum, a plane, an edge on a placement
 /// or a snap point of one of them.
 fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) -> bool {

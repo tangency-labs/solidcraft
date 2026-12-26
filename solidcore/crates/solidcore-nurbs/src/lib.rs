@@ -39,7 +39,6 @@ mod knot_span;
 pub use knot_span::{find_span, reversed_metadata, DOMAIN_ROUNDING};
 
 pub mod clamped;
-pub mod crown_rise;
 pub mod form_fill;
 pub mod interpolation;
 pub mod knot_cut;
