@@ -300,6 +300,12 @@ preset turned it off.
 With this preset, right-drag orbits, middle-drag or Ctrl+right-drag (Cmd also works on macOS)
 pans, and the wheel zooms. **Free orbit** remains a separate preference.
 
+With the **CATIA** mouse preset, you can turn on **Roll at the edge of the view** in
+**Preferences → Navigation**. Start a two-button turn near the edge. Move around the
+center to roll the view like a dial. Moving inside the center circle switches to your
+usual orbit style for the rest of the turn, even if you move outside again. The circle
+spans 80% of the shorter side of the view. Start inside to orbit immediately.
+
 **CATIA (Middle pan, two-button orbit)** navigation holds the middle button for everything: on
 its own it pans; with the left or right button held too it turns the view; letting that button
 go while the middle one stays down zooms (drag up to zoom in), and pressing it again turns the
