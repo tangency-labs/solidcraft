@@ -2105,6 +2105,8 @@ pub struct Session {
     /// The bodies each feature made, by name, with the state they were read from
     /// ([`Session::pin_body_names`]).
     made_bodies: MadeBodies,
+    /// The numbered face pieces whose counting was looked up ([`Session::piece_axes_to_keep`]).
+    piece_axes_asked: cmd::piece_axes::PieceAxesAsked,
     removed_later_cache: std::sync::Mutex<Option<occurrences::RemovedLaterCache>>,
     occurrence_bodies_cache: std::sync::Mutex<Option<occurrences::OccurrenceBodiesCache>>,
     placement_index_cache: std::sync::Mutex<Option<occurrences::PlacementIndex>>,
@@ -3235,6 +3237,7 @@ impl Session {
             consumed_sketches_cache: Default::default(),
             hardware_holes_cache: Default::default(),
             made_bodies: MadeBodies::new(),
+            piece_axes_asked: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),
@@ -5523,8 +5526,16 @@ impl Session {
                 pins.push((f.id, names));
             }
         }
+        let axis_pins = self.piece_axes_to_keep();
         self.made_bodies = made_bodies;
-        if pins.is_empty() && by_place.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
+        if pins.is_empty()
+            && by_place.is_empty()
+            && kept_pins.is_empty()
+            && piece_pins.is_empty()
+            && axis_pins.is_empty()
+            && sheet_pins.is_empty()
+            && reserve.is_empty()
+        {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
@@ -5534,6 +5545,7 @@ impl Session {
             .map(|(id, _)| *id)
             .chain(by_place.iter().map(|(id, _)| *id))
             .chain(piece_pins.iter().map(|(id, _)| *id))
+            .chain(axis_pins.iter().map(|(id, _)| *id))
             .chain(sheet_pins.iter().map(|(id, _)| *id))
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
@@ -5559,6 +5571,11 @@ impl Session {
             if let Some(f) = doc.feature_mut(id) {
                 // Nothing kept: the face order, as older cuts have it.
                 f.name_kept_by = (!kept_by.is_empty()).then_some(kept_by);
+            }
+        }
+        for (id, axis) in axis_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.piece_axes.push(axis);
             }
         }
         for (id, walls) in sheet_pins {
@@ -7476,6 +7493,7 @@ impl Session {
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
+            piece_axes_asked: Default::default(),
             names_pinned: None,
             names_in_file: None,
             noted_patterns: self.noted_patterns.clone(),
@@ -7769,6 +7787,7 @@ impl Session {
             joint_issues: Default::default(),
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
+            piece_axes_asked: Default::default(),
             names_pinned: None,
             names_in_file: None,
             noted_patterns: Default::default(),

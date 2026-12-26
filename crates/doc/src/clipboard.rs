@@ -782,6 +782,9 @@ impl crate::Feature {
         for n in &mut self.face_names {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
+        for kept in &mut self.piece_axes {
+            kept.remap(ids, bodies);
+        }
         for n in self.sheet_walls.iter_mut().flat_map(|w| w.walls.iter_mut().chain([&mut w.face])) {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
@@ -1133,6 +1136,28 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
 #[cfg(test)]
 mod clone_tests {
     use super::*;
+
+    #[test]
+    fn the_way_pieces_are_counted_is_remapped_as_the_names_picked_on_them() {
+        let mut doc = crate::Document::new("Copy");
+        let plane = PlaneRef::Origin { name: "XY".into() };
+        let mirror = FeatureKind::Mirror { features: vec![], plane, bodies: vec![], combine: false, placements: vec![] };
+        let id = doc.add_feature(mirror, None).unwrap();
+        let feature = doc.feature_mut(id).unwrap();
+        let pieces = "F8:blend(F6:side:l4|F6:top)#[F6:top]";
+        feature.piece_axes = vec![crate::PieceAxis {
+            pieces: pieces.into(),
+            along: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            faces: vec![("F6:side:l1".into(), [0.0, -1.0, 0.0]), ("F6:side:l2".into(), [1.0, 0.0, 0.0])],
+        }];
+        feature.face_names = vec![format!("{pieces}#2")];
+        let ids = BTreeMap::from([(6, 16), (8, 18)]);
+        feature.remap_references_in_place(&ids, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let [kept] = feature.piece_axes.as_slice() else { panic!("{:?}", feature.piece_axes) };
+        assert_eq!(kept.pieces, "F18:blend(F16:side:l4|F16:top)#[F16:top]");
+        assert_eq!(kept.faces.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["F16:side:l1", "F16:side:l2"]);
+        assert_eq!(feature.face_names, [format!("{}#2", kept.pieces)]);
+    }
 
     #[test]
     fn remapping_in_place_keeps_mirror_datum_and_distinguishes_body_and_feature_sources() {

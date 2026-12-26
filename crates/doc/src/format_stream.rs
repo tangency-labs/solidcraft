@@ -3937,6 +3937,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        piece_axes: Vec<crate::PieceAxis>,
+        #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
@@ -3976,6 +3978,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                piece_axes: w.piece_axes,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
@@ -4038,6 +4041,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        piece_axes: Vec<crate::PieceAxis>,
+        #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
         closed_surface_models: bool,
@@ -4087,6 +4092,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                piece_axes: w.piece_axes,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
@@ -4156,6 +4162,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        piece_axes: Vec<crate::PieceAxis>,
+        #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
@@ -4195,6 +4203,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                piece_axes: w.piece_axes,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,

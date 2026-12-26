@@ -4356,12 +4356,16 @@ impl Session {
 
     /// Whether a rolled-back design has unpinned or colliding body names past the marker (e.g.
     /// linked or imported bodies saved with empty or un-disambiguated `body_names`, or
-    /// body-producing features past the marker whose stored names are still empty), so
-    /// [`Self::pin_rolled_back_body_names`] should pin their evaluated names.
+    /// body-producing features past the marker whose stored names are still empty), or refers past
+    /// the marker to numbered face pieces without the direction they are counted along, so
+    /// [`Self::pin_rolled_back_body_names`] should pin what the whole timeline gives.
     fn needs_rolled_back_body_name_pinning(&self) -> bool {
         let Some(marker) = self.doc.marker.filter(|&m| m < self.doc.features.len()) else {
             return false;
         };
+        if super::piece_axes::rolled_back_pieces_uncounted(&self.doc, marker) {
+            return true;
+        }
         let state = self.model.state();
         let mut seen: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
         for (i, f) in self.doc.features.iter().enumerate() {
@@ -4438,14 +4442,27 @@ impl Session {
             .filter(|f| f.name_kept_by.as_ref().is_none_or(|kept_by| !kept_by.is_empty()))
             .map(|f| (f.id, f.name_kept_by.clone()))
             .collect();
+        // How the numbered face pieces a step past the marker refers to are counted (#38805).
+        let axis_pins: Vec<(u64, Vec<solidcraft_doc::PieceAxis>)> = whole
+            .doc
+            .features
+            .iter()
+            .filter(|f| self.doc.feature(f.id).is_some_and(|mine| mine.piece_axes != f.piece_axes))
+            .map(|f| (f.id, f.piece_axes.clone()))
+            .collect();
         let reserve: Vec<String> = whole.doc.reserved_body_names.difference(&self.doc.reserved_body_names).cloned().collect();
-        if pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
+        if pins.is_empty() && piece_pins.is_empty() && axis_pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
             return;
         }
         // As `pin_body_names` stores names: the bodies keep the names they have, so no result
         // changes and none is evaluated again.
-        let renamed: Vec<u64> =
-            pins.iter().map(|(id, ..)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
+        let renamed: Vec<u64> = pins
+            .iter()
+            .map(|(id, ..)| *id)
+            .chain(piece_pins.iter().map(|(id, _)| *id))
+            .chain(axis_pins.iter().map(|(id, _)| *id))
+            .chain(link_pins.iter().map(|(id, ..)| *id))
+            .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names, kept, [in_order, by_place]) in pins {
@@ -4459,6 +4476,11 @@ impl Session {
         for (id, kept_by) in piece_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.name_kept_by = kept_by;
+            }
+        }
+        for (id, axes) in axis_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.piece_axes = axes;
             }
         }
         store_link_names(doc, link_pins);

@@ -42,10 +42,16 @@ curve the profile segment lies on exactly; nothing is sampled.
   faces around them that the others lack: `F2:top#[F2:side:l4,F4:side:l4]` is the piece of the
   block's top bounded by its left wall and the slot's left wall. That survives the slot moving,
   growing or shrinking. Pieces nothing around them tells apart are numbered (`#1`, `#2`): by what
-  they came from when that differs (the two halves of a circle's wall), else in kernel order and
-  then unverified. A shell's inner wall over a piece of a face that an earlier feature split names
-  that piece inside its parentheses (`F3:inner(F2:top#[F4:side:l1])`), and is a piece of the wall
-  over the whole face (`F3:inner(F2:top)`), as a piece of the wall split after the shell
+  they came from when that differs (the two halves of a circle's wall), else by where they lie,
+  along the axis they spread furthest along, and then unverified. Once a feature refers to such a
+  piece (a picked face or edge, a plane or construction reference, a sketch link, an Align frame),
+  the feature that numbered it keeps that direction (`piece_axes`, with the way three flat faces of
+  the body pointed, so it turns with the body), and the numbers stay when a dimension makes another
+  axis the longest. The axis is chosen anew where the body has no two flat faces that are not
+  parallel, where the numbers follow no single axis, and where all of those faces turned but not
+  together. A shell's inner wall over a piece of a face that an earlier feature split names that
+  piece inside its parentheses (`F3:inner(F2:top#[F4:side:l1])`), and is a piece of the wall over
+  the whole face (`F3:inner(F2:top)`), as a piece of the wall split after the shell
   (`F3:inner(F2:top)#[F5:side:l1]`) is.
 - **Merged faces.** A face made of several (a join flush with the body) takes the name of the face
   they are all pieces of, else the target's; it answers to the others' names too (aliases).

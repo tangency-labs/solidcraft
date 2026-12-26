@@ -189,6 +189,10 @@ impl NameCell {
         cell.copy_of = Some(Arc::new(body.clone()));
         cell
     }
+    /// The body whose names a moved copy has.
+    pub(crate) fn copied(&self) -> Option<&ModelBody> {
+        self.copy_of.as_deref()
+    }
     /// Names a saved model kept (worked out when it was saved), at `depth` in the chain of
     /// features that named them.
     pub(crate) fn saved(names: Arc<Names>, depth: Option<usize>) -> Self {
@@ -1017,7 +1021,11 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
             let names = match b.names.origin.as_ref() {
                 Some(o) if o.depth < MAX_DEPTH => b.names.lineage.as_ref().and_then(|l| crate::history_names::derive(b, o, l)).unwrap_or_else(|| {
                     let centres = || face_centres(b).unwrap_or_default();
-                    Names::unverified(geometric_names(b, o, face_count(b)), &mesh_adjacency(b), crate::history_names::by_place(&o.feature, &centres))
+                    Names::unverified(
+                        geometric_names(b, o, face_count(b)),
+                        &mesh_adjacency(b),
+                        crate::history_names::by_place(&o.feature, b, &centres),
+                    )
                 }),
                 _ => Names::unverified((0..face_count(b)).map(|k| format!("{}:face:{k}", b.name)).collect(), &[], None),
             };
@@ -1328,33 +1336,33 @@ fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
 /// then the next: how the pieces of one face or edge are numbered, the same on every run
 /// whatever order the kernel gives them in.
 pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
+    let axes = spread_axes(&cs);
+    ordered_along(cs, axes)
+}
+
+/// The world axes, each first in its turn, as [`ordered_along`] takes them.
+pub(crate) const WORLD_AXES: [[[f64; 3]; 3]; 3] = [
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+    [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+];
+
+/// The one of [`WORLD_AXES`] with the longest spread of the centres `cs` first.
+pub(crate) fn spread_axes(cs: &[(usize, Vec3)]) -> [[f64; 3]; 3] {
     let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
-    let axis = if ext.x >= ext.y && ext.x >= ext.z {
-        Axis::X
+    let [x, y, z] = WORLD_AXES;
+    if ext.x >= ext.y && ext.x >= ext.z {
+        x
     } else if ext.y >= ext.z {
-        Axis::Y
+        y
     } else {
-        Axis::Z
-    };
-    along_axis(cs, axis)
+        z
+    }
 }
 
-/// The axis pieces are sorted along first (see [`along_spread`]).
-#[derive(Clone, Copy)]
-enum Axis {
-    X,
-    Y,
-    Z,
-}
-
-/// The items of `cs` (index, centre) ordered along `axis`, then the next two.
-fn along_axis(cs: Vec<(usize, Vec3)>, axis: Axis) -> Vec<usize> {
+/// The items of `cs` (index, centre) ordered along the first of `axes`, then the next.
+pub(crate) fn ordered_along(cs: Vec<(usize, Vec3)>, axes: [[f64; 3]; 3]) -> Vec<usize> {
     let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
-    let key = |c: Vec3| match axis {
-        Axis::X => (c.x, c.y, c.z),
-        Axis::Y => (c.y, c.z, c.x),
-        Axis::Z => (c.z, c.x, c.y),
-    };
     let mut order = cs;
     // Pieces lying almost level along the sort axis differ only in the last bits of their centre:
     // the centre is the mean of a tessellated boundary, and that depends on where the loop's
@@ -1363,13 +1371,12 @@ fn along_axis(cs: Vec<(usize, Vec3)>, axis: Axis) -> Vec<usize> {
     // keeps its number across runs (solidcraft#569).
     let tol = ext.x.max(ext.y).max(ext.z).max(1.0) * 1e-9;
     let bucket = |c: Vec3| {
-        let k = key(c);
         // Rounding onto the grid, rather than comparing with a tolerance, is what keeps this a
         // total order: `a` and `b` in one bucket and `b` and `c` in the next must not leave `a`
         // and `c` in different ones, or the sort has no order to work with. Since Rust 1.81
         // `sort_by` may panic on a comparator that is not one. Two pieces can still flip when
         // they straddle a bucket edge; that is the price of a key that ignores their low bits.
-        ((k.0 / tol).round() as i64, (k.1 / tol).round() as i64, (k.2 / tol).round() as i64)
+        axes.map(|axis| (cad_geom::vector::dot(c.into(), axis) / tol).round() as i64)
     };
     order.sort_by_key(|a| bucket(a.1));
     order.into_iter().map(|(j, _)| j).collect()
@@ -1396,8 +1403,8 @@ pub(crate) fn edges_numbered_along_any_axis(b: &ModelBody, name: &str) -> Vec<us
         .filter(|(_, (n, _))| n.rsplit_once('~').is_some_and(|(s, _)| s == stem))
         .map(|(i, (_, (_, ps)))| (i, ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)))
         .collect();
-    for axis in [Axis::X, Axis::Y, Axis::Z] {
-        if let Some(&i) = along_axis(pieces.clone(), axis).get(k)
+    for axes in WORLD_AXES {
+        if let Some(&i) = ordered_along(pieces.clone(), axes).get(k)
             && !out.contains(&i)
         {
             out.push(i);
