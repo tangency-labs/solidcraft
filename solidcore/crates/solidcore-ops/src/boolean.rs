@@ -26,7 +26,9 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{
+    brep_zone_tol_3d, crest_reach_3d, skin_reach_3d, zone_tol3d, SmallTopoType,
+};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
@@ -295,7 +297,7 @@ fn sides_there(op: BooleanOp, of: &[Side]) -> Option<[bool; 2]> {
 }
 
 /// Whether `result` is what `op` makes of `bodies` (a difference: the first less the others), to
-/// within a skin ([`skin_reach_3d`]), asked at points of the whole boundaries of them all
+/// within [`crest_reach_3d`], asked at points of the whole boundaries of them all
 /// ([`boundary_points`]), as [`refuting_point`] is at given ones. An intersection of the boundaries
 /// that was missed shows so: a wave's crest left out of a union, or a groove left in a difference, is
 /// a closed valid solid all the same, and has no vertex of an operand on it. Of two bodies only the
@@ -309,11 +311,12 @@ pub fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) -> Result
     run_on("SmApiBoolean", &named, |k| {
         let made = read_locked(result, |b| brep_copy(k, b))?;
         let mut of = Vec::with_capacity(bodies.len());
-        let (mut skin, mut near) = (0.0_f64, Vec::new());
+        let (mut skin, mut reach, mut near) = (0.0_f64, 0.0_f64, Vec::new());
         for body in bodies {
             let b = read_locked(body, |b| brep_copy(k, b))?;
             let zone = brep_zone_tol_3d(k, &b, SmallTopoType::NormalSize);
             skin = skin.max(skin_reach_3d(zone));
+            reach = reach.max(crest_reach_3d(zone));
             if bodies.len() == 2 {
                 near.push(brep_bounding_box(k, &b, false)?);
             }
@@ -322,7 +325,7 @@ pub fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) -> Result
         let mut points: Vec<([f64; 3], f64)> = Vec::new();
         for (b, against) in of.iter().flat_map(|b| [(b, &made), (&made, b)]) {
             match boundary_points(k, b, against, skin_reach_3d(skin), &near) {
-                Ok(more) => points.extend(more.iter().map(|p| ([p.x, p.y, p.z], skin))),
+                Ok(more) => points.extend(more.iter().map(|p| ([p.x, p.y, p.z], reach))),
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(_) => return Ok(false),
             }

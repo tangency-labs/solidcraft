@@ -160,7 +160,10 @@ them. It does the same with a curve in doubt beside a contact (`DoubtfulCurves`)
 dropped before there was a choice. Where that result does not stand, the combine is done again with every
 choice made, and then with each that came into it made otherwise by itself, the lens two cylinders
 crossing by a hair cut out of each other (`CylinderLenses`) too. Where none stands, the answer is the
-first, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`).
+first, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`). An answer made another way
+stands only where it agrees with the operands all round (`holds_all_round`, `boolean.rs` in
+`solidcore-ops`): at points of their boundaries and its own it has material where the operation says, so
+a crest whose crossing was missed is not left out of a valid solid without a message.
 Every other operation, a fillet or a shell, and the combines inside it, is done as before there was a
 choice (`choosing_as_before`). Only a draft that is refused so is done once more, with every choice made
 (`choosing_all_where_refused`): one that cuts a hair into a hole builds only then (#35332).
