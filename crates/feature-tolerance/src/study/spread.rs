@@ -1,0 +1,109 @@
+//! How a closing dimension spreads, from its variables' processes.
+
+use cad_geom::process_spread::ProcessKind;
+use cad_geom::spread_sum::{Part, spread_sum};
+
+use super::{Closing, ClosingRefusal, Range, Requirement, Variable};
+
+/// The statistical range reaches this many standard deviations to each side of the mean: 99.73 % of
+/// a normal distribution.
+pub const RANGE_SIGMAS: f64 = 3.0;
+
+/// The spread of a closing dimension, its variables independent of each other. An equation that is
+/// not a sum is taken as straight near nominal, by its sensitivities.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosingSpread {
+    /// The mean. A range, as each variable known only by its limits may sit anywhere in them; both
+    /// ends are equal when there is none.
+    pub mean: Range,
+    /// The standard deviation of the variables with a process.
+    pub sigma: f64,
+    /// [`RANGE_SIGMAS`] standard deviations beyond the mean, and no further than bounded processes
+    /// let the dimension get.
+    pub range: Range,
+    /// Every variable has a normal process, so that the failure rates are exact for a sum. Otherwise
+    /// they are the most that variables known only by their limits allow when all others are normal,
+    /// and an estimate when another shape takes part, which they take as normal.
+    pub all_normal: bool,
+    /// The variables without a process.
+    pub limits_only: Vec<usize>,
+    /// What each variable with a process adds to the variance, in the equation's order.
+    pub shares: Vec<VarianceShare>,
+    /// Without a requirement there is none.
+    pub failures: Option<FailureRates>,
+}
+
+/// One variable's part of a closing dimension's variance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VarianceShare {
+    /// The variable's index in the study.
+    pub variable: usize,
+    /// 0 to 1. All shares add up to 1, or are 0 when nothing varies.
+    pub share: f64,
+}
+
+/// The expected shares of assemblies outside the requirement, 0 to 1. With variables known only by
+/// their limits each is taken at the worst mean for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FailureRates {
+    /// Below the requirement's minimum; 0 without one.
+    pub below: f64,
+    /// Above the requirement's maximum; 0 without one.
+    pub above: f64,
+    /// Either. Less than `below + above` when variables known only by their limits cannot be at the
+    /// worst for both sides at once.
+    pub outside: f64,
+}
+
+impl ClosingSpread {
+    pub(super) fn of(closing: &Closing, requirement: Option<Requirement>, variables: &[Variable]) -> Result<Option<Self>, ClosingRefusal> {
+        let mut parts = Vec::with_capacity(closing.influences.len());
+        let mut varying = Vec::new();
+        let mut limits_only = Vec::new();
+        let mut all_normal = true;
+        for (at, influence) in closing.influences.iter().enumerate() {
+            let Some(variable) = variables.get(influence.variable) else { continue };
+            // The variables were checked, so only a number past a double is left to go wrong.
+            let Some(spread) = variable.spread().map_err(|_| ClosingRefusal::Overflow)? else {
+                limits_only.push(influence.variable);
+                parts.push(Part::Between { low: influence.to_min, high: influence.to_max });
+                continue;
+            };
+            let moved = |size: f64| influence.sensitivity * (size - variable.nominal);
+            all_normal &= spread.kind == ProcessKind::Normal;
+            varying.push((at, influence.variable));
+            parts.push(Part::Varying {
+                shift: moved(spread.mean),
+                sigma: influence.sensitivity * spread.sigma,
+                ends: spread.ends.map(|ends| {
+                    let (a, b) = (moved(ends.min), moved(ends.max));
+                    (a.min(b), a.max(b))
+                }),
+            });
+        }
+        if varying.is_empty() {
+            return Ok(None);
+        }
+        let sum = spread_sum(closing.nominal, &parts, RANGE_SIGMAS).ok_or(ClosingRefusal::Overflow)?;
+        let failures = requirement.map(|requirement| {
+            // Reaching a limit meets it, as in the worst case.
+            let room = |limit: f64| closing.rounding + limit.abs() * f64::EPSILON;
+            let lower = requirement.min.map(|min| min - room(min));
+            let upper = requirement.max.map(|max| max + room(max));
+            FailureRates {
+                below: lower.map_or(0.0, |limit| sum.below(limit)),
+                above: upper.map_or(0.0, |limit| sum.above(limit)),
+                outside: sum.outside(lower, upper),
+            }
+        });
+        Ok(Some(Self {
+            mean: Range { min: sum.mean_min, max: sum.mean_max },
+            sigma: sum.sigma,
+            range: Range { min: sum.min, max: sum.max },
+            all_normal: all_normal && limits_only.is_empty(),
+            limits_only,
+            shares: varying.into_iter().map(|(at, variable)| VarianceShare { variable, share: sum.shares.get(at).copied().unwrap_or(0.0) }).collect(),
+            failures,
+        }))
+    }
+}
