@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
     AngleArm, Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionRole, DimensionSpacing, DimensionTolerance, EdgePick,
-    LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, along_view,
-    check_chain_length, check_set_targets,
+    Extreme, LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace,
+    along_view, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
 use solidcraft_doc::drawing::length_format::LengthFormat;
@@ -84,8 +84,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: lines, each an edge \
              (straight, or round and seen edge-on; also as {edge: an edge}) or {axis: a cylinder or cone face} for its axis; reading?, other_side?}}, \
              {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
-             half a turn or more}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
-             silhouettes}}, {sphere: {face: a face of a sphere, read as SØ when the body's faces on it are the whole sphere, else as SR \
+             half a turn or more}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as ⌀ between its \
+             silhouettes}}, {sphere: {face: a face of a sphere, read as S⌀ when the body's faces on it are the whole sphere, else as SR \
              on the arc of its outline in the view that is on them}}, {cone: {face: a face of a cone whose two silhouettes in the view \
              are on it, read as its included angle, foreshortened unless the view's plane holds its axis}}, {torus: {face: a face of a torus, \
              the round of a round part's edge, on a view square to its axis: read as R, the tube's radius, on the arc of its outline that is on it}}, {silhouettes: {a, b: {face, side: near or far, the silhouette nearer the other cylinder or farther}, \
@@ -109,9 +109,9 @@ pub static COMMANDS: &[CommandSpec] = &[
              (sheet.flat_pattern's, before the view's turn; drawing.scene.line's flat names one), the nearest of its kind: saved by where it lies and which way it faces, found again \
              as the nearest of its kind facing that way within 5 sheet thicknesses of where it was (an edge or a corner that is the only one facing its way however far it moved), lost when there is none, ambiguous when two are as near or none of several is in reach; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
              corner a point, {point} (measured horizontally, vertically or along a direction, a point where no corner is can be \
-             a circle's or an arc's outermost point that way or the other, saved as that edge), {edges: [2 to 16 edges, or one: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc}, {midpoint: a straight edge, its middle} or {intersection: {a, b}} (the virtual sharp where two lines meet, each {edge} or {axis: a cylinder or cone face}, with its own path?), and a face a point on \
+             a circle's or an arc's outermost point that way or the other, saved as that edge), {edges: [2 to 16 edges, or one: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc}, {midpoint: a straight edge, its middle}, {extreme: a circle or an arc, side: low or high} (that edge's outermost point against or along the dimension's direction, whatever else is at that point; measured horizontally, vertically or along a direction, and not on a section view) or {intersection: {a, b}} (the virtual sharp where two lines meet, each {edge} or {axis: a cylinder or cone face}, with its own path?), and a face a point on \
              it, {point} or {body, index}, each with path?: the \
-             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper, signed, on the view's own axes: a linear, length, chain or set one's line is above or left of what it measures when positive, below or right when negative, and a turned view turns those sides with it (default the drawing's dimension spacing, 10 unless drawing.dimension_spacing.set changes it; new face dimensions (including overall dimensions measured between faces) clear the farther face end on that side; a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper); text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); text_height?: the height its text is set at, in millimetres, 1 to 50 (default: the drawing's); length_format?: decimal (with its own decimals) or fractional_inch, where the drawing's unit is the inch (default: the drawing's), with fraction_denominator?: 2, 4, 8, 16, 32 or 64; override_text?: its text, in which {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a chain's or a set's); first_end?, second_end?: how its lines end at the first thing it measures from and at the other end, each over its sheet's, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none (a chain's or a set's at every member; a radius has a first end only, a diameter's first is the rim nearest its text, and an ordinate set has neither); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} shown in ISO 129-1 layout (not a chain's or a set's); role?: normal (default), auxiliary (a reference dimension, in parentheses) or exact (a basic dimension, boxed), never with a tolerance (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
+             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper, signed, on the view's own axes: a linear, length, chain or set one's line is above or left of what it measures when positive, below or right when negative, and a turned view turns those sides with it (default the drawing's dimension spacing, 10 unless drawing.dimension_spacing.set changes it; new face dimensions (including overall dimensions measured between faces) clear the farther face end on that side; a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper); text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); text_height?: the height its text is set at, in millimetres, 1 to 50 (default: the drawing's); length_format?: decimal (with its own decimals) or fractional_inch, where the drawing's unit is the inch (default: the drawing's), with fraction_denominator?: 2, 4, 8, 16, 32 or 64; override_text?: its text, in which {value} is its measured number as it reads alone (⌀12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a chain's or a set's); first_end?, second_end?: how its lines end at the first thing it measures from and at the other end, each over its sheet's, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none (a chain's or a set's at every member; a radius has a first end only, a diameter's first is the rim nearest its text, and an ordinate set has neither); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} shown in ISO 129-1 layout (not a chain's or a set's); role?: normal (default), auxiliary (a reference dimension, in parentheses) or exact (a basic dimension, boxed), never with a tolerance (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
              view can't measure, or on a part it doesn't draw, is refused. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(EDIT, "Edit Drawing Dimension", crate::checked!("drawing.dimension.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
@@ -2049,6 +2049,30 @@ pub struct PickedOutline {
     pub ends: Option<[usize; 2]>,
 }
 
+/// Which ends of edge `edge` (its index among body `body`'s edges, placed through `path`) a linear
+/// dimension on view `view` can measure from, in the order to try them: 0 its start, 1 its end. A
+/// detail view measures only from points inside its region (#37054), so an end outside is left out
+/// when the other is inside. Both for any other view, and for one that draws the model in another
+/// state (exploded, posed, another configuration), where the edge can lie elsewhere.
+pub fn ends_to_measure(s: &Session, view: u64, body: &str, edge: usize, path: &[u64]) -> Vec<usize> {
+    let inside = || {
+        let d = s.drawing(ADD).ok()?;
+        let resolved = d.resolve_view(view).ok()?;
+        let region = resolved.detail.as_ref()?;
+        let mut sessions = crate::drawing_view::ViewSessions::new(s);
+        if !std::ptr::eq(sessions.of_view(d, view), s) {
+            return None;
+        }
+        let ends = s.doc.edge_ends(&s.model, &EdgePick::Index { body: body.to_owned(), index: edge }, path).ok()?;
+        Some(ends.map(|p| region.contains(resolved.basis.to_local(p))))
+    };
+    match inside() {
+        Some([true, false]) => vec![0],
+        Some([false, true]) => vec![1],
+        _ => vec![0, 1],
+    }
+}
+
 /// The outline of face `face` (its index among body `body`'s faces, placed through `path`) that view
 /// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner. The face
 /// is named once, on the placed design, as `drawing.dimension.add` names a picked face, then read on
@@ -2068,6 +2092,28 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
     let round = from.doc.face_round(&from.model, &face)?;
     let outline = (round == RoundFace::Cylinder).then(|| cylinder_outline(from, &face, &basis, &on, at_mm)).flatten();
     Some(PickedOutline { round, outline, ends })
+}
+
+/// The outermost point of circle or arc edge `edge` of body `body` (placed through `path`) along
+/// `axis`, a direction on view `view`'s own axes: the farthest that way with `high`, else the least
+/// far. What a dimension across that edge ends at (#35223). Where the model splits the round into
+/// several edges, the point may lie on one that runs on from `edge` round the same circle. `None`
+/// when the view can't be placed or none of them reaches that point.
+pub fn picked_extreme(s: &Session, view: u64, body: &str, edge: usize, path: &[u64], axis: Vec2, high: bool) -> Option<Vec3> {
+    let basis = s.drawing(ADD).ok()?.resolve_view(view).ok()?.basis;
+    let along = along_view(&basis, LinearDirection::Along(axis))?;
+    let pick = EdgePick::Index { body: body.to_owned(), index: edge };
+    s.doc.edge_extreme_point(&s.model, &pick, path, along, if high { Extreme::High } else { Extreme::Low })
+}
+
+/// The flat face beside edge `edge` of body `body` that is square to `axis`, a direction on view
+/// `view`'s own axes, by its index among the body's faces
+/// ([`solidcraft_doc::Document::edge_face_square_to`]).
+pub fn picked_face_across(s: &Session, view: u64, body: &str, edge: usize, path: &[u64], axis: Vec2) -> Option<usize> {
+    let basis = s.drawing(ADD).ok()?.resolve_view(view).ok()?.basis;
+    let along = along_view(&basis, LinearDirection::Along(axis))?;
+    let pick = EdgePick::Index { body: body.to_owned(), index: edge };
+    s.doc.edge_face_square_to(&s.model, &pick, path, along)
 }
 
 /// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed

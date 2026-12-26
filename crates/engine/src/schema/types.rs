@@ -1104,7 +1104,7 @@ keyword_param!(
     "overflow",
     &["keep_edges", "roll_past"],
     "keep_edges or roll_past",
-    "What a chamfer bigger than a face beside its edge does at that face's far edge: roll_past (the default) cuts on past the edge at the same angle, also into the floor beside a low step; keep_edges runs the chamfer from its distance on the wider face to that far edge, so the edge and the face beyond it stay where they are and the chamfer is flatter or steeper than an equal one. Applies to one straight edge chamfered by equal distances; other chamfers cut past. The edge is kept only at the foot of a step: where the narrow face ends at an outside edge, such as the bottom of a plate, or where both faces beside the edge are narrower than the chamfer, it cuts past without a message. Matching ignores case."
+    "What a chamfer bigger than a face beside its edge does at that face's far edge: roll_past (the default) cuts on past the edge at the same angle, also into the floor beside a low step; keep_edges runs the chamfer from its distance on the wider face to that far edge, so the edge and the face beyond it stay where they are and the chamfer is flatter or steeper than an equal one. Applies to one straight edge chamfered by equal distances; other chamfers cut past. The edge is kept only at the foot of a step: where the narrow face ends at an outside edge, such as the bottom of a plate, where both faces beside the edge are narrower than the chamfer, or where something stands on the step or is cut into it across the line the chamfer starts on, it cuts past with a warning. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `overflow`.
@@ -1687,10 +1687,12 @@ pub fn edge_count_message(sent: usize) -> String {
     }
 }
 
-/// The most edges one command takes in an `edges` list (Fillet, Chamfer, Dogbone). solidcore's
-/// blends refuse more too (`crates/kernel-solidcore/src/blend.rs`), and the rebuild blends a
-/// pattern's copies together only up to as many (`KERNEL_MAX_PICKS` in `crates/doc/src/eval.rs`).
-pub const MAX_EDGE_PICKS: usize = 1000;
+/// The most edges one fillet or chamfer takes in an `edges` list (#35335): the kernel's
+/// [`solidcraft_kernel::MAX_BLEND_EDGES`], the most SMLib's blend takes, as [`MAX_FACE_PICKS`]
+/// is the most faces its Shell opens. A pattern of 256 studs has 1,024 upright edges to round.
+pub const MAX_EDGE_PICKS: usize = solidcraft_kernel::MAX_BLEND_EDGES;
+// `EdgeRefs`' schema description states the limit in words.
+const _: () = assert!(MAX_EDGE_PICKS == 4096);
 
 /// A list of 1 to `$max` picks, with the handler's messages for the list itself: `$count` gives
 /// the message for a list of the wrong length from the number of items sent. Like the handler,
@@ -1746,7 +1748,7 @@ pick_list!(
     "`edges` must be a list",
     MAX_EDGE_PICKS,
     edge_count_message,
-    "The edges, 1 to 1000."
+    "The edges, 1 to 4096."
 );
 
 /// A face of a body whose surface, extended, cuts like a plane: the `tool` of `solid.split_body`,

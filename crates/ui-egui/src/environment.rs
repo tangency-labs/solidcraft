@@ -45,6 +45,13 @@ pub(crate) trait ContextualEnvironment: Sync {
         self.context(app).is_some()
     }
 
+    /// The kinds of thing a click in the view can take while it is open (bits of
+    /// [`crate::selection::Accept`]): what it leaves out neither lights up under the pointer nor
+    /// is picked ([`crate::pick_policy`]). Everything unless the environment says otherwise.
+    fn picks(&self, _app: &SolveApp) -> crate::selection::Accept {
+        crate::pick_policy::EVERYTHING
+    }
+
     /// The tab selected on entry: [`Self::tab`] unless the environment says otherwise.
     fn entry_tab(&self, _app: &SolveApp) -> &'static str {
         self.tab()
@@ -79,6 +86,12 @@ pub(crate) trait ContextualEnvironment: Sync {
     /// Its card's rows, between the header and Cancel and Finish: standard kit rows, with
     /// anything advanced folded under More.
     fn card_rows(&self, _app: &mut SolveApp, _ui: &mut egui::Ui) {}
+
+    /// Whether its card, docked at a side, takes that column's whole height. Cancel and Finish
+    /// then stay where they are while rows come and go above them.
+    fn card_fills_column(&self) -> bool {
+        false
+    }
 
     /// The labels of the Cancel and Finish pair at the foot of its card.
     fn card_actions(&self, _app: &SolveApp) -> (String, String) {
@@ -247,6 +260,11 @@ impl ContextualEnvironment for Form {
 
     fn card_rows(&self, app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::forms_prototype::card_rows(app, ui);
+    }
+
+    // The Form's background jobs add rows on their own, under a pointer already on Finish.
+    fn card_fills_column(&self) -> bool {
+        true
     }
 
     fn card_actions(&self, app: &SolveApp) -> (String, String) {

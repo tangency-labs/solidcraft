@@ -14,9 +14,6 @@ use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonic
 use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, WallLimits};
 
 pub use solidcraft_kernel_api::BoolOp;
-
-/// A box enclosing an edge's exact curve, least corner then greatest; `None` where there is none.
-pub type EdgeBox = Option<([f64; 3], [f64; 3])>;
 pub use solidcraft_kernel_api::body_values::{
     BodyDistance, BoundaryEdge, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PhysicalMaterial, PointClass, RayPick,
     UsePcurve,
@@ -36,6 +33,8 @@ pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_
 /// How [`Body::export_mesh`] meshes and what it reports: kernel-api's values, as the solidcore
 /// build names them.
 pub use solidcraft_kernel_api::mesh_export::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
+/// The most edges one fillet or chamfer blends: kernel-api's value.
+pub use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
 /// A corner's default setback, a short setback's words and the helix's turns: kernel-api's values.
 pub use solidcraft_kernel_api::op_values::{DEFAULT_SETBACK_FACTOR, MAX_HELIX_TURNS, SETBACK_AT_LEAST};
 /// The iso grid's and the boundary surface's limits: kernel-api's values.
@@ -459,6 +458,12 @@ impl Body {
         refused("the edge nearest a point")
     }
 
+    /// The edge of `lines` nearest `p`: none in the stub build, which measures no edge.
+    #[must_use]
+    pub fn nearest_edge_on_lines(_lines: &[Vec<Vec3>], _p: Vec3) -> Option<(usize, f64)> {
+        unanswered("Body::nearest_edge_on_lines", None)
+    }
+
     /// The face `p` lies on.
     ///
     /// # Errors
@@ -545,6 +550,22 @@ impl Body {
     /// Always, in the stub build: it meshes no body.
     pub fn mesh(&self, _tolerance: &MeshTolerance) -> Result<Mesh> {
         refused("a mesh of the body")
+    }
+
+    /// An authored vertex on a mesh facet group.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it holds no mesh body.
+    pub fn mesh_facet_point(&self, _face: usize, _tol: f64) -> Result<Option<Vec3>> {
+        refused("a mesh facet point")
+    }
+
+    /// Distance to a mesh facet group.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it holds no mesh body.
+    pub fn mesh_facet_distance(&self, _face: usize, _at: Vec3, _tol: f64) -> Result<f64> {
+        refused("a mesh facet distance")
     }
 
     /// [`Body::mesh`] at `t`, given a plan made of this body at `t`.
@@ -970,22 +991,6 @@ impl Body {
         refused("closest to a point")
     }
 
-    /// A box for each edge that encloses its exact curve.
-    ///
-    /// # Errors
-    /// Always, in the stub build.
-    pub fn edge_boxes(&self) -> Result<Vec<EdgeBox>> {
-        refused("edge boxes")
-    }
-
-    /// The edge nearest `p` and its distance, pruned by the edge boxes.
-    ///
-    /// # Errors
-    /// Always, in the stub build.
-    pub fn nearest_edge_by_boxes(&self, _boxes: &[EdgeBox], _p: [f64; 3], _solves: &mut usize) -> Result<Option<(usize, f64)>> {
-        refused("nearest edge")
-    }
-
     /// The points of faces `faces` nearest each of `points`.
     ///
     /// # Errors
@@ -1258,6 +1263,15 @@ impl Body {
     /// Always: the stub's refusal.
     pub fn material_points(&self, _max: usize) -> Result<Vec<Vec3>> {
         refused("Body::material_points")
+    }
+
+    /// Points on its faces with the area each stands for: refused, the stub has no kernel to
+    /// evaluate a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn area_samples(&self, _spacing: f64, _max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        refused("Body::area_samples")
     }
 
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the
@@ -2182,6 +2196,14 @@ pub fn boolean(_a: &Body, _b: &Body, _op: BoolOp) -> Result<Option<Body>> {
     refused("boolean")
 }
 
+/// `body` cut by `tools` one after the other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn cut_in_turn(_body: &Body, _tools: &[&Body]) -> Result<Vec<Option<Body>>> {
+    refused("cuts")
+}
+
 /// The union of `bodies`.
 ///
 /// # Errors
@@ -2374,6 +2396,14 @@ pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_
 /// Always, in the stub build.
 pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<Region2>> {
     refused("plane section")
+}
+
+/// The regions where `plane` cuts `body`, measured.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn section_measure(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<solidcraft_kernel_api::SectionRegion>> {
+    refused("section measure")
 }
 
 /// Planar regions `a` combined with `b` by `op`.
@@ -2949,6 +2979,7 @@ mod tests {
         assert_eq!(crate::SEAM_ANGLE, solidcraft_kernel_api::op_values::SEAM_ANGLE);
         // A held body has no sweep for an Offset Face to lose, and no frame a thread starts on.
         assert_eq!(crate::sweep_face_count(&body), 0);
+        assert!(crate::extended_rounds(&body).is_empty());
         let axis = cad_geom::vec_geom::Vec3Geom::unit(Vec3::new(0.0, 0.0, 1.0)).unwrap();
         let bore = crate::CylinderFace { axis_point: o, axis, radius: 1.0, start: 0.0, end: 1.0, internal: true };
         assert_eq!(crate::cylinder_start_at(&body, o, &bore, |_| Some(0.0)), None);
@@ -2996,6 +3027,8 @@ mod tests {
         assert_eq!(body.into_ready_for_tests().face_count(), 6);
         assert_eq!(body.keeping_plans().face_count(), 6);
         assert!(body.mesh_plan(&MeshTolerance::chord(0.1)).is_err());
+        assert!(body.mesh_facet_point(0, 0.1).is_err());
+        assert!(body.mesh_facet_distance(0, Vec3::ZERO, 0.1).is_err());
         assert!(crate::step_export(&[&body], "test").is_err());
         let tool = crate::SplitTool::Plane(Plane::XY);
         assert!(crate::split_faces(&body, &[0], &tool).is_err());

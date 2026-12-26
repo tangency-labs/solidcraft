@@ -15,12 +15,13 @@ pub(crate) type Tool = ops::Patch;
 /// solidcore-ops' error as the capi's: a status the surface or the intersector answered with as
 /// that status, a curve that is no B-spline as [`Error::Unsupported`], a point that is not
 /// finite as before; a failure of the kernel's in its own words ([`super::call::error`]).
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 fn ssi_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
+    if let (Some(status), None) = (e.passed_status(), &detail) {
+        return Error::Status(status);
+    }
     match (e, detail) {
-        (Ops::Status(status), None) => Error::Status(status),
-        // a generic failure named by ops (`generic_status` keeps its 1001 for the status readers)
+        // a generic failure named by ops, in its own words
         (e @ Ops::NoSectorForNewEdgeuse, None) => Error::Refused(e),
         (Ops::Unsupported(ops::CURVE_NOT_BSPLINE), None) => Error::Unsupported,
         (Ops::Refused { reason: ops::POINT_NOT_FINITE, .. }, None) => Error::Solidcore(format!("{call}: {}", ops::POINT_NOT_FINITE)),

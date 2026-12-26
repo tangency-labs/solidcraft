@@ -81,7 +81,7 @@ first and last point are apart, and a line then closes the profile.
 How a body, face or component looks on screen and in renders.
 
 An appearance sets colour and surface finish only. It has no effect on mass or strength. Compare
-*material* and *display opacity*.
+*material*, *display opacity* and *identification colour*.
 
 - **In SolidCraft:** `appearance.assign`, `appearance.library`, `appearance.list`; the
   `appearances` design-file key.
@@ -592,6 +592,16 @@ features are computed.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
 
+### identification colour
+
+A colour that distinguishes a feature, body or component in the modelling view.
+
+The design saves the colour separately from the *appearance* and *material*. Renders and
+exports ignore it.
+
+- **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
+  **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
+
 ### interleaved grooves
 
 The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
@@ -603,6 +613,23 @@ of the thread then advancing that many pitches.
 - **Elsewhere:** number of starts, multi-start thread, multiple-start thread, number of leads.
 - **For translators:** a count of grooves wound together; not the turns of one groove along the
   thread, and not the end the thread starts from.
+
+### Interpolate
+
+A Form edit that moves control points until the Form's surface passes through the places where
+the points were.
+
+A Form's surface lies inside its cage and misses its control points. Interpolate solves for the
+cage whose surface passes through them, and tells the largest deviation that remains.
+
+- **In SolidCraft:** `form.prototype.interpolate` with `vertices`; the `interpolate` of its reply
+  and of a `form.prototype.tool.preview` reply (`points`, `held`, `moved`, `largest_move`,
+  `before`, `deviation`); **Interpolate** in the Forms panel's alignment section.
+- **Don't use:** fit (Finish fits CAD surfaces to a Form), snap, pull (Pull moves points onto a
+  body), surface points (a choice of which points an edit moves).
+- **Elsewhere:** interpolating subdivision, limit-point fitting, pass through points, cage fitting.
+- **For translators:** the mathematical term, as in "the curve interpolates its points": the
+  surface passes through them. Not a blend between two shapes or two values.
 
 ### item number
 
@@ -670,7 +697,8 @@ Each edit gives the entry a new revision. A library folder holds one file per en
 name is only a label.
 
 - **In SolidCraft:** `solidcraft_io::library::Listed` and the catalog's `Entry` (`id`, `revision`,
-  `provenance`, `definition`); the `materials/` and `appearances/` folders of a library folder.
+  `provenance`, `definition`); the `materials/` and `appearances/` folders of a library folder, where a
+  material can also be a card file (`id`, `look`, `card`).
 - **Don't use:** item, record, preset (a starter appearance's own word).
 - **Elsewhere:** library material, library appearance, asset.
 - **For translators:** one thing kept in a library; not a line of a list or a table.
@@ -820,7 +848,8 @@ A card is checked when it is read and never changes the density used for mass. S
 *value basis*, a direction and a test method to each value, and more kinds of value. Schema 3
 adds the design values of wrought metal: grain directions across the rolling direction,
 compressive yield and bearing strength, compression and shear modulus, and the product form and thickness
-range a value holds for.
+range a value holds for. Schema 4 adds the diameter, cross-section area and temperature ranges and the
+place in a casting a value holds for, and reduction of area.
 
 - **In SolidCraft:** `solidcraft_doc::physical_material::MaterialCard`; the `physical_card` key of
   `material.create`, `material.edit` and `user_materials`; `material.properties.validate`.
@@ -1334,6 +1363,19 @@ Smooth takes the whole step, Even out only the part of it that lies along the ca
 - **For translators:** Smooth is the action here, not the soft selection falloff of the same
   name; Even out spreads the points evenly and is not "flatten".
 
+### snap (while drawing)
+
+The place near the cursor that a drawing tool puts the next point on: a sketch point, the crossing
+of two curves, the midpoint of a line, or the nearest place on a curve.
+
+The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
+point stays on it while the cursor moves.
+
+- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`.
+- **Don't use:** magnet, osnap.
+- **Elsewhere:** object snap, inference, quick snap.
+- **For translators:** not a snap fit, which is a plastic part's catch.
+
 ### standard part
 
 A ready-made component, such as a screw, nut, washer, pin or bearing, that SolidCraft builds from
@@ -1365,7 +1407,10 @@ A point of a Form where more or fewer than four patches meet, or more than three
 boundary.
 
 - **In SolidCraft:** Check Form CAD (`form.prototype.validate`) sorts the fitted patches' seams by
-  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`).
+  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`). On a
+  T-spline Surface, an inner cage point where 3, or 5 and more, charts meet: `surface.tspline`
+  with `sides` makes one, `surface.tspline.net` lists them (`stars`), and the cage editor's Split
+  Round Star Point and Merge Round Star Point act on the rings round one.
 - **Don't use:** pole, singular point.
 - **Elsewhere:** extraordinary vertex, irregular vertex.
 - **For translators:** not a star shape or a rating star.
@@ -1597,6 +1642,8 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | the room a Combine cut leaves round its tools | offset (Combine) | the Combine dialog's Offset, `ui.combine_offset` |
 | | the room between a tab and its slot, on each side | clearance (joint) | the Tab and Slot dialog's Clearance row, `ui.tab_slot.clearance` |
 | | the radial room a modelled thread's profile is moved by, so printed parts fit | clearance (thread) | the Thread dialog's Clearance row, `ui.thread_clearance` |
+| Finish | end a mode or a sketch | finish | the green check mark of Assemble and Annotate mode, `Finish` |
+| | how a surface is treated: brushed, powder coated | surface finish | Design Properties, the bill of materials, `ui.design_properties.finish` |
 | Fit | fit the view to the model | fit (view) | the view's Fit action, `ui.fit` |
 | | how much room a clearance hole leaves around the bolt | clearance fit | the Hole dialog's Fit, `ui.clearance_fit` |
 | Flat | a hole's flat bottom | flat bottom | the Hole dialog's tip |

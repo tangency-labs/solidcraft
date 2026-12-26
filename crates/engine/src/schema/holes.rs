@@ -86,6 +86,10 @@ pub struct Hole {
     /// The thread from a tapped hole or a modeled thread cut into its wall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<HoleThread>,
+    /// How much of `depth` the thread covers, in mm: a counterbore above it and an unthreaded
+    /// length are not counted. Absent without a thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_depth: Option<f64>,
     /// The counterbore at the entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterbore: Option<Counterbore>,
@@ -93,6 +97,10 @@ pub struct Hole {
     /// countersink's head clearance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub countersink: Option<Countersink>,
+    /// The whole axial profile, from the entry on: listed only when `diameter`, `counterbore`
+    /// and `countersink` don't describe all of it (a further step, a chamfer at the far end).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<HoleStage>,
     /// The feature that made the hole's wall, when its face name traces to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_feature: Option<SourceFeature>,
@@ -141,6 +149,25 @@ pub struct Countersink {
     pub angle_deg: f64,
 }
 
+/// One stage of a hole's axial profile.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct HoleStage {
+    /// `cylinder` or `cone`.
+    pub kind: String,
+    /// The depth from the entry where it starts, in mm.
+    pub from: f64,
+    /// The depth from the entry where it ends, in mm.
+    pub to: f64,
+    /// Its diameter at `from`, in mm.
+    pub diameter: f64,
+    /// A cone's diameter at `to`, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_diameter: Option<f64>,
+    /// A cone's included angle, in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
+}
+
 /// The feature a hole traces to.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SourceFeature {
@@ -162,12 +189,19 @@ pub struct HoleGroup {
     /// The thread designation, when tapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
+    /// How much of the depth the thread covers, in mm, when tapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_depth: Option<f64>,
     /// The counterbore, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterbore: Option<Counterbore>,
     /// The countersink, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub countersink: Option<Countersink>,
+    /// The whole axial profile, as the first member's `stages`; absent when the fields above
+    /// describe all of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<HoleStage>,
     /// How many holes have this specification.
     pub quantity: usize,
     /// The members, as indices into `holes`.
