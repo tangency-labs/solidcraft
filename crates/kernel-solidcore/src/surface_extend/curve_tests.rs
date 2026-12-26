@@ -123,15 +123,37 @@ fn a_line_that_meets_the_edge_at_its_corner_adds_the_wedge() {
 }
 
 /// A curve that runs along the edge itself as far as y = 10 and then leaves it, to x = 26 at y = 20: the sheet
-/// grows by the wedge past y = 10 alone, 6 · 10 / 2 = 30, to 430, or the kernel can't cut along the edge and
-/// refuses. Never another sheet.
+/// grows by the wedge past y = 10 alone, 6 · 10 / 2 = 30, to 430, and nothing is said.
 #[test]
-fn a_curve_along_part_of_the_edge_adds_the_rest_or_is_refused() {
+fn a_curve_along_part_of_the_edge_adds_the_rest() {
     let curve =
         vec![PathSeg::Line { a: at(20.0, -5.0, 0.0), b: at(20.0, 10.0, 0.0) }, PathSeg::Line { a: at(20.0, 10.0, 0.0), b: at(29.0, 25.0, 0.0) }];
-    match up_to(&sheet(), &EDGE, &[curve], ExtendMode::Natural) {
-        Ok((out, notes)) => assert!(rel(area(&out), 430.0) < 1e-6 && notes.is_empty(), "{} {notes:?}", area(&out)),
-        Err(e) => assert!(matches!(e, KernelError::Invalid(_)), "{e}"),
+    let (out, notes) = up_to(&sheet(), &EDGE, &[curve], ExtendMode::Natural).unwrap();
+    assert!(rel(area(&out), 430.0) < 1e-6 && notes.is_empty(), "{} {notes:?}", area(&out));
+}
+
+/// The quarter cylinder's top arc up to the slanted ellipse z = 26 + 0.3 x on the cylinder, at its size, a
+/// tenth and a hundredth of it: the new edge is the ellipse, up to z = 29 at x = 10. The kernel places
+/// that edge within its working tolerance whatever the size (2e-6 mm off was measured on a cylinder of radius
+/// 0.1), which on a small sheet is more than half of what Stitch closes: still nothing to say. One
+/// that lies outside the cylinder by 3 % of its radius is told at every size.
+#[test]
+fn a_small_sheet_up_to_a_curve_on_it_has_nothing_to_say() {
+    for k in [1.0, 0.1, 0.01] {
+        let round = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0 * k, start: 0.0, sweep: FRAC_PI_2 }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[round], 0.0, 20.0 * k).unwrap();
+        let ellipse = |out: f64| {
+            let (r, w) = (10.0 * k + out, 0.5f64.sqrt());
+            let p = |x: f64, y: f64, w: f64| HPoint { x: x * w, y: y * w, z: (26.0 * k + 0.3 * x) * w, w };
+            vec![PathSeg::Bezier(crate::point_path::SpaceBezier::new(&[p(r, 0.0, 1.0), p(r, r, w), p(0.0, r, 1.0)]).unwrap())]
+        };
+        let d = 10.0 * k * 0.5f64.sqrt();
+        let pick = [at(d, d, 20.0 * k)];
+        let (out, notes) = up_to(&tube, &pick, &[ellipse(0.0)], ExtendMode::Natural).unwrap();
+        assert!(notes.is_empty(), "{k}: {notes:?}");
+        assert!((measure(&out).unwrap().bbox.max.z - 29.0 * k).abs() < 1e-4 * k + 2e-5, "{k}: {:?}", measure(&out).unwrap().bbox);
+        let (_, notes) = up_to(&tube, &pick, &[ellipse(0.3 * k)], ExtendMode::Natural).unwrap();
+        assert!(notes.iter().any(|n| matches!(n, ExtendNote::PassesCurveBy { .. })), "{k}: {notes:?}");
     }
 }
 

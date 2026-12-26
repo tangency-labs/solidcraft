@@ -19,9 +19,9 @@
 //!
 //! The new edge is then measured against the curve all along ([`solidcore_ops::curve_spread`]: the
 //! largest distance, with a bound on what is missed). Where it is farther off than two such edges may be
-//! for Stitch to close at its default tolerance, that is said: how far, and where. An edge that runs on
-//! past an end of the curve is told apart ([`ExtendNote::PassesCurveBy`],
-//! [`ExtendNote::RunsPastCurveEnd`]).
+//! for Stitch to close at its default tolerance, and than the kernel's working tolerance, that is said:
+//! how far, and where. An edge that runs on past an end of the curve is told apart
+//! ([`ExtendNote::PassesCurveBy`], [`ExtendNote::RunsPastCurveEnd`]).
 
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
@@ -77,8 +77,12 @@ pub fn extend_up_to_curve(
     Ok((out, notes))
 }
 
-/// How near two ends of the pieces of a curve are the same point: the kernel's working tolerance.
-const JOINS: f64 = 1e-5;
+/// The kernel's working tolerance: how far off its exact place an edge may lie where two surfaces meet, on
+/// a sheet of any size.
+const WORKING: f64 = 1e-5;
+
+/// How near two ends of the pieces of a curve are the same point.
+const JOINS: f64 = WORKING;
 
 /// How near two ends that are not the same point are taken for a joint that was missed, to say by how
 /// much, rather than for two curves.
@@ -327,7 +331,9 @@ fn plane_round(chain: &[PathSeg], middles: &[Vec3], on: f64) -> Result<Round> {
 
 /// What is to be said of `out` (`body` extended up to `tool`, the curve `chain`'s): how far its new
 /// edge is from the curve at the most, beside it and past its ends. Beside it, where that is more than
-/// half the gap Stitch closes at its default tolerance: two sheets up to one curve may each be off it.
+/// half the gap Stitch closes at its default tolerance: two sheets up to one curve may each be off it. On a
+/// sheet under about 20 mm that is less than [`WORKING`], by which a new edge may be off a curve that does
+/// lie on the extension: there, where it is more than that.
 ///
 /// # Errors
 /// [`KernelError::Failed`] where the new edge is not found or can't be measured.
@@ -337,16 +343,16 @@ fn off_the_curve(body: &Body, out: &Body, tool: &SplitTool, chain: &[PathSeg]) -
     if new.is_empty() {
         return Err(KernelError::Failed("extend: the extension's new edge could not be found to measure it against the curve".into()));
     }
-    let stitches = 0.5 * crate::surfaces::default_stitch_tolerance(out.size());
+    let told = (0.5 * crate::surfaces::default_stitch_tolerance(out.size())).max(WORKING);
     let sweep = match tool {
         SplitTool::Curves3d { wires } => wires.first().map(|w| [w.along.x, w.along.y, w.along.z]),
         _ => None,
     };
-    let how = Reading { closed: closes(chain), sweep, on, within: 0.1 * stitches };
+    let how = Reading { closed: closes(chain), sweep, on, within: 0.1 * told };
     let spread = solidcore_ops::curve_spread::spread(&new, &crate::point_path::record_curves_of_path(chain)?, &how)
         .map_err(|e| failed("the new edge's distance from the curve", e.to_string()))?
         .ok_or_else(|| KernelError::Failed("extend: the new edge's distance from the curve could not be measured".into()))?;
-    let beside = spread.beside.filter(|s| s.distance + spread.within > stitches);
+    let beside = spread.beside.filter(|s| s.distance + spread.within > told);
     let beside = beside.map(|s| ExtendNote::PassesCurveBy { distance: s.distance, at: Vec3::from(s.at) });
     let past = spread.past.map(|s| ExtendNote::RunsPastCurveEnd { distance: s.distance, at: Vec3::from(s.at) });
     Ok(beside.into_iter().chain(past).collect())
