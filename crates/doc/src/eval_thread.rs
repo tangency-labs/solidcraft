@@ -169,9 +169,11 @@ pub(super) struct ThreadAsk<'a> {
     /// A tapped hole's thread: `designation` names a thread with an internal side
     /// ([`forms::tapped_thread`]).
     pub tapped: bool,
-    /// The ends of a tapped hole's wall, on its axis: a wall in several faces can reach past the
-    /// one at the point asked, and the thread runs along all of it (#40892).
-    pub wall: Option<(Vec3, Vec3)>,
+    /// A tapped hole's wall: the number of its body, and its ends on the hole's axis. A wall in
+    /// several faces can reach past the one at the point asked, and the thread runs along all of
+    /// it. Another body, such as a plate in a slot across the hole, can have a wall at that point
+    /// too (#40892).
+    pub wall: Option<(usize, Vec3, Vec3)>,
     /// A design saved before holes were sized by their nominal diameter: with no designation, a
     /// hole is matched by its drill alone ([`forms::fit`] with `FitRule::DrillOnly`), so it keeps
     /// its size.
@@ -396,19 +398,14 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             })
             .collect()
     };
-    let mut found = search(true);
-    if found.is_empty() {
-        found = search(false);
-    }
-    // A tapped hole asks at a point on the wall it means. Another body beside it, such as a plate in
-    // a slot across the hole, has a wall on the same cylinder as near as that, but not there (#40892).
-    if ask.wall.is_some() && found.len() > 1 {
-        let holds =
-            |i: usize| st.bodies.get(i).is_some_and(|b| b.body.faces_within(p, b.body.tolerance().max(1e-6)).is_ok_and(|faces| !faces.is_empty()));
-        if found.iter().any(|(i, _)| holds(*i)) {
-            found.retain(|(i, _)| holds(*i));
-        }
-    }
+    let found: Vec<(usize, kernel::CylinderFace)> = if let Some((i, ..)) = ask.wall {
+        #[cfg(test)]
+        super::cost_tests::count(|c| c.cylinder_search += 1);
+        st.bodies.get(i).and_then(|b| kernel::cylinder_face_at(&b.body, p)).map(|c| (i, c)).into_iter().collect()
+    } else {
+        let own = search(true);
+        if own.is_empty() { search(false) } else { own }
+    };
     let (bi, cyl) = found
         .into_iter()
         .min_by(|a, b| {
@@ -437,7 +434,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // A bore that a cut across it split (a cross hole) is one cylinder in pieces: a Thread runs
     // along all of them, as it does when it was made before the cut (#23507), and a pick on any
     // piece is the same thread. A tapped hole lists its wall's pieces itself (#13505).
-    let joined = if ask.tapped { ask.wall.and_then(|ends| wall_span(&cyl, ends)) } else { pieces_span(&mb.body, &cyl) };
+    let joined = if ask.tapped { ask.wall.and_then(|(_, from, to)| wall_span(&cyl, (from, to))) } else { pieces_span(&mb.body, &cyl) };
     let cyl = match joined {
         Some((start, end)) => kernel::CylinderFace { start, end, ..cyl },
         None => cyl,

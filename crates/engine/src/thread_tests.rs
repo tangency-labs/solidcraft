@@ -8025,6 +8025,62 @@ fn threads_on_both_sides_of_a_gap_are_in_step() {
     }
 }
 
+/// #40892: a slot whose edge lies halfway down the hole, where the walls of the plate in it and of
+/// the slotted body share an edge. Each body still gets its own thread, whichever was made first:
+/// the slotted one is the part with the thread made before the slot, and the plate loses as much of
+/// its bore as it does alone. With the plate made first the M8 hole was refused, the M5 one left the
+/// slotted body uncut, and a cosmetic thread was listed on the plate for both.
+#[test]
+fn a_plate_whose_edge_is_halfway_down_the_hole_leaves_the_slotted_body_its_thread() {
+    for (thread, wide) in [("M8x1.25", 1.7188), ("M5x0.8", 1.1)] {
+        for hand in ["right", "left"] {
+            let make = |steps: &[&str], modeled: bool| {
+                let mut s = Session::default();
+                let top = if steps.contains(&"part") { 12.0 } else { 6.0 + wide };
+                for step in steps {
+                    let (command, params) = match *step {
+                        "plate" => (
+                            "solid.box",
+                            json!({"corner": [-1, 1, 6], "length": 62, "width": 14, "height": wide, "operation": "new", "body_name": "Plate"}),
+                        ),
+                        "part" => (
+                            "solid.box",
+                            json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 12, "operation": "new", "body_name": "Part"}),
+                        ),
+                        "slot" => (
+                            "solid.box",
+                            json!({"corner": [-1, -1, 6], "length": 62, "width": 16, "height": wide, "operation": "cut", "targets": ["Part"]}),
+                        ),
+                        _ => (
+                            "solid.hole",
+                            json!({"position": [10, 10, top], "direction": [0, 0, -1], "thread": thread, "hand": hand, "modeled": modeled}),
+                        ),
+                    };
+                    let made = run(&mut s, command, params);
+                    assert!(made["warning"].is_null(), "{thread} {hand}, {steps:?}: {made}");
+                }
+                s
+            };
+            let size = |s: &Session, body: &str| solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap().volume;
+            let part = size(&make(&["part", "hole", "slot"], true), "Part");
+            let plate = size(&make(&["plate", "hole"], true), "Plate");
+            for order in [["plate", "part", "slot", "hole"], ["part", "slot", "plate", "hole"]] {
+                let s = make(&order, true);
+                let got = (size(&s, "Part"), size(&s, "Plate"));
+                assert!((got.0 - part).abs() < 2e-3 && (got.1 - plate).abs() < 2e-3, "{thread} {hand}, {order:?}: {got:?} against {part}, {plate}");
+                let listed = make(&order, false);
+                for (body, want) in [("Part", (0.0, 12.0)), ("Plate", (6.0, 6.0 + wide))] {
+                    let got = thread_spans(&listed, body);
+                    assert!(
+                        got.len() == 1 && (got[0].0 - want.0).abs() < 1e-6 && (got[0].1 - want.1).abs() < 1e-6,
+                        "{thread} {hand}, {order:?}, {body}: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// #40892: another body in that slot has a wall of its own there and gets its own thread, whichever
 /// body was made first, and the slotted body's thread is the same as without it. A thread depth
 /// stops each of them, though the inner one ends before the one round it.
@@ -8146,7 +8202,7 @@ fn tapped_holes_saved_by_0_72_0_open_as_saved() {
         let body = &state.bodies.first().unwrap().body;
         for z in [1.1, 3.0, 5.3, 6.3 + wide, 9.6, 11.2] {
             let turned = (z + 0.8) / 0.8 * std::f64::consts::TAU;
-            let at = |angle: f64| Vec3::new(10.0 - 2.35 * angle.sin(), 10.0 + 2.35 * angle.cos(), z);
+            let at = |angle: f64| Vec3::new(10.0 - 2.35 * angle.det_sin(), 10.0 + 2.35 * angle.det_cos(), z);
             assert!(!body.contains(at(turned)), "{file}: the groove at {z} mm");
             assert!(body.contains(at(turned + PI)), "{file}: the tooth at {z} mm");
         }

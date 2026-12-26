@@ -1955,12 +1955,12 @@ fn warn_short_thread(warning: &mut Option<String>, short: Option<(f64, f64)>) {
 /// through hole, including a depth equal to the plate). A through hole may be given a thread
 /// longer than the plate (#34136). A thread that stops in a gap before another wall, or that is
 /// longer than a blind hole's own wall, is still noted (#30844).
-fn overrun_thread(depth: f64, first: f64, end: f64, walls: &[(f64, f64, Vec3)], reach: f64, exits: bool) -> Option<(f64, f64)> {
+fn overrun_thread(depth: f64, first: f64, end: f64, walls: &[TappedWall], reach: f64, exits: bool) -> Option<(f64, f64)> {
     let wall = end - first;
     if !(depth.is_finite() && wall.is_finite() && depth > wall + 1e-9) {
         return None;
     }
-    let gap_before_more = walls.iter().any(|(lo, _, _)| *lo > end + 1e-9 && *lo < reach);
+    let gap_before_more = walls.iter().any(|(lo, ..)| *lo > end + 1e-9 && *lo < reach);
     if !gap_before_more && (exits || reach > end + 1e-6) {
         return None;
     }
@@ -22038,22 +22038,26 @@ fn hole_position(vals: &BTreeMap<String, Value>, position: &crate::FacePick, at:
     Ok(p)
 }
 
+/// A piece of a hole's wall: its start and end from the hole's entry along it, a point on it, and
+/// the number of the body it is a wall of.
+type TappedWall = (f64, f64, Vec3, usize);
+
 // Pick an actual cylindrical wall, not a depth derived from its radius: a large pipe bore can
 // be shallow or pass through a thin plate. Reading its finite face also skips a wider entry
 // pocket and keeps metadata attached to the narrow cylindrical bore.
 //
 // A hole drilled across a pocket or a slot leaves its wall in pieces along the axis (#13505):
 // every piece the hole reaches (`reach`, its depth from `entry`) is returned, nearest the entry
-// first, each as (its start and end from the entry along `inward`, a point on it). Pieces of one body
+// first ([`TappedWall`]). Pieces of one body
 // less than `across` apart are one ([`joined_walls`]).
-fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64, across: f64) -> Vec<(f64, f64, Vec3)> {
+fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64, across: f64) -> Vec<TappedWall> {
     let tol = (radius * 1e-6).max(1e-6);
-    let mut walls: Vec<(f64, f64, Vec3)> = Vec::new();
+    let mut walls: Vec<TappedWall> = Vec::new();
     // The lengths of the wall faces of the bodies before, as they are, not joined: a body in the
     // gap of another one's wall, or round it, has a wall of its own there. Where two bodies overlap
     // in space, the hole's wall there is threaded once, in the first of them, as it always was.
     let mut taken: Vec<(f64, f64)> = Vec::new();
-    for body in &st.bodies {
+    for (index, body) in st.bodies.iter().enumerate() {
         // A wall found lies on the line through `entry` along `inward`, give or take its radius
         // (and the slant its axis may have off `inward` over the body's distance), and its
         // faces lie in the body's exact box: a body whose box that line misses by more holds
@@ -22095,8 +22099,8 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
             let guess = entry + inward * mid + inward.any_perp() * radius;
             let held = faces.iter().any(|&face| matches!(body.body.point_lies_on_face(face, guess, tol), Ok(Some(_))));
             match faces.first() {
-                Some(&face) if !held => walls.push((lo, hi, wall_probe(body, face, guess, radius, tol))),
-                _ => walls.push((lo, hi, guess)),
+                Some(&face) if !held => walls.push((lo, hi, wall_probe(body, face, guess, radius, tol), index)),
+                _ => walls.push((lo, hi, guess, index)),
             }
         }
     }
@@ -35533,7 +35537,7 @@ fn hole_threads(
     let ease = thread::runout(vals, ease_out)?;
     // Everything that can fail is found before anything is cut or listed, so a copy that
     // cannot take the thread is left unthreaded rather than failing the whole feature.
-    let plan = |st: &ModelState, p: Vec3, walls: Vec<(f64, f64, Vec3)>, reach: f64, leaves: bool| -> Result<Tapped> {
+    let plan = |st: &ModelState, p: Vec3, walls: Vec<TappedWall>, reach: f64, leaves: bool| -> Result<Tapped> {
         if pipe && walls.is_empty() {
             return Err(DocError::Invalid("no cylindrical pipe-thread wall remains".into()));
         }
@@ -35552,11 +35556,12 @@ fn hole_threads(
             })
         };
         // A pipe thread is one taper from the entry: its first wall only.
-        let walls: Vec<(f64, f64, Vec3)> = match walls.first() {
-            None => vec![(0.0, f64::INFINITY, p + dir.any_perp() * r + dir * (r * 0.5))],
+        let walls: Vec<TappedWall> = match walls.first() {
+            None => vec![(0.0, f64::INFINITY, p + dir.any_perp() * r + dir * (r * 0.5), 0)],
             Some(first) if pipe => vec![*first],
             Some(_) => walls,
         };
+        let along = |(lo, hi, _, body): &TappedWall| (!guessed).then(|| (*body, p + dir * *lo, p + dir * *hi));
         // The thread depth runs from where the first wall starts, through every piece
         // of the wall it reaches (#13505).
         let first = walls.first().map_or(0.0, |w| w.0);
@@ -35580,13 +35585,13 @@ fn hole_threads(
             // gap, notes that (#30844). A through hole, including one whose depth ends on the
             // exit face, does not (#34136).
             let reached = stop.and_then(|s| walls.iter().filter(|w| s > w.0).max_by(|a, b| a.1.total_cmp(&b.1)));
-            if let (Some(depth), Some((_, end, _))) = (thread_depth, reached)
+            if let (Some(depth), Some((_, end, ..))) = (thread_depth, reached)
                 && let Some(note) = overrun_thread(depth, first, *end, &walls, reach, leaves)
             {
                 short.set(Some(note));
             }
             let mut on = Vec::new();
-            for (lo, hi, wall) in &walls {
+            for piece @ (lo, hi, wall, _) in &walls {
                 let extent = match stop {
                     None => thread::Extent::Full,
                     Some(s) if s >= *hi => thread::Extent::Full,
@@ -35595,19 +35600,18 @@ fn hole_threads(
                 };
                 // A piece past the first starts at its end nearest the entry.
                 let from = if on.is_empty() { p } else { p + dir * *lo };
-                let wall_ends = Some((p + dir * *lo, p + dir * *hi));
-                let ask = thread::ThreadAsk { modeled: true, extent, from: Some(from), ease_out: ease, wall: wall_ends, ..ask };
+                let ask = thread::ThreadAsk { modeled: true, extent, from: Some(from), ease_out: ease, wall: along(piece), ..ask };
                 on.push(on_wall(st, *wall, &ask)?);
             }
             thread::on_one_helix(&mut on)?;
             return Ok(Tapped::Cut(on));
         }
         let mut threads = Vec::new();
-        for (lo, hi, wall) in &walls {
+        for piece @ (lo, _, wall, _) in &walls {
             if stop.is_some_and(|s| s <= *lo) {
                 break;
             }
-            let ask = thread::ThreadAsk { wall: Some((p + dir * *lo, p + dir * *hi)), ..ask };
+            let ask = thread::ThreadAsk { wall: along(piece), ..ask };
             threads.push(on_wall(st, *wall, &ask)?.info);
         }
         if let Some(depth) = thread_depth {
