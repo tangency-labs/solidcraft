@@ -6,7 +6,7 @@ description: Use when building a new part, enclosure, bracket, plate, flange or 
 # SolidCraft modeling
 
 ## Overview
-Work the part out as numbers first. Then build it in a few large `batch` calls, and check each stage against values you computed yourself. A clean build takes 3-4 build batches, about 10-13 calls with the checks. Command shapes, plane axes, ids, reply sizes and known traps are in `reference.md` next to this file, so you do not need to explore the command catalog.
+Work the part out as numbers first. Then build it and check each stage against values you computed yourself. Pick the tool by the work: **`run_script`** (one TypeScript program, see "Code mode" below) when the part has loops, a pattern of computed positions (bolt circles, fin or rib arrays, grids), or many features or parts in one go; **`batch`** for a short fixed list of steps and quick edits; `call_command` for one change. A clean build takes 3-4 build batches, about 10-13 calls with the checks. Command shapes, plane axes, ids, reply sizes and known traps are in `reference.md` next to this file, so you do not need to explore the command catalog.
 
 **Build, check, fix.** Before you build, write down the checks the part must pass with the numbers you expect: critical dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, manufacturability, and that it still rebuilds after a parameter change. Mass only against a weight budget, capacity only for a container: never plan or check by volume. Build, run them, fix what fails and run them again until every one passes; report the results and say plainly what still fails. Never say done without a passing check. Before each command, say what it should change and compare with what it did (`report: true` on `batch`, `delta: true` on `call_command`); after each step judge it (a refusal, a failing feature, or a wrong result that succeeded), give the cause in one line and fix that. The loop and the command for each check: "The check loop" in `solidcraft-checking`.
 
@@ -26,6 +26,9 @@ with sc.session() as d:
 ```
 
 It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `solidcraft-cli` on `PATH`, the same minor version or newer; without one it downloads its own version's CLI once. `sc.find("fillet")` lists command ids with their parameters. More: [docs/python-api.md](https://github.com/tangency-labs/solidcraft/blob/main/docs/python-api.md).
+
+## Code mode: one script over MCP
+With only the MCP tools, a part with many steps, computed positions or loops goes in one `run_script` call, not a `batch` you write out by hand: a loop of 12 holes or 9 fins is three lines, each step is checked as it runs, and a wrong step stops the run before anything is built on it. It is a TypeScript program whose commands are functions (`solid.box({...})`), with an expectation on any step (`{expect: {bodies: 1, volume_mm3: ...}}`) and `check(ok, "what")` for your own numbers. The run stops at the first wrong step, names its line, and puts the design back. `dry_run: true` tries a change without keeping it. Guide and tested examples: `skill_reference {"skill":"solidcraft-modeling","file":"code-mode.md"}`.
 
 ## Before the first call
 1. In SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-modeling"}`. From a shell with no MCP session, run `solidcraft-cli skill solidcraft-modeling reference.md` and read its "Command scripts" section. Elsewhere, read `reference.md`.
@@ -58,6 +61,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
 
   A plain number never follows a parameter.
 - **Repeats:** `solid.pattern.rectangular` takes expression spacing; `solid.mirror` takes `XY`/`XZ`/`YZ`, a construction plane or `{origin, normal}` (origin coordinates may be length expressions such as `["half", 0, 0]`). A mirror or pattern feature cannot be mirrored or patterned again.
+- **Freeform shapes** (a mouse, a bottle, a car body) are Forms: sculpt a cage, then Finish. See "Forms: freeform shapes" in `reference.md`.
 - **Cell grids:** `solid.cell_grid` cuts (or with `mode: raised` adds) a field of cells. `shape: sketch` repeats the one closed profile of another sketch (`cell_sketch`) on a lattice from `pitch_x`, `pitch_y`, `stagger` (0 to 1; 0.5 for brick and hexagonal layouts), `cell_angle`, `flip` and `cell_origin`; `clip` is `whole` by default for it and `snap` is refused. A pitch whose cells overlap or come nearer than `web` is refused.
 - **Edge and face picks** snap to the nearest edge or face. An edge pick farther than 5% of the body's size from every edge is refused (`the nearest edge is 15.000 mm away`). On a large body that limit is wide (about 48 mm on a 949 mm board), so compute the exact midpoint from your geometry (the vertical corner edge of a centred box is `[w/2, d/2, h/2]`). A new fillet's or chamfer's reply lists in `picks` the edge each pick took and how far off the pick was, and its `warning` names a pick that is not on its edge.
   - Picks must be plain numbers.
@@ -66,7 +70,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
 - **Profiles:** extrude takes every region by default, and a region inside another is a hole in it: two concentric circles give a ring. A third circle inside the ring gives a separate disc body. Pass `profiles` to choose regions.
 - **Order:** fillet the outside edges before you shell, so the shell follows the fillets. There are two exceptions:
   - An edge of the face the shell removes, such as the rim of an open box: round it after the shell, because the shell can fail on it.
-  - A fillet between two curved faces, such as a sphere joined to a cylinder: the shell then fails with `offset: only bodies with planes, cylinders, cones, spheres and tori`. Shell first. The inside corner then stays sharp, so the wall there is thinner than `thickness`.
+  - A fillet between two curved faces, such as a sphere joined to a cylinder: older builds failed the shell on it with `offset: only bodies with planes, cylinders, cones, spheres and tori`, a message no build gives now (0.67.1 builds the shell after the fillet). Shell first, if you still want to. The inside corner then stays sharp, so the wall there is thinner than `thickness`.
 
 ## Verify
 - **Each stage:** read the batch's `report` (`report: true`): which bodies each step added, removed or changed, and which features newly fail. A cut or hole that changed no body has missed, even though it reported success. Then run the stage's checks: `measure {}` (about 0.9 KB per body; `{"summary":true}` keeps name, bbox, face count and `closed`) for extents, and the commands of "The check loop" in `solidcraft-checking` for the rest.
@@ -81,7 +85,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
     - Holes of one radius on one axis line, such as blind holes from both sides, merge into one entry whose `extent` spans the material between them. Check their depths with `inspect.holes`.
     - Features that are not round, such as a square hole or a rectangular boss, have no cylinder entry. Check them with the top-view screenshot.
   - The full `body_topology` is a last resort: it costs 25-45 KB and splits cylinders into half faces.
-- **Final look:** one `screenshot {"source":"model","view":"iso","width":480,"height":320}`. Use `"view":"top"` for features inside walls, which the iso view hides.
+- **Final look:** one `screenshot {"source":"model","view":"iso","width":480,"height":320}`. Use `"view":"top"` for features inside walls, which the iso view hides. For parts inside others, `"hide": ["Housing"]` or `"opacity": [{"percent": 25, "bodies": ["Housing"]}]` changes that one picture only; never make a material see-through for it.
   - For a design with several bodies, add `"labels":"bodies"` to match their names to the picture. The reply also lists visible bodies without a callout and bodies the camera cannot see.
   - `width` and `height` apply only to model renders.
   - When the server is bridged, `source` defaults to the whole app window and `view` also turns the user's camera, so pass `"source":"model"` and leave out `view` unless the user wants the camera moved.
@@ -92,7 +96,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
 **3D printing.** A body is exported as it lies in the model, so a part modelled standing up reaches the slicer standing up. For each body to print:
 1. Mark the flat face it prints on: `body.print_face {"body":"Body1","point":[x,y,z]}`, a point on that face.
 2. Check the marks: `body.print_faces` returns `all_set: true` when every body has one, and `lost` for a mark whose face a change removed.
-3. Export through `call_command`, since the `export` tool (listed only with `--all-tools`) does not pass the option: `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only). `file.send_to_slicer` lays the bodies on their print faces without it.
+3. Export with `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only); the `export` tool (listed only with `--all-tools`) takes `lay_on_print_faces` too. `file.send_to_slicer` lays the bodies on their print faces without it.
 
 Each body is then written lying on its print face at Z = 0, also after later design changes. The export's `print_faces` lists the bodies it laid, and its `warnings` name each body that was written as it lies.
 

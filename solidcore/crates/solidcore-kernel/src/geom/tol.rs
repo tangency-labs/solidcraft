@@ -27,7 +27,9 @@
 //! | [`within_contact_tol`]                 | not upstream: the one reading of a contact at the tolerance, shared by every contact site |
 //! | [`coincidence_tol_3d`], [`coincidence_reach_3d`], [`within_coincidence_tol`] | not upstream: when two places are one, the larger of the contact tolerance and the two zone tolerances |
 //! | [`zone_reach_3d`]                      | not upstream: when two places are one within a body's own tolerance, no contact floor |
+//! | [`skin_reach_3d`]                      | not upstream: the tolerance that tells a skin a union dropped from material it lost |
 //! | [`ang_tol_rad`]                        | `SmTol::GetAngTolRad()`                        |
+//! | [`lean_sine`], [`leans_within`]        | not upstream: when a face or direction counts as along (or square to) another, from a length tolerance over its reach, not a fixed angle |
 //! | [`model_size_estimate`]                | `SmTol::GetModelSizeEstimate()`                |
 //! | [`context_model_size_estimate`]        | `SmTol::GetModelSizeEstimate(const SmContext&)` |
 //! | [`set_context_model_size_estimate`]    | `SmTol::SetModelSizeEstimate(SmContext&, double)` |
@@ -547,7 +549,14 @@ pub fn contact_tol_3d(k: &Kernel) -> f64 {
 /// tolerance by more than that is past it at every site.
 #[must_use]
 pub fn within_contact_tol(distance: f64, contact: f64, size: f64) -> bool {
-    distance <= contact + rounding_of_copies(size)
+    distance <= contact_reach(contact, size)
+}
+
+/// The greatest length [`within_contact_tol`] takes to be within `contact`: for a test that
+/// takes a tolerance instead of a length.
+#[must_use]
+pub fn contact_reach(contact: f64, size: f64) -> f64 {
+    contact + rounding_of_copies(size)
 }
 
 /// How far a distance read off two copies of the same geometry can stand past the true
@@ -612,6 +621,16 @@ pub fn coincidence_reach_3d(k: &Kernel, zone1: f64, zone2: f64, size: f64) -> f6
 #[must_use]
 pub fn zone_reach_3d(zone: f64, size: f64) -> f64 {
     zone + rounding_of_copies(size)
+}
+
+/// The tolerance at which a place on an operand's boundary, held to tolerance `zone`, is located in
+/// a union's result to tell a skin the boolean dropped from material it lost: the intersection
+/// tolerance, twice the zone tolerance, up to which the boolean takes two boundaries for one. The
+/// location adds the tolerance of the result's own boundary, so a skin is up to three deep. Not
+/// upstream.
+#[must_use]
+pub fn skin_reach_3d(zone: f64) -> f64 {
+    2.0 * zone
 }
 
 /// Whether two places `distance` apart, on objects with zone tolerances `zone1` and
@@ -968,6 +987,32 @@ pub fn are_parallel(v1: Vec3, v2: Vec3, override_ang_tol_rad: Option<f64>) -> bo
 pub fn are_perpendicular(v1: Vec3, v2: Vec3, override_ang_tol_rad: Option<f64>) -> bool {
     let ang = override_ang_tol_rad.unwrap_or_else(ang_tol_rad);
     v1.is_perpendicular_to(v2, rad_to_deg(ang))
+}
+
+/// The sine of the largest lean a face or direction may have off another (off square to it, or
+/// off along it) over `reach` and still count as exactly along (or square): `tol / reach`, so the
+/// lean moves the far end of the reach by at most `tol`, never a fixed angle. A wall `reach` tall
+/// leaning by an angle whose sine is `s` stands `reach s` off upright at its top: half a degree is
+/// 8.7 mm on a 1 m wall, far past any length tolerance, and only a lean this small is within it.
+///
+/// A reach under `tol` reads as `tol` (a sine of 1: nothing that short can lean out of
+/// tolerance); a reach that is not a number reads as unbounded (a sine of 0: only exactly along).
+#[must_use]
+pub fn lean_sine(reach: f64, tol: f64) -> f64 {
+    let reach = if reach.is_nan() {
+        f64::INFINITY
+    } else {
+        reach.max(tol)
+    };
+    tol / reach
+}
+
+/// Whether a lean whose sine is `sine` stays within `tol` over `reach` ([`lean_sine`]): the one
+/// test of whether a wall is upright, a face square to a direction or two faces parallel, for
+/// every site that places geometry as if they were exactly so.
+#[must_use]
+pub fn leans_within(sine: f64, reach: f64, tol: f64) -> bool {
+    sine.abs() <= lean_sine(reach, tol)
 }
 
 // ---- parameter-space mapping ------------------------------------------------------
@@ -1498,6 +1543,27 @@ impl<A: Ord + Copy, B: Ord + Copy> Relation<A, B> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_lean_is_within_tolerance_by_how_far_it_moves_the_far_end_of_its_reach() {
+        let tol = 1.0e-5;
+        // a wall 1000 tall leaning 0.3 degrees: its top stands 5.24 off upright, far out
+        let s = det::sin(0.3_f64.to_radians());
+        assert!(1000.0 * s > 5.2);
+        assert!(!leans_within(s, 1000.0, tol));
+        // the same lateral miss (just under tol) over a short wall, and over the tall one
+        let lateral = 0.9 * tol;
+        assert!(leans_within(lateral / 10.0, 10.0, tol));
+        assert!(leans_within(lateral / 1000.0, 1000.0, tol));
+        assert!(!leans_within(2.0 * tol / 1000.0, 1000.0, tol));
+        // the old half-degree window held the 0.3 degree lean on any reach
+        assert!(s <= det::sin(0.5_f64.to_radians()));
+        // degenerate reaches
+        assert_eq!(lean_sine(0.0, tol), 1.0);
+        assert_eq!(lean_sine(f64::NAN, tol), 0.0);
+        assert_eq!(lean_sine(f64::INFINITY, tol), 0.0);
+        assert!(leans_within(-0.5 * tol, 1.0, tol));
+    }
     use super::*;
 
     // ---- the SmBrep overloads ----------------------------------------------------------

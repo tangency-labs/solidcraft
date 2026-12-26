@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.offset_face_several_bodies": "The faces are on {bodies}. Pick faces of one body."
+  },
+  "es": {
+    "ui.offset_face_several_bodies": "Las caras están en {bodies}. Elige caras de un solo cuerpo."
+  },
+  "eu": {
+    "ui.offset_face_several_bodies": "Aurpegiak gorputz hauetan daude: {bodies}. Aukeratu gorputz bakarreko aurpegiak."
+  },
+  "ar": {
+    "ui.offset_face_several_bodies": "الوجوه على {bodies}. اختر وجوه جسم واحد."
+  },
+  "he": {
+    "ui.offset_face_several_bodies": "הפאות נמצאות על {bodies}. בחר פאות של גוף אחד."
+  },
+  "ja": {
+    "ui.offset_face_several_bodies": "面は {bodies} にあります。1つのボディの面を選択してください。"
+  },
+  "vi": {
+    "ui.offset_face_several_bodies": "Các mặt nằm trên {bodies}. Hãy chọn các mặt của một thân."
+  },
+  "zh": {
+    "ui.offset_face_several_bodies": "这些面位于 {bodies} 上。请选择同一实体的面。"
+  },
+  "de": {
+    "ui.offset_face_several_bodies": "Die Flächen liegen auf {bodies}. Wählen Sie Flächen eines Körpers."
+  },
+  "ko": {
+    "ui.offset_face_several_bodies": "면이 {bodies}에 있습니다. 한 바디의 면을 선택하세요."
+  }
+}

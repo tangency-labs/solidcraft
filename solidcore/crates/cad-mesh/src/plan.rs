@@ -10,6 +10,8 @@
 
 use cad_values::Vec3;
 
+use crate::list;
+
 /// One face's share of a display plan.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FacePlan {
@@ -253,6 +255,54 @@ pub struct TessPlan {
     pub edge_faces: Vec<Vec<u32>>,
 }
 
+impl TessPlan {
+    /// The bytes this plan holds on the heap: every list by its capacity, and each face's
+    /// parameters, nodes and triangles, each surface's knots and control points and each edge's
+    /// polyline and face list. The plan itself (`size_of::<TessPlan>()`) is not included: it sits
+    /// where its owner keeps it. For a cache with a byte budget, as `Brep::heap_bytes` is for a
+    /// record.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        let surfaces = self.surfaces.iter().fold(list(&self.surfaces), |n, s| {
+            n.saturating_add(s.heap_bytes())
+        });
+        let faces = self.faces.iter().fold(list(&self.faces), |n, f| {
+            n.saturating_add(list(&f.uv))
+                .saturating_add(list(&f.fixed))
+                .saturating_add(list(&f.normals))
+                .saturating_add(list(&f.triangles))
+                .saturating_add(list(&f.poles))
+        });
+        let edges = self
+            .edges
+            .iter()
+            .fold(list(&self.edges), |n, e| n.saturating_add(list(e)));
+        let edge_faces = self
+            .edge_faces
+            .iter()
+            .fold(list(&self.edge_faces), |n, f| n.saturating_add(list(f)));
+        surfaces
+            .saturating_add(faces)
+            .saturating_add(edges)
+            .saturating_add(edge_faces)
+    }
+}
+
+impl Surface {
+    /// The bytes this surface holds on the heap: a spline's knots and control points.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Plane { .. } => 0,
+            Self::Nurbs { knots, ctrl, .. } => list(&knots[0])
+                .saturating_add(list(&knots[1]))
+                .saturating_add(list(ctrl)),
+            Self::Revolved { profile, .. } => {
+                list(&profile.knots).saturating_add(list(&profile.ctrl))
+            }
+        }
+    }
+}
+
 impl DisplayPlan for TessPlan {
     fn surface_count(&self) -> usize {
         self.surfaces.len()
@@ -306,6 +356,46 @@ pub trait DisplayPlan: Send + Sync + std::fmt::Debug {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heap a plan holds: each face's parameters, fixed nodes, normals, triangles and poles,
+    /// each spline surface's knots and control points, and each edge's polyline and face list,
+    /// every list by its capacity.
+    #[test]
+    fn heap_bytes_counts_faces_surfaces_and_edges() {
+        let face = FacePlan {
+            face: 0,
+            surface: Some(1),
+            uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            fixed: vec![Vec3::ZERO],
+            normals: Vec::new(),
+            flip: false,
+            triangles: vec![[0, 1, 2]],
+            poles: Vec::new(),
+        };
+        let nurbs = Surface::Nurbs {
+            degree: [1, 1],
+            knots: [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            count: [2, 2],
+            ctrl: vec![[0.0, 0.0, 0.0, 1.0]; 4],
+            closed: [false, false],
+        };
+        let plane = Surface::Plane {
+            origin: Vec3::ZERO,
+            du: Vec3::X,
+            dv: Vec3::Y,
+        };
+        let plan = TessPlan {
+            surfaces: vec![plane, nurbs],
+            faces: vec![face],
+            edges: vec![vec![Vec3::ZERO, Vec3::X]],
+            edge_faces: vec![vec![0]],
+        };
+        let surfaces = 2 * size_of::<Surface>() + 8 * 8 + 4 * 32;
+        let faces = size_of::<FacePlan>() + 3 * 16 + 24 + 12;
+        let edges = size_of::<Vec<Vec3>>() + 2 * 24 + size_of::<Vec<u32>>() + 4;
+        assert_eq!(plan.heap_bytes(), surfaces + faces + edges);
+        assert_eq!(TessPlan::default().heap_bytes(), 0);
+    }
 
     /// A plan of one plane face, as a kernel's own plan type would give it.
     #[derive(Debug)]

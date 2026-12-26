@@ -66,7 +66,8 @@ pub struct CornerJoinParams {
     pub covering: SheetRimName,
     /// The central edge name of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null.
+    /// Butt by default, including an explicit null: a rip, with both flanges cut back square from
+    /// the corner's diagonal by half the gap.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
     /// Partial overlap's distance. Ignored by Butt and Full Overlap.
@@ -90,7 +91,8 @@ pub struct FlangeCornerParams {
     pub covering: SheetRimName,
     /// The source rim of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null.
+    /// Butt by default, including an explicit null: a rip, with both flanges cut back square from
+    /// the corner's diagonal by half the gap.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
     /// Partial overlap's distance. Ignored by Butt and Full Overlap.
@@ -155,15 +157,27 @@ impl JsonSchema for FlangeEdges {
         let point = generator.subschema_for::<Point3>();
         let angle = generator.subschema_for::<AngleExpr>();
         let height = generator.subschema_for::<LengthExpr>();
+        let relief = json_schema!({
+            "description": "The bend relief asked for at the junction after this segment (never the last segment of an edge, nor a junction the next segment merges across): a notch `width` across the junction, centred on it, from `depth` before the deeper bend line out to the nearer far edge; width and depth default to the rule's relief_width and relief_depth. `notch` is no relief; `tear` is the junction's own cut with no width, started `depth` deeper; `round` is refused.",
+            "type": "object",
+            "properties": {
+                "shape": {"enum": ["straight", "rectangular", "obround", "tear", "notch"]},
+                "width": {"anyOf": [height.clone(), {"type": "null"}]},
+                "depth": {"anyOf": [height.clone(), {"type": "null"}]}
+            },
+            "required": ["shape"],
+            "additionalProperties": false
+        });
         let segment = json_schema!({
-            "description": "One stretch of the edge: from and to are fractions 0…1 of the stretch the sheet still has there (the first from is 0, the last to is 1, and each from is the to of the one before); angle, height and flip are its own where given.",
+            "description": "One stretch of the edge: from and to are fractions 0…1 of the stretch the sheet still has there (the first from is 0, the last to is 1, and each from is the to of the one before); angle, height, flip and relief are its own where given.",
             "type": "object",
             "properties": {
                 "from": {"type": "number", "minimum": 0, "maximum": 1},
                 "to": {"type": "number", "minimum": 0, "maximum": 1},
                 "angle": {"anyOf": [angle, {"type": "null"}]},
                 "height": {"anyOf": [height, {"type": "null"}]},
-                "flip": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+                "flip": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+                "relief": {"anyOf": [relief, {"type": "null"}]}
             },
             "required": ["from", "to"],
             "additionalProperties": false
@@ -1557,11 +1571,12 @@ pub struct ExportDxfParams {
     /// is always on ETCH. Default: cut.
     #[serde(default)]
     pub text: Option<DxfTextParam>,
-    /// A note beside each bend line on layer BEND_NOTES, `B1 UP 90° R1`. Default: false.
+    /// A note beside each bend line, `B1 UP 90° R1`, and each formed bead, `BEAD UP D2 W10`, on
+    /// layer BEND_NOTES. Default: false.
     #[serde(default)]
     pub bend_notes: Option<bool>,
-    /// How high those notes' letters are, in mm. Default: 3; only a call with `bend_notes` uses
-    /// it, but a value out of range is refused either way.
+    /// How high the letters of `bend_notes` and `hardware_notes` are, in mm. Default: 3; a call
+    /// with neither doesn't use it, but a value out of range is refused either way.
     #[serde(default)]
     pub note_height: Option<DxfNoteHeight>,
     /// A note beside each press-in hardware hole on layer HARDWARE, `M3 nut`, as high as
@@ -1573,8 +1588,9 @@ pub struct ExportDxfParams {
     /// a cutter that would cut them.
     #[serde(default)]
     pub bend_lines: Option<bool>,
-    /// The markings: the letters' contours on TEXT/ETCH and the bend notes. Default: true; false
-    /// leaves them out, for a cutter that would etch them.
+    /// The markings: the letters' contours on TEXT/ETCH and the notes of bends and formed beads.
+    /// Default: true; false leaves them out, for a cutter that would etch them. The notes beside
+    /// hardware holes are asked for on their own (`hardware_notes`).
     #[serde(default)]
     pub markings: Option<bool>,
     /// roles: the layer for each role (and, with `hardware_notes`, layer HARDWARE).
@@ -1860,9 +1876,8 @@ pub struct FlatPocket {
     /// Its outer contour, as points within 0.001 mm (omitted in a summary).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<FlatPoint>>,
-    /// Its compact outer contour, in a summary.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub outline_shape: Option<FlatShape>,
+    /// The same contour exactly; in a summary, compactly.
+    pub outline_shape: FlatShape,
     /// Islands inside it that keep their material, as points within 0.001 mm (omitted in a summary).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cutouts: Option<Vec<Vec<FlatPoint>>>,

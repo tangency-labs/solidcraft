@@ -372,7 +372,14 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
 
 The 5 and 2 degree thresholds are where interior loops go missing: a small loop between nearly
 tangent surfaces has every seed below them. The port (WR-79) traces such
-seeds on probation and keeps the trace only as a closed crossing loop larger than twice the tolerance.
+seeds on probation and keeps the trace only as a closed crossing loop larger than twice the tolerance,
+or as an arc a domain side cuts such a loop into. A ring in a ball that touches it all round, but for
+the ball's centre a hair off the ring's axis, crosses it in a loop round a sliver half the ring long,
+along the ring's seam, which cuts it into two arcs. The traces of both were dropped as open, and the cut
+came out as if the centres were one. Between two exact surfaces the trace is now proved to be a crossing
+(going out across it, the two sides come to lie clear of the other surface on opposite sides of it) and
+the arc is found over the seam, one root per point, with its ends where the seam itself crosses the
+other surface, so both arcs end at the same points (`adv_surface_intersector/side_arcs.rs`).
 
 In `ssi` (`ssi/src/intersect.rs`, `piece.rs`) completeness is proved instead of seeded:
 1. each B-spline is cut into rational Bézier pieces by knot insertion [12];
@@ -410,7 +417,7 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   traced" tests of a trace's first step: where an earlier trace came from the other side and
   ended at the line, the trace ends at the corner instead of tracing that curve again. A trace
   that stops right after the turn, for this or any other reason, ends on the line without the
-  corner. Steps that cross a line are not touched. The lines are those `KnotLines::of_trace`
+  corner. The stall path uses the lines `KnotLines::of_trace`
   gives: a B-spline surface's own, and an extrusion's or a revolution's profile's (only the
   profile's: a revolution's base also has the knots of its circle's arcs, which are not lines of
   the surface); other surfaces have none yet, and their traces still stop there.
@@ -418,6 +425,17 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   ![The extrusion's domain near a profile knot line. Before: curve 1 steps toward the line with shrinking steps and stops just before it; curve 2, from another start point, ends just past it. After: the last point of the trace is moved onto the line, the same point is evaluated from the other side, and the trace continues as one curve with a corner.](ssi/knot-corner.svg)
 
   *A trace stalls before a profile's knot line; after the change it turns the corner there.*
+- **A step across a smooth knot line.** On a B-spline patch, a step can cross a `C0` line where
+  the surface stays smooth and its parameter derivatives jump. The curve in space can stay
+  smooth while its UV tangent changes abruptly. A Hermite span fitted across that line can
+  give the UV trim a small radius of curvature. `compute_next_point` (`p3.rs`) intersects the
+  line's iso-curve with the other surface. When the one-sided unit normals on each surface
+  agree to the kernel's numerical zero, the trace tests the arriving span at that point.
+  The next span starts at the same point with the derivatives from the departing side.
+  Where the surface itself turns at the line, so that the curve in space would turn by more than
+  the 1 degree the curve check allows at a knot, no corner is made there (`curve_kinks_at`): it
+  would be a kink the check refuses. The trace crosses such a crease in short spans held to the
+  tolerance.
 - **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
   domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is
@@ -444,6 +462,12 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   (locally increasing in `s` near `s = 0`), solves for `s` with safeguarded Newton-bisection,
   computes the exact 3D tangent all the way to `x = 0` (`P*`), inverts onto each surface
   separately, and ends the half-branch cleanly once `P*` is reached (`terminal_contact`).
+- **At a corner with parallel derivatives.** Where a ruling is tangent to one of a ruled patch's
+  curves (the ends of an oloid's patches), `S_u` and `S_v` are parallel. A
+  curve that crosses them there leaves along the one direction in the parameters that holds the
+  point to first order, at a speed without bound: a length `s` takes `sqrt(s)`. The point takes
+  its normal from the second derivatives along that direction, and its UV derivative from the
+  first step's length (`surface_intersector/folded_corner.rs`).
 - **Grazing a domain boundary.** When a curve approaches a domain edge at a higher-order
   tangency (for example, a plane cutting a torus along a boundary tangent to its top circle,
   approaching the edge quartically), `Extent2d::clip_line` can clip the step to zero as soon as
