@@ -2385,6 +2385,11 @@ impl Session {
     /// only a refresh that reuses every result, and the bodies' display is made already when the
     /// window asked for it ([`Session::draw_recheck_at`]).
     pub fn settle_recheck(&mut self, wait: bool) -> Vec<String> {
+        // What the rebuild settles is no change of the user's: rows checked before stay checked.
+        self.keeping_row_checks(false, |s| Ok(s.take_recheck(wait))).unwrap_or_default()
+    }
+
+    fn take_recheck(&mut self, wait: bool) -> Vec<String> {
         let Some(recheck) = self.recheck.take() else { return Vec::new() };
         if self.live_links.is_some() || self.active_sketch.is_some() || self.provisional {
             self.recheck = Some(recheck);

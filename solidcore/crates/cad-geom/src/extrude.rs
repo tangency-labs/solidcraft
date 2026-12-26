@@ -92,6 +92,34 @@ pub fn draft_neutral_distances(heights: [f64; 2], angles: [f64; 2]) -> Option<[f
         .then_some(distances)
 }
 
+/// The stretches of a line from 0 to `length` where `holds` is true, given every place it may
+/// change (`cuts`: distances along the line, in any order, those beyond its ends too). It is
+/// asked once between each two cuts, at the middle. Cuts within `tol` of each other or of an end
+/// are one, and an end is given exactly. With `joined`, stretches that meet at a cut are one.
+pub fn stretches_where(
+    mut cuts: Vec<f64>,
+    length: f64,
+    tol: f64,
+    joined: bool,
+    mut holds: impl FnMut(f64) -> bool,
+) -> Vec<[f64; 2]> {
+    cuts.retain(|c| *c > tol && *c < length - tol);
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|next, kept| *next - *kept <= tol);
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut from = 0.0;
+    for to in cuts.into_iter().chain([length]) {
+        if to > from && holds(from.midpoint(to)) {
+            match out.last_mut() {
+                Some(last) if joined && last[1] == from => last[1] = to,
+                _ => out.push([from, to]),
+            }
+        }
+        from = to;
+    }
+    out
+}
+
 /// Reference frame for growth from the midpoint of an open run. The positive
 /// axis is either normal to the drawing or perpendicular to its chord in the drawing.
 pub fn wall_axis(plane: Plane, a: Vec2, b: Vec2, normal: bool) -> Option<Plane> {
@@ -227,6 +255,20 @@ mod tests {
         }
         assert!(draft_neutral_distances([0.0; 2], [0.1; 2]).is_none());
         assert!(draft_neutral_distances([f64::MAX, 1.0], [0.5, 0.1]).is_none());
+    }
+
+    #[test]
+    fn stretches_end_at_the_cuts_and_join_across_one_that_changes_nothing() {
+        // In material from 2 to 5 and from 7 on, with a cut at 3 that changes nothing. The
+        // cuts just inside the ends, past them and twice over add no stretch.
+        let cuts = vec![7.0, 5.0, 3.0, 2.0, 2.0 + 1e-9, 1e-9, 10.0 - 1e-9, 12.0, -1.0, f64::NAN];
+        let solid = |s: f64| (2.0..5.0).contains(&s) || s > 7.0;
+        let apart = stretches_where(cuts.clone(), 10.0, 1e-6, false, solid);
+        assert_eq!(apart, [[2.0, 3.0], [3.0, 5.0], [7.0, 10.0]]);
+        let joined = stretches_where(cuts, 10.0, 1e-6, true, solid);
+        assert_eq!(joined, [[2.0, 5.0], [7.0, 10.0]]);
+        assert_eq!(stretches_where(Vec::new(), 4.0, 1e-6, true, |_| true), [[0.0, 4.0]]);
+        assert!(stretches_where(vec![1.0], 0.0, 1e-6, true, |_| true).is_empty());
     }
 
     #[test]
