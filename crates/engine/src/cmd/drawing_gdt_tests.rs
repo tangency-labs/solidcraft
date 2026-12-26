@@ -2888,7 +2888,8 @@ fn parallelism_ties(text: &str) -> Vec<(String, Vec<String>, Vec<(String, String
 
 /// #38932: two components each have a datum A on a face, and a parallelism frame that names it.
 /// The file holds one datum A, PartA's: PartA's tolerance is tied to it, and PartB's is listed with
-/// why. Before the fix PartB's tolerance was written too, against the bottom face of BodyA.
+/// why. Before the fix PartB's tolerance was written too, against the bottom face of BodyA. Both
+/// planes are a Top, so the list names PartB with its plane (#36562).
 #[test]
 fn step_export_with_pmi_never_ties_a_tolerance_to_another_components_datum() {
     let (mut s, planes) = two_part_fixture();
@@ -2909,9 +2910,9 @@ fn step_export_with_pmi_never_ties_a_tolerance_to_another_components_datum() {
     assert_eq!(
         pmi["not_written"],
         json!([
-            "datum A on Top: another datum A is written already",
+            "datum A on Top (PartB): another datum A is written already",
             format!(
-                "∥ frame {} on Top: it names datum A of its own component, which is not written; the file's datum A is another component's",
+                "∥ frame {} on Top (PartB): it names datum A of its own component, which is not written; the file's datum A is another component's",
                 frames[1]
             ),
         ])
@@ -2951,7 +2952,7 @@ fn step_export_with_pmi_never_ties_a_tolerance_to_another_components_datum_on_a_
     assert_eq!((name, toleranced.as_slice()), (&frames[0].to_string(), ["BodyA".to_owned()].as_slice()), "{text}");
     assert!(!datum.is_empty() && datum.iter().all(|(body, surface)| body == "BodyA" && surface == "CYLINDRICAL_SURFACE"), "{datum:?}\n{text}");
     assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64(), pmi["dimensions"].as_u64()), (Some(1), Some(1), Some(2)), "{pmi}");
-    let left_out = format!("∥ frame {} on Top: it names datum A of its own component", frames[1]);
+    let left_out = format!("∥ frame {} on Top (PartB): it names datum A of its own component", frames[1]);
     assert!(pmi["not_written"].as_array().unwrap().iter().any(|line| line.as_str().unwrap().starts_with(&left_out)), "{pmi}");
 }
 
