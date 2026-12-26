@@ -323,6 +323,15 @@ fn cumulative_snap_requires_a_stationary_construction_target() {
     let copy = h.app.run("occurrence.copy", json!({"component":comp,"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.session.selection.clear();
     h.app.start("occurrence.align");
+    h.frames(2);
+    // Turned on and off again, it leaves From and To the points they took before (#39319).
+    let takes = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs[1..].iter().map(|i| i.accept).collect::<Vec<_>>();
+    let before = takes(&h);
+    assert!(before.iter().all(|a| a & crate::selection::CONSTRUCTION_POINTS != 0));
+    align_click(&mut h, "Cumulative snap");
+    assert_ne!(takes(&h), before);
+    align_click(&mut h, "Cumulative snap");
+    assert_eq!(takes(&h), before);
     align_click(&mut h, "Cumulative snap");
     let pair = |h: &mut Harness, x: f64, feature| {
         let st = crate::open_meshing::session_world(&h.app.session);

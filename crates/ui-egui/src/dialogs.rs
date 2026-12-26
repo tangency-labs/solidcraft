@@ -6151,7 +6151,9 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
-    if let Some(path) = owner(2)
+    // Cumulative snap refuses a To point on what moves in its own words.
+    if d.align_matches.is_none()
+        && let Some(path) = owner(2)
         && paths.iter().any(|m| path.starts_with(m))
     {
         return Err(tr!("ui.align_faces_same_part").into());

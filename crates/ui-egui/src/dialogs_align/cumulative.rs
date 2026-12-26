@@ -399,12 +399,12 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     }
     if enabled != d.align_matches.is_some() {
         d.align_matches = enabled.then(Box::<Draft>::default);
-        let datum = crate::selection::AXES | crate::selection::CONSTRUCTION_POINTS;
+        // From and To take construction points without it too.
         for input in d.inputs.iter_mut().skip(1).take(2) {
             if enabled {
-                input.accept |= datum;
+                input.accept |= crate::selection::AXES;
             } else {
-                input.accept &= !datum;
+                input.accept &= !crate::selection::AXES;
             }
         }
         if !enabled {
