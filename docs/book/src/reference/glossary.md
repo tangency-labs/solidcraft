@@ -448,7 +448,7 @@ An edge loop runs along its edges, end to end through their points; an edge ring
 side by side, and stops at a face with another number of sides, an open border or back at its first
 edge.
 
-- **In SolidCraft:** **Select edge ring** in the Forms panel's selection row
+- **In SolidCraft:** **Select edge ring** in the Forms panel, under **More** in **Selection**
   (`forms.prototype.edge_ring`).
 - **Don't use:** edge loop (for this row), parallel edges (exact straight edges of a body).
 - **Elsewhere:** edge ring, ring selection.
@@ -615,7 +615,7 @@ cage.
 Neighbours are of one kind: points joined by an edge, edges that share a point, faces that share an
 edge no third face uses. Shrink takes off what Grow added, as far as the selection's shape allows.
 
-- **In SolidCraft:** **Grow selection** and **Shrink selection** in the Forms panel's selection row
+- **In SolidCraft:** **Grow selection** and **Shrink selection** in the Forms panel, under **More** in **Selection**
   (`forms.prototype.grow`, `forms.prototype.shrink`).
 - **Don't use:** expand selection (Select connected), soft selection (a falloff, not a selection).
 - **Elsewhere:** grow, shrink, select more, select less.

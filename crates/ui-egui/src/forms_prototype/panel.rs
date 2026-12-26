@@ -152,11 +152,9 @@ pub(super) fn net_lines(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     });
 }
-/// Everything that isn't the selection or the active tool: under More, as on Sketch's card.
-fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool, imported: bool) {
-    if !profile {
-        tools::show_options(app, ui, true);
-    }
+/// The steps that change the selection from what is picked. Folded like the groups below it: open,
+/// the buttons take four rows, which push the rest of the card down.
+fn selection_steps(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         let has_edges = app.forms_prototype.elements.iter().any(|e| matches!(e, Element::Edge(_)));
         let any = !app.forms_prototype.elements.is_empty();
@@ -186,6 +184,13 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
             selection::apply(app, step);
         }
     });
+}
+/// Everything that isn't the selection or the active tool: under More, as on Sketch's card.
+fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool, imported: bool) {
+    if !profile {
+        tools::show_options(app, ui, true);
+    }
+    section(app, ui, "forms.prototype.selection", false, selection_steps);
     if combine_preview::edit_face(app) {
         net_lines(app, ui);
     }

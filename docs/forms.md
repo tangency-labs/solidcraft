@@ -32,10 +32,10 @@ and segments, or **CAD diagnostics** to run a CAD check.
    both. The selection summary counts selected points, edges, faces and whole
    surfaces independently of the filter.
    Double-click an edge to select its continuous loop. Connected and edge-loop
-   selection are also available in the panel, under **More**, with these
-   steps beside them. They change only the selection, kind by kind, and like
-   every other selection they don't add the mirrored elements of a symmetric
-   Form:
+   selection are also available in the panel, under **More** in
+   **Selection**, with these steps beside them. They change only the
+   selection, kind by kind, and like every other selection they don't add the
+   mirrored elements of a symmetric Form:
    - **Select edge ring** adds, for each selected edge, the edge across each
      four-sided face, in both directions, until a face with another number of
      sides, an open border, an edge shared by three faces, or back at the start.

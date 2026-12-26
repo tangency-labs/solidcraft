@@ -11,6 +11,8 @@
   {"until": {"not_shown": "The CAD fit report is updating…"}},
   {"until": {"shown_handles": ["forms_card:more"]}},
   {"click": {"handle": "forms_card:more"}},
+  {"until": {"shown_handles": ["forms.prototype.selection"]}},
+  {"click": {"handle": "forms.prototype.selection"}},
   {"until": {"shown_handles": ["forms_select_ring", "forms_select_next", "forms_select_grow", "forms_select_shrink", "forms_select_invert"]}},
   {"frames": 20},
   {"click": {"handle": "forms_select_ring"}},
