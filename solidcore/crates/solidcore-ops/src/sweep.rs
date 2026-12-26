@@ -1877,6 +1877,15 @@ pub use solidcore::sweep::loft_sections::{
     SectionPoint as LoftSectionPoint, ShownConnector as LoftShownConnector,
 };
 
+/// The place of the longest of the pieces of a loft section, which is cut in half where another
+/// section has more: the last of equal ones, `by_rounding` as [`loft_runs`]. `None` for no pieces.
+pub fn longest_loft_piece(
+    lengths: impl Iterator<Item = f64> + Clone,
+    by_rounding: bool,
+) -> Option<usize> {
+    solidcore::sweep::loft_sections::runs::longest(lengths, by_rounding)
+}
+
 /// Loft sections matched by [`match_loft_section_runs`], and the connectors the match shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoftMatch {
@@ -2092,7 +2101,8 @@ fn matched_answer(
 /// drawn pieces with fewer than another has its longest piece halved until the counts match and
 /// joined runs are left to [`loft_runs`]. The matched sections' pieces need not be as many on
 /// every section, their runs are; a shown connector's `vertex` is its run joint (0 the starts,
-/// the number of runs the ends), and the starts and the ends are shown too.
+/// the number of runs the ends), and the starts and the ends are shown too. `by_rounding` as
+/// [`loft_runs`].
 ///
 /// # Errors
 /// [`Error::Argument`] for a section refused (no pieces, a point not finite, axes not a frame).
@@ -2101,6 +2111,7 @@ pub fn match_open_loft_sections(
     joins: &[Vec<bool>],
     connectors: &[Vec<LoftSectionPoint>],
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<LoftMatched> {
     matched_answer(
         solidcore::sweep::loft_sections::open::match_open_loft_sections(
@@ -2108,6 +2119,7 @@ pub fn match_open_loft_sections(
             joins,
             connectors,
             max_segments,
+            by_rounding,
         ),
     )
 }
@@ -2137,7 +2149,7 @@ pub enum LoftSpaceMatched {
 /// one before it does, cut at the connectors (one point a section: a piece and the fraction of
 /// its own parameter, as [`space_loft_section_point`] gives it), and given the same number of
 /// runs in every strip between them. Each matched piece is exactly part of the given piece it
-/// comes from.
+/// comes from. `by_rounding` as [`loft_runs`].
 ///
 /// # Errors
 /// [`Error::Argument`] for a section refused (no sections, no pieces, a piece that does not
@@ -2147,9 +2159,16 @@ pub fn match_open_space_loft_sections(
     joins: &[Vec<bool>],
     connectors: &[Vec<LoftSectionPoint>],
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<LoftSpaceMatched> {
     use solidcore::sweep::loft_sections as kl;
-    match kl::open::match_open_space_loft_sections(sections, joins, connectors, max_segments) {
+    match kl::open::match_open_space_loft_sections(
+        sections,
+        joins,
+        connectors,
+        max_segments,
+        by_rounding,
+    ) {
         Ok(m) => Ok(LoftSpaceMatched::Matched(m)),
         Err(e) if kl::too_large(&e) => Ok(LoftSpaceMatched::TooLarge),
         Err(e) => match LoftPointRefusal::of(&e) {
@@ -2173,6 +2192,7 @@ pub fn space_loft_paired_points(
     section: usize,
     point: LoftSectionPoint,
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<Option<Vec<LoftSectionPoint>>> {
     solidcore::sweep::loft_sections::open::space_paired_points(
         sections,
@@ -2181,6 +2201,7 @@ pub fn space_loft_paired_points(
         section,
         point,
         max_segments,
+        by_rounding,
     )
     .map_err(argument_or_status)
 }
@@ -2325,6 +2346,7 @@ pub fn profile_curve_fraction(
 /// # Errors
 /// [`Error::Argument`] for a section refused or a fraction not in [0, 1]; the kernel's status
 /// for connectors it refuses ([`match_loft_section_runs`] names them).
+#[allow(clippy::too_many_arguments)] // one flag more than the match takes
 pub fn loft_paired_points(
     sections: &[LoftSection],
     joins: &[Vec<bool>],
@@ -2333,6 +2355,7 @@ pub fn loft_paired_points(
     section: usize,
     point: LoftSectionPoint,
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<Option<Vec<LoftSectionPoint>>> {
     solidcore::sweep::loft_sections::points::paired_points(
         &kernel_sections(sections),
@@ -2342,6 +2365,7 @@ pub fn loft_paired_points(
         section,
         point,
         max_segments,
+        by_rounding,
     )
     .map_err(|e| match e {
         SolidError::InvalidInput { .. } => Error::Argument,
@@ -2406,6 +2430,10 @@ pub use solidcore::sweep::loft_sections::runs::{
 /// tangent across the sections too: each run either side reparametrised exactly, at twice its
 /// degree, to one speed ratio (a joint that cannot be stays as it is).
 ///
+/// With `by_rounding`, what only a rounding tells apart is taken as it falls, as every loft was
+/// before tangency-labs/solidcraft#38790: which of two equally long runs is cut, and whether a run
+/// without weights has some afterwards. Without it, a connector moved by a hair changes neither.
+///
 /// # Errors
 /// [`Error::Argument`] for an empty section, a curve that is not a valid clamped NURBS curve, a
 /// run's joint with no speed on one side, or closed sections with different numbers of runs.
@@ -2413,8 +2441,9 @@ pub fn loft_runs(
     sections: &[LoftRunSection],
     closed: bool,
     tangent_joints: bool,
+    by_rounding: bool,
 ) -> Result<Vec<Vec<LoftRun>>> {
-    solidcore::sweep::loft_sections::runs::loft_runs(sections, closed, tangent_joints)
+    solidcore::sweep::loft_sections::runs::loft_runs(sections, closed, tangent_joints, by_rounding)
         .map_err(argument_or_status)
 }
 
