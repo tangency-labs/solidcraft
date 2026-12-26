@@ -456,6 +456,29 @@ fn an_l_shaped_pockets_floor_round_is_not_closed_off_short_of_its_inner_corner()
     assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
 }
 
+/// One corner of an L-shaped pocket, rounded with 8, off again under two later rounds of 2: refused.
+/// The floor's round and the upper edge's were cut off beside the corner, 31 mm³ off by the
+/// 131801.864 mm³ of the pocket made without the corner's round, and valid.
+#[test]
+fn one_corner_round_of_an_l_shaped_pocket_does_not_cut_two_later_rounds_off() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, -10], "length": 90, "width": 80, "height": 22, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 22], [32, 22], [32, 50], [0, 50]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 12, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 0, 6]], "radius": 8}));
+    for z in [12, 0] {
+        let edges = [[30, 0, z], [60, 11, z], [46, 22, z], [32, 36, z], [16, 50, z], [0, 25, z]];
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": edges, "radius": 2}));
+    }
+    let before = volume(&mut s, "P");
+    let h = 8.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let refused = s.execute("face.delete", &json!({"body": "P", "faces": [[h, h, 6.0]]})).unwrap_err().to_string();
+    assert!(refused.contains("the corner of a round made after it"), "{refused}");
+    assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
+}
+
 /// #40019: that part saved by the released 0.71.0, 2.721 mm³ short in one corner. Opened now, the
 /// rebuild says that it came out differently and keeps it as saved, and Undo shows it whole.
 #[test]

@@ -117,7 +117,8 @@ fn across(rec: &Brep, f: usize) -> Vec<(usize, usize)> {
 /// carry through all three steps; a face the later round makes anew carries the name of the face
 /// it replaces, and a face it makes where there was none (a flat end where it now stops at the
 /// sharp edge) is new. `None` where the later round cannot be found, a step does not go, or the
-/// result does not check valid; a stop is passed on.
+/// result does not check valid, and [`Through::PartLeft`] where another later round that stayed on
+/// lost a piece; a stop is passed on.
 pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> Result<Option<Through>> {
     // Its own steps are Delete Faces: one that meets another later round's patch is refused,
     // never healed this way again (two rounds each ending in the other's patch would not end).
@@ -157,7 +158,10 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     // This way the others stay on. Where one is then closed off beside a picked corner instead of
     // running on into it, a piece of it is missing in a body that checks valid.
     let healed = heal_with_rounds_off(body, rec, del, &[first])?;
-    Ok(healed.filter(|h| !(others && matches!(h, Through::Healed(b) if ends_anew(b)))))
+    Ok(match healed {
+        Some(Through::Healed(b)) if others && ends_anew(&b) => Some(Through::PartLeft),
+        healed => healed,
+    })
 }
 
 /// Later rounds of one radius that end in the selection: their faces and the radius.
@@ -355,7 +359,8 @@ fn heal_with_rounds_off(body: &Body, rec: &Brep, del: &BTreeSet<usize>, rounds: 
 pub(super) enum Through {
     /// The body without it.
     Healed(Box<Body>),
-    /// A body that still holds part of it ([`holds_part_of`]), which is no result.
+    /// A body that still holds part of it ([`holds_part_of`]) or lost a piece of a later round
+    /// ([`ends_anew`]), which is no result.
     PartLeft,
 }
 

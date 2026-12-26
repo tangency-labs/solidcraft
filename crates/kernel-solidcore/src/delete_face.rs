@@ -1292,7 +1292,7 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
             return match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del, f))? {
                 Some(later_round::Through::Healed(healed)) => Ok(*healed),
                 // Not the extensions here: they can close over part of the round too (its top
-                // under another later round's corner, #38572).
+                // under another later round's corner, #38572), or cut a later round off (#40019).
                 Some(later_round::Through::PartLeft) => one_by_one(f, by),
                 None => match guard("delete face", || heal_extending_curved(body, &rec, &del)) {
                     Ok(Some(healed)) => without_slits(body, healed)?.ok_or_else(|| corner_patch_refusal(&rec, by, f)),
