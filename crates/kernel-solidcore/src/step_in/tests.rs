@@ -2,7 +2,7 @@ use crate::services::tess::EvaluateMesh as _;
 use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::import::{StatedCheck, StatedParts, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue};
+use solidcraft_kernel_api::import::{StatedCheck, StatedChecks, StatedParts, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue};
 
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, measure, revolve, sphere, step_export, torus};
@@ -12542,7 +12542,9 @@ fn a_kept_import_keeps_what_came_of_the_stated_values() {
         let stated = read.report.stated.clone().unwrap();
         assert_eq!((stated.rows.len(), stated.not_stated), if text == WASHER { (0, 1) } else { (2, 0) });
         let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
-        assert_eq!(kept.report.stated, Some(stated));
+        // The limit and the counts of parts are of a fresh read alone: nothing asks a kept one for them.
+        assert!(stated.limit == 1e-3 && stated.parts.all == 1, "{stated:?}");
+        assert_eq!(kept.report.stated, Some(StatedChecks { limit: 0.0, parts: StatedParts::default(), ..stated }));
         let mut old = serde_json::to_value(&read.report).unwrap();
         assert!(old.as_object_mut().unwrap().remove("stated").is_some());
         assert_eq!(serde_json::from_value::<ImportReport>(old).unwrap().stated, None);
