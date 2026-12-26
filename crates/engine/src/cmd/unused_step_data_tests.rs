@@ -100,6 +100,12 @@ fn a_saved_design_still_lists_what_its_import_did_not_use() {
     run(&mut s, "body.rename", json!({"body": "Pin", "name": "Axle"}));
     let axle = json!({"part": "Pin", "bodies": ["Axle"], "on_faces": pin["on_faces"]});
     assert_eq!(run(&mut s, CMD, json!({"body": "Axle"})), all(json!([axle])));
+    // So is it by the name a placed copy lists it under.
+    run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [30, 0, 0]}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let copy = bodies.iter().find(|name| name.starts_with("Axle (")).unwrap_or_else(|| panic!("{bodies:?}"));
+    assert_eq!(run(&mut s, CMD, json!({"body": copy})), all(json!([axle])));
+    assert!(error(&mut s, json!({"body": "Axle (Pin:9)"})).contains("no body `Axle (Pin:9)`"));
 }
 
 /// An import kept as bodies has no text to look in, and says so; what is no import is refused.

@@ -720,12 +720,8 @@ impl Same {
         let kind = NotUsedKind::Requirement;
         let products: HashSet<u64> = found.iter().filter(|(class, ..)| *class == Class::Main(kind, 0)).map(|(.., id)| *id).collect();
         for e in ex.entities.values() {
-            let Some(own) = e.record("ASSIGNED_REQUIREMENT") else { continue };
-            // An instance written in parts has the assignment in its supertype's record.
-            let assignment = e.record("GROUP_ASSIGNMENT").unwrap_or(own).first().and_then(Param::as_ref_id);
-            let assigned = own.last().and_then(Param::as_list).into_iter().flatten().filter_map(Param::as_ref_id);
-            if let Some(assignment) = assignment
-                && assigned.flat_map(|id| versions(ex, id)).any(|id| products.contains(&id))
+            if let Some((assignment, assigned)) = assigned_requirement(e)
+                && assigned.iter().filter_map(Param::as_ref_id).flat_map(|id| versions(ex, id)).any(|id| products.contains(&id))
             {
                 self.note(kind, 0, assignment);
             }
@@ -758,6 +754,19 @@ impl Same {
             }
         }
     }
+}
+
+/// The assignment `e` is one of and the requirements it assigns by it, when `e` assigns some.
+pub(super) fn assigned_requirement(e: &Entity) -> Option<(u64, &[Param])> {
+    let own = e.record("ASSIGNED_REQUIREMENT")?;
+    // An instance written in parts has the assignment in its supertype's record.
+    let assignment = e.record("GROUP_ASSIGNMENT").unwrap_or(own).first()?.as_ref_id()?;
+    Some((assignment, own.last()?.as_list()?))
+}
+
+/// Whether `e` stands for one of a kind, counted or not: a document whose file counts is one too.
+pub(super) fn is_of_a_kind(e: &Entity) -> bool {
+    e.records.iter().any(|r| KINDS.iter().any(|written| written.main.iter().any(|names| names.contains(&r.name.as_str()))))
 }
 
 /// `id`, a product, a version of one or a definition of a version, with the version and the

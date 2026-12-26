@@ -126,7 +126,13 @@ fn a_thing_belongs_to_the_part_it_is_tied_to() {
     for (n, to) in [(1110, vec![203]), (1120, vec![322]), (1130, vec![203, 303])] {
         writeln!(requirements, "#{n}=PRODUCT('REQ','','',(#1));\n#{}=PRODUCT_DEFINITION_FORMATION('','',#{n});", n + 1).unwrap();
         writeln!(requirements, "#{}=PRODUCT_DEFINITION('','',#{},#2);\n#{}=REQUIREMENT_ASSIGNMENT('','');", n + 2, n + 1, n + 3).unwrap();
-        writeln!(requirements, "#{}=ASSIGNED_REQUIREMENT(#{},(#{}));", n + 4, n + 3, n + 2).unwrap();
+        // The second one is written in parts: its assignment is in the record of its supertype.
+        let assigned = if n == 1120 {
+            "(ASSIGNED_REQUIREMENT((#1122))GROUP_ASSIGNMENT(#1123))".into()
+        } else {
+            format!("ASSIGNED_REQUIREMENT(#{},(#{}))", n + 3, n + 2)
+        };
+        writeln!(requirements, "#{}={assigned};", n + 4).unwrap();
         for (k, to) in to.into_iter().enumerate() {
             writeln!(requirements, "#{}=REQUIREMENT_ASSIGNED_OBJECT(#{},(#{to}));", n + 5 + k, n + 3).unwrap();
         }
@@ -142,6 +148,48 @@ fn a_thing_belongs_to_the_part_it_is_tied_to() {
 #1221=APPLIED_DOCUMENT_REFERENCE(#1220,'',(#202));
 ";
     assert_eq!(lines(&arm(rest)), ["Plate: ply_table 1", "Plate: document 1", "Pin: point_cloud 1", "Pin: saved_view 1"]);
+}
+
+/// What points to a thing that another record ties to a part is of that part too, over more
+/// records, further ties and rings, and what points to things of two parts is of neither. What
+/// has its own part keeps it, and a context the parts share ties nothing.
+#[test]
+fn what_points_to_a_tied_thing_belongs_to_its_part() {
+    let documents = "\
+#1001=DOCUMENT_FILE('spec','','',#1,'',$);
+#1002=APPLIED_DOCUMENT_REFERENCE(#1001,'',(#202));
+#1003=DOCUMENT_FILE('test','','',#1,'',$);
+#1004=APPLIED_DOCUMENT_REFERENCE(#1003,'',(#302));
+";
+    let given = |more: &str| {
+        let mut out = lines(&arm(&format!("{documents}{more}")));
+        out.retain(|line| !line.contains("document"));
+        out
+    };
+    assert_eq!(lines(&arm(documents)), ["Plate: document 1", "Pin: document 1"]);
+    assert_eq!(given("#1010=VENDOR_NOTE('',#1001);"), ["Plate: other 1"]);
+    // Over another record, in a ring, and of both.
+    assert_eq!(given("#1010=VENDOR_NOTE('',#1011);\n#1011=VENDOR_NOTE('',(#1001,#1010));"), ["Plate: other 2"]);
+    assert_eq!(given("#1010=VENDOR_NOTE('',#1001,#1003);"), ["file: other 1"]);
+    // Its own references come first, and the context every document has says nothing.
+    assert_eq!(given("#1010=VENDOR_NOTE('',#1001,#322);"), ["Pin on faces: other 1"]);
+    assert_eq!(given("#1010=VENDOR_NOTE('',#1);"), ["file: other 1"]);
+    // A property of the document ties what it lists.
+    let property = "#1010=PROPERTY_DEFINITION('','',#1001);\n#1011=REPRESENTATION('',(#1013),#3);\n\
+                    #1012=PROPERTY_DEFINITION_REPRESENTATION(#1010,#1011);\n#1013=VENDOR_NOTE('');\n#1014=VENDOR_NOTE('',#1013);";
+    assert_eq!(given(property), ["Plate: other 2"]);
+    // The document its file counts for.
+    let managed = "\
+#1001=DOCUMENT_FILE('a.pdf','','',#1,'',$);
+#1002=DOCUMENT('A','','',#1);
+#1003=PRODUCT('A','','',(#1));
+#1004=PRODUCT_DEFINITION_FORMATION('1','',#1003);
+#1005=PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('','',#1004,#2,(#1001));
+#1006=DOCUMENT_PRODUCT_EQUIVALENCE('','',#1002,#1004);
+#1007=APPLIED_DOCUMENT_REFERENCE(#1002,'',(#202));
+#1008=VENDOR_NOTE('',#1002);
+";
+    assert_eq!(lines(&arm(managed)), ["Plate: document 1", "Plate: other 1"]);
 }
 
 /// What the file ties to nothing, to several parts or only by a list everything is on is not

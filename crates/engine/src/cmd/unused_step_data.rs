@@ -90,12 +90,11 @@ fn unused_step_data(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let body = match p.get("body") {
         None | Some(Value::Null) => None,
-        Some(Value::String(name)) => Some(name.as_str()),
+        // A placed copy's name (`KB (K:2)`) means the body it shows, as body.rename takes it.
+        Some(Value::String(name)) => Some(s.own_body_name(name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?),
         Some(_) => return Err(bad(CMD, "`body` must be a body's name")),
     };
-    if let Some(name) = body.filter(|name| !shown.contains(name)) {
-        return Err(bad(CMD, format!("no body `{name}`")));
-    }
+    let body = body.as_deref();
     let imports: Vec<Import> = s
         .doc
         .features

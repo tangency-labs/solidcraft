@@ -3888,6 +3888,20 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
     assert!(!sheet.closed && sheet.body.is_surface() && sheet.body.face_count() == 1);
     assert_eq!((sheet.source_item, sheet.name.as_str()), (110, "Thigh"));
     assert!(imp.bodies.iter().all(|b| b.color == Some([1.0, 0.5, 0.0])));
+    // What the part has that the import does not use goes by the same bodies, also with a second
+    // sheet, when each shell is one.
+    let more = format!(
+        "{}#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n#62=BASIC_ROUND_HOLE_OCCURRENCE('','',#54,.T.,$);\n#131=OPEN_SHELL('',(#866));\n{TAIL}",
+        product(50, "Thigh")
+    );
+    let one = t.replace(TAIL, &more);
+    for (text, items) in [(one.replace("(#100,#130)", "(#100,#130,#131)"), vec![100, 130, 131]), (one, vec![100, 110])] {
+        let mut read: Vec<u64> = step_import(&text).unwrap().bodies.iter().map(|b| b.source_item).collect();
+        read.sort_unstable();
+        let found = step_not_used_by_part(&text).unwrap();
+        let [part] = &found.parts[..] else { panic!("{found:?}") };
+        assert_eq!((&part.items, &read), (&items, &items));
+    }
 }
 
 /// A part the file declares a surface (a surface model of open shells, as PCB exports write

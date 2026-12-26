@@ -16,8 +16,8 @@ pub struct UnusedStepDataParams {
     /// Only this import, by its id or name (default: every import of the design).
     #[serde(default)]
     pub feature: Option<FeatureRef>,
-    /// Only the part this body was read from, by the body's name, with what its file ties to no
-    /// one part.
+    /// Only the part this body was read from, by the body's name or a placed copy's, with what its
+    /// file ties to no one part.
     #[serde(default)]
     pub body: Option<String>,
 }

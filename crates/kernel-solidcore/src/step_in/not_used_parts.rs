@@ -3,21 +3,23 @@
 //! The file says it in its references. A hole feature or a tolerance points to its part itself,
 //! over any number of records; a requirement or a ply table is tied to it by a record that points
 //! to both. So each thing is of the part its own references lead to or, when they lead to none,
-//! of the part the records tying it to something ([`is_link`]) lead to. What leads to several
-//! parts, or to none, is of the file: nothing is guessed from names or from the order of the
+//! of the part the records tying it to something ([`is_link`]) lead to. What then still leads to
+//! no part, but to a thing or a record that was tied to one, is of the same part: a note on a
+//! document is where the document is. What leads to several parts, or to none, is of the file: nothing is guessed from names or from the order of the
 //! records, and a list the thing shares with others (an approval, a layer, a category) ties it to
 //! none of them.
 //!
 //! Every record keeps the least of four values, nothing, one part's faces or the whole of it, or
-//! several parts, and only ever moves up. So a reference is followed a few times at most, whatever
-//! the file holds, cycles included.
+//! several parts, and only ever moves up, all within one step: a later one leaves alone what an
+//! earlier one gave a value. So a reference is followed a few times at most, whatever the file
+//! holds, cycles included.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcore_step::{tessellated, topology};
 
-use super::not_used::{Counted, counted, list};
+use super::not_used::{Counted, assigned_requirement, counted, is_of_a_kind, list};
 use super::p21::{self, Entity, Exchange, Param};
 use super::{NotUsedByPart, NotUsedOfPart, Reader, pmi};
 use crate::{KernelError, Result};
@@ -54,20 +56,20 @@ pub fn step_not_used_by_part(text: &str) -> Result<NotUsedByPart> {
             _ => file.push(one),
         }
     }
-    let mut items: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut items: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for (id, of) in &shapes {
         if let Of::Part { part, .. } = of
             && parts.contains_key(part)
             && ex.get(*id).is_some_and(is_body)
         {
-            items.entry(*part).or_default().push(*id);
+            // By the items the import reads as a body each: some of a surface model's shells are.
+            items.entry(*part).or_default().extend(topology::items(&ex, *id));
         }
     }
     let parts = parts
         .into_iter()
         .map(|(part, [whole, faces])| {
-            let mut items = items.remove(&part).unwrap_or_default();
-            items.sort_unstable();
+            let items = items.remove(&part).unwrap_or_default().into_iter().collect();
             NotUsedOfPart { name: reader.product_name(part), items, whole: list(whole, 0), faces: list(faces, 0) }
         })
         .collect();
@@ -266,13 +268,11 @@ fn owners(ex: &Exchange, shapes: &Owners, counted: &[Counted]) -> Owners {
                         }
                     }
                 }
-                "ASSIGNED_REQUIREMENT" => {
-                    if let Some(assignment) = at(0) {
-                        assigned.entry(assignment).or_default().push(id);
-                    }
-                }
                 _ => {}
             }
+        }
+        if let Some((assignment, _)) = assigned_requirement(e) {
+            assigned.entry(assignment).or_default().push(id);
         }
     }
     // The references that can lead to a part, each from its end: (to, from).
@@ -295,29 +295,53 @@ fn owners(ex: &Exchange, shapes: &Owners, counted: &[Counted]) -> Owners {
     edges.dedup();
     // First what the references themselves lead to…
     let mut owners = Owners::new();
+    let mut led: HashSet<u64> = shapes.keys().copied().collect();
+    let mut new = lead(&edges, &mut owners, shapes, &led, ends);
+    // …then, for what they lead nowhere, what ties it to something, and what leads to that: by
+    // turns, as another record can tie the last one to a thing in its turn.
+    let things: HashSet<u64> = counted.iter().map(|one| one.id).collect();
+    let links: HashSet<u64> = links.into_iter().collect();
+    new.extend(shapes.keys());
+    loop {
+        led.extend(&new);
+        let mut tied: Vec<u64> = Vec::new();
+        let mut queue: Vec<u64> = new.into_iter().filter(|id| links.contains(id)).collect();
+        while let Some(link) = queue.pop() {
+            let (Some(e), Some(&of)) = (ex.get(link), owners.get(&link).or_else(|| shapes.get(&link))) else { continue };
+            for to in refs_of(e).into_iter().chain(assigned.get(&link).into_iter().flatten().copied()) {
+                if !led.contains(&to) && join(&mut owners, to, of) {
+                    tied.push(to);
+                    if links.contains(&to) {
+                        queue.push(to);
+                    }
+                }
+            }
+        }
+        led.extend(&tied);
+        // What a context or a person is tied to says nothing of the others that share it.
+        tied.retain(|id| things.contains(id) || links.contains(id) || ex.get(*id).is_some_and(is_of_a_kind));
+        new = lead(&edges, &mut owners, shapes, &led, tied);
+        if new.is_empty() {
+            return owners;
+        }
+    }
+}
+
+/// Give what leads to `ends`, over `edges` (to, from) in order, what they belong to, but for the
+/// records in `led`. The records that got something, some more than once.
+fn lead(edges: &[(u64, u64)], owners: &mut Owners, shapes: &Owners, led: &HashSet<u64>, mut ends: Vec<u64>) -> Vec<u64> {
+    let mut new: Vec<u64> = Vec::new();
     while let Some(to) = ends.pop() {
         let Some(&of) = owners.get(&to).or_else(|| shapes.get(&to)) else { continue };
         let start = edges.partition_point(|(end, _)| *end < to);
         for (_, from) in edges.get(start..).unwrap_or(&[]).iter().take_while(|(end, _)| *end == to) {
-            if join(&mut owners, *from, of) {
+            if !led.contains(from) && join(owners, *from, of) {
+                new.push(*from);
                 ends.push(*from);
             }
         }
     }
-    // …then, for what they lead nowhere, what ties it to something.
-    let led: HashSet<u64> = owners.keys().copied().collect();
-    let links: HashSet<u64> = links.into_iter().collect();
-    let mut queue: Vec<u64> = links.iter().copied().filter(|id| led.contains(id) || shapes.contains_key(id)).collect();
-    while let Some(link) = queue.pop() {
-        let (Some(e), Some(&of)) = (ex.get(link), owners.get(&link).or_else(|| shapes.get(&link))) else { continue };
-        for to in refs_of(e).into_iter().chain(assigned.get(&link).into_iter().flatten().copied()) {
-            let open = !led.contains(&to) && !shapes.contains_key(&to);
-            if open && join(&mut owners, to, of) && links.contains(&to) {
-                queue.push(to);
-            }
-        }
-    }
-    owners
+    new
 }
 
 #[cfg(test)]
