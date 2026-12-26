@@ -53,6 +53,49 @@ pub fn json(input: TokenStream) -> TokenStream {
     json::expand(input.into()).into()
 }
 
+/// Names of fields that Serde can read and then omit on write. For the
+/// design's `Feature` and `FeatureKind` only, whose fields use their Rust names.
+#[proc_macro_derive(OmissibleFields)]
+pub fn omissible_fields(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    let name = &input.ident;
+    let keys = |fields: &Fields| {
+        let names = fields.iter().filter_map(|field| {
+            let args = field
+                .attrs
+                .iter()
+                .find(|a| a.path().is_ident("serde"))?
+                .parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+                .ok()?;
+            if !args.iter().any(|a| a.path().is_ident("skip_serializing_if"))
+                || args.iter().any(|a| a.path().is_ident("rename") || a.path().is_ident("skip_deserializing"))
+            {
+                return None;
+            }
+            field.ident.as_ref().map(Ident::to_string)
+        });
+        quote! { &[#(#names),*] }
+    };
+    let body = match &input.data {
+        Data::Struct(s) => keys(&s.fields),
+        Data::Enum(e) => {
+            let arms = e.variants.iter().map(|variant| {
+                let v = &variant.ident;
+                let names = keys(&variant.fields);
+                quote! { Self::#v { .. } => #names }
+            });
+            quote! { match self { #(#arms),* } }
+        }
+        Data::Union(u) => return syn::Error::new_spanned(u.union_token, "expected a feature").to_compile_error().into(),
+    };
+    quote! {
+        impl #name {
+            pub(crate) fn omissible_fields(&self) -> &'static [&'static str] { #body }
+        }
+    }
+    .into()
+}
+
 #[proc_macro_derive(Walk, attributes(walk))]
 pub fn derive_walk(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

@@ -365,9 +365,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { a, b, trim, extend, hold: Some(line), section, picks_on_bodies, .. } => {
-            if *section != crate::SurfaceFilletType::Constant {
-                return Err(DocError::Invalid("Surface Fillet: a round along a hold line is circular: leave its type constant".into()));
+        FeatureKind::SurfaceFillet { a, b, trim, extend, hold: Some(line), section, continuity, picks_on_bodies, .. } => {
+            if *section != crate::SurfaceFilletType::Constant || continuity.is_some() {
+                return Err(DocError::Invalid(
+                    "Surface Fillet: a round along a hold line is circular: leave its type constant and its continuity G1".into(),
+                ));
             }
             // The surface the two are sewn onto, `a` or, where `a` is a solid, `b` (`round_seam`):
             // `a`'s face is sewn first or second, and the round is made in that body's own frame.
@@ -412,7 +414,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round)
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None, section, picks_on_bodies } => {
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None, section, continuity, picks_on_bodies } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
@@ -424,6 +426,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let section = *section;
             let round = |body: &kernel::Body, seams: &[Vec<Vec3>], _whole: bool| -> Result<kernel::Body> {
                 let edges = seams.concat();
+                if let Some(g) = continuity {
+                    let chord = matches!(section, crate::SurfaceFilletType::Chord);
+                    return Ok(kernel::fillet_smooth(body, &edges, &vec![r; edges.len()], chord, *g)?);
+                }
                 Ok(match section {
                     crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
                     crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,

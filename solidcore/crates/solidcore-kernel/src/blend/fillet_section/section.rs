@@ -209,8 +209,8 @@ pub const GN_THUMBWEIGHT_EQUAL_AREA: f64 = 2.0;
 pub const GN_DEFAULT_THUMBWEIGHT: f64 = GN_THUMBWEIGHT_EQUAL_AREA;
 
 /// `SmGnSectionFSG`: a blend's cross-section of contact order n with its faces along the
-/// rails, `n = 2..=GN_MAX_ORDER`, with thumbweight w. It needs a ball of one radius
-/// (constant offsets).
+/// rails, `n = 2..=GN_MAX_ORDER`, with thumbweight w. For a radius law the
+/// equal-area weight follows the local wedge just as it does for a constant ball.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GnSectionFsg {
     /// `m_lOrder`: n.
@@ -340,6 +340,47 @@ pub fn rolled_on(offset: &OffsetSurface) -> Cow<'_, Surface> {
         None
     };
     extended.map_or(Cow::Borrowed(base), Cow::Owned)
+}
+
+/// The squared separation of two cubic Bezier rails has degree six.
+/// Bound it over the whole span by its Bernstein coefficients. Products
+/// `B_i^3 B_j^3` contribute C(3,i) C(3,j) / C(6,i+j) to coefficient i+j.
+fn holds_chord(rails: [[Vec3; 4]; 2], width: f64, room: f64) -> bool {
+    use super::interval::Ivl;
+    if !(room > 0. && width > room && width.is_finite()) {
+        return false;
+    }
+    let [a, b] = rails;
+    let delta = a.into_iter().zip(b).map(|(p, q)| {
+        [
+            Ivl::from(p.x) - q.x.into(),
+            Ivl::from(p.y) - q.y.into(),
+            Ivl::from(p.z) - q.z.into(),
+        ]
+    });
+    let terms = || delta.clone().zip([1., 3., 3., 1.]).enumerate();
+    let mut squared = [Ivl::from(0.); 7];
+    for (i, (u, wi)) in terms() {
+        for (j, (v, wj)) in terms() {
+            let Some(sum) = squared.get_mut(i + j) else {
+                return false;
+            };
+            let dot = u
+                .into_iter()
+                .zip(v)
+                .fold(Ivl::from(0.), |s, (x, y)| s + x * y);
+            *sum = *sum + dot * Ivl::from(wi * wj);
+        }
+    }
+    let low = Ivl::from(width) - Ivl::from(room);
+    let high = Ivl::from(width) + Ivl::from(room);
+    squared
+        .into_iter()
+        .zip([1., 6., 15., 20., 15., 6., 1.])
+        .all(|(c, scale)| {
+            let q = c / Ivl::from(scale);
+            q.lo >= (low * low).hi && q.hi <= (high * high).lo
+        })
 }
 
 /// The face `s` stands for: under an offset surface, the surface its ball rolls on
@@ -598,8 +639,12 @@ fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
 /// `sm_GnStationThumbweight`: a station's equal area thumbweight and its s-derivative: x
 /// from the station's feet and V to first order in s, w the root at its u,
 /// `dw/ds = target' / I'(w)`.
-fn gn_station_thumbweight(k: &Kernel, n: usize, rr: f64, st: &mut GnStation) -> Result<()> {
-    let u = gn_half_angle(&gn_wedge_cos::<f64>(&st.f, &st.v, rr, 1));
+fn gn_station_thumbweight(k: &Kernel, n: usize, rr: Option<f64>, st: &mut GnStation) -> Result<()> {
+    let x = match rr {
+        Some(rr) => gn_wedge_cos(&st.f, &st.v, rr, 1),
+        None => super::tay::law_wedge_cos(&st.f, &st.v, 1),
+    };
+    let u = gn_half_angle(&x);
     let w = gn_equal_area_w(k, n, u.at(0))?;
     let d = gn_area_series(k, n, w);
     let falls = d.at(1) < 0.0;
@@ -711,10 +756,12 @@ pub(crate) fn varying(
     r: [f64; 2],
     stations: &[GnStation],
     equal_area: bool,
+    radius_law: bool,
 ) -> GnVarying {
     let mut vary = GnVarying {
         n,
         r,
+        radius_law,
         cells: GnAreaCells::default(),
         w: [f64::INFINITY, f64::NEG_INFINITY],
     };
@@ -756,6 +803,10 @@ pub(crate) struct StationSystem<'a> {
 }
 
 impl StationSystem<'_> {
+    fn offset_product(&self) -> Option<f64> {
+        (!matches!(self.law, Some(GnLaw::Curve { .. }))).then_some(self.r[0] * self.r[1])
+    }
+
     /// The station at `s` from the feet `seed`, on the pieces after it along s (`sides`:
     /// a face's side where a foot is on one of its knot lines), its equal area thumbweight
     /// resolved.
@@ -783,7 +834,7 @@ impl StationSystem<'_> {
             self.law,
         )?;
         if self.equal_area {
-            gn_station_thumbweight(k, self.n, self.r[0] * self.r[1], &mut st)?;
+            gn_station_thumbweight(k, self.n, self.offset_product(), &mut st)?;
         }
         Ok(st)
     }
@@ -810,7 +861,7 @@ impl StationSystem<'_> {
             self.law,
         )?;
         if self.equal_area {
-            gn_station_thumbweight(k, self.n, self.r[0] * self.r[1], &mut before)?;
+            gn_station_thumbweight(k, self.n, self.offset_product(), &mut before)?;
             st.wdsl = before.wds;
         }
         st.xl = before.x;
@@ -1534,6 +1585,7 @@ impl GnSectionFsg {
             false,
             None,
             None,
+            None,
         )?
         .map(|(s, _)| s)
         .ok_or_else(no_surface_built)
@@ -1566,6 +1618,7 @@ impl GnSectionFsg {
             false,
             [0.0, 0.0],
             false,
+            None,
             None,
             None,
         )?
@@ -1604,6 +1657,7 @@ impl GnSectionFsg {
             replace_rails,
             [radius, radius],
             false,
+            None,
             None,
             None,
         )?
@@ -1649,6 +1703,7 @@ impl GnSectionFsg {
             [radius, radius],
             true,
             law,
+            None,
             None,
         )?;
         Ok(built.map(|(s, c)| {
@@ -1706,8 +1761,52 @@ impl GnSectionFsg {
             true,
             None,
             Some(chamfer),
+            None,
         )?;
         Ok(built.map(|(s, _)| s))
+    }
+
+    /// Build a smooth section on the constant-distance solver's feet. A
+    /// constant ball is admissible only if its rails keep the requested
+    /// separation throughout every span, including between stations.
+    ///
+    /// # Errors
+    /// Refuses a chord that this section cannot certify.
+    #[allow(clippy::too_many_arguments)]
+    pub fn smooth_chord(
+        &mut self,
+        k: &Kernel,
+        tol: f64,
+        center: &BSplineCurve,
+        rails: [&mut BSplineCurve; 2],
+        surfaces: [&Surface; 2],
+        uvs: [&mut BSplineCurve; 2],
+        width: f64,
+    ) -> Result<Surface> {
+        let [a, b] = surfaces.map(face_of);
+        let t = center.natural_interval().min();
+        let radius = center
+            .evaluate_point(t)?
+            .distance(rails[0].evaluate_point(t)?);
+        self.build(
+            k,
+            center,
+            rails,
+            tol,
+            [a.as_ref(), b.as_ref()],
+            uvs,
+            true,
+            [radius; 2],
+            true,
+            None,
+            None,
+            Some(width),
+        )?
+        .map(|(s, _)| s)
+        .ok_or(SolidError::Unsupported {
+            operation: "smooth chord fillet",
+            reason: "a constant ball cannot hold the requested chord across this wedge",
+        })
     }
 
     /// `Build`: the G^n blend surface between the rails, its stations the knots of the
@@ -1732,14 +1831,14 @@ impl GnSectionFsg {
         feet_check: bool,
         law_round: Option<&GnLawRound<'_>>,
         chamfer: Option<ChamferDefinition>,
+        chord_width: Option<f64>,
     ) -> Result<Option<Built>> {
-        // a ball whose radius varies (the ball's circle only): its law r(t) and the curve
-        // whose planes square to it at t hold the ball's centre (the solver's), t the
-        // stations' parameter (0d43b4c)
-        if law_round.is_some() && self.order != 1 {
+        // The radius law fixes the contacts independently of the section between them.
+        // Its leader supplies the station parameter for the feet and the support jets.
+        if law_round.is_some() && self.order == 0 {
             return Err(SolidError::invalid_input(
                 OP,
-                "a radius law is for the ball's circle",
+                "a chord does not take a radius law",
             ));
         }
         let leader: &BSplineCurve = law_round.map_or(center, |l| l.leader);
@@ -2326,6 +2425,18 @@ impl GnSectionFsg {
         // (measured to each span's own rows: the certificate's bound is from those)
         let rounding = super::recertify::stored_net_distance(&surface, &own_spans, ld)?
             + 3.0 * super::recertify::precision_floor(k, faces, n as u32, &surface)?;
+        if let Some(width) = chord_width {
+            let room = tol - 2. * (bound + rounding);
+            for span in 0..ss.len().saturating_sub(1) {
+                let rails = [0, 1].map(|f| [0, 1, 2, 3].map(|i| jet(f, 0, 3 * span + i)));
+                if !holds_chord(rails, width, room) {
+                    return Err(SolidError::Unsupported {
+                        operation: "smooth chord fillet",
+                        reason: "the rails cannot keep the requested chord along this wedge",
+                    });
+                }
+            }
+        }
         let input = BlendDefinitionInput {
             supports: faces,
             sides: side,
@@ -2716,13 +2827,13 @@ impl GnSectionFsg {
         // the equal area thumbweight at every station, and I's enclosures on a grid over
         // their range (a little wider: the stations put in later lie between these)
         let n = self.order;
-        let rr = r[0] * r[1];
+        let rr = sampled_sys.offset_product();
         if equal_area {
             for st in &mut stations {
                 gn_station_thumbweight(k, n, rr, st)?;
             }
         }
-        let mut vary = varying(n, r, &stations, equal_area);
+        let mut vary = varying(n, r, &stations, equal_area, rr.is_none());
         // a span's certificate worked out ahead ([`SpanAhead`]): without definitions to
         // enclose (whose faces keep what they solved, as the pieces worked out ahead)
         let ahead_on = !uncertified && !any_defs;
@@ -3455,6 +3566,17 @@ mod tests {
     use crate::geom::extent2d::Extent2d;
     use crate::math::Vec2;
     use crate::surface::plane::Plane;
+
+    #[test]
+    fn smooth_chord_checks_inside_the_span() {
+        let a = [0., 1., 2., 3.].map(|x| Vec3::new(x, 0., 0.));
+        let mut b = a.map(|p| p + Vec3::new(0., 2., 0.));
+        assert!(holds_chord([a, b], 2., 1e-6));
+        // Still two millimetres at both ends and the midpoint.
+        b[1].y += 0.1;
+        b[2].y -= 0.1;
+        assert!(!holds_chord([a, b], 2., 1e-6));
+    }
 
     /// #38239: a span's proof has room only from its own pieces, and before the last level.
     #[test]

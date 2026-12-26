@@ -132,6 +132,8 @@ const PORTED: &[&str] = &[
     "blend_dropping",
     "blend_setback",
     "fillet_variable",
+    "fillet_smooth_law",
+    "fillet_smooth_distances",
     "chamfer_sides",
     "stitch",
     "split_body_by_sheet",
@@ -572,6 +574,22 @@ fn call_outputs(c: &Value, ins: &mut [Slot]) -> Result<Result<Vec<Slot>, String>
     ))
 }
 
+fn blend_kind(name: &Value) -> Option<Blend> {
+    use solidcore_ops::blend::SmoothOrder::{G2, G3, G4};
+    Some(match name.as_str()? {
+        "round" => Blend::Round,
+        "curvature" => Blend::Curvature,
+        "radius_g3" => Blend::SmoothRadius(G3),
+        "radius_g4" => Blend::SmoothRadius(G4),
+        "chord" => Blend::Chord,
+        "chord_g2" => Blend::SmoothChord(G2),
+        "chord_g3" => Blend::SmoothChord(G3),
+        "chord_g4" => Blend::SmoothChord(G4),
+        "chamfer" => Blend::Chamfer,
+        _ => return None,
+    })
+}
+
 /// Runs one traced call: its output, or the operation's error as text.
 fn call(c: &Value, ins: &mut [Slot]) -> Result<Result<Slot, String>, Stop> {
     call_with_copy(c, ins, Slot::copied)
@@ -643,32 +661,69 @@ fn call_with_copy(
             let r = offset::shell(&s.body, &order, &open, t);
             in_place(Slot { order: None, ..s }, r)
         }
-        "fillet_variable" => {
+        "fillet_variable" | "fillet_smooth_law" | "fillet_smooth_distances" => {
+            use solidcore_ops::blend::{
+                fillet_two_distances_with_order, fillet_variable_smooth, SmoothOrder,
+            };
             if ins.len() != 1 {
                 return Err(bad("one input"));
             }
             let mut source = first()?;
-            ensure_order(&mut source, "fillet_variable")?;
+            ensure_order(&mut source, op)?;
             let s = copy_for_edit(&source)?;
-            let order = s
-                .order
-                .as_ref()
-                .ok_or_else(|| Stop::Fail("fillet_variable: missing copied order".to_owned()))?;
-            let edge = record_pick("fillet_variable", &p["edge"], "edge", order.edges.len())?;
-            let start = f64s::<3>(&p["start"]).ok_or_else(|| bad("start"))?;
-            let degree = p["degree"]
-                .as_u64()
-                .and_then(|d| usize::try_from(d).ok())
-                .ok_or_else(|| bad("degree"))?;
-            let numbers = |key: &str| {
-                p[key]
-                    .as_array()
-                    .and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
-                    .ok_or_else(|| bad(key))
+            let order = s.order.as_ref().ok_or_else(|| bad("copied order"))?;
+            let law = || {
+                let start = f64s::<3>(&p["start"]).ok_or_else(|| bad("start"))?;
+                let degree = p["degree"]
+                    .as_u64()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .ok_or_else(|| bad("degree"))?;
+                let numbers = |key: &str| {
+                    p[key]
+                        .as_array()
+                        .and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
+                        .ok_or_else(|| bad(key))
+                };
+                let knots = numbers("knots")?;
+                let radii = numbers("radii")?;
+                Ok::<_, Stop>((start, degree, knots, radii))
             };
-            let knots = numbers("knots")?;
-            let radii = numbers("radii")?;
-            let r = fillet_variable_ordered(&s.body, order, edge, start, degree, &knots, &radii);
+            if op == "fillet_variable" {
+                let edge = record_pick(op, &p["edge"], "edge", order.edges.len())?;
+                let (start, degree, knots, radii) = law()?;
+                let r =
+                    fillet_variable_ordered(&s.body, order, edge, start, degree, &knots, &radii);
+                return Ok(in_place(Slot { order: None, ..s }, r));
+            }
+            // These operations take the copy's native edge indices. A record can
+            // list them in another order, or name the same edge more than once.
+            let native = s.body.own_order();
+            let edges = record_picks(op, &p["edges"], "edge", order.edges.len())?
+                .into_iter()
+                .map(|i| {
+                    native
+                        .edges
+                        .iter()
+                        .position(|&e| e == order.edges[i])
+                        .ok_or_else(|| bad("edge"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let g = match p["order"].as_u64() {
+                Some(2) => SmoothOrder::G2,
+                Some(3) => SmoothOrder::G3,
+                Some(4) => SmoothOrder::G4,
+                _ => return Err(bad("order")),
+            };
+            let r = if op == "fillet_smooth_law" {
+                let (start, degree, knots, radii) = law()?;
+                fillet_variable_smooth(&s.body, &edges, start, degree, &knots, &radii, g)
+            } else {
+                let distances = f64s::<2>(&p["distances"]).ok_or_else(|| bad("distances"))?;
+                let flip = p["flip"].as_bool().ok_or_else(|| bad("flip"))?;
+                let mut picked = std::collections::HashSet::new();
+                let edges: Vec<_> = edges.into_iter().filter(|&i| picked.insert(i)).collect();
+                fillet_two_distances_with_order(&s.body, &edges, distances, flip, Some(g))
+            };
             in_place(Slot { order: None, ..s }, r)
         }
         "extend_sheet" => {
@@ -1078,13 +1133,7 @@ fn call_with_copy(
                 .order
                 .as_ref()
                 .ok_or_else(|| Stop::Fail("blend_setback: missing copied order".to_owned()))?;
-            let kind = match p["kind"].as_str() {
-                Some("round") => Blend::Round,
-                Some("curvature") => Blend::Curvature,
-                Some("chord") => Blend::Chord,
-                Some("chamfer") => Blend::Chamfer,
-                _ => return Err(bad("kind")),
-            };
+            let kind = blend_kind(&p["kind"]).ok_or_else(|| bad("kind"))?;
             let edges = record_picks("blend_setback", &p["edges"], "edge", order.edges.len())?;
             let vertices = record_picks(
                 "blend_setback",
@@ -1155,13 +1204,7 @@ fn call_with_copy(
                 Some(Some("mitre_first")) => Turn::MitreFirst,
                 Some(_) => return Err(bad("turn")),
             };
-            let kind = match p["kind"].as_str() {
-                Some("round") => Blend::Round,
-                Some("curvature") => Blend::Curvature,
-                Some("chord") => Blend::Chord,
-                Some("chamfer") => Blend::Chamfer,
-                _ => return Err(bad("kind")),
-            };
+            let kind = blend_kind(&p["kind"]).ok_or_else(|| bad("kind"))?;
             let sizes: Vec<f64> = p["sizes"]
                 .as_array()
                 .ok_or_else(|| bad("sizes"))?
@@ -2205,6 +2248,53 @@ fn chamfer_dispatch_preserves_order_direction_sizes_and_operand() {
         let removed = 0.5 * (20.0 - x) * (20.0 - z) * 20.0;
         assert!((out.body.volume(1e-9).unwrap() - (8000.0 - removed)).abs() < 1e-6);
         assert!((body.volume(1e-9).unwrap() - 8000.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn smooth_fillets_replay_the_requested_order_on_a_reordered_edge() {
+    use solidcore::topology::face::p2 as face;
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let body = Arc::new(solidcore_ops::make_box([0.; 3], [20.; 3]).unwrap());
+    let mut order = body.own_order();
+    order.edges.rotate_left(3);
+    let input = Slot {
+        body,
+        order: Some(order),
+    };
+    for (kind, g) in [
+        ("radius_g3", 3),
+        ("radius_g4", 4),
+        ("chord_g2", 2),
+        ("chord_g3", 3),
+        ("chord_g4", 4),
+        ("fillet_smooth_law", 3),
+        ("fillet_smooth_distances", 4),
+    ] {
+        let op = if kind.starts_with("fillet_") {
+            kind
+        } else {
+            "blend_dropping"
+        };
+        let mut step = serde_json::json!({"op": op, "params": {
+            "edges":{"kind":"edge","picked":[{"index":0}]}, "kind":kind, "sizes":[2.0],
+            "start":[0.,0.,0.], "degree":1, "knots":[0.,0.,1.,1.], "radii":[1.,2.],
+            "distances":[1.,2.], "flip":true, "order":g
+        }});
+        if kind == "fillet_smooth_distances" {
+            step["params"]["edges"]["picked"] = serde_json::json!([{"index":0},{"index":0}]);
+        }
+        let out = call(&step, &mut [input.clone()]).unwrap().unwrap();
+        let b = out.body.kernel();
+        let orders: Vec<_> = b
+            .face_list()
+            .iter()
+            .filter_map(|&f| {
+                let s = face::surface(&b, f).unwrap().unwrap();
+                s.procedural_blend().map(|section| section.order())
+            })
+            .collect();
+        assert_eq!(orders, [g], "{kind}");
     }
 }
 

@@ -3142,6 +3142,7 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
         let id = doc
             .add_feature(
                 FeatureKind::Fillet {
+                    continuity: None,
                     faces: Vec::new(),
                     edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
                     radius: "3".into(),
@@ -3269,6 +3270,7 @@ fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
     doc.add_feature(
         FeatureKind::Fillet {
+            continuity: None,
             faces: Vec::new(),
             edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
             radius: "3".into(),
@@ -3373,6 +3375,7 @@ fn errors_are_reported_not_fatal() {
     .unwrap();
     doc.add_feature(
         FeatureKind::Fillet {
+            continuity: None,
             faces: Vec::new(),
             edges: vec![Position(Vec3::new(500.0, 0.0, 0.0))],
             radius: "1".into(),
@@ -5402,6 +5405,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
     assert!(setbacks.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("setbacks").is_none());
     let set = FeatureKind::Fillet {
+        continuity: None,
         faces: Vec::new(),
         edges: vec![Position(Vec3::new(30.0, 40.0, 20.0))],
         radius: "5".into(),
@@ -5444,6 +5448,37 @@ fn frame_member_pairs_default_to_none_and_round_trip() {
     assert_eq!(pairs[1].b, construct::GeoRef::Origin);
     assert_eq!(*next_pair, 4);
     assert_eq!(serde_json::to_value(&kind).unwrap(), with_pairs);
+}
+
+#[test]
+fn fillet_continuity_round_trips_and_is_absent_on_older_fillets() {
+    use serde_json::json;
+    for mut saved in [
+        json!({"type":"fillet","edges":[[5,0,10]],"radius":"1"}),
+        json!({"type":"surface_fillet","a":{"body":"A","point":[0,5,0]},"b":{"body":"B","point":[0,0,5]},"radius":"1"}),
+    ] {
+        let kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+        assert!(serde_json::to_value(kind).unwrap().get("continuity").is_none());
+        for order in ["g3", "g4"] {
+            saved["continuity"] = json!(order);
+            let kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(serde_json::to_value(kind).unwrap()["continuity"], order);
+        }
+        saved["id"] = json!(1);
+        saved["name"] = json!("Round");
+        saved["continuity"] = json!("g1");
+        let tangent: crate::Feature = serde_json::from_value(saved.clone()).unwrap();
+        assert!(serde_json::to_value(tangent).unwrap().get("continuity").is_none());
+        if saved["type"] == "fillet" {
+            saved["style"] = json!({"type":"curvature"});
+        } else {
+            saved["section"] = json!("curvature");
+        }
+        let error = serde_json::from_value::<crate::Feature>(saved.clone()).unwrap_err();
+        assert!(error.to_string().contains("at least G2"), "{error}");
+        saved["continuity"] = json!("g5");
+        assert!(serde_json::from_value::<FeatureKind>(saved).is_err());
+    }
 }
 
 /// A fillet saved before turns reads as mitred and writes no `turn`; a swept one saves
@@ -5501,6 +5536,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
     assert!(edge_radii.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("edge_radii").is_none());
     let fillet = |radii: &[&str], tangent_chain: bool, fit: crate::FilletFit| FeatureKind::Fillet {
+        continuity: None,
         faces: Vec::new(),
         edges: vec![Position(Vec3::new(20.0, 0.0, 10.0)), Position(Vec3::new(20.0, 30.0, 10.0))],
         radius: "1".into(),
@@ -10235,6 +10271,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
         ];
         doc.add_feature(
             FeatureKind::Fillet {
+                continuity: None,
                 faces: Vec::new(),
                 edges: fillet_edges,
                 radius: "15 mm".into(),

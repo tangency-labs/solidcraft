@@ -249,6 +249,8 @@ pub(super) struct RadiusCornerSurface {
 enum NotedFor {
     /// Its radius law's corners (#22141).
     LawCorners,
+    /// A higher-order radius law must split at every change of slope, even on a transposed face.
+    SmoothLawCorners,
     /// A chamfer's chord creases (#16651): found again by its definition too, and it must be.
     ChordCreases,
     /// A round's rail creases: found again by its definition too, and split only where the body
@@ -270,12 +272,13 @@ impl FilletSession<'_> {
         let mut noted = Vec::new();
         for index in 0..self.objects.solvers.len() {
             // `GetRadiusCornerParameters` (virtual): the variable radius solver's
-            let geoms = match self.objects.solvers.get(index).and_then(Option::as_ref) {
+            let (geoms, turns) = match self.objects.solvers.get(index).and_then(Option::as_ref) {
                 Some(SolverObject::VariableRadius(vr)) => {
-                    if vr.radius_corner_parameters()?.is_empty() {
+                    let turns = vr.radius_corner_parameters()?;
+                    if turns.is_empty() {
                         continue;
                     }
-                    vr.curve_based.solver.fillet_geoms()
+                    (vr.curve_based.solver.fillet_geoms(), turns)
                 }
                 _ => continue,
             };
@@ -284,6 +287,34 @@ impl FilletSession<'_> {
                 let Some(surface) = self.objects.fillet_surface(geom)? else {
                     continue;
                 };
+                // A higher-order section meets the same two contacts from either
+                // side of a law corner. Split its definition at the leader parameter
+                // where the slope changes, keeping both one-sided derivatives.
+                if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+                    if pb.order() >= 2 && pb.law().is_some() {
+                        let ([a, _], [scale, _], swapped) = pb.definition_map();
+                        let mut knots: Vec<_> = turns.iter().map(|t| (t - a) / scale).collect();
+                        if !knots.iter().all(|x| x.is_finite()) {
+                            return Err(SolidError::invalid_input(
+                                "variable fillet",
+                                "invalid radius corner parameter",
+                            ));
+                        }
+                        knots.sort_by(f64::total_cmp);
+                        noted.push(RadiusCornerSurface {
+                            geom,
+                            surface: surface.clone(),
+                            pieces: None,
+                            knots: if swapped {
+                                (Vec::new(), knots)
+                            } else {
+                                (knots, Vec::new())
+                            },
+                            noted_for: NotedFor::SmoothLawCorners,
+                        });
+                        continue;
+                    }
+                }
                 let copy = surface.clone();
                 // the pieces kept with the same corners: the surface turns at their joints
                 let base = self
@@ -417,7 +448,7 @@ impl FilletSession<'_> {
                     ))
                 }
             };
-            let faces = self.split_noted_face(k, RoundBody::Sheet, face, round)?;
+            let faces = self.split_noted_face(k, RoundBody::Sheet, face, round, false)?;
             if let Some(&face) = faces.first() {
                 self.objects.pseudo.geom_mut(round.geom)?.fillet_surface =
                     Some(FilletSurfaceStorage::ManagedFace { body, face });
@@ -507,24 +538,47 @@ impl FilletSession<'_> {
             if !self.objects.target.face_list().contains(&face) {
                 continue;
             }
-            // the merge gives the target an exact copy of each fillet surface
+            // The merge can swap the parameters to orient a copied face.
             let Some(surface) = crate::topology::face::p2::surface(self.objects.target, face)?
             else {
                 continue;
             };
             let mut fillet = None;
+            let mut transposed = None;
             for (index, entry) in noted.iter().enumerate() {
-                // (one noted at its creases, #16651, by its net and definition too: only
-                // those, a round noted at its law's corners is matched as before)
-                if entry.surface.approx_eq(k, surface)?
-                    || (entry.noted_for != NotedFor::LawCorners
-                        && same_procedural_blend(k, &entry.surface, surface)?)
-                {
-                    fillet = Some(index);
+                if entry.surface.approx_eq(k, surface)? {
+                    fillet = Some((index, false));
+                    break;
+                }
+                if entry.noted_for == NotedFor::LawCorners {
+                    continue;
+                }
+                let (SurfaceKind::ProceduralBlend(before), SurfaceKind::ProceduralBlend(after)) =
+                    (entry.surface.kind(), surface.kind())
+                else {
+                    continue;
+                };
+                // On a bend the target can run along V where the solver ran along U.
+                // Compare both the net and definition in the solver's axes. Only
+                // transpose a scratch copy, at most once per target face.
+                let swapped = before.definition_map().2 != after.definition_map().2;
+                let candidate = if swapped {
+                    if let Some(copy) = &transposed {
+                        copy
+                    } else {
+                        let mut copy = surface.clone();
+                        copy.swap_uv(k)?;
+                        transposed.insert(copy)
+                    }
+                } else {
+                    surface
+                };
+                if same_procedural_blend(k, &entry.surface, candidate)? {
+                    fillet = Some((index, swapped));
                     break;
                 }
             }
-            let Some(index) = fillet else {
+            let Some((index, swapped)) = fillet else {
                 continue;
             };
             if let Some(slot) = found.get_mut(index) {
@@ -533,17 +587,19 @@ impl FilletSession<'_> {
             let Some(entry) = noted.get(index) else {
                 continue;
             };
-            self.split_noted_face(k, RoundBody::Target, face, entry)?;
+            self.split_noted_face(k, RoundBody::Target, face, entry, swapped)?;
         }
-        // (#16651) a chamfer noted at its creases whose face is not found again would keep
-        // its crease inside one face: the split stage failed (a typed cause), not left for
-        // the check to find
+        // A missing chamfer or smooth law face would keep a crease inside one face.
+        // Rail creases are optional and checked separately after the split.
         for (entry, found) in noted.iter().zip(&found) {
-            if entry.noted_for == NotedFor::ChordCreases && !found {
+            if matches!(
+                entry.noted_for,
+                NotedFor::SmoothLawCorners | NotedFor::ChordCreases
+            ) && !found
+            {
                 return Err(defect(
-                    "a chamfer noted at its creases is not found again after the merge, so \
-                     the split would leave its crease inside one face: the merge gives the \
-                     target an exact copy of each fillet surface",
+                    "a blend noted at its creases is not found again after the merge, so \
+                     the split would leave its crease inside one face",
                     SM_ERR,
                 ));
             }
@@ -553,7 +609,8 @@ impl FilletSession<'_> {
 
     /// The face `face` of the body `on` names, on the surface noted as `entry`, split at the
     /// noted knots, and built exactly at its law's corners where they dip or peak
-    /// ([`Self::build_law_corners`]): the faces it is now.
+    /// ([`Self::build_law_corners`]): the faces it is now. `swapped`: the face's surface runs
+    /// along V where the noted one runs along U.
     ///
     /// # Errors
     ///
@@ -564,10 +621,16 @@ impl FilletSession<'_> {
         on: RoundBody,
         face: FaceId,
         entry: &RadiusCornerSurface,
+        swapped: bool,
     ) -> Result<Vec<FaceId>> {
         let serial = self.objects.round_body_serial(on)?;
         let key_of = move |entity| p3::topology_ref(serial, entity);
-        let (u_knots, v_knots) = &entry.knots;
+        // Split and trim in the face's actual parameter directions.
+        let (u_knots, v_knots) = if swapped {
+            (&entry.knots.1, &entry.knots.0)
+        } else {
+            (&entry.knots.0, &entry.knots.1)
+        };
         let mut pieces = with_body_env_of(&mut self.objects, k, on, |k, b, env, _| {
             let key_of = env.key_of;
             let curve_ref = |e: EdgeId, kind: i64| ObjectRef {

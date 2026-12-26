@@ -1409,13 +1409,28 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
         },
         Some(_) => return Err(bad(cmd, "`type` must be constant, chord or curvature")),
     };
-    if hold.is_some() && section != SurfaceFilletType::Constant {
-        return Err(bad(cmd, "with a `hold` line the round is circular: leave `type` out, or give constant"));
+    let continuity = super::features::fillet_continuity(p, cmd, section == SurfaceFilletType::Curvature)?;
+    if hold.is_some() && (section != SurfaceFilletType::Constant || continuity.is_some()) {
+        return Err(bad(cmd, "with a `hold` line the round is circular: leave `type` out, or give constant, and leave `continuity` out, or give g1"));
     }
+    let (section, continuity) = match (section, continuity) {
+        (SurfaceFilletType::Constant, Some(Continuity::G2)) => (SurfaceFilletType::Curvature, None),
+        pair => pair,
+    };
     add_feature(
         s,
         p,
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)?, hold, section, picks_on_bodies: true },
+        FeatureKind::SurfaceFillet {
+            continuity,
+            a,
+            b,
+            radius,
+            trim,
+            extend: optional_flag(p, "extend", false, cmd)?,
+            hold,
+            section,
+            picks_on_bodies: true,
+        },
     )
 }
 
@@ -2344,6 +2359,19 @@ mod tests {
     /// Surface Fillet (#769): two crossing sheets are cut at their seam, sewn into the first
     /// body, and the seam rounded with an exact quarter cylinder.
     #[test]
+    fn surface_fillet_continuity_reads_explicit_g1_as_the_tangent_default() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [-10., -10.], [10., 10.]);
+        sheet(&mut s, "XZ", "B", [-10., -10.], [10., 10.]);
+        run(&mut s, "surface.fillet", json!({"a":{"body":"A","point":[0,5,0]},"b":{"body":"B","point":[0,0,5]},"radius":2,"continuity":null}));
+        let mut file: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["features"].as_array_mut().unwrap().last_mut().unwrap()["continuity"] = json!("g1");
+        let doc = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
+        assert!(matches!(doc.features.last().unwrap().kind, solidcraft_doc::FeatureKind::SurfaceFillet { continuity: None, .. }));
+        assert!((area(&Session::new(doc), "A") - area(&s, "A")).abs() < 1e-6);
+    }
+
+    #[test]
     fn surface_fillet_rounds_the_seam_of_two_crossing_sheets() {
         let mut s = Session::default();
         // A in the XY plane (x -10..10, y -10..10); B in the XZ plane (x -10..10, z -10..10).
@@ -2426,6 +2454,13 @@ mod tests {
             typed["type"] = json!(kind);
             let e = s2.execute("surface.fillet", &typed).unwrap_err().to_string();
             assert_eq!(e.contains("leave `type` out"), refused, "{kind}: {e}");
+        }
+        // So is a continuity above G1.
+        for (order, refused) in [("g1", false), ("g2", true), ("g3", true)] {
+            let mut smooth = p.clone();
+            smooth["continuity"] = json!(order);
+            let e = s2.execute("surface.fillet", &smooth).unwrap_err().to_string();
+            assert_eq!(e.contains("leave `continuity` out"), refused, "{order}: {e}");
         }
         // Neither a radius nor a hold line: refused.
         let mut bare = p.clone();
@@ -3946,6 +3981,24 @@ mod tests {
         assert!((volume(s, "Box") - 2000.0).abs() < 1e-9 && (area(s, "Box") - 1000.0).abs() < 1e-9, "{} {}", volume(s, "Box"), area(s, "Box"));
     }
 
+    #[test]
+    fn surface_fillet_saves_the_order_independently_of_the_width() {
+        for (kind, size, order) in [("constant", 2.0, "g3"), ("chord", 2.0 * 2f64.sqrt(), "g4")] {
+            let mut s = box_and_standing_sheet(-5.0);
+            let p = json!({"a":{"body":"S","point":[0,5,6]},"b":{"body":"Box","point":[5,5,0]},"radius":size,"type":kind,"continuity":order});
+            run(&mut s, "surface.fillet", p);
+            let saved = s.doc.to_json();
+            let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+            assert!(saved.contains(order));
+            for session in [&s, &reopened] {
+                // Both sections cut the same 2 mm setback on a right angle.
+                let bb = bbox(session, "S");
+                assert!((bb.max.x - 2.0).abs() < 1e-6, "{kind} {order} {bb:?}");
+                box_unchanged(session);
+            }
+        }
+    }
+
     /// Surface Fillet's cross-sections (#32435) on the sheet standing square on the box's top
     /// (x = 0, y 0..10). A round turning through t = 90 degrees with chord c has radius
     /// c / (2 sin(t / 2)) = c / sqrt 2, so a chord of 2 sqrt 2 is the radius-2 round of
@@ -4162,23 +4215,36 @@ mod tests {
     #[test]
     fn surface_fillet_curvature_rounds_meet_or_are_refused_where_a_seam_hardly_turns() {
         solidcraft_kernel::rigor::following_designs(|| {
-            let mut built = 0;
-            for degrees in [0.001f64, 0.003, 0.004, 0.006, 0.009, 0.05] {
-                let y = 20.0 * (degrees / 2.0).to_radians().det_tan();
-                let mut s = Session::default();
-                polyline_wall(&mut s, "W", &[[-20.0, -y], [0.0, 0.0], [20.0, -y]], 0.0, 10.0);
-                sheet(&mut s, "XY", "F", [-20.0, -60.0], [20.0, 15.0]);
-                let params = json!({
-                    "a": {"body": "W", "point": [-10, -y / 2.0, 8]}, "b": {"body": "F", "point": [0, 10, 0]}, "radius": 2, "type": "curvature"
-                });
-                if s.execute("surface.fillet", &params).is_err() {
-                    continue;
+            // The equivalent chord goes through the independent continuity option.
+            // The chord solver may refuse the smaller turns. Check three turns
+            // that it can build as well, so refusing every chord cannot pass.
+            let turns = [0.001f64, 0.003, 0.004, 0.006, 0.009, 0.05, 0.1, 0.5];
+            for chord in [false, true] {
+                let angles = if chord { &turns[..] } else { &turns[..6] };
+                let mut built = 0;
+                for &degrees in angles {
+                    let y = 20.0 * (degrees / 2.0).to_radians().det_tan();
+                    let mut s = Session::default();
+                    polyline_wall(&mut s, "W", &[[-20.0, -y], [0.0, 0.0], [20.0, -y]], 0.0, 10.0);
+                    sheet(&mut s, "XY", "F", [-20.0, -60.0], [20.0, 15.0]);
+                    let mut params = json!({
+                        "a": {"body": "W", "point": [-10, -y / 2.0, 8]}, "b": {"body": "F", "point": [0, 10, 0]}, "radius": 2, "type": "curvature"
+                    });
+                    if chord {
+                        params["type"] = json!("chord");
+                        params["continuity"] = json!("g2");
+                        params["radius"] = json!(2.0 * 2f64.sqrt());
+                    }
+                    if let Err(err) = s.execute("surface.fillet", &params) {
+                        assert!(!chord || degrees < 0.05, "chord at {degrees} degrees: {err}");
+                        continue;
+                    }
+                    let [_, rounds] = flats_and_rounds(&mut s, "W");
+                    assert!(rounds.len() == 2 && (rounds[0] - rounds[1]).abs() < 1e-3 * rounds[0], "chord={chord} at {degrees} degrees: {rounds:?}");
+                    built += 1;
                 }
-                let [_, rounds] = flats_and_rounds(&mut s, "W");
-                assert!(rounds.len() == 2 && (rounds[0] - rounds[1]).abs() < 1e-3 * rounds[0], "{degrees} degrees: {rounds:?}");
-                built += 1;
+                assert!(built >= 3, "chord={chord}: {built} of {} built", angles.len());
             }
-            assert!(built >= 3, "{built} of 6 built");
         });
     }
 

@@ -98,7 +98,17 @@ pub(crate) fn read(
     if let (Some(raw_features), Some(known_features)) =
         (upgraded.get_mut("features").and_then(Value::as_array_mut), known.get("features").and_then(Value::as_array))
     {
-        for (raw, known) in raw_features.iter_mut().zip(known_features) {
+        for ((raw, known), feature) in raw_features.iter_mut().zip(known_features).zip(&doc.features) {
+            // A feature can read a field and omit it on write (root component,
+            // tangent continuity). Only exclude defaults of this exact variant.
+            // A future field set to zero or false still needs to survive.
+            if let Some(fields) = raw.as_object_mut() {
+                for &key in feature.omissible_fields().iter().chain(feature.kind.omissible_fields()) {
+                    if known.get(key).is_none() {
+                        fields.remove(key);
+                    }
+                }
+            }
             let (Some(raw), Some(known)) = (raw.get_mut("sketch"), known.get("sketch")) else { continue };
             let Some(repaired) = known.get("curves").and_then(Value::as_array) else { continue };
             if let Some(curves) = raw.get_mut("curves").and_then(Value::as_array_mut) {

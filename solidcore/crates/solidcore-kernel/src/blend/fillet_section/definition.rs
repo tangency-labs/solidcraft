@@ -813,7 +813,12 @@ pub fn evaluate_definition(
         let form = if let Some(form) = memo_form {
             form
         } else {
-            let u = gn_half_angle(&gn_wedge_cos::<f64>(&at.f, &at.v, r0 * r1, ls));
+            let x = if def.law.is_some() {
+                super::tay::law_wedge_cos(&at.f, &at.v, ls)
+            } else {
+                gn_wedge_cos(&at.f, &at.v, r0 * r1, ls)
+            };
+            let u = gn_half_angle(&x);
             let w0 = gn_equal_area_w(k, n, u.at(0))?;
             let d = super::section::gn_area_series(k, n, w0);
             if d.at(1).partial_cmp(&0.0) != Some(Ordering::Less) {

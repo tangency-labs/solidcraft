@@ -2576,6 +2576,8 @@ pub struct GnVarying {
     /// `r1`, `r2` (the fork's `dRR` is their product, rounded; the certificate takes it
     /// in intervals from the radii).
     pub r: [f64; 2],
+    /// Both offsets follow one radius law, so their product varies along the span.
+    pub radius_law: bool,
     /// `pCells`: I's enclosures, computed once per cell.
     pub cells: GnAreaCells,
     /// The thumbweight's proved enclosure, `[lo, hi]`, over every span certified with this
@@ -2742,7 +2744,18 @@ pub fn gn_row_terms_over(
 ) -> bool {
     const K: usize = 4 + TAYLOR;
     let n = vary.n;
-    let u = gn_half_angle(&gn_wedge_cos_over(f, centre, fm, cm, vary.r, d));
+    // Bound the same quotient as law_wedge_cos. If the denominator's
+    // enclosure includes zero, interval division cannot certify this span.
+    let x = if vary.radius_law {
+        // Divide before centring: the numerator and denominator share
+        // the radius variation. Dividing their separate ranges loses it.
+        let mid = super::tay::law_wedge_cos::<Ivl, K>(fm, cm, K - 1);
+        let over = super::tay::law_wedge_cos::<Ivl, { K + 1 }>(f, centre, K);
+        centred(&mid.c, over.at(K), K, d)
+    } else {
+        gn_wedge_cos_over(f, centre, fm, cm, vary.r, d)
+    };
+    let u = gn_half_angle(&x);
     let tg = gn_target(&u);
     let Some(w0) = gn_w_root(k, &mut vary.cells, guess, tg.at(0)) else {
         return false;

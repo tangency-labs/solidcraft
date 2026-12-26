@@ -2510,13 +2510,13 @@ form_case!(surface_match, "surface.match", ["Continuity"]);
 /// Surface Fillet with no hold line picked: the type is chosen and the radius typed.
 #[test]
 fn surface_fillet() {
-    check_form_with("surface.fillet", &["Type", "Radius", "ui.trim"], &[], |d| d.inputs[2].items.clear());
+    check_form_with("surface.fillet", &["Type", "Continuity", "Radius", "ui.trim"], &[], |d| d.inputs[2].items.clear());
 }
 /// Surface Fillet with a hold line picked: the line sets the radius, and its round is circular, so there
-/// is no Radius and no Type row.
+/// is no Radius, Type or Continuity row.
 #[test]
 fn surface_fillet_with_a_hold_line() {
-    check_form_with("surface.fillet", &["ui.trim"], &["Type", "Radius"], |d| {
+    check_form_with("surface.fillet", &["ui.trim"], &["Type", "Continuity", "Radius"], |d| {
         assert!(!d.inputs[2].items.is_empty(), "the representative fills the hold line")
     });
 }

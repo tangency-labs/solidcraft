@@ -149,7 +149,19 @@ pub(crate) fn chamfer_sides_each_along(body: &Body, edges: &[Vec3], d1: f64, sid
 }
 
 pub(crate) fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
-    imp::two_distances(body, edges, distances, flip)
+    imp::two_distances(body, edges, distances, flip, None)
+}
+
+pub(crate) fn smooth(body: &Body, edges: &[Vec3], sizes: &[f64], chord: bool, g: solidcraft_smlib::SmoothOrder) -> Result<Body> {
+    imp::blend(body, "fillet", Kind::Smooth(g, chord), edges, sizes)
+}
+
+pub(crate) fn smooth_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool, g: solidcraft_smlib::SmoothOrder) -> Result<Body> {
+    imp::two_distances(body, edges, distances, flip, Some(g))
+}
+
+pub(crate) fn smooth_law(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline, g: solidcraft_smlib::SmoothOrder) -> Result<Body> {
+    imp::variable_chain(body, edges, start, spline, false, Some(g))
 }
 
 /// One edge rounded with the radius `spline` (checked by the caller) along it from the end
@@ -162,13 +174,13 @@ pub(crate) fn fillet_variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &
 /// caller) along the whole chain from its end nearest `start`
 /// ([`crate::fillet_variable_spline_chain`]).
 pub(crate) fn fillet_variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
-    imp::variable_chain(body, edges, start, spline, false)
+    imp::variable_chain(body, edges, start, spline, false, None)
 }
 
 /// [`fillet_variable_chain`] with the law of a hold line, read off the chain
 /// ([`crate::fillet_hold_line`]).
 pub(crate) fn fillet_measured_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
-    imp::variable_chain(body, edges, start, spline, true)
+    imp::variable_chain(body, edges, start, spline, true, None)
 }
 
 /// The `[position, radius, reach]` points of the rolling-ball law along the chain at `edges`, 0 at
@@ -224,6 +236,7 @@ enum Kind {
     /// Constant-radius rounds, turning at side edges as the [`FilletTurn`] says.
     Round(FilletTurn),
     Curvature,
+    Smooth(solidcraft_smlib::SmoothOrder, bool),
     Chord,
     Chamfer,
 }
@@ -418,6 +431,8 @@ mod imp {
             Kind::Round(_) => Blend::Round,
             Kind::Curvature => Blend::Curvature,
             Kind::Chord => Blend::Chord,
+            Kind::Smooth(g, true) => Blend::SmoothChord(g),
+            Kind::Smooth(g, false) => Blend::SmoothRadius(g),
             Kind::Chamfer => Blend::Chamfer,
         }
     }
@@ -866,14 +881,23 @@ mod imp {
         run(body, "chamfer", &[], |b, _| b.chamfer_end([c.x, c.y, c.z], [a.x, a.y, a.z], end.radius, end.distance, end.depth, end.bore, end.wall))
     }
 
-    pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+    pub(super) fn two_distances(
+        body: &Body,
+        edges: &[Vec3],
+        distances: [f64; 2],
+        flip: bool,
+        order: Option<solidcraft_smlib::SmoothOrder>,
+    ) -> Result<Body> {
         let picked = resolve(body, edges)?;
         let closing = crate::blend::closing_groups(body, &picked.edges)?;
-        if let Some((done, _)) = in_turns(body, &picked, closing, |b, _, at| two_distances(b, at, distances, flip).map(|b| (b, Vec::new())))? {
+        if let Some((done, _)) = in_turns(body, &picked, closing, |b, _, at| two_distances(b, at, distances, flip, order).map(|b| (b, Vec::new())))? {
             return Ok(done);
         }
         let tol = pick_tolerance(body);
-        run(body, "two-distance fillet", &picked.edges, |b, _| b.fillet_two_distances(&picked.points, tol, distances, flip))
+        run(body, "two-distance fillet", &picked.edges, |b, _| match order {
+            Some(g) => b.fillet_smooth_distances(&picked.points, tol, distances, flip, g),
+            None => b.fillet_two_distances(&picked.points, tol, distances, flip),
+        })
     }
 
     pub(super) fn variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -891,7 +915,14 @@ mod imp {
         .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
-    pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline, measured: bool) -> Result<Body> {
+    pub(super) fn variable_chain(
+        body: &Body,
+        edges: &[Vec3],
+        start: Vec3,
+        spline: &RadiusSpline,
+        measured: bool,
+        order: Option<solidcraft_smlib::SmoothOrder>,
+    ) -> Result<Body> {
         body.require_brep("fillet")?;
         if !start.is_finite() {
             return Err(KernelError::Invalid("the start point must be finite".into()));
@@ -899,6 +930,11 @@ mod imp {
         let picked = resolve(body, edges)?;
         let tol = pick_tolerance(body);
         let (from, degree, knots, radii) = ([start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii);
+        if let Some(g) = order {
+            return run(body, "variable fillet", &picked.edges, |b, edge_ids| {
+                b.fillet_smooth_law(edge_ids, &picked.points, tol, from, degree, knots, radii, g)
+            });
+        }
         run(body, "variable fillet", &picked.edges, |b, edge_ids| match (edge_ids, measured) {
             (Some(edge_ids), false) => b.fillet_variable_chain_edges(edge_ids, from, degree, knots, radii),
             (None, false) => b.fillet_variable_chain(&picked.points, tol, from, degree, knots, radii),

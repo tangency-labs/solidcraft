@@ -57,6 +57,21 @@ pub fn fillet_chord(_body: &Body, _edges: &[Vec3], _chord: f64) -> Result<Body> 
     refused("fillet chord")
 }
 
+/// Smooth fillet with radii or chord widths.
+pub fn fillet_smooth(_body: &Body, _edges: &[Vec3], _sizes: &[f64], _chord: bool, _g: crate::Continuity) -> Result<Body> {
+    refused("smooth fillet")
+}
+
+/// Smooth fillet with two setbacks.
+pub fn fillet_smooth_distances(_body: &Body, _edges: &[Vec3], _distances: [f64; 2], _flip: bool, _g: crate::Continuity) -> Result<Body> {
+    refused("smooth fillet")
+}
+
+/// Smooth fillet with a radius law.
+pub fn fillet_smooth_law(_body: &Body, _edges: &[Vec3], _start: Vec3, _spline: &RadiusSpline, _g: crate::Continuity) -> Result<Body> {
+    refused("smooth fillet")
+}
+
 /// [`fillet_chord`], with the picks whose edges a larger round removed whole.
 ///
 /// # Errors

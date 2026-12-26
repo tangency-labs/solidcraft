@@ -1075,6 +1075,14 @@ keyword_param!(
     "The round's section: constant (the default; rolling_ball is an alias), chord (`radius` is the width across; alias chord_length), curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, `radius` sets the equivalent circular setback), full_round (three planes, automatic radius), variable (`radius` at the end nearest `start`, `radius2` at the other), two_distance (a tangent conic between `distance` and `distance2`), or spline (the radius a clamped B-spline from `start`: `radius`, then `radii`, over `knots`). Matching ignores case."
 );
 keyword_param!(
+    /// How an edge or surface fillet meets both supports.
+    FilletContinuityParam,
+    "fillet continuity",
+    &["g1", "g2", "g3", "g4"],
+    "g1, g2, g3 or g4",
+    "Contact with both faces. G1 is tangent, G2 matches curvature, G3 also matches its rate of change and G4 matches the change in that rate. The default is G1 except for type curvature, which defaults to G2."
+);
+keyword_param!(
     /// `solid.fillet`'s `fit`.
     FilletFitParam,
     "fit",

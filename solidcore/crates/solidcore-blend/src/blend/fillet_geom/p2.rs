@@ -4208,11 +4208,13 @@ impl FilletBrep {
         // search holds them; upstream holds them anywhere, so the rails met at a ball that
         // is not the law's.
         let hold_end_radii = corners.corner(corner)?.is_calc_as_const_rad();
+        // A chord round outside a corner crosses behind both rail ends. The midpoint
+        // there can lead to the other solution, a ball of negative radius.
         let found = solvers.rail_rail_intersect(
             k,
             target,
             s1,
-            uv_guess,
+            behind_guess.unwrap_or(uv_guess),
             rail_index1,
             s2,
             rail_index2,
@@ -4221,30 +4223,6 @@ impl FilletBrep {
             hold_end_radii,
             OP,
         );
-        // Not upstream: a round of one chord length solves for its radius too, and its equations
-        // hold as well for the ball on the far side of both surfaces, of the radius reversed.
-        // Round the outside of a corner the rails cross behind the vertex, and the midpoint lies
-        // ahead of it, on that ball's side: the solve ran against the radius' bound of 0 and
-        // found no crossing. There it is solved again from the crossing itself.
-        let found = match (behind_guess, &found) {
-            (Some(guess), Ok(false)) => {
-                (tsect1, tsect2) = (start1.clone(), start2.clone());
-                solvers.rail_rail_intersect(
-                    k,
-                    target,
-                    s1,
-                    guess,
-                    rail_index1,
-                    s2,
-                    rail_index2,
-                    &mut tsect1,
-                    &mut tsect2,
-                    hold_end_radii,
-                    OP,
-                )
-            }
-            _ => found,
-        };
         // the second-order guess's crossing, where it is another one nearer the corner's vertex
         let found = match (second_guess, &found) {
             (Some(guess), Ok(true)) => {
