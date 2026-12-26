@@ -657,6 +657,22 @@ fn a_profile_off_the_path_in_the_paths_own_plane_is_refused() {
     in_plane(smlib_sweeps::sweep(&xz, &pieces_of(&square), &line, false).unwrap_err());
 }
 
+/// A profile off the path whose plane holds the direction of a straight first line is carried along
+/// that line within its own plane, so it sweeps no volume there, though the path then turns out of
+/// the plane at a corner or round an arc: refused in words, where SMLib failed with a bare status.
+#[test]
+fn a_profile_off_the_path_in_the_plane_of_a_straight_side_is_refused() {
+    let square = region(Loop2::polygon(&[Vec2::new(2.0, 2.0), Vec2::new(6.0, 2.0), Vec2::new(6.0, 5.0), Vec2::new(2.0, 5.0)]));
+    let corner = Vec3::new(0.0, 20.0, 0.0);
+    let first = crate::PathSeg::Line { a: Vec3::ZERO, b: corner };
+    let across = crate::PathSeg::Line { a: corner, b: Vec3::new(-30.0, 20.0, 0.0) };
+    let round = crate::PathSeg::Arc { a: corner, center: Vec3::new(-30.0, 20.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 };
+    for next in [across, round] {
+        let e = smlib_sweeps::sweep(&Plane::YZ, &pieces_of(&square), &[first, next], false).unwrap_err().to_string();
+        assert!(e.contains("the profile lies along the path") && !e.contains("SMLib"), "{e}");
+    }
+}
+
 #[test]
 fn a_sweep_follows_a_free_form_path_as_a_curve() {
     // A 4 x 4 square along a planar S-shaped cubic Bézier (curvature radius above 20): V = A L.
@@ -1969,4 +1985,45 @@ fn a_drafted_rounded_rectangle_a_hair_off_xy_has_cone_corners_and_shells() {
     let b_xy = crate::extrude_tapered(&xy, &holed, 30.0, 1.0, taper, corner).unwrap();
     assert_eq!(surface_kinds(&b), surface_kinds(&b_xy));
     close(volume(&b), volume(&b_xy), 1e-9, "holed housing");
+}
+
+/// A plate's outline with one sharp corner, at the origin, and three rounds, followed from that
+/// corner either way round, with an `h` high box drawn there on the front side's plane, reaching
+/// `w` outside the outline or inside it. Along the front side the box would sweep nothing, along
+/// the other side it goes round smoothly to the corner again: either way the corner is mitred and
+/// the body is the same. `d` outside an outline of length `P` its band is `P d + d^2 (3 pi / 4 + 1)`
+/// in area (three quarter turns and the corner's square), and inside it `P d - d^2 (3 pi / 4 + 1)`.
+#[test]
+fn a_closed_path_from_its_one_corner_sweeps_alike_both_ways_round() {
+    let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let line = |a: Vec3, b: Vec3| crate::PathSeg::Line { a, b };
+    let round = |a: Vec3, center: Vec3| crate::PathSeg::Arc { a, center, axis: Vec3::Z, angle: FRAC_PI_2 };
+    let (x, y, [a, b, c]) = (45.57, 78.22, [10.36, 13.3, 8.5]);
+    let on = [
+        line(Vec3::ZERO, at(x - a, 0.0)),
+        round(at(x - a, 0.0), at(x - a, a)),
+        line(at(x, a), at(x, y - b)),
+        round(at(x, y - b), at(x - b, y - b)),
+        line(at(x - b, y), at(c, y)),
+        round(at(c, y), at(c, y - c)),
+        line(at(0.0, y - c), Vec3::ZERO),
+    ];
+    let mut back: Vec<crate::PathSeg> = on.iter().map(crate::PathSeg::reversed).collect();
+    back.reverse();
+    let front = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let long = 2.0 * (x + y) - (2.0 - FRAC_PI_2) * (a + b + c);
+    let (w, h) = (3.93, 4.53);
+    for side in [-1.0, 1.0] {
+        let corners = [Vec2::new(0.0, 0.0), Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)];
+        let mut corners = corners.map(|q| Vec2::new(side * q.x, q.y));
+        if side < 0.0 {
+            corners.reverse();
+        }
+        let profile = region(Loop2::polygon(&corners));
+        let want = h * (long * w - side * w * w * (0.75 * PI + 1.0));
+        for path in [on.as_slice(), back.as_slice()] {
+            let body = smlib_sweeps::sweep(&front, &pieces_of(&profile), path, false).unwrap();
+            close(crate::measure_mass(&body).unwrap().volume, want, 1e-9, "round the plate from its corner");
+        }
+    }
 }

@@ -352,6 +352,80 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
     }
 }
 
+/// A plate 80 x 50 x 8 with its top at z = 8, and `Prof` on its end face x = -40: `w` wide from the
+/// corner y = -25 and as high as the plate, less a 3 x 3 notch at that corner's top. The sweep of
+/// it round the plate's four top edges, `S`.
+fn notched_end_face_round_a_plate(w: f64) -> Result<Session, String> {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-40, -25, 0], "length": 80, "width": 50, "height": 8, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-40, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    let points = json!([[25, 5], [25, 0], [25.0 - w, 0], [25.0 - w, 8], [22, 8], [22, 5]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let edges = json!([[0, -25, 8], [40, 0, 8], [0, 25, 8], [-40, 0, 8]]);
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_body": "Plate", "path_edges": edges, "operation": "new", "body_name": "S"}))
+        .map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// #38042: a profile on a plate's end face, swept round the plate's top edges, whose nearest point
+/// of the path is on the end's own edge, in the profile's plane. It is swept from the corner it
+/// stands at. The body is the plate's rim `w` wide, less a 3 x 3 groove round its outer top edge:
+/// `8 (80 50 - (80 - 2 w) (50 - 2 w)) - 3 (80 50 - 74 44)`, which is 20352 - 2232 = 18120 for
+/// w = 12 and 9600 - 2232 = 7368 for w = 5.
+#[test]
+fn a_notched_end_face_sweeps_round_the_plates_top_edges() {
+    for (w, want) in [(12.0, 18120.0), (5.0, 7368.0)] {
+        let s = notched_end_face_round_a_plate(w).unwrap();
+        let m = measure(&s, "S");
+        assert!((m.volume - want).abs() < want * 1e-6, "w = {w}: {} vs {want}", m.volume);
+        for (got, want) in [(m.bbox.min.x, -40.0), (m.bbox.max.x, 40.0), (m.bbox.min.y, -25.0), (m.bbox.max.y, 25.0)] {
+            assert!((got - want).abs() < 1e-3, "w = {w}: {:?}", m.bbox);
+        }
+    }
+}
+
+/// #38042: 30 wide, the same profile reaches past the middle of the 50 mm end: a right angle's
+/// mitre takes its 30 mm along each side, so an end between two needs 60 mm. Refused in words that
+/// name the profile and the corners, not with a status number.
+#[test]
+fn a_notched_end_face_past_the_middle_of_the_plate_is_refused_in_words() {
+    let e = notched_end_face_round_a_plate(30.0).err().expect("refused");
+    assert!(e.contains("the profile reaches too far inside the path's corners at"), "{e}");
+    assert!(e.contains("(-40, -25, 8)") && e.contains("50 mm long") && e.contains("needs 60 mm"), "{e}");
+    assert!(!e.contains("status"), "{e}");
+}
+
+/// #38042: a plate with a slanted right side, its outline the path (`e0`…`e3`, `e0` the front),
+/// and a 10 x 5 profile in the front's plane, outside the 116.57 degree corner at (60, 0). The
+/// path is given from each curve in turn. The body is 5 high on the outline grown by
+/// d = 10 sin 116.57 = 4 sqrt 5, less the outline: with the outline's length P and the tangents of
+/// half the four turns adding to 2 + sqrt 5, V = 5 (d P + d^2 (2 + sqrt 5)). For 40 deep,
+/// P = 180 + 20 sqrt 5 and V = 2800 + 4000 sqrt 5; for 30 deep, P = 165 + 15 sqrt 5 and
+/// V = 2300 + 3700 sqrt 5.
+#[test]
+fn a_profile_outside_a_wide_corner_sweeps_alike_from_every_curve_of_the_path() {
+    let root5 = 2.236_067_977_499_79;
+    for (deep, right, want) in [(40, 80, 2800.0 + 4000.0 * root5), (30, 75, 2300.0 + 3700.0 * root5)] {
+        for first in 0..4 {
+            let mut s = crate::session();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pl"}));
+            let points = json!([[0, 0], [60, 0], [right, deep], [0, deep]]);
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ["e0", "e1", "e2", "e3"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+            run(&mut s, "sketch.line", json!({"points": [[60, 0], [70, 0], [70, 5], [60, 5]], "closed": true, "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut path = ["e0", "e1", "e2", "e3"];
+            path.rotate_left(first);
+            run(&mut s, "solid.sweep", json!({"sketch": "Prof", "path_sketch": "Pl", "path": path, "operation": "new", "body_name": "S"}));
+            let m = measure(&s, "S");
+            assert!((m.volume - want).abs() < want * 1e-6, "{deep} deep from e{first}: {} vs {want}", m.volume);
+            assert!((m.bbox.min.y + 4.0 * root5).abs() < 1e-3, "{deep} deep from e{first}: {:?}", m.bbox);
+        }
+    }
+}
+
 #[cfg(feature = "solidcore")]
 /// tangency-labs/solidcore#3450: a closed edge path begun at a profile that stands where two of
 /// the edge's exact pieces meet is begun at that joint, not a hair beside it. An extruded circle's
@@ -1207,4 +1281,163 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     run(&mut s, "sketch.finish", json!({}));
     assert!(ok(&s), "the fillet still finds its edge");
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
+}
+
+/// A plate outline 50.18 x 40.81 with a sharp corner at the origin and rounds of radius 6.29 at the
+/// other three, and the profile `points` on the front side's plane, swept round it.
+fn round_a_plate_with_three_rounds(plane: &Value, points: &Value) -> Result<Session, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    let line = |a: [f64; 2], b: [f64; 2], id: &str| ("sketch.line", json!({"points": [a, b], "ids": [id], "infer": false}));
+    let arc = |a: [f64; 2], through: [f64; 2], b: [f64; 2], id: &str| {
+        ("sketch.arc.three_point", json!({"start": a, "through": through, "end": b, "id": id}))
+    };
+    for (command, params) in [
+        line([0.0, 0.0], [43.89, 0.0], "p0"),
+        arc([43.89, 0.0], [48.337_701_654, 1.842_298_346], [50.18, 6.29], "p1"),
+        line([50.18, 6.29], [50.18, 34.52], "p2"),
+        arc([50.18, 34.52], [48.337_701_654, 38.967_701_654], [43.89, 40.81], "p3"),
+        line([43.89, 40.81], [6.29, 40.81], "p4"),
+        arc([6.29, 40.81], [1.842_298_346, 38.967_701_654], [0.0, 34.52], "p5"),
+        line([0.0, 34.52], [0.0, 0.0], "p6"),
+    ] {
+        run(&mut s, command, params);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_sketch": "Path", "path": path, "operation": "new", "body_name": "S"}))
+        .map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// A plate `x` by `y` with a sharp corner at the origin and the other three rounded by `r`, going
+/// round from the end of the front side, swept round by a box `w` wide (outside the plate where
+/// negative) and `h` high, drawn at the sharp corner on the plane of the front side. The volume.
+fn round_a_plate_from_its_corner([x, y]: [f64; 2], r: [f64; 3], w: f64, h: f64) -> Result<f64, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let q = 1.0 - FRAC_1_SQRT_2;
+    let line = |s: &mut Session, id: &str, a: [f64; 2], b: [f64; 2]| {
+        run(s, "sketch.line", json!({"points": [a, b], "ids": [id], "infer": false}));
+    };
+    let arc = |s: &mut Session, id: &str, a: [f64; 2], through: [f64; 2], b: [f64; 2]| {
+        run(s, "sketch.arc.three_point", json!({"start": a, "through": through, "end": b, "id": id}));
+    };
+    let [a, b, c] = r;
+    line(&mut s, "p0", [0.0, 0.0], [x - a, 0.0]);
+    arc(&mut s, "p1", [x - a, 0.0], [x - q * a, q * a], [x, a]);
+    line(&mut s, "p2", [x, a], [x, y - b]);
+    arc(&mut s, "p3", [x, y - b], [x - q * b, y - q * b], [x - b, y]);
+    line(&mut s, "p4", [x - b, y], [c, y]);
+    arc(&mut s, "p5", [c, y], [q * c, y - q * c], [0.0, y - c]);
+    line(&mut s, "p6", [0.0, y - c], [0.0, 0.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [w, 0], [w, h], [0, h]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_sketch": "Path", "path": path, "operation": "new", "body_name": "S"}))
+        .map_err(|e| e.to_string())?;
+    Ok(measure(&s, "S").volume)
+}
+
+/// The mitre at the corner cuts nothing else away where a side beside it is short: the first
+/// plate has 4 mm of straight side there, and a body 16.16 mm3 too small came out. `s` inside the plate the path
+/// is `P - s (3 pi / 2 + 2)` long. On a plate hardly thicker than two profiles the far side passes
+/// close by the corner: there the sweep may be refused, but never comes out wrong.
+#[test]
+fn a_mitre_beside_a_short_side_cuts_nothing_else() {
+    for (size, r, w, h, may_refuse) in [
+        ([70.0, 60.0], [8.0, 4.0, 56.0], 3.9_f64, 3.2, false),
+        ([70.0, 60.0], [8.0, 4.0, 52.0], -15.0, 3.0, false),
+        ([70.0, 60.0], [8.0, 4.0, 59.0], -15.0, 3.0, false),
+        ([70.0, 4.5], [2.1, 2.1, 2.1], 2.0, 3.0, false),
+        ([70.0, 4.3], [2.1, 2.1, 2.1], 2.0, 3.0, true),
+    ] {
+        let round = 2.0 * (size[0] + size[1]) - (2.0 - 0.5 * PI) * (r[0] + r[1] + r[2]);
+        let want = h * (round * w.abs() - 0.5 * w * w.abs() * (1.5 * PI + 2.0));
+        match round_a_plate_from_its_corner(size, r, w, h) {
+            Ok(got) => assert!((got - want).abs() < want * 1e-6, "{size:?} {w}: {got} vs {want}"),
+            Err(e) => assert!(may_refuse, "{size:?} {w}: {e}"),
+        }
+    }
+}
+
+/// A profile at the sharp corner, wider than the path's rounds: it built a body of 5129.47 mm3
+/// where the same profile drawn across the front side gives 4761.53. It is refused, as before the
+/// sweep could begin at the corner.
+#[test]
+fn a_profile_at_a_corner_wider_than_the_paths_rounds_is_refused() {
+    let front = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    let wide = json!([[0, 1], [0, 0], [14.284, 0], [14.284, 4.64], [6.428, 4.64], [5.714, 1]]);
+    let got = round_a_plate_with_three_rounds(&front, &wide).map(|s| measure(&s, "S").volume);
+    assert!(got.is_err(), "{got:?}");
+}
+
+/// A profile narrower than the rounds still sweeps from the corner, the path's only one, and is
+/// mitred there, into the body the one drawn
+/// across the front side gives. `s` inside the outline the path is `P - s (3 pi / 2 + 2)` long:
+/// each round loses a quarter turn's, the sharp corner 2 s. The profile is 1 high to s = 2, rises to
+/// 4 at 3 and ends at 6: area 16.5, first moment 2 + 6.5 + 54 = 62.5.
+#[test]
+fn a_profile_at_a_corner_narrower_than_the_paths_rounds_sweeps() {
+    let long = 2.0 * (50.18 + 40.81) - 3.0 * (2.0 - PI / 2.0) * 6.29;
+    let want = 16.5 * long - 62.5 * (1.5 * PI + 2.0);
+    let narrow = json!([[0, 1], [0, 0], [6, 0], [6, 4], [3, 4], [2, 1]]);
+    for plane in [
+        json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [21.945, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}),
+    ] {
+        let s = round_a_plate_with_three_rounds(&plane, &narrow).unwrap();
+        let got = measure(&s, "S").volume;
+        assert!((got - want).abs() < want * 1e-6, "{plane}: {got} vs {want}");
+    }
+}
+
+/// #41084: the same closed path, with one sharp corner and a profile drawn outside it, sweeps into
+/// the same body whichever curve is picked first and whichever way round. Given towards the
+/// corner along the profile's own plane it was refused. `d` outside an outline of length `P` the
+/// band is `P d + d^2 (3 pi / 4 + 1)` in area.
+#[test]
+fn a_profile_outside_a_paths_one_corner_sweeps_alike_from_every_curve_both_ways_round() {
+    let long = 2.0 * (45.57 + 78.22) - (2.0 - 0.5 * PI) * (10.36 + 13.3 + 8.5);
+    let want = 4.53 * (long * 3.93 + 3.93 * 3.93 * (0.75 * PI + 1.0));
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let q = 1.0 - FRAC_1_SQRT_2;
+    let line = |a: [f64; 2], b: [f64; 2], id: &str| ("sketch.line", json!({"points": [a, b], "ids": [id], "infer": false}));
+    let arc = |a: [f64; 2], through: [f64; 2], b: [f64; 2], id: &str| {
+        ("sketch.arc.three_point", json!({"start": a, "through": through, "end": b, "id": id}))
+    };
+    for (command, params) in [
+        line([0.0, 0.0], [35.21, 0.0], "p0"),
+        arc([35.21, 0.0], [45.57 - q * 10.36, q * 10.36], [45.57, 10.36], "p1"),
+        line([45.57, 10.36], [45.57, 64.92], "p2"),
+        arc([45.57, 64.92], [45.57 - q * 13.3, 78.22 - q * 13.3], [32.27, 78.22], "p3"),
+        line([32.27, 78.22], [8.5, 78.22], "p4"),
+        arc([8.5, 78.22], [q * 8.5, 78.22 - q * 8.5], [0.0, 69.72], "p5"),
+        line([0.0, 69.72], [0.0, 0.0], "p6"),
+    ] {
+        run(&mut s, command, params);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -4.53], [-3.93, -4.53], [-3.93, 0], [0, 0]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    for back in [false, true] {
+        for first in 0..7 {
+            let mut path = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+            path.rotate_left(first);
+            if back {
+                path.reverse();
+            }
+            let body = format!("S{first}{back}");
+            run(&mut s, "solid.sweep", json!({"sketch": "Prof", "path_sketch": "Path", "path": path, "operation": "new", "body_name": body}));
+            let got = measure(&s, &body).volume;
+            assert!((got - want).abs() < want * 1e-6, "{path:?}: {got} vs {want}");
+        }
+    }
 }
