@@ -25350,7 +25350,9 @@ fn a_flat_moved_out_closes_a_side_hole_beside_any_number_of_holes_pockets_and_no
 /// notch over whose foot a slot leans, flat-sided: the slot closes with its other side, not with
 /// the one the notch stands on. And for a rib over whose foot a post leans, the same the other way
 /// round. And for a hole along the side of a pocket, or along a side of the block, its axis on
-/// either side of that wall (the strip between the hole and the wall was missing, 0.07 too small).
+/// either side of that wall (the strip between the hole and the wall was missing, 0.07 too small),
+/// also where that side ends on something between it and the hole. A hole that is still open over
+/// such a side when the top gets there hides it as before: that is built.
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -25477,45 +25479,115 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
         }
     }
     // a pocket, x 10 to 20, and a hole of radius 1 along its side x = 10, or along the block's
-    // side x = 30: 0.2 below the top, so that it closes 0.8 above it; its seam as above
-    let along = |height: f64, x: f64, seam: f64| {
+    // side x = 30: 0.2 below the top, so that it closes 0.8 above it; its seam as above. Then the
+    // same where that side does not end on the hole: with a chamfer or a ledge between the two, on
+    // the lower sides of a square hole on its corner, and leaning by 3 degrees
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Side {
+        Plain,
+        Chamfer,
+        Ledge,
+        Square,
+        Leaning,
+    }
+    // a bar along y, its middle at `x`, `z`
+    let bar = |[x, z]: [f64; 2], [w, h]: [f64; 2], turn: f64, [from, to]: [f64; 2]| {
+        let b = make_box([-0.5 * w, from, -0.5 * h], [w, to - from, h]).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], turn).unwrap();
+        b.transform(&turn).unwrap();
+        b.transform(&crate::affine::translation([x, 0.0, z]).unwrap())
+            .unwrap();
+        b
+    };
+    let along = |height: f64, x: f64, radius: f64, seam: f64, side: Side| {
         let b = make_box([0.0; 3], [30.0, 20.0, height]).unwrap();
-        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
-        let bore = x_cylinder(-20.0, 0.0, 9.8, 1.0, 40.0);
+        let start = if side == Side::Leaning { 11.0 } else { 10.0 };
+        let b = cut(
+            b,
+            make_box([start, 5.0, 4.0], [20.0 - start, 10.0, 60.0]).unwrap(),
+        );
+        let bore = x_cylinder(-20.0, 0.0, 9.8, radius, 40.0);
         let turn = crate::affine::rotation([0.0, 0.0, 9.8], [1.0, 0.0, 0.0], seam).unwrap();
         bore.transform(&turn).unwrap();
         let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 0.5 * PI).unwrap();
         bore.transform(&swing).unwrap();
         let place = crate::affine::translation([x, 10.0, 0.0]).unwrap();
         bore.transform(&place).unwrap();
+        let eighth = 0.25 * PI;
+        let b = match side {
+            Side::Plain => cut(b, bore),
+            Side::Chamfer => {
+                let foot = 9.8 - (radius * radius - (10.0 - x) * (10.0 - x)).sqrt();
+                cut(
+                    cut(b, bore),
+                    bar([10.0, foot], [0.3, 0.3], eighth, [5.0, 15.0]),
+                )
+            }
+            Side::Ledge => cut(
+                cut(b, bore),
+                make_box([7.0, 5.0, 9.2], [3.0, 3.0, 60.0]).unwrap(),
+            ),
+            Side::Square => {
+                let wide = radius * std::f64::consts::SQRT_2;
+                cut(b, bar([x, 9.8], [wide, wide], eighth, [-10.0, 30.0]))
+            }
+            Side::Leaning => {
+                // its side goes through x = 10 at z = 10
+                let lean = crate::affine::rotation([10.0, 0.0, 10.0], [0.0, 1.0, 0.0], -PI / 60.0);
+                let wedge = make_box([10.0, 5.0, 4.0], [5.0, 10.0, 60.0]).unwrap();
+                wedge.transform(&lean.unwrap()).unwrap();
+                cut(cut(b, wedge), bore)
+            }
+        };
         // and, as above, a hole that closes on the way
-        cut(cut(b, bore), x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0))
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0))
     };
+    let moved = |b: &Body, d: f64| {
+        let o = order(b);
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    let extent = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                    extent.min().z > 9.99
+                })
+                .collect()
+        };
+        offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
+    };
+    // 0.5 out the wall is still in the hole, all along: that is built; 0.75 out it is back
     for x in [9.3, 9.5, 10.5, 29.3, 29.5, 30.5] {
         for seam in [0.0, 0.5 * PI, PI] {
+            for d in [0.5, 0.75] {
+                let want = volume(&along(10.0 + d, x, 1.0, seam, Side::Plain));
+                let got = moved(&along(10.0, x, 1.0, seam, Side::Plain), d);
+                if got.as_ref().map_or(d < 0.6, |v| rel(*v, want) > 1e-9) {
+                    wrong.push(format!(
+                        "along a wall, {x}, seam {seam}, out {d}: {got:?}, expected {want}"
+                    ));
+                }
+            }
+        }
+    }
+    for side in [Side::Chamfer, Side::Ledge, Side::Square, Side::Leaning] {
+        for x in [9.3, 9.5, 10.5] {
             let d = 0.75;
-            let want = volume(&along(10.0 + d, x, seam));
-            let b = along(10.0, x, seam);
-            let o = order(&b);
-            let top: Vec<usize> = {
-                let k = Kernel::default();
-                let brep = b.lock();
-                (0..o.faces.len())
-                    .filter(|&i| {
-                        let extent = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
-                        extent.min().z > 9.99
-                    })
-                    .collect()
-            };
-            if offset_faces_with(&b, &o, &top, d, Contract::Proved).is_ok()
-                && rel(volume(&b), want) > 1e-9
-            {
-                let got = volume(&b);
+            let want = volume(&along(10.0 + d, x, 1.0, 0.0, side));
+            let got = moved(&along(10.0, x, 1.0, 0.0, side), d);
+            if got.as_ref().is_ok_and(|v| rel(*v, want) > 1e-9) {
                 wrong.push(format!(
-                    "along a wall, {x}, seam {seam}, out {d}: {got}, expected {want}"
+                    "along a wall, {side:?}, {x}, out {d}: {got:?}, expected {want}"
                 ));
             }
         }
+    }
+    // a hole of radius 2 along the block's side, still open 1 out, and one across it that is not:
+    // that one ends long before that side, but a cylinder has no end
+    let want = volume(&along(11.0, 29.5, 2.0, 0.0, Side::Plain));
+    let got = moved(&along(10.0, 29.5, 2.0, 0.0, Side::Plain), 1.0);
+    if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+        wrong.push(format!("a hole still open: {got:?}, expected {want}"));
     }
     for depth in [4.0, 9.0] {
         for d in [0.9, 1.7, 3.5] {
