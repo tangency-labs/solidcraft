@@ -4946,7 +4946,7 @@ fn kept_copy(s: &Session, design: &Document, limit: usize) -> Option<(solidcraft
 }
 
 /// Cache only warm display geometry. A save never waits for an unevaluated mesh.
-fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
+pub(super) fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
     // Nor while a joint drag shows a frame, or a motion preview shows its poses: the world
     // placed for them is not the design's.
     if s.active_sketch.is_some()

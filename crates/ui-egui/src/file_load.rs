@@ -70,6 +70,8 @@ pub enum Kind {
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
     UpdateLinks,
+    /// Warm model and preview caches for reachable linked `.sc` dependencies (`component.warm_caches`).
+    WarmCaches,
     /// Read a point cloud's file again (`pointcloud.reload`, with the request's `cloud`).
     ReloadCloud,
 }
@@ -275,6 +277,7 @@ impl Request {
             Kind::ExportSheet => ("drawing.export", Value::Object(self.options.clone())),
             Kind::Export { command, .. } => (command, self.params()),
             Kind::UpdateLinks => ("component.update_links", Value::Object(self.options.clone())),
+            Kind::WarmCaches => ("component.warm_caches", Value::Object(self.options.clone())),
             Kind::ReloadCloud => ("pointcloud.reload", Value::Object(self.options.clone())),
         }
     }
@@ -811,7 +814,8 @@ impl FileLoad {
                 // A plugin import is as far as the plugin says, and the row counts its time.
                 steps: importer.as_ref().and_then(|i| i.fraction).or_else(|| steps(r)),
                 percent: importer.as_ref().is_some_and(|i| i.fraction.is_some())
-                    || r.request.kind != Kind::UpdateLinks && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
+                    || !matches!(r.request.kind, Kind::UpdateLinks | Kind::WarmCaches)
+                        && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
                 text: importer.as_ref().map(|i| i.elapsed.clone()).or_else(|| open_text(r)),
                 importer_status: importer,
                 queued: false,
@@ -861,7 +865,7 @@ fn steps(r: &Running) -> Option<(usize, usize)> {
     if let Some(p) = browser_progress(r) {
         return Some((p.done, p.total));
     }
-    if (r.request.kind == Kind::UpdateLinks || r.request.sheet_batch.is_some())
+    if (matches!(r.request.kind, Kind::UpdateLinks | Kind::WarmCaches) || r.request.sheet_batch.is_some())
         && let Some((_, i, n)) = r.progress.item()
     {
         return Some((i, n));
@@ -1131,9 +1135,14 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 say_export(app, &request, &r);
                 r
             }
-            Kind::UpdateLinks | Kind::ReloadCloud | Kind::ChangeConfiguration => {
+            Kind::UpdateLinks | Kind::WarmCaches | Kind::ReloadCloud | Kind::ChangeConfiguration => {
                 let (command, params) = request.command();
-                let result = solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || app.run(command, params));
+                let run_scoped = || solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || app.run(command, params));
+                let result = if request.kind == Kind::WarmCaches {
+                    solidcraft_engine::io::vfs::scoped(request.scope.clone(), run_scoped)
+                } else {
+                    run_scoped()
+                };
                 if request.kind == Kind::ChangeConfiguration
                     && let Ok(result) = &result
                 {
@@ -1627,10 +1636,11 @@ fn start(app: &mut SolveApp) {
     let insert = request.insert();
     let before = if insert { crate::open_meshing::session_world(&app.session).bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     let update = request.reads_again();
+    let warm_caches = request.kind == Kind::WarmCaches;
     // Drawing exports need the sheet as shown, including deferred views.
     let mut scratch = if matches!(request.kind, Kind::ExportDxf | Kind::ExportSheet) {
         app.session.scratch_as_shown()
-    } else if insert || update || matches!(request.kind, Kind::ExportMesh | Kind::Export { .. }) {
+    } else if insert || update || warm_caches || matches!(request.kind, Kind::ExportMesh | Kind::Export { .. }) {
         app.session.scratch()
     } else {
         app.session.fresh_for_background_work()
@@ -1672,7 +1682,7 @@ fn start(app: &mut SolveApp) {
     }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
-    if update || matches!(request.kind, Kind::Export { .. }) {
+    if update || warm_caches || matches!(request.kind, Kind::Export { .. }) {
         scratch.path.clone_from(&app.session.path);
     }
     let base = app.session.doc.clone();
@@ -2800,6 +2810,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         }
         Kind::Open | Kind::Recover { .. } if quiet(app, r) => Land::Now,
         Kind::Open | Kind::Recover { .. } => Land::Behind,
+        Kind::WarmCaches => Land::Now,
         _ if r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) || !quiet(app, r) => Land::Wait,
         _ if !r.request.configuration_is_current(app) => Land::Now,
         _ if job.as_ref().is_ok_and(|made| made.configurations.is_some()) => Land::Now,
@@ -2929,6 +2940,42 @@ pub(crate) fn cancel_waiting(app: &mut SolveApp, serial: u64) {
     running.request.answer(Err("file operation cancelled".into()));
 }
 
+/// Run `component.warm_caches` off the window thread when explicitly requested by the user.
+pub(crate) fn begin_warm_caches(app: &mut SolveApp) {
+    let mut request = Request::new("", Kind::WarmCaches);
+    request.design.clone_from(&app.session.path);
+    if app.docs.link_scope.is_some() {
+        request.scope.clone_from(&app.docs.link_scope);
+    }
+    let _ = begin_request(app, request);
+}
+
+/// Localized status summary after an explicitly requested `component.warm_caches` finishes.
+fn warm_caches_status(language: &str, result: &Result<Value, String>) -> String {
+    let _language = solidcraft_ui_text::scope(language);
+    match result {
+        Ok(value) => {
+            let cached = value["cached_count"].as_u64().unwrap_or(0);
+            let errors = value["error_count"].as_u64().unwrap_or(0);
+            let skipped = value["skipped_count"].as_u64().unwrap_or(0);
+            let has_warnings = value["warnings"].as_array().is_some_and(|w| !w.is_empty());
+            if errors > 0 {
+                let c = cached.to_string();
+                let e = errors.to_string();
+                tr!("warm_caches.done_warnings", cached = &c, errors = &e)
+            } else if skipped > 0 || has_warnings {
+                tr!("warm_caches.done_incomplete").to_string()
+            } else if cached == 0 {
+                tr!("warm_caches.done_none").to_string()
+            } else {
+                let c = cached.to_string();
+                tr!("warm_caches.done", count = &c)
+            }
+        }
+        Err(error) => crate::friendly_error("component.warm_caches", error),
+    }
+}
+
 /// What Update Links could not do, from its reply: each design it could not read, then each
 /// warning (one that only repeats why such a design was not read is left out). Several are
 /// counted on the status line and each is listed in Messages. All but a single unread design
@@ -3048,6 +3095,15 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     outcome = Outcome::Cancelled;
                     request.answer(Err("file operation cancelled".into()));
                 }
+                Ok(made) if request.kind == Kind::WarmCaches => {
+                    let (id, _) = request.command();
+                    let r = Ok(made.result);
+                    app.finish_command(id, &r);
+                    let has_errors = r.as_ref().ok().and_then(|v| v["error_count"].as_u64()).unwrap_or(0) > 0;
+                    let status = warm_caches_status(&app.preferences.language, &r);
+                    app.set_localized_status(status, has_errors);
+                    request.answer(r);
+                }
                 Ok(made) if request.reads_again() && running.matches(&app.session) => 'reload: {
                     let (id, _) = request.command();
                     let accepted = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| {
@@ -3125,7 +3181,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     } else {
                         // A tab of its own at the place asked for, or the blank design's place.
                         // Opened by a program, not the user: nothing is asked about its links.
-                        app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
+                        let was_quiet = app.docs.quiet_open;
+                        app.docs.quiet_open = was_quiet || request.reply.is_some() || request.chat_turn.is_some();
                         app.docs.keep_saved_links_on_open = made.result["link_warning"].is_string();
                         // The design keeps the folders its caller may use: what it reads by itself stays within them.
                         app.docs.opening_scope = request.link_scope();
@@ -3144,7 +3201,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 None => crate::documents::adopt(app, made.session),
                             })
                         };
-                        app.docs.quiet_open = false;
+                        app.docs.quiet_open = was_quiet;
                         app.docs.keep_saved_links_on_open = false;
                         app.docs.opening_scope = None;
                         // No tab left for it: the status said why, and nothing else of the open happens.
@@ -3302,7 +3359,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     let e = failure.text;
                     // A real cancel took the `running.cancelled()` arm above; this is a failure.
                     outcome = Outcome::Failed(e.clone());
-                    if request.reads_again() {
+                    if request.reads_again() || request.kind == Kind::WarmCaches {
                         // Said as when the command ran here (the status line, the run's messages).
                         app.finish_command(request.command().0, &Err(e));
                     } else if matches!(request.kind, Kind::Export { .. }) {
@@ -3471,7 +3528,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let name = match &r.request.kind {
         Kind::Recover { .. } => r.request.path.clone(),
         // The linked design being read again, once the worker is on one.
-        Kind::UpdateLinks => match r.progress.item() {
+        Kind::UpdateLinks | Kind::WarmCaches => match r.progress.item() {
             Some((name, i, n)) => tr!("file_load.link_item", name = &name, done = &(i + 1).min(n).to_string(), total = &n.to_string()),
             None => app.session.doc.name.clone(),
         },
@@ -3534,6 +3591,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Kind::Export { .. } => "cmd.file_export",
             Kind::ExportSheet => "drawing_export.exporting",
             Kind::UpdateLinks => "file_load.updating_links",
+            Kind::WarmCaches => "file_load.warming_caches",
             Kind::ChangeConfiguration => "insert_design.changing_configuration",
             Kind::ReloadCloud => "file_load.reloading_cloud",
         })
@@ -3543,7 +3601,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::Open => "open",
         Kind::Recover { .. } => "restore",
         Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet | Kind::Export { .. } => "export",
-        Kind::UpdateLinks | Kind::ChangeConfiguration => "update",
+        Kind::UpdateLinks | Kind::WarmCaches | Kind::ChangeConfiguration => "update",
         Kind::ReloadCloud => "import",
     };
     let (closed, action) = ui_kit::Window::new(card_id, icon, title)
@@ -3630,7 +3688,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 1.0
             };
             // Linked designs read again: how far through them, the one being read in part.
-            let fraction = match r.progress.item().filter(|_| r.request.kind == Kind::UpdateLinks && !cancelled) {
+            let fraction = match r.progress.item().filter(|_| matches!(r.request.kind, Kind::UpdateLinks | Kind::WarmCaches) && !cancelled) {
                 Some((_, i, n)) => (i as f32 + fraction.clamp(0.0, 1.0)) / n.max(1) as f32,
                 None => fraction,
             };
@@ -6525,5 +6583,223 @@ M30
 
         let _ = release_tx.send(());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod warm_caches {
+        use std::io::{Cursor, Read as _, Write as _};
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant, SystemTime};
+
+        use serde_json::{Value, json};
+        use solidcraft_engine::Session;
+        use solidcraft_io::{CacheStanding, DesignContainerReader};
+
+        use crate::scenario::Harness;
+
+        fn run(s: &mut Session, command: &str, params: Value) -> Value {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+        }
+
+        fn strip_all_caches(path: &Path) {
+            let raw = std::fs::read(path).unwrap();
+            let mut archive = zip::ZipArchive::new(Cursor::new(&raw)).unwrap();
+            let mut out = Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut out);
+                let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+                for i in 0..archive.len() {
+                    let mut entry = archive.by_index(i).unwrap();
+                    let name = entry.name().unwrap().to_string();
+                    if name.starts_with("cache/") {
+                        continue;
+                    }
+                    let mut data = Vec::new();
+                    entry.read_to_end(&mut data).unwrap();
+                    writer.start_file(name, options).unwrap();
+                    writer.write_all(&data).unwrap();
+                }
+                writer.finish().unwrap();
+            }
+            std::fs::write(path, out.into_inner()).unwrap();
+        }
+
+        fn cache_standing_of(path: &Path) -> Option<CacheStanding> {
+            let bytes = std::fs::read(path).unwrap();
+            DesignContainerReader::new(Cursor::new(bytes)).unwrap().cache_standing()
+        }
+
+        fn wait_idle(h: &mut Harness) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline && !h.app.file_load.idle() {
+                h.frames(1);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            h.frames(2);
+            assert!(h.app.file_load.idle(), "file_load did not finish within deadline");
+        }
+
+        fn backdate_mtime(path: &Path) -> SystemTime {
+            let old = SystemTime::now() - Duration::from_secs(120);
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+            std::fs::metadata(path).unwrap().modified().unwrap()
+        }
+
+        fn build_two_level_uncached_assembly(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+            let part_a = dir.join("part_a.sc");
+            let part_b = dir.join("part_b.sc");
+            let top = dir.join("top.sc");
+
+            for (p, h) in [(&part_a, 10), (&part_b, 20)] {
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": h}));
+                run(&mut s, "file.save", json!({"path": p, "cache": false}));
+                strip_all_caches(p);
+            }
+
+            let mut top_s = Session::default();
+            run(&mut top_s, "component.insert_design", json!({"path": &part_a, "name": "PartA"}));
+            run(&mut top_s, "component.insert_design", json!({"path": &part_b, "name": "PartB", "translate": [20, 0, 0]}));
+            run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
+            strip_all_caches(&top);
+            (part_a, part_b, top)
+        }
+
+        #[test]
+        fn warm_caches_status_reports_skipped_or_warnings_as_incomplete() {
+            crate::i18n::install();
+            let skipped = Ok(json!({
+                "cached_count": 0,
+                "error_count": 0,
+                "skipped_count": 1,
+                "warnings": [],
+            }));
+            let msg = super::super::warm_caches_status("en", &skipped);
+            assert!(
+                msg.contains("could not be updated") && !msg.contains("already up to date"),
+                "BUG-25481-STATUS: skipped warm must report incomplete status rather than all current: {msg}"
+            );
+
+            let warned = Ok(json!({
+                "cached_count": 2,
+                "error_count": 0,
+                "skipped_count": 0,
+                "warnings": ["stalled feature check"],
+            }));
+            let warned_msg = super::super::warm_caches_status("en", &warned);
+            assert!(
+                warned_msg.contains("could not be updated"),
+                "BUG-25481-WARNINGS-STATUS: non-empty warnings must report incomplete status: {warned_msg}"
+            );
+        }
+
+        #[test]
+        fn manual_warm_refreshes_background_and_dirty_tab_disk_stamps() {
+            crate::i18n::install();
+            let mut h = Harness::new();
+            let (part_a, part_b, top) = build_two_level_uncached_assembly(&h.dir);
+
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut open_top = crate::file_load::Request::new(&top.to_string_lossy(), crate::file_load::Kind::Open);
+            open_top.reply = Some(tx);
+            crate::file_load::begin_request(&mut h.app, open_top).unwrap();
+            wait_idle(&mut h);
+
+            let mut part_a_s = Session::default();
+            run(&mut part_a_s, "doc.open", json!({"path": &part_a}));
+            crate::documents::open_tab_behind(&mut h.app, part_a_s).unwrap();
+
+            let mut part_b_s = Session::default();
+            run(&mut part_b_s, "doc.open", json!({"path": &part_b}));
+            run(&mut part_b_s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+            assert!(part_b_s.is_dirty());
+            crate::documents::open_tab_behind(&mut h.app, part_b_s).unwrap();
+
+            super::super::begin_warm_caches(&mut h.app);
+            crate::documents::switch(&mut h.app, 1);
+            wait_idle(&mut h);
+
+            for open in crate::documents::open_sessions(&h.app) {
+                assert!(!open.disk_changed(), "BUG-25481-STAMPS: open session {:?} reported stale disk_changed after manual WarmCaches", open.path);
+            }
+        }
+
+        /// Without-fix repro: restoring `warm_caches::start` in `file_load` reads and rewrites the
+        /// outside file on interactive open even before its folder is allowed.
+        #[test]
+        fn interactive_open_with_unallowed_outside_link_leaves_file_unread_and_unchanged() {
+            crate::i18n::install();
+            let mut h = Harness::new();
+            let project_dir = h.dir.join("project");
+            let outside_dir = h.dir.join("outside");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+
+            let outside = outside_dir.join("outside_part.sc");
+            let top = project_dir.join("top.sc");
+
+            let mut out_s = Session::default();
+            run(&mut out_s, "solid.box", json!({"length": 10, "width": 10, "height": 15}));
+            run(&mut out_s, "file.save", json!({"path": &outside, "cache": false}));
+            strip_all_caches(&outside);
+
+            let mut top_s = Session::default();
+            run(&mut top_s, "component.insert_design", json!({"path": &outside, "name": "OutsidePart"}));
+            run(&mut top_s, "file.save", json!({"path": &top, "cache": false, "linked_bodies": false}));
+            strip_all_caches(&top);
+
+            let before_bytes = std::fs::read(&outside).unwrap();
+            let before_mtime = backdate_mtime(&outside);
+            assert_eq!(cache_standing_of(&outside), None);
+
+            let req = crate::file_load::Request::new(&top.to_string_lossy(), crate::file_load::Kind::Open);
+            crate::file_load::begin_request(&mut h.app, req).unwrap();
+            wait_idle(&mut h);
+            h.frames(4);
+
+            assert!(
+                h.app.session.model.state().bodies.is_empty(),
+                "unallowed outside link must remain unread, {} bodies loaded",
+                h.app.session.model.state().bodies.len()
+            );
+            assert!(!h.app.link_folders_prompt.is_empty(), "expected folder consent prompt without reading outside file");
+            assert_eq!(std::fs::read(&outside).unwrap(), before_bytes, "outside linked file bytes must stay unchanged on open");
+            assert_eq!(
+                std::fs::metadata(&outside).unwrap().modified().unwrap(),
+                before_mtime,
+                "outside linked file mtime must stay unchanged on open"
+            );
+            assert_eq!(cache_standing_of(&outside), None, "outside linked file cache must not be written on open");
+        }
+
+        /// Without-fix repro: restoring automatic post-open background warming rewrites uncached linked
+        /// `.sc` dependencies (and their mtime) when opening an assembly.
+        #[test]
+        fn opening_design_does_not_modify_linked_files() {
+            crate::i18n::install();
+            let mut h = Harness::new();
+            let (part_a, part_b, top) = build_two_level_uncached_assembly(&h.dir);
+
+            let before_a_bytes = std::fs::read(&part_a).unwrap();
+            let before_b_bytes = std::fs::read(&part_b).unwrap();
+            let before_top_bytes = std::fs::read(&top).unwrap();
+            let before_a_mtime = backdate_mtime(&part_a);
+            let before_b_mtime = backdate_mtime(&part_b);
+            let before_top_mtime = backdate_mtime(&top);
+
+            let req = crate::file_load::Request::new(&top.to_string_lossy(), crate::file_load::Kind::Open);
+            crate::file_load::begin_request(&mut h.app, req).unwrap();
+            wait_idle(&mut h);
+            h.frames(4);
+
+            assert_eq!(std::fs::read(&part_a).unwrap(), before_a_bytes);
+            assert_eq!(std::fs::read(&part_b).unwrap(), before_b_bytes);
+            assert_eq!(std::fs::read(&top).unwrap(), before_top_bytes);
+            assert_eq!(std::fs::metadata(&part_a).unwrap().modified().unwrap(), before_a_mtime);
+            assert_eq!(std::fs::metadata(&part_b).unwrap().modified().unwrap(), before_b_mtime);
+            assert_eq!(std::fs::metadata(&top).unwrap().modified().unwrap(), before_top_mtime);
+            assert_eq!(cache_standing_of(&part_a), None);
+            assert_eq!(cache_standing_of(&part_b), None);
+            assert_eq!(cache_standing_of(&top), None);
+        }
     }
 }

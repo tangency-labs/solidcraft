@@ -22,8 +22,8 @@ fn model_format(records: &Value) -> &'static str {
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
-const MANIFEST: &str = "cache/model.json";
-const PAYLOAD: &str = "cache/bodies.bin";
+pub(super) const MANIFEST: &str = "cache/model.json";
+pub(super) const PAYLOAD: &str = "cache/bodies.bin";
 /// Body records (a placed copy is one record; its part is stored once).
 const MAX_RECORDS: usize = 200_000;
 /// Distinct stored bodies.
@@ -1093,6 +1093,74 @@ pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
     source != "unknown" || in_tests
 }
 
+fn validate_manifest_structure(manifest: &Value, payload_len: usize) -> Result<()> {
+    let count = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("model cache number"));
+    let slices = manifest
+        .get("slices")
+        .and_then(Value::as_array)
+        .filter(|b| !b.is_empty() && b.len() <= MAX_UNIQUE)
+        .ok_or_else(|| invalid("cached bodies"))?;
+    let mut end = 0usize;
+    for s in slices {
+        let (offset, length) = (count(s.get(0))?, count(s.get(1))?);
+        if offset != end {
+            return Err(invalid("overlapping cached bodies"));
+        }
+        end = end.checked_add(length).ok_or_else(|| invalid("cached body length"))?;
+        if end > payload_len {
+            return Err(invalid("truncated cached body"));
+        }
+    }
+    if end != payload_len {
+        return Err(invalid("trailing cached data"));
+    }
+    let shares = manifest.get("shares").and_then(Value::as_array).filter(|s| s.len() <= MAX_UNIQUE).ok_or_else(|| invalid("cached shares"))?;
+    for i in shares {
+        if count(Some(i))? >= slices.len() {
+            return Err(invalid("cached body index"));
+        }
+    }
+    let table = manifest
+        .get("bodies")
+        .and_then(Value::as_array)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_RECORDS)
+        .ok_or_else(|| invalid("cached body table"))?;
+    for entry in table {
+        if count(entry.get(0))? >= slices.len() {
+            return Err(invalid("cached body index"));
+        }
+        if let Some(share) = entry.get(1) {
+            if count(Some(share))? >= shares.len() {
+                return Err(invalid("cached share index"));
+            }
+            let numbers: Vec<f64> = serde_json::from_value(entry.get(2).cloned().unwrap_or(Value::Null)).map_err(invalid)?;
+            matrix_of(&numbers)?;
+        }
+    }
+    if manifest.get("model").is_none() {
+        return Err(invalid("cached model"));
+    }
+    Ok(())
+}
+
+/// How `reader`'s model cache stands to this build for `document`, verifying payload integrity
+/// and manifest structure without decoding B-rep bodies. Returns `None` if missing, incompatible,
+/// or corrupt.
+pub(super) fn standing_of<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Option<CacheStanding> {
+    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096).ok()?).ok()?;
+    if container.get("format").and_then(Value::as_str) != Some(VERSION) {
+        return None;
+    }
+    let manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest()).ok()?).ok()?;
+    let standing = standing(&manifest, document)?;
+    let data = reader.limited_part(PAYLOAD, max_design()).ok()?;
+    if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
+        return None;
+    }
+    validate_manifest_structure(&manifest, data.len()).ok()?;
+    Some(standing)
+}
+
 /// [`read_geometry_with`], a cache another build computed too, saying which it read.
 pub(super) fn read_geometry_any_build<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
     read_geometry(reader, document)
@@ -1139,6 +1207,7 @@ pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut
     if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
         return Err(invalid("model cache payload key"));
     }
+    validate_manifest_structure(&manifest, data.len())?;
     let count = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("model cache number"));
     let slices = manifest
         .get("slices")

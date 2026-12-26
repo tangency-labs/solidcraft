@@ -4313,6 +4313,10 @@ impl SolveApp {
             network_prompt::update_links(self);
             return;
         }
+        if id == "component.warm_caches" {
+            file_load::begin_warm_caches(self);
+            return;
+        }
         if id == "component.insert_design" {
             // The designs open in other tabs first, each a click away, then Browse… (#8570).
             if self.preferences.insert_lists_open_designs && !documents::other_designs(self).is_empty() {

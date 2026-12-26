@@ -134,7 +134,7 @@ pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
-pub use cmd::{use_step_import_store, wait_for_kept_designs};
+pub use cmd::{LinkedCacheSummary, inspect_linked_caches, use_step_import_store, wait_for_kept_designs};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
 pub use edit_start::SketchDomain;
@@ -6704,7 +6704,10 @@ impl Session {
         // A successful Save As Mesh already published the file. Keep its reply if Cancel came
         // in during that write.
         let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written {
+        // Warm Caches changes no design: the caches it wrote before the cancel stay in their files,
+        // and its reply lists them and says it was cancelled.
+        let caches_listed = spec.id == "component.warm_caches" && r.is_ok();
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !caches_listed {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
