@@ -358,6 +358,10 @@ pub(crate) fn selection_items(app: &SolveApp, groups: &[solidcraft_engine::doc::
         .with(json!({"groups":selected_groups,"suppressed":!all_suppressed}));
         suppress.tip = Some(tr!("timeline.suppress_folders_tip").to_string());
         items.push(suppress);
+        // The feature menu has its own Show/Hide, for its features.
+        if !feature_menu {
+            items.extend(crate::timeline::show_hide_item(app, &contents));
+        }
         let mut delete = Item::action("ui.history.deleteFoldersWithFeatures", "Delete Folders and Features…", "delete")
             .with(json!({"groups":selected_groups,"features":contents}));
         delete.tip = Some(tr!("timeline.delete_folders_with_features_tip").to_string());
@@ -409,6 +413,7 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
             app.tree.picked_timeline_groups.clear();
         }
         "ui.history.deleteSelectedFeatures" => delete_features(app, ids("features")),
+        "ui.featureVisibility" => crate::browser::toggle_features_shown(app, &ids("features")),
         _ => return false,
     }
     true
@@ -1331,6 +1336,7 @@ fn feature_row_body(
         let selection = selection_items(app, groups, true);
         menu.splice(delete_at..delete_at, selection);
         menu.extend(crate::timeline::delete_after_marker_item(app, id, index, marker, None));
+        crate::context_menu::show_current_keys(app, &mut menu);
         if let Some(picked) = crate::ui_kit::Menu::context_items(&response, &menu) {
             if picked.id == "ui.editFeature" {
                 rows.edit = Some(id);
@@ -1957,6 +1963,43 @@ mod tests {
         harness.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(harness.app.session.doc.features.len(), 3);
         assert_eq!(harness.app.session.doc.timeline_groups.len(), 2, "one undo step");
+    }
+
+    /// Show/Hide in a folder's menu acts on everything in the folder and in its nested folders that
+    /// has an eye in the Browser, in one undo step. A folder with nothing to show or hide has no
+    /// such entry (#36201).
+    #[test]
+    fn folder_menu_shows_and_hides_what_the_folder_made() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        // The rib joins Inside and the boss joins Outside, so neither makes a body.
+        for (name, x, operation) in
+            [("Outside", 0, "new_body"), ("Inside", 20, "new_body"), ("Rib", 25, "join"), ("Nested", 40, "new_body"), ("Boss", 5, "join")]
+        {
+            let mut params = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": operation, "name": name});
+            if operation == "new_body" {
+                params["body_name"] = json!(format!("{name} body"));
+            }
+            harness.app.run("solid.box", params).unwrap();
+        }
+        assert_eq!(harness.app.session.model.state().bodies.len(), 3, "both joins landed in a box");
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["Inside", "Rib"]})).unwrap().folder();
+        harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Nested"], "parent": outer})).unwrap();
+        harness.app.run("timeline.group", json!({"name": "Joined", "features": ["Boss"]})).unwrap();
+        harness.frames(4);
+
+        let undo = harness.app.session.undo.len();
+        folder_menu(&mut harness, "Outer", "Show/Hide");
+        assert_eq!(harness.app.session.visibility.hidden_bodies, ["Inside body", "Nested body"]);
+        assert_eq!(harness.app.session.undo.len(), undo + 1, "one undo step");
+        folder_menu(&mut harness, "Outer", "Show/Hide");
+        assert!(harness.app.session.visibility.hidden_bodies.is_empty(), "a second click shows them again");
+        harness.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(harness.app.session.visibility.hidden_bodies, ["Inside body", "Nested body"]);
+
+        harness.step(&json!({"click": {"handle": "timeline-folder:Joined"}, "button": "right"})).unwrap();
+        assert!(harness.widget("Suppress Selected Folders").is_some(), "the folder's menu is open");
+        assert!(harness.widget("Show/Hide").is_none(), "a folder of joins alone has nothing to show or hide");
     }
 
     /// A folder's menu rolls the history marker to the end of the folder, as a feature row's Roll

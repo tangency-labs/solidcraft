@@ -852,6 +852,13 @@ pub(crate) fn suppress_selected(app: &SolveApp, id: u64) -> Option<(String, Valu
     Some((label, json!({ "features": targets, "suppressed": !all_suppressed })))
 }
 
+/// Show/Hide in the menus of the Timeline's features and folders, in all its layouts: the eyes the
+/// features `ids` have in the Browser, together (#36201). `None` when none of them has one, such as
+/// a join into another feature's body.
+pub(crate) fn show_hide_item(app: &SolveApp, ids: &[u64]) -> Option<Item> {
+    crate::browser::features_have_eye(app, ids).then(|| Item::action("ui.featureVisibility", "Show/Hide", "eye").with(json!({ "features": ids })))
+}
+
 /// The features from design position `from` to the end, only the `shown` positions (ascending)
 /// when the timeline shows some of the design's features.
 fn features_from(app: &SolveApp, from: usize, shown: Option<&[usize]>) -> Vec<u64> {
@@ -885,8 +892,8 @@ pub(crate) fn delete_after_marker_item(app: &SolveApp, id: u64, index: usize, ma
         .map(|(label, ids)| Item::action("ui.deleteAfterMarker", &label, "delete").with(json!({"features":ids})))
 }
 
-/// A History bar feature's menu (`Target::Timeline`): edit, rename, group, suppress, roll back,
-/// find, the clipboard and delete.
+/// A History bar feature's menu (`Target::Timeline`): edit, rename, group, suppress, show or hide,
+/// roll back, find, the clipboard and delete.
 pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let doc = &app.session.doc;
     let (Some(feature), Some(index)) = (doc.feature(id), doc.feature_index(id)) else { return Vec::new() };
@@ -935,6 +942,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some((label, params)) = suppress_selected(app, id) {
         v.push(Item::action("timeline.suppress", &label, "suppress").with(params));
     }
+    v.extend(show_hide_item(app, &targets).map(|item| item.key("V")));
     v.push(rule.one(Item::action("timeline.roll_to", "Roll History Marker Here", "rollback").with(json!({ "feature": id }))));
     // What every selected feature made, under the rule.
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
@@ -4439,6 +4447,84 @@ mod tests {
         }
     }
 
+    /// Show/Hide in a feature's menu is the eye of its Browser row (#36201): it hides and shows the
+    /// bodies the feature made, for every selected feature in one undo step, and hides them all when
+    /// only some show. The same in both timelines.
+    #[test]
+    fn the_feature_menu_shows_and_hides_what_the_features_made() {
+        fn hidden(h: &Harness) -> Vec<String> {
+            h.app.session.visibility.hidden_bodies.clone()
+        }
+        for left in [false, true] {
+            let mut h = three_boxes(left);
+            h.step(&json!({"click": {"handle": "timeline:First"}, "button": "right"})).unwrap();
+            assert!(h.widget("Show/Hide").is_some(), "the menu offers Show/Hide, left: {left}");
+            let undo = h.app.session.undo.len();
+            h.step(&json!({"widget": "Show/Hide"})).unwrap();
+            h.settle();
+            assert_eq!(hidden(&h), ["One"], "left: {left}");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step, left: {left}");
+            h.step(&json!({"click": {"handle": "timeline:First"}, "button": "right"})).unwrap();
+            h.step(&json!({"widget": "Show/Hide"})).unwrap();
+            h.settle();
+            assert!(hidden(&h).is_empty(), "a second click shows it again, left: {left}");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(hidden(&h), ["One"], "left: {left}");
+
+            // One of the two selected is hidden already: both are hidden, and one undo gives that back.
+            h.app.run("select.clear", json!({})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click": {"handle": "timeline:First"}})).unwrap();
+            h.step(&json!({"click": {"handle": "timeline:Second"}, "ctrl": true})).unwrap();
+            h.step(&json!({"click": {"handle": "timeline:Second"}, "button": "right"})).unwrap();
+            assert_eq!(h.widgets("Show/Hide").len(), 1, "one entry for the selection, left: {left}");
+            h.step(&json!({"widget": "Show/Hide"})).unwrap();
+            h.settle();
+            assert_eq!(hidden(&h), ["One", "Two"], "left: {left}");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(hidden(&h), ["One"], "one undo step, left: {left}");
+        }
+    }
+
+    /// On a sketch or a construction plane, Show/Hide in the menu acts on the item itself, also when
+    /// a body has the plane's name. A feature without an eye in the Browser, such as a join into
+    /// another feature's body, has no such entry (#36201).
+    #[test]
+    fn the_feature_menu_shows_and_hides_sketches_and_planes_but_not_a_join() {
+        for left in [false, true] {
+            let mut h = two_boxes(left);
+            h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "One"})).unwrap();
+            let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap()["sketch"].as_u64().unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 40], "p1": [10, 50]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let join = json!({"length": 10, "width": 10, "height": 5, "corner": [5, 0, 0], "operation": "join", "name": "Rib"});
+            h.app.run("solid.box", join).unwrap();
+            h.app.run("select.clear", json!({})).unwrap();
+            h.settle();
+            let bodies = h.app.session.model.state().bodies.len();
+            assert_eq!(bodies, 2, "the rib joined the first box");
+
+            h.step(&json!({"click": {"handle": "timeline:One"}, "button": "right"})).unwrap();
+            assert!(h.widget("Show/Hide").is_some(), "the plane's menu offers Show/Hide, left: {left}");
+            h.step(&json!({"widget": "Show/Hide"})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.visibility.hidden_origin, ["One"], "left: {left}");
+            assert!(h.app.session.visibility.hidden_bodies.is_empty(), "not the body of that name, left: {left}");
+
+            assert!(crate::browser::sketch_visible(&h.app, sketch));
+            for shown in [false, true] {
+                h.step(&json!({"click": {"handle": "timeline:Base"}, "button": "right"})).unwrap();
+                h.step(&json!({"widget": "Show/Hide"})).unwrap();
+                h.settle();
+                assert_eq!(crate::browser::sketch_visible(&h.app, sketch), shown, "left: {left}");
+            }
+
+            h.step(&json!({"click": {"handle": "timeline:Rib"}, "button": "right"})).unwrap();
+            assert!(h.widget("Delete").is_some(), "the join's menu is open, left: {left}");
+            assert!(h.widget("Show/Hide").is_none(), "the join made no body of its own, left: {left}");
+        }
+    }
+
     /// The reason a one-feature entry gives while several features are selected.
     const SELECT_ONE: &str = "Select a single feature to use this.";
 
@@ -5180,6 +5266,28 @@ mod tests {
         menu(&mut h, "Renamed", "Ungroup");
         assert!(h.app.session.doc.timeline_groups.is_empty());
         assert!(handle_at("timeline:A").is_some() && handle_at("timeline-folder-chip:Renamed").is_none());
+    }
+
+    /// Show/Hide in the menu of a folder's chip hides and shows what every feature in the folder
+    /// made, and nothing outside it (#36201).
+    #[test]
+    fn a_folder_chips_menu_shows_and_hides_what_the_folder_made() {
+        let mut h = boxes(&["A", "B", "C"]);
+        assert_eq!(h.call("ui.prefs", json!({"history_bar_groups": true}))["ok"], true);
+        h.app.run("timeline.group", json!({"name": "Pair", "features": ["A", "B"]})).unwrap();
+        h.frames(2);
+        let pair: Vec<u64> = ["A", "B"].iter().map(|n| h.app.session.doc.find_feature(n).unwrap().id).collect();
+        let made = h.app.session.feature_bodies(&pair, None);
+        assert_eq!(made.len(), 2);
+        let undo = h.app.session.undo.len();
+        for hidden in [made, Vec::new()] {
+            h.step(&json!({"click": {"handle": "timeline-folder-chip:Pair"}, "button": "right"})).unwrap();
+            assert!(h.widget("Show/Hide").is_some(), "the folder's menu offers Show/Hide");
+            h.step(&json!({"widget": "Show/Hide"})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.visibility.hidden_bodies, hidden);
+        }
+        assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step each");
     }
 
     /// The marker rolled into a folded folder waits after its chip, and dragged onto the chip it

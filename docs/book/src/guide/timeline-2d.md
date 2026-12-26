@@ -186,8 +186,9 @@ You can put features in named groups:
      double-click it: the second click lands on the folded card and opens the group again.
    - A group card has a header, the number of features in it (for example `4`), an arrow to open
      it, and a background that spans all the rows its features are in.
-4. **Group menu**: Right-click a group card for **Open/Close Group**, **Rename Group**, **Delete Group
-   but expand content** (the features stay in the timeline) and **Delete Group and content**.
+4. **Group menu**: Right-click a group card for **Open/Close Group**, **Rename Group**, **Show/Hide**
+   (the bodies, sketches and construction items its features made), **Delete Group but expand
+   content** (the features stay in the timeline) and **Delete Group and content**.
 
 ![Open Feature Groups with Tier 2 banners spanning member columns](../generated/timeline-2d-group.png)
 

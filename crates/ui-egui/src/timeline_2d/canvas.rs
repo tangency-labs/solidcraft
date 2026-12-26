@@ -706,6 +706,9 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
                             let mut items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            if let Some(pos) = items.iter().position(|item| item.id == "suppress") {
+                                items.splice(pos + 1..pos + 1, crate::timeline::show_hide_item(app, &targets));
+                            }
                             if targets.as_slice() == [fid]
                                 && let Some(feature) = app.session.doc.feature(fid)
                             {
@@ -718,8 +721,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             }
                             if let Some(picked) = Menu::context_items(&resp, &items) {
                                 match picked.id.as_str() {
-                                    // The History menu's commands: Find in Browser and in-place Fillet <-> Chamfer conversion.
-                                    "ui.findBrowser" | "solid.convert_blend" => {
+                                    // The History menu's commands: Find in Browser, Show/Hide and in-place Fillet <-> Chamfer conversion.
+                                    "ui.findBrowser" | "ui.featureVisibility" | "solid.convert_blend" => {
                                         crate::context_menu::run_item(app, &picked, chip_rect.left_top());
                                     }
                                     "edit" => {
@@ -885,14 +888,19 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             // Group Context Menu
             let gid = *group_id;
             let g_name = grp_name.clone();
-            let items = vec![
+            let mut items = vec![
                 crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_open_group"), "folder"),
                 crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
                 crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
                 crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
             ];
+            if Menu::context_active(&resp) {
+                let contents = crate::timeline_left::folder_features(app, &[gid]);
+                items.splice(2..2, crate::timeline::show_hide_item(app, &contents));
+            }
             if let Some(picked) = Menu::context_items(&resp, &items) {
                 match picked.id.as_str() {
+                    "ui.featureVisibility" => crate::context_menu::run_item(app, &picked, resp.rect.left_top()),
                     "fold" => {
                         state.set_group_folded(gid, false);
                     }
@@ -1518,14 +1526,19 @@ fn paint_two_tier_header(
 
                 let gid = grp_id;
                 let g_name = grp_name.clone();
-                let items = vec![
+                let mut items = vec![
                     crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_close_group"), "folder"),
                     crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
                     crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
                     crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
                 ];
+                if Menu::context_active(&resp) {
+                    let contents = crate::timeline_left::folder_features(app, &[gid]);
+                    items.splice(2..2, crate::timeline::show_hide_item(app, &contents));
+                }
                 if let Some(picked) = Menu::context_items(&resp, &items) {
                     match picked.id.as_str() {
+                        "ui.featureVisibility" => crate::context_menu::run_item(app, &picked, resp.rect.left_top()),
                         "fold" => {
                             state.set_group_folded(gid, true);
                         }

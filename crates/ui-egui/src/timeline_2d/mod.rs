@@ -135,6 +135,43 @@ mod tests {
         assert_eq!(h.app.session.doc.timeline_groups[0].name, "Mounting");
     }
 
+    /// Show/Hide in the menu of a chip and of a group, open or folded into its card, hides and shows
+    /// the bodies their features made (#36201).
+    #[test]
+    fn chip_and_group_menus_show_and_hide_what_the_features_made() {
+        let mut h = Harness::new();
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        for (name, x) in [("Base", 0), ("Lid", 30)] {
+            let params = json!({"name": name, "body_name": format!("{name} body"), "length": 20, "width": 20, "height": 10, "corner": [x, 0, 0], "operation": "new_body"});
+            h.app.run("solid.box", params).unwrap();
+        }
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(3);
+        let toggle = |h: &mut Harness, handle: &str| {
+            h.step(&json!({"click": {"handle": handle}, "button": "right"})).unwrap();
+            h.frames(2);
+            assert!(h.widget("Show/Hide").is_some(), "the menu of {handle} offers Show/Hide");
+            h.step(&json!({"widget": "Show/Hide"})).unwrap();
+            h.frames(3);
+            h.app.session.visibility.hidden_bodies.clone()
+        };
+        assert_eq!(toggle(&mut h, "timeline_2d:Base"), ["Base body"]);
+        assert!(toggle(&mut h, "timeline_2d:Base").is_empty());
+
+        h.app.run("timeline.group", json!({"name": "Pair", "features": ["Base", "Lid"]})).unwrap();
+        h.frames(3);
+        let gid = h.app.session.doc.timeline_groups[0].id;
+        for (handle, folded) in [("group_pill:Pair", false), ("group_card:Pair", true)] {
+            let mut state = state::Timeline2DState::load_scoped(&h.ctx, Some(h.app.session.uid));
+            state.set_group_folded(gid, folded);
+            state.store_scoped(&h.ctx, Some(h.app.session.uid));
+            h.frames(3);
+            assert_eq!(toggle(&mut h, handle), ["Base body", "Lid body"], "{handle}");
+            assert!(toggle(&mut h, handle).is_empty(), "{handle}");
+        }
+    }
+
     /// A chip click selects the feature in the session, so Delete and the 3D view act on it, and a
     /// selection made elsewhere shows in the 2D Timeline.
     #[test]

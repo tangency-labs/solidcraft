@@ -4777,6 +4777,7 @@ mod tests {
         for id in [
             "ui.hide",
             "ui.show",
+            "ui.featureVisibility",
             "ui.showAll",
             "ui.showAllBodies",
             "ui.isolate",
