@@ -107,7 +107,7 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     // One of its sides is now a curve the sketch no longer has.
     loops[0][0] = "gone".into();
     let state = h.app.session.world_state().unwrap();
-    let selection = ProfileSel::Curves { loops, sides: Vec::new() };
+    let selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() };
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
 }
 
@@ -123,7 +123,7 @@ fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
     h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
-    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
     let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sketch).unwrap();
     let mut refilled = profile_indices(ss, &selection);
@@ -166,9 +166,11 @@ fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
         let curve = &state.sketch(path).unwrap().sketch.curves[0].id;
         let made = h.app.run(command, json!({"sketch":sketch,"profiles":[1,0],"distance":10,"path_sketch":path,"path":[curve]})).unwrap();
         let feature = made["feature"].as_u64().unwrap();
-        for selection in
-            [ProfileSel::Points { points }, ProfileSel::Curves { loops, sides: Vec::new() }, ProfileSel::Indices { indices: order.clone() }]
-        {
+        for selection in [
+            ProfileSel::Points { points },
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() },
+            ProfileSel::Indices { indices: order.clone() },
+        ] {
             let kind = &mut h.app.session.doc_mut().feature_mut(feature).unwrap().kind;
             match kind {
                 FeatureKind::Extrude { profiles, .. } | FeatureKind::Sweep { profiles, .. } => *profiles = selection,
@@ -550,13 +552,13 @@ fn boundary_recall_keeps_the_rows_but_not_the_curves_settings() {
     let mut h = Harness::new();
     h.app.preferences.remember_dialog_values = true;
     let mut boundary = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &mut boundary.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &mut boundary.kind else { panic!("boundary") };
     *continuity = Continuity::G2;
     *join = true;
     curves.push(CurveSetting { input: 0, body: "Sheet".into(), point: Vec3::new(5.0, 0.0, 0.0), continuity: None, strength: "2".into() });
     remember(&mut h.app, &boundary);
     let recalled = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &recalled.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &recalled.kind else { panic!("boundary") };
     assert!(*continuity == Continuity::G2 && *join, "the rows come back");
     assert!(curves.is_empty(), "{curves:?}");
 }
@@ -2505,7 +2507,19 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
-form_case!(surface_fillet, "surface.fillet", ["Type", "Continuity", "Radius", "ui.trim"]);
+/// Surface Fillet with no hold line picked: the type is chosen and the radius typed.
+#[test]
+fn surface_fillet() {
+    check_form_with("surface.fillet", &["Type", "Continuity", "Radius", "ui.trim"], &[], |d| d.inputs[2].items.clear());
+}
+/// Surface Fillet with a hold line picked: the line sets the radius, and its round is circular, so there
+/// is no Radius, Type or Continuity row.
+#[test]
+fn surface_fillet_with_a_hold_line() {
+    check_form_with("surface.fillet", &["ui.trim"], &["Type", "Continuity", "Radius"], |d| {
+        assert!(!d.inputs[2].items.is_empty(), "the representative fills the hold line")
+    });
+}
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 /// Surface Chamfer asks which surface is the reference only where its two sizes differ (#32436).
 #[test]
@@ -5305,7 +5319,7 @@ fn coil_and_revolve_share_axis_pick_filters_and_origin_visibility() {
     for command in ["solid.revolve", "solid.coil"] {
         h.app.dialog = Some(Dialog::for_command(&h.app, command).unwrap());
         h.app.dialog.as_mut().unwrap().active = 1;
-        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, AXIS_PICKS);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, selection::AXIS_PICKS);
         h.app.set_origin_shown(false);
         // A hidden Origin's axes come back while the axis is picked, its planes stay hidden (#28555).
         assert!(h.app.origin_visible(), "{command} offers the origin axes while its axis is picked");
@@ -6223,6 +6237,49 @@ fn every_selection_field_label_is_translated() {
         }
     }
     assert!(missing.is_empty(), "selection fields without a message: {missing:#?}");
+}
+
+/// A pick field with a purpose takes exactly that purpose's kinds, in every command's dialog, and
+/// a field that takes those kinds, or is named for the purpose, is built with its constructor:
+/// without it the field loses the filter, the hint, the axis drawn in the view and the name on its
+/// chip (#39314).
+#[test]
+fn fields_of_one_purpose_take_the_same_picks() {
+    use crate::selection::Purpose;
+    /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
+    /// with its purpose's constructor (`SelInput::axis`) instead of adding it here.
+    const EXCEPTIONS: [&str; 1] = ["construct.plane.axis_point: Axis"];
+    let kinds = |purpose| match purpose {
+        Purpose::Other => None,
+        Purpose::Axis => Some(selection::AXIS_PICKS),
+    };
+    let h = fixture();
+    let mut fields: Vec<(String, SelInput)> = Vec::new();
+    for spec in solidcraft_engine::command_specs() {
+        let Some(d) = Dialog::for_command(&h.app, spec.id) else { continue };
+        fields.extend(d.inputs.into_iter().map(|input| (format!("{}: {}", spec.id, input.label), input)));
+    }
+    let mut axes: Vec<&str> = fields.iter().filter(|(_, input)| input.is_axis()).map(|(field, _)| field.as_str()).collect();
+    axes.sort_unstable();
+    assert_eq!(
+        axes,
+        ["construct.plane.at_angle: Axis", "solid.coil: Axis", "solid.pattern.circular: Axis", "solid.revolve: Axis", "surface.revolve: Axis"],
+        "the axis fields a command's window opens with"
+    );
+    // Fields a window shows for one of its types only.
+    for (mode, name) in crate::dialogs_move::TYPES.iter().enumerate() {
+        fields.extend(crate::dialogs_move::inputs(mode).into_iter().map(|input| (format!("solid.move, {name}: {}", input.label), input)));
+    }
+    let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    switch_pattern_type(&mut pattern, &h.app.session, 0, 1);
+    fields.extend(pattern.inputs.into_iter().map(|input| (format!("solid.pattern.rectangular, Circular: {}", input.label), input)));
+
+    let differs = |input: &SelInput| match kinds(input.purpose) {
+        Some(accept) => input.accept != accept,
+        None => input.label == "Axis" || kinds(Purpose::Axis) == Some(input.accept),
+    };
+    let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();
+    assert_eq!(found.into_iter().collect::<Vec<_>>(), EXCEPTIONS, "fields that differ from their purpose, or are built without its constructor");
 }
 
 #[test]
@@ -8092,8 +8149,20 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     let commands = solidcraft_engine_app::command_specs();
     // Tools that were in review before definitions were required: exempt once they land. The list
     // only shrinks (`cargo xtask ui-modules`), so every later tool gets the full check.
-    let in_review = include_str!("../../../xtask/viewport-tools-in-review.txt").lines().filter(|id| commands.iter().any(|spec| spec.id == *id));
-    let exempt = include_str!("../../../xtask/viewport-legacy.txt").lines().chain(in_review).collect::<Vec<_>>().join("\n");
+    // An entry whose command isn't here, or has its definition by now, is passed over.
+    let defined: Vec<&str> = (crate::tools::REGISTRATIONS.iter().filter_map(|definition| definition().ok()))
+        .map(|entry| match entry {
+            registration::Registration::Interactive { command, .. } | registration::Registration::NonInteractive { command, .. } => command,
+        })
+        .collect();
+    let landed = |id: &&str| commands.iter().any(|spec| spec.id == *id) && !defined.contains(id);
+    let in_review = include_str!("../../../xtask/viewport-tools-in-review.txt").lines().filter(landed);
+    // So are the commands that were in review then and open no tool: one that does needs its definition.
+    let no_tool: Vec<&str> = include_str!("../../../xtask/viewport-commands-in-review.txt").lines().filter(landed).collect();
+    for id in &no_tool {
+        assert!(!can_start_tool(&h.app, id), "{id} can open a tool: remove it from xtask/viewport-commands-in-review.txt and add its definition");
+    }
+    let exempt = include_str!("../../../xtask/viewport-legacy.txt").lines().chain(in_review).chain(no_tool).collect::<Vec<_>>().join("\n");
     let report = registration::audit(
         commands.iter().map(|spec| spec.id),
         &exempt,

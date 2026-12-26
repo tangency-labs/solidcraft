@@ -1055,15 +1055,16 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                 }
             }
             let count = normalized.len();
-            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new() };
+            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new(), holes: Vec::new() };
             let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
             // The side of each curve the named profiles lie on, so the pick still names them
             // when a change makes a twin bounded by the same curves (#23291). Offset roles are
             // renamed by their offset, so loops with them keep their curves alone.
             if found.len() == count
-                && let ProfileSel::Curves { loops, sides } = &mut selection
+                && let ProfileSel::Curves { loops, sides, holes } = &mut selection
             {
                 *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
+                *holes = solidcraft_doc::picked_holes(ss, &found);
             }
             *sel = selection;
             return Ok(());
@@ -1117,7 +1118,7 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                         .ok_or_else(|| EngineError::Other(format!("offset association `{id}` changed during profile capture")))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ProfileSel::Curves { loops, sides: Vec::new() }
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() }
         }
         captured => captured,
     };
@@ -1347,7 +1348,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             for x in a {
                 loops.push(curve_entry_ids(cmd, x)?);
             }
-            Ok(ProfileSel::Curves { loops, sides: Vec::new() })
+            Ok(ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() })
         }
         _ => Err(bad(cmd, "`profiles` must be \"all\" or a list")),
     }
@@ -1783,6 +1784,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
+    let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let comp = s.active_component;
@@ -1801,7 +1803,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.edge_names = names;
         f.face_names = face_names;
         f.plain_face_names = false;
-        f.piece_face_names = false;
+        f.piece_face_names = one_piece;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -1956,9 +1958,15 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // (#18292). Designs that already have such a feature open and evaluate as before.
     let lost = before.surface_sheets.iter().find_map(|old| {
         let lost = old.altered_by.as_ref()?;
-        s.model.state().surface_sheets.iter().any(|now| now.body == old.body && now.altered_by.is_none()).then(|| (old.body.clone(), lost.clone()))
+        let dropped = s.model.state().surface_sheets.iter().any(|now| now.body == old.body && now.altered_by.is_none());
+        dropped.then(|| (old.body.clone(), lost.clone(), old.kept_as_saved.as_ref().map(|_| old.kept_refusal())))
     });
-    if let Some((body, lost)) = lost {
+    // A body kept as it was saved is no feature's change to move: this version's body
+    // takes the feature.
+    if let Some((_, _, Some(kept))) = &lost {
+        return Err(EngineError::Other(kept.clone()));
+    }
+    if let Some((body, lost, None)) = lost {
         return Err(EngineError::Other(format!(
             "`{body}` is rebuilt from its sheet metal features, which would lose what {lost} changed (not supported yet): \
              add {lost} after the sheet metal features, or remove it"
@@ -2628,10 +2636,13 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
                     let mut once = std::collections::BTreeSet::new();
                     ids.retain(|id| once.insert(id.clone()));
                 }
-                let found = solidcraft_doc::profile_selection_indices(ss, &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new() })
-                    .map_err(|e| bad(cmd, e.to_string()))?;
+                let found = solidcraft_doc::profile_selection_indices(
+                    ss,
+                    &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new(), holes: Vec::new() },
+                )
+                .map_err(|e| bad(cmd, e.to_string()))?;
                 match found.as_slice() {
-                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new() }),
+                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new(), holes: solidcraft_doc::picked_holes(ss, &[*one]) }),
                     _ => return Err(bad(cmd, format!("the curves {} do not bound one profile of {}", ids.join(", "), ss.name))),
                 }
             }
@@ -4549,8 +4560,10 @@ fn fillet_mid(s: &Session, p: &Value, smooth: bool) -> Result<Vec<solidcraft_doc
     use solidcraft_doc::{FilletMid, FilletPosition};
 
     let cmd = "solid.fillet";
-    let Some(rows) = p.get("mid") else { return Ok(Vec::new()) };
-    let rows = rows.as_array().ok_or_else(|| bad(cmd, "`mid` is a list of [position, radius] pairs"))?;
+    let rows = match p.get("mid") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(rows) => rows.as_array().ok_or_else(|| bad(cmd, "`mid` is a list of [position, radius] pairs"))?,
+    };
     // RadiusSpline takes 100 control radii. Each span after the first point adds
     // three control radii when smooth, one when straight. Both ends are given separately.
     let max = if smooth { 32 } else { 98 };

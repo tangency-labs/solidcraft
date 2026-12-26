@@ -11150,6 +11150,53 @@ fn balloon_tool_points_at_the_edge_drawn_on_a_section() {
     assert_eq!(balloons[0].edge, bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0), "it points at the flange's rim");
 }
 
+/// #38838: with a slot's round end among its two picks, the Dimension tool's panel offers the slot's
+/// centre. The slot's ends are at x = 20 and 40: from the plate's left edge its near end reads 20, and
+/// with the option on, the slot's centre reads 30. Two edges without a slot don't offer it.
+#[test]
+fn dimension_tool_measures_from_a_slots_centre_when_asked() {
+    use crate::drawing_workspace::dimension::{picked_shapes, set_slot_centres};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 5, "body_name": "Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.slot.center_to_center", json!({"p0": [20, 30], "p1": [40, 30], "width": 8})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 5, "operation": "cut"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let values = |h: &mut Harness| -> Vec<f64> {
+        let ids: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+        let read = |id| h.app.run("drawing.dimension.inspect", json!({"dimension": solidcraft_engine::doc::ids::encode(id)})).unwrap();
+        let mut values: Vec<f64> = ids.into_iter().map(read).map(|r| r["value"].as_f64().unwrap()).collect();
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // The view's middle, (50, 30) of the plate, is at (200, 180) on paper.
+    let (left_edge, near_end, bottom_edge, top_edge) = ((150.0, 165.0), (166.0, 180.0), (200.0, 150.0), (200.0, 210.0));
+    for on in [false, true] {
+        for (x, y) in [left_edge, near_end] {
+            click_paper(&mut h, x, y);
+        }
+        assert_eq!(picked_shapes(&h.app).len(), 2, "two picks: {:?}", status(&h));
+        assert!(set_slot_centres(&mut h.app, on), "a slot's end offers its slot's centre");
+        h.frames(2);
+        click_paper(&mut h, 160.0, 120.0);
+        let want: &[f64] = if on { &[20.0, 30.0] } else { &[20.0] };
+        let got = values(&mut h);
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}: {:?}", status(&h));
+    }
+    for (x, y) in [bottom_edge, top_edge] {
+        click_paper(&mut h, x, y);
+    }
+    assert!(!set_slot_centres(&mut h.app, true), "no slot is picked");
+}
+
 /// A circle or an arc picked with a straight edge is measured from its centre, or from the far side
 /// by the panel's choice (#35223). A doorstop 40 wide, 30 high and round above that with radius 20:
 /// from the bottom edge the centre reads 30 and the far side 50. The near side, the circle's lowest

@@ -18,7 +18,8 @@
 //! - **known-failing**: listed in `kernel_cases_known_failing/` beside the corpus, the one list:
 //!   `<area>/<case>.json` per listed case, with its reason and issue. A listed case is steady while it reproduces the rig's result,
 //!   or, when its entry records `fails` (solidcore fails it differently from the rig), while it
-//!   fails exactly so. A listed case that moves from that (it passes, or fails otherwise) is
+//!   fails exactly so, its decimals to the accuracy a volume is measured at ([`fails_as_listed`]).
+//!   A listed case that moves from that (it passes, or fails otherwise) is
 //!   reported, so the list can shrink.
 //!
 //! The corpus's rules: `transform` is a copy, then the copy moved in place; `tagged` changes no
@@ -213,8 +214,8 @@ struct Listed {
     issue: String,
     reason: String,
     /// For a case solidcore fails differently from the rig's recorded result: the failure it
-    /// was listed for, as the run reports it. The case is steady while it fails exactly so,
-    /// and moved when it passes or fails otherwise. Without it, a listed case is steady while
+    /// was listed for, as the run reports it. The case is steady while it fails exactly so
+    /// ([`fails_as_listed`]), and moved when it passes or fails otherwise. Without it, a listed case is steady while
     /// it reproduces the rig's result.
     #[serde(default)]
     fails: Option<String>,
@@ -4454,6 +4455,106 @@ fn draft_replay_keeps_malformed_picks_and_parameters_out_of_refusals() {
     ));
 }
 
+/// Whether a failure's text `got` is the one its entry lists: the same words, counts, indices and
+/// codes, and each decimal within [`VOLUME_ACCURACY`] of the listed one, relative to it. The last
+/// digits of a volume are the build's, not the body's: two builds that make the same body can
+/// differ in the 13th.
+fn fails_as_listed(listed: &str, got: &str) -> bool {
+    let (listed, got) = (text_pieces(listed), text_pieces(got));
+    listed.len() == got.len()
+        && listed
+            .iter()
+            .zip(&got)
+            .all(|(l, g)| l == g || same_decimal(l, g).unwrap_or(false))
+}
+
+/// Whether two numbers with a decimal point are one to [`VOLUME_ACCURACY`]; `None` when either is
+/// a whole number (a count, an index, a code) or no number.
+fn same_decimal(listed: &str, got: &str) -> Option<bool> {
+    let number = |s: &str| {
+        s.parse::<f64>()
+            .ok()
+            .filter(|x| s.contains('.') && x.is_finite())
+    };
+    let (listed, got) = (number(listed)?, number(got)?);
+    Some((listed - got).abs() <= VOLUME_ACCURACY * listed.abs())
+}
+
+/// `text` cut before and after each number in it: digits with their sign, point and exponent. A
+/// digit in a word (`d2`) belongs to the word.
+fn text_pieces(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let digits = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        i
+    };
+    let in_word =
+        |i: usize| i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    let (mut pieces, mut from, mut i) = (Vec::new(), 0, 0);
+    while i < bytes.len() {
+        let first = i + usize::from(bytes[i] == b'-');
+        let mut end = digits(first);
+        if end == first || in_word(i) {
+            i += 1;
+            continue;
+        }
+        if bytes.get(end) == Some(&b'.') && digits(end + 1) > end + 1 {
+            end = digits(end + 1);
+        }
+        if matches!(bytes.get(end), Some(b'e' | b'E')) {
+            let power = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'-' | b'+')));
+            if digits(power) > power {
+                end = digits(power);
+            }
+        }
+        pieces.extend([&text[from..i], &text[i..end]]);
+        (from, i) = (end, end);
+    }
+    pieces.push(&text[from..]);
+    pieces
+}
+
+/// A listed failure is the same one when only a decimal's last digits differ, and another one when
+/// a volume, a count, a word or the number of numbers does.
+#[test]
+fn a_listed_failure_is_compared_to_the_volume_s_accuracy() {
+    let listed =
+        "faces 9 (rig 11), edges 21 (rig 26), volume 9374.14283268815 (rig 9383.4506602363)";
+    let with = |from: &str, to: &str| {
+        assert!(listed.contains(from));
+        fails_as_listed(listed, &listed.replace(from, to))
+    };
+    assert!(fails_as_listed(listed, listed));
+    // the 13th digit, as two builds that make the same body give it
+    assert!(with("9374.14283268815", "9374.142832688152"));
+    // to 1e-9 of the volume, on both sides of it
+    assert!(with("9374.14283268815", "9374.142841"));
+    assert!(!with("9374.14283268815", "9374.142843"));
+    assert!(!with("9374.14283268815", "9374.142926"));
+    assert!(!with("9374.14283268815", "-9374.14283268815"));
+    // counts, words, and numbers that are missing or not numbers
+    assert!(!with("faces 9", "faces 10"));
+    assert!(!with("faces 9", "faces 9.0000000001"));
+    assert!(!with("volume", "area"));
+    assert!(!with(" (rig 9383.4506602363)", ""));
+    assert!(!with("volume 9374.14283268815", "volume"));
+    assert!(!with("9374.14283268815", "NaN"));
+    assert!(!with("9374.14283268815", "inf"));
+    assert!(fails_as_listed("volume NaN", "volume NaN"));
+    // whole numbers are exact at any size, codes and exponents too
+    assert!(!fails_as_listed("code 100000000001", "code 100000000002"));
+    assert!(!fails_as_listed("gap 1e-9", "gap 1.1e-9"));
+    assert!(fails_as_listed("gap 1.5e-9", "gap 1.5000000000001e-9"));
+    // a digit in a word is the word's, and a point's coordinates keep their order
+    assert!(!fails_as_listed("case d2.5", "case d2.5000000000001"));
+    assert!(!fails_as_listed(
+        "at (-2.568, 64.326)",
+        "at (64.326, -2.568)"
+    ));
+}
+
 fn grade(entry: &Path, listed: &BTreeMap<String, Listed>, timeout: Duration) -> Graded {
     let e: Value = serde_json::from_str(&std::fs::read_to_string(entry).unwrap()).unwrap();
     let area = e["area"].as_str().unwrap().to_owned();
@@ -4556,7 +4657,7 @@ fn grade(entry: &Path, listed: &BTreeMap<String, Listed>, timeout: Duration) -> 
                 Kind::Fail
             };
             // steady only when it fails exactly as it was listed for
-            g.moved = is_listed && fails.as_deref() != Some(w.as_str());
+            g.moved = is_listed && !fails.is_some_and(|f| fails_as_listed(&f, &w));
             g.note = w;
         }
     }

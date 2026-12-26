@@ -91,6 +91,8 @@ enum Kept {
 enum Anchor {
     Id(u64),
     Name(String),
+    /// The curve a sketch's equation record places: it has no id or name of its own.
+    Curve(String),
     /// Its place, good only while the list keeps its length.
     Index {
         at: usize,
@@ -425,8 +427,11 @@ fn vanished(raw: &Value, known: &Value, path: &Path<'_>, walk: &mut Compare<'_>)
             // Taken when an element looks for its partner by id or name ([`Lists::find`]).
             let mut partners = None;
             let mut items = Vec::new();
+            // Editing a 3D equation curve moves its record to the end of the list.
+            let by_curve = matches!(path.last, Some((_, Step::Key("equations"))));
             for (at, element) in raw.iter().enumerate() {
-                let anchor = anchor_of(element).unwrap_or(Anchor::Index { at, of: raw.len() });
+                let curve = || by_curve.then(|| curve_of(element)).flatten().map(|curve| Anchor::Curve(curve.to_string()));
+                let anchor = anchor_of(element).or_else(curve).unwrap_or(Anchor::Index { at, of: raw.len() });
                 let Some(partner) = walk.lists.find(&mut partners, known, &anchor).and_then(|place| known.get(place)) else { continue };
                 let step = match (element.get("name").and_then(Value::as_str), &anchor) {
                     (Some(name), _) => Step::Name(name),
@@ -451,18 +456,28 @@ fn anchor_of(element: &Value) -> Option<Anchor> {
     element.get("name").and_then(Value::as_str).map(|name| Anchor::Name(name.to_string()))
 }
 
-/// Where in a list the first element with each id, and the first with each name, is. [`Lists`]
+/// The curve an equation record places: in the record, or in its `degrees` wrapper. The record's
+/// own comes first: on a record without the wrapper, a `degrees` field is a newer build's.
+fn curve_of(element: &Value) -> Option<&str> {
+    element.get("curve").or_else(|| element.get("degrees")?.get("curve")).and_then(Value::as_str)
+}
+
+/// Where in a list the first element with each id, name and equation curve is. [`Lists`]
 /// makes it the first time an element looks in a long list by id or name, so the list isn't
 /// looked through from the start for each element that looks for its partner there.
 struct Partners {
     ids: HashMap<u64, usize>,
     names: HashMap<String, usize>,
+    curves: HashMap<String, usize>,
 }
 
 impl Partners {
     fn of(list: &[Value]) -> Partners {
-        let mut partners = Partners { ids: HashMap::new(), names: HashMap::new() };
+        let mut partners = Partners { ids: HashMap::new(), names: HashMap::new(), curves: HashMap::new() };
         for (at, element) in list.iter().enumerate() {
+            if let Some(curve) = curve_of(element) {
+                partners.curves.entry(curve.to_string()).or_insert(at);
+            }
             partners.add(at, element.get("id").and_then(Value::as_u64), element.get("name").and_then(Value::as_str));
         }
         partners
@@ -518,6 +533,8 @@ impl Lists {
             Anchor::Name(name) if list.len() <= SEARCHED_LEN => {
                 list.iter().position(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str()))
             }
+            Anchor::Curve(curve) if list.len() <= SEARCHED_LEN => list.iter().position(|x| curve_of(x) == Some(curve.as_str())),
+            Anchor::Curve(curve) => partners.get_or_insert_with(|| self.take(list)).curves.get(curve).copied(),
             Anchor::Id(id) => partners.get_or_insert_with(|| self.take(list)).ids.get(id).copied(),
             Anchor::Name(name) => partners.get_or_insert_with(|| self.take(list)).names.get(name).copied(),
         }

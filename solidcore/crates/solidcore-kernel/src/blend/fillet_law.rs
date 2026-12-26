@@ -20,9 +20,11 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 
 mod arc_length;
+mod hold_line;
 mod radii;
 
 pub use arc_length::ArcLengthMap;
+pub use hold_line::{HoldPoint, HoldRefusal, HOLD_END_SLACK, HOLD_SAMPLES};
 
 /// One edge's share of a radius law, in order from the chosen end of the chain.
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +140,9 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Not upstream: the law was read off its edge, each radius at the edge's own parameter
+    /// ([`FilletLaw::measured_along_its_edge`]).
+    pub measured: bool,
     /// Not upstream: where the round's trace stops past the edge ([`RunOn::Held`] by default).
     pub run_on: RunOn,
     /// Not upstream: the law stays on its edge's own parameter even where it has no corner
@@ -162,6 +167,7 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            measured: false,
             run_on: RunOn::Held,
             keeps_parameter: false,
             short_proof: false,

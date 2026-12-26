@@ -5466,8 +5466,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && let Some(rebuilt) = more::rebuilt_of_saved_body(doc, f)
     {
         // What it leaves follows from the feature after it too: the sheet of a body kept as it was
-        // saved stays. Designs saved while it went with the body rebuild once.
-        ("remove-keeps-the-sheet-of-a-saved-body", rebuilt).hash(&mut h);
+        // saved stays, marked with that feature's name. Designs saved while it went with the body,
+        // or stayed unmarked, rebuild once.
+        let base = doc.feature_index(f.id).and_then(|i| doc.features.get(i + 1)).map(|g| g.name.as_str());
+        ("remove-marks-the-sheet-of-a-saved-body", rebuilt, base).hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
         // Older cached member bodies do not have line provenance; rebuild them once.
@@ -11284,14 +11286,22 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, other);
             }
         }
-        // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
-        // the two are placed relative to that.
         FeatureKind::SurfaceFillet { a, b, trim, .. } | FeatureKind::SurfaceChamfer { a, b, trim, .. } => {
-            if *trim != crate::FilletTrim::None {
-                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
-            }
             reads.placed_body(st, &a.body);
             reads.placed_body(st, &b.body);
+            // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
+            // the two are placed relative to that. A hold line's curves are read from their
+            // sketches, where they and the surfaces are shown: moving both surfaces together moves
+            // them along the line. The placements of both are read from the feature's own frame,
+            // not the first's.
+            if *trim != crate::FilletTrim::None && !matches!(f.kind, FeatureKind::SurfaceFillet { hold: Some(_), .. }) {
+                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+            }
+            if let FeatureKind::SurfaceFillet { hold: Some(line), .. } = &f.kind {
+                for sketch in line.sketches() {
+                    read_mapped_sketch(&mut reads, sketch.0);
+                }
+            }
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
@@ -14282,6 +14292,7 @@ impl Model {
                         }
                     }
                     track_altered_sheets(&state, &mut next, f, &mut warning);
+                    settle_saved_sheet(&mut next, f);
                     note_join_apart(doc, &state, &next, f, &mut warning);
                     note_cut_cavity(doc, &state, &next, f, &mut warning);
                 }
@@ -15285,7 +15296,9 @@ impl Model {
         // copied"), apart from the notes worked out again below, and a sheet metal body it changed
         // keeps its name for the flat pattern's refusal ("can't include {name}").
         let quoted = self.results.iter().any(|r| without_retained_notes(r.warning.clone()).is_some_and(|w| w.contains(&old)));
-        let altered = self.results.iter().any(|r| r.state.surface_sheets.iter().any(|sk| sk.altered_by.as_deref() == Some(old.as_str())));
+        let altered = self.results.iter().any(|r| {
+            r.state.surface_sheets.iter().any(|sk| [&sk.altered_by, &sk.kept_as_saved].into_iter().any(|name| name.as_deref() == Some(old.as_str())))
+        });
         if quoted || altered {
             return false;
         }
@@ -16415,6 +16428,12 @@ fn absorb_sheet_cuts(
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(doc, before, after, f, weigh || !cuts, drawn.as_ref(), named.as_ref())? {
         let (mut sk, built) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
+            crate::sheet_surface_cuts::Absorbed::OnSavedBody => {
+                if let Some(sk) = after.surface_sheets.get_mut(i) {
+                    sk.altered_by = Some(f.name.clone());
+                }
+                continue;
+            }
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
             crate::sheet_surface_cuts::Absorbed::Refused(why)
@@ -16542,6 +16561,40 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
     }
 }
 
+/// Once the base feature `f` has brought back a sheet metal body as it was saved: where it is what
+/// this version builds from the sheet after all, it is no other body, and its flat pattern and
+/// later features read the sheet as they always did (see `SurfaceSheet::kept_as_saved`).
+fn settle_saved_sheet(after: &mut ModelState, f: &Feature) {
+    if !matches!(f.kind, FeatureKind::Import { .. }) {
+        return;
+    }
+    for i in 0..after.surface_sheets.len() {
+        let Some(sk) = after.surface_sheets.get(i).filter(|sk| sk.kept_as_saved.as_ref() == Some(&f.name)) else { continue };
+        let same = after.body(&sk.body).is_some_and(|saved| sk.clone().build().is_ok_and(|built| measures_alike(&saved.body, &built)));
+        let Some(sk) = after.surface_sheets.get_mut(i) else { continue };
+        if same {
+            sk.altered_by = None;
+            sk.kept_as_saved = None;
+        } else {
+            // What it says of its own body's faces is not the saved one's.
+            sk.parts.clear();
+        }
+    }
+}
+
+/// Whether two solids have as many faces, the same volume and area, and lie in the same place.
+fn measures_alike(a: &Body, b: &Body) -> bool {
+    let (Ok(x), Ok(y)) = (kernel::measure(a), kernel::measure(b)) else { return false };
+    let size = x.bbox.size().len();
+    let near = |p: Vec3, q: Vec3| p.dist(q) <= 1e-6 * size;
+    a.face_count() == b.face_count()
+        && (x.volume - y.volume).abs() <= 1e-7 * x.volume.abs()
+        && (x.area - y.area).abs() <= 1e-7 * x.area.abs()
+        && near(x.centroid, y.centroid)
+        && near(x.bbox.min, y.bbox.min)
+        && near(x.bbox.max, y.bbox.max)
+}
+
 /// Keeps each sheet metal body's flat pattern true to the body (see `SurfaceSheet::altered_by`,
 /// which [`absorb_sheet_cuts`] sets for a change the sheet can't hold). A feature that rebuilds
 /// the body from its sheet (a sheet metal feature, or one that changes the sheet) clears the
@@ -16567,12 +16620,28 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     for i in 0..after.surface_sheets.len() {
         let Some(sk) = after.surface_sheets.get(i) else { continue };
         let Some(old) = before.surface_sheets.iter().find(|s| s.body == sk.body) else { continue };
+        // A feature that left this sheet's body alone built another sheet (#41034).
+        if before.body(&sk.body).zip(after.body(&sk.body)).is_some_and(|(was, now)| was.body.same_shape(&now.body)) {
+            continue;
+        }
         if old.altered_by.is_some()
             && (f.kind.is_sheet() || old.sheet != sk.sheet)
             && sk.altered_by.is_some()
             && let Some(sk) = after.surface_sheets.get_mut(i)
             && let Some(lost) = sk.altered_by.take()
         {
+            if let Some(base) = sk.kept_as_saved.take() {
+                let since =
+                    if lost == base { String::new() } else { format!(", and what was changed since, {lost} last, is not kept (not supported yet)") };
+                append_warning(
+                    warning,
+                    format!(
+                        "`{}` was kept as it was saved: {} builds it from its sheet metal features again, so it is now as this version builds it{since}",
+                        sk.body, f.name
+                    ),
+                );
+                continue;
+            }
             append_warning(
                 warning,
                 format!("`{}` is rebuilt from its sheet metal features: what {lost} changed is not kept (not supported yet)", sk.body),
@@ -26730,6 +26799,18 @@ pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) ->
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
 /// nearest `start` (the start of the path, the loft's first section).
 pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
+    rail_polylines_within(doc, st, rails, consumer, start, 1e-2)
+}
+
+/// [`rail_polylines`], each planar curve within `chord` (mm) of the lines between its points.
+pub(crate) fn rail_polylines_within(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+    chord: f64,
+) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
     }
@@ -26752,7 +26833,11 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
             }
             match path_points(&curves, start)? {
                 Some(path) => Ok(kernel::point_path_points(&path)),
-                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
+                None => {
+                    let segs = path_segments_at(&curves, start, None)?;
+                    let from = segs.first().map(kernel::PathSeg::start);
+                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect())
+                }
             }
         })
         .collect()
@@ -27371,7 +27456,7 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
         });
     }
     for contour in &path.contours {
-        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new() })? {
+        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new() })? {
             found.paths.push(region.outer.segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect());
             found.regions.push((ss.plane, region));
         }
@@ -31665,7 +31750,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             whole.push((k, Vec::new()));
             continue;
         }
-        if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, n, from) {
+        if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, f.kind.face_body(), &f.face_names, n, from) {
             whole.push((k, pieces));
             continue;
         }
@@ -38033,12 +38118,13 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
     if let Some(name) = name {
         let Some(hit) = crate::naming::locate_face(st, name, at).or_else(|| crate::name_lookup::locate_mesh_facet(st, name, at)) else {
             // A name worked out from geometry when the design was saved (an Align that kept no
-            // history guessed the names of the faces it moved, #20308) finds nothing once the same
-            // face has its exact name (#22919). When the saved point still lies on a flat face
+            // history guessed the names of the faces it moved, #20308; 0.30.1 named a whole joined
+            // body after its last extrude, #15891) finds nothing once the same face has its exact
+            // name (#22919). When the saved point still lies on a flat face
             // that is exactly the picked plane (same normal, no farther along it than rounding),
             // the plane the sketch sits on is unchanged, and so is the sketch. A face that moved,
             // turned or is gone from under the point still fails, asking for it to be picked again.
-            let same_plane = crate::name_lookup::refound_at_saved_point(name, &st.bodies)
+            let same_plane = crate::name_lookup::refound_at_saved_point(name, at, &st.bodies)
                 && at.is_finite()
                 && st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
                     let rounding = (b.body.size() * 1e-6).max(1e-6);
@@ -43051,6 +43137,19 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
         crate::naming::face_names_at(st, std::slice::from_ref(&p))
     };
     names.into_iter().next().unwrap_or_default()
+}
+
+/// Whether an Offset Face with the picks `kind` has on `st`, named `names` ([`face_point_names`]),
+/// means one piece by a split face's own name (`Feature::piece_face_names`).
+pub fn offset_face_names_one_piece(st: &ModelState, kind: &FeatureKind, names: &[String]) -> bool {
+    if !matches!(kind, FeatureKind::OffsetFace { .. }) {
+        return false;
+    }
+    let own: Vec<_> = kind.face_body().map(|n| st.bodies.iter().filter(|b| b.name == n).cloned().collect()).unwrap_or_default();
+    if own.is_empty() {
+        return crate::name_lookup::names_one_piece(st, names);
+    }
+    crate::name_lookup::names_one_piece(&ModelState { bodies: own, ..ModelState::default() }, names)
 }
 
 /// The walls of each sheet of a Midsurface that `kind`'s face points pick ([`Feature::sheet_walls`]),

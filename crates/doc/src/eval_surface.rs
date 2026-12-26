@@ -365,7 +365,56 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { continuity, a, b, radius, trim, extend, section, picks_on_bodies } => {
+        FeatureKind::SurfaceFillet { a, b, trim, extend, hold: Some(line), section, continuity, picks_on_bodies, .. } => {
+            if *section != crate::SurfaceFilletType::Constant || continuity.is_some() {
+                return Err(DocError::Invalid(
+                    "Surface Fillet: a round along a hold line is circular: leave its type constant and its continuity G1".into(),
+                ));
+            }
+            // The surface the two are sewn onto, `a` or, where `a` is a solid, `b` (`round_seam`):
+            // `a`'s face is sewn first or second, and the round is made in that body's own frame.
+            let solid = st.bodies.iter().any(|m| m.name == a.body.0 && !m.body.is_surface());
+            let body = |x: &FaceAt| st.body(&x.body).cloned().ok_or_else(|| DocError::Unknown(format!("body `{}`", x.body)));
+            let body_a = body(a)?;
+            let onto = if solid { body(b)? } else { body_a.clone() };
+            // `a`'s point where the round is made, and from the feature's frame, where the line is.
+            let into_onto = into_body_frame(doc, f.component, &onto)?;
+            let at = if *picks_on_bodies && solid {
+                shown_from(doc, &onto, &body_a, false)?.map_or(a.point.0, |m| crate::apply_point(&m, a.point.0))
+            } else {
+                a.point.0
+            };
+            let near = match &into_onto {
+                Some(m) => crate::apply_point(
+                    &crate::mat_inverse(m).ok_or_else(|| DocError::Invalid(format!("body `{}`'s frame cannot be inverted", onto.name)))?,
+                    at,
+                ),
+                None => at,
+            };
+            // The hold line as the points the round meets `a` along, from the feature's frame.
+            let mut line = super::rail_polylines_within(doc, st, std::slice::from_ref(line), f.component, near, HOLD_LINE_CHORD)?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if line.len() < 2 {
+                return Err(DocError::Invalid("Surface Fillet: the hold line needs its curves".into()));
+            }
+            if let Some(m) = &into_onto {
+                for p in &mut line {
+                    *p = crate::apply_point(m, *p);
+                }
+            }
+            let first = usize::from(solid);
+            let round = |body: &kernel::Body, seams: &[Vec<Vec3>], _whole: bool| match seams {
+                [seam] => Ok(kernel::fillet_hold_line(body, seam, &line, first, at)?),
+                _ => Err(DocError::Invalid(format!(
+                    "Surface Fillet: a hold line rounds one seam, and these surfaces meet along {}: trim them so they meet along one",
+                    seams.len()
+                ))),
+            };
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round)
+        }
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None, section, continuity, picks_on_bodies } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
@@ -3020,6 +3069,23 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
 /// else each where it is modelled.
 fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, shown_pick: bool, build: impl FnOnce(&ModelState) -> Result<T>) -> Result<T> {
     if shown_pick { build(&*crate::eval::state_in_frame(doc, st, f.component)?) } else { build(st) }
+}
+
+/// How near the points a hold line is read at keep to its curves, in mm: its law is then held to
+/// them within 0.001 mm ([`kernel::fillet_hold_line`]).
+const HOLD_LINE_CHORD: f64 = 1e-4;
+
+/// The map from component `comp`'s frame to the one `body` is kept in, where it is shown (its
+/// component's placement and its own offset taken out); `None` where they are one frame.
+fn into_body_frame(doc: &Document, comp: u64, body: &ModelBody) -> Result<Option<crate::Mat>> {
+    if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
+        return Ok(None);
+    }
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    let placed = crate::eval::body_frame_in(doc, comp, &frame, &inv, &[], body);
+    let m = crate::mat_inverse(&placed).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", body.name)))?;
+    Ok((!crate::is_identity(&m)).then_some(m))
 }
 
 /// How `body` is placed to be shown from the frame `first` is kept in: its component's placement

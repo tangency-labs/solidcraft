@@ -1200,6 +1200,11 @@ pub(crate) struct Known {
     /// Bad-gap repairs tried on this record that kept nothing: the gap (its bits), the check it
     /// decided on ([`decided_on`]), and what the repair refused, or the error it gave.
     pub(crate) gaps: Vec<(u64, Option<CheckFailure>, Result<Vec<String>>)>,
+    /// Lids that could not close the holes in this body's faces for a round over them
+    /// ([`solidcore_ops::CarryOnOps::closing`]): the lids, and the failure. A refused
+    /// fillet is run up to four times, and each would take the seconds the lids' boolean takes to
+    /// give up.
+    pub(crate) unclosed: Vec<(Vec<solidcore_ops::Lids>, KernelError)>,
 }
 
 /// Heals tried on a record that kept nothing ([`Known::tried`]): each `None` when not tried,
