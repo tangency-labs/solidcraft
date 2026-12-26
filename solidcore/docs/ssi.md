@@ -450,6 +450,9 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   It inverts the point on each surface separately, within the trace's domains, and tests the span as usual
   (`step_on_tangent_rim_arch`, `p3.rs`). This keeps a shallow crossing from
   turning onto the rim and overlapping the rim edge.
+  Where the two domains leave no room for the arch (it lies on the cylinder's inner half and the
+  torus's outer half), the rim is the whole intersection and nothing is marched
+  (`surface/tube_rim.rs`).
 - **At a torus-cylinder tacnode.** When a perpendicular-axis cylinder of radius `r_c ≠ r_t`
   meets a ring torus's flat top or bottom circle at a single internal tangency `P*` (axes `R`
   apart, extreme generator tangent to the flat circle with both bodies on the same side of the
@@ -617,6 +620,7 @@ These are the pairs solved in closed form; every other pair is traced.
 | plane/surface of revolution | plane through the axis; square to it | the generator rotated in; circles | `surface/surf_of_revolution/p1.rs` |
 | revolution/revolution | same axis, planar generators | circles at the generators' intersections | `surf_of_revolution/p3.rs` |
 | torus/sphere, cone, cylinder or revolution | same axis, planar generators | circles at the generators' intersections, in either order | `surface/surface/p2.rs`, `torus_special_cases_into` |
+| torus/cylinder | the cylinder of the torus's tube (one radius, its axis tangent to the centre circle), no crossing arch in both domains | the tangent circle they share, in either order | `surface/tube_rim.rs`, `rim_contact` |
 | plane/extrusion, extrusion/extrusion or cylinder | extrusion parallel to the plane or to the other | lines along the extrusion | `surface/surf_of_extrusion/p2.rs` |
 | plane/torus | square to the axis; through it | circles; meridian circles | `surface/torus.rs` (plane side: `surface/plane/p2.rs`, WR-721) |
 

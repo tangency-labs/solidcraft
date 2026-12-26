@@ -6524,7 +6524,9 @@ pub fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
 ///
 /// Not upstream: a cylinder takes the cone's case (an `SmCylinder` is not `SmCone_TYPE`
 /// there and goes to the general intersection), so a torus and a cylinder about one axis
-/// meet in their exact circles.
+/// meet in their exact circles; and a cylinder of the tube's radius whose axis is tangent to
+/// the torus's centre circle takes the circle they touch along
+/// ([`crate::surface::tube_rim::rim_contact`]).
 #[allow(clippy::too_many_arguments)]
 fn torus_special_cases_into(
     t: &Torus,
@@ -6569,7 +6571,28 @@ fn torus_special_cases_into(
             out,
         )?,
         SurfaceKind::Sphere(o) => revolved(o.as_ref(), out)?,
-        SurfaceKind::Cone(o) => revolved(o.as_ref(), out)?,
+        SurfaceKind::Cone(o) => {
+            if !revolved(o.as_ref(), out)? {
+                return Ok(false);
+            }
+            // (not upstream) the cylinder of the torus's own tube, touching it along a circle
+            let tol = approx_tol_3d.unwrap_or(k.tolerances.zone_tol_3d);
+            let contact = crate::surface::tube_rim::rim_contact(
+                k,
+                t,
+                uv_domain,
+                o.as_ref(),
+                other_uv_domain,
+                tol,
+            );
+            match native_failure(contact)?.flatten() {
+                Some(rim) => {
+                    *out = rim;
+                    false
+                }
+                None => true,
+            }
+        }
         // (IntersectWithSurfOfRevolution checks the generator itself)
         SurfaceKind::SurfOfRevolution(o) => intersect_revolved_into(
             t,

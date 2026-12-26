@@ -141,6 +141,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::face_context::FaceQueries;
 use crate::surface::surface_cache::p1::{read_caches, CacheReader, SurfaceCacheState};
 use crate::surface::surface_cache::{SolveModes, SurfaceCache};
+use crate::surface::tube_rim::TubeRim;
 use crate::topology::ObjectHandle;
 use std::sync::Arc;
 
@@ -2757,45 +2758,19 @@ impl SurfaceIntersector<'_> {
         }
         let surfaces = [SrfIndex::First, SrfIndex::Second];
         let [a, b] = surfaces.map(|s| AnalyticSupport::of(self.surface(s)));
-        let (cyl, torus) = if matches!(a, Some(Torus { .. })) {
-            (b, a)
-        } else {
-            (a, b)
-        };
-        let (
-            Some(Cylinder {
-                placement: c,
-                radius: r,
-            }),
-            Some(Torus {
-                placement: t,
-                major_radius: major,
-                minor_radius: minor,
-            }),
-        ) = (cyl, torus)
+        let Some(TubeRim {
+            origin,
+            radial,
+            around,
+            axial,
+            major,
+            radius: r,
+            rounding,
+            ..
+        }) = TubeRim::of(a, b, self.this_approx_tol_3d)
         else {
             return Ok(None);
         };
-        let (axial, around) = (c.z_axis(), t.z_axis());
-        let centres = t.origin() - c.origin();
-        let from_torus = axial * centres.dot(axial) - centres;
-        let separation = from_torus.length();
-        let rounding = gamma(64) * (1.0 + major + r + c.origin().length() + t.origin().length());
-        if !(major > rounding
-            && r > rounding
-            && rounding < self.this_approx_tol_3d
-            && separation > rounding
-            && axes_are_orthonormal(c.x_axis(), c.y_axis())
-            && axes_are_orthonormal(t.x_axis(), t.y_axis())
-            && axial.dot(around).abs() <= gamma(32)
-            && from_torus.dot(around).abs() <= rounding
-            && (separation - major).abs() <= rounding
-            && (r - minor).abs() <= rounding)
-        {
-            return Ok(None);
-        }
-        let origin = t.origin() + from_torus;
-        let radial = from_torus / separation;
         let old = prev.crv_pos() - origin;
         let (old_x, old_y, old_z) = (old.dot(radial), old.dot(around), old.dot(axial));
         let d = prev.crv_deriv();

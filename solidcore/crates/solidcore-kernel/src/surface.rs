@@ -53,6 +53,7 @@ pub mod surface_cache;
 pub mod surface_point_solve;
 pub mod torus;
 pub mod trim_srf_cache;
+pub(crate) mod tube_rim;
 pub mod twist_volume;
 pub mod unbend_volume;
 pub mod volume;

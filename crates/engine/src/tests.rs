@@ -2925,6 +2925,7 @@ mod torus_round_used_saved;
 mod torus_seam_touched_saved;
 mod transform_face_through_saved;
 mod tspline_sheets_saved;
+mod tube_rims_joined_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
 mod varying_round_curved_side_saved;
