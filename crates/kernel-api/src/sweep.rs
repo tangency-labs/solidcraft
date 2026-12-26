@@ -223,7 +223,7 @@ pub enum SolidMotion {
         by: Vec3,
     },
     /// A turn by `angle` radians, right-handed about the line through `point` along `axis`,
-    /// short of a whole turn.
+    /// up to a whole turn.
     Turn {
         /// A point on the axis.
         point: Vec3,

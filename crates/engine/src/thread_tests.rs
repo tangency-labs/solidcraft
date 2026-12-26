@@ -4646,6 +4646,54 @@ fn grouped_thread_redefinition_checks_owners_before_later_body_removals() {
     }
 }
 
+/// #29622: a Thread is redefined by its body and face with the history marker anywhere before it, also
+/// before its body, and in a part that was moved. It keeps its face and builds once the marker is past it.
+#[test]
+fn a_thread_is_redefined_with_the_marker_before_its_body() {
+    for placed in [false, true] {
+        for marker in [0, 1] {
+            for named in [true, false] {
+                let case = format!("placed {placed}, marker {marker}, body named {named}");
+                let mut s = Session::default();
+                let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+                run(&mut s, "solid.cylinder", json!({"radius":4,"height":20,"body_name":"Shaft"}));
+                run(&mut s, "component.activate", json!({"component":0}));
+                if placed {
+                    run(&mut s, "occurrence.move", json!({"occurrence":part["occurrence"],"translate":[10,20,0],"capture":true}));
+                }
+                assert_eq!(crate::frames::placed(&s), placed);
+                let point = if placed { json!([14, 20, 2]) } else { json!([4, 0, 2]) };
+                let id = run(&mut s, "solid.thread", json!({"face":point,"designation":"M8"}))["feature"].as_u64().unwrap();
+                run(&mut s, "timeline.roll_to", json!({"position":marker}));
+                assert_eq!(s.model.state().bodies.len(), marker, "{case}");
+
+                let with = |body: &str| {
+                    let mut params = if named { json!({"faces":[{"body":body,"point":point}]}) } else { json!({"face":point}) };
+                    params["designation"] = json!("M8x1");
+                    json!({"feature":id,"command":"solid.thread","params":params})
+                };
+                let reply = run(&mut s, "timeline.redefine", with("Shaft"));
+                assert!(reply["note"].as_str().is_some_and(|note| note.contains("is after the history marker")), "{case}: {reply}");
+                assert_eq!(s.doc.marker, Some(marker), "{case}");
+                if named {
+                    // A body the thread's own place in the history does not have is still refused.
+                    let before = s.doc.to_json();
+                    let error = s.execute("timeline.redefine", &with("Nope")).unwrap_err().to_string();
+                    assert!(error.contains("`Nope` is missing or ambiguous"), "{case}: {error}");
+                    assert_eq!(s.doc.to_json(), before, "{case}");
+                }
+
+                let end = s.doc.features.len();
+                run(&mut s, "timeline.roll_to", json!({"position": end}));
+                let solidcraft_doc::FeatureKind::Thread { face, designation, .. } = &s.doc.feature(id).unwrap().kind else { panic!("Thread") };
+                assert!(face.0.dist(Vec3::new(4.0, 0.0, 2.0)) < 1e-8, "{case}: {face:?}");
+                assert_eq!(designation.as_deref(), Some("M8x1"), "{case}");
+                assert_eq!(s.model.state().threads.len(), 1, "{case}");
+            }
+        }
+    }
+}
+
 /// Explicit identities distinguish coincident bodies and follow a body rename and a copied reference.
 #[test]
 fn grouped_thread_keeps_ordered_body_identities_on_coincident_shafts() {
@@ -6475,6 +6523,19 @@ fn scale_threads_identity_scale_and_unthreaded_body_keep_records_without_warning
     assert_no_scale_warning(&r_local, &far_keep, id_local);
     assert_eq!(far_keep.model.state().threads.len(), 1);
 
+    // Turned a quarter turn about Z, the first factor acts along Y, and the thread is judged by
+    // that direction: 10000 mm out along Y its axis shifts by 5e-9 mm and it is dropped, the same
+    // distance out along X it does not move and is kept.
+    for (base, face, kept) in [([0.0, 1e4, 0.0], [4.0, 10_000.0, 5.0], false), ([1e4, 0.0, 0.0], [10_004.0, 0.0, 5.0], true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": 4, "height": 20, "body_name": "Pin"}));
+        run(&mut s, "solid.thread", json!({"face": face, "designation": "M8"}));
+        run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [0, 0, 0], "factors": ["1 + 5e-13", "1", "1"], "name": "Stretch"}));
+        let quarter = json!([[0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]);
+        run(&mut s, "timeline.edit", json!({"feature": "Stretch", "set": {"turn": quarter}}));
+        assert_eq!(s.model.state().threads.len(), usize::from(kept), "pin at {base:?}");
+    }
+
     // Scaling an unthreaded body emits no warning.
     let mut plain = Session::default();
     run(&mut plain, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
@@ -7175,7 +7236,7 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
                 continue;
             }
             let error = result.expect_err(&what).to_string();
-            assert!(error.contains("the hole leaves no wall to thread: no Ø4.2 mm cylindrical wall is left around it"), "{what}: {error}");
+            assert!(error.contains("the hole leaves no wall to thread: no ⌀4.2 mm cylindrical wall is left around it"), "{what}: {error}");
             let block = s.model.state().body("Body1").map(|b| b.body.validity().is_empty());
             assert_eq!(block, Some(true), "{what}: the block is kept");
             let cube = side * side * side;
@@ -7381,7 +7442,7 @@ fn a_blind_tapped_hole_over_a_narrow_post_reports_no_wall() {
         )
         .unwrap_err()
         .to_string();
-    assert!(error.contains("the hole leaves no wall to thread: no Ø6.8 mm cylindrical wall is left around it"), "{error}");
+    assert!(error.contains("the hole leaves no wall to thread: no ⌀6.8 mm cylindrical wall is left around it"), "{error}");
     assert!(!error.contains("use Hole with a thread"), "{error}");
     assert_eq!(s.doc.to_json(), before);
     assert!(s.model.state().threads.is_empty());
@@ -7749,4 +7810,49 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
     let reply = run(&mut s, "solid.thread", json!({"face":[10,0,5],"from":[10,0,0],"designation":"M20","length":5}));
     assert_eq!(reply["thread"]["designation"], "M20");
     assert_eq!(s.model.state().threads.len(), 1);
+}
+
+/// The exact volume and the face count of every body, each closed.
+fn exact_size(s: &mut Session) -> (f64, u64) {
+    let measured = run(s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert!(bodies.iter().all(|b| b["closed"] == json!(true)), "{measured}");
+    (bodies.iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum(), bodies.iter().map(|b| b["faces"].as_u64().unwrap()).sum())
+}
+
+/// A block with `cuts` made in it in their order.
+fn block_cut(size: [f64; 3], cuts: &[&Value]) -> (f64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": [0, 0, 0], "body_name": "A"}));
+    for cut in cuts {
+        let made = run(&mut s, "solid.hole", (*cut).clone());
+        assert!(made["warning"].is_null(), "{made}");
+    }
+    exact_size(&mut s)
+}
+
+/// #40892: a modelled thread that breaks into a counterbore or a countersink made before it has
+/// all its turns, from the top face down, as when the thread is made first.
+///
+/// The counterbore's part by calculation: the block with the thread alone, 14304.4460 mm³, and with
+/// the counterbored hole alone, 14154.9558 mm³, less the block's 14400 mm³, and the volume both
+/// cuts take away, 15.640 mm³ (integrated over the thread alone in the block), is 14075.042 mm³,
+/// within 0.02 mm³. Without the turns above the counterbore's floor it is 3.78 mm³ more.
+#[test]
+fn a_modelled_thread_that_breaks_into_a_counterbore_or_countersink_keeps_every_turn() {
+    let counterbore = json!({"position": [51.3, 22.8, 8], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 2});
+    let thread = json!({"position": [48.9, 19, 8], "direction": [0, 0, -1], "thread": "M5x0.8", "modeled": true, "depth": 6});
+    let block = [60.0, 30.0, 8.0];
+    let (volume, faces) = block_cut(block, &[&counterbore, &thread]);
+    assert!((volume - 14075.042).abs() < 0.02, "{volume}");
+    assert_eq!(faces, 42);
+
+    let countersink = json!({"position": [40, 25, 16], "diameter": 5, "type": "countersink", "cs_diameter": 9});
+    let thread =
+        json!({"position": [37.81855717713672, 20.924041681938064, 16], "direction": [0, 0, -1], "thread": "M6x1", "modeled": true, "depth": 5});
+    let block = [80.0, 50.0, 16.0];
+    let (volume, faces) = block_cut(block, &[&countersink, &thread]);
+    let (other_order, _) = block_cut(block, &[&thread, &countersink]);
+    assert!((volume - other_order).abs() < 2e-3, "{volume} with the countersink first, {other_order} with the thread first");
+    assert_eq!(faces, 30);
 }

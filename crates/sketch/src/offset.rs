@@ -1,5 +1,5 @@
 //! Associative offsets keep their output entity ids while their source curves move.
-use crate::{ConstraintKind, CurveKind, Shape, Sketch, SketchError, intersections};
+use crate::{ConstraintKind, CurveKind, Shape, Sketch, SketchError, intersections, touches_by_corner};
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,17 @@ impl OffsetChain {
     pub fn owns_output(&self, output: &str) -> bool {
         self.outputs.iter().any(|id| id == output) || self.topology.as_ref().is_some_and(|t| t.roles.iter().any(|r| r.output == output))
     }
+}
+
+/// An end of an offset's line or arc that nothing but the offset keeps from sliding along it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OffsetEnd {
+    /// The source curve.
+    pub source: usize,
+    /// The source's end that the offset's end is straight across from.
+    pub from: usize,
+    /// The offset's end.
+    pub end: usize,
 }
 
 /// How a piece of a driven offset meets the piece before it.
@@ -278,6 +289,42 @@ impl Sketch {
             }
         }
         Some(DrivenOffset { pieces, free_ends: offset.has_free_ends(), held: None })
+    }
+
+    /// The ends of offset `index` that its distance alone leaves free to slide along their curves:
+    /// an open chain's two ends, and the ends where two sources meet tangent. An end at a corner
+    /// is where two offsets cross. The two ends of an offset with free ends slide on purpose and
+    /// are left out.
+    pub fn offset_sliding_ends(&self, index: usize) -> Vec<OffsetEnd> {
+        let mut ends = Vec::new();
+        // The sources of a convex offset all meet tangent: only next to a used-up round do its
+        // curves cross.
+        if let Some((offset, topology)) = self.offsets.get(index).and_then(|o| Some((o, o.topology.as_ref()?))) {
+            let mut before = topology.roles.last();
+            for ((id, forward), role) in offset.sources.iter().zip(&topology.roles) {
+                let smooth = !role.retired && before.is_some_and(|b| !b.retired);
+                before = Some(role);
+                if smooth
+                    && let Some(source) = self.curve_index(id)
+                    && let Some((a, b)) = self.curves.get(source).and_then(|c| c.kind.ends())
+                    && let Some(end) = self.point_index(&role.start)
+                {
+                    ends.push(OffsetEnd { source, from: if *forward { a } else { b }, end });
+                }
+            }
+            return ends;
+        }
+        let Some(offset) = self.driven_offset(index) else { return ends };
+        let n = offset.pieces.len();
+        for (i, piece) in offset.pieces.iter().enumerate().filter(|(_, p)| p.along != Along::Circle) {
+            if piece.join != Join::Corner && (i != 0 || !offset.free_ends) {
+                ends.push(OffsetEnd { source: piece.source, from: piece.from, end: piece.start });
+            }
+            if piece.open_end && (i + 1 != n || !offset.free_ends) {
+                ends.push(OffsetEnd { source: piece.source, from: piece.to, end: piece.end });
+            }
+        }
+        ends
     }
 
     /// The signed distance of the association that owns an output (including retired roles).
@@ -977,6 +1024,10 @@ impl Sketch {
                 }
                 let guess = (x.2 + y.1) * 0.5;
                 let mut found = intersections(&x.0, &y.0);
+                if found.is_empty() {
+                    // Copies of an almost tangent pair touch, and rounding can hide the touch (#37972).
+                    found = touches_by_corner(&x.0, x.1, (x.2, y.1), &y.0, y.2, 1e-6);
+                }
                 found.sort_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
                 // Where the sources touch, as two tangent arcs do at a dog bone's notch (#10984),
                 // both crossings are as far from the corner and rounding chose one. The pieces
