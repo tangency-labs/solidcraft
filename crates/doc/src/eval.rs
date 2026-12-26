@@ -30715,8 +30715,19 @@ fn no_face_from_tools(mb: &ModelBody) -> bool {
 /// compared with every face of `old` as before. So the answer is
 /// the same for any hints; with good ones, a cut that splits many faces of a large body compares
 /// each split face once instead of with every face of the body (#35894).
+///
+/// The first new face found settles it, so the faces with no hint (a tool's, the likely new ones)
+/// are looked at first ([`unhinted_first`]).
 fn has_a_new_surface(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
-    a_plane_surely_new(old, new, hints) || new_surface_faces(old, new, hints).into_iter().any(|f| f)
+    a_plane_surely_new(old, new, hints) || unhinted_first(new.face_count(), hints).any(new_surface_test(old, new, hints))
+}
+
+/// The faces `0..count`, those `hints` names no face of the old body for before the others, each
+/// once. Of both, the last come first: a cut often appends its tool faces after thousands of
+/// surviving faces.
+fn unhinted_first(count: usize, hints: &[Option<usize>]) -> impl Iterator<Item = usize> + '_ {
+    let hinted = move |fi: usize| hints.get(fi).is_some_and(Option::is_some);
+    (0..count).rev().filter(move |&fi| !hinted(fi)).chain((0..count).rev().filter(move |&fi| hinted(fi)))
 }
 
 /// For each face of `mb` (in face order), a face of the body `mb` was before its feature that
@@ -30779,8 +30790,7 @@ fn a_plane_surely_new(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
         }
         _ => true,
     };
-    // A cut often appends its tool faces after thousands of surviving faces: the tail first.
-    (0..new.face_count()).rev().any(|fi| match kernel::face_surface(new, fi) {
+    unhinted_first(new.face_count(), hints).any(|fi| match kernel::face_surface(new, fi) {
         Some(plane @ S::Plane { .. }) => {
             let hinted = hints.get(fi).copied().flatten().and_then(|h| olds.get(h));
             hinted.is_none_or(|o| differs(o, &plane)) && olds.iter().all(|o| differs(o, &plane))
@@ -30789,46 +30799,50 @@ fn a_plane_surely_new(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
     })
 }
 
-/// For each face of `new`, whether it lies on a surface no face of `old` lies on, compared as
+/// For each face of `new`, whether it lies on a surface no face of `old` lies on
+/// ([`new_surface_test`]).
+fn new_surface_faces(old: &Body, new: &Body, hints: &[Option<usize>]) -> Vec<bool> {
+    (0..new.face_count()).map(new_surface_test(old, new, hints)).collect()
+}
+
+/// The test whether a face of `new` lies on a surface no face of `old` lies on, compared as
 /// [`has_a_new_surface`] compares them, inside the two bodies' box ([`kernel::same_surface`]).
 /// Each face of `new` is compared first with the face of `old` that `hints` names for it
-/// ([`has_a_new_surface`]).
-fn new_surface_faces(old: &Body, new: &Body, hints: &[Option<usize>]) -> Vec<bool> {
+/// ([`has_a_new_surface`]). Only the faces asked about are compared.
+fn new_surface_test<'a>(old: &'a Body, new: &'a Body, hints: &'a [Option<usize>]) -> impl Fn(usize) -> bool + 'a {
     use kernel::FaceSurface as S;
     let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(old).union(&bounds(new));
-    let same = |a: &S, b: &S| {
-        #[cfg(test)]
-        cost_tests::count(|c| c.surface_compares += 1);
-        kernel::same_surface(a, b, tol, &region)
-    };
     // A lemon (a turned barrel's side, #34092) counts as one with no analytic surface, as before
     // it was read as a torus.
     let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi).filter(|s| !s.is_lemon())).collect();
     // A face with no analytic surface is compared by the exact surfaces, the old body's asked
     // only then (a body another kernel holds gives both itself).
     let old_exacts: std::cell::OnceCell<Vec<kernel::FaceExact>> = std::cell::OnceCell::new();
-    (0..new.face_count())
-        .map(|fi| {
-            let hint = hints.get(fi).copied().flatten().filter(|&h| h < old.face_count());
-            match kernel::face_surface(new, fi).filter(|s| !s.is_lemon()) {
-                Some(surface) => {
-                    let on = |o: &Option<S>| o.as_ref().is_some_and(|o| same(o, &surface));
-                    !(hint.and_then(|h| olds.get(h)).is_some_and(on) || olds.iter().any(on))
-                }
-                None => new.face_exact(fi).is_some_and(|f| {
-                    // The hinted face's exact surface is one of `old_exacts`, so finding it there
-                    // first settles the face without asking the old body for all of them.
-                    !(hint.and_then(|h| old.face_exact(h)).is_some_and(|o| kernel::same_exact_surface(&o, &f, tol))
-                        || old_exacts
-                            .get_or_init(|| (0..old.face_count()).filter_map(|f| old.face_exact(f)).collect())
-                            .iter()
-                            .any(|o| kernel::same_exact_surface(o, &f, tol)))
-                }),
+    move |fi| {
+        let same = |a: &S, b: &S| {
+            #[cfg(test)]
+            cost_tests::count(|c| c.surface_compares += 1);
+            kernel::same_surface(a, b, tol, &region)
+        };
+        let hint = hints.get(fi).copied().flatten().filter(|&h| h < old.face_count());
+        match kernel::face_surface(new, fi).filter(|s| !s.is_lemon()) {
+            Some(surface) => {
+                let on = |o: &Option<S>| o.as_ref().is_some_and(|o| same(o, &surface));
+                !(hint.and_then(|h| olds.get(h)).is_some_and(on) || olds.iter().any(on))
             }
-        })
-        .collect()
+            None => new.face_exact(fi).is_some_and(|f| {
+                // The hinted face's exact surface is one of `old_exacts`, so finding it there
+                // first settles the face without asking the old body for all of them.
+                !(hint.and_then(|h| old.face_exact(h)).is_some_and(|o| kernel::same_exact_surface(&o, &f, tol))
+                    || old_exacts
+                        .get_or_init(|| (0..old.face_count()).filter_map(|f| old.face_exact(f)).collect())
+                        .iter()
+                        .any(|o| kernel::same_exact_surface(o, &f, tol)))
+            }),
+        }
+    }
 }
 
 /// Whether a cut left every body in `before` with the same material as before: identical body,
