@@ -69,7 +69,7 @@ fn faces_near(b: &crate::ModelBody, at: Vec3, reach: f64) -> crate::Result<Vec<(
     if nearest_in_one_pass(b, at).is_some_and(|(distance, _)| distance > reach) {
         return Ok(Vec::new());
     }
-    exact_face_distances(b, at, reach)
+    Ok(exact_face_distances(b, at, f64::INFINITY)?.into_iter().filter(|(_, distance)| *distance <= reach).collect())
 }
 
 /// The face of `b` nearest `at` and its distance, all faces measured in one pass, where a call for
