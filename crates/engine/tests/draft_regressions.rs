@@ -402,6 +402,84 @@ fn a_pocket_on_the_line_where_a_following_round_began_leaves_no_lug_or_dent() {
     }
 }
 
+/// bherbruck's two turned ribs of 12-26 (tangency-labs/solidcraft#34515, comment 8103044421),
+/// whose lugs the check after the move let through at 57574b71a7: a rib R 8.57 with a pocket
+/// 6.728 wide cut with its floor 0.00001 below the line where the round begins, drafted −3°, and
+/// a rib R 3.86 with a pad 1.056 wide joined with its lower edge 0.00001 above that line, drafted
+/// −2°. The move left each drafted wall stored as a surface that isn't a plane, though it lies on
+/// the drafted plane, so the wall's corners standing 0.22 and 0.053 mm off the new round were
+/// judged only as points that might lie on the round: 31,069.0131 against 31,067.9749 for the
+/// rib drafted first and cut after, 3,006.26552 against 3,006.25281 for the pad. Now each is the
+/// rib drafted first and cut or joined after, or the draft is refused.
+#[test]
+fn a_drafted_wall_not_stored_as_a_plane_still_ends_where_its_round_now_meets_it() {
+    let pocket = (
+        json!([
+            {"command": "sketch.create", "params": {"plane": {"origin": [-13.87, 3.21, -15.88], "x_dir": [-0.21132986816823587, 0.44189816808226895, 0.8718174670569125], "y_dir": [-0.6406256853834795, 0.6110386977650513, -0.4650058505659227]}, "name": "S"}},
+            {"command": "sketch.line", "params": {"points": [[-8.57, 31.94], [-8.57, 0], [8.57, 0], [8.57, 31.94]]}},
+            {"command": "sketch.arc.three_point", "params": {"start": [8.57, 31.94], "through": [0, 40.510000000000005], "end": [-8.57, 31.94]}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": "S", "distance": 42.85, "operation": "new", "body_name": "A"}}
+        ]),
+        json!([
+            {"command": "sketch.create", "params": {"plane": {"origin": [-19.303290910605345, 14.571201901395135, 6.53442707803322], "x_dir": [-0.7381994432718999, -0.6567782874601786, 0.15396058935302878], "y_dir": [-0.6406256853834795, 0.6110386977650513, -0.4650058505659227]}, "name": "F"}},
+            {"command": "sketch.line", "params": {"points": [[18.061, 31.939989999999998], [24.789, 31.939989999999998], [24.789, 38.667989999999996], [18.061, 38.667989999999996]], "closed": true}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": "F", "distance": 22.282, "operation": "cut", "targets": ["A"]}}
+        ]),
+        json!({
+            "faces": [[-23.08484613331432, 11.72632211774302, -12.60032191729384], [-19.462652192910756, 4.15218751681293, -27.54327330264932]],
+            "angle": "-3 deg",
+            "neutral": {"origin": [-13.87, 3.21, -15.88], "normal": [-0.6406256853834795, 0.6110386977650513, -0.4650058505659227]}
+        }),
+        31067.9749,
+        31069.0131,
+    );
+    let pad = (
+        json!([
+            {"command": "sketch.create", "params": {"plane": {"origin": [39.4, 9.92, 19.52], "x_dir": [-0.8749623049795743, 0.18927485273588002, -0.4456635446013523], "y_dir": [-0.47411016455494925, -0.5217516222263867, 0.7092212606583455]}, "name": "S"}},
+            {"command": "sketch.line", "params": {"points": [[-3.86, 15.73], [-3.86, 0], [3.86, 0], [3.86, 15.73]]}},
+            {"command": "sketch.arc.three_point", "params": {"start": [3.86, 15.73], "through": [0, 19.59], "end": [-3.86, 15.73]}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": "S", "distance": 19.3, "operation": "new", "body_name": "A"}}
+        ]),
+        json!([
+            {"command": "sketch.create", "params": {"plane": {"origin": [34.33396825416826, 11.015901397340745, 16.93960807675817], "x_dir": [-0.09828792769465373, 0.8318354854332344, 0.5462501335867532], "y_dir": [-0.47411016455494925, -0.5217516222263867, 0.7092212606583455]}, "name": "F"}},
+            {"command": "sketch.line", "params": {"points": [[9.122, 15.730009999999998], [10.178, 15.730009999999998], [10.178, 16.786009999999997], [9.122, 16.786009999999997]], "closed": true}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": "F", "distance": 4.632, "operation": "join", "targets": ["A"]}}
+        ]),
+        json!({
+            "faces": [[33.70944135606376, 8.830632021028634, 21.568258950014485], [40.464150350506074, 7.36943015790764, 25.008781514336924]],
+            "angle": "-2 deg",
+            "neutral": {"origin": [39.4, 9.92, 19.52], "normal": [-0.47411016455494925, -0.5217516222263867, 0.7092212606583455]}
+        }),
+        3006.25281,
+        3006.26552,
+    );
+    let steps = |s: &mut Session, list: &serde_json::Value| {
+        for step in list.as_array().into_iter().flatten() {
+            run(s, step["command"].as_str().unwrap_or_default(), step["params"].clone());
+        }
+    };
+    // (the rib, the pocket or pad, the draft, the rib drafted first and cut or joined after, the lug)
+    for (name, (rib, feature, draft, right, wrong)) in [("pocket", pocket), ("pad", pad)] {
+        let mut first = crate::session();
+        steps(&mut first, &rib);
+        run(&mut first, "solid.draft", draft.clone());
+        steps(&mut first, &feature);
+        let want = volume(&first);
+        assert!((want - right).abs() < 1e-3, "{name}: drafted first, then cut or joined: {want}");
+        let mut s = crate::session();
+        steps(&mut s, &rib);
+        steps(&mut s, &feature);
+        if s.execute("solid.draft", &draft).is_ok() {
+            let got = volume(&s);
+            assert!((got - want).abs() < 1e-3, "{name}: {got} against {want} ({wrong} has the wall run on past the round's new line)");
+        }
+    }
+}
+
 /// Two tapered extrudes saved by the SolidCraft 0.71.0 release CLI, each a wrong body it gave
 /// without a message (#38852):
 ///
