@@ -425,7 +425,6 @@ pub fn blend_over_holes<O: CarryOnOps>(
         .filter(|(_, r)| !r.ledge)
         .map(|&(c, _)| *c)
         .collect();
-    let faces = with_wider_lids(&faces).unwrap_or(faces);
     match over_holes(ops, body, &faces, size, &blend) {
         out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
         _ if whole.len() == faces.len() => Ok(OverHoles::No),
@@ -434,38 +433,6 @@ pub fn blend_over_holes<O: CarryOnOps>(
             _ => out,
         },
     }
-}
-
-/// How much wider all round the lid of a hole that leans a little and that something covers in part
-/// is made, as a share of its thickness. The hole's wall moves aside by up to 0.01 of the depth.
-const LID_WIDER: f64 = 0.04;
-
-/// `faces` with the lids of holes that lean a little and that something standing beside them covers in
-/// part ([`Raised::aside_feet`]) a little wider. Those lids are as wide as the mouth: the lid's side
-/// would lie almost on the hole's wall and its rim almost on the mouth's, which is not quite the arcs
-/// it is drawn as. What opens the blend again stays as it is. `None` where no face has such a hole.
-fn with_wider_lids<'a>(
-    faces: &[(&'a CarriedFace, Raised)],
-) -> Option<Vec<(&'a CarriedFace, Raised)>> {
-    if faces.iter().all(|(_, r)| r.aside_feet.is_empty()) {
-        return None;
-    }
-    let mut out = faces.to_vec();
-    for (_, raised) in out.iter_mut().filter(|(_, r)| !r.aside_feet.is_empty()) {
-        let [from, to] = raised.lid_depth;
-        let by = LID_WIDER * (to - from).abs();
-        let mut wider = Vec::new();
-        for lid in &raised.covered {
-            let made = crate::prism::offset_planar_regions(std::slice::from_ref(lid), by).ok()?;
-            let [one] = made.as_slice() else { return None };
-            for same in raised.lids.iter_mut().filter(|l| *l == lid) {
-                *same = one.clone();
-            }
-            wider.push(one.clone());
-        }
-        raised.covered = wider;
-    }
-    Some(out)
 }
 
 /// The steps of [`blend_over_holes`] on `faces`, each with what [`CarryOnOps::raised`] says of it.
