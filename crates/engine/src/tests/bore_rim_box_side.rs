@@ -86,48 +86,53 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
     }
 }
 
-/// Tubes a quarter of a millimetre high and less joined with a box whose side stops a hair inside their
-/// chamfered bore: 0.72.0 joined both right. The first one's joined wall lies further off the tube's than
+/// Tubes a quarter of a millimetre high and less, joined with and cut by a box whose side stops a hair
+/// inside their chamfered bore: 0.72.0 joined both right. The first one's joined wall lies further off the tube's than
 /// its own small tolerance, and the kernel reads most of the second one's upper chamfer as not there:
 /// neither proves the body wrong.
 #[test]
-fn a_box_joined_to_a_tiny_tube_a_hair_inside_its_bore_is_not_refused() {
-    joined_to_a_tiny_tube(
+fn a_box_a_hair_inside_the_bore_of_a_tiny_tube_combines() {
+    tiny_tube_and_box(
         [0.21601988115589227, 0.1316647713617975, 0.24811493722245348, 0.011988015631998616],
         [0.13163637030105366, -0.2592238573870707, -0.02481149372224535],
         [0.12758748708601705, 0.5184477147741414, 0.2977379246669442],
     );
-    joined_to_a_tiny_tube(
+    tiny_tube_and_box(
         [0.2846618885228835, 0.15777567562474568, 0.1364678557896244, 0.03881039166334037],
         [0.15774341112527096, -0.3415942662274602, -0.01364678557896244],
         [0.18385085510218924, 0.6831885324549204, 0.16376142694754928],
     );
 }
 
-/// Joins the tube (`outside` and `bore` radius, height, chamfer) with the box and holds the volume
-/// against the formula.
-fn joined_to_a_tiny_tube([outside, bore, height, chamfer]: [f64; 4], corner: [f64; 3], size: [f64; 3]) {
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": outside, "height": height, "axis": [0, 0, 1], "body_name": "Tube"}));
-    run(
-        &mut s,
-        "solid.cylinder",
-        json!({"base": [0, 0, -height], "radius": bore, "height": 3.0 * height, "axis": [0, 0, 1], "operation": "cut", "targets": ["Tube"]}),
-    );
-    run(&mut s, "solid.chamfer", json!({"edges": [[-bore, 0, 0], [-bore, 0, height]], "distance": chamfer}));
-    run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": "Box"}));
-    run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Box"], "operation": "join"}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-
+/// Joins the tube (`outside` and `bore` radius, height, chamfer) with the box as they are, then joins and
+/// cuts the two turned together, and holds each volume against the formula. (The kernel does not cut the
+/// first tube unturned, as in 0.72.0.)
+fn tiny_tube_and_box([outside, bore, height, chamfer]: [f64; 4], corner: [f64; 3], size: [f64; 3]) {
     let (near, far) = (corner[0], corner[0] + size[0]);
     let rim = PI * chamfer * (bore * bore + bore * chamfer + chamfer * chamfer / 3.0);
     let tube = PI * outside * outside * height - PI * bore * bore * (height - 2.0 * chamfer) - 2.0 * rim;
     // what the two share: the tube's outside past the box's side, less the bore's part there
     let bored = size[1] * size[0] * height - material([bore, height, chamfer], size[1], [near, far], [-height, 0.0]);
     let shared = 2.0 * (half_disc(outside, outside) - half_disc(near, outside)) * height - bored;
-    let expected = tube + size[0] * size[1] * size[2] - shared;
-    let got = volume(&mut s);
-    assert!(rel(got, expected) < 3e-6, "{got}, expected {expected}");
+    let joined = tube + size[0] * size[1] * size[2] - shared;
+    for (operation, turn, expected) in [("join", 0.0, joined), ("join", 16.8248, joined), ("cut", 16.8248, tube - shared)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": outside, "height": height, "axis": [0, 0, 1], "body_name": "Tube"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, -height], "radius": bore, "height": 3.0 * height, "axis": [0, 0, 1], "operation": "cut", "targets": ["Tube"]}),
+        );
+        run(&mut s, "solid.chamfer", json!({"edges": [[-bore, 0, 0], [-bore, 0, height]], "distance": chamfer}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": "Box"}));
+        if turn != 0.0 {
+            run(&mut s, "solid.move", json!({"bodies": ["Tube", "Box"], "axis": [1, 0, 0], "angle": turn}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Box"], "operation": operation}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{operation} at {turn}: {:?}", s.model.results);
+        let got = volume(&mut s);
+        assert!(rel(got, expected) < 3e-6, "{operation} at {turn}: {got}, expected {expected}");
+    }
 }
 
 /// An oval bar 0.000003 mm past the top of a grooved block, turned about its axis, intersected with it.
