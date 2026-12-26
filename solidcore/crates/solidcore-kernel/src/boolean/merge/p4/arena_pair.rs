@@ -382,6 +382,17 @@ impl ArenaPair<'_> {
         Ok(n.cross(m).length() > COINCIDENT_TANGENT_SINE)
     }
 
+    /// Whether the B-rep of `h` has no edge with a face on one side only: it is no open sheet.
+    fn has_no_open_edge(&self, h: H) -> crate::Result<bool> {
+        let b = self.brep_r(h)?;
+        for &e in b.edge_list() {
+            if ed::is_lamina(b, e)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn brep_m(&mut self, h: H) -> crate::Result<&mut Brep> {
         self.brep_mut(h)
             .ok_or_else(|| invalid("handle names an absent B-rep"))
@@ -1195,10 +1206,13 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                 // that face has its split point in the face. Only where the other operand's face
                 // crosses it there: a second floor that touches the bore along the same line
                 // parts nothing, and its vertex would be left in the bore's face.
+                // Not in an open sheet, as a body with a face taken out and those beside it run on
+                // to meet (Delete Face): their edges cross other faces that are cut away after.
                 let touches_itself = !slit_sibling
                     && topo.kind == K_FACE
                     && found.kind != K_FACE
                     && other_class == PointClassType::Face
+                    && self.has_no_open_edge(topo)?
                     && self.faces_cross_at(k, topo, other, point, tolerance)?;
                 if !slit_sibling && !touches_itself {
                     return Ok(None);
