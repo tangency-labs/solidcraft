@@ -32,7 +32,7 @@ mod common;
 use common::{edge_at, kernel_copy, volume};
 use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{make_box, make_cylinder, Body, BooleanOp, CheckLevel};
+use solidcore_ops::{make_box, make_cylinder, offset_faces, Body, BooleanOp, CheckLevel};
 
 /// The radius of the upright corner's round and of the leaning planes' edge, and the bore's.
 const CORNER: f64 = 15.0;
@@ -218,4 +218,69 @@ fn both_corners_round_together() {
     for r in [1.0, 2.0, 3.0, 4.0, 5.0] {
         assert_round(r, true);
     }
+}
+
+/// A 60 x 30 x 20 box with its top front edge rounded `r` and a bore of radius 3 through it from
+/// front to back, about (22, 9), with its seam `seam` round from +x towards +z.
+fn bored(r: f64, seam: f64) -> Body {
+    let b = make_box([0.0; 3], [60.0, 30.0, 20.0]).unwrap();
+    let e = edge_at(&b, [30.0, 0.0, 20.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    let bore = make_cylinder([0.0; 3], 3.0, 50.0).unwrap();
+    let (s, c) = det::sin_cos(seam.to_radians());
+    bore.transform(&[
+        [c, 0.0, s, 0.0],
+        [s, 0.0, -c, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [22.0, -10.0, 9.0, 1.0],
+    ])
+    .unwrap();
+    boolean(b, bore, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// What is left of [`bored`] with its top at `h`, inside the bore's height: the box less the
+/// round and the bore, and what the two share, which is the round's depth times the bore's width
+/// at each height the round spans.
+fn bored_volume(h: f64, r: f64) -> f64 {
+    let width = |z: f64| 2.0 * (9.0 - (z - 9.0) * (z - 9.0)).sqrt();
+    let up = h - 9.0;
+    let half = (9.0 - up * up).sqrt();
+    let bore = 4.5 * std::f64::consts::PI + up * half + 9.0 * det::atan2(up, half);
+    let shared = integral(h - r, h, 400, |z| {
+        let t = z - (h - r);
+        (r - (r * r - t * t).sqrt()) * width(z)
+    });
+    1800.0 * h - 30.0 * bore - 60.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4) + shared
+}
+
+/// The rounded top moved down into the bore, which opens it into a groove: the round goes back on
+/// either side. With the seam between the groove's lip and the round's rail (30 and 150 degrees
+/// here, one at each lip) the rail leaves the front face across the edge beyond its side edge, and
+/// comes back onto it over the same edge past the groove (SolidCraft #37597).
+#[test]
+fn a_rounded_top_moved_down_into_a_bore_keeps_its_round() {
+    let mut failed = Vec::new();
+    for seam in [0.0, 30.0, 90.0, 150.0, 270.0] {
+        for (h, r) in [(11.0, 1.0), (11.0, 1.5), (11.44, 1.0), (11.44, 3.0)] {
+            let b = bored(r, seam);
+            let order = b.to_record().unwrap().1;
+            let top = b
+                .face_at(&order, [40.0, 16.0, 20.0], 1e-3)
+                .unwrap()
+                .unwrap();
+            if let Err(e) = offset_faces(&b, &order, &[top], h - 20.0) {
+                failed.push(format!("seam {seam}, top {h}, r {r}: {e}"));
+                continue;
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            let (got, want) = (volume(&b), bored_volume(h, r));
+            if !report.is_valid() || (got - want).abs() > 1e-4 {
+                failed.push(format!(
+                    "seam {seam}, top {h}, r {r}: {got}, not {want} {}",
+                    report.text
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }

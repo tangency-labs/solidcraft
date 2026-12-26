@@ -42,3 +42,38 @@ fn a_join_of_a_tilted_pin_refused_by_0_69_0_builds_when_its_design_is_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Block", 31.0 * 29.0 * 10.0 + 2.0 * 9.0 * PI, 11)]);
 }
+
+/// #31189: `wedge-shallow-corner-join-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a plate 5
+/// thick below z = 0 and a wedge 7 high standing on it (Join wedge). One side of the wedge runs along
+/// the plate's slanted wall, 3.5e-6 lower, and the other leaves the corner the two share at 9 degrees.
+/// The parameter Lift moved the wedge there from 1 below, and 0.69.0 then refused the join and saved
+/// the two apart.
+///
+/// With `c = 4 cos 9` and `s = 4 sin 9` the wedge's section is the triangle `c s / 2`. The plate's is
+/// 15.5 x 14 above y = 0 less the triangle `3.5² / 2` under its other slant, and below it a strip `s`
+/// high, 12 - c long, with the triangle `c s / 2` beside it. The two bodies meet in z = 0 only, so
+/// joined they hold the sum. Walls 4 long and at most 12 high taken for one within 3.5e-6 are under
+/// 2e-4 mm³. The design opens as saved, the note says the plate came out differently, and Undo shows
+/// it joined.
+#[test]
+fn a_join_of_a_wedge_at_a_shared_corner_refused_by_0_69_0_builds_when_its_design_is_opened() {
+    let turn = 9.0_f64.to_radians();
+    let (c, s4) = (4.0 * turn.det_cos(), 4.0 * turn.det_sin());
+    let wedge = 7.0 * c * s4 / 2.0;
+    let plate = 5.0 * (15.5 * 14.0 - 3.5 * 3.5 / 2.0 + (12.0 - c) * s4 + c * s4 / 2.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/wedge-shallow-corner-join-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = [("Plate", plate, 8), ("Wedge", wedge, 5)];
+    holds(&mut s, "shown as saved", &saved);
+    assert!(refusal(&s, "Join wedge").is_some(), "0.69.0 refused it");
+    let said = s.settle_recheck(true).join(" ");
+    assert_eq!(refusal(&s, "Join wedge"), None, "it builds now");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(s.model.state().bodies.len(), 1, "one body");
+    let joined = volume(&mut s);
+    assert!((joined - plate - wedge).abs() < 2e-4, "rebuilt: {joined} against {}", plate + wedge);
+}
