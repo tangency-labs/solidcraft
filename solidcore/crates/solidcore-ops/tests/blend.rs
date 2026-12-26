@@ -44922,3 +44922,90 @@ fn a_bore_and_a_ball_groove_that_only_touch_are_rounded() {
 fn a_bore_and_a_ball_groove_touching_at_the_seam_are_rounded() {
     a_bore_and_a_ball_groove_touching_are_rounded(true);
 }
+
+/// The same rounds made by hand, in the order a user would try: a straight bore and the ball
+/// groove, their one edge rounded, the flare cut, and then the flare's chain rounded, the two
+/// ends of the first round last. A ball there stands still in the first round, a fitted face just
+/// as wide, and meets the flare at one point: a corner ball. The volume is the one
+/// [`a_bore_and_a_ball_groove_touching_are_rounded`] finds for the same body cut first and rounded
+/// in one call.
+#[test]
+fn a_flare_cut_through_a_round_between_a_bore_and_a_ball_groove_is_rounded() {
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let r = 0.3;
+    let expected = 2_424.254_257_3;
+    let c = 3.0 + (36.0_f64 - 2.25).sqrt();
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let turned = |sides: &[Curve], y: f64| {
+        revolve(sides, [0.0, y, 0.0], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+    };
+    let polygon = |p: &[[f64; 3]]| {
+        let sides: Vec<Curve> = (0..p.len())
+            .map(|i| line(p[i], p[(i + 1) % p.len()]))
+            .collect();
+        turned(&sides, 0.0)
+    };
+    let cut = |body: Body, tool: Body| boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let ring = polygon(&[
+        [3.0, 0.0, 0.0],
+        [3.0, 0.0, -8.0],
+        [11.0, 0.0, -8.0],
+        [11.0, 0.0, 0.0],
+    ]);
+    // the ball's seam in the plane through the axes
+    let groove = turned(
+        &[
+            Curve::Arc {
+                center: [0.0, -1.5, -c],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 0.0, 1.0],
+                radius: 6.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            line([0.0, -7.5, -c], [0.0, -7.5, -10.0]),
+            line([0.0, -7.5, -10.0], [0.0, -1.5, -10.0]),
+            line([0.0, -1.5, -10.0], [0.0, -1.5, 6.0 - c]),
+        ],
+        -1.5,
+    );
+    let body = cut(ring, groove);
+    // the ball meets the bore at 200 degrees where x^2 + (y + 1.5)^2 + (z + c)^2 = 36
+    let (s, k) = 200.0_f64.to_radians().sin_cos();
+    let on_ball = [3.0 * k, 3.0 * s, (24.75 - 9.0 * s).sqrt() - c];
+    let edge = nearest_edge(&body, on_ball);
+    let chain = tangent_chain(&body, None, &[edge], &[], HALF_DEGREE)
+        .unwrap()
+        .members;
+    blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled).unwrap();
+    let body = cut(
+        body,
+        polygon(&[[0.0; 3], [9.0, 0.0, -9.0], [0.0, 0.0, -9.0]]),
+    );
+
+    let edge = nearest_edge(&body, [0.0, 3.0, -3.0]);
+    let mut chain = tangent_chain(&body, None, &[edge], &[], HALF_DEGREE)
+        .unwrap()
+        .members;
+    // the first round's two ends last: of the chain, the edges nearest the touch
+    let (session, brep) = kernel_copy(&body);
+    let touch = Vec3::new(0.0, -3.0, -3.0);
+    let gap = |i: usize| {
+        edge_closest_point(&session, &brep, brep.edge_list()[i], touch)
+            .unwrap()
+            .closest
+            .distance
+    };
+    let least = chain.iter().map(|&i| gap(i)).fold(f64::MAX, f64::min);
+    chain.sort_by_key(|&i| gap(i) < least + 1e-3);
+    let ends = chain.iter().filter(|&&i| gap(i) < least + 1e-3).count();
+    assert_eq!((chain.len(), ends), (6, 2));
+
+    blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let v = volume(&body);
+    assert!((v - expected).abs() < 1e-6, "{v} against {expected}");
+}

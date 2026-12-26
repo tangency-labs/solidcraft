@@ -5541,10 +5541,16 @@ fn blend_routes(
         })? {
             return Ok(made);
         }
-        if let Some(made) = crate::attempts::run_opt("ops.blend.touching_curved_first", || {
+        // where the rounds on the cut body are refused, the later routes still run on `body`,
+        // which is untouched: this step's refusal does not show that none of them builds it
+        match crate::attempts::run_opt("ops.blend.touching_curved_first", || {
             touching_curved_first(body, asked, options)
-        })? {
-            return Ok(made);
+        }) {
+            Ok(Some(made)) => return Ok(made),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => {}
         }
         // (not upstream, #29160) a constant round whose edges run tangentially into the foot of
         // a taller wall, the contact line still under the wall past the edge that touches it,
