@@ -1741,6 +1741,15 @@ pub fn loft_sheet_planar_g1(_sections: &[(Plane, Vec<Seg2>); 2], _tangent_at: us
     refused("loft sheet planar g1")
 }
 
+/// The lofted sheet kept between two of its sections, each wall cut back exactly to the lines
+/// of its surface they lie along.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_relimited(_body: &Body, _sections: &[SpaceLoftSection], _keep: [usize; 2]) -> Result<Body> {
+    refused("loft sheet relimited")
+}
+
 /// `loft_sheet_shaped` whose ends meet the straight extrusion of their section square to its
 /// plane (#20545), as a solid loft's do (`LoftShape::continuity`): `continuity[e]` `g0` passes
 /// through that section, `g1` leaves it square to its plane, `g2` also with no bend across it,

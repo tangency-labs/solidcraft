@@ -167,6 +167,8 @@ const NO_KERNEL: &[&str] = &[
     "kept_edges",
     // whether a blend since the scope left a ride on an edge out: the same, no kernel call
     "left_a_ride",
+    // whether a chamfer since the scope cut past an edge it was to keep: a count too
+    "cut_past",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
     // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
@@ -247,6 +249,7 @@ const ANSWERING: &[&str] = &[
     "untrim_face",
     "extend_sheet",
     "extend_sheet_measured",
+    "extend_sheet_keeping_splits",
     "extend_distances_at_corners",
     "face_points",
     "trim_by_dropped_curves",
@@ -254,6 +257,7 @@ const ANSWERING: &[&str] = &[
     "stitch",
     "stitch_at_requested_tolerance",
     "stitch_uncovered",
+    "stitch_imported",
     "sheet_from_net",
     "offset_sheet",
     "offset_sheet_joined",
@@ -274,6 +278,7 @@ const ANSWERING: &[&str] = &[
     "check",
     "check_local",
     "face_flat_corners",
+    "has_trim_pole_at_middle",
     "check_owned",
     "check_stitched",
     "make_cylinder",
@@ -458,6 +463,7 @@ fn every_entry_point_answers() {
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
@@ -467,6 +473,7 @@ fn every_entry_point_answers() {
     says("stitch", sheet.stitch(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
+    says("stitch_imported", sheet.stitch_imported(0.1));
     says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
     says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
     says("offset_sheet", sheet.offset_sheet(1.0));
@@ -494,6 +501,7 @@ fn every_entry_point_answers() {
     says("check_stitched", a.check_stitched(CheckLevel::All));
     says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
     says("face_flat_corners", a.face_flat_corners(0));
+    says("has_trim_pole_at_middle", a.has_trim_pole_at_middle());
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));

@@ -212,7 +212,7 @@ mod imp {
     use std::collections::BTreeSet;
 
     use solidcore_record::Vec3;
-    use solidcraft_smlib::{Blend, Brep, ChamferSecond, CheckLevel, Error as SmError, Turn};
+    use solidcraft_smlib::{Blend, Brep, ChamferSecond, Error as SmError, Turn};
 
     use super::Kind;
     use crate::blend_variable::RadiusSpline;
@@ -1107,8 +1107,8 @@ mod imp {
             if step == crate::validation::Step::Check
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
-                // on a copy, as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
-                let input = [sb.try_clone().and_then(|c| c.check(CheckLevel::All))];
+                // as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
+                let input = [crate::validation::operand_check(crate::validation::Judged::Open(&sb), &detail)];
                 if !crate::validation::accepts_inherited(Some(&out), &detail, &input, &[body]) {
                     return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
                 }
