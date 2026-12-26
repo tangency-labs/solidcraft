@@ -1321,11 +1321,14 @@ fn compute_sync(app: &mut SolveApp, state: &mut State, given: serde_json::Value)
     }
 }
 /// How much of the Form's open rim the added copies of the preview on screen join: a gap too narrow
-/// to see leaves some of it open. None for a Form without a rim.
-fn joins(app: &SolveApp, state: &State) -> Option<String> {
-    let report = shown_report(state)?;
-    let rim = report["rim"].as_u64().filter(|&rim| rim > 0)?;
-    Some(tr!(app, "forms.symmetry.joins", joined = &report["joined"].to_string(), rim = &rim.to_string()))
+/// to see leaves some of it open. No line for a Form without a rim, nor when nothing was added.
+fn joins(app: &SolveApp, state: &State) -> Vec<(String, bool)> {
+    let count = |name| shown_report(state).and_then(|report| report[name].as_u64()).unwrap_or(0);
+    let (joined, rim) = (count("joined"), count("rim"));
+    if rim == 0 {
+        return Vec::new();
+    }
+    vec![(tr!(app, "forms.symmetry.joins", joined = &joined.to_string(), rim = &rim.to_string()), joined > 0)]
 }
 pub(super) fn tick(app: &mut SolveApp) {
     let Some(mut state) = app.forms_prototype.tool_panel.take() else { return };
@@ -2323,7 +2326,13 @@ mod tests {
             update_request(&mut state, Ok(given.clone()), 0.0);
             compute_sync(&mut app, &mut state, given);
             assert!(can_apply(&state), "{:?}", state.error);
-            assert_eq!(joins(&app, &state).as_deref(), Some(says));
+            assert_eq!(joins(&app, &state), [(says.to_owned(), true)]);
+            // That nothing joins is a warning; without a rim, or without added copies, there is no line.
+            let report = state.report.replace(json!({"joined":0,"rim":4}));
+            assert_eq!(joins(&app, &state), [("Joins 0 of 4 open rim edges.".to_owned(), false)]);
+            state.report = Some(json!({"joined":0,"rim":0}));
+            assert_eq!(joins(&app, &state), []);
+            state.report = report;
             assert!(app.run("form.prototype.tool.apply", json!({})).is_ok());
             let f = app.session.forms_prototype.as_ref().unwrap();
             assert_eq!((f.cage.points.len(), f.cage.faces.len()), (9, 4));

@@ -100,10 +100,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     let help = if inputs.keep == 2 { tr!(app, "forms.circular.help_all") } else { tr!(app, "forms.circular.help") };
     ui.add(egui::Label::new(help).wrap());
-    if inputs.keep == 2
-        && let Some(joins) = joins(app, state)
-    {
-        ui.add(egui::Label::new(joins).wrap());
-    }
+    show_lines(ui, joins(app, state));
     state.circular = Some(inputs);
 }

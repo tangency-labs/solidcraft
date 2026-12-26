@@ -569,16 +569,19 @@ it along its open rim; the surface runs smoothly across the seam unless the rim
 is creased. Rim points within 0.01 mm of the mirror plane or the axis go onto
 it, and points of two rims that near each other after the turn become one, half
 way between; scripts can give another `tolerance`. A part whose rim does not
-meet a copy stays apart, with separate copies in the same Form. A stretch of rim
-that is farther off than that stays open, even where the gap is too narrow to
-see. So the panel says how much joins, for example **Joins 2 of 4 open rim
-edges**, and a script's reply has `joined` and `rim`; edges that belong to a
-wanted opening count as open too. Creases and frozen points are copied, and
-moving a point moves its copies from then on. The tools refuse and leave the
-Form as it was when it lies on both sides of the plane, or when a copy would
-meet it anywhere but along whole edges of an open rim; the message names those
-points. So a closed half needs its faces on the plane deleted first. Copies that
-run through the Form without meeting any of its points are not searched for.
+meet a copy stays apart, with separate copies in the same Form. A Form without an
+open rim has nothing to join, so its copies are always separate parts and the
+panel says nothing. A stretch of rim that is farther off than that stays open,
+even where the gap is too narrow to see. So the panel says how much joins, for
+example **Joins 2 of 4 open rim edges**, and a script's reply has `joined` and
+`rim`; edges that belong to a wanted opening count as open too. Creases and
+frozen points are copied, and moving a point moves its copies from then on. The
+tools refuse and leave the Form as it was when it lies on both sides of the
+plane, or when a copy would meet it anywhere but along whole edges of an open
+rim, along an edge on the axis, or with a face that lands on a face; the message
+names those points. So a closed half needs its faces on the plane deleted first.
+Copies that run through the Form without meeting any of its points are not
+searched for.
 
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.

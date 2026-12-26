@@ -36,8 +36,8 @@ pub fn repeat(cage: &Cage, axis: CircularAxis, keep: CircularKeep, tolerance: f6
         fits(cage, axis.sectors())?;
     }
     let repeated = kernel::repeated(controls(cage), axis, keep, tolerance);
-    let advice = "check that the number of sectors fits the Form and that its two rims meet after one turn, open the Form there, or delete \
-                  faces that reach into the next sector";
+    let advice = "check that the number of sectors fits the Form and that its two rims meet after one turn, open the Form there, delete \
+                  faces that reach into the next sector, or move edges that lie on the axis off it";
     made(cage, SymmetryMap::Circular(axis), repeated.map_err(|why| refused(why, advice))?)
 }
 
@@ -54,7 +54,7 @@ fn controls(cage: &Cage) -> kernel::Cage<'_> {
     kernel::Cage { points: &cage.points, faces: &cage.faces }
 }
 
-/// `advice` says what helps when copies meet the Form off its rim.
+/// `advice` says what helps when copies meet the Form where they cannot be joined to it.
 fn refused(why: Unsymmetric, advice: &str) -> SubdivisionError {
     SubdivisionError(match why {
         Unsymmetric::PlaneMisses => "the mirror plane does not pass through the Form; keep the whole Form to add its mirror image".into(),
@@ -65,7 +65,7 @@ fn refused(why: Unsymmetric, advice: &str) -> SubdivisionError {
             named(&points)
         ),
         Unsymmetric::OffRim(points) => {
-            format!("the copies would meet the Form at {} other than along whole edges of its open rim; {advice}", named(&points))
+            format!("the copies would meet the Form at {}, where they cannot be joined to it; {advice}", named(&points))
         }
         Unsymmetric::NotMirrored => "the cage layout is not mirrored about this plane; both halves need the same faces, edges and points".into(),
         Unsymmetric::Across(pairs) => format!(

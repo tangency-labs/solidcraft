@@ -120,7 +120,8 @@ pub enum Unsymmetric {
     /// The cage lies on both sides of the plane, so its mirror image would run through it. These
     /// are the controls on the side with fewer, or the one the normal points away from.
     BothSides(Vec<usize>),
-    /// Added copies would meet the cage at these controls other than along edges of its open rim.
+    /// Added copies would meet the cage at these controls other than along edges of its open rim, or
+    /// along an edge on the axis, or a face would land on a face.
     OffRim(Vec<usize>),
     /// The search reached its work limit.
     TooMuchWork,

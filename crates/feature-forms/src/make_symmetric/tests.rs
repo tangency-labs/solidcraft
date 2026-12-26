@@ -215,20 +215,20 @@ fn a_part_that_cannot_be_completed_names_the_reason() {
     assert_eq!(
         all(&whole, 2.0),
         format!(
-            "subdivision: the copies would meet the Form at {} other than along whole edges of its open rim; bring the neighbouring rim \
+            "subdivision: the copies would meet the Form at {}, where they cannot be joined to it; bring the neighbouring rim \
              points onto the plane too, open the Form there, or delete faces that lie on the plane",
             named(&end)
         )
     );
-    // Turned half way round, the whole block lies on itself.
+    // Four fins would share the edge on the axis, a whole edge of the rim.
     let around = |cage: &Cage, sectors| error(repeat(cage, about_z(sectors), CircularKeep::All, 0.01));
-    let far = around(&whole, 2);
-    assert!(
-        far.ends_with(
-            "other than along whole edges of its open rim; check that the number of sectors fits the Form and that its two rims meet after one turn, \
-             open the Form there, or delete faces that reach into the next sector"
-        ),
-        "{far}"
+    let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+    let fin = Cage { points: corners.map(|[x, z]| Vec3::new(x, 0.0, z)).to_vec(), faces: vec![vec![0, 1, 2, 3]], ..Default::default() };
+    assert_eq!(
+        around(&fin, 4),
+        "subdivision: the copies would meet the Form at points 0 and 3, where they cannot be joined to it; check that the number of sectors fits \
+         the Form and that its two rims meet after one turn, open the Form there, delete faces that reach into the next sector, or move edges that \
+         lie on the axis off it"
     );
     // 64 sheets of 16 x 16 faces are 16384 faces.
     let mut large = Parameters { kind: "plane".into(), segments: [16; 3], ..Default::default() }.build().unwrap();

@@ -92,11 +92,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     crate::scenario::publish_handle("forms_mirror_keep", r.rect.center());
     let help = if inputs.keep == 3 { tr!(app, "forms.symmetry.help_all") } else { tr!(app, "forms.symmetry.help") };
     ui.add(egui::Label::new(help).wrap());
-    if inputs.keep == 3
-        && let Some(joins) = joins(app, state)
-    {
-        ui.add(egui::Label::new(joins).wrap());
-    }
+    show_lines(ui, joins(app, state));
     state.mirror = Some(inputs);
 }
 /// Pick a planar face of a document body in the viewport, and outline the hovered and the

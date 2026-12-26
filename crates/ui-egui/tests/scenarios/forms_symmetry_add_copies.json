@@ -24,5 +24,15 @@
   {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 4, 0], "value": -12}}},
   {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 5, 0], "value": -12}}},
   {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 5, 1], "value": 9}}},
-  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 2}}}
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 2}}},
+  {"note": "Make circular about Z on the same half: turned by quarters, no rim edge meets a copy, and the panel says so."},
+  {"call": "engine.execute", "params": {"command": "form.prototype.undo", "params": {}}},
+  {"until": {"not_shown": "No current CAD fit report."}},
+  {"until": {"not_shown": "The CAD fit report is updating…"}},
+  {"frames": 20},
+  {"click": {"handle": "forms_make_circular"}},
+  {"expect": {"shown_handles": ["forms_circular_axis", "forms_circular_keep"]}},
+  {"click": {"handle": "forms_circular_keep"}},
+  {"widget": "Whole Form, add turned copies"},
+  {"until": {"shown": "Joins 0 of 4 open rim edges."}}
 ]
