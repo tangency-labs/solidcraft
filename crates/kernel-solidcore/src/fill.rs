@@ -1931,9 +1931,10 @@ mod tests {
             fn progress(&self, _: &'static str, _: usize, _: usize) {}
         }
         let (_, open, rim) = cup(&regular(5, 0.3), Vec2::ZERO);
+        let tangent = super::PatchSpec { continuity: super::Continuity::G1, ..super::PatchSpec::default() };
         let polled = |limit: usize| {
             let watch = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit });
-            let made = crate::watch::watching(watch.clone(), || patch_edges(&open, &rim));
+            let made = crate::watch::watching(watch.clone(), || super::patch_edges_with(&open, &rim, &tangent));
             (made, watch.polls.load(Ordering::Relaxed))
         };
         let (made, total) = polled(usize::MAX);
