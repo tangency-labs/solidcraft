@@ -104,6 +104,23 @@ fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedg
     }
 }
 
+/// Two triangles 8 high standing on the X axis, square to each other, their bases 10 and 8 long
+/// (#40869), loft to the solid between them: 96 mm³ by the divergence theorem over the two ruled
+/// walls. It was refused as "not a closed solid", while a second triangle 7 high built.
+#[test]
+fn a_loft_between_triangles_with_bases_of_two_lengths_on_one_line_builds() {
+    let mut s = crate::session();
+    for (name, w, y_dir) in [("Flat", 5, [0, 1, 0]), ("Up", 4, [0, 0, 1])] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": y_dir}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[-w, 0], [w, 0], [0, 8]], "infer": false, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Flat"}, {"sketch": "Up"}], "operation": "new", "body_name": "Tent"}));
+    let tent = run(&mut s, "inspect.measure", json!({"bodies": ["Tent"]}))["bodies"][0].clone();
+    assert_eq!(tent["closed"], json!(true), "{tent}");
+    assert!((tent["volume_mm3"].as_f64().unwrap() - 96.0).abs() < 1e-7, "{tent}");
+}
+
 /// Three five-sided sections, corners typed to two decimals, whose short side (5.8, 0.05 and 0.39
 /// long) turns round on the way: near the turn the sides next to it cross by less than 0.001 mm.
 /// Nobody sees that, and SolidCraft 0.72.0 built a sound body, so it builds, and can be filleted.
