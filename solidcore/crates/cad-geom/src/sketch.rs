@@ -1207,11 +1207,17 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     })
 }
 
+/// How many radii a rounded corner's arc centre may be from the point where its two lines meet for
+/// [`corner_at_radius`]: lines at 29 degrees or more. The arc slides along its lines by up to this
+/// many times the change of radius, so between nearly parallel lines, as at the round end of a
+/// tapered tab, it would leave its place by far more than the edit asks for.
+const CORNER_REACH: f64 = 4.0;
+
 /// A rounded corner given another radius: where its arc's `centre` and the arc's ends go when both
 /// lines stay where they are. Each side is (where its line meets the arc, the line's far end).
 /// The whole corner scales about the point where the two lines meet, so the arc stays tangent
-/// to both on the same sides. `None` where the lines run parallel (or as good as: they meet
-/// more than a million radii away) or the arc has no radius.
+/// to both on the same sides. `None` where the lines run parallel or at a small angle (they meet
+/// more than [`CORNER_REACH`] radii from the centre) or the arc has no radius.
 pub fn corner_at_radius(
     centre: Vec2,
     sides: [(Vec2, Vec2); 2],
@@ -1228,7 +1234,7 @@ pub fn corner_at_radius(
     let scale = radius / now;
     if !scale.is_finite()
         || scale <= 0.0
-        || crate::vec_geom::Vec2Geom::dist(corner, centre) > 1e6 * now
+        || crate::vec_geom::Vec2Geom::dist(corner, centre) > CORNER_REACH * now
     {
         return None;
     }
@@ -2084,5 +2090,23 @@ mod tests {
         assert_eq!(corner_at_radius(v(0.0, 2.0), slot, 1.0), None);
         let sides = [(v(100.0, 50.0), far_a), (v(90.0, 60.0), far_b)];
         assert_eq!(corner_at_radius(v(90.0, 50.0), sides, 0.0), None);
+        // A pointed corner still takes its radius; the round end of a tab that narrows by less
+        // than 14.5 degrees a side is no corner.
+        for (lean, corner) in [(20.0_f64, true), (15.0, true), (14.0, false), (2.0, false)] {
+            let (sin, cos) = (
+                crate::det::sin(lean.to_radians()),
+                crate::det::cos(lean.to_radians()),
+            );
+            let sides = [-1.0, 1.0].map(|s| {
+                let end = v(10.0 * sin, s * 10.0 * cos);
+                (end, end + v(-50.0 * cos, s * 50.0 * sin))
+            });
+            let moved = corner_at_radius(v(0.0, 0.0), sides, 8.0);
+            assert_eq!(moved.is_some(), corner, "{lean} degrees");
+            // The centre slides by the change of radius over the sine of the lean.
+            if let Some((c, _)) = moved {
+                assert!(near(c, v(2.0 / sin, 0.0)), "{lean} degrees: {c:?}");
+            }
+        }
     }
 }

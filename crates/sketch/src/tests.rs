@@ -3035,6 +3035,43 @@ fn an_equal_fillet_radius_edit_leaves_every_free_line_where_it_is() {
     }
 }
 
+/// The round end of a tab whose sides are nearly parallel stays where it is when its radius
+/// changes: the lines meet far away, and no point goes toward that place (#33363).
+#[test]
+fn a_radius_edit_leaves_the_round_end_of_a_tapered_tab_in_its_place() {
+    for lean in [2.0_f64, 0.001] {
+        for to in [8.0, 12.0] {
+            let (sin, cos) = (lean.to_radians().det_sin(), lean.to_radians().det_cos());
+            let mut sk = Sketch::new();
+            // The sides run from x = 0 to a round end of radius 10 about (50, 0), leaning in.
+            let [lower, upper] = [-1.0, 1.0].map(|s| {
+                let end = v(50.0 + 10.0 * sin, s * 10.0 * cos);
+                let base = v(0.0, end.y + s * end.x * sin / cos);
+                sk.add_line(base, end, None, None, None).unwrap()
+            });
+            let end_of = |sk: &Sketch, line: usize| match sk.curves[line].kind {
+                CurveKind::Line { b, .. } => b,
+                _ => panic!(),
+            };
+            let (a, b) = (end_of(&sk, lower), end_of(&sk, upper));
+            let arc = sk.add_arc(v(50.0, 0.0), sk.points[a].pos, sk.points[b].pos, [None, Some(a), Some(b)], None).unwrap();
+            for side in [lower, upper] {
+                sk.add_constraint(ConstraintKind::Tangent { a: side, b: arc }, None).unwrap();
+            }
+            sk.add_constraint(ConstraintKind::Radius { c: arc, value: 10.0 }, None).unwrap();
+            assert!(solve(&mut sk).ok());
+            let before = sk.clone();
+            let report = edit_first_value(&mut sk, to);
+            assert!(report.ok(), "{lean} degrees to {to}: {report:?}");
+            assert!((sk.radius(arc).unwrap() - to).abs() < 1e-6);
+            for (p, was) in sk.points.iter().zip(&before.points) {
+                let moved = p.pos.dist(was.pos);
+                assert!(moved < 3.0, "{lean} degrees to {to}: {} moved {moved} mm", p.id);
+            }
+        }
+    }
+}
+
 /// A dimension that holds the fillet's line, or an end that is fixed, still decides where things
 /// go: the edit solves and keeps them.
 #[test]
