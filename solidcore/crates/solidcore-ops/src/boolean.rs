@@ -50,7 +50,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points_with_tolerances, Located};
+use crate::measure::{locate_points_with_tolerances, points_meet, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, Order, PointLocation, Result};
 
@@ -788,8 +788,11 @@ fn finish_or_refute_empty(
             if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
                 return Ok(Done::Refused(Error::ToolMissed { at }));
             }
-            Ok(match witnesses.piece_lost(k, &b)? {
-                Some(at) => Done::Refused(Error::PieceLost { at }),
+            if let Some(at) = witnesses.piece_lost(k, &b)? {
+                return Ok(Done::Refused(Error::PieceLost { at }));
+            }
+            Ok(match witnesses.outside_kept(k, &b) {
+                Some(at) => Done::Refused(Error::OutsideKept { at }),
                 None => Done::Body(Box::new(b), outward),
             })
         }
@@ -883,6 +886,14 @@ struct WitnessCheck {
 /// answer that is the first operand whole.
 struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
+/// How far outside the other operand a vertex has to lie to show that an intersection kept what
+/// it should not ([`Witnesses::outside_kept`]): a thinner sliver is within what a boolean's
+/// tolerances leave open.
+const OUTSIDE_KEPT_DEPTH: f64 = 5e-4;
+
+/// The most vertices of a result that [`Witnesses::outside_kept`] looks at.
+const MAX_OUTSIDE_KEPT: usize = 64;
+
 impl Witnesses {
     fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
@@ -938,6 +949,45 @@ impl Witnesses {
                 )
             })
             .map(|(&(at, _), _)| at)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#38848): a vertex of one operand that is still a vertex
+    /// of `result`, an intersection, though it lies more than [`OUTSIDE_KEPT_DEPTH`] outside the
+    /// other operand. An intersection lies in both operands, so such a vertex shows that they met
+    /// and the merge took nothing off there: a cylinder and one 0.000005 thinner crossing it, whose
+    /// walls all but touch, came back as the first cylinder whole. Asked of the result's first
+    /// [`MAX_OUTSIDE_KEPT`] vertices, so that a large result pays little.
+    fn outside_kept(&self, k: &Kernel, result: &Brep) -> Option<[f64; 3]> {
+        // an intersection holds two checks, each operand's vertices against the other
+        let [_, _] = self.0.as_slice() else {
+            return None;
+        };
+        // a result that cannot be read is no evidence
+        let mut kept = vertices(k, result).ok()?;
+        kept.truncate(MAX_OUTSIDE_KEPT);
+        // a corner that the merge moved further than this is not looked at
+        let near = |p: &[f64; 3], q: &[f64; 3]| points_meet(*p, *q, 1e-6).unwrap_or(false);
+        for check in &self.0 {
+            let own: Vec<_> = kept
+                .iter()
+                .filter(|(at, _)| check.points.iter().any(|(p, _)| near(p, at)))
+                .map(|&(at, tol)| (at, tol.max(OUTSIDE_KEPT_DEPTH)))
+                .collect();
+            let located = locate_points_with_tolerances(k, &check.against, &own);
+            let outside = own.iter().zip(located).find(|(_, l)| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(false),
+                        ..
+                    })
+                )
+            });
+            if let Some((&(at, _), _)) = outside {
+                return Some(at);
+            }
+        }
+        None
     }
 
     /// Not upstream (tangency-labs/solidcraft#39048): a vertex of an operand that shows that
@@ -2370,6 +2420,42 @@ mod tests {
             );
         }
         assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#38848: an intersection that still has a corner of one operand which lies outside
+    /// the other is refuted, whichever operand it is; a corner on the other's boundary or less
+    /// than 5e-4 outside it is no evidence, nor is any corner for a difference or a union.
+    #[test]
+    fn an_intersection_is_refuted_by_a_corner_outside_the_other_operand() {
+        all_fixes();
+        let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+        // the second operand holds the block but for what lies over `top`; the block is the
+        // result, and the first operand or the second
+        let kept = |top: f64, op: BooleanOp, first: bool| {
+            let second = make_box([-1.0; 3], [6.0, 6.0, top + 1.0]).unwrap();
+            session::run("outside_kept", |k| {
+                let a = block.lock();
+                let b = second.lock();
+                let w = if first {
+                    Witnesses::of(k, &a, &b, op, Expect::SOLID)?
+                } else {
+                    Witnesses::of(k, &b, &a, op, Expect::SOLID)?
+                };
+                Ok(Some(w.outside_kept(k, &a)))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for first in [true, false] {
+            let at = kept(3.0, BooleanOp::Intersect, first).unwrap();
+            assert!((at[2] - 4.0).abs() < 1e-12, "{at:?}");
+            for top in [5.0, 4.0, 4.0 - 4e-4] {
+                assert_eq!(kept(top, BooleanOp::Intersect, first), None, "{top}");
+            }
+            assert!(kept(4.0 - 1e-3, BooleanOp::Intersect, first).is_some());
+            assert_eq!(kept(3.0, BooleanOp::Subtract, first), None);
+            assert_eq!(kept(3.0, BooleanOp::Union, first), None);
+        }
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.

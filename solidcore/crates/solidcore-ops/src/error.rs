@@ -91,6 +91,13 @@ pub enum Error {
         /// The second operand's vertex inside the result.
         at: [f64; 3],
     },
+    /// An intersection of solids that still has the vertex `at` of one operand, though it lies
+    /// outside the other, where the result has nothing: an intersection of the operands was
+    /// missed (tangency-labs/solidcraft#38848).
+    OutsideKept {
+        /// The operand's vertex, outside the other operand and still in the result.
+        at: [f64; 3],
+    },
     /// A difference or intersection of solids that lost a whole piece: the vertex `at` of an
     /// operand, clear of the other and on the side the operation keeps, lies on a piece that the
     /// result marks as void (tangency-labs/solidcraft#39048).
@@ -902,6 +909,7 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
+            Error::OutsideKept { .. } => "OutsideKept",
             Error::PieceLost { .. } => "PieceLost",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
@@ -1035,6 +1043,7 @@ impl Error {
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
+            | Error::OutsideKept { .. }
             | Error::PieceLost { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
@@ -2220,6 +2229,10 @@ impl std::fmt::Display for Error {
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
                 "the union lost material: the operand's point ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+            ),
+            Error::OutsideKept { at: [x, y, z] } => write!(
+                f,
+                "the common part still has the vertex ({x}, {y}, {z}) of one body, but it lies outside the other body: an intersection was missed"
             ),
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
@@ -3893,6 +3906,8 @@ mod remedy_tests {
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::OutsideKept { at: p }, REPORT),
             // a piece was marked as void: the kernel's fault
             (Error::PieceLost { at: p }, REPORT),
             (Error::NotSolid, None),
