@@ -644,8 +644,8 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
 /// evaluated here, with the model its file keeps when that is this design's. Nothing is opened for
 /// editing, saved or locked, so a design in an older format, or one open somewhere else, compares
 /// as it is. Features that fail to rebuild are named in `warnings`: their bodies are missing from
-/// that side. In a browser (wasm32) there is no thread to time the work with, so `time_limit` does
-/// nothing there and the comparison runs to its end.
+/// that side. In a browser (wasm32) there is no thread to time the work with: it looks at the clock
+/// between its operations, so one of them can run past `time_limit` there.
 pub fn compare_design_bytes(a: &[u8], b: &[u8], tolerance: Option<f64>, time_limit: Duration) -> Result<VersionCompare, String> {
     let (result, late) = crate::cmd::within_time(time_limit, || {
         let (state_a, mut warnings) = design_state(a, "A")?;

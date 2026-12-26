@@ -117,6 +117,10 @@ impl Older {
         } else {
             (read_design(&path, s.validation(), &mut notes)?, None)
         };
+        if super::caller_cancelled() {
+            // Its model may lack bodies, so there is no sheet to draw from it.
+            return Err(bad(COMPARE, "the comparison was stopped"));
+        }
         let id = match (&with.drawing, of_file) {
             (Some(named), _) => super::drawing::named(COMPARE, &session, &serde_json::json!({ "drawing": named }))?,
             (None, Some(id)) => id,
