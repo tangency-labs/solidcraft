@@ -184,7 +184,8 @@ fn missing_shape_nearest_distance_is_worked_out_again() {
     let solid = &st.bodies;
     assert_eq!(solid.len(), 2);
     let tol = 1e-6_f64;
-    let distance_key = |i: usize, j: usize| Some((solid.get(i)?.geometry_key()?, solid.get(j)?.geometry_key()?, tol.to_bits()));
+    let distance_key =
+        |i: usize, j: usize| Some((solid.get(i)?.geometry_key()?, solid.get(j)?.geometry_key()?, [tol.to_bits(), super::super::certifies()]));
     assert!(distance_key(0, 1).is_some());
 
     let mesh_a = solid[0].mesh();

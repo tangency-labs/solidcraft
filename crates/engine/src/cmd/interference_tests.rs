@@ -1921,7 +1921,7 @@ fn a_full_cache_starts_over() {
     let mut s = three_cubes_and_two_cylinders();
     if let Ok(mut cache) = s.interference_cache.lock() {
         for k in 0..MAX_CACHED as u64 {
-            cache.answers.insert((k, k, [true; 3]), Answer::Apart);
+            cache.answers.insert((k, k, [true; 4]), Answer::Apart);
         }
     }
     assert_eq!(kept(&s), MAX_CACHED);
