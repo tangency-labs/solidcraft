@@ -1056,3 +1056,75 @@ fn an_out_of_order_boundary_surface_saved_by_0_69_0_proves_its_far_end_when_rebu
         assert!(t >= proved, "rebuilt, the z = 20 end carries its curve's proved gap: {t} vs {proved} in order");
     }
 }
+
+/// Edit Feature gives the picks of a boundary surface or a surface loft where a moved or turned
+/// part shows them, as the new feature took them (#40102). The edit took them for points of the
+/// part: it was refused, or the surface went to another edge without an error.
+#[test]
+fn edits_in_a_moved_part_read_the_picks_where_they_are_shown() {
+    type Place = fn([f64; 3]) -> [f64; 3];
+    let places: [(Value, Place); 3] = [
+        (json!({"translate": [100, 0, 0], "space": "world"}), |[x, y, z]| [x + 100.0, y, z]),
+        // The part's front goes to where its back was: a pick on either is on an edge both ways.
+        (json!({"translate": [0, 30, 0], "space": "world"}), |[x, y, z]| [x, y + 30.0, z]),
+        (json!({"matrix": [[0, -1, 0, 10], [1, 0, 0, 20], [0, 0, 1, 3]]}), |[x, y, z]| [10.0 - y, x + 20.0, z + 3.0]),
+    ];
+    let edge = |p: [f64; 3]| json!({"body": "Block", "edges": [p]});
+    let front = [[20.0, 0.0, 20.0], [20.0, 0.0, 0.0]];
+    let back = [[20.0, 30.0, 20.0], [20.0, 30.0, 0.0]];
+    let sides = |at: Place, picks: [[f64; 3]; 2]| picks.map(|p| edge(at(p)));
+    for (place, at) in places {
+        let point = json!({"point": at([20.0, -10.0, 0.0])});
+        // The command, its picks, and others to edit it to.
+        let cases = [
+            ("surface.boundary", json!({"u": sides(at, front)}), json!({"u": sides(at, back)})),
+            ("surface.loft", json!({"sections": sides(at, front)}), json!({"sections": sides(at, back)})),
+            ("surface.boundary", json!({"u": [edge(at(front[0])), point]}), json!({"u": [edge(at(back[0])), point]})),
+        ];
+        for (command, picks, others) in cases {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+            let mut moved = place.clone();
+            moved["occurrence"] = json!("Part:1");
+            run(&mut s, "occurrence.move", moved);
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let named = |params: &Value, name: &str| {
+                let mut params = params.clone();
+                params["name"] = json!(name);
+                params["body_name"] = json!(name);
+                params
+            };
+            // The saved picks to a millionth (a turned part leaves float dust) and the face shown.
+            let saved = |s: &mut Session, name: &str| {
+                let kind = &s.doc.features.iter().find(|f| f.name == name).unwrap().kind;
+                let picks: Vec<[f64; 3]> = match kind {
+                    solidcraft_doc::FeatureKind::SurfaceNetwork { u, .. } => {
+                        u.iter().flat_map(|c| c.edges.iter().chain(&c.point)).map(|p| [p.0.x, p.0.y, p.0.z]).collect()
+                    }
+                    solidcraft_doc::FeatureKind::SurfaceLoft { sections, .. } => {
+                        sections.iter().flat_map(|c| &c.edges).map(|p| [p.0.x, p.0.y, p.0.z]).collect()
+                    }
+                    other => panic!("{other:?}"),
+                };
+                let face = run(s, "model.faces", json!({"body": name}))["faces"][0].clone();
+                let centre: Vec<f64> = face["centroid"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+                let near = |x: f64| (x * 1e6).round() as i64;
+                (picks.concat().into_iter().map(near).collect::<Vec<_>>(), centre.into_iter().map(near).collect::<Vec<_>>())
+            };
+            run(&mut s, command, named(&picks, "Sheet"));
+            let made = saved(&mut s, "Sheet");
+            let edit = |s: &mut Session, params: &Value| {
+                run(s, "timeline.redefine", json!({"feature": "Sheet", "command": command, "params": params}));
+            };
+            edit(&mut s, &picks);
+            assert_eq!(saved(&mut s, "Sheet"), made, "{command} {place}: an edit with the same picks");
+            // Other picks take the surface where a new one on them is.
+            run(&mut s, command, named(&others, "New"));
+            let new = saved(&mut s, "New");
+            assert_ne!(new, made);
+            edit(&mut s, &others);
+            assert_eq!(saved(&mut s, "Sheet"), new, "{command} {place}: an edit to other picks");
+        }
+    }
+}
