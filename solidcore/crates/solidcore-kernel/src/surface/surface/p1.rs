@@ -74,8 +74,8 @@
 //!   not closed (every periodic answer here is one upstream gives too, and every surface
 //!   whose gap is within `SM_EFF_ZERO` keeps upstream's answer). Sides farther apart than
 //!   the intersection tolerance of the surface's face and the rounding of their
-//!   coordinates are no seam either (#32255). Upstream refused, or mis-seamed, faces far from the origin (a box 1e-3
-//!   wide at 1e6, 2e-4 wide at 1e5).
+//!   coordinates are no seam either (#32255). Upstream refused, or mis-seamed, faces far
+//!   from the origin (a box 1e-3 wide at 1e6, 2e-4 wide at 1e5).
 //! - **Nesting.** `StepSurface::new` returns `InvalidInput` when the base surface would nest
 //!   deeper than [`MAX_GEOMETRY_NESTING`](crate::surface::surface::p2::MAX_GEOMETRY_NESTING)
 //!   (32; upstream fixtures nest at most 3), which bounds the recursive dispatch,
