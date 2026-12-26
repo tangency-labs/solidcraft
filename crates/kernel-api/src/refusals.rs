@@ -93,10 +93,21 @@ impl std::fmt::Display for CheckFailure {
     }
 }
 
-/// Why a repair that found no gap, hole or face SMLib refuses does nothing
-/// (the application error's `Repair`): SMLib's full check of the part decides which.
+fn loose_face_numbers(faces: &[usize]) -> String {
+    match faces {
+        [] => String::new(),
+        [face] => format!(" (face {} before patching)", face.saturating_add(1)),
+        _ => format!(" (faces before patching: {})", faces.iter().map(|f| f.saturating_add(1).to_string()).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// Why Repair Part cannot make a usable part (the application error's `Repair`).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum RepairRefusal {
+    /// Patches would only double a loose flat sheet: its faces as the part given to the repair
+    /// numbers them (zero-based), those of them it can tell.
+    #[error("Patch holes would double a loose sheet{}. It encloses no volume. The part is unchanged.", loose_face_numbers(.faces))]
+    LooseFaces { faces: Vec<usize> },
     /// The check passes: the part needs no repair.
     #[error("nothing to repair: SMLib takes the part, its check passes and it has no gaps or holes")]
     NothingToRepair,
@@ -129,16 +140,17 @@ pub enum HealFailure {
     CouldNotRun(String),
 }
 
-/// A failed call of a kernel's own library, kept as data: the words it gave, the status it
-/// names for the failure where it names one (the application error's `Wrapper`), and why an
-/// offset of faces (a draft, a shell) was refused, where the library says. A caller reads the
-/// cause from `status` and `offset`, never from the words.
+/// A failed call of a kernel's own library, kept as data (the application error's `Wrapper`):
+/// the words it gave, whether it failed the operation without naming a size or input to change,
+/// and why an offset of faces (a draft, a shell) was refused, where the library says. A caller
+/// reads the cause from `operation_failed` and `offset`, never from the words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallError {
     /// The library's words for the failure, as it gave them.
     pub words: String,
-    /// The status the failure stands for, where the library names one.
-    pub status: Option<i32>,
+    /// The library failed the operation and named no size or input to change, so a smaller size
+    /// may build.
+    pub operation_failed: bool,
     /// Why an offset of faces was refused, where the library names one of these causes.
     pub offset: Option<OffsetCause>,
     /// The face of the body the call was made on that the refusal names, by its index among the
