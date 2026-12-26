@@ -308,12 +308,44 @@ pub fn bounds_reach(origin: [f64; 3], min: [f64; 3], max: [f64; 3]) -> Option<f6
 /// [`directions_parallel`].
 pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
 
+/// How far (mm) a point may lie from a body of size `size` (mm) and still be on it: a billionth of
+/// that size, but at least a millionth of a millimetre. An app that asks what is at a point it has
+/// from the body itself, such as a corner or an edge's end, takes this as the distance to accept.
+#[must_use]
+pub fn on_body_tolerance(size: f64) -> f64 {
+    (size * 1e-9).max(1e-6)
+}
+
 /// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
 /// cosine of the angle between them ([`direction_cosine`]) against the cosine of `angle`. A
 /// direction of no length, or one with numbers that are not finite, is parallel to nothing.
 #[must_use]
 pub fn directions_parallel(a: [f64; 3], b: [f64; 3], angle: f64) -> bool {
     direction_cosine(a, b).is_some_and(|c| c.abs() >= crate::det::cos(angle))
+}
+
+/// The angle in degrees, from 0 to 90, between two lines along `a` and `b`, whichever way along each
+/// is given, and so between two planes by their normals: the arctangent of the sine over the
+/// cosine, exact for tiny angles. `None` for a direction of no length or with numbers that are not
+/// finite.
+#[must_use]
+pub fn lines_angle_deg(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    let (sine, cosine) = lines_sine_cosine(a, b)?;
+    Some(crate::det::atan2(sine, cosine).to_degrees())
+}
+
+/// The angle in degrees, from 0 to 90, between a line along `line` and a plane with normal `normal`:
+/// 0 for a line in the plane, 90 for one square to it. As [`lines_angle_deg`] otherwise.
+#[must_use]
+pub fn line_plane_angle_deg(line: [f64; 3], normal: [f64; 3]) -> Option<f64> {
+    let (sine, cosine) = lines_sine_cosine(line, normal)?;
+    Some(crate::det::atan2(cosine, sine).to_degrees())
+}
+
+/// The sine and the cosine of the angle from 0 to 90 degrees between lines along `a` and `b`.
+fn lines_sine_cosine(a: [f64; 3], b: [f64; 3]) -> Option<(f64, f64)> {
+    let (a, b) = (directed_unit(a)?, directed_unit(b)?);
+    Some((vector::length(vector::cross(a, b)), vector::dot(a, b).abs()))
 }
 
 /// The map with axes' images `x`, `y`, `z` that keeps `fixed` where it is.
@@ -642,6 +674,54 @@ mod tests {
         assert!(!one(([1.0, 0.0, 0.0], [0.0; 3])));
         assert!(!is_one_line((line.0, [0.0; 3]), line, 1e-3, 1e-3));
         assert!(!one(([f64::NAN, 0.0, 0.0], [0.0, 0.0, 1.0])));
+    }
+
+    /// (1, 0, 0) and (cos 30°, sin 30°, 0) are 30° apart, also with either turned round or longer. A
+    /// line along the one is 60° from the plane whose normal is the other. A millionth of a degree
+    /// from the X axis reads a millionth of a degree, where an arc cosine would lose it.
+    #[test]
+    fn lines_and_planes_are_at_an_angle_of_0_to_90_degrees_whichever_way_they_are_given() {
+        let near =
+            |angle: Option<f64>, wanted: f64| angle.is_some_and(|a| (a - wanted).abs() < 1e-12);
+        let at = |deg: f64| {
+            [
+                crate::det::cos(deg.to_radians()),
+                crate::det::sin(deg.to_radians()),
+                0.0,
+            ]
+        };
+        for b in [at(30.0), at(210.0), at(30.0).map(|v| v * 1e3)] {
+            assert!(near(lines_angle_deg([1.0, 0.0, 0.0], b), 30.0), "{b:?}");
+            assert!(
+                near(line_plane_angle_deg([-1.0, 0.0, 0.0], b), 60.0),
+                "{b:?}"
+            );
+        }
+        assert!(near(
+            lines_angle_deg([1.0, 0.0, 0.0], [0.0, 0.0, -2.0]),
+            90.0
+        ));
+        assert!(near(
+            line_plane_angle_deg([1.0, 0.0, 0.0], [0.0, 0.0, -2.0]),
+            0.0
+        ));
+        let tiny = lines_angle_deg([1.0, 0.0, 0.0], at(1e-6)).unwrap();
+        assert!((tiny - 1e-6).abs() < 1e-15, "{tiny}");
+        assert_eq!(lines_angle_deg([0.0; 3], [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            line_plane_angle_deg([1.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0]),
+            None
+        );
+    }
+
+    /// A billionth of 1000 mm is the least distance, a millionth of a millimetre: up to that size it
+    /// stays there, also for a body with no size to tell, and above it grows with the body.
+    #[test]
+    fn a_point_is_on_a_body_within_a_billionth_of_its_size() {
+        for size in [0.0, 90.0, 1e3, f64::NAN] {
+            assert!((on_body_tolerance(size) - 1e-6).abs() < 1e-18, "{size}");
+        }
+        assert!((on_body_tolerance(5e3) - 5e-6).abs() < 1e-18);
     }
 
     /// A quarter turn about Z sends X to Y, so the factor 2 of X acts along Y: (1, 3, 5) about
