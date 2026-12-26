@@ -896,7 +896,7 @@ fn across(b: &Brep, f: FaceId, from: FaceId) -> Result<Option<(EdgeuseId, Edgeus
 /// `n2` the planes of `f1` and `f2`, and `rail` a point of the edge between `p` and `f2`.
 ///
 /// The inset of `f1` starts at `z`, where it meets the open plane, and runs towards `q`. None
-/// of it is left where `z` is within the wall of `q` and, where `q` turns a reflex corner into
+/// of it is left where `q` turns a convex corner, `z` is within the wall of `q` and, where `q` turns a reflex corner into
 /// the face `r` beyond it, within the wall of `r` too: past such a corner the cavity is what is
 /// deep enough for either. A round between `f1` and a flat `q`, out of the material, only takes
 /// from the cavity, so the flat speaks for it. The opening must remain: the inset of `q` or of
@@ -914,7 +914,7 @@ fn stops_before(
     let Some(z) = meet_on_open(rail, n1, n2, d) else {
         return Ok(false);
     };
-    let Some((_, _, mut q)) = across(b, f1, p)? else {
+    let Some((start, _, mut q)) = across(b, f1, p)? else {
         return Ok(false);
     };
     let mut from = f1;
@@ -934,6 +934,13 @@ fn stops_before(
     let Some(side) = plane(b, q)? else {
         return Ok(false);
     };
+    // at a reflex corner the wall of `q` takes nothing from the inset of `f1`
+    let Some(start) = end_point(b, start)? else {
+        return Ok(false);
+    };
+    if side.normal.dot(start - side.origin) > tolerance {
+        return Ok(false);
+    }
     let inset = |g| if unmoved.contains(&g) { 0.0 } else { d };
     let within = |s: Plane, g, x: Point3| s.normal.dot(x - s.origin) >= -inset(g) - tolerance;
     if !within(side, q, z) {
@@ -1061,9 +1068,9 @@ fn inside_sides(
 /// Whether the inset of the wall `g` (plane `side`), which rises from the open face at `foot`,
 /// still bounds the cavity where it meets the open plane `top`. Where `g` leans back over a
 /// thin wall, the inset of a face behind it can cross that of `g` above the open plane, and the
-/// cavity ends at the crossing. So the meeting line must be inside the insets of each face next
-/// to `g` that has the opening behind it and of the face across that one, which `g`'s inset
-/// meets where the face between has none left. Of a wall that does not lean back this needs no
+/// cavity ends at the crossing. So the meeting line must be inside the insets of the first face
+/// on from `g` that has the opening behind it, however many short ones lie between, and of the
+/// face across that one, which `g`'s inset meets where the face between has none left. Of a wall that does not lean back this needs no
 /// answer from faces that cannot be told, as the insets then part towards the opening. `false`
 /// where it cannot be told.
 #[allow(clippy::too_many_arguments)]
@@ -1095,24 +1102,30 @@ fn rising_inset_reaches(
             if skip.contains(&next) || plane(b, next)?.is_some_and(an_end) {
                 continue;
             }
-            let mut faces = vec![next];
-            match across(b, next, g)? {
-                Some((_, _, beyond)) => faces.push(beyond),
-                None if leans => return Ok(false),
-                None => {}
-            }
-            for r in faces {
-                // the face across a round speaks for the round
-                let Some(behind) = plane(b, r)? else {
-                    continue;
-                };
-                // a face the opening is in front of (over a window)
-                if an_end(behind) || behind.normal.dot(foot - behind.origin) >= -tolerance {
-                    continue;
+            let (mut from, mut r) = (g, next);
+            let mut last = false;
+            // a step goes on to another face of the section, so there are no more than faces
+            for _ in 0..b.faces().len() {
+                // the face across a round speaks for the round, and of a face the opening is
+                // in front of (over a window) the wall is on the other side
+                let behind = plane(b, r)?.filter(|behind| {
+                    !an_end(*behind) && behind.normal.dot(foot - behind.origin) < -tolerance
+                });
+                if let Some(behind) = behind {
+                    let inset = if unmoved.contains(&r) { 0.0 } else { d };
+                    if behind.normal.dot(meets - behind.origin) >= -inset - tolerance {
+                        return Ok(false);
+                    }
                 }
-                let inset = if unmoved.contains(&r) { 0.0 } else { d };
-                if behind.normal.dot(meets - behind.origin) >= -inset - tolerance {
-                    return Ok(false);
+                if last {
+                    break;
+                }
+                last = behind.is_some();
+                match across(b, r, from)? {
+                    Some((_, _, beyond)) if beyond == g || skip.contains(&beyond) => break,
+                    Some((_, _, beyond)) => (from, r) = (r, beyond),
+                    None if leans => return Ok(false),
+                    None => break,
                 }
             }
         }

@@ -24878,13 +24878,18 @@ fn a_snap_fit_arm_open_at_its_top_keeps_the_wall_of_its_hooks_slope() {
 /// `t = 4 / (1 + 1 / n)` = 1.950 the cavity is the section with each line but the open one moved
 /// in by `t`; the hook's flat and the wall's top have no inset left. Past it the back wall's
 /// inset ends the cavity above the open plane, which is refused rather than cut into that wall.
+///
+/// The second part has short faces between the leaning wall and the back wall. The leaning wall
+/// has no inset left, and the face beyond it, which leads down into a valley, ends the opening:
+/// the valley's other side takes nothing from it. In the third the leaning wall goes on in two
+/// more faces, which the opening is in front of. Its inset meets the open plane at x = -3.72,
+/// 0.01 from the back wall, so it is refused.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
 fn a_shell_open_between_a_hook_and_a_leaning_wall_keeps_the_back_wall_or_is_refused() {
     use crate::sweep::{extrude, Curve, DraftCorner};
     all_fixes();
-    let (flat, open_line, top) = (4, 5, 7);
-    let at = [
+    let hook: &[[f64; 2]] = &[
         [-4.0, -2.0],
         [0.0, 0.0],
         [14.231, 0.0],
@@ -24895,35 +24900,69 @@ fn a_shell_open_between_a_hook_and_a_leaning_wall_keeps_the_back_wall_or_is_refu
         [-1.173, 7.132],
         [-4.0, 9.001],
     ];
-    let next = |i: usize| at[(i + 1) % at.len()];
-    let profile: Vec<Curve> = (0..at.len())
-        .map(|i| Curve::Line {
-            start: [at[i][0], at[i][1], 0.0],
-            end: [next(i)[0], next(i)[1], 0.0],
-        })
-        .collect();
+    let valley: &[[f64; 2]] = &[
+        [-3.111, -2.0],
+        [0.0, 0.0],
+        [14.426, 0.0],
+        [14.426, 3.991],
+        [10.48, 4.946],
+        [10.48, 3.519],
+        [0.0, 3.519],
+        [-0.343, 4.259],
+        [-1.233, 3.547],
+        [-2.207, 4.018],
+        [-2.212, 4.568],
+        [-3.143, 4.486],
+    ];
+    let bent: &[[f64; 2]] = &[
+        [-4.155, -2.0],
+        [0.0, 0.0],
+        [16.219, 0.0],
+        [16.219, 1.226991],
+        [13.928, 3.771],
+        [13.928, 2.254],
+        [0.0, 2.254],
+        [-1.930136, 3.143],
+        [-3.155, 3.729],
+        [-3.484, 4.43],
+    ];
     let area = |p: &[[f64; 2]]| {
         let ends = p.iter().zip(p.iter().cycle().skip(1));
         ends.map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.0
     };
-    let depth = 11.904;
-    let outside = depth * area(&at);
-    for t in [1.6, 1.8, 1.9573] {
+    let open_line = 5;
+    // the section, its depth, the wall, and the lines with no inset left where it is built
+    let cases = [
+        (hook, 11.904, 1.6, Some([4, 7].as_slice())),
+        (hook, 11.904, 1.8, Some([4, 7].as_slice())),
+        (hook, 11.904, 1.9573, None),
+        (valley, 9.578, 0.673, Some([6, 9, 10].as_slice())),
+        (bent, 15.405, 1.5567, None),
+    ];
+    for (at, depth, t, gone) in cases {
+        let next = |i: usize| at[(i + 1) % at.len()];
+        let profile: Vec<Curve> = (0..at.len())
+            .map(|i| Curve::Line {
+                start: [at[i][0], at[i][1], 0.0],
+                end: [next(i)[0], next(i)[1], 0.0],
+            })
+            .collect();
+        let outside = depth * area(at);
         let up = [0.0, 0.0, 1.0];
         let b = extrude(&profile, up, depth, 0.0, DraftCorner::Curvature, true).unwrap();
         assert!(rel(volume(&b), outside) < 1e-12, "{}", volume(&b));
         let o = order(&b);
-        let open = through(&b, &o, [6.0, 3.501, depth / 2.0]);
+        let open = through(&b, &o, [6.0, at[open_line][1], depth / 2.0]);
         let result = shell(&b, &o, &[open], -t);
-        if t > 1.95 {
+        let Some(gone) = gone else {
             assert!(result.is_err(), "{t}");
             assert!(rel(volume(&b), outside) < 1e-12, "{t}: left changed");
             continue;
-        }
+        };
         result.unwrap_or_else(|e| panic!("{t}: {e:?}"));
         // each line as its outward normal and distance, moved in
         let lines: Vec<[f64; 3]> = (0..at.len())
-            .filter(|&i| i != flat && i != top)
+            .filter(|i| !gone.contains(i))
             .map(|i| {
                 let (x, y) = (next(i)[0] - at[i][0], next(i)[1] - at[i][1]);
                 let long = x.hypot(y);
