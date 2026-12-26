@@ -188,11 +188,10 @@ impl Plan {
     /// `selected`: the import reads one body occurrence of the file (`body_index`), so a root it
     /// keeps is the import's own component only when the file had no other root.
     fn of(imp: &StepImport, selected: bool) -> Plan {
-        let mut plan = Plan::default();
+        let mut plan = Plan { skip: template_skip(imp), ..Plan::default() };
         // One root product is the import's own component; several are components under it.
         // (A root whose solids all failed holds no component, and one that is only a template of
         // parts placed elsewhere is not built.)
-        plan.skip = template_skip(imp);
         let roots: Vec<&StepNode> = imp.placed_roots().filter(|n| has_bodies(n, 0)).collect();
         let nodes: Vec<&StepNode> = match roots.as_slice() {
             [root] if !selected || imp.report.single_root => root.children.iter().collect(),
