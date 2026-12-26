@@ -2,9 +2,10 @@
 //! negative indices counting back), one mesh body per object (`o`, else group `g`). Polygons
 //! are split into fans, or for a concave one into triangles inside its outline, and the
 //! diagonals a split adds inside a face are recorded so the viewport keeps them out of the drawn
-//! edges. Authored corner normals and smoothing groups are retained. Texture coordinates and
-//! materials are not consumed. The file is untrusted: counts are capped and bad lines become
-//! warnings.
+//! edges. Authored corner normals and smoothing groups are retained. A body whose faces all have
+//! one colour takes it from the material library the file names (`mtllib`, `usemtl`); textures and
+//! texture coordinates are not consumed. The file is untrusted: counts are capped and bad lines
+//! become warnings.
 
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
@@ -62,8 +63,144 @@ use crate::{IoError, Result};
 const MAX_VERTICES: usize = 20_000_000;
 const MAX_TRIANGLES: usize = 20_000_000;
 
-/// Meshes of an OBJ file and what could not be read.
-pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
+/// Most material libraries read for one file.
+const MAX_LIBRARIES: usize = 16;
+
+/// The materials the faces of each object use: `None` for faces before any `usemtl`.
+#[derive(Default)]
+struct Materials {
+    names: Vec<String>,
+    index: std::collections::HashMap<String, usize>,
+    current: Option<usize>,
+    /// What the `mtllib` lines name, each library once, and whether they name more than we read.
+    libraries: Vec<String>,
+    more_libraries: bool,
+    of_object: Vec<std::collections::BTreeSet<Option<usize>>>,
+}
+
+impl Materials {
+    /// `usemtl name`: the faces after it have that material.
+    fn select(&mut self, name: &str) {
+        self.current = (!name.is_empty()).then(|| {
+            *self.index.entry(name.to_string()).or_insert_with(|| {
+                self.names.push(name.to_string());
+                self.names.len() - 1
+            })
+        });
+    }
+
+    /// A face of the object at `place` has the current material.
+    fn use_on(&mut self, place: usize) {
+        if self.of_object.len() <= place {
+            self.of_object.resize_with(place + 1, Default::default);
+        }
+        if let Some(used) = self.of_object.get_mut(place) {
+            used.insert(self.current);
+        }
+    }
+
+    /// `mtllib names`: one library or several. A name may hold spaces, so it runs to its `.mtl`.
+    fn look_in(&mut self, names: &str) {
+        let lower = names.to_ascii_lowercase();
+        let ends = lower.match_indices(".mtl").map(|(at, ending)| at + ending.len());
+        let ends = ends.filter(|&end| lower.get(end..).is_some_and(|after| after.chars().next().is_none_or(char::is_whitespace)));
+        let mut start = 0;
+        for end in ends.chain([names.len()]) {
+            let name = names.get(start..end).unwrap_or("").trim();
+            start = end;
+            if name.is_empty() || self.libraries.iter().any(|l| l == name) {
+                continue;
+            }
+            if self.libraries.len() < MAX_LIBRARIES {
+                self.libraries.push(name.to_string());
+            } else {
+                self.more_libraries = true;
+            }
+        }
+    }
+
+    /// Give each of `objects` (its place among the file's objects, and the mesh) the colour all its
+    /// faces have. `load` reads a library beside the file.
+    fn color(self, objects: &mut [(usize, MeshObject)], load: crate::Loader<'_>, warnings: &mut Vec<String>) {
+        if self.names.is_empty() || self.libraries.is_empty() {
+            return;
+        }
+        let mut colors = std::collections::HashMap::new();
+        for name in &self.libraries {
+            match beside(name).and_then(&mut *load) {
+                Ok(bytes) => library_colors(&bytes, &mut colors),
+                Err(e) => warnings.push(format!("the material library `{name}` could not be read, so bodies keep the default colour: {e}")),
+            }
+        }
+        if self.more_libraries {
+            warnings.push(format!(
+                "only the first {MAX_LIBRARIES} material libraries were read, so bodies with materials of the others keep the default colour"
+            ));
+        }
+        let mut several = 0usize;
+        for (place, object) in objects {
+            let mut found = self
+                .of_object
+                .get(*place)
+                .into_iter()
+                .flatten()
+                .map(|m| m.and_then(|m| self.names.get(m)).and_then(|name| colors.get(name)).copied());
+            let first = found.next().flatten();
+            if found.all(|color| color == first) {
+                object.color = first;
+            } else {
+                several += 1;
+            }
+        }
+        if several > 0 {
+            warnings.push(format!("{several} body(ies) have faces of more than one colour and keep the default colour"));
+        }
+    }
+}
+
+/// The name after `keyword` on a line, without a comment. A `#` with a space on both sides starts
+/// one; any other is part of the name, as in `Material #25`.
+fn named<'a>(line: &'a str, keyword: &str) -> &'a str {
+    let rest = line.trim().strip_prefix(keyword).unwrap_or("");
+    rest.split(" # ").next().unwrap_or("").trim()
+}
+
+/// The library `name` as a file in the OBJ's own folder, wherever the program that wrote it kept it.
+fn beside(name: &str) -> std::result::Result<&str, String> {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if file.is_empty() || file == "." || file == ".." || file.contains(':') {
+        return Err("it is not the name of a file".into());
+    }
+    Ok(file)
+}
+
+/// The diffuse colour (`Kd`) of each material (`newmtl`) of a library, into `colors`.
+fn library_colors(bytes: &[u8], colors: &mut std::collections::HashMap<String, [f32; 3]>) {
+    let text = String::from_utf8_lossy(crate::without_byte_order_mark(bytes));
+    let mut material = None;
+    for line in text.lines().map(str::trim) {
+        match line.split_once(char::is_whitespace) {
+            Some(("newmtl", _)) => material = Some(named(line, "newmtl").to_string()),
+            Some(("Kd", values)) => {
+                let kd: Vec<f32> = values.split_whitespace().map_while(|v| v.parse().ok()).filter(|v: &f32| v.is_finite()).collect();
+                // One number stands for all three; `Kd spectral` and `Kd xyz` give no numbers here.
+                let kd = match kd[..] {
+                    [r, g, b, ..] => [r, g, b],
+                    [grey] => [grey; 3],
+                    _ => continue,
+                };
+                if let Some(name) = &material {
+                    colors.insert(name.clone(), kd.map(|v| v.clamp(0.0, 1.0)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Meshes of an OBJ file and what could not be read. `load` reads the material libraries it names,
+/// by their file names.
+pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let text = String::from_utf8_lossy(bytes);
     let mut verts: Vec<Vec3> = Vec::new();
     // Objects: name, polygons as vertex indices into `verts`, and the fan diagonals
@@ -77,6 +214,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
     // Face lines read, usable or not.
     let mut face_lines = 0usize;
     let mut named_by_o = false;
+    let mut materials = Materials::default();
     let mut normals = Vec::<Vec3>::new();
     let mut smoothing = 0u32;
     let mut lines = crate::text_lines(&text);
@@ -168,6 +306,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                         if triangles > MAX_TRIANGLES {
                             return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                         }
+                        materials.use_on(objects.len() - 1);
                         if let Some((_, tris, diags)) = objects.last_mut() {
                             let split = if p.len() > 3 {
                                 let corners: Vec<Vec3> = p.iter().filter_map(|c| verts.get(c.vertex as usize).copied()).collect();
@@ -208,6 +347,15 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                     return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                 }
             }
+            // The name is the rest of the line as written, as an object's is.
+            Some(keyword @ ("mtllib" | "usemtl")) => {
+                let name = named(raw, keyword);
+                if keyword == "usemtl" {
+                    materials.select(name);
+                } else {
+                    materials.look_in(name);
+                }
+            }
             Some("l") => polylines += 1,
             Some("p") => points += 1,
             Some("curv" | "curv2" | "surf") => free_form += 1,
@@ -224,7 +372,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
         }
     }
     let mut out = Vec::new();
-    for (name, tris, diags) in objects {
+    for (place, (name, tris, diags)) in objects.into_iter().enumerate() {
         if tris.is_empty() {
             continue;
         }
@@ -260,7 +408,8 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 }
             }
         }
-        out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() });
+        let object = MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() };
+        out.push((place, object));
     }
     if out.is_empty() {
         // Faces that were all left out are not a file without faces: say what was wrong with them.
@@ -272,13 +421,105 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
             "OBJ has no faces".into()
         }));
     }
-    Ok((out, warnings))
+    materials.color(&mut out, load, &mut warnings);
+    Ok((out.into_iter().map(|(_, object)| object).collect(), warnings))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    /// [`super::read_obj`] of a file on its own: it can read no material library.
+    fn read_obj(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
+        super::read_obj(bytes, name, &mut |_| Err("no files here".into()))
+    }
+
+    /// Bodies written with their colours by this crate's own writer, and a file as other programs
+    /// write one, come back in the colours of the material library beside it.
+    #[test]
+    fn bodies_take_the_colours_of_the_material_library() {
+        let mesh = solidcraft_geom::Mesh { positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y], triangles: vec![[0, 1, 2]], ..Default::default() };
+        let body = |name, color| crate::ObjBody { name, mesh: &mesh, color: Some(color) };
+        let written = crate::obj_files(&[body("Red one", [1.0, 0.0, 0.0]), body("Teal", [0.0, 0.5, 0.25])], "two parts.mtl");
+        let mut asked = Vec::new();
+        let (objs, warnings) = super::read_obj(written.obj.as_bytes(), "x", &mut |name| {
+            asked.push(name.to_string());
+            Ok(written.mtl.clone().into_bytes())
+        })
+        .unwrap();
+        assert_eq!(asked, ["two parts.mtl"]);
+        assert_eq!(objs.iter().map(|o| o.color).collect::<Vec<_>>(), [Some([1.0, 0.0, 0.0]), Some([0.0, 0.5, 0.25])]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Two libraries on one line, one kept elsewhere when the file was written; grey as one
+        // number; a colour past 1; two materials of one colour; and two of different colours.
+        let faces = "v 0 0 0\nv 1 0 0\nv 0 1 0\n";
+        let src = format!(
+            "mtllib C:\\work\\a.mtl b.mtl\n{faces}o Grey\nusemtl grey\nf 1 2 3\no Same\nusemtl hot\nf 1 2 3\nusemtl hot too\nf 1 2 3\no Two\nf 1 2 3\nusemtl grey\nf 1 2 3\no Unknown\nusemtl gone\nf 1 2 3\n"
+        );
+        let mut library = |name: &str| match name {
+            "a.mtl" => Ok("\u{feff}newmtl grey\nKd 0.5\n".as_bytes().to_vec()),
+            "b.mtl" => Ok(b"newmtl hot\n\tKa 0 0 0\n\tKd 2 0.25 0\nnewmtl hot too\nKd 1 0.25 0\nnewmtl odd\nKd spectral f.rfl\n".to_vec()),
+            other => Err(format!("no {other}")),
+        };
+        let (objs, warnings) = super::read_obj(src.as_bytes(), "x", &mut library).unwrap();
+        assert_eq!(objs.iter().map(|o| o.color).collect::<Vec<_>>(), [Some([0.5; 3]), Some([1.0, 0.25, 0.0]), None, None]);
+        assert_eq!(warnings, ["1 body(ies) have faces of more than one colour and keep the default colour"]);
+    }
+
+    /// The ways an OBJ names its libraries and materials: a library that is missing does not hide the
+    /// next one, a comment is no part of a name, and a `#` in a name is.
+    #[test]
+    fn material_and_library_names_are_read_as_programs_write_them() {
+        let colors = |libraries: &str, materials: &[&str]| {
+            let used: String = materials.iter().map(|m| format!("usemtl {m}\nf 1 2 3\n")).collect();
+            let src = format!("{libraries}\nv 0 0 0\nv 1 0 0\nv 0 1 0\n{used}");
+            let mut asked = Vec::new();
+            let (objs, warnings) = super::read_obj(src.as_bytes(), "x", &mut |name| {
+                asked.push(name.to_string());
+                match name {
+                    "a.mtl" => {
+                        Ok(b"newmtl red # as on the drawing\nKd 1 0 0\nnewmtl Material #25\nKd 0 1 0\nnewmtl Material #26\nKd 0 0 1\n".to_vec())
+                    }
+                    "b one.MTL" => Ok(b"newmtl blue\nKd 0 0 1\n".to_vec()),
+                    _ => Err("no such file".into()),
+                }
+            })
+            .unwrap();
+            (objs[0].color, asked, warnings.len())
+        };
+        let (red, green, blue) = (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), Some([0.0, 0.0, 1.0]));
+        assert_eq!(colors("mtllib a.mtl # colours", &["red # note"]), (red, vec!["a.mtl".into()], 0));
+        assert_eq!(colors("mtllib a.mtl", &["Material #25"]).0, green);
+        assert_eq!(colors("mtllib a.mtl", &["Material #26"]).0, blue);
+        assert_eq!(colors("mtllib gone.mtl a.mtl", &["red"]), (red, vec!["gone.mtl".into(), "a.mtl".into()], 1));
+        assert_eq!(colors("mtllib a.mtl sub/b one.MTL", &["blue"]), (blue, vec!["a.mtl".into(), "b one.MTL".into()], 0));
+        assert_eq!(colors("mtllib a.mtl sub/b one.MTL", &["red"]).0, red);
+        // Every name on a line counts to the most that are read, and the rest are not passed over in silence.
+        let many: String = (0..20).map(|k| format!(" {k}.mtl")).collect();
+        let (color, asked, warnings) = colors(&format!("mtllib{many}"), &["red"]);
+        assert_eq!((color, asked.len(), warnings), (None, MAX_LIBRARIES, MAX_LIBRARIES + 1));
+        // One colour among many materials is still another colour.
+        let used: Vec<String> = (0..100).map(|k| format!("gone {k}")).chain(["red".into()]).collect();
+        let used: Vec<&str> = used.iter().map(String::as_str).collect();
+        assert_eq!(colors("mtllib a.mtl", &used), (None, vec!["a.mtl".into()], 1));
+    }
+
+    /// A library that is not there is named in a warning and the bodies still come in; one no face
+    /// uses is not read; and a name never leaves the file's folder.
+    #[test]
+    fn a_missing_material_library_is_a_warning() {
+        let src = "mtllib gone.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl red\nf 1 2 3\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!((objs.len(), objs[0].color), (1, None));
+        assert_eq!(warnings, ["the material library `gone.mtl` could not be read, so bodies keep the default colour: no files here"]);
+        let (_, warnings) = read_obj(src.replace("usemtl red\n", "").as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for (name, file) in [("../../a.mtl", Some("a.mtl")), ("/etc/a.mtl", Some("a.mtl")), ("..", None), ("C:a.mtl", None), ("a/", None)] {
+            assert_eq!(beside(name).ok(), file, "{name}");
+        }
+    }
 
     #[test]
     fn lines_points_and_free_form_elements_are_counted_as_left_out() {

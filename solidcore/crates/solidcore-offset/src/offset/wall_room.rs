@@ -322,6 +322,55 @@ impl FaceSet {
         let (r, _) = self.nearest(k, live, p)?;
         Ok(r.is_finite() && r >= h)
     }
+
+    /// The faces nearer to `p` than `h`, each with its nearest point. A face whose solve ends in
+    /// an operation failure is skipped, as in `nearest`.
+    fn nearer_than(
+        &self,
+        k: &Kernel,
+        live: &LiveBrepObjects<'_, '_>,
+        p: Point3,
+        h: f64,
+    ) -> Result<Vec<(FaceId, Point3)>> {
+        let mut found = Vec::new();
+        for ((&f, shape), bx) in self.faces.iter().zip(&self.shapes).zip(&self.boxes) {
+            if box_distance(bx, p) >= h {
+                continue;
+            }
+            match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
+                Ok(c) if c.distance < h => found.push((f, c.point)),
+                Err(e) if !e.is_operation_failure() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether faces of this set, walls of `b`, are nearer to `p` than `h`, and every one of them
+    /// only at an edge past which the hollow opens square, one of `rims` ([`square_rims`]).
+    #[allow(clippy::too_many_arguments)]
+    fn thin_out(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        live: &LiveBrepObjects<'_, '_>,
+        p: Point3,
+        h: f64,
+        rims: &[(FaceId, EdgeId)],
+        within: f64,
+    ) -> Result<bool> {
+        let near = self.nearer_than(k, live, p, h)?;
+        for &(f, foot) in &near {
+            let mut on_rim = false;
+            for &(_, e) in rims.iter().filter(|rim| rim.0 == f) {
+                on_rim |= closest_point(k, b, e, foot)?.is_some_and(|c| c.distance <= within);
+            }
+            if !on_rim {
+                return Ok(false);
+            }
+        }
+        Ok(!near.is_empty())
+    }
 }
 
 /// The distance from `p` to the box `(lo, hi)`: 0 inside it.
@@ -831,6 +880,11 @@ pub(crate) fn opening_lost(
 /// is not open. A hollow has sharp corners, so each of its points is the wall or more from all
 /// of them. Where a wall of it is cut in the wrong place, the piece too many ends nearer.
 ///
+/// Where a wall runs smoothly into an open face, as a round into an open side, or turns outward
+/// from it, as the floor of a slot whose end is open, the hollow ends square to the open face along
+/// their common edge ([`square_rims`]). So a point of the hollow whose nearest point on a wall is
+/// on such an edge may be nearer.
+///
 /// Tested from both sides at the ends, the middle and the quarters of the edges: of every face
 /// of `made` that is not on `b` (and at a point inside it) to the faces of `b`, and of those to
 /// the hollow's. `false` where one of them cannot be measured.
@@ -851,6 +905,11 @@ pub(crate) fn wall_kept(
         }
     }
     let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let rims = match square_rims(k, &mut read, open) {
+        Ok(found) => found,
+        Err(e) if e.is_operation_failure() => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let query = BrepQuery::of_brep(&read);
     let identity = query.effective_identity();
     let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
@@ -870,7 +929,10 @@ pub(crate) fn wall_kept(
         let mut points = edge_points(k, made, f)?;
         points.push(inside);
         for p in points {
-            if !walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+            if walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+                continue;
+            }
+            if !walls.thin_out(k, b, &objects, p, wall - on, &rims, on)? {
                 return Ok(false);
             }
         }
@@ -888,12 +950,71 @@ pub(crate) fn wall_kept(
         for p in edge_points(k, b, f)? {
             k.check_cancelled(OP)?;
             // (a point of an edge the opening shares is a point of the wall like any other)
-            if !hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
+            if hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
+                continue;
+            }
+            let near = hollow.nearer_than(k, &result_objects, p, wall - on)?;
+            if near.is_empty() {
                 return Ok(false);
+            }
+            for (_, q) in near {
+                if !walls.thin_out(k, b, &objects, q, wall - on, &rims, on)? {
+                    return Ok(false);
+                }
             }
         }
     }
     Ok(true)
+}
+
+/// The sine of the turn up to which [`square_rims`] takes a wall as running smoothly into an open
+/// face, 0.1 degrees.
+const SMOOTH_RIM: f64 = 1.745e-3;
+
+/// The edges a wall of the solid `b` shares with one of the faces `open` without running to the
+/// inner side of it: past them the inset of the wall has nothing to meet, and the hollow opens
+/// square to the open face. Each edge with its wall.
+///
+/// # Errors
+/// Those of the topology and of evaluating the faces at their edges.
+fn square_rims(k: &Kernel, b: &mut Brep, open: &[FaceId]) -> Result<Vec<(FaceId, EdgeId)>> {
+    let mut found = Vec::new();
+    for e in brep_p1::edges(b, None)? {
+        k.check_cancelled(OP)?;
+        // the uses of the edge on the outer sides of its faces
+        let (mut of_walls, mut of_open) = (Vec::new(), Vec::new());
+        for u in edge::edgeuses(b, e, None, None)? {
+            let (Some(f), on) = (eu1::face(b, u)?, eu1::faceuse(b, u)?) else {
+                continue;
+            };
+            if on.is_some() && on == outer_faceuse(b, f)? {
+                if open.contains(&f) {
+                    of_open.push(u);
+                } else {
+                    of_walls.push((f, u));
+                }
+            }
+        }
+        let ivl = b.edge(e)?.interval;
+        for &(f, wall_use) in &of_walls {
+            for &open_use in &of_open {
+                let mut square = true;
+                for part in [0.05, 0.5, 0.95] {
+                    let t = ivl.evaluate(part);
+                    square &= match (side_at(k, b, wall_use, t)?, side_at(k, b, open_use, t)?) {
+                        (Some((_, _, along_wall)), Some((_, inward, _))) => {
+                            along_wall.dot(inward) <= SMOOTH_RIM
+                        }
+                        _ => false,
+                    };
+                }
+                if square {
+                    found.push((f, e));
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The ends, the middle and the quarters of every edge of face `f` that has a curve.
@@ -909,6 +1030,83 @@ fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
         }
     }
     Ok(points)
+}
+
+/// How far, in walls, [`behind_dropped_pieces`] steps off a dropped piece into the hollow it bounded.
+const INTO_THE_HOLLOW: f64 = 0.01;
+
+/// Points of face `f` of a merged inset, for [`behind_dropped_pieces`]: one inside it, and those
+/// halfway from it to the middles of its edges. On a plane these lie on the face's plane, though
+/// not always in the face. Empty where the face gives none.
+///
+/// # Errors
+/// Those of the evaluations but operation failures.
+pub(crate) fn piece_points(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Vec<Point3>> {
+    let inside = match calculate_an_internal_point(k, b, f) {
+        Ok(p) => p,
+        Err(e) if e.is_operation_failure() => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut points = vec![inside];
+    for e in face_edges(b, f)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let middle = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+        points.push(inside + (middle - inside) * 0.5);
+    }
+    Ok(points)
+}
+
+/// (not upstream, solidcraft#32440) Points of the solid `b` just behind the `dropped` ones, the
+/// points of faces a merged inset by `wall` made and did not keep: of those that lie the wall from
+/// the nearest face but the `open` ones, with room for the hollow behind them. Such a piece can
+/// have bounded a pocket of the hollow that did not close and was left solid. The caller proves
+/// it (`cavity::solid_where_hollow`): these are only the places to
+/// look at.
+///
+/// # Errors
+/// Those of the closest-point solves and the cancel token.
+pub(crate) fn behind_dropped_pieces(
+    k: &mut Kernel,
+    b: &Brep,
+    dropped: &[Point3],
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Vec<Point3>> {
+    let mut found = Vec::new();
+    let mut walls = FaceSet::new();
+    for f in brep_p1::faces(b, None)? {
+        if dropped.is_empty() || !open.contains(&f) && !walls.add(k, b, f)? {
+            return Ok(found);
+        }
+    }
+    let on = RESOLUTION * b.tolerance();
+    let into = INTO_THE_HOLLOW * wall;
+    if walls.faces.is_empty() || into <= 2.0 * on {
+        return Ok(found);
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    for &p in dropped {
+        k.check_cancelled(OP)?;
+        if !walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+            continue;
+        }
+        let (away, Some(foot)) = walls.nearest(k, &objects, p)? else {
+            continue;
+        };
+        if away > wall + on {
+            continue;
+        }
+        let behind = p + (p - foot) * (into / away);
+        if walls.clear_of(k, &objects, behind, wall + into - on, usize::MAX)? {
+            found.push(behind);
+        }
+    }
+    Ok(found)
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid
