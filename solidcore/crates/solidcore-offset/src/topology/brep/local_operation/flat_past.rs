@@ -194,6 +194,17 @@ impl Bound {
         }
     }
 
+    /// Whether a face on the tool's surface with the outward normal `n` at its point `p` has its
+    /// solid on the inside of the tool.
+    fn fills_behind(&self, p: Point3, n: Vec3) -> bool {
+        let out = match *self {
+            Self::Behind { z, .. } => z,
+            Self::Round { at, axis, .. } => (p - at) - axis * (p - at).dot(axis),
+            Self::Ball { at, .. } => p - at,
+        };
+        n.dot(out) > 0.0
+    }
+
     /// Whether the box `extent` lies wholly inside the tool (`Some(true)`) or wholly outside
     /// it (`Some(false)`), each by more than `tol`; `None` where it may cross its surface.
     fn side_of(&self, extent: &Extent3d, tol: f64) -> Option<bool> {
@@ -1299,6 +1310,50 @@ fn ends_at_a_level(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId) -> Result<boo
     Ok(level > f64::NEG_INFINITY && top - level <= m.tol)
 }
 
+/// Whether the way up from a foot on the face `g`, from the first of the `sides` of the tools to
+/// the second, can lead out of what is over that foot: from the void into the solid (a hole that
+/// closes), or from the solid into the void (a post that leans away).
+///
+/// Each of the two needs a surface that the way crosses with the other of them behind it. Out
+/// past the slanted side of a head there is none for a foot beside the shaft, which is in the void:
+/// that side has the solid before it and the void behind.
+fn turns_over(
+    k: &Kernel,
+    b: &Brep,
+    m: &Moved<'_>,
+    supports: &[AnalyticSupport],
+    tools: &[(Brep, Bound)],
+    g: FaceId,
+    sides: [&[bool]; 2],
+) -> Result<bool> {
+    let [old, new] = sides;
+    // for each face on a surface that the way crosses, whether it leads into the solid there
+    let mut into = Vec::new();
+    // whether the foot is in the solid
+    let mut within = None;
+    for f in bp1::faces(b, None)? {
+        let Some(s) = face_ops::surface(b, f)?.and_then(AnalyticSupport::of) else {
+            continue;
+        };
+        for (((known, (_, bound)), was), is) in supports.iter().zip(tools).zip(old).zip(new) {
+            if (f != g && was == is) || !same_surface(known, &s, m.tol) {
+                continue;
+            }
+            let Some((at, n)) = outward(k, b, f)? else {
+                return Ok(true);
+            };
+            let inside = bound.fills_behind(at, n);
+            if f == g {
+                within = Some(*was == inside);
+            }
+            if was != is {
+                into.push(*is == inside);
+            }
+        }
+    }
+    Ok(within.is_none_or(|solid| into.iter().any(|&x| x != solid)))
+}
+
 /// Whether, on the way out, a hole beside the moved faces closes over the foot of a wall that
 /// none of them has an edge on: at the old plane the hole has taken all of that wall (the side of
 /// a tooth, drilled into at its corner, or a chamfer narrower than the hole through it). The wall
@@ -1307,8 +1362,8 @@ fn ends_at_a_level(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId) -> Result<boo
 ///
 /// The hole gives such a wall free from an end, or between two holes, and by as little as the move
 /// goes past that place. So its foot is told whole, not at some points of it: in stretches, each
-/// halved until it lies to one side of every tool. Only the face the wall ends on tells that it
-/// closes: what else the way passes there (the slanted side of a head, beside its shaft) does not.
+/// halved until it lies to one side of every tool. What the way passes there may also have nothing
+/// to do with the wall (the slanted side of a head, for a foot beside its shaft): [`turns_over`].
 ///
 /// Of a hole that also opens on another level of the body, the walls below a level are left out:
 /// what is over them is outside at any height. One that rises from it (a pocket's, of which the
@@ -1333,10 +1388,9 @@ fn passes_a_wall(
             .collect()
     };
     for &g in &m.beside {
-        let Some(of) = support(g)?.filter(|s| !runs_along(s, m.n)) else {
+        if support(g)?.is_none_or(|s| runs_along(&s, m.n)) {
             continue;
-        };
-        let own = supports.iter().position(|s| same_surface(s, &of, m.tol));
+        }
         let mut feet = Vec::new();
         let mut open = false;
         for e in face4::edges(b, g, None, false, None)? {
@@ -1389,14 +1443,13 @@ fn passes_a_wall(
                 let Some(old) = sides(over - m.way * depth) else {
                     continue;
                 };
-                if own.is_some_and(|x| old.get(x) == new.get(x)) {
-                    continue;
-                }
                 for (cell, _) in cells
                     .iter_mut()
                     .filter(|(_, sides)| old != new && *sides == new)
                 {
-                    if holds(k, cell, over, m.tol)? {
+                    if holds(k, cell, over, m.tol)?
+                        && turns_over(k, b, m, supports, tools, g, [&old, &new])?
+                    {
                         return Ok(true);
                     }
                 }

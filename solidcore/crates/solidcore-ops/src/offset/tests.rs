@@ -25335,7 +25335,9 @@ fn a_flat_moved_out_closes_a_side_hole_beside_any_number_of_holes_pockets_and_no
 /// hole drilled square into it (the corner was filled over the hole, 0.4 too much), also where the
 /// top stops just past the place where the hole is as wide as the chamfer, and only the two ends
 /// of the chamfer are back (0.0006 too much). And for a side of a six-sided pocket of which the hole
-/// has left only the two ends, on the pocket's floor (its corners ran on over the hole).
+/// has left only the two ends, on the pocket's floor (its corners ran on over the hole). And for a
+/// notch over whose foot a slot leans, flat-sided: the slot closes with its other side, not with
+/// the one the notch stands on.
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -25402,6 +25404,27 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
         match face_at_z_moved(&pocketed(12.0), 12.0, (5.0, 5.0), d) {
             Ok(v) if rel(v, want) > 1e-9 => {
                 wrong.push(format!("pocket, out {d}: {v}, expected {want}"));
+            }
+            _ => {}
+        }
+    }
+    // a notch 4 wide, x 10 to 14, and a slot from x = z - 12 to x = z - 2: over the notch's foot
+    // from z = 12, and past it from 22
+    let slotted = |height: f64| {
+        let b = make_box([0.0; 3], [40.0, 20.0, height]).unwrap();
+        let b = cut(b, make_box([10.0, -1.0, -1.0], [4.0, 3.0, 80.0]).unwrap());
+        let half = 0.5_f64.sqrt();
+        let slot = make_box([-12.0 * half, -1.0, -60.0], [10.0 * half, 11.0, 120.0]).unwrap();
+        let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 0.25 * PI).unwrap();
+        slot.transform(&lean).unwrap();
+        // and, as above, a hole that closes on the way
+        cut(cut(b, slot), x_cylinder(-5.0, 15.0, 18.6, 1.5, 10.0))
+    };
+    for d in [1.0, 3.0, 5.0, 8.0] {
+        let want = volume(&slotted(20.0 + d));
+        match face_at_z_moved(&slotted(20.0), 20.0, (30.0, 15.0), d) {
+            Ok(v) if rel(v, want) > 1e-9 => {
+                wrong.push(format!("leaning slot, out {d}: {v}, expected {want}"));
             }
             _ => {}
         }
