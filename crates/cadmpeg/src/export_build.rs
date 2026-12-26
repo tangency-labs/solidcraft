@@ -164,7 +164,7 @@ pub(crate) fn design_for(
     writes: Writes,
 ) -> Result<Built, BuildError> {
     let _span = solidcraft_profile::span("cadmpeg", "export_build.design");
-    let root = clean(&model.name).or_else(|| clean(name)).unwrap_or_else(|| "Design".into());
+    let root = options.root_name.as_deref().and_then(clean).or_else(|| clean(&model.name)).or_else(|| clean(name)).unwrap_or_else(|| "Design".into());
     let mut b = Builder::new(model, options, writes);
     let structure = model.structure.as_ref();
     if structure.is_some() && !writes.products {
@@ -274,6 +274,11 @@ struct Builder<'a> {
     optics: &'a [crate::OpticsPlan],
     /// Each body as its mesh alone ([`crate::ExportOptions::meshes_only`]).
     meshes_only: bool,
+    /// How the physics is written ([`crate::ExportOptions::simulation`]).
+    simulation: crate::Simulation,
+    /// Each placement of a component placed once named after the component
+    /// ([`crate::ExportOptions::component_names`]).
+    component_names: bool,
     /// The stage has Y up ([`crate::ExportOptions::y_up`]).
     y_up: bool,
     /// The colour of a body with none ([`crate::ExportOptions::default_colour`]).
@@ -319,6 +324,8 @@ impl<'a> Builder<'a> {
             decal_count: 0,
             optics: &[],
             meshes_only: options.meshes_only,
+            simulation: options.simulation.clone(),
+            component_names: options.component_names,
             y_up: options.y_up,
             default_colour: options.default_colour,
             optical: HashMap::new(),
@@ -353,7 +360,7 @@ impl<'a> Builder<'a> {
             self.keep_body_names()?;
         }
         if self.writes.own_meshes {
-            self.own_meshes();
+            self.own_meshes()?;
         }
         if !self.writes.planar_pcurves {
             without_planar_pcurves(&mut self.ir);
@@ -403,8 +410,9 @@ impl<'a> Builder<'a> {
 
     /// Each body with no exact shape becomes the mesh of the definition that holds it, which
     /// takes the body's name, colour, visibility and look ([`Writes::own_meshes`]). A look bound
-    /// to the mesh itself (a render setup's textures) stays before the body's.
-    fn own_meshes(&mut self) {
+    /// to the mesh itself (a render setup's textures) stays before the body's. A mesh with a
+    /// collider is placed on its own, so its collider has something to stand on.
+    fn own_meshes(&mut self) -> Result<(), String> {
         let exact: HashSet<&BodyId> = self.ir.geometry.regions.iter().map(|r| &r.body).collect();
         let shapeless: HashMap<BodyId, Body> =
             self.ir.geometry.bodies.iter().filter(|b| !exact.contains(&b.id)).map(|b| (b.id.clone(), b.clone())).collect();
@@ -446,6 +454,7 @@ impl<'a> Builder<'a> {
             s.unproduced.retain(|b| !meshes.contains_key(b));
         }
         self.ir.geometry.bodies.retain(|b| !meshes.contains_key(&b.id));
+        self.place_colliding_meshes(&meshes, &owners, &shapeless)?;
         // The writer writes a placement of one mesh alone, both of one name, as that mesh, hidden
         // where the placement is: a hidden mesh that is all its definition holds hides the
         // definition's placements too.
@@ -467,6 +476,47 @@ impl<'a> Builder<'a> {
         for o in model.occurrences.iter_mut().filter(|o| hidden.contains(&o.prototype)) {
             o.visible = Some(false);
         }
+        Ok(())
+    }
+
+    /// Each collider of a body in `meshes` (the mesh the body became) goes on a placement of that
+    /// mesh alone: a collider stands on a body or a placement, and the writer writes a placement
+    /// of one mesh of its name as that mesh, collider and all. The mesh moves into a definition
+    /// of its own, placed with no offset in the one that held it (`owners`), named as its body
+    /// (`bodies`).
+    fn place_colliding_meshes(
+        &mut self,
+        meshes: &HashMap<BodyId, TessellationId>,
+        owners: &HashMap<BodyId, ProductDefinitionId>,
+        bodies: &HashMap<BodyId, Body>,
+    ) -> Result<(), String> {
+        use cadmpeg_ir::physics::PhysicsTarget;
+        let mut placed: HashMap<TessellationId, ProductDefinitionId> = HashMap::new();
+        for i in 0..self.ir.model.colliders.len() {
+            let Some(PhysicsTarget::Body { body }) = self.ir.model.colliders.get(i).map(|c| c.target.entity.clone()) else { continue };
+            let (Some(mesh), Some(owner)) = (meshes.get(&body), owners.get(&body)) else { continue };
+            let name = bodies.get(&body).and_then(|b| b.name.clone());
+            let key = self.ir.model.product_definitions.len();
+            let definition: ProductDefinitionId = id("product", key)?;
+            let mut own = ProductDefinition::new(definition.clone(), Storage::Embedded);
+            own.kind = Some(ProductDefinitionKind::Object);
+            own.source_name = name.clone();
+            self.owners.insert(definition.clone(), key);
+            self.ir.model.product_definitions.push(own);
+            let occurrence = self.occurrence(self.ir.model.occurrences.len(), &definition, owner, Transform::identity(), name)?;
+            placed.insert(mesh.clone(), definition);
+            if let Some(c) = self.ir.model.colliders.get_mut(i) {
+                c.target.entity = PhysicsTarget::Occurrence { occurrence };
+            }
+        }
+        for t in &mut self.ir.model.tessellations {
+            if let Some(own) = placed.get(&t.id)
+                && let Meshed::Definition { definition, .. } = &mut t.of
+            {
+                *definition = own.clone();
+            }
+        }
+        Ok(())
     }
 
     /// Each definition placed once, holding one body and placing nothing, whose body is named
@@ -525,6 +575,36 @@ impl<'a> Builder<'a> {
                 outer.occurrences.extend(placed);
             }
         }
+        Ok(())
+    }
+
+    /// The collider of body `body` (`b` in the design), as its collision shape asks: its mesh's
+    /// convex hull (`auto` and `mesh`: a moving body collides convex), its bounding box or sphere,
+    /// or none. A cylinder is written as the hull, with a warning.
+    fn add_collider(&mut self, b: &ExportBody, body: &BodyId, shape: solidcraft_doc::CollisionShape) -> Result<(), String> {
+        use cadmpeg_ir::physics::{Collider, ColliderShape, PhysicsTarget};
+        use solidcraft_doc::CollisionShape as Shape;
+        let shape = match shape {
+            Shape::None => return Ok(()),
+            Shape::Auto | Shape::Mesh => ColliderShape::ConvexHull,
+            Shape::Box => ColliderShape::BoundingBox,
+            Shape::Sphere => ColliderShape::BoundingSphere,
+            Shape::Cylinder => {
+                self.warnings.push(format!(
+                    "{}: OpenUSD has no cylinder fitted to a mesh: it collides as its convex hull",
+                    clean(&b.name).unwrap_or_else(|| "a body".into())
+                ));
+                ColliderShape::ConvexHull
+            }
+        };
+        let collider = Collider {
+            id: id::<cadmpeg_ir::ids::ColliderId>("collider", self.ir.model.colliders.len())?,
+            target: cadmpeg_ir::references::InstanceTarget::new(PhysicsTarget::Body { body: body.clone() }),
+            shape,
+            enabled: true,
+            material: None,
+        };
+        self.ir.model.colliders.push(collider);
         Ok(())
     }
 
@@ -860,10 +940,18 @@ impl<'a> Builder<'a> {
                         paths.len()
                     ));
                 }
-                list.push(id);
                 if self.physics {
                     self.add_mass(b, &part.mass, owner);
+                    if part.closed || !hull_of_mesh(part.collision) {
+                        self.add_collider(b, &id, part.collision)?;
+                    } else {
+                        self.warnings.push(format!(
+                            "{}: not a closed solid: it has no collision (a box, sphere or cylinder can be chosen with body.collision)",
+                            clean(&b.name).unwrap_or_else(|| "a body".into())
+                        ));
+                    }
                 }
+                list.push(id);
             }
         }
         for d in self.decals {
@@ -938,7 +1026,12 @@ impl<'a> Builder<'a> {
                 } else {
                     definition.clone()
                 };
-                let id = self.occurrence(made, &target, &owner, placement, clean(&o.name))?;
+                // A component placed once may give its placement its own name.
+                let name = match keys.get(&o.component).and_then(|k| names.get(*k)) {
+                    Some(component) if self.component_names && paths.get(&o.component).copied().unwrap_or(0) == 1 => Some(component.clone()),
+                    _ => clean(&o.name),
+                };
+                let id = self.occurrence(made, &target, &owner, placement, name)?;
                 made += 1;
                 if structure.hidden_placements.contains(&placed)
                     && let Some(occurrence) = self.ir.model.occurrences.last_mut()
@@ -964,13 +1057,14 @@ impl<'a> Builder<'a> {
         if self.physics
             && let Some(design_physics) = &self.model.physics
         {
-            let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &design, &self.masses)?;
+            let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &design, &self.masses, &self.simulation)?;
             self.warnings.extend(physics.warnings);
             self.joints(&design, physics.joints)?;
             self.ir.model.mass_properties.extend(physics.masses);
             self.ir.model.rigid_bodies.extend(physics.rigid_bodies);
             self.ir.model.articulations.extend(physics.articulations);
             self.ir.model.physics_scenes.extend(physics.scenes);
+            self.ir.model.solver_settings.extend(physics.settings);
         }
         Ok(())
     }
@@ -1433,6 +1527,12 @@ impl<'a> Builder<'a> {
         self.ir.model.tessellations.push(t);
         Ok(())
     }
+}
+
+/// Whether a body of collision shape `shape` collides as its mesh's hull because no shape was
+/// chosen for it: an open surface would fill the space it stands around, so it has none.
+fn hull_of_mesh(shape: solidcraft_doc::CollisionShape) -> bool {
+    matches!(shape, solidcraft_doc::CollisionShape::Auto | solidcraft_doc::CollisionShape::Mesh)
 }
 
 pub(crate) use crate::cadir::write_body;

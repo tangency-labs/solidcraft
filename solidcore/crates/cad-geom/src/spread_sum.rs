@@ -80,7 +80,8 @@ pub fn spread_sum(nominal: f64, parts: &[Part], level: f64) -> Option<SpreadSum>
         let part = if sigma > 0.0 { s / sigma } else { 0.0 };
         part * part
     };
-    [min, max]
+    // The ends of the values stand in for a range that is not finite, so the means are checked too.
+    [mean_min, mean_max, min, max]
         .into_iter()
         .all(f64::is_finite)
         .then(|| SpreadSum {
@@ -263,6 +264,15 @@ mod tests {
             normal(1e308, 1e308),
         ] {
             assert_eq!(spread_sum(1e308, &[part], 3.0), None, "{part:?}");
+        }
+        // Ends of its own do not make up for a mean nobody knows.
+        for shift in [f64::NAN, f64::INFINITY] {
+            let part = Part::Varying {
+                shift,
+                sigma: 1.0,
+                ends: Some((-1.0, 1.0)),
+            };
+            assert_eq!(spread_sum(0.0, &[part], 3.0), None, "{part:?}");
         }
         // Neither squares past a double nor squares below one lose the sum: 3 and 4 give 5.
         for scale in [1e200, 1e-200] {

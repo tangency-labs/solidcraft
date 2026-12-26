@@ -133,7 +133,8 @@ enum Attempt {
     Unbuilt(Unbuilt),
 }
 
-/// Runs `plan` on `study`. `stop` is asked before each batch and after the last one.
+/// Runs `plan` on `study`. `stop` is asked before each batch and after each closing dimension's values
+/// are summed up.
 pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<Simulation, SimulationRefusal> {
     if !(1..=MAX_TRIALS).contains(&plan.trials) {
         return Err(SimulationRefusal::Trials);
@@ -301,12 +302,13 @@ fn run(
         }
         first += count as u64;
     }
-    // Whoever stopped a run gets no result, also when the stop came in during the last batch.
-    if stop() {
-        return Err(SimulationRefusal::Cancelled);
-    }
+    // Whoever stopped a run gets no result, also when the stop came in during the last batch or while
+    // the values, up to MAX_VALUES of them, are sorted. A study has at least one closing dimension.
     for (trials, values) in result.closing_dimensions.iter_mut().zip(values) {
         trials.values = Values::of(values);
+        if stop() {
+            return Err(SimulationRefusal::Cancelled);
+        }
     }
     Ok(result)
 }

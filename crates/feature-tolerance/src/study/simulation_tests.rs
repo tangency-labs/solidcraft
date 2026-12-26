@@ -163,6 +163,26 @@ fn a_cancelled_run_has_no_result() {
     }
 }
 
+/// Three dimensions of one batch: a stop that comes in while the values of any of them are summed up is
+/// still one.
+#[test]
+fn a_run_stopped_while_it_sums_up_has_no_result() {
+    let mut study = gap(ZERO_TO_ONE);
+    for name in ["Second", "Third"] {
+        let dimension = ClosingDimension { name: name.into(), ..study.closing_dimensions[0].clone() };
+        study.closing_dimensions.push(dimension);
+    }
+    let plan = Plan { trials: 100, ..Plan::new(1) };
+    // It looks 4 times: before the batch and after each dimension.
+    for stopped_at in 1..=4 {
+        let looks = std::cell::Cell::new(0);
+        let stop = || looks.replace(looks.get() + 1) == stopped_at;
+        let r = simulate(&study, &plan, &stop);
+        assert_eq!(r.err(), (stopped_at < 4).then_some(SimulationRefusal::Cancelled), "stopped at look {stopped_at}");
+        assert_eq!(looks.get(), 4.min(stopped_at + 1));
+    }
+}
+
 /// Parts that never vary close at 0.4 every time, which rounding puts at 0.39999999999999858.
 #[test]
 fn reaching_a_limit_is_good() {
