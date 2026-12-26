@@ -3271,6 +3271,13 @@ impl OffsetExecutive {
                 (BTreeMap::new(), BTreeMap::new())
             };
 
+            // (solidcraft#39040) the walls that turn on round their axis, while the relations tell
+            // which faces were made of them
+            let grown = if moved_skin.is_empty() {
+                Vec::new()
+            } else {
+                self.grown_walls(original)?
+            };
             // (not upstream, solidcraft#35926) where the vertices stood before the merge
             let before_merge = match self.offset_brep() {
                 Some(offset) if self.shell_cavity => Some(vertex_balls(offset)?),
@@ -3421,7 +3428,11 @@ impl OffsetExecutive {
                 // (not upstream) the outer skin did not close and was dropped, and the hollows
                 // of the body or its other pieces were kept as the body: refused as the same skin
                 // alone is (not one that closed and lies inside another piece's material now)
-                if !dropped && super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
+                // (solidcraft#39040) nor is a body without a wall that closed on itself
+                if !dropped
+                    && (self.closed_wall_lost(kernel, &grown, &result)?
+                        || super::breakthrough::moved_skin_lost(&result, &moved_skin)?)
+                {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(SolidError::offset(
                         OP_EXTENDED,
@@ -4165,12 +4176,12 @@ impl OffsetExecutive {
                             None => return Ok(false),
                         },
                     };
-                    let extended = match super::reach::carried_on_by_margin(k, wall, margin, round)
-                    {
-                        Ok(extended) => extended,
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        Err(_) => return Ok(false),
-                    };
+                    let extended =
+                        match super::reach::carried_on_by_margin(k, wall, margin, round, &[]) {
+                            Ok(extended) => extended,
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            Err(_) => return Ok(false),
+                        };
                     let Some(on) = nearest_on(k, &extended, foot)? else {
                         return Ok(false);
                     };
@@ -5427,7 +5438,7 @@ impl OffsetExecutive {
                 // Face-owned surfaces use the caller's result-arena identities.
                 let margin = self.offset_extension_margin(id);
                 let extension = self
-                    .get_create_extended_surface(kernel, key.key.0, surface, margin)?
+                    .extended_offset_face(kernel, key.key.0, id, surface, margin)?
                     .clone();
                 let extension_domain = extension.natural_uv_domain_with_nurb(kernel)?;
                 let extension_trims = if self.has_thread_reach()

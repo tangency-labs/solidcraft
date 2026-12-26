@@ -764,6 +764,22 @@ back before the merge. The per-face work of those steps therefore does not grow 
 rest of the body, such as the walls of earlier threads in a plate. Copying the faces, the merge and
 the checks before and after the operation still visit every face.
 
+**Round walls beside a moved face.** The extension turns a cylinder, cone, sphere or torus on round
+its axis past either side by at most a quarter of the turn the face leaves open, so that it never
+laps itself. A plate's side that ends on a disc round the plate's corner leaves a quarter turn open
+there and may move by up to the disc's radius, past that share. So each corner of a face in a local
+operation gives the run round the axis from where it is to where the new surfaces beside it meet
+the face's own (`LocalReach::runs`, `offset_executive/reach/turns.rs`), and the extension holds the
+runs (`Surface::extended_sides_to_hold`). Where the quarter share holds them all, the extension is
+the same as without them; runs that together take the whole open turn ask nothing. On a torus they
+are held only where each end stays within its share of the open turn (`turn_share`, `runs_within`).
+A wall with no label, as a revolved arc that is no torus or a torus an earlier move carried on, has
+no runs. They only say
+how far to extend, and decide nothing about the result, but for one refusal: a wall whose runs take
+the whole open turn has grown until its two ends meet, so it cannot have shrunk to nothing. Where
+the result has no face of it (the side touches the disc from inside, along one line), the body is
+refused (`closed_wall_lost`, `offset_executive/p1.rs`), as it would be the plate without the disc.
+
 **Tangent edges.** An edge whose faces were tangent in the input is extended and trimmed along its
 old line, unless the reach proves that the new surfaces, a plane and a quadric, cross in every
 normal section of the edge (`LocalReach::crossing`, `local_extension_reach`). The plane then cuts

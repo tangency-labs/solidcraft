@@ -4171,7 +4171,7 @@ mod tests {
 
         assert!(Net::of(&k, wall, 1e-4).unwrap().is_none());
         assert!(Net::of_kept_sweep(&k, wall, 1e-4).unwrap().is_some());
-        let extended = super::super::extended_by_margin(&k, wall, 0.1).unwrap();
+        let extended = super::super::extended_by_margin(&k, wall, 0.1, &[]).unwrap();
         assert!(extended.procedural_sweep().is_none());
         assert!(Net::of(&k, &extended, 1e-4).unwrap().is_some());
         // no sweep, nothing to add to `Net::of`

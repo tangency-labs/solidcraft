@@ -56,8 +56,9 @@ use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
-use crate::surface::extend::TorusForm;
-use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
+use crate::surface::extend::{
+    round_the_axis, AxisRun, Continuity, ExtendRefusal, ExtendedSides, SideExtension, TorusForm,
+};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
 use crate::surface::recognise::{analytic_of, revolved_arc_of};
 use crate::surface::side::BoxSide;
@@ -70,6 +71,7 @@ mod net;
 mod opening;
 mod opening_sides;
 mod quadric;
+mod turns;
 
 pub(in crate::offset) use opening::{opening_crossing, smooth_openings, Held};
 
@@ -251,24 +253,24 @@ pub fn extension_reach(
 /// parameters; an extension meets its distance at the middle of each side, and a margin is
 /// needed at every station of it (#2908), so where the rows narrow along a side it is
 /// asked again, scaled by the shortest length across (Ruled: the lengths at a station grow
-/// together). A margin of 0 is `base` itself.
+/// together). Round the axis of a surface that turns about one it holds `runs` too
+/// ([`extended_to_hold`]). A margin of 0 is `base` itself.
 ///
 /// # Errors
 ///
 /// Those of the extension, but its refusal of the larger distance asked again (a surface
 /// that cannot go that far keeps what it has).
-pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
+pub(crate) fn extended_by_margin(
+    k: &Kernel,
+    base: &Surface,
+    margin: f64,
+    runs: &[AxisRun],
+) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());
     }
-    let extend = |asked: f64| {
-        base.extended_sides_keeping_parameters(
-            k,
-            &BoxSide::ALL,
-            crate::surface::extend::Continuity::Ruled,
-            asked,
-        )
-    };
+    let extend =
+        |asked: f64| extended_to_hold(k, base, &BoxSide::ALL, Continuity::Ruled, asked, runs);
     let mut made = extend(margin)?;
     if let Some(shortest) = shortest_across(k, base, &made)? {
         if shortest < margin * (1.0 - 1.0e-9) {
@@ -282,6 +284,50 @@ pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Res
         }
     }
     Ok(made.surface)
+}
+
+/// Whether `runs` take the whole turn `base` leaves open round its axis: its two ends meet, and no
+/// extension by `margin` holds them ([`extended_to_hold`]).
+pub(super) fn takes_the_open_turn(
+    k: &Kernel,
+    base: &Surface,
+    margin: f64,
+    runs: &[AxisRun],
+) -> bool {
+    matches!(
+        base.extended_sides_to_hold(k, &BoxSide::ALL, Continuity::Ruled, margin, runs),
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::OverATurn,
+            ..
+        })
+    )
+}
+
+/// `base` extended past `sides` by `margin`, keeping its parameters, and round its axis far enough
+/// to hold `runs` (a local operation's, [`LocalReach::runs`]; solidcraft#39040). Runs that take
+/// the whole turn it leaves open ask nothing: no extension holds them.
+///
+/// # Errors
+///
+/// Those of the extension.
+fn extended_to_hold(
+    k: &Kernel,
+    base: &Surface,
+    sides: &[BoxSide],
+    how: Continuity,
+    margin: f64,
+    runs: &[AxisRun],
+) -> Result<ExtendedSides> {
+    if !runs.is_empty() {
+        match base.extended_sides_to_hold(k, sides, how, margin, runs) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::OverATurn,
+                ..
+            }) => {}
+            made => return made,
+        }
+    }
+    base.extended_sides_keeping_parameters(k, sides, how, margin)
 }
 
 /// How many reaches round a torus's tube are tried, each shorter than the last.
@@ -308,6 +354,11 @@ const TUBE_GAP: f64 = 1.0 - 2.0 * TUBE_SHARE;
 /// proved a torus to its last bits, or whose centre is past the axis (a barrel's wall), carries on
 /// round its arc too ([`arc_carried_on`], #37284).
 ///
+/// `runs` round the axis are held (#39040), on a torus only where that keeps both ends within
+/// their share ([`runs_within`]). None is held on a torus with no label ([`carried_on_form`]) or
+/// on such an arc ([`arc_carried_on`]): [`turns::Turning::of`] reads the axis off a surface's
+/// label, so those walls have no runs, and they carry on as far as they did without them.
+///
 /// # Errors
 ///
 /// Those of [`extended_by_margin`]; for a torus only a cancellation.
@@ -316,14 +367,16 @@ pub(super) fn carried_on_by_margin(
     base: &Surface,
     margin: f64,
     round: &Rounds,
+    runs: &[AxisRun],
 ) -> Result<Surface> {
     if margin == 0.0 || !round.takes(k, base)? {
-        return extended_by_margin(k, base, margin);
+        return extended_by_margin(k, base, margin, runs);
     }
     let Some(torus) = as_torus(k, base)? else {
         return match arc_of(k, base, 0.0)? {
+            // (it has no runs to hold)
             Some(arc) if !round.arcs_straight => arc_carried_on(k, base, &arc, margin),
-            _ => extended_by_margin(k, base, margin),
+            _ => extended_by_margin(k, base, margin, runs),
         };
     };
     let turn = match arc_of(k, &torus, 0.0)? {
@@ -341,18 +394,61 @@ pub(super) fn carried_on_by_margin(
             _ => margin,
         },
     };
+    let runs = runs_within(k, &torus, margin.min(turn), turn, runs)?;
     if margin <= share.min(turn) {
-        return carried_round(k, &torus, &BoxSide::ALL, margin);
+        return carried_round(k, &torus, &BoxSide::ALL, margin, runs);
     }
     // the tube's ends as far as they may go, then the sides round the axis, if it is not a
     // full turn, as far as those may
     let (axis, tube): (Vec<BoxSide>, Vec<BoxSide>) = BoxSide::ALL.iter().partition(|&&side| {
         torus_of(&torus).is_some_and(|(carrier, _)| round_the_axis(carrier, side) == Some(true))
     });
-    let grown = carried_round(k, &torus, &tube, margin.min(share))?;
+    let grown = carried_round(k, &torus, &tube, margin.min(share), &[])?;
     match as_torus(k, &grown)? {
-        Some(grown) => carried_round(k, &grown, &axis, margin.min(turn)),
+        Some(grown) => carried_round(k, &grown, &axis, margin.min(turn), runs),
         None => Ok(grown),
+    }
+}
+
+/// Those of `runs` that `torus`, carried on round its axis by `margin`, holds: all of them where
+/// each end stays within `turn`, its share of the turn left open ([`turn_share`]), else none. Of the
+/// two limits the smaller one wins, so an end never goes past its share for a run.
+///
+/// # Errors
+///
+/// Only a cancellation.
+fn runs_within<'a>(
+    k: &Kernel,
+    torus: &Surface,
+    margin: f64,
+    turn: f64,
+    runs: &'a [AxisRun],
+) -> Result<&'a [AxisRun]> {
+    if runs.is_empty() || turn == f64::INFINITY {
+        return Ok(runs);
+    }
+    let mut carrier = torus;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    let about: Vec<BoxSide> = BoxSide::ALL
+        .into_iter()
+        .filter(|&side| round_the_axis(carrier, side) == Some(true))
+        .collect();
+    match torus.extended_sides_to_hold(k, &about, Continuity::Natural, margin, runs) {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(made)
+            if made.sides.iter().all(|side| match side {
+                SideExtension::Extended(by) | SideExtension::UpToLimit(by) => {
+                    by.enclosure.upper <= turn * (1.0 + 1.0e-9)
+                }
+                _ => true,
+            }) =>
+        {
+            Ok(runs)
+        }
+        // (runs that take the whole turn left open are held by no extension)
+        Ok(_) | Err(_) => Ok(&[]),
     }
 }
 
@@ -396,7 +492,8 @@ fn carried_on_form(
     };
     match grown {
         Some(grown) => Ok(grown),
-        None => carried_round(k, torus, &BoxSide::ALL, margin.min(turn)),
+        // (it has no runs to hold)
+        None => carried_round(k, torus, &BoxSide::ALL, margin.min(turn), &[]),
     }
 }
 
@@ -610,7 +707,7 @@ fn arc_carried_by(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Re
     let mut grown = base.clone();
     for side in BoxSide::ALL {
         let Some(share) = arc_share(k, base, arc, side)? else {
-            grown = carried_round(k, &grown, &[side], margin.min(turn))?;
+            grown = carried_round(k, &grown, &[side], margin.min(turn), &[])?;
             continue;
         };
         // one step goes less than half a turn round (its weights), so on in steps
@@ -620,7 +717,7 @@ fn arc_carried_by(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Re
             if left <= ARC_TOL {
                 break;
             }
-            grown = carried_round(k, &grown, &[side], left)?;
+            grown = carried_round(k, &grown, &[side], left, &[])?;
             let now = place_on_arc(k, &grown, arc, side, 0.0)?;
             let gone = short_turn(at, now) * share.signum() * minor;
             if gone <= ARC_TOL {
@@ -901,21 +998,22 @@ fn torus_of(surface: &Surface) -> Option<(&Surface, f64)> {
     }
 }
 
-/// `torus` with `sides` carried on round it by `margin`, or as far as they go where that is less.
+/// `torus` with `sides` carried on round it by `margin`, or as far as they go where that is less,
+/// those round its axis far enough to hold `runs`.
 /// `torus` itself where they go nowhere: straight on is never the torus.
 ///
 /// # Errors
 ///
 /// Only a cancellation.
-fn carried_round(k: &Kernel, torus: &Surface, sides: &[BoxSide], margin: f64) -> Result<Surface> {
+fn carried_round(
+    k: &Kernel,
+    torus: &Surface,
+    sides: &[BoxSide],
+    margin: f64,
+    runs: &[AxisRun],
+) -> Result<Surface> {
     let made = as_far_as_it_goes(margin, &|asked| {
-        let made = torus.extended_sides_keeping_parameters(
-            k,
-            sides,
-            crate::surface::extend::Continuity::Natural,
-            asked,
-        )?;
-        Ok(made.surface)
+        Ok(extended_to_hold(k, torus, sides, Continuity::Natural, asked, runs)?.surface)
     })?;
     Ok(made.unwrap_or_else(|| torus.clone()))
 }
@@ -5704,8 +5802,18 @@ pub fn local_extension_reach_across(
     // the balls the near-parallel pairs' decisions hold in, checked against the face's
     // extension once its margin is known
     let mut horizons: Vec<Horizon> = Vec::new();
+    // (solidcraft#39040) the axis the face's new surface turns about, if it has one
+    let turning = match own_face {
+        Some(face) => match moved.iter().chain(kept).find(|(f, _)| *f == face) {
+            Some((_, given)) => turns::Turning::of(given),
+            None => crate::topology::face::p2::surface(b, face)?.and_then(turns::Turning::of),
+        },
+        None => None,
+    };
     for lu in eu::faceuse_loopuses(b, faceuse, false, None)? {
+        let mut before = loopuse::edgeuses(b, lu, None, None)?.last().copied();
         for edgeuse in loopuse::edgeuses(b, lu, None, None)? {
+            let last = before.replace(edgeuse);
             let Some(e) = eu::edge(b, edgeuse)? else {
                 continue;
             };
@@ -5733,6 +5841,28 @@ pub fn local_extension_reach_across(
                     &mut found,
                     &mut horizons,
                 )?;
+                if let (Some(turning), Some(last)) = (&turning, last) {
+                    let beside = |u: EdgeuseId| -> Result<Option<FaceId>> {
+                        Ok(match eu::radial(b, u)? {
+                            Some(r) => eu::face(b, r)?.filter(|f| Some(*f) != own_face),
+                            None => None,
+                        })
+                    };
+                    if let (Some(f), Some(g)) = (beside(last)?, beside(edgeuse)?) {
+                        let (f_moved, g_moved) = (is_moved(Some(f)), is_moved(Some(g)));
+                        if own_moved || f_moved || g_moved {
+                            let p = crate::topology::vertex::point(b, vertex)?;
+                            let (c, d) = (class_of(b, Some(f))?, class_of(b, Some(g))?);
+                            found.runs.extend(turning.runs(
+                                p,
+                                own_moved,
+                                [(&c, f_moved), (&d, g_moved)],
+                                tangent_sine,
+                                tolerance,
+                            ));
+                        }
+                    }
+                }
             }
             let (radial, seam) = match eu::radial(b, edgeuse)? {
                 Some(r) if r != edgeuse && eu::face(b, r)? != own_face => (Some(r), false),
@@ -6369,8 +6499,13 @@ fn extension_within(
         .find(|(f, _)| *f == face)
         .map_or(surface, |(_, s)| *s);
     // the executive's margin for the face (`record_extension_reach`) and its extension
-    let extension =
-        carried_on_by_margin(k, new, (found.reach + found.shift).max(tolerance), round)?;
+    let extension = carried_on_by_margin(
+        k,
+        new,
+        (found.reach + found.shift).max(tolerance),
+        round,
+        &found.runs,
+    )?;
     let extended_domain = extension.natural_uv_domain_with_nurb(k)?;
     let net_box = |s: &Surface, d: &Extent2d| -> Result<Option<[f64; 6]>> {
         Ok(s.calculate_bounding_box(k, d, [true, false, false], false)?
@@ -7371,6 +7506,9 @@ pub struct LocalReach {
     /// ([`quadric::Radical::crosses`]): they meet at an angle, even where the faces were
     /// tangent in the input.
     pub crossing: Vec<crate::topology::EdgeId>,
+    /// Where the face's corners go round the axis its new surface turns about
+    /// ([`turns::Turning::runs`]), for its extension to hold them.
+    pub runs: Vec<AxisRun>,
 }
 
 /// Every face at `vertex` other than `own` (each once): its edge neighbours at the vertex
@@ -11165,7 +11303,7 @@ mod tests {
             .unwrap();
         let centre = Vec3::new(0.5, 1.0, 3.0);
         let surface = b.face(top).unwrap().surface.as_ref().unwrap();
-        let extension = extended_by_margin(&k, surface, 1.0).unwrap();
+        let extension = extended_by_margin(&k, surface, 1.0, &[]).unwrap();
         let d = extension.natural_uv_domain_with_nurb(&k).unwrap();
         let mut farthest = 0.0_f64;
         for u in [d.min.x, d.max.x] {

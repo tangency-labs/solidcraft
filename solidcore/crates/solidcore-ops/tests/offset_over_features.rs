@@ -1,10 +1,19 @@
 //! A face moved until the fillet that follows it rolls over a pin or a hole on the face beside
 //! it: the fillet is put back round the pin or hole, which stays. Each result is compared with
 //! the same shape made the other way round: moved first, filleted, and the pin joined or the
-//! hole cut last.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+//! hole cut last. And a flat side moved along the round wall it ends on, as far as that wall goes.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::disallowed_methods, // closed-form volumes, not ops geometry
+)]
 
+use std::f64::consts::PI;
+
+use solidcore::math::det;
 use solidcore_ops::blend::{blend, Blend, Corners};
+use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{
     boolean::boolean, make_box, make_cone, make_cylinder, offset_faces, Body, BooleanOp,
     CheckLevel, Error,
@@ -122,6 +131,232 @@ fn a_round_boss_grown_over_a_feature_keeps_it() {
                 Err(e) => failed.push(format!("{what}: {e}")),
             }
         }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+fn line(a: [f64; 2], b: [f64; 2]) -> Curve {
+    Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    }
+}
+
+/// The arc of radius `r` about `c` from `a` to `b`, anticlockwise (`turn` 1) or clockwise (-1).
+fn arc(c: [f64; 2], r: f64, a: [f64; 2], b: [f64; 2], turn: f64) -> Curve {
+    let angle = |p: [f64; 2]| det::atan2(turn * (p[1] - c[1]), p[0] - c[0]);
+    let (start, end) = (angle(a), angle(b));
+    Curve::Arc {
+        center: [c[0], c[1], 0.0],
+        axis: [0.0, 0.0, turn],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start,
+        end: if end > start { end } else { end + 2.0 * PI },
+    }
+}
+
+/// `b` read back from its record, as a design holds it: a wall swept from an arc is a cylinder.
+fn stored(b: &Body) -> Body {
+    Body::from_record(&b.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
+/// The closed `outline` extruded 6 up with its walls drafted by `draft`.
+fn extruded(outline: &[Curve], draft: f64) -> Body {
+    let up = [0.0, 0.0, 1.0];
+    stored(&extrude(outline, up, 6.0, draft, DraftCorner::default(), true).unwrap())
+}
+
+/// A plate 32 square and 6 high drawn with a disc of radius `r` about its corner (32, 32) in the
+/// same outline, on it (`turn` 1) or cut from it (-1), every wall drafted by `draft`.
+fn plate_with_disc(r: f64, turn: f64, draft: f64) -> Body {
+    plate_moved_in(r, turn, draft, [0.0; 2])
+}
+
+/// [`plate_with_disc`] drawn with its sides at the disc at x = `32 - u` and y = `32 - v`.
+fn plate_moved_in(r: f64, turn: f64, draft: f64, [u, v]: [f64; 2]) -> Body {
+    let a = [32.0 - u, 32.0 - (r * r - u * u).sqrt()];
+    let b = [32.0 - (r * r - v * v).sqrt(), 32.0 - v];
+    let outline = [
+        line([0.0, 0.0], [a[0], 0.0]),
+        line([a[0], 0.0], a),
+        arc([32.0, 32.0], r, a, b, turn),
+        line(b, [0.0, b[1]]),
+        line([0.0, b[1]], [0.0, 0.0]),
+    ];
+    extruded(&outline, draft)
+}
+
+/// The area between a diameter of a disc of radius `r` and the chord `u` from it, on one side of
+/// the middle: the integral of √(r² - t²) from 0 to `u`, `(u √(r² - u²) + r² asin(u / r)) / 2`.
+fn strip(r: f64, u: f64) -> f64 {
+    0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r))
+}
+
+/// The area of a plate with a disc of radius `r` about (32, 32), its sides there at `32 - u` and
+/// `32 - v` and the others at `inset`. The plate's corner lies in the disc, so the plate covers a
+/// quarter of it, `π r² / 4`, less the strips the sides moved over, whose shared `u v` came off
+/// twice. A disc on the plate (`turn` 1) adds the rest of it; one cut from it takes that part.
+fn plate_area(r: f64, turn: f64, [u, v]: [f64; 2], inset: f64) -> f64 {
+    let plate = (32.0 - u - inset) * (32.0 - v - inset);
+    let covered = PI * r * r / 4.0 - strip(r, u) - strip(r, v) + u * v;
+    if turn > 0.0 {
+        plate + PI * r * r - covered
+    } else {
+        plate - covered
+    }
+}
+
+/// `b` with its faces at `at` moved `d` has the volume `want`; else what came instead.
+fn moves_to(what: &str, b: &Body, at: &[[f64; 3]], d: f64, want: f64) -> Option<String> {
+    let order = b.to_record().unwrap().1;
+    let faces: Vec<_> = at
+        .iter()
+        .map(|p| b.face_at(&order, *p, 1e-3).unwrap().expect("a face there"))
+        .collect();
+    if let Err(e) = offset_faces(b, &order, &faces, d) {
+        return Some(format!("{what} by {d}: {e}"));
+    }
+    let (got, valid) = (
+        b.volume(1e-10).unwrap(),
+        b.check(CheckLevel::All).unwrap().is_valid(),
+    );
+    ((got - want).abs() > 1e-6 || !valid)
+        .then(|| format!("{what} by {d}: {got}, not {want} (valid: {valid})"))
+}
+
+/// A point of the plate's side y = 32 and one of its side x = 32, clear of the disc.
+const SIDES: [[f64; 3]; 2] = [[0.5, 32.0, 3.0], [32.0, 0.5, 3.0]];
+
+/// A side of the plate that ends on the disc moves inward until it leaves the disc, a radius away,
+/// in one step as in several (#39040): the wall it meets is turned on round its axis as far as the
+/// side goes, not by a quarter of the turn it leaves open (22.5° here, 0.38 of the radius).
+#[test]
+fn a_plate_side_moves_along_the_disc_it_ends_on() {
+    let mut failed = Vec::new();
+    for (r, d) in [
+        (9.0, 8.9),
+        (9.0, -3.4),
+        (9.0, -3.6),
+        (9.0, -6.0),
+        (9.0, -8.9),
+        (4.0, -3.6),
+        (20.0, -18.0),
+    ] {
+        for (side, moved) in [(SIDES[0], [0.0, -d]), (SIDES[1], [-d, 0.0])] {
+            let want = 6.0 * plate_area(r, 1.0, moved, 0.0);
+            let b = plate_with_disc(r, 1.0, 0.0);
+            failed.extend(moves_to(&format!("disc {r}"), &b, &[side], d, want));
+        }
+    }
+    // both sides, whose corner leaves the disc at 9 / √2 = 6.36
+    for d in [3.0, -3.0, -4.0, -6.0] {
+        let want = 6.0 * plate_area(9.0, 1.0, [-d; 2], 0.0);
+        let b = plate_with_disc(9.0, 1.0, 0.0);
+        failed.extend(moves_to("both sides", &b, &SIDES, d, want));
+    }
+    // a disc cut from the corner: the sides meet its wall further on outward
+    for (at, d, moved) in [
+        (&SIDES[..1], 8.9, [0.0, -8.9]),
+        (&SIDES[..1], -5.0, [0.0, 5.0]),
+        (&SIDES[..], 6.0, [-6.0; 2]),
+    ] {
+        let want = 6.0 * plate_area(9.0, -1.0, moved, 0.0);
+        let b = plate_with_disc(9.0, -1.0, 0.0);
+        failed.extend(moves_to("notch", &b, at, d, want));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A side drawn 3 in already, whose wall leaves less than a quarter turn open, moves on and makes
+/// the body that one move from the start makes. That is what the second of two moves in SolidCraft
+/// starts from: it reads the wall the first one leaves back as a cylinder. No moves are chained
+/// here, as the kernel by itself keeps that wall as a spline.
+#[test]
+fn a_plate_side_drawn_further_in_moves_along_the_disc() {
+    let mut failed = Vec::new();
+    for d in [-1.0, -3.0, -5.9] {
+        let b = plate_moved_in(9.0, 1.0, 0.0, [0.0, 3.0]);
+        let want = 6.0 * plate_area(9.0, 1.0, [0.0, 3.0 - d], 0.0);
+        failed.extend(moves_to("step", &b, &[[0.5, 29.0, 3.0]], d, want));
+    }
+    // both sides, the second after the first
+    let b = plate_moved_in(9.0, 1.0, 0.0, [0.0, 5.0]);
+    let want = 6.0 * plate_area(9.0, 1.0, [5.0, 5.0], 0.0);
+    failed.extend(moves_to("other side", &b, &SIDES[1..], -5.0, want));
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Moved by the disc's radius, the side leaves the plate touching the disc, drawn in one outline
+/// with it, along one line, which the move does not build; past it the side has no wall to end on.
+/// Refused, not a body without the disc.
+#[test]
+fn a_plate_side_moved_off_the_disc_is_refused() {
+    for r in [4.0, 9.0, 9.3] {
+        for d in [-r, -r - 1e-12, -r - 1e-8, -r - 0.5] {
+            for at in SIDES {
+                let b = plate_with_disc(r, 1.0, 0.0);
+                let order = b.to_record().unwrap().1;
+                let side = b.face_at(&order, at, 1e-3).unwrap().unwrap();
+                assert!(offset_faces(&b, &order, &[side], d).is_err(), "{r} by {d}");
+            }
+        }
+    }
+}
+
+/// The flat of a D-shaped bar, 4.5 from the axis of a bar of radius 9, moves nearly to the far
+/// side of the bar and nearly to the side it is on. The section under the flat at height `c` is
+/// half the disc and the strip from the diameter to the flat on both sides of the middle:
+/// `π r² / 2 + 2 strip(r, c)`.
+#[test]
+fn a_d_bars_flat_moves_across_the_bar() {
+    let half = 9.0 * det::cos(PI / 6.0);
+    let mut failed = Vec::new();
+    for d in [4.4, 3.0, -4.0, -8.0, -13.0] {
+        let (a, b) = ([-half, 4.5], [half, 4.5]);
+        let outline = [arc([0.0; 2], 9.0, a, b, 1.0), line(b, a)];
+        let bar = extruded(&outline, 0.0);
+        let want = 6.0 * (PI * 81.0 / 2.0 + 2.0 * strip(9.0, 4.5 + d));
+        failed.extend(moves_to("flat", &bar, &[[0.0, 4.5, 3.0]], d, want));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The same with every wall drafted by 0.05: the disc's wall is a cone. At height `z` the walls
+/// stand `w = z tan 0.05` further in and the disc has the radius `9 - w`; a side moved `d` along
+/// its normal stands `d / cos 0.05` further along the plate. The volume is the sections' areas
+/// summed over the height by Simpson's rule, exact to far less than the comparison (64 strips of
+/// smooth areas).
+#[test]
+fn a_drafted_plate_side_moves_along_the_cone_it_ends_on() {
+    let (slope, lean) = (det::tan(0.05), det::cos(0.05));
+    let volume = |d: f64| {
+        let area = |z: f64| {
+            let w = z * slope;
+            plate_area(9.0 - w, 1.0, [w, w - d / lean], w)
+        };
+        let n = 64;
+        let h = 6.0 / f64::from(n);
+        let sum: f64 = (0..n)
+            .map(|i| {
+                let z = f64::from(i) * h;
+                area(z) + 4.0 * area(z + 0.5 * h) + area(z + h)
+            })
+            .sum();
+        sum * h / 6.0
+    };
+    let mut failed = Vec::new();
+    for d in [2.0, -3.0, -4.0, -6.0, -8.0] {
+        let b = plate_with_disc(9.0, 1.0, 0.05);
+        let drawn = b.volume(1e-10).unwrap();
+        assert!(
+            (drawn - volume(0.0)).abs() < 1e-6,
+            "{drawn}, not {}",
+            volume(0.0)
+        );
+        let side = [0.5, 32.0 - 3.0 * slope, 3.0];
+        failed.extend(moves_to("drafted", &b, &[side], d, volume(d)));
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }

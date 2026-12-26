@@ -4960,6 +4960,7 @@ impl OffsetExecutive {
             kernel,
             present(b.face(wf)?.surface.as_ref(), FACE_NO_SURFACE)?,
             2.0 * reach,
+            &[],
         )?;
         let uv_at = |t: f64| -> Result<Point2> {
             let p = uv.evaluate_point(kernel, t)?;
