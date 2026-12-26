@@ -2523,6 +2523,23 @@ fn surface_chamfer_asks_for_its_reference_surface_with_two_sizes_only() {
 }
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
+/// Extend's rows per Extent Type: Back to Bounds has nothing more to choose, and Each Other its
+/// Continuity only.
+#[test]
+fn surface_extend_rows_follow_the_extent_type() {
+    use crate::dialogs_surface::Surf;
+    let own = ["Angle", "Flip", "ui.extend_target_too"];
+    let extent = |back: bool, mutual: bool| {
+        move |d: &mut Dialog| {
+            if let Kind::Surface(Surf::Extend { bounds, each_other, .. }) = &mut d.kind {
+                (*bounds, *each_other) = (back, mutual);
+            }
+        }
+    };
+    check_form_with("surface.extend", &["Extent Type", "Distance", "Type", "Continuity"], &own, extent(false, false));
+    check_form_with("surface.extend", &["Extent Type"], &[&["Distance", "Type", "Continuity"][..], &own].concat(), extent(true, false));
+    check_form_with("surface.extend", &["Extent Type", "Continuity"], &[&["Distance", "Type"][..], &own].concat(), extent(false, true));
+}
 form_case!(surface_trim, "surface.trim", []);
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);
 form_case!(split_face, "solid.split_face", []);
