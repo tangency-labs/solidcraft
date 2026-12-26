@@ -254,6 +254,31 @@ fn a_side_moves_where_a_bores_chamfer_opens_over_its_corner() {
     assert!((got - 10_819.671).abs() < 1e-3, "{got}");
 }
 
+/// #41187: a hole that is not round, or a ball's dimple, far from the side stays as it is, and the side
+/// moves with its corners past the foot chamfer as without it. The holes take the ellipse's area times
+/// the plate's thickness, and half the ball.
+#[test]
+fn a_side_moves_beside_a_foot_with_any_hole_elsewhere() {
+    let boss = [Boss { b: 6.754, h: 8.0, f: 0.957, x: 14.915, y: 11.247, chamfer: true }];
+    let plate = Plate { l: 46.52, w: 38.41, t: 6.88, c: 10.63, bosses: &boss };
+    for (ellipse, takes) in [(true, PI * 4.0 * 2.5 * plate.t), (false, 2.0 / 3.0 * PI * 2.5 * 2.5 * 2.5)] {
+        let mut s = plate.made();
+        if ellipse {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "E"}));
+            run(&mut s, "sketch.ellipse", json!({"center": [-14.26, 0], "major": [-10.26, 0], "minor_radius": 2.5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "E", "distance": 10, "operation": "cut", "targets": ["P"]}));
+        } else {
+            run(&mut s, "solid.sphere", json!({"center": [-14.26, 0, plate.t], "radius": 2.5, "operation": "cut", "targets": ["P"]}));
+        }
+        let (got, want) = (volume(&mut s), plate.volume(0.0) - takes);
+        assert!(rel(got, want) < 1e-7, "before: {got}, want {want}");
+        run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[plate.l / 2.0, 0, plate.t / 2.0]], "distance": -0.412}));
+        let (got, want) = (volume(&mut s), plate.volume(-0.412) - takes);
+        assert!(rel(got, want) < 1e-7, "{got}, want {want}");
+    }
+}
+
 /// The issue's first plate made at its moved size: the foot round runs over the corner by 0.09 and
 /// by 0.02 mm, where its line on the corner's wall rises 0.003 and 0.0002 mm over the plate's top.
 /// 0.72.0 refused both as larger than the faces allow.
@@ -341,11 +366,11 @@ fn a_side_moved_wrong_by_0_73_0_opens_as_saved_and_is_right_when_rebuilt() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
-/// #41009: two designs saved by 0.72.1 with the wrong body open as saved. The rebuild says what
-/// changed, and Undo shows it: the first with its side moved right, the second, which is refused
-/// now, with the side where it was.
+/// #41009, #41187: two designs saved by 0.72.1 and two saved by 0.73.0 with the wrong body open as
+/// saved. The rebuild says what changed, and Undo shows it: a side moved right, or, where the move is
+/// refused now, the side where it was (15096.218354, as 0.73.0 makes that plate before the move).
 #[test]
-fn moves_saved_wrong_by_0_72_1_open_as_saved_and_say_what_changed() {
+fn moves_saved_wrong_open_as_saved_and_say_what_changed() {
     let foot = |b, f, x, y, chamfer| Boss { b, h: 8.0, f, x, y, chamfer };
     let one = [foot(6.754, 0.957, 14.915, 11.247, true)];
     let two = [foot(7.449, 0.453, 16.21, 5.714, false), foot(7.449, 0.453, 16.21, -5.714, false)];
@@ -354,6 +379,8 @@ fn moves_saved_wrong_by_0_72_1_open_as_saved_and_say_what_changed() {
     for (file, saved, says, rebuilt) in [
         ("plate-side-by-a-foot-chamfer-0.72.1.sc", 12_684.013_768, "came out differently", moved),
         ("plate-side-by-two-feet-refused-0.72.1.sc", 11_284.415_251, "can't be rebuilt in this version", unmoved),
+        ("plate-side-by-a-foot-and-a-chamfered-bore-0.73.0.sc", 10_826.113_381, "came out differently", 10_819.670_985),
+        ("plate-side-by-a-foot-at-a-narrow-corner-0.73.0.sc", 14_582.114_883, "can't be rebuilt in this version", 15_096.218_354),
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };

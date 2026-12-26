@@ -242,7 +242,7 @@ const MOVED_FACE_WITHOUT_SURFACE: &str = "a face to move onto a given surface ca
      mark naming the surface, though every face marked to move was marked with its surface and \
      the marks are copied to every piece of a face";
 /// Why a move that takes a boss's foot along is refused though it was made.
-const HOLE_GONE: &str = "a hole beside the moved face would be gone";
+const HOLE_GONE: &str = "a hole or a pin of the part could be gone after the move";
 /// Why a removal names no sharp edge ([`OffsetFacesExecutive::take_off`]).
 const REMOVAL_WITHOUT_SHARP_EDGE: &str = "a blend's removal reported success without the sharp \
      edge it replaced the blend with, which every removal that succeeds makes";
@@ -6735,7 +6735,8 @@ impl OffsetFacesExecutive {
     /// ([`hanging_feet`]), the first refusal stands (tangency-labs/solidcraft#41009). So it does at a
     /// round that ends on a boss's foot, however narrow its corner ([`ends_on_foot`]). A move that took
     /// a foot along with a corner is kept with every hole of the part there, though one opens over the
-    /// corner now, and is refused with one gone (tangency-labs/solidcraft#41187).
+    /// corner now. It is refused with one gone, or with fewer outlines where a wall on no plane, cone
+    /// or cylinder leaves that open (tangency-labs/solidcraft#41187).
     ///
     /// # Errors
     ///
@@ -6769,15 +6770,15 @@ impl OffsetFacesExecutive {
                 }
                 let lost = holes.lost_in(k, b)?;
                 sound = !lost && holes.others_in(k, b)?;
-                if self.foot_at_end {
-                    // (the corner went along with a boss's foot: it is no tip to leave behind)
-                    return if sound {
-                        Ok(false)
-                    } else {
-                        Err(self.refuse(OffsetFacesRefusal::NotPutBack, HOLE_GONE, None))
-                    };
+                let fewer = inner_outlines(b)? < outlines;
+                if !self.foot_at_end {
+                    return Ok(lost || fewer);
                 }
-                Ok(lost || inner_outlines(b)? < outlines)
+                // (the corner went along with a boss's foot: it is no tip to leave behind)
+                if lost || (fewer && !sound) {
+                    return Err(self.refuse(OffsetFacesRefusal::NotPutBack, HOLE_GONE, None));
+                }
+                Ok(false)
             },
             |r| matches!(r, Ok(false)),
         );
