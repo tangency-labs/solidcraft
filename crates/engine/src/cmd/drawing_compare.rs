@@ -6,7 +6,8 @@
 //!
 //! What one of the two can't draw, or neither, is never a change: it is listed as not compared, with
 //! its reason ([`known`]). A design with features that don't rebuild draws its views without their
-//! bodies, so none of its views is compared unless the other design fails the same way.
+//! bodies, so none of its views is compared unless the other design fails the same way: the same
+//! features, each for the same cause.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status as ReferenceStatus;
 use solidcraft_doc::drawing::table::Kind as TableKind;
-use solidcraft_doc::ids;
+use solidcraft_doc::{FeatureResult, ids};
 use solidcraft_geom::drawing_sheet::SheetSize;
 use solidcraft_geom::paper::compare::{Change, Known, Sheet, State, Uncompared, Why, Work, compare};
 use solidcraft_geom::paper::{ObjectKind, Picture};
@@ -194,16 +195,38 @@ fn same_sheet(older: &Drawing, d: &Drawing, sheet: u64) -> Result<u64> {
     }
 }
 
+/// Whether features `a` and `b` fail for one cause: by the kernel's code for its failure, which stays
+/// when its message is worded otherwise or names other numbers (a file keeps the message it was saved
+/// with), and by the message where either has no code.
+fn fail_alike(a: &FeatureResult, b: &FeatureResult) -> bool {
+    match (&a.error_code, &b.error_code) {
+        (Some(a), Some(b)) => (&a.call, a.kind, &a.operation) == (&b.call, b.kind, &b.operation),
+        _ => a.error == b.error,
+    }
+}
+
+/// The features of `side`'s design that don't rebuild, unless those of `other`'s are the same and
+/// fail for the same causes. One that fails there for another cause is named with its own.
+fn failed(side: &Side<'_>, other: &Side<'_>) -> Option<String> {
+    let failing = |side: &Side<'_>| -> Vec<FeatureResult> { side.s.model.results.iter().filter(|result| result.error.is_some()).cloned().collect() };
+    let (own, others) = (failing(side), failing(other));
+    let alike = |a: &FeatureResult, b: &FeatureResult| a.name == b.name && fail_alike(a, b);
+    if own.is_empty() || own.len() == others.len() && own.iter().zip(&others).all(|(a, b)| alike(a, b)) {
+        return None;
+    }
+    let named = |result: &FeatureResult| {
+        let there = others.iter().find(|there| there.name == result.name);
+        match result.error.as_ref().filter(|_| there.is_some_and(|there| !fail_alike(result, there))) {
+            Some(why) => format!("{} ({why})", result.name),
+            None => result.name.clone(),
+        }
+    };
+    Some(format!("features that don't rebuild: {}", own.iter().map(named).collect::<Vec<_>>().join(", ")))
+}
+
 /// What differs between the two sheets, as the reply says it.
 fn differences(older: &Older, newer: &Side<'_>, tolerance: f64) -> Result<CompareResult> {
     let old = older.side();
-    let failed = |a: &Side<'_>, b: &Side<'_>| {
-        let names = |side: &Side<'_>| -> Vec<String> {
-            side.s.model.results.iter().filter(|result| result.error.is_some()).map(|result| result.name.clone()).collect()
-        };
-        let (own, others) = (names(a), names(b));
-        (own != others && !own.is_empty()).then(|| format!("features that don't rebuild: {}", own.join(", ")))
-    };
     let known = (known(&old, newer, failed(&old, newer)), known(newer, &old, failed(newer, &old)));
     let prepared = |side: &Side<'_>, called: &str| {
         side.shown.scene.prepare().map(|p| p.groups().to_vec()).map_err(|e| bad(COMPARE, format!("the {called} sheet can't be drawn: {e}")))

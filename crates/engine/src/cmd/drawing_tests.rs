@@ -6142,6 +6142,43 @@ mod compare {
         }
     }
 
+    /// A round that rebuilds in neither design leaves the view the same on both when it fails for one
+    /// cause, however its messages are worded. Failing for two causes it may be two different
+    /// rounds: the view is not compared, and each side says why its own fails.
+    #[test]
+    fn a_feature_that_fails_for_another_cause_leaves_the_views_out() {
+        let folder = Folder::new("compare-causes");
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "R", "expression": "2 mm"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "name": "Post"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 30]], "radius": "R", "name": "Round"}));
+        run(&mut s, "drawing.create", json!({"name": "Post"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 120]}));
+        let fails = |s: &mut Session, radius: &str| {
+            with_the_model(s, |s| run(s, "parameters.change", json!({"name": "R", "expression": radius})));
+            let failed = s.model.results.iter().find(|result| result.error.is_some()).unwrap();
+            assert_eq!(failed.name, "Round");
+            (failed.error.clone().unwrap(), failed.error_code.clone())
+        };
+        let large = fails(&mut s, "25 mm");
+        run(&mut s, "file.save_as", json!({"path": folder.path("a.sc")}));
+        identical(&compared(&mut s, json!({})));
+        // The file keeps the message it was saved with, which another version words otherwise.
+        assert!(large.1.is_some(), "the kernel's own refusal has a code: {large:?}");
+        for result in s.model.results.iter_mut().filter(|result| result.error.is_some()) {
+            result.error = Some("the round is too large for its faces".into());
+        }
+        identical(&compared(&mut s, json!({})));
+        let none = fails(&mut s, "0 mm");
+        assert!(none.1 != large.1, "{none:?}");
+        let reply = compared(&mut s, json!({}));
+        assert_eq!((&reply["identical"], &reply["changes"]), (&json!(false), &json!([])), "{reply:#}");
+        let left = reply["not_compared"].as_array().unwrap();
+        assert_eq!((left.len(), &left[0]["kind"]), (1, &json!("view")), "{reply:#}");
+        let why = left[0]["why"].as_str().unwrap();
+        assert!(why.contains(&format!("Round ({})", large.0)) && why.contains(&format!("Round ({})", none.0)), "{why}");
+    }
+
     /// Sheets of two sizes say so and are laid on each other's lower left corner, so a note at one
     /// place on both hasn't moved.
     #[test]
