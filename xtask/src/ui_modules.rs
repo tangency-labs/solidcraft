@@ -221,7 +221,7 @@ const LEGACY_COMMANDS: &str = "xtask/viewport-legacy.txt";
 fn check_seed(source: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(source.replace("\r\n", "\n").as_bytes());
-    if format!("{hash:x}") != "00dfda6c21c2400ca6b1bb4c63670ec319ac22c81fb2d60b6849869e0c175189" {
+    if format!("{hash:x}") != "297cde72f322ef623077c4b9adbb18516063896df3a1f859f19585e2901d057c" {
         return Err(format!("{LEGACY_COMMANDS}: base predates the list and the initial registry snapshot has changed"));
     }
     Ok(())

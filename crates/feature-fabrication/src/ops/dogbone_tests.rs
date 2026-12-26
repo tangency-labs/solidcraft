@@ -280,7 +280,7 @@ fn edges_that_are_no_inside_corner_are_skipped_with_the_reason() {
     narrow.relief.max_angle = 1.0;
     let p = plan(&body, &vertical_edges(&r, &POCKET), &[], &narrow).unwrap();
     assert_eq!(p.tools, []);
-    assert!(p.skipped.iter().all(|s| s.why == Why::Corner(Skip::TooOpen)));
+    assert!(p.skipped.iter().all(|s| matches!(s.why, Why::Corner(Skip::TooOpen { angle }) if (angle - FRAC_PI_2).abs() < 1e-12)), "{:?}", p.skipped);
 }
 
 #[test]

@@ -461,7 +461,7 @@ pub(super) fn write(
     }
     let mut parts = writer.take_parts().ok_or_else(|| invalid("provenance parts were not recorded"))?;
     if parts.len() > MAX_PARTS {
-        return Err(invalid("too many parts to sign"));
+        return Err(invalid(format!("too many parts to sign: a signed design holds at most {MAX_PARTS}")));
     }
     parts.sort_by(|a, b| a.name.cmp(&b.name));
     if parts.iter().any(|part| part.name.is_empty() || part.name.len() > MAX_PART_NAME_BYTES) {
@@ -730,9 +730,6 @@ fn read_content<R: Read + Seek>(reader: &mut PackageReader<R>) -> std::result::R
     let document = reader.document(max_design()).map_err(|e| format!("document: {e}"))?;
     let container = reader.limited_part("container.json", 4096).map_err(|e| format!("container: {e}"))?;
     let names = reader.part_names();
-    if names.len() > MAX_PARTS {
-        return Err("too many entries".into());
-    }
     let mut parts = BTreeMap::new();
     for name in names {
         if !is_authoritative(&name) {
@@ -989,7 +986,7 @@ fn check_key_hashes(key: &SignedPublicKey) -> std::result::Result<(), String> {
 /// the subkey that made the signature, if a subkey did (empty otherwise): their revocations and
 /// their newest binding's expiry count, and no other subkey's do.
 fn check_key_state(key: &SignedPublicKey, signer: &[&pgp::composed::SignedPublicSubKey]) -> std::result::Result<(), String> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
     // The primary key's revocation: the parser puts the revocation signatures (the 0x20
     // ones) there and nothing else.
     if !key.details.revocation_signatures.is_empty() {

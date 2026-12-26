@@ -1,0 +1,137 @@
+{
+  "area": "surfaces",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "sheet_from_net",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "degree": [
+          2,
+          1
+        ],
+        "knots": null,
+        "points": [
+          [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              10.0,
+              0.0,
+              20.0
+            ]
+          ],
+          [
+            [
+              10.0,
+              10.0,
+              0.0
+            ],
+            [
+              10.0,
+              10.0,
+              20.0
+            ]
+          ],
+          [
+            [
+              0.0,
+              10.0,
+              0.0
+            ],
+            [
+              0.0,
+              10.0,
+              20.0
+            ]
+          ]
+        ],
+        "weights": [
+          [
+            1.0,
+            1.0
+          ],
+          [
+            0.7071067811865476,
+            0.7071067811865476
+          ],
+          [
+            1.0,
+            1.0
+          ]
+        ]
+      }
+    }
+  ],
+  "case": "32924-from-net-quarter-cylinder-rational",
+  "expected": {
+    "area_mm2": 314.1592653589793,
+    "bbox": {
+      "max": [
+        10,
+        10,
+        20
+      ],
+      "min": [
+        0,
+        0,
+        0
+      ]
+    },
+    "body_count": 1,
+    "boundary_edges": 4,
+    "faces": 1,
+    "method": "the rational quadratic on (10,0), (10,10), (0,10) with weights 1, √½, 1 is the quarter circle of radius 10 exactly; swept linearly 20 up, its area is πrh/2 = 100π = 314.159265 mm²; one face on the surface's whole box, 4 free edges; the body's face is graded on its area, box and free edges, not its form: the app takes an exact extruded circular arc as a cylinder (smlib import's analytic step)",
+    "source": "analytic",
+    "sources": [
+      32924
+    ],
+    "valid": false,
+    "what": "a rational quadratic net of 3 × 2 points with weights 1, √½, 1: a quarter of a cylinder of radius 10 and height 20 as one sheet"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 4,
+      "faces": 1,
+      "vertices": 4
+    }
+  },
+  "result": [
+    {
+      "body": "Quarter",
+      "made": "b1"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 314.1592653589794,
+      "body_count": 1,
+      "edges": 1,
+      "faces": 1,
+      "vertices": 1,
+      "volume_mm3": 0.0
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    32924
+  ],
+  "traced_ops": [
+    "sheet_from_net"
+  ],
+  "ungraded": [],
+  "what": "a rational quadratic net of 3 × 2 points with weights 1, √½, 1: a quarter of a cylinder of radius 10 and height 20 as one sheet",
+  "why_not": []
+}

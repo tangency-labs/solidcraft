@@ -310,6 +310,33 @@ fn a_face_crowded_with_holes_gets_a_coarser_angle_and_bounded_work() {
     assert!(rim(&round, centres[0], 2.0, 2.0).0 >= 18);
 }
 
+/// A face crowded by its own outline, not by holes, keeps the facet angle along that outline
+/// (#33085). The top of a 3 m plate is 500 half circles of radius 3, one loop of 4500 segments at
+/// the full angle, past [`solidcore_tess::MAX_ANGLE_BOUNDARY`]. Coarser chords along a face's
+/// outline cut across a narrow face, whose triangles then stand on edge (the thread strips of an
+/// 800 mm ball screw), so only a loop small next to its face, a hole, is relaxed: here every half
+/// circle keeps its 9 segments of 20 degrees. On the old code the outline was relaxed with the
+/// holes, to 5 segments a half circle.
+#[test]
+fn a_face_crowded_by_its_own_outline_keeps_the_angle_along_it() {
+    let (bumps, r) = (500usize, 3.0);
+    let mut segs = vec![
+        Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(3000.0, 0.0) },
+        Seg2::Line { a: Vec2::new(3000.0, 0.0), b: Vec2::new(3000.0, 1000.0) },
+    ];
+    segs.extend((0..bumps).map(|i| Seg2::Arc { center: Vec2::new(3000.0 - r - 2.0 * r * i as f64, 1000.0), radius: r, start: 0.0, sweep: PI }));
+    segs.push(Seg2::Line { a: Vec2::new(0.0, 1000.0), b: Vec2::new(0.0, 0.0) });
+    let b = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 2.0).unwrap().pop().unwrap();
+    let round = b.mesh(&crate::MeshTolerance { chord: display_tol(&b), angle: Some(DISPLAY_ANGLE) }).unwrap();
+    let boundary = |m: &Mesh, z: f64| m.edges.iter().filter(|e| e.iter().all(|p| (p.z - z).abs() < 1e-6)).map(|e| e.len() - 1).sum::<usize>();
+    for z in [0.0, 2.0] {
+        let n = boundary(&round, z);
+        assert!(n > solidcore_tess::MAX_ANGLE_BOUNDARY, "the outline is past the budget: {n} segments at z = {z}");
+        assert!(n >= 9 * bumps + 3, "every half circle keeps 9 segments of 20 degrees: {n} at z = {z}");
+    }
+    assert_eq!(open_sides(&round, 1e-6), 0);
+}
+
 #[test]
 fn round_faces_of_every_kind_are_divided_by_the_angle() {
     // A sphere, a torus and a cone a few millimetres across, drawn at the 3 mm tolerance of a

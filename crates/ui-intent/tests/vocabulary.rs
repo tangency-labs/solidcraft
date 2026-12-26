@@ -553,7 +553,7 @@ fn choice_labels_remain_bound_to_their_own_targets_and_icons() {
     }
     let field = Field::control(
         "direction",
-        Control::Icons { leading: None, label: "Direction", selected: &mut selected, labels: &names, icons: &["forward"] },
+        Control::Icons { leading: None, label: "Direction", selected: &mut selected, labels: &names, icons: &["forward"], off: None },
     );
     assert!(validate(&[field]).is_err());
     let mut chosen = None;
@@ -582,6 +582,7 @@ fn reference_cards_scope_fields_and_leading_actions_to_the_selected_object() {
                 selected: &mut corner,
                 labels: &["Butt", "Overlap"],
                 icons: &["butt", "overlap"],
+                off: None,
                 leading: Some(IconAction { icon: "swap", label: "Swap sides", target: "swap", visible: true, clicked: &mut swap }),
             },
         )],
@@ -998,6 +999,7 @@ fn registration_one_resolved_pick_claims_explicit_nested_inputs() {
             expanded: None,
             chain: None,
             listed: None,
+            colour: None,
         };
         let field = Field::accessory("pick_To Object", Accessory::GeometryPick(&pick, &mut outcome));
         Visit::new(id("tool")).resolved_pick(target.clone(), &field).unwrap()

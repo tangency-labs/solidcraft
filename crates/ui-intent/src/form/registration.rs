@@ -106,7 +106,7 @@ fn slots(parent: &NodeId, enabled: bool, fields: &[Field<'_>], out: &mut BTreeMa
             Element::Expression { value, quantity: None, .. } | Element::Step { value, .. } => {
                 Slot::Expression { source: value.to_string(), unit: None, enabled }
             }
-            Element::Numeric(Numeric::Number(..) | Numeric::Continuous(..)) => Slot::UnspecifiedQuantity,
+            Element::Numeric(Numeric::Number(..) | Numeric::Resettable(..) | Numeric::Continuous(..)) => Slot::UnspecifiedQuantity,
             Element::Expression { quantity: Some(Quantity::Unitless), .. }
             | Element::Text { .. }
             | Element::Choice { .. }

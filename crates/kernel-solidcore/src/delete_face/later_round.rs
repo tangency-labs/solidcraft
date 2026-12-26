@@ -133,16 +133,16 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
             None => Ok(None),
         }
     };
-    let (unrounded, mut steps) = match super::heal_selection(body, &whole) {
-        Ok(b) => match b.history().cloned() {
-            Some(h) => (b, vec![h]),
-            None => return Ok(None),
-        },
+    // (removed as a ring only where the round cannot be undone either: the ring's removal builds
+    // the faces along it anew, and the selection may not be found or heal on those)
+    let healed = match super::heal_selection_without_ring(body, &whole) {
+        Ok(b) => b.history().cloned().map(|h| (b, vec![h])),
         Err(e) => match undone(e)? {
-            Some(found) => found,
-            None => return Ok(None),
+            Some(found) => Some(found),
+            None => super::ring_of_rounds_off(body, &whole)?.and_then(|b| b.history().cloned().map(|h| (b, vec![h]))),
         },
     };
+    let Some((unrounded, mut steps)) = healed else { return Ok(None) };
     // 2. The selection off.
     let first: Vec<&History> = steps.iter().collect();
     let picked: Vec<usize> =
@@ -150,7 +150,7 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     if picked.len() != del.len() {
         return Ok(None);
     }
-    let sharp = match super::heal_selection(&unrounded, &picked) {
+    let sharp = match super::heal_selection_without_ring(&unrounded, &picked) {
         Ok(b) => {
             let Some(h2) = b.history().cloned() else { return Ok(None) };
             steps.push(h2);
@@ -164,7 +164,12 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
                 steps.extend(more);
                 b
             }
-            None => return Ok(None),
+            None => {
+                let Some(b) = super::ring_of_rounds_off(&unrounded, &picked)? else { return Ok(None) };
+                let Some(h2) = b.history().cloned() else { return Ok(None) };
+                steps.push(h2);
+                b
+            }
         },
     };
     // 3. The later round back on, on the edges nearest where its faces were.
@@ -558,7 +563,9 @@ fn mark(body: &Body, rec: &Brep, later: &BTreeSet<usize>, f: usize) -> Option<Ve
 /// it, and differ where the round runs farther (to a sharp edge it now meets). Compared exactly.
 fn same_round(a: &solidcore_record::brep::Face, b: &solidcore_record::brep::Face, tol: f64) -> bool {
     use solidcore_record::brep::Surface;
-    use solidcore_record::brep::blend::BlendDefinition;
+    use solidcore_record::brep::blend::{BlendDefinition, ExactNetKindRecord};
+    // a circle's round is labelled a torus, and by 0.69.0 and before a revolution
+    let revolved = |k: ExactNetKindRecord| matches!(k, ExactNetKindRecord::Torus | ExactNetKindRecord::Revolution);
     if crate::surface_kind::same_face_record_surface(a, b, tol) {
         return true;
     }
@@ -574,7 +581,7 @@ fn same_round(a: &solidcore_record::brep::Face, b: &solidcore_record::brep::Face
                     && x.order == y.order
                     && x.inputs == y.inputs
                     && x.chamfer == y.chamfer
-                    && x.net_kind == y.net_kind
+                    && (x.net_kind == y.net_kind || (revolved(x.net_kind) && revolved(y.net_kind)))
             }
             _ => false,
         },

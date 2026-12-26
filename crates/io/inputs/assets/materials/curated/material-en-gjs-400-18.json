@@ -1,0 +1,106 @@
+{
+  "id": "material-en-gjs-400-18",
+  "look": "appearance-cast-iron",
+  "card": {
+    "schema_version": 2,
+    "designation": "EN-GJS-400-18",
+    "family": "metal",
+    "description": "Ductile iron, material number EN-JS1020 = EN-GJS-400-18; \"US standard (AISI) 60-40-18\", old designation GGG 40. Structure \"Mainly ferritic\". The sheet gives its data for reference only, with no liability for accuracy. Only the elongation prints \"min.\".",
+    "designations": [
+      "EN-GJS-400",
+      "EN-JS1020",
+      "60-40-18",
+      "GGG 40"
+    ],
+    "sources": [
+      {
+        "id": "S44",
+        "title": "KIPP USA, \"EN-GJS-400 Technical details\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from KIPP USA's public page; the page is not copied or redistributed.",
+        "reference": "https://www.kippusa.com/en-us/cast-iron-with-spheroidal-graphite-ductile-iron"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7100
+        },
+        "source_id": "S44",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 240000000
+        },
+        "source_id": "S44",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"R0.2 N/mm² Yield strength\""
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 400000000
+        },
+        "source_id": "S44",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Tensile strength Rm\""
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.15
+        },
+        "source_id": "S44",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Elongation after fracture A% / min.: 15\""
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 169000000000
+        },
+        "source_id": "S44",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Elastic modulus E\""
+        }
+      },
+      {
+        "data": {
+          "kind": "compressive_strength",
+          "pa": 700000000
+        },
+        "source_id": "S44",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Compressive strength Sdb\""
+        }
+      }
+    ]
+  }
+}

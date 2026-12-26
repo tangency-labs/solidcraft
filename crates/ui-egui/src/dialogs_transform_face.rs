@@ -93,7 +93,7 @@ thread_local! {
 /// A curved face's display triangle can be off its exact surface. Project only onto the face
 /// picked, and never let a point on a shared boundary silently choose the other face. The OK
 /// button and the preview both ask on every frame; a pick needs only one exact query pass.
-pub(super) fn pick_point(s: &Session, pick: &Sel) -> Option<Vec3> {
+pub(crate) fn pick_point(s: &Session, pick: &Sel) -> Option<Vec3> {
     let Sel::Face { body, index, point } = pick else { return None };
     let world = crate::open_meshing::session_world(s);
     CHECKED_PICK.with_borrow_mut(|cached| {
@@ -194,7 +194,7 @@ impl DragStart {
         })
     }
 
-    fn apply(&self, app: &SolveApp, kind: &mut Kind, change: Change) {
+    fn apply(&self, app: &SolveApp, kind: &mut Kind, change: Change, grid_ctx: solidcraft_engine::view::GridDrawContext) {
         let Kind::TransformFace { translate, axis, custom_axis, angle, .. } = kind else { return };
         match (self, change) {
             (Self::Translate { fields, mm }, Change::Translate(delta)) => {
@@ -213,7 +213,7 @@ impl DragStart {
                         let candidate = crate::canvas::format_len_triad_drag(
                             &app.session.doc,
                             value,
-                            crate::canvas::snap_step(app.cam.half_height()),
+                            crate::canvas::snap_step(app.cam.half_height(), grid_ctx),
                             app.preferences.length_decimals,
                         );
                         *field = if app.session.doc.eval(&candidate, ValueKind::Length).ok().is_some_and(valid_length) {
@@ -253,7 +253,7 @@ impl DragStart {
     }
 }
 
-pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag) {
+pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag, grid_ctx: solidcraft_engine::view::GridDrawContext) {
     if pivot_input(d).is_some() {
         return;
     }
@@ -261,7 +261,7 @@ pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag) {
         d.face_drag = DragStart::capture(&app.session, &d.kind, g.change).map(Into::into);
     }
     if let Some(start) = &d.face_drag {
-        start.apply(app, &mut d.kind, g.change);
+        start.apply(app, &mut d.kind, g.change, grid_ctx);
     }
     if g.done {
         d.face_drag = None;
