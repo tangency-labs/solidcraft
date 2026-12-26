@@ -4681,6 +4681,31 @@ fn sheet_batch_dimensioned_creation_respects_paper_units_and_owner() {
     }
 }
 
+/// #38824: a centre arc drawn with a radius on a drawing sheet says where it ends with that radius,
+/// as one in a model sketch does, and warns only when that is not the end given.
+#[test]
+fn sheet_centre_arc_with_a_radius_says_where_it_ends() {
+    // The radius the arc was drawn with keeps it where it is; another one moves its end.
+    for (radius, warns) in [(10, false), (20, true)] {
+        let (mut s, drawing, sketch, _) = sheet_editor();
+        let out = run(
+            &mut s,
+            "sketch.draw.dimensioned",
+            json!({
+                "command": "sketch.arc.center_point", "params": {"center": [0, 0], "start": [10, 0], "end": [0, 10], "connect": false},
+                "dimensions": {"radius": radius}
+            }),
+        );
+        let arc = out["curves"][0].as_str().unwrap();
+        let drawn = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+        let at = drawn.point(drawn.resolve_point(&format!("{arc}.end")).unwrap()).unwrap();
+        for (told, is) in [(&out["end"][0], at.x), (&out["end"][1], at.y)] {
+            assert!((told.as_f64().unwrap() - is).abs() < 1e-6, "{radius}: {out}");
+        }
+        assert_eq!(out.get("warnings").is_some(), warns, "{radius}: {out}");
+    }
+}
+
 /// Wrong target and unadmitted record families never borrow active model geometry.
 #[test]
 fn sheet_batch_modify_refuses_foreign_owner_and_unpersisted_families_atomically() {
@@ -5806,6 +5831,30 @@ fn a_save_as_taken_up_from_a_copy_forgets_the_drawing_file() {
     run(&mut s, "file.save", json!({}));
     assert!(std::fs::read(&file).unwrap() == before, "the original's drawing file is as it was");
     assert_eq!(solidcraft_io::read_design(&std::fs::read(&copy).unwrap()).unwrap().drawings[0].name, "Second");
+}
+
+/// File › Package writes a new file and leaves the design and its drawing file as they are: the
+/// drawing file is not rewritten to draw the package, and the package holds the drawing itself.
+#[test]
+fn package_leaves_the_drawing_file_drawing_the_design() {
+    let folder = Folder::new("drawing-file-package");
+    let (part, file, package) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("sent.sc"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&file).unwrap();
+    for keep_history in [true, false] {
+        run(&mut s, "file.package", json!({"path": package, "keep_history": keep_history, "overwrite": true}));
+        assert_eq!(std::fs::read(&file).unwrap(), before, "keep_history {keep_history}: the drawing file still draws the design");
+        let packed = solidcraft_io::read_design(&std::fs::read(&package).unwrap()).unwrap();
+        // Without history there are no views to keep, so no drawings.
+        assert_eq!(packed.drawings.len(), usize::from(keep_history), "keep_history {keep_history}");
+    }
+    run(&mut s, "drawing.set", json!({"name": "After the package"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "After the package", "saves still go to the drawing file");
 }
 
 /// The web app renames a stored drawing file: the design that keeps its drawing there saves to
