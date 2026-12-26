@@ -34,6 +34,15 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch`] of the faces a file's import read: in a part with very long edges, the long
+    /// ones are sewn by the sampled distance of their trims, every other as [`Brep::stitch`] sews it.
+    pub fn stitch_imported(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_imported(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        // (`imported`, so that a replay sews it the same way)
+        trace::call("stitch", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance, "imported": true}));
+        r
+    }
+
     /// This body as it is written out, its tolerance over its widest edge. Writing a body out
     /// gives each use of an edge the UV trim it lacks, and a trim widens its edge to twice the
     /// trim's distance from it: past what [`Brep::stitch`] raised the body's tolerance over, where

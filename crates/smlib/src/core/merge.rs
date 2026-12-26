@@ -38,6 +38,11 @@ pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, boo
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_uncovered)
 }
 
+/// [`stitch`] of the faces a file's import read ([`solidcore_ops::stitch::stitch_imported`]).
+pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_imported)
+}
+
 /// Gives `body` the UV trims its uses lack, as writing it out does, and raises its tolerance over
 /// the edges that widens (`cover_widest_tolerance`). A trim that cannot be built leaves the
 /// tolerance as it is: writing the body out builds the same trims and says why.
