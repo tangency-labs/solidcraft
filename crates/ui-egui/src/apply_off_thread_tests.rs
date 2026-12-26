@@ -1882,6 +1882,69 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The answer of a model render (`ui.render`) of a small box at `width` × `height`.
+fn model_render_answer(width: f64, height: f64) -> serde_json::Value {
+    use crate::control::ControlRequest;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let (req, reply) = ControlRequest::new("ui.render", json!({"width": width, "height": height}));
+    tx.send(req).unwrap();
+    h.frames(1);
+    let answer = reply.try_recv().unwrap_or_else(|_| panic!("{width}x{height}: not answered in the frame"));
+    assert_eq!(answer["ok"], true, "{width}x{height}: {answer}");
+    answer["result"].clone()
+}
+
+fn render_size(reply: &serde_json::Value) -> (Option<u64>, Option<u64>) {
+    (reply["width"].as_u64(), reply["height"].as_u64())
+}
+
+fn render_warns_of(reply: &serde_json::Value, text: &str) -> bool {
+    reply["warning"].as_str().is_some_and(|w| w.contains(text))
+}
+
+/// A model render (`ui.render`) says the size it drew: a side outside 16..8192 is drawn at the
+/// nearest limit and the reply's `width` and `height` say so, and its `warning` names the side.
+#[test]
+fn a_model_render_reports_its_clamped_width() {
+    let reply = model_render_answer(100_000.0, 24.0);
+    assert_eq!(render_size(&reply), (Some(8192), Some(24)), "{reply}");
+}
+
+#[test]
+fn a_model_render_reports_its_clamped_height() {
+    let reply = model_render_answer(32.0, 3.0);
+    assert_eq!(render_size(&reply), (Some(32), Some(16)), "{reply}");
+}
+
+#[test]
+fn a_model_render_warns_of_a_clamped_width() {
+    let reply = model_render_answer(100_000.0, 24.0);
+    assert!(render_warns_of(&reply, "`width` 100000"), "{reply}");
+    assert!(!render_warns_of(&reply, "`height`"), "{reply}");
+}
+
+#[test]
+fn a_model_render_warns_of_a_clamped_height() {
+    let reply = model_render_answer(32.0, 3.0);
+    assert!(render_warns_of(&reply, "`height` 3"), "{reply}");
+    assert!(!render_warns_of(&reply, "`width`"), "{reply}");
+}
+
+#[test]
+fn a_model_render_inside_the_limits_reports_its_own_size_without_a_clamp_warning() {
+    let reply = model_render_answer(48.0, 32.0);
+    assert_eq!(render_size(&reply), (Some(48), Some(32)), "{reply}");
+    assert!(!render_warns_of(&reply, "`width`") && !render_warns_of(&reply, "`height`"), "{reply}");
+}
+
 /// Cancelling a `ui.render` waiting beside the window (active design or background tab): when the
 /// request names a `path`, the stopped reply warns that its file may still be written; without a
 /// `path`, it reports that nothing was applied.

@@ -2526,10 +2526,14 @@ fn drawn_copy(session: &solidcraft_engine::Session) -> solidcraft_engine::Sessio
     session.drawn_copy()
 }
 
+/// The smallest and largest side, in pixels, of a `ui.render` picture; a request outside them is drawn at the nearest.
+const RENDER_MIN_SIDE: f64 = 16.0;
+const RENDER_MAX_SIDE: f64 = 8192.0;
+
 fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: solidcraft_viewport::Scene, q: params::Render) -> Outcome {
     use solidcraft_engine::capture;
-    let w = q.width.clamp(16.0, 8192.0) as u32;
-    let h = q.height.clamp(16.0, 8192.0) as u32;
+    let w = q.width.clamp(RENDER_MIN_SIDE, RENDER_MAX_SIDE) as u32;
+    let h = q.height.clamp(RENDER_MIN_SIDE, RENDER_MAX_SIDE) as u32;
     if q.transparent == Some(true) && q.labels.is_some() {
         return err("ui.render: `transparent` and `labels` cannot be used together".to_string());
     }
@@ -2549,7 +2553,14 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
         Err(e) => return err(format!("render failed: {e}")),
     };
     // What drew it (gpu, gpu-software or cpu), and the warning a CPU render carries.
-    let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "warning": capture::warning(png.renderer)});
+    let mut notes: Vec<String> = capture::warning(png.renderer).map(str::to_owned).into_iter().collect();
+    for (name, asked, drawn) in [("width", q.width, w), ("height", q.height, h)] {
+        if asked != asked.clamp(RENDER_MIN_SIDE, RENDER_MAX_SIDE) {
+            notes.push(format!("`{name}` {asked} is outside {RENDER_MIN_SIDE}..{RENDER_MAX_SIDE}, so the picture is {drawn} pixels {name}"));
+        }
+    }
+    let warning = if notes.is_empty() { Value::Null } else { json!(notes.join("; ")) };
+    let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "width": w, "height": h, "warning": warning});
     if let Some(path) = q.path {
         // Through vfs like a screenshot: the web app stores it or hands it out (#34697).
         if let Err(e) = vfs::write(&path, &png.bytes) {
