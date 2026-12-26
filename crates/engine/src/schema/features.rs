@@ -101,6 +101,10 @@ pub struct FingerJointParams {
     /// body counts change. Combined with `bodies` when both are given.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList>,
+    /// Place `body_features`' resolved bodies ahead of `bodies` so the first feature pick is the
+    /// anchor plate. Default: false.
+    #[serde(default)]
+    pub features_first: Option<bool>,
     /// The number of alternating finger/slot pairs, producing 2 * count + 1 segments. Default: 3.
     #[serde(default)]
     #[schemars(range(min = 1, max = 64))]

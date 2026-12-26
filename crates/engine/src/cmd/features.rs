@@ -5166,10 +5166,23 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`inverted` must be true or false")),
     };
+    let features_first = match p.get("features_first") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value && !body_features.is_empty(),
+        Some(_) => return Err(bad(cmd, "`features_first` must be true or false")),
+    };
     add_feature(
         s,
         p,
-        FeatureKind::FingerJoint { bodies: bodies.into_iter().map(BodyName).collect(), body_features, count, clearance, inverted, edge_offset },
+        FeatureKind::FingerJoint {
+            bodies: bodies.into_iter().map(BodyName).collect(),
+            body_features,
+            features_first,
+            count,
+            clearance,
+            inverted,
+            edge_offset,
+        },
     )
 }
 

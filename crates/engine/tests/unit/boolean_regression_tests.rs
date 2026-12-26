@@ -9072,4 +9072,26 @@ fn feature_body_selection_finger_joint_body_features() {
     assert!(s2.model.result(fj2).unwrap().error.is_none());
     let vol_3 = solidcraft_kernel::measure(&s2.model.state().body("A").unwrap().body).unwrap().volume;
     assert!(vol_3 < vol_2 - 1e-3, "expected 3rd patterned board to also cut A: before={vol_2}, after={vol_3}");
+
+    // 3. Three-plate anchor order: picking A by feature first before explicit bodies B and C cuts all three.
+    let mut s3 = crate::session();
+    let feat_a = s3.execute("solid.box", &json!({"length": 100, "width": 3, "height": 50, "body_name": "A", "operation": "new"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    s3.execute("solid.box", &json!({"corner": [20, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "B", "operation": "new"}))
+        .unwrap();
+    s3.execute("solid.box", &json!({"corner": [60, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "C", "operation": "new"}))
+        .unwrap();
+    let before: Vec<f64> =
+        ["A", "B", "C"].iter().map(|n| solidcraft_kernel::measure(&s3.model.state().body(n).unwrap().body).unwrap().volume).collect();
+    let fj3 = s3
+        .execute("solid.finger_joint", &json!({"bodies": ["B", "C"], "body_features": [feat_a], "features_first": true, "count": 3}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    assert!(s3.model.result(fj3).unwrap().error.is_none());
+    for (i, n) in ["A", "B", "C"].iter().enumerate() {
+        let after = solidcraft_kernel::measure(&s3.model.state().body(n).unwrap().body).unwrap().volume;
+        assert!(after < before[i] - 1e-3, "expected plate {n} to be cut when A is feature-first anchor: before={}, after={after}", before[i]);
+    }
 }

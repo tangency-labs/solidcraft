@@ -13555,6 +13555,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let edge_offset = if edge_offset.trim().is_empty() { Value::Null } else { json!(edge_offset) };
             let mut p = json!({"count": count, "clearance": clearance, "inverted": inverted, "edge_offset": edge_offset});
             put_bodies_and_features(&mut p, items, "bodies", "body_features", None);
+            if matches!(items.first(), Some(Sel::Feature { .. })) && !bodies.is_empty() {
+                p["features_first"] = json!(true);
+            }
             ("solid.finger_joint", p)
         }
         Kind::EditParam { name, expr } => ("parameters.change", json!({"name": name, "expression": expr})),
@@ -16544,7 +16547,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::FingerJoint { bodies, body_features, count, clearance, inverted, edge_offset } => {
+        FeatureKind::FingerJoint { bodies, body_features, features_first, count, clearance, inverted, edge_offset } => {
             let mut d = Dialog::new(
                 Kind::FingerJoint {
                     count: count.to_string(),
@@ -16555,7 +16558,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 vec![SelInput::new("ui.finger_joint_bodies", selection::BODY_OR_FEATURE, true)],
             );
             if let Some(input) = d.inputs.first_mut() {
-                input.items = body_and_feature_sels(bodies, body_features);
+                input.items = if *features_first {
+                    body_features.iter().map(|id| Sel::Feature { id: id.0 }).chain(bodies.iter().map(|n| Sel::Body { name: n.to_string() })).collect()
+                } else {
+                    body_and_feature_sels(bodies, body_features)
+                };
             }
             d
         }
