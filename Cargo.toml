@@ -164,6 +164,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 schemars = "1.2"
 serde_path_to_error = "0.1"
 log = "0.4"
+# UUID version 5 (RFC 9562) is defined on SHA-1; already in the tree through pgp.
+sha1 = "0.10"
 sha2 = "0.10"
 # A container part's CRC-32, to check a part copied on save holds what it is saved for; already in
 # the tree through zip.

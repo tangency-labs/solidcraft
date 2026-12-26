@@ -83,7 +83,7 @@ impl ObjectId {
     }
 
     /// `bits` with the UUID version digit `version` and the variant bits `10`.
-    const fn with_version(bits: u128, version: u128) -> ObjectId {
+    pub(super) const fn with_version(bits: u128, version: u128) -> ObjectId {
         let versioned = (bits & !(0xf << VERSION_SHIFT)) | (version << VERSION_SHIFT);
         ObjectId((versioned & !(0x3 << VARIANT_SHIFT)) | (0x2 << VARIANT_SHIFT))
     }
