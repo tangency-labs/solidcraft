@@ -3171,44 +3171,71 @@ fn a_share_of_a_projected_spline_stays_in_place_when_its_source_is_reversed_and_
 /// a curve that half a turn takes onto itself: the point stays in place, at three quarters now. That
 /// curve is one of fit points, which another one changes a little, and one of control points (-30, 0),
 /// (-10, 20), (10, -20), (30, 0), which one knot more, at 1/2 or at 1/4, doesn't change at all.
+/// Four equal teeth of straight pieces have their points at a quarter, half and three quarters on the
+/// axis both ways, so the teeth in between must tell: the point at an eighth is the tip (-30, 7.5),
+/// and a control point more in the middle of the first straight piece changes nothing.
 #[test]
 fn a_source_turned_half_round_and_refined_is_not_taken_for_a_reversed_one() {
     // Steep on the left, so that a quarter of the length is far from three quarters.
     let hill = [[-30.0, 0.0], [-20.0, 16.0], [30.0, 0.0]];
     let wave = [[-30.0, 0.0], [-15.0, 10.0], [0.0, 0.0], [15.0, -10.0], [30.0, 0.0]];
-    let control = |points: &[[f64; 2]], inner: &[f64]| LinkGeom::Spline {
-        pts: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(),
-        control: true,
-        degree: 3,
-        periodic: false,
-        nurbs: Some(crate::Nurbs { knots: [&[0.0; 4][..], inner, &[1.0; 4][..]].concat(), weights: Vec::new() }),
+    let spline = |degree: u8, points: &[[f64; 2]], inner: &[f64]| {
+        let ends = usize::from(degree) + 1;
+        LinkGeom::Spline {
+            pts: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(),
+            control: true,
+            degree,
+            periodic: false,
+            nurbs: Some(crate::Nurbs { knots: [&vec![0.0; ends][..], inner, &vec![1.0; ends][..]].concat(), weights: Vec::new() }),
+        }
+    };
+    let control = |points: &[[f64; 2]], inner: &[f64]| spline(3, points, inner);
+    // Teeth with their tips at `tip`, from `from` on, and a point at (35, `more`) after the first.
+    let teeth = |from: f64, tip: f64, more: Option<f64>| {
+        let mut points: Vec<[f64; 2]> = (0..=8).map(|i| [from - from.signum() * 10.0 * f64::from(i), if i % 2 == 0 { 0.0 } else { tip }]).collect();
+        let mut inner: Vec<f64> = (1..8).map(|i| f64::from(i) / 8.0).collect();
+        if let Some(y) = more {
+            points.insert(1, [35.0, y]);
+            inner.insert(0, 1.0 / 16.0);
+        }
+        spline(1, &points, &inner)
     };
     let ess = control(&[[-30.0, 0.0], [-10.0, 20.0], [10.0, -20.0], [30.0, 0.0]], &[]);
     let cases = [
-        ("turned", fit(&hill), fit(&[[30.0, 0.0], [20.0, -16.0], [0.0, -10.6], [-30.0, 0.0]]), 0.25),
-        ("reversed", fit(&hill), fit(&[[30.0, 0.0], [0.0, 10.6], [-20.0, 16.0], [-30.0, 0.0]]), 0.75),
-        ("reversed, a fit point moved", fit(&hill), fit(&[[30.0, 0.0], [0.0, 13.0], [-20.0, 16.0], [-30.0, 0.0]]), 0.75),
-        ("the same after half a turn", fit(&wave), fit(&[[30.0, 0.0], [15.0, -10.0], [7.0, -5.5], [0.0, 0.0], [-15.0, 10.0], [-30.0, 0.0]]), 0.75),
+        ("turned", fit(&hill), fit(&[[30.0, 0.0], [20.0, -16.0], [0.0, -10.6], [-30.0, 0.0]]), 0.25, 0.25),
+        ("reversed", fit(&hill), fit(&[[30.0, 0.0], [0.0, 10.6], [-20.0, 16.0], [-30.0, 0.0]]), 0.25, 0.75),
+        ("reversed, a fit point moved", fit(&hill), fit(&[[30.0, 0.0], [0.0, 13.0], [-20.0, 16.0], [-30.0, 0.0]]), 0.25, 0.75),
+        (
+            "the same after half a turn",
+            fit(&wave),
+            fit(&[[30.0, 0.0], [15.0, -10.0], [7.0, -5.5], [0.0, 0.0], [-15.0, 10.0], [-30.0, 0.0]]),
+            0.25,
+            0.75,
+        ),
         (
             "the same after half a turn, a knot more at 1/2",
             ess.clone(),
             control(&[[30.0, 0.0], [20.0, -10.0], [0.0, 0.0], [-20.0, 10.0], [-30.0, 0.0]], &[0.5]),
+            0.25,
             0.75,
         ),
         (
             "the same after half a turn, a knot more at 1/4",
             ess,
             control(&[[30.0, 0.0], [15.0, -15.0], [-5.0, 10.0], [-25.0, 5.0], [-30.0, 0.0]], &[0.75]),
+            0.25,
             0.75,
         ),
+        ("teeth turned", teeth(-40.0, 7.5, None), teeth(40.0, -7.5, Some(-3.75)), 0.125, 0.125),
+        ("teeth reversed", teeth(-40.0, 7.5, None), teeth(40.0, 7.5, Some(3.75)), 0.125, 0.875),
     ];
-    for (what, source, fresh, share) in cases {
+    for (what, source, fresh, start, share) in cases {
         let mut sk = Sketch::new();
         let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), &[source]).unwrap();
         let spline = sk.link_curves(&link)[0];
-        let was = crate::solver::point_along(&sk, spline, 0.25).unwrap();
+        let was = crate::solver::point_along(&sk, spline, start).unwrap();
         let p = sk.add_point(was, None).unwrap();
-        sk.add_constraint(ConstraintKind::PointAlong { p, c: spline, at: 0.25 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointAlong { p, c: spline, at: start }, None).unwrap();
         assert!(solve(&mut sk).ok(), "{what}");
         let id = sk.points[p].id.clone();
         let update = sk.update_link_detail(&link, &[fresh]).unwrap();
@@ -3216,7 +3243,7 @@ fn a_source_turned_half_round_and_refined_is_not_taken_for_a_reversed_one() {
         assert!(matches!(sk.constraints[0].kind, ConstraintKind::PointAlong { at, .. } if at == share), "{what}: {:?}", sk.constraints[0]);
         assert!(solve(&mut sk).ok(), "{what}");
         let now = sk.points[sk.point_index(&id).unwrap()].pos;
-        let expected = if share == 0.25 { was * -1.0 } else { was };
+        let expected = if share == start { was * -1.0 } else { was };
         // The point more changes the shape and the length a little.
         assert!(now.dist(expected) < 3.0, "{what}: {now:?}, not near {expected:?}");
     }

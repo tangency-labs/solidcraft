@@ -1222,6 +1222,52 @@ pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2>
         .collect()
 }
 
+/// How far apart, as a part of a curve's size, the same places of it can be when they are measured
+/// along it with other knots: lengths are taken over chords, 64 to a piece, which for a piece that
+/// turns by a right angle or two is within a few hundred-thousandths of the length.
+const IN_PLACE: f64 = 1e-4;
+
+/// The golden ratio's fractional part. Its multiples, less their whole parts, fall evenly between
+/// 0 and 1 and in step with nothing.
+const GOLDEN: f64 = 0.618_033_988_749_894_9;
+
+/// Whether an open curve with its ends at `ends` was turned half round about the middle between
+/// them, rather than read from its other end. Both put each end where the other was, so the curve
+/// in between tells: `old` and `new` give the point at a share of its length, from 0 to 1, before
+/// and after. The new points are clearly nearer to where the turn takes the old ones than to the
+/// old ones themselves. A curve that is the same after half a turn did not move, to within
+/// [`IN_PLACE`] of its size, and counts as read from its other end. So does one whose shape differs
+/// from its own half turn only over less than about a twentieth of its length, which can fall
+/// between the shares that are read. `false` where a point is missing.
+///
+/// The 32 shares are 16 out of step with any even spacing, so that a curve that repeats itself
+/// can't have the same point at all of them, and what each leaves to 1: taken both ways, a small
+/// change to a curve that is the same after half a turn counts as much for a turn as against it.
+pub fn turned_half_round(
+    [a, b]: [Vec2; 2],
+    old: impl Fn(f64) -> Option<Vec2>,
+    new: impl Fn(f64) -> Option<Vec2>,
+) -> bool {
+    if a == b {
+        return false;
+    }
+    let (mut turned, mut in_place, mut size) = (0.0, 0.0, len2d(b - a));
+    for k in 1..=16u32 {
+        let share = (f64::from(k) * GOLDEN).fract() * 0.5;
+        let far = 1.0 - share;
+        let (Some(was), Some(was_far)) = (old(share), old(far)) else {
+            return false;
+        };
+        let (Some(now), Some(now_far)) = (new(share), new(far)) else {
+            return false;
+        };
+        turned += len2d(now - (a + b - was)) + len2d(now_far - (a + b - was_far));
+        in_place += len2d(now_far - was) + len2d(now - was_far);
+        size += len2d(was - a) + len2d(was_far - a);
+    }
+    in_place > IN_PLACE * size && turned < in_place * 0.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2032,6 +2078,73 @@ mod tests {
             v(0.0, 0.0),
             v(4.0, 0.0),
             1e-7
+        ));
+    }
+
+    /// The place at `share` of the length along straight lines through `points`.
+    fn along_lines(points: &[Vec2], share: f64) -> Option<Vec2> {
+        let steps = || {
+            points
+                .windows(2)
+                .filter_map(|w| Some((*w.first()?, *w.last()?)))
+        };
+        let mut left = share * steps().map(|(a, b)| len2d(b - a)).sum::<f64>();
+        for (a, b) in steps() {
+            let l = len2d(b - a);
+            if left <= l {
+                return Some(lerp2(a, b, left / l));
+            }
+            left -= l;
+        }
+        points.last().copied()
+    }
+
+    /// Two teeth on each side of the origin, all upwards, with corners at every eighth of the
+    /// length: the points at a quarter, half and three quarters are on the axis, where half a turn
+    /// takes them to each other as reading from the other end does. The teeth tell. Teeth up on the
+    /// left and down on the right are the same after half a turn, and a corner a hair off makes no
+    /// turn of that.
+    #[test]
+    fn half_a_turn_is_told_from_reading_from_the_other_end() {
+        let v = Vec2::new;
+        let teeth = |right: f64| -> Vec<Vec2> {
+            (-4..=4i32)
+                .map(|i| {
+                    let up = if i % 2 == 0 { 0.0 } else { 7.5 };
+                    v(f64::from(i) * 10.0, if i > 0 { up * right } else { up })
+                })
+                .collect()
+        };
+        let back = |p: &[Vec2]| p.iter().rev().copied().collect::<Vec<_>>();
+        let half_turn = |p: &[Vec2]| p.iter().map(|q| v(-q.x, -q.y)).collect::<Vec<_>>();
+        let told = |old: &[Vec2], new: &[Vec2]| {
+            turned_half_round(
+                [v(-40.0, 0.0), v(40.0, 0.0)],
+                |s| along_lines(old, s),
+                |s| along_lines(new, s),
+            )
+        };
+        let up = teeth(1.0);
+        assert!(told(&up, &half_turn(&up)));
+        assert!(!told(&up, &back(&up)));
+        let same = teeth(-1.0);
+        assert!(!told(&same, &half_turn(&same)) && !told(&same, &back(&same)));
+        for corner in 1..8 {
+            let mut moved = back(&same);
+            if let Some(p) = moved.get_mut(corner) {
+                p.y += 0.3;
+            }
+            assert!(!told(&same, &moved), "{corner}");
+        }
+        assert!(!turned_half_round(
+            [v(1.0, 1.0); 2],
+            |_| Some(v(0.0, 0.0)),
+            |_| Some(v(2.0, 2.0))
+        ));
+        assert!(!turned_half_round(
+            [v(0.0, 0.0), v(1.0, 0.0)],
+            |_| None,
+            |_| Some(v(0.0, 0.0))
         ));
     }
 }

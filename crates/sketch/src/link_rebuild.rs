@@ -416,11 +416,6 @@ pub(super) enum PairedBy {
     PickedCurve,
 }
 
-/// How far apart, as a part of a curve's size, the same places of it can be when they are measured
-/// along it with other knots: lengths are taken over chords, 64 to a piece, which for a piece that
-/// turns by a right angle or two is within a few hundred-thousandths of the length.
-const IN_PLACE: f64 = 1e-4;
-
 /// The pairs of a link that is one curve before and after a rebuild: its only curve is that curve.
 pub(super) const ONE_CURVE: &[(usize, usize)] = &[(0, 0)];
 
@@ -562,27 +557,13 @@ fn paired_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identi
 }
 
 impl Sketch {
-    /// Whether curve `new` is open curve `old` turned half round about the middle between its
-    /// ends, rather than `old` read from its other end. Both put each end where the other was, so
-    /// the curve in between tells: its points at a quarter, half and three quarters of the length
-    /// are clearly nearer to where the turn takes the old ones than to the old ones themselves. A
-    /// curve that is the same after half a turn did not move, to within [`IN_PLACE`] of its size, and
-    /// counts as read from its other end.
+    /// Whether curve `new` is open curve `old` turned half round, rather than `old` read from its
+    /// other end ([`cad_geom::sketch::turned_half_round`]).
     fn turned_half_round(&self, old: usize, new: usize) -> bool {
-        let at = |c: usize, share: f64| crate::solver::point_along(self, c, share);
         let Some((a, b)) = self.curves.get(old).and_then(|c| c.kind.ends()) else { return false };
         let (Some(a), Some(b)) = (self.point(a), self.point(b)) else { return false };
-        if a == b {
-            return false;
-        }
-        let (mut turned, mut in_place, mut size) = (0.0, 0.0, a.dist(b));
-        for share in [0.25, 0.5, 0.75] {
-            let (Some(was), Some(now), Some(back)) = (at(old, share), at(new, share), at(new, 1.0 - share)) else { return false };
-            turned += now.dist(a + b - was);
-            in_place += back.dist(was);
-            size += a.dist(was);
-        }
-        in_place > IN_PLACE * size && turned < in_place * 0.5
+        let at = |c: usize| move |share: f64| crate::solver::point_along(self, c, share);
+        cad_geom::sketch::turned_half_round([a, b], at(old), at(new))
     }
 
     /// Whether the design names a curve or point of this sketch by an id that it would only have
