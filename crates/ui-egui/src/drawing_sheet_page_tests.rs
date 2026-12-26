@@ -5670,7 +5670,7 @@ fn edge_indication_tool_points_at_the_edge_clicked_and_stays_in_hand() {
 
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
-    assert!(edge_indication::open(&h.app) && says(&h, tr!("ui.drawing_edge_indication.pick")), "the first Esc drops the pick");
+    assert!(edge_indication::open(&h.app) && says(&h, tr!("ui.drawing_edge_indication.pick")), "the first Esc drops the pick, typed in a field too");
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
     assert!(!edge_indication::open(&h.app), "the next leaves the tool");

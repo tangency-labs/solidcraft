@@ -205,6 +205,8 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     }
     app.drawing_workspace.edge_indication = Some(draft);
     match (answer.action, placed) {
+        // Esc typed in one of the card's fields reaches the card alone: it drops the pick first too.
+        (Some(Action::Cancel), _) if app.esc_handled && clear_picks(app) => {}
         (Some(Action::Cancel), _) | (Some(Action::Ok), None) => {
             close_panel(app);
         }
