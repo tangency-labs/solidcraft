@@ -1,0 +1,50 @@
+{
+  "en": {
+    "file.picker_keep_open": "Do not quit yet: a design with no file can only be saved through the dialog, and no copy of it could be kept.",
+    "file.picker_kept_copy": "SolidCraft kept a copy of each design it cannot save without the dialog: if asked when you quit, you can choose Don't Save for those, and SolidCraft offers to recover them when it reopens.",
+    "file.picker_restart": "Quit and reopen SolidCraft, then try again.",
+    "file.picker_save_first": "First save your changes with File > Save, which needs no dialog for a design that already has a file."
+  },
+  "ar": {
+    "file.picker_keep_open": "لا تُنهِ البرنامج الآن: التصميم الذي ليس له ملف لا يمكن حفظه إلا من خلال مربع الحوار، ولم يتسنَّ الاحتفاظ بنسخة منه.",
+    "file.picker_kept_copy": "احتفظ SolidCraft بنسخة من كل تصميم لا يمكنه حفظه بدون مربع الحوار: إذا سُئلت عند الإنهاء، يمكنك اختيار «عدم الحفظ» لهذه التصاميم، وسيعرض SolidCraft استردادها عند فتحه من جديد.",
+    "file.picker_restart": "أنهِ SolidCraft ثم افتحه من جديد، وحاول مرة أخرى.",
+    "file.picker_save_first": "احفظ تغييراتك أولًا من «ملف > حفظ»، فهو لا يحتاج إلى مربع حوار للتصميم الذي له ملف."
+  },
+  "de": {
+    "file.picker_keep_open": "Beenden Sie noch nicht: Ein Entwurf ohne Datei kann nur über den Dialog gespeichert werden, und es konnte keine Kopie davon aufbewahrt werden.",
+    "file.picker_kept_copy": "SolidCraft hat eine Kopie jedes Entwurfs aufbewahrt, den es ohne den Dialog nicht speichern kann: Wenn beim Beenden gefragt wird, können Sie für diese „Nicht speichern“ wählen; beim nächsten Öffnen bietet SolidCraft an, sie wiederherzustellen.",
+    "file.picker_restart": "Beenden Sie SolidCraft, öffnen Sie es erneut und versuchen Sie es dann noch einmal.",
+    "file.picker_save_first": "Speichern Sie zuerst Ihre Änderungen mit Datei > Speichern; für einen Entwurf, der schon eine Datei hat, ist dafür kein Dialog nötig."
+  },
+  "he": {
+    "file.picker_keep_open": "אין לצאת עדיין: עיצוב ללא קובץ אפשר לשמור רק דרך תיבת הדו-שיח, ולא ניתן היה לשמור עותק שלו.",
+    "file.picker_kept_copy": "SolidCraft שמרה עותק של כל עיצוב שאין אפשרות לשמור ללא תיבת הדו-שיח: אם תופיע שאלה ביציאה, אפשר לבחור \"לא לשמור\" עבור עיצובים אלה, ו-SolidCraft תציע לשחזר אותם כשתיפתח מחדש.",
+    "file.picker_restart": "יש לצאת מ-SolidCraft, לפתוח אותה מחדש ואז לנסות שוב.",
+    "file.picker_save_first": "קודם יש לשמור את השינויים דרך קובץ > שמירה, שאינה זקוקה לתיבת דו-שיח בעיצוב שכבר יש לו קובץ."
+  },
+  "ja": {
+    "file.picker_keep_open": "まだ終了しないでください。ファイルのない設計はダイアログを使わないと保存できず、コピーも残せませんでした。",
+    "file.picker_kept_copy": "ダイアログなしでは保存できない設計は、SolidCraft がコピーを残しました。終了時に確認されたら、それらは「保存しない」を選んでもかまいません。次に開いたときに SolidCraft が復元を提案します。",
+    "file.picker_restart": "SolidCraft を終了して開き直してから、もう一度お試しください。",
+    "file.picker_save_first": "先に「ファイル > 保存」で変更を保存してください。すでにファイルがある設計はダイアログなしで保存できます。"
+  },
+  "ko": {
+    "file.picker_keep_open": "아직 종료하지 마세요. 파일이 없는 설계는 대화 상자를 통해서만 저장할 수 있으며 사본을 보관하지 못했습니다.",
+    "file.picker_kept_copy": "SolidCraft가 대화 상자 없이 저장할 수 없는 설계의 사본을 보관했습니다. 종료할 때 물으면 해당 설계는 '저장 안 함'을 선택해도 되며, 다시 열면 SolidCraft가 복구를 제안합니다.",
+    "file.picker_restart": "SolidCraft를 종료하고 다시 연 다음 다시 시도하세요.",
+    "file.picker_save_first": "먼저 파일 > 저장으로 변경 사항을 저장하세요. 이미 파일이 있는 설계는 대화 상자가 필요하지 않습니다."
+  },
+  "vi": {
+    "file.picker_keep_open": "Đừng thoát vội: thiết kế chưa có tệp chỉ lưu được qua hộp thoại, và không giữ được bản sao của nó.",
+    "file.picker_kept_copy": "SolidCraft đã giữ bản sao của mỗi thiết kế không thể lưu nếu không có hộp thoại: nếu được hỏi khi thoát, bạn có thể chọn Không lưu cho các thiết kế đó, và SolidCraft sẽ đề nghị khôi phục chúng khi mở lại.",
+    "file.picker_restart": "Hãy thoát SolidCraft, mở lại rồi thử lại.",
+    "file.picker_save_first": "Trước hết hãy lưu thay đổi bằng Tệp > Lưu; thiết kế đã có tệp thì không cần hộp thoại."
+  },
+  "zh": {
+    "file.picker_keep_open": "请先不要退出：没有文件的设计只能通过对话框保存，而且未能保留其副本。",
+    "file.picker_kept_copy": "对于没有对话框就无法保存的设计，SolidCraft 已保留副本：退出时如果询问，可以为这些设计选择“不保存”，SolidCraft 重新打开时会提示恢复它们。",
+    "file.picker_restart": "请退出并重新打开 SolidCraft，然后再试。",
+    "file.picker_save_first": "请先用“文件 > 保存”保存更改；已有文件的设计无需对话框。"
+  }
+}

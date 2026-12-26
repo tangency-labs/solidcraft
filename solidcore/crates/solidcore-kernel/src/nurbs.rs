@@ -24,6 +24,7 @@ pub mod crv_fit;
 pub mod crv_geom;
 pub mod crv_nurb;
 pub mod crv_offset;
+pub mod crv_places;
 pub mod crv_proportion;
 pub mod crv_reduce;
 pub mod crv_tool;
