@@ -281,10 +281,7 @@ fn sound_or_refused_unchanged(moves: &[(usize, f64, [f64; 3])]) {
             // a refusal of the local operation, not an internal failure rolled back
             assert_eq!(e.kind(), solidcore::error::ErrorKind::Unsupported, "{e}");
             assert!(
-                matches!(
-                    e.failure().map(|f| &f.reason),
-                    Some(Reason::Offset(_))
-                ),
+                matches!(e.failure().map(|f| &f.reason), Some(Reason::Offset(_))),
                 "not an offset refusal: {e}"
             );
             let after = (
@@ -585,9 +582,7 @@ fn a_half_plane_moved_past_a_revolutions_turn_is_refused() {
     assert!(
         matches!(
             e.failure().map(|f| &f.reason),
-            Some(Reason::Offset(
-                OffsetFailure::ReachUncertified { .. }
-            ))
+            Some(Reason::Offset(OffsetFailure::ReachUncertified { .. }))
         ),
         "{e:?}"
     );
