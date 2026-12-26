@@ -85,11 +85,14 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                 let key = format!("{}:{index}", pick.label);
                 // A saved pick that finds nothing any more reads in the error colour (#26245),
                 // and rows carrying warning/error tones (such as suppressed or missing picks) use
-                // their corresponding theme ink.
+                // their corresponding theme ink. A warning colour that doesn't read on the row, lit or
+                // not, gives way to an ink that does (#40795): Light's orange is 2.47:1 on white. The
+                // row's words still say what is wrong.
                 let tone = if index < list.missing { PickTone::Error } else { list.tone.map_or(PickTone::Normal, |tone| tone(index)) };
+                let ground = if list.lit == Some(index) { solidcraft_theme::composite(t.hover, t.dialog_body) } else { t.dialog_body };
                 let ink = match tone {
                     PickTone::Normal => t.form_ink,
-                    PickTone::Warning => t.warning,
+                    PickTone::Warning => kit::ink_on(&t, ground, t.warning, 4.5),
                     PickTone::Error => t.form_error,
                 };
                 let background = ui.painter().add(egui::Shape::Noop);
@@ -120,5 +123,82 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use solidcraft_theme::{Tokens, composite, contrast_ratio};
+
+    /// #40795: a row with a warning reads in every look, at rest and lit from the view, at 4.5:1 or
+    /// as well as the theme's own inks do. It keeps the warning colour where that reads.
+    #[test]
+    fn a_warning_row_reads_in_every_look() {
+        crate::test_support::host_data();
+        let own = json!({"format": "solidcraft-theme/1", "name": "Own", "base": "light", "colors": {"warning": "#ffe680"}});
+        let own = crate::theme_files::from_value(&own).unwrap();
+        let mut looks = vec![("Dark".to_owned(), Tokens::dark()), ("Light".to_owned(), Tokens::light())];
+        looks.extend(crate::theme_files::builtin().iter().chain([&own]).map(|theme| (theme.id.clone(), crate::theme_files::resolve(theme))));
+        let h = crate::scenario::Harness::new();
+        let mut failures = Vec::new();
+        let mut kept = 0;
+        let label = |index: usize| format!("Warned {index}");
+        let tone = |_: usize| PickTone::Warning;
+        for (name, t) in &looks {
+            let _look = solidcraft_theme::scoped_tokens(*t);
+            let mut output = h.ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut outcome = PickOutcome::default();
+                let pick = GeometryPick {
+                    label: "Objects",
+                    prompt: "Selected",
+                    help: "",
+                    active: true,
+                    filled: true,
+                    available: true,
+                    clearable: true,
+                    expanded: Some(true),
+                    chain: None,
+                    listed: Some(solidcraft_ui_intent::form::PickList {
+                        count: 2,
+                        label: &label,
+                        detail: None,
+                        tone: Some(&tone),
+                        missing: 0,
+                        lit: Some(1),
+                        turn: None,
+                        rows: None,
+                    }),
+                    colour: None,
+                };
+                show(ui, "test_pick", &pick, &mut outcome);
+            });
+            output.textures_delta.clear();
+            for (row, ground) in [("Warned 0", t.dialog_body), ("Warned 1", composite(t.hover, t.dialog_body))] {
+                let mut inks = Vec::new();
+                for clipped in &output.shapes {
+                    kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+                        if let egui::Shape::Text(text) = shape
+                            && text.galley.text() == row
+                        {
+                            inks.push(text.galley.job.sections[0].format.color);
+                        }
+                    });
+                }
+                let &[ink] = inks.as_slice() else { panic!("{name}: {row} is drawn once: {inks:?}") };
+                let reads = |ink| contrast_ratio(ink, ground);
+                let floor = reads(t.form_ink).max(reads(t.selected_ink)).min(4.5);
+                if reads(ink) < floor {
+                    failures.push(format!("{name}: {row} {:.2}:1 (floor {floor:.2})", reads(ink)));
+                }
+                if reads(t.warning) >= 4.5 {
+                    assert_eq!(ink, t.warning, "{name}: {row} keeps the warning colour");
+                    kept += 1;
+                }
+            }
+        }
+        assert!(failures.is_empty(), "warning rows that don't read:\n{}", failures.join("\n"));
+        assert!(kept > 0, "some looks show the warning colour");
     }
 }
