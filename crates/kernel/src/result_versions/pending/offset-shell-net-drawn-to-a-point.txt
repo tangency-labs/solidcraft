@@ -1,1 +1,0 @@
-offset: a flat face on a two by two freeform net with one side drawn to a point is read as the plane triangle it is where the net's weights are all 1, so a shell with it as a wall builds where it was refused as neither regular nor folding (#37917)
