@@ -2,8 +2,8 @@
 //! schemas. Each expected value is one the file's text states, or a sum of such values.
 
 use super::{
-    AreaExtent, ConstituentKind, FileLayups, LayupArea, LayupFinding, LayupFindingKind as Kind, LayupPly, LayupTable, LayupTableKind, MAX_COUNTS,
-    MAX_ROWS, MAX_WORK, ReferenceKind, StatedLayup, areas, mentioned, plies, properties_read, read,
+    AreaExtent, Book, ConstituentKind, FileLayups, Found, Index, LayupArea, LayupFinding, LayupFindingKind as Kind, LayupPly, LayupTable,
+    LayupTableKind, MAX_COUNTS, MAX_ROWS, MAX_WORK, ReferenceKind, StatedLayup, areas, mentioned, plies, properties_read, read,
 };
 use crate::p21;
 
@@ -675,6 +675,51 @@ fn many_plies_on_one_list_do_not_run_on() {
     // What was not looked at is not called missing.
     assert!(kinds(&table.plies[n as usize].findings).contains(&Kind::TooMany));
     assert!(!kinds(&table.plies[n as usize].findings).contains(&Kind::NoAngle));
+}
+
+/// What a place names counts against that limit before it is looked at. What no longer fits is left
+/// out and said, and a point that is left over is not given as the whole place.
+#[test]
+fn a_place_ends_at_the_work_limit() {
+    let entities = "\
+#910=NO_SPLICE_AREA('no splice','',#11,#9);
+#911=PRODUCT_DEFINITION_SHAPE('','',#910);
+#912=SHAPE_ASPECT('hole','',#911,.F.);
+#913=PRODUCT_DEFINITION_SHAPE('','',#912);
+#914=SHAPE_DEFINITION_REPRESENTATION(#913,#915);
+#915=SHAPE_REPRESENTATION('',(#32),#6);
+#916=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#912,#915,(#921,#922,#923));
+#917=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#912,#915,(#924,#925));
+#921=KIND_1('');
+#922=KIND_2('');
+#923=KIND_3('');
+#924=KIND_4('');
+#925=KIND_5('');
+";
+    let ex = p21::parse(&text(&(panel() + entities))).unwrap();
+    let found = Found::scan(&ex);
+    let index = Index::new(&ex, &found);
+    // The area as read when `left` more references may be followed, and how many it took.
+    let area = |left: usize| {
+        let mut book = Book::new(&ex, &found, &index);
+        book.work = MAX_WORK - left;
+        let (_, area) = book.area(910);
+        (area, book.work + left - MAX_WORK)
+    };
+    let (whole, needed) = area(MAX_WORK);
+    assert_eq!(whole.places[0].geometry, ["CARTESIAN_POINT", "KIND_1", "KIND_2", "KIND_3", "KIND_4", "KIND_5"]);
+    let mut lengths = Vec::new();
+    for left in 0..=needed {
+        let area = area(left).0;
+        let geometry = area.places.first().map_or(0, |p| p.geometry.len());
+        assert!(geometry <= left, "{left}: {geometry}");
+        assert_eq!(kinds(&area.findings).contains(&Kind::TooMany), left < needed, "{left}: {:?}", area.findings);
+        assert_eq!(area.places.first().and_then(|p| p.point), None, "{left}");
+        lengths.push(geometry);
+    }
+    lengths.dedup();
+    // The point alone, then each list as a whole or not at all.
+    assert_eq!(lengths, [0, 1, 4, 6]);
 }
 
 /// What one ply, material, part or place lists is capped too, as every row that names it repeats

@@ -253,11 +253,11 @@ impl Book<'_> {
         for shape in self.shapes_of(aspect) {
             items.extend(self.items(shape).into_iter().map(|item| (item, shape)));
         }
-        let usages = Index::of(&index.usages, aspect);
-        self.spend(usages.len());
-        for (shape, item) in usages {
+        for (shape, item) in Index::of(&index.usages, aspect) {
             let listed = item.as_list().unwrap_or(std::slice::from_ref(item));
-            self.spend(listed.len());
+            if !self.spend(listed.len() + 1) {
+                break;
+            }
             items.extend(listed.iter().filter_map(Param::as_ref_id).map(|item| (item, shape.unwrap_or(0))));
         }
         // The file may give one item both ways.
@@ -270,7 +270,8 @@ impl Book<'_> {
             }
         }
         let point = match items.as_slice() {
-            [(item, shape)] => self.point(*item, *shape),
+            // One item is the whole place only when nothing was left out.
+            [(item, shape)] if !self.work_done() => self.point(*item, *shape),
             _ => None,
         };
         AreaPlace { id: aspect, name: name(p.first()), description: name(p.get(1)), geometry, point }
