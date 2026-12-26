@@ -300,14 +300,6 @@ pub(super) fn keep_edges_applies(extra: &serde_json::Map<String, Value>) -> bool
         && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
 }
 
-fn lone_fillet_edge(s: &Session, items: &[Sel], between: bool) -> bool {
-    if !between {
-        return items.len() <= 1;
-    }
-    let [Sel::Face { body, index: a, .. }, Sel::Face { body: other, index: b, .. }] = items else { return false };
-    body == other && a != b && crate::open_meshing::session_world(s).body(body).is_some_and(|bdy| bdy.shared_edges(*a, *b).len() == 1)
-}
-
 /// A fillet's Corners row (`corner`) and, with a smooth patch, its Setback (`setbacks`, one
 /// distance for every corner), for a Constant radius fillet. Shown only while the edges have a
 /// corner where three or more rounded edges meet, or the fillet already has a smooth patch.
@@ -1497,12 +1489,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if !*chamfer && !full_round {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
-                // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
-                // still saves `keep_edges`, so the fillet keeps the edge once those land.
+                // radius asked rolls past (#30612). It still saves `keep_edges`, so the fillet
+                // keeps the edge once those land. Several edges at once keep theirs (#30568).
                 // (not an option `fillet_option_applies` drops: a fillet's saved `overflow` is
                 // always sent, so editing it never changes its choice)
-                let lone = lone_fillet_edge(&app.session, selection::items(&d.inputs, 0), between);
-                let applies = keep_edges_applies(&d.extra) && lone;
+                let applies = keep_edges_applies(&d.extra);
                 let help = if applies { tr!("ui.fillet_keep_edges_tip") } else { tr!("ui.fillet_keep_edges_not_yet") };
                 options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).enabled(applies).with_help(help));
             }
@@ -4041,8 +4032,6 @@ mod tests {
         let top = face_sel(&h.app.session, Vec3::new(5., 5., 5.)).unwrap();
         let front = face_sel(&h.app.session, Vec3::new(5., 0., 2.)).unwrap();
         let picked = [top, front];
-        assert!(!lone_fillet_edge(&h.app.session, &picked, false));
-        assert!(lone_fillet_edge(&h.app.session, &picked, true));
         h.app.session.selection = picked.to_vec();
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);

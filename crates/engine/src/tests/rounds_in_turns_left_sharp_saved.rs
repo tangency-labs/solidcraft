@@ -22,8 +22,10 @@ fn holds(s: &mut Session, when: &str, want: &[(&str, f64, u64)]) {
 /// Undo takes the rebuild, with every edge round.
 ///
 /// The volume is that test's: the plate 35000 + 9500 pi / 3, the fin, ledge and block 1600 + 300 +
-/// 4096, less the block's uprights, 4 x 16 (1 - pi/4) 25, and the fin's edge, 15 long, which takes
-/// 20 less the integral of sqrt(25 - t^2) from 1 to 5, a unit of length.
+/// 4096, less the block's uprights, 4 x 16 (1 - pi/4) 25, and the fin's edge, 15 long. Its round is
+/// wider than the 4 thick fin and keeps the fin's far edge (#30568): the ball goes through it,
+/// sqrt(24) above its centre, so the round takes 4 sqrt(24) less the integral of sqrt(25 - t^2) from
+/// 1 to 5, a unit of length.
 #[test]
 fn rounds_in_turns_left_sharp_saved_by_0_69_0() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rounds-in-turns-left-sharp-0.69.0.sc");
@@ -39,6 +41,6 @@ fn rounds_in_turns_left_sharp_saved_by_0_69_0() {
     let under = |t: f64| t / 2.0 * (25.0 - t * t).sqrt() + 12.5 * cad_geom::det::asin(t / 5.0);
     let square = (1.0 - std::f64::consts::FRAC_PI_4) * 25.0;
     let sharp = 35_000.0 + 9500.0 * std::f64::consts::PI / 3.0 + 1600.0 + 300.0 + 4096.0 - 4.0 * 16.0 * square;
-    let round = sharp - 15.0 * (20.0 - (under(5.0) - under(1.0)));
+    let round = sharp - 15.0 * (4.0 * 24f64.sqrt() - (under(5.0) - under(1.0)));
     holds(&mut s, "rebuilt", &[("Plate", round, 31)]);
 }

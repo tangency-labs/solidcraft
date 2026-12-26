@@ -4428,6 +4428,15 @@ impl<'target> FilletSession<'target> {
         self.executive.concave_overflow_trim = on;
     }
 
+    /// Not upstream (#30568): whether a round of this session ended on the body's outline,
+    /// keeping an edge past a face it is bigger than (`Self::set_keep_edges` on, and a support
+    /// taken in its place): a caller whose blend of several edges then failed builds it again
+    /// rolling past, as it built before the choice.
+    #[must_use]
+    pub fn kept_edges_on_outline(&self) -> bool {
+        self.executive.kept_edges_on_outline
+    }
+
     /// Not upstream (#16948): whether a concave round whose rail leaves its face partway across
     /// a sharp convex edge and comes back across it rides that edge between the two crossings
     /// (`fillet_solver/p5/edge_ride.rs`), instead of being refused as running off its face. Off

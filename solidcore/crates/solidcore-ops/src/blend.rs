@@ -482,8 +482,8 @@ pub fn square_wall_refusals() -> u64 {
     SQUARE_WALL_REFUSALS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// What a lone constant round bigger than a face beside its edge does at that face's far
-/// edge (#30466, `docs/generic-blend.md` section 3.4).
+/// What a constant round bigger than a face beside its edge does at that face's far edge
+/// (#30466; of several rounds, #30568; `docs/generic-blend.md` section 3.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EdgeOverflow {
     /// The round keeps the far edge: the ball stays tangent to the other face and passes
@@ -1422,8 +1422,11 @@ struct ConcaveTrim {
     /// The asked edges a larger blend went first over and left without their own
     /// ([`taken_whole::with_taken_edges`]).
     left_without: std::cell::RefCell<Option<LeftWithout>>,
-    /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
+    /// Rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: std::cell::Cell<bool>,
+    /// A session of the blend kept such an edge, its round ending on the body's outline
+    /// ([`FilletSession::kept_edges_on_outline`]).
+    kept_far_edge: std::cell::Cell<bool>,
     /// The pieces of the chain taken off the seams between them ([`off_short_seam_pieces`]).
     pieces: PieceLength,
     /// Its sessions build an End across a notch split along the notch's line
@@ -1526,6 +1529,7 @@ impl ConcaveTrim {
             limit: std::cell::Cell::new(PolygonLimit::default()),
             left_without: std::cell::RefCell::new(None),
             keep_edges: std::cell::Cell::new(true),
+            kept_far_edge: std::cell::Cell::new(false),
             pieces: PieceLength::Short,
             split_ends: SplitEnds::No,
             ride_edges: false,
@@ -2361,6 +2365,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.kept_edges_on_outline() {
+            p.trim.kept_far_edge.set(true);
         }
         if s.left_an_edge_ride() {
             RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
@@ -4087,6 +4094,7 @@ fn blend_impl(
         }
         _ => false,
     };
+    let rolled_at = ROLLED_PAST.with(std::cell::Cell::get);
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
     let made = or_with_trace_ends_closed(|| {
@@ -4097,6 +4105,10 @@ fn blend_impl(
     });
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+    if made.is_err() {
+        // a step of a blend that was then refused
+        ROLLED_PAST.with(|n| n.set(rolled_at));
     }
     op.end(&made);
     made
@@ -4997,6 +5009,9 @@ pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
 thread_local! {
     /// How many blends this thread has run keeping edges ([`edges_kept`]).
     static EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many this thread has built rolling past an edge they could not keep
+    /// ([`rounds_rolled_past`]).
+    static ROLLED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -5133,15 +5148,22 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
     }
 }
 
-/// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count that
-/// only grows). [`BlendOptions::edge_overflow`] is read in one place, where a blend of one edge
-/// takes it and a blend of several edges rolls past; that place counts here each blend that
-/// takes [`EdgeOverflow::KeepEdges`]. A caller that asked for it and sees the count unchanged
-/// across its blends knows each of them ran as [`EdgeOverflow::RollPast`] would run it, step
-/// for step, so the same blends asked to roll past give the same answers.
+/// How many blends of one edge this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count
+/// that only grows). A caller that asked for it, saw a blend refused and sees the count unchanged
+/// knows that rolling past refuses it too: no blend of it kept an edge, or it was one of several
+/// edges (#30568), which was built again rolling past before it was refused
+/// ([`rounds_rolled_past`]).
 #[must_use]
 pub fn edges_kept() -> u64 {
     EDGES_KEPT.with(std::cell::Cell::get)
+}
+
+/// How many times this thread has built rounds of several edges asked to keep the edges past
+/// faces they are bigger than ([`EdgeOverflow::KeepEdges`]) rolling past them, since keeping them
+/// was refused (#30568). Of blends that were made only: a refused one counts nothing.
+#[must_use]
+pub fn rounds_rolled_past() -> u64 {
+    ROLLED_PAST.with(std::cell::Cell::get)
 }
 
 /// How many of this thread's fillet sessions judged a concave round's contact line as running
@@ -6434,7 +6456,7 @@ fn blend_routes(
             // (not upstream) a convex round wider than a face beside its edge whose far edge is
             // concave (a low step's top edge): the round keeps that edge, or rolled past it is
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
-            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past);
+            // asked to ([`EdgeOverflow`]: a lone round's choice here, rounds of several roll past);
             // a whole circular rim's round or chamfer likewise, its section turned about the
             // rim's axis ([`solidcore::blend::rim_run_out`])
             if matches!(kind, Blend::Round | Blend::Chamfer)
@@ -8777,32 +8799,46 @@ fn blend_session(
         // missing: both built. Where that fails, the blend without it stands, and says so
         match trim.left_without.take() {
             Some(left) if setbacks.is_empty() && corners == Corners::Filled => {
+                // keeping edges as this try's rounds do
+                let edge_overflow = if trim.keep_edges.get() {
+                    options.edge_overflow
+                } else {
+                    EdgeOverflow::RollPast
+                };
+                let options = BlendOptions {
+                    edge_overflow,
+                    ..options
+                };
                 or_without_them(body, kind, options, made, left)
             }
             _ => Ok(made),
         }
     };
-    // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
-    // overflowing beside others is built first on its own (overflow first), and keeping its
-    // edges there can leave the others no corner to meet it in: those roll past, as before.
-    let overflow = if edges.len() == 1 {
-        options.edge_overflow
-    } else {
-        EdgeOverflow::RollPast
-    };
-    if overflow.keeps_edges() {
+    // A round keeps the edges past a face it is bigger than (#30466), alone or beside others
+    // (#30568), as the blend asks. Rounds of several edges are not counted: refused keeping them,
+    // they are built again rolling past below, so a caller has nothing left to try.
+    let overflow = options.edge_overflow;
+    if edges.len() == 1 && overflow.keeps_edges() {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
     // set where a try keeps a side on its own face at a joint (#20018)
     let kept = std::cell::Cell::new(false);
+    // set where a try's round keeps an edge past a face it is bigger than (#30568)
+    let kept_far_edge = std::cell::Cell::new(false);
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
         let made = run(crossing, trim);
         if trim.kept_at_a_joint.get() {
             kept.set(true);
         }
+        if trim.kept_far_edge.get() {
+            kept_far_edge.set(true);
+        }
         made
     };
-    let whole_blend = |sides: JointSides, crossing: &mut Vec<[usize; 2]>| -> Result<Blended> {
+    let whole_blend = |overflow: EdgeOverflow,
+                       sides: JointSides,
+                       crossing: &mut Vec<[usize; 2]>|
+     -> Result<Blended> {
         let trim = ConcaveTrim::on()
             .overflowing(overflow)
             .splitting(split)
@@ -8864,14 +8900,55 @@ fn blend_session(
         }
     };
     // with the sides at joints kept, then, where that refuses, rolled over (#20018)
-    with_joint_sides(|sides| {
-        if sides == JointSides::RolledOver {
-            crossing.clear();
+    let mut both_sides = |overflow: EdgeOverflow, again: bool| {
+        with_joint_sides(|sides| {
+            if again || sides == JointSides::RolledOver {
+                crossing.clear();
+            }
+            kept.set(false);
+            let made = whole_blend(overflow, sides, crossing);
+            (made, kept.get())
+        })
+    };
+    let before = (
+        crate::session::note(),
+        crate::session::failed_so_far(),
+        auto_turn_asked.get(),
+        met_a_turn.get(),
+        limit.get(),
+    );
+    match both_sides(overflow, false) {
+        // Rounds of several edges that kept an edge past a face and then failed: the whole blend
+        // again rolling past, as it was built before it kept edges (#30568), what the tries that
+        // kept them noted put back, so keeping them never refuses a blend that built, nor changes
+        // how one is refused. Here and not in the caller: an edge blended in a turn of its own
+        // keeps its edges beside others that roll past, which no option of the whole blend asks
+        // for. (A lone round's failure is its caller's to retry: SolidCraft's Fillet rolls past
+        // then and says so, as it does for these by [`rounds_rolled_past`].)
+        Err(e)
+            if edges.len() > 1
+                && kept_far_edge.get()
+                && !matches!(
+                    e,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+        {
+            let (note, failed, asked, met, noted) = before;
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            auto_turn_asked.set(asked);
+            met_a_turn.set(met);
+            limit.set(noted);
+            let made = crate::attempts::run("ops.session.rolled_past_retry", || {
+                both_sides(EdgeOverflow::RollPast, true)
+            });
+            if made.is_ok() {
+                ROLLED_PAST.with(|n| n.set(n.get().wrapping_add(1)));
+            }
+            made
         }
-        kept.set(false);
-        let made = whole_blend(sides, crossing);
-        (made, kept.get())
-    })
+        made => made,
+    }
 }
 
 /// `made`, the blend on `body` that an overflowing blend took the edges of `left` out of, with
@@ -9072,7 +9149,7 @@ fn curved_rim_in_passes(
                 };
                 let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
                 let mut dropped = vec![false; edges.len()];
-                // as the single pass's session trims these rounds: several edges roll past
+                // (these rounds roll past, as before several of them kept edges, #30568)
                 let trim = ConcaveTrim::on()
                     .overflowing(EdgeOverflow::RollPast)
                     .joining(sides);

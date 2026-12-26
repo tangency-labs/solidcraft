@@ -17,7 +17,8 @@ fn holds(s: &mut Session, when: &str, volume: f64, faces: u64) {
 ///
 /// The design opens as saved, the note says the body came out differently, and Undo shows both
 /// rounds: 269.975402 mm³, the upright's c taken off the length 10 at each y too (the integral
-/// of (3 - c) (10 - c) where c < 3, and 195 for y > 3.5). The fillet has no warning any more.
+/// of (3 - c) (10 - c) where c < 3, and 195 for y > 3.5). The fillet no longer says that an edge was
+/// left out, only that the top edge's round rolls past the front face (#30568).
 #[test]
 fn a_fillet_0_72_0_left_a_taken_edge_out_of_rounds_both_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-of-a-taken-edge-0.72.0.sc");
@@ -30,5 +31,6 @@ fn a_fillet_0_72_0_left_a_taken_edge_out_of_rounds_both_when_its_design_is_opene
     holds(&mut s, "kept as saved", one_round, 6);
     run(&mut s, "edit.undo", json!({}));
     holds(&mut s, "rebuilt", both_rounds, 7);
-    assert!(s.model.results.iter().all(|r| r.warning.is_none()), "{:?}", s.model.results);
+    let said: Vec<&str> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+    assert_eq!(said, ["Couldn't keep the edge here, so the round rolls past it."]);
 }

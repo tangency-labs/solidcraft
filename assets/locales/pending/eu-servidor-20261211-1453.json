@@ -23,7 +23,7 @@
     "sketch_panel.plane_face": "{body} gorputzaren aurpegi bat",
     "sketch_panel.plane_face_in": "{body} gorputzaren aurpegi bat, hemen: {path}",
     "ui.angle_plane_use_fixed_plane_explained": "«Erabili plano finkoa» aukerak plano berria aurpegi honen uneko planotik biratzen du. Ez die jarraituko aurpegiaren geroagoko aldaketei.",
-    "ui.fillet_keep_edges_not_yet": "Oraindik ez dago erabilgarri erradio aldakorreko, korda-luzerako edo kurbadurako biribiltzeetan, erradio murriztu edo konikoarekin, ezta hainbat ertz aldi berean hautatuta ere: oraingoz, horiek ertza gainditzen dute.",
+    "ui.fillet_keep_edges_not_yet": "Oraindik ez dago erabilgarri erradio aldakorreko, korda-luzerako edo kurbadurako biribiltzeetan, ezta erradio murriztu edo konikoarekin ere: oraingoz, horiek ertza gainditzen dute.",
     "ui.fillet_keep_edges_tip": "Ertzaren ondoko aurpegia baino handiagoa den biribiltzea aurpegi horren urruneko ertzean amaitzen da; beraz, ertz hori eta haren haraindiko aurpegia dauden lekuan geratzen dira. Desaktibatuta: biribiltzeak ertza gainditu eta irensten du, aukera hau baino lehen egindako biribiltzeek bezala.",
     "ui.plugin_preview_working": "Aurrebista sortzen…",
     "ui.thread_clearance": "Lasaiera"

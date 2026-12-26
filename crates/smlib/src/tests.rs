@@ -165,6 +165,8 @@ const NO_KERNEL: &[&str] = &[
     "chamfer_corner",
     // whether a blend since the scope kept edges: a thread-local count, no kernel call
     "kept_edges",
+    // whether rounds of several edges since the scope rolled past ones to keep: a count too
+    "rolled_past",
     // whether a blend since the scope left a ride on an edge out: the same, no kernel call
     "left_a_ride",
     // whether a chamfer since the scope cut past an edge it was to keep: a count too

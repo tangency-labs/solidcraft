@@ -153,63 +153,57 @@ pub(super) fn at_limit_apart(
     let Some(expect) = planned else {
         return Ok(None);
     };
-    // the caller's judge is asked of the body it keeps ([`done`] below)
-    let inner = BlendOptions {
-        judge: None,
-        // rounds asked together roll past a face lower than their radius; one asked alone keeps
-        // that face's far edge, another shape
-        edge_overflow: EdgeOverflow::RollPast,
-        ..options
-    };
-    let mut out: Option<Body> = None;
-    for &i in edges {
-        let (alone, mapped) = match copied_order.as_ref() {
-            Some(o) => {
-                let (copy, mapped) = snapshot.copy_with_order(o)?;
-                (copy, Some(mapped))
-            }
-            None => (snapshot.copy()?, None),
+    keeping_edges(kind, options, |inner| {
+        let mut out: Option<Body> = None;
+        for &i in edges {
+            let (alone, mapped) = match copied_order.as_ref() {
+                Some(o) => {
+                    let (copy, mapped) = snapshot.copy_with_order(o)?;
+                    (copy, Some(mapped))
+                }
+                None => (snapshot.copy()?, None),
+            };
+            let alone_made = crate::attempts::run("ops.blend.taken_whole_alone", || {
+                blend_impl_in(
+                    &alone,
+                    mapped.as_ref(),
+                    kind,
+                    &[i],
+                    &[size],
+                    &[],
+                    &[],
+                    Corners::Filled,
+                    inner,
+                    InTurn::Yes,
+                    SplitEnds::No,
+                )
+            });
+            let made = match alone_made {
+                Ok(made) => made.made,
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            mark_made(&alone, &made)?;
+            out = Some(match out {
+                None => alone,
+                Some(so_far) => match intersected(so_far, alone)? {
+                    Some(both) => both,
+                    None => return Ok(None),
+                },
+            });
+        }
+        let Some(out) = out else {
+            return Ok(None);
         };
-        let alone_made = crate::attempts::run("ops.blend.taken_whole_alone", || {
-            blend_impl_in(
-                &alone,
-                mapped.as_ref(),
-                kind,
-                &[i],
-                &[size],
-                &[],
-                &[],
-                Corners::Filled,
-                inner,
-                InTurn::Yes,
-                SplitEnds::No,
-            )
-        });
-        let made = match alone_made {
-            Ok(made) => made.made,
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(_) => return Ok(None),
+        let made = finished(&out, expect, options.contract)?;
+        let Some(made) = made else {
+            return Ok(None);
         };
-        mark_made(&alone, &made)?;
-        out = Some(match out {
-            None => alone,
-            Some(so_far) => match intersected(so_far, alone)? {
-                Some(both) => both,
-                None => return Ok(None),
-            },
-        });
-    }
-    let Some(out) = out else {
-        return Ok(None);
-    };
-    let made = finished(&out, expect, options.contract)?;
-    let Some(made) = made else {
-        return Ok(None);
-    };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
-    Ok(Some(made))
+        if !body.take_from_unchanged(&out, seen) {
+            return Err(Error::ChangedMeanwhile);
+        }
+        Ok(Some(made))
+    })
 }
 
 /// The blends of `left`'s edges added to `body`, on which a larger blend of the same call, going
@@ -234,19 +228,12 @@ pub(super) fn with_taken_edges(
     left: LeftWithout,
     options: BlendOptions,
 ) -> Result<Option<Vec<usize>>> {
-    let (mut out, seen) = body.copy_counted()?;
-    mark_made(&out, made)?;
     let input = Body::new(left.input);
     let expect = with_body("taken_edges", &input, |k, b| {
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
         Ok(Ok::<_, Error>(expect))
     })??;
-    let inner = BlendOptions {
-        judge: None,
-        edge_overflow: EdgeOverflow::RollPast,
-        ..options
-    };
-    let alone_at = |edge: usize, size: f64| -> Result<(Body, Blended)> {
+    let alone_at = |edge: usize, size: f64, inner: BlendOptions| -> Result<(Body, Blended)> {
         let alone = input.copy()?;
         let blended = crate::attempts::run("ops.blend.taken_edge_alone", || {
             blend_impl_in(
@@ -266,30 +253,88 @@ pub(super) fn with_taken_edges(
         Ok((alone, blended))
     };
     if !left.together.is_empty() {
+        // rolling past, which takes the most each of them may
+        let inner = alone_options(options, EdgeOverflow::RollPast);
         let mut alone = Vec::with_capacity(left.together.len());
         for &(edge, size) in &left.together {
-            alone.push(alone_at(edge, size)?.0.volume(VOLUME_ACCURACY)?);
+            alone.push(alone_at(edge, size, inner)?.0.volume(VOLUME_ACCURACY)?);
         }
-        let (whole, made) = (input.volume(VOLUME_ACCURACY)?, out.volume(VOLUME_ACCURACY)?);
+        let (whole, made) = (
+            input.volume(VOLUME_ACCURACY)?,
+            body.volume(VOLUME_ACCURACY)?,
+        );
         if takes_more_than_each(whole, made, &alone) {
             return Ok(None);
         }
     }
-    for (_, edge, size) in left.edges {
-        let (alone, blended) = alone_at(edge, size)?;
-        mark_made(&alone, &blended.made)?;
-        out = match intersected(out, alone)? {
-            Some(both) => both,
-            None => return Ok(None),
+    keeping_edges(kind, options, |inner| {
+        let (mut out, seen) = body.copy_counted()?;
+        mark_made(&out, made)?;
+        for &(_, edge, size) in &left.edges {
+            let (alone, blended) = alone_at(edge, size, inner)?;
+            mark_made(&alone, &blended.made)?;
+            out = match intersected(out, alone)? {
+                Some(both) => both,
+                None => return Ok(None),
+            };
+        }
+        let Some(made) = finished(&out, expect, options.contract)? else {
+            return Ok(None);
         };
+        if !body.take_from_unchanged(&out, seen) {
+            return Err(Error::ChangedMeanwhile);
+        }
+        Ok(Some(made))
+    })
+}
+
+/// The options of a blend made alone: the caller's judge is asked of the body it keeps
+/// ([`finished`]), and `edge_overflow` is this try's.
+fn alone_options(options: BlendOptions, edge_overflow: EdgeOverflow) -> BlendOptions {
+    BlendOptions {
+        judge: None,
+        edge_overflow,
+        ..options
     }
-    let Some(made) = finished(&out, expect, options.contract)? else {
-        return Ok(None);
-    };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
+}
+
+/// What `build` makes of blends built alone with the options it is given. Rounds asked to keep the
+/// edges past the faces they are bigger than keep them alone too (#30568: a 40 x 14 x 10 block's
+/// top edge and the upright at its end rounded at 22 keep the upright of its far corner, which the
+/// upright's round ends on); where that is refused or makes nothing they roll past, counted for
+/// [`super::rounds_rolled_past`]. Chamfers and blends asked to roll past do so at once.
+///
+/// # Errors
+/// Those of `build`; one of the try that keeps the edges only where trying on would be wrong (a
+/// cancellation, the fuel run out, the body changed meanwhile).
+fn keeping_edges<T>(
+    kind: Blend,
+    options: BlendOptions,
+    mut build: impl FnMut(BlendOptions) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let past = alone_options(options, EdgeOverflow::RollPast);
+    if kind != Blend::Round || !options.edge_overflow.keeps_edges() {
+        return build(past);
     }
-    Ok(Some(made))
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    // these are rounds of several edges, which [`super::edges_kept`] doesn't count
+    let counted = super::EDGES_KEPT.with(std::cell::Cell::get);
+    let kept = build(alone_options(options, EdgeOverflow::KeepEdges));
+    super::EDGES_KEPT.with(|n| n.set(counted));
+    match kept {
+        Ok(Some(made)) => return Ok(Some(made)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e);
+        }
+        Ok(None) | Err(_) => {}
+    }
+    crate::session::note_back(note);
+    crate::session::failure_back(failed);
+    let made = build(past);
+    if matches!(made, Ok(Some(_))) {
+        super::ROLLED_PAST.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+    made
 }
 
 /// The relative accuracy [`with_taken_edges`] measures its volumes to.

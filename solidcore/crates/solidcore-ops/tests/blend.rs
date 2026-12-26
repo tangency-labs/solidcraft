@@ -16712,10 +16712,10 @@ fn rolling_past_the_side_of_a_thin_tilted_disc_takes_the_side_off_whole() {
 }
 
 /// [`solidcore_ops::edges_kept`] counts each blend that takes [`EdgeOverflow::KeepEdges`]: a
-/// round of one of the block's top edges asked to keep edges (the default) takes it; the same
-/// round asked to roll past, and a round of two top edges asked to keep them, do not (a blend of
-/// several edges rolls past whatever is asked). A caller reads an unchanged count as the blends
-/// having run as rolling past runs them.
+/// round of one of the block's top edges asked to keep edges (the default) takes it, and the same
+/// round asked to roll past does not. Rounds of two top edges are not counted, though at r 12, past
+/// the 10 tall walls, they keep edges too (#30568): refused, they are built again rolling past
+/// before the caller hears of it, so a caller has no reason to build them again.
 #[test]
 fn edges_kept_counts_the_blends_that_keep_edges() {
     rig_fixes();
@@ -16723,10 +16723,10 @@ fn edges_kept_counts_the_blends_that_keep_edges() {
         edge_overflow: EdgeOverflow::RollPast,
         ..BlendOptions::default()
     };
-    let rounded = |edges: &[[f64; 3]], options: BlendOptions| {
+    let rounded = |edges: &[[f64; 3]], r: f64, options: BlendOptions| {
         let b = block();
         let picked: Vec<usize> = edges.iter().map(|&p| edge_at(&b, p)).collect();
-        let sizes = vec![2.0; picked.len()];
+        let sizes = vec![r; picked.len()];
         let before = solidcore_ops::edges_kept();
         blend_with(
             &b,
@@ -16737,14 +16737,131 @@ fn edges_kept_counts_the_blends_that_keep_edges() {
             Corners::Filled,
             options,
         )
-        .unwrap_or_else(|e| panic!("the block's top edges round r 2: {e:?}"));
+        .unwrap_or_else(|e| panic!("the block's top edges round r {r}: {e:?}"));
         solidcore_ops::edges_kept() - before
     };
     let front = [15.0, 0.0, 10.0];
-    let back = [15.0, 20.0, 10.0];
-    assert_eq!(rounded(&[front], BlendOptions::default()), 1);
-    assert_eq!(rounded(&[front], rolling), 0);
-    assert_eq!(rounded(&[front, back], BlendOptions::default()), 0);
+    let left = [0.0, 10.0, 10.0];
+    assert_eq!(rounded(&[front], 2.0, BlendOptions::default()), 1);
+    assert_eq!(rounded(&[front], 2.0, rolling), 0);
+    assert_eq!(rounded(&[front, left], 2.0, BlendOptions::default()), 0);
+    assert_eq!(rounded(&[front, left], 12.0, BlendOptions::default()), 0);
+    assert_eq!(rounded(&[front, left], 12.0, rolling), 0);
+}
+
+/// Rounds of several of a block's top edges keep the edges past the walls they are bigger than
+/// (tangency-labs/solidcraft#30568), as a lone round does (#30466): each ball stays tangent to
+/// the top and passes through its wall's bottom edge, and two such rounds meet in a mitre.
+mod keep_edges_of_several_rounds {
+    use super::*;
+
+    /// The block, 40 x 30 x 10.
+    const L: f64 = 40.0;
+    const W: f64 = 30.0;
+    const H: f64 = 10.0;
+
+    /// For a round of radius `r` on a top edge whose wall is `H` tall: the section it takes
+    /// off, per unit of the edge's length, and the material two such rounds meeting square at a
+    /// top corner take off both (their mitre).
+    ///
+    /// The ball is tangent to the top, so its centre is at height `H - r`, and passes through
+    /// the bottom edge, so its centre lies `dc = sqrt(r^2 - (r - H)^2)` in from the wall. At `d` in from the wall (`d < dc`) the
+    /// round stands `f(d) = r - sqrt(r^2 - (dc - d)^2)` below the top, so the section is
+    /// `A = integral of f over [0, dc] = r dc - I0`, `I0 = integral of sqrt(r^2 - u^2) over
+    /// [0, dc] = (dc/2)(r - H) + (r^2/2) asin(dc / r)`. Two rounds square at a corner take
+    /// `max(f(x), f(y))` there where each alone takes `f(x)` and `f(y)`, so the corner gives
+    /// back `C = integral over [0, dc]^2 of min(f(x), f(y)) = 2 integral of t f(t)`, `f`
+    /// falling: `C = 2 (dc (r dc - I0) - (r dc^2 / 2 - I1))`, `I1 = integral of
+    /// u sqrt(r^2 - u^2) = (r^3 - (r - H)^3) / 3`.
+    fn section_and_corner(r: f64) -> (f64, f64) {
+        let dc = (r * r - (r - H) * (r - H)).sqrt();
+        let i0 = dc / 2.0 * (r - H) + r * r / 2.0 * det::asin(dc / r);
+        let i1 = (r * r * r - (r - H) * (r - H) * (r - H)) / 3.0;
+        let a = r * dc - i0;
+        let c = 2.0 * (dc * (r * dc - i0) - (r * dc * dc / 2.0 - i1));
+        (a, c)
+    }
+
+    #[test]
+    fn rounds_of_several_top_edges_bigger_than_the_walls_keep_their_bottom_edges() {
+        rig_fixes();
+        let top = [
+            [L / 2.0, 0.0, H],
+            [L, W / 2.0, H],
+            [L / 2.0, W, H],
+            [0.0, W / 2.0, H],
+        ];
+        for r in [12.0, 15.0] {
+            let (a, c) = section_and_corner(r);
+            for (picks, want) in [
+                (vec![top[0], top[2]], L * W * H - 2.0 * L * a),
+                (vec![top[0], top[1]], L * W * H - (L + W) * a + c),
+                (top.to_vec(), L * W * H - 2.0 * (L + W) * a + 4.0 * c),
+            ] {
+                let b = make_box([0.0; 3], [L, W, H]).unwrap();
+                let picked: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+                let radii = vec![r; picked.len()];
+                blend(&b, Blend::Round, &picked, &radii, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("r {r}, {} edges: {e:?}", picks.len()));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+                let got = volume(&b);
+                assert!(
+                    rel(got, want) < 1e-9,
+                    "r {r}, {} edges: {got} vs {want}",
+                    picks.len()
+                );
+                // the bottom edges are kept: the bottom is the whole 40 x 30 rectangle
+                let (rec, _) = b.to_record().unwrap();
+                let bottom = rec
+                    .vertices
+                    .iter()
+                    .filter(|v| v.point[2].abs() < 1e-9)
+                    .count();
+                assert_eq!(bottom, 4, "r {r}, {} edges", picks.len());
+            }
+        }
+    }
+
+    /// The 40 x 14 x 10 block's top edge at `y = 14` and the upright at its end `x = 0`, rounded
+    /// together at 22. The top edge's round is wider than both its faces, so it keeps neither
+    /// one's far edge, and takes the whole wall `y = 14` off, the upright with it. The upright's
+    /// own round is bigger than the wall `x = 0` only, whose far edge at `y = 0` it keeps, as it
+    /// does alone. Rolling past instead took that edge off too, and nothing said so.
+    ///
+    /// At `d` in from `y = 14`, with `s(d) = sqrt(r^2 - (r - d)^2)`: the top edge's round leaves
+    /// the height `H - r + s(d)`, which is 0 up to `d0 = r - sqrt(r^2 - (r - H)^2)`; the upright's
+    /// leaves the length `L - c + s(d)`, its centre `c = sqrt(r^2 - (r - W)^2)` in from `x = 0`
+    /// (`c = r` rolled past). The volume is the integral of their product from `d0` to `W`; in
+    /// `u = r - d`, from `r - W` to `r - d0`, with `I0(u) = (u/2) sqrt(r^2 - u^2) + (r^2/2)
+    /// asin(u / r)` the integral of `s`.
+    #[test]
+    fn an_upright_a_larger_round_takes_whole_still_keeps_its_own_far_edge() {
+        rig_fixes();
+        let (l, w, h, r) = (40.0, 14.0, 10.0, 22.0_f64);
+        let i0 = |u: f64| u / 2.0 * (r * r - u * u).sqrt() + r * r / 2.0 * det::asin(u / r);
+        let (from, to) = (r - w, (r * r - (r - h) * (r - h)).sqrt());
+        let (p, q) = (l - (r * r - (r - w) * (r - w)).sqrt(), h - r);
+        let want = p * q * (to - from) + (p + q) * (i0(to) - i0(from)) + r * r * (to - from)
+            - (to * to * to - from * from * from) / 3.0;
+        let b = make_box([0.0; 3], [l, w, h]).unwrap();
+        let picked = [[l / 2.0, w, h], [0.0, w, h / 2.0]].map(|p| edge_at(&b, p));
+        let (alone, past) = (
+            solidcore_ops::edges_kept(),
+            solidcore_ops::rounds_rolled_past(),
+        );
+        blend(&b, Blend::Round, &picked, &[r; 2], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+        let (rec, _) = b.to_record().unwrap();
+        let far_corner = rec
+            .vertices
+            .iter()
+            .any(|v| v.point.iter().all(|x| x.abs() < 1e-9));
+        assert!(far_corner, "the upright at (0, 0) runs down to the bottom");
+        assert_eq!(solidcore_ops::edges_kept(), alone);
+        assert_eq!(solidcore_ops::rounds_rolled_past(), past);
+    }
 }
 
 /// A [`Turn::MitreFirst`] round refused where no session came to a Turn corner is not built again
@@ -19207,8 +19324,13 @@ fn a_plate_with_corners_that_are_not_square_at_half_its_thickness_is_a_full_roun
 /// The plate is its mid-plane's 70 x 50 rectangle swelled by 5: 35000 + 9500 pi / 3. The fin,
 /// the ledge past it and the block add 1600, 300 and 4096. Each of the block's four uprights,
 /// 16 long, takes (1 - pi/4) 25 a unit of length, and so does the ledge's edge over its 5. The
-/// fin's edge, 15 long above the ledge, is trimmed at its crease with x = -10: it takes
-/// 20 less the integral of sqrt(25 - t^2) from 1 to 5, a unit of length.
+/// fin's edge, 15 long above the ledge, is wider than the fin's 4. Its ball touches x -6, so its
+/// centre is at x -11, 1 past the fin's far face x -10, and the ball's arc over the fin is
+/// sqrt(25 - t^2) for t from 1 to 5. Rolling past, the ball touches y 10 on the fin's end run on
+/// and the round is trimmed at its crease with x -10: it takes 4 x 5 less the arc's integral, a
+/// unit of length. Keeping edges (#30568), the ball goes through the fin's far edge (x -10,
+/// y 10), sqrt(25 - 1) above its centre: it takes 4 sqrt(24) less the same integral. The other
+/// rounds overflow nothing, so both choices build them alike.
 #[test]
 fn rounds_in_turns_that_overflow_round_every_asked_edge() {
     solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
@@ -19217,7 +19339,9 @@ fn rounds_in_turns_that_overflow_round_every_asked_edge() {
     let plate = 35_000.0 + 9500.0 * PI / 3.0;
     let added = 1600.0 + 300.0 + 4096.0;
     let block = 4.0 * 16.0 * square;
-    let fin = 15.0 * (20.0 - (under(5.0) - under(1.0)));
+    let arc = under(5.0) - under(1.0);
+    let fin_past = 15.0 * (20.0 - arc);
+    let fin_kept = 15.0 * (4.0 * 24f64.sqrt() - arc);
     let ledge = 5.0 * square;
 
     let uprights = [
@@ -19253,42 +19377,58 @@ fn rounds_in_turns_that_overflow_round_every_asked_edge() {
         (
             "uprights first",
             vec![plate_posts, block_posts, fin_post, plate_rims],
-            plate + added - block - fin,
+            [fin_past, fin_kept].map(|fin| plate + added - block - fin),
         ),
         (
             "uprights last",
             vec![block_posts, fin_post, plate_rims, plate_posts],
-            plate + added - block - fin,
+            [fin_past, fin_kept].map(|fin| plate + added - block - fin),
         ),
         (
             "the ledge's edge",
             vec![plate_posts, plate_rims, ledge_post],
-            plate + added - ledge,
+            [plate + added - ledge; 2],
         ),
     ];
-    for (name, picks, want) in cases {
-        let mut b = make_box([-40.0, -30.0, 0.0], [80.0, 60.0, 10.0]).unwrap();
-        for (corner, size) in [
-            ([-10.0, -10.0, 10.0], [4.0, 20.0, 20.0]),
-            ([-10.0, -10.0, 10.0], [7.0, 20.0, 5.0]),
-            ([14.0, -8.0, 10.0], [16.0, 16.0, 16.0]),
-        ] {
-            let part = make_box(corner, size).unwrap();
-            b = solidcore_ops::boolean::boolean(b, part, solidcore_ops::BooleanOp::Union)
-                .unwrap()
-                .unwrap();
-        }
-        let edges: Vec<usize> = picks.concat().into_iter().map(|p| edge_at(&b, p)).collect();
-        let made = blend(&b, Blend::Round, &edges, &[5.0], &[], Corners::Filled)
+    let overflows = [EdgeOverflow::RollPast, EdgeOverflow::KeepEdges];
+    for (name, picks, wants) in cases {
+        for (edge_overflow, want) in overflows.into_iter().zip(wants) {
+            let name = format!("{name}, {edge_overflow:?}");
+            let mut b = make_box([-40.0, -30.0, 0.0], [80.0, 60.0, 10.0]).unwrap();
+            for (corner, size) in [
+                ([-10.0, -10.0, 10.0], [4.0, 20.0, 20.0]),
+                ([-10.0, -10.0, 10.0], [7.0, 20.0, 5.0]),
+                ([14.0, -8.0, 10.0], [16.0, 16.0, 16.0]),
+            ] {
+                let part = make_box(corner, size).unwrap();
+                b = solidcore_ops::boolean::boolean(b, part, solidcore_ops::BooleanOp::Union)
+                    .unwrap()
+                    .unwrap();
+            }
+            let edges: Vec<usize> = picks.concat().into_iter().map(|p| edge_at(&b, p)).collect();
+            let options = BlendOptions {
+                edge_overflow,
+                ..BlendOptions::default()
+            };
+            let made = blend_with(
+                &b,
+                Blend::Round,
+                &edges,
+                &[5.0],
+                &[],
+                Corners::Filled,
+                options,
+            )
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{name}: {report}");
-        assert!(made.dropped.iter().all(|d| !d), "{name}: {made:?}");
-        assert!(
-            rel(volume(&b), want) < 1e-9,
-            "{name}: volume {} vs {want}",
-            volume(&b)
-        );
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{name}: {report}");
+            assert!(made.dropped.iter().all(|d| !d), "{name}: {made:?}");
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{name}: volume {} vs {want}",
+                volume(&b)
+            );
+        }
     }
 }
 

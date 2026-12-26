@@ -403,6 +403,12 @@ impl FilletOverflowScope {
         true
     }
 
+    /// Whether a fillet made meanwhile rolled past an edge it was to keep: none is made.
+    #[must_use]
+    pub fn rolled_past(&self) -> bool {
+        false
+    }
+
     /// Whether a fillet made meanwhile left a ride on an edge out: never, no fillet is made.
     #[must_use]
     pub fn left_a_ride(&self) -> bool {

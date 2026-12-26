@@ -2763,7 +2763,7 @@
     "ui.fillet_error_too_large_fit": "Säde on liian suuri näiden särmien viereisille pinnoille. Suurin sopiva on {size}.",
     "ui.fillet_flip_sides": "Vaihda puolet",
     "ui.fillet_flip_sides_tip": "Vaihda, kumpi pinta saa Etäisyyden 1 ja Etäisyyden 2. Etäisyys 1 alkaa enemmän ylöspäin osoittavalta pinnalta.",
-    "ui.fillet_keep_edges_not_yet": "Ei vielä muuttuvan säteen, jänteen leveyden tai kaarevuuden pyöristyksille, pienennetylle tai kartiomaiselle säteelle tai usealle särmälle kerralla: ne vierivät toistaiseksi särmän yli.",
+    "ui.fillet_keep_edges_not_yet": "Ei vielä muuttuvan säteen, jänteen leveyden tai kaarevuuden pyöristyksille eikä pienennetylle tai kartiomaiselle säteelle: ne vierivät toistaiseksi särmän yli.",
     "ui.fillet_keep_edges_tip": "Särmän viereistä pintaa suurempi pyöristys päättyy kyseisen pinnan kaukaiseen särmään, joten särmä ja sen takana oleva pinta pysyvät paikallaan. Pois: pyöristys vierii särmän yli ja nielaisee sen, kuten ennen tätä asetusta tehdyt pyöristykset.",
     "ui.fillet_missing_edge": "Puuttuva särmä kohdassa ({point})",
     "ui.fillet_missing_edges": "Tallennettuja särmiä, joita ei enää ole: {count}. Ne näkyvät punaisina Särmät-luettelon yläosassa. Poista ne sieltä tai pudota ne kaikki ja käytä.",

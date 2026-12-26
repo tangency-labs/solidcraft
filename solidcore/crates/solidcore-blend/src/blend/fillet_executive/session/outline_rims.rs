@@ -1,6 +1,6 @@
-//! A lone round ends on the body's outline, keeping the edges past a wall it is bigger than
-//! (not upstream; solidcore #2541, solidcraft #30466): before its trace, a lone round's
-//! solver rolls its ball on the surfaces tangent to it along the rims it touches
+//! A round ends on the body's outline, keeping the edges past a wall it is bigger than (not
+//! upstream; solidcore #2541, solidcraft #30466, of several rounds #30568): before its trace,
+//! each round's solver rolls its ball on the surfaces tangent to it along the rims it touches
 //! ([`crate::blend::fillet_outline::outline_supports`]).
 //!
 //! | Rust                                  | Upstream |
@@ -11,6 +11,7 @@
 
 use super::{FilletObject, FilletSession, SolverObject};
 use crate::blend::fillet_custom_solver::OffsetSurface;
+use crate::blend::fillet_geom::p1::FilletSolverId;
 use crate::blend::fillet_outline::outline_supports;
 use crate::blend::fillet_solver::p1::{
     FilletSurfaceGenerator, FilletSurfaceGeneratorType, OffsetSurfaceSlot,
@@ -24,26 +25,42 @@ use crate::topology::edgeuse::p1 as eu1;
 const OP: &str = "blend::fillet_executive::session::outline_rims";
 
 impl FilletSession<'_> {
-    /// With the exact round classes it builds on, a lone constant round of circular section
+    /// With the exact round classes it builds on, each constant round of circular section
     /// whose ball would take material past a rim of its face rolls on the surfaces that make
     /// it end on the body's outline: each solver offset surface whose face it leaves is
     /// replaced by one of the same offset on the surface tangent to the ball along the rim
-    /// ([`outline_supports`]), in the solver and in its fillet geometries. A round built
-    /// together with others meets them in corners, which this construction does not make,
-    /// so only a round on its own ends on the outline.
+    /// ([`outline_supports`]), in the solver and in its fillet geometries. Rounds built
+    /// together meet in the corners the session makes of their solvers as they are then (two
+    /// such rounds of a block's top edges meet in a mitre, #30568); a blend of several edges
+    /// that then fails is the caller's to build again rolling past
+    /// ([`FilletSession::kept_edges_on_outline`]).
     ///
     /// # Errors
     /// Those of the topology queries and of [`outline_supports`].
     pub(super) fn end_round_on_outline(&mut self, k: &Kernel) -> Result<()> {
-        let lone = self.executive.keep_edges
-            && k.fixes.fillet_exact_round_classes
-            && self.executive.solvers.len() == 1;
-        if !lone {
+        if !(self.executive.keep_edges && k.fixes.fillet_exact_round_classes) {
             return Ok(());
         }
-        let Some(&FilletObject::Solver(id)) = self.executive.solvers.first() else {
-            return Ok(());
-        };
+        let ids: Vec<_> = self
+            .executive
+            .solvers
+            .iter()
+            .filter_map(|s| match *s {
+                FilletObject::Solver(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        for id in ids {
+            self.end_solver_on_outline(k, id)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::end_round_on_outline`] for the round of solver `id`.
+    ///
+    /// # Errors
+    /// As [`Self::end_round_on_outline`].
+    fn end_solver_on_outline(&mut self, k: &Kernel, id: FilletSolverId) -> Result<()> {
         // a constant round of circular section: its ball is one ball all along
         let object = self.objects.solver(id)?;
         let base = object.base();
@@ -137,6 +154,7 @@ impl FilletSession<'_> {
             )?;
             surface.surface.set_allow_extension(extends);
             solver.set_surface(rail, Some(OffsetSurfaceSlot { key, surface }))?;
+            self.executive.kept_edges_on_outline = true;
             // each geometry's copy: its own offset and extension, on the support
             for &g in &geoms {
                 let Some(slot) = self.objects.pseudo.geom_mut(g)?.off_surfs.get_mut(rail) else {

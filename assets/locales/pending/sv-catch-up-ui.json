@@ -1581,7 +1581,7 @@
     "ui.fillet_fit_tip": "När radien är större än ytorna intill en kant tillåter.\nExakt radie: angiven radie används, annars görs ingen avrundning och ett meddelande visar varför.\nStörsta radie: varje kant avrundas med den största radie som får plats.\nAvsmalnad radie: radien behålls och avrundningen smalnas av endast där ytorna tar slut.",
     "ui.fillet_flip_sides": "Byt sidor",
     "ui.fillet_flip_sides_tip": "Växla vilken yta som får Avstånd 1 respektive Avstånd 2. Avstånd 1 börjar på den yta som pekar mer uppåt.",
-    "ui.fillet_keep_edges_not_yet": "Ännu inte för variabla avrundningar, kordalängds- eller krökningsavrundningar, minskad eller avsmalnad radie, eller flera kanter samtidigt: dessa löper tills vidare förbi kanten.",
+    "ui.fillet_keep_edges_not_yet": "Ännu inte för variabla avrundningar, kordalängds- eller krökningsavrundningar, eller minskad eller avsmalnad radie: dessa löper tills vidare förbi kanten.",
     "ui.fillet_keep_edges_tip": "En avrundning som är större än en yta intill kanten slutar vid den ytans bortre kant, så att kanten och ytan bortom den ligger kvar. Av: avrundningen löper förbi kanten och sväljer den, som avrundningar gjorde före det här alternativet.",
     "ui.fillet_missing_edge": "Saknad kant vid ({point})",
     "ui.fillet_missing_edges": "Sparade kanter som inte längre finns: {count}. De visas i rött överst under Kanter. Ta bort dem där, eller ta bort alla och verkställ.",

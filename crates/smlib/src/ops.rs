@@ -58,7 +58,7 @@ impl Blend {
     }
 }
 
-/// What a lone constant round bigger than a face beside its edge does at that face's far edge
+/// What a constant round bigger than a face beside its edge does at that face's far edge
 /// (#30466), for every blend made on this thread while an [`OverflowScope`] is held: with none
 /// held, [`Overflow::RollPast`], as blends were built before the choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +88,8 @@ pub struct OverflowScope {
     before: Overflow,
     /// [`solidcore_ops::edges_kept`] when the scope was made.
     kept_at: u64,
+    /// [`solidcore_ops::rounds_rolled_past`] when the scope was made.
+    rolled_at: u64,
     /// [`solidcore_ops::edge_rides_left`] when the scope was made.
     rides_at: u64,
     /// [`solidcore_ops::chamfers_cut_past`] when the scope was made.
@@ -95,12 +97,19 @@ pub struct OverflowScope {
 }
 
 impl OverflowScope {
-    /// Whether a blend made on this thread since the scope was made kept edges
-    /// ([`solidcore_ops::edges_kept`]). Where none did, every blend made meanwhile ran as it runs
-    /// with [`Overflow::RollPast`]: [`Overflow::KeepEdges`] changed nothing.
+    /// Whether a blend of one edge made on this thread since the scope was made kept edges
+    /// ([`solidcore_ops::edges_kept`]). Where none did, a blend refused meanwhile is refused with
+    /// [`Overflow::RollPast`] too.
     #[must_use]
     pub fn kept_edges(&self) -> bool {
         solidcore_ops::edges_kept() != self.kept_at
+    }
+
+    /// Whether rounds of several edges made on this thread since the scope was made rolled past
+    /// edges they were asked to keep and could not ([`solidcore_ops::rounds_rolled_past`]).
+    #[must_use]
+    pub fn rolled_past(&self) -> bool {
+        solidcore_ops::rounds_rolled_past() != self.rolled_at
     }
 
     /// Whether a round made on this thread since the scope was made was judged as running off
@@ -131,6 +140,7 @@ pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
     OverflowScope {
         before: OVERFLOW.with(|o| o.replace(overflow)),
         kept_at: solidcore_ops::edges_kept(),
+        rolled_at: solidcore_ops::rounds_rolled_past(),
         rides_at: solidcore_ops::edge_rides_left(),
         cut_at: solidcore_ops::chamfers_cut_past(),
     }

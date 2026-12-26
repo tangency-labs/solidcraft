@@ -2783,6 +2783,7 @@ mod fillet_cone_run_out_saved;
 mod fillet_ends_on_round_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
+mod fillet_keep_edges_several_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
 mod fillet_reduce_failed;
@@ -16873,8 +16874,9 @@ fn a_design_saved_before_format_14_with_fewer_body_names_opens_and_names_every_b
 /// about (y, z) = (21, 21) reaches the top only at y = 21 - sqrt(440)) and goes first; the front
 /// left upright, picked with it, lies wholly in what it removes (every (0, 0, z) is outside that
 /// circle). The upright's own round still takes off material the first leaves ((1, 1, 17) is inside
-/// the first's circle and outside the upright's), so it is built too and the feature has nothing to say
-/// (#33887). At y = 21 (1 - sin t) both rounds are c = 21 (1 - cos t) deep, the first along z, the
+/// the first's circle and outside the upright's), so it is built too (#33887). Keeping the front
+/// face's top edge (#30568) is refused beside the upright's round, so the first rolls past it, and
+/// the feature says that much. At y = 21 (1 - sin t) both rounds are c = 21 (1 - cos t) deep, the first along z, the
 /// upright's along x: the block keeps the integral over y of (20 - c) (50 - c) where c < 20, and
 /// 50 * 20 for the 29 beyond.
 #[test]
@@ -16893,21 +16895,25 @@ fn a_fillet_keeps_the_round_of_an_edge_its_larger_overflowing_round_removes() {
     assert!((want - 44_263.330_729).abs() < 1e-5, "{want}");
     assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
     let id = out["feature"].as_u64().unwrap();
-    assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None);
+    let warning = s.model.result(id).and_then(|r| r.warning.clone());
+    assert_eq!(warning.as_deref(), Some("Couldn't keep the edge here, so the round rolls past it."));
 }
 
 /// The same block and picks with the other sections (#37674). Each still meets the 20 mm front
 /// face above its top (a curvature-continuous or a corner-G2 round of 21 has the circular round's
 /// contact lines, 21 from the edge; a chord of 21 sqrt(2) across a right angle is 21 from the edge
 /// too), so the bottom round removes the upright in all of them. A chord's and a corner-G2 round are
-/// this block's circular ones, so the part is the same as with those. A curvature-continuous
+/// this block's circular ones, so the part is the same as with those; a corner-G2 one is asked to
+/// keep edges as the circular one is, and says the same. A curvature-continuous
 /// upright is not built with the bottom edge's, and the feature says so.
 #[test]
 fn a_fillet_of_another_section_keeps_the_round_of_an_edge_it_removes() {
-    for (options, both) in [
-        (json!({"type": "chord", "radius": 21.0 * std::f64::consts::SQRT_2}), true),
-        (json!({"type": "curvature", "radius": 21}), false),
-        (json!({"corner": "g2", "radius": 21}), true),
+    let past = "Couldn't keep the edge here, so the round rolls past it.";
+    let left_out = "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded";
+    for (options, both, says) in [
+        (json!({"type": "chord", "radius": 21.0 * std::f64::consts::SQRT_2}), true, ""),
+        (json!({"type": "curvature", "radius": 21}), false, left_out),
+        (json!({"corner": "g2", "radius": 21}), true, past),
     ] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
@@ -16918,12 +16924,8 @@ fn a_fillet_of_another_section_keeps_the_round_of_an_edge_it_removes() {
         let id = out["feature"].as_u64().unwrap();
         let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
         let v = volume(&mut s);
-        if both {
-            assert_eq!(warning, "", "{options}");
-            assert!(rel(v, 44_263.330_729) < 1e-7, "{options}: {v}");
-        } else {
-            assert_eq!(warning, "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded", "{options}");
-        }
+        assert_eq!(warning, says, "{options}");
+        assert!(!both || rel(v, 44_263.330_729) < 1e-7, "{options}: {v}");
     }
 }
 

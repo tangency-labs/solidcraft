@@ -823,6 +823,7 @@ fn state() -> FilletExecutive<Handle> {
         seam_split: false,
         concave_overflow_trim: true,
         keep_edges: true,
+        kept_edges_on_outline: false,
         split_ends_at_notches: false,
         tolerance_factor: 1.0,
         took_concave_overflow_trim: false,

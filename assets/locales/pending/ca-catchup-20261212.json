@@ -501,7 +501,7 @@
     "ui.fillet_drop_missing_edges": "Descarta les arestes que falten i aplica",
     "ui.fillet_flip_sides": "Inverteix els costats",
     "ui.fillet_flip_sides_tip": "Intercanvia quina cara rep la Distància 1 i la Distància 2. La Distància 1 comença a la cara que mira més amunt.",
-    "ui.fillet_keep_edges_not_yet": "Encara no per a arrodoniments variables, d'amplada de corda o de curvatura, ni per a un radi reduït o cònic, ni per a diverses arestes alhora: de moment passen per sobre de l'aresta.",
+    "ui.fillet_keep_edges_not_yet": "Encara no per a arrodoniments variables, d'amplada de corda o de curvatura, ni per a un radi reduït o cònic: de moment passen per sobre de l'aresta.",
     "ui.fillet_keep_edges_tip": "Un arrodoniment més gran que una cara contigua a la seva aresta acaba a l'aresta llunyana d'aquesta cara, així que l'aresta i la cara del darrere queden on són. Desactivat, l'arrodoniment passa per sobre de l'aresta i se l'empassa, com feien els arrodoniments fets abans d'aquesta opció.",
     "ui.fillet_missing_edge": "Falta l'aresta a ({point})",
     "ui.fillet_missing_edges": "Arestes desades que ja no existeixen: {count}. Són en vermell a la part superior d'Arestes. Traieu-les allà, o descarteu-les totes i apliqueu.",

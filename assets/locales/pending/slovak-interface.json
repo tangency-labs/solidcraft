@@ -2015,7 +2015,7 @@
     "ui.fillet_flip_sides_tip": "Zameniť priradenie hodnôt Vzdialenosť 1 a Vzdialenosť 2 k stenám. Vzdialenosť 1 sa pôvodne vzťahuje na stenu smerujúcu viac nahor.",
     "ui.fillet_full_round": "Úplné zaoblenie",
     "ui.fillet_full_round_tip": "Vyberte tri rovinné steny jedného telesa. Najprv vyberte bočnú stenu, potom koncovú stenu na zaoblenie a napokon rovnobežnú bočnú stenu. Bočné steny určia polomer.",
-    "ui.fillet_keep_edges_not_yet": "Zatiaľ nedostupné pri premenlivom polomere, zadanej dĺžke tetivy, spojitej krivosti, zmenšenom alebo zužujúcom sa polomere a pri viacerých hranách naraz. V týchto prípadoch zaoblenie presiahne hranu.",
+    "ui.fillet_keep_edges_not_yet": "Zatiaľ nedostupné pri premenlivom polomere, zadanej dĺžke tetivy, spojitej krivosti a zmenšenom alebo zužujúcom sa polomere. V týchto prípadoch zaoblenie presiahne hranu.",
     "ui.fillet_keep_edges_tip": "Ak je zaoblenie širšie ako susedná stena, skončí sa na jej protiľahlej hrane. Táto hrana aj stena za ňou zostanú na mieste. Po vypnutí zaoblenie presiahne hranu a pohltí ju ako v starších verziách.",
     "ui.fillet_missing_edge": "Chýbajúca hrana v bode ({point})",
     "ui.fillet_missing_edges": "Počet uložených hrán, ktoré už neexistujú: {count}. Sú červené a zobrazujú sa na začiatku zoznamu Hrany. Odstráňte ich tam alebo ich všetky vynechajte a použite zmeny.",

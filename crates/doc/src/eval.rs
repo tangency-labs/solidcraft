@@ -39155,9 +39155,14 @@ fn eval_feature(
     } else {
         eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
     };
+    // A fillet of several edges that could not keep one was built rolling past it by the kernel
+    // itself (#30568): said here as below for one edge.
+    if keeping_edges && result.is_ok() && overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::rolled_past) {
+        append_warning(warning, KEEP_EDGES_ROLLED_PAST.to_string());
+    }
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
-    // blends kept edges (a round of several edges rolls past whatever is asked), the blends
-    // rolling past are the ones that just failed, step for step, and fail the same way.
+    // blends of one edge kept edges, the blends rolling past are ones that just failed, and fail
+    // the same way.
     // A Chamfer is always built again: the kernel counts what this thread kept, and a chamfer over
     // several bodies blends them on others.
     let kept =
