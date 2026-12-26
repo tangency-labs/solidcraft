@@ -2159,6 +2159,94 @@ mod tests {
         is(&opened, right, "rebuilt");
     }
 
+    /// A radius 10, 20 high tube, `Tube`, and what the point `at` on its top rim makes of it, `Made`.
+    fn made_from_a_tubes_rim(tool: &str, at: Value) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "Tube"}));
+        match tool {
+            "ruled" => {
+                run(&mut s, "surface.ruled", json!({"body": "Tube", "edges": at, "distance": 5, "mode": "normal", "body_name": "Made"}));
+            }
+            "sweep" => {
+                run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "L"}));
+                run(&mut s, "sketch.line", json!({"points": [[10, 20], [15, 20]], "ids": ["out"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.sweep", json!({"sketch": "L", "curves": ["out"], "path_body": "Tube", "path_edges": at, "body_name": "Made"}));
+            }
+            "patch" => {
+                run(&mut s, "surface.patch", json!({"body": "Tube", "edges": at, "body_name": "Made"}));
+            }
+            _ => {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "T"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+                run(&mut s, "sketch.finish", json!({}));
+                if tool == "loft" {
+                    let sections = json!([{"body": "Tube", "edges": at}, {"sketch": "T"}]);
+                    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Made"}));
+                } else {
+                    run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": 20, "body_name": "Upper"}));
+                    let (from, to) = (json!({"body": "Tube", "edges": at}), json!({"body": "Upper", "edges": [[10, 0, 40]]}));
+                    run(&mut s, "surface.blend", json!({"from": from, "to": to, "continuity": [tool, tool], "body_name": "Made"}));
+                }
+            }
+        }
+        s
+    }
+
+    /// #38869: [10, 0, 20] is on a tube's top rim, and its seam ends there. The rim is taken, as at
+    /// [-10, 0, 20] on its other side: a ring from radius 10 to 15, 125π, from a strip 5 wide square to
+    /// the wall and from a radial line of 5 swept round it; the wall on to a like circle 20 above,
+    /// 2π·10·20 = 400π, from a loft and a blend (each fitted through stations on the circles); and the
+    /// disc, 100π, from a patch.
+    #[test]
+    fn a_point_where_a_tubes_seam_meets_its_rim_takes_the_rim() {
+        use std::f64::consts::PI;
+        let tools =
+            [("ruled", 125.0, 1e-6), ("sweep", 125.0, 1e-6), ("loft", 400.0, 1e-3), ("g0", 400.0, 1e-5), ("g1", 400.0, 1e-5), ("patch", 100.0, 1e-6)];
+        for (tool, want, within) in tools {
+            for x in [10, -10] {
+                let got = area(&made_from_a_tubes_rim(tool, json!([[x, 0, 20]])), "Made") / PI;
+                assert!((got / want - 1.0).abs() < within, "{tool} at x = {x}: {got}π, not {want}π");
+            }
+        }
+    }
+
+    /// #38869: a point along the seam still takes it, and so does its end picked with such a point: a
+    /// strip 5 wide and 20 high.
+    #[test]
+    fn a_point_along_a_tubes_seam_takes_the_seam() {
+        for at in [json!([[10, 0, 10]]), json!([[10, 0, 10], [10, 0, 20]]), json!([[10, 0, 20], [10, 0, 10]])] {
+            for tool in ["ruled", "sweep"] {
+                let got = area(&made_from_a_tubes_rim(tool, at.clone()), "Made");
+                assert!((got - 100.0).abs() < 1e-6, "{tool} {at}: {got}");
+            }
+        }
+    }
+
+    /// #38869: `ruled-seam-instead-of-rim-0.72.0.sc`, a radius 10 tube 20 high with a Ruled Surface
+    /// 5 wide picked where its seam meets the top rim, was saved by 0.72.0 as a strip along the seam,
+    /// 5 × 20. It opens as it was saved, says that it came out differently, and Undo shows it rebuilt:
+    /// the ring round the rim, π·(15² − 10²).
+    #[test]
+    fn a_ruled_surface_saved_by_0_72_0_that_took_the_seam_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-seam-instead-of-rim-0.72.0.sc");
+        let is = |s: &Session, want: f64, when: &str| {
+            let got = area(s, "Made");
+            assert!((got / want - 1.0).abs() < 1e-6, "{when}: {got}, not {want}");
+        };
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        is(&opened, 100.0, "shown as it was saved at first");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Made came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        is(&opened, 100.0, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        is(&opened, 125.0 * std::f64::consts::PI, "rebuilt");
+    }
+
     /// A lofted sheet trimmed at x = 40 and x = 160 and offset by 2 (#38551). The offset is a
     /// spline over the trimmed part's parameter box only, so extending its x = 40 edge continues
     /// it past that side, and the top section's line, carried on to the new corner, leaves the

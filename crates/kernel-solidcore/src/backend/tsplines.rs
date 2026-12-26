@@ -233,7 +233,9 @@ fn sides_of(sides: &[(usize, TSide, Continuity)]) -> std::result::Result<Vec<(us
 fn pin(target: &Body, chain: &[(usize, bool)], (on_edge, on_face): (Vec3, Vec3)) -> Result<Option<(usize, usize)>> {
     // A pin left from an earlier chain (a re-attach, or a target that changed) names no edge of
     // this chain: it no longer applies, and the edge chooses its face automatically.
-    let Some(edge) = crate::surfaces::edge_near(target, on_edge).filter(|e| chain.iter().any(|&(c, _)| c == *e)) else {
+    // Where a seam ends on a rim, the chain may run along either: its picks decided which.
+    let mut picked = crate::surfaces::edges_picked(target, &[on_edge]).into_iter().chain([crate::surfaces::edge_near(target, on_edge)]).flatten();
+    let Some(edge) = picked.find(|e| chain.iter().any(|&(c, _)| c == *e)) else {
         return Ok(None);
     };
     let faces: Vec<usize> = target
@@ -515,8 +517,8 @@ impl RimPicks {
     }
 }
 
-/// `fill`'s rim read and checked ([`RimPicks`]): each pick's edge found as Patch and the attachment
-/// find theirs.
+/// `fill`'s rim read and checked ([`RimPicks`]): each pick's edge the body's nearest
+/// ([`crate::surfaces::edge_near`]).
 fn rim_picks(fill: &TFill<'_, Body>) -> Result<RimPicks> {
     let target: &Body = fill.target;
     target.require_brep("filling an opening")?;

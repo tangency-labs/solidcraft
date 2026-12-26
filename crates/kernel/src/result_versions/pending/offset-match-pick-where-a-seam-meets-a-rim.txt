@@ -1,0 +1,1 @@
+offset: a Match Surface whose target edge is picked where an open tube's seam meets its rim takes the rim, not the seam (#38869)
