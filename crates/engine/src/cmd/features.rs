@@ -391,7 +391,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
             "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
-            "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
+            "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\" (ISO 273, M1.6 to M64) or an inch size \"1/4\", \"1/4-20 UNC\", \"#10\", \"No. 10\" (ASME B18.2.8, #0 to 1-1/2) with fit?: close|normal|loose; ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
             "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
@@ -8724,17 +8724,21 @@ fn clearance_row(size: &str) -> Option<&'static (f64, f64, f64, f64)> {
     clearance_table().iter().find(|r| (r.0 - d).abs() < 1e-9)
 }
 
-/// A bolt size as the clearance table lists it ([`clearance_sizes`]: `M4`), for any way
-/// `clearance` takes it. None outside the table.
+/// A bolt size as the clearance tables list it ([`clearance_sizes`]: `M4`; an inch size as
+/// [`super::inch_clearance::sizes`] lists it: `1/4"`, `#10`), for any way `clearance` takes it.
+/// None outside the tables.
 fn clearance_size_name(size: &str) -> Option<String> {
-    clearance_row(size).map(|r| format!("M{}", r.0))
+    clearance_row(size).map(|r| format!("M{}", r.0)).or_else(|| super::inch_clearance::size_name(size))
 }
 
-/// ISO 273 clearance hole diameter (mm) for a metric bolt size (`M4`, or `M4x0.7` with the pitch)
-/// and a fit: `close`, `normal` or `loose` (`fine`, `medium`, `coarse` are older names). `None` for
-/// a size or fit outside the table.
+/// Clearance hole diameter (mm) for a bolt size and a fit: `close`, `normal` or `loose` (`fine`,
+/// `medium`, `coarse` are older names). A metric size (`M4`, or `M4x0.7` with the pitch) takes
+/// ISO 273's; an inch size (`1/4`, `1/4-20 UNC`, `#10`, #0 to 1-1/2, #32100) ASME B18.2.8's, its
+/// inches times 25.4. `None` for a size or fit outside the tables.
 pub fn clearance_diameter(size: &str, fit: &str) -> Option<f64> {
-    let row = clearance_row(size)?;
+    let Some(row) = clearance_row(size) else {
+        return super::inch_clearance::diameter_mm(size, fit);
+    };
     match fit {
         "close" | "fine" => Some(row.1),
         "normal" | "medium" => Some(row.2),
@@ -8786,6 +8790,16 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
         }
     };
     let size = str_(p, "clearance").ok_or_else(|| bad(cmd, "`head` needs `clearance`, the screw size the head belongs to (e.g. \"M4\")"))?;
+    // The head tables are metric (#32100): an inch screw's recess is typed for now.
+    if super::inch_clearance::looks_inch(size) {
+        return Err(bad(
+            cmd,
+            format!(
+                "`head` sizes the recess of a metric screw only (ISO 4762, ISO 7380-1, ISO 10642): `{}` is an inch size; give the recess's own sizes (cb_diameter and cb_depth, or cs_diameter) instead",
+                brief(size.trim())
+            ),
+        ));
+    }
     let countersunk = super::parts::countersunk_head(head, size).transpose().map_err(|e| bad(cmd, e))?;
     let (dk, k) = match countersunk {
         Some(dk) => (dk, 0.0),
@@ -9100,8 +9114,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // Placed by its reference edges: drilled where their distances put it, which `position`
     // then keeps. The edges must be straight edges at the given points, and cross.
     let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction)? };
-    // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
-    // 273 clearance hole for a bolt size (close, normal or loose fit).
+    // The diameter: given, or the tapped thread's drill as the thread service gives it, or a
+    // clearance hole for a bolt size (close, normal or loose fit): ISO 273's for a metric bolt,
+    // ASME B18.2.8's for an inch one.
     // A diameter number out of range says so, rather than that none was given (#9625).
     if matches!(p.get("diameter"), Some(Value::Number(_))) && expr(p, "diameter").is_none() {
         return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
@@ -9118,7 +9133,20 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             if !CLEARANCE_FITS.contains(&fit.as_str()) {
                 return Err(bad(cmd, format!("`fit` must be close, normal or loose, not `{}`", brief(&fit))));
             }
-            let d = clearance_diameter(c, &fit).ok_or_else(|| bad(cmd, format!("no clearance hole for `{c}` ({fit} fit): M1.6 to M64")))?;
+            let d = clearance_diameter(c, &fit).ok_or_else(|| {
+                if super::inch_clearance::looks_inch(c) {
+                    bad(cmd, format!("no ASME B18.2.8 clearance for `{}`: {}", brief(c.trim()), super::inch_clearance::RANGE))
+                } else {
+                    bad(
+                        cmd,
+                        format!(
+                            "no clearance hole for `{}` ({fit} fit): M1.6 to M64, or {} for an inch screw",
+                            brief(c.trim()),
+                            super::inch_clearance::RANGE
+                        ),
+                    )
+                }
+            })?;
             Expr::new(format!("{d} mm"))
         }
         (None, Some(tapped), None) => Expr::new(format!("{} mm", tapped.tap_drill().map_err(|e| bad(cmd, e))?)),

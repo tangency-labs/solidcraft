@@ -409,11 +409,15 @@ point, tapped) and puts each size in a field beside the dimension it sets; hover
 typing in it, lights its dimension.
 
 **Hole Tap Type** is **Simple** (type the diameter), **Clearance** (a hole a bolt passes
-through) or **Tapped** (a thread). With Clearance, pick the bolt **Size** (M1.6 to M64) and the
-**Fit** (Close, Normal or Loose): the hole takes the ISO 273 clearance diameter, shown in
-**Clearance diameter** as a default you can change, the way **Tap drill diameter** works for a
-tapped hole; the section shows the bolt's shank through the hole. Scripts use `clearance: "M4"`
-with `fit: "normal"` on `solid.hole`. The hole stores its diameter, not the bolt: **Edit Feature**
+through) or **Tapped** (a thread). With Clearance, pick the bolt **Size** and the **Fit** (Close,
+Normal or Loose). A metric bolt (M1.6 to M64) takes the ISO 273 clearance diameter, an inch screw
+(#0 to 1-1/2") the ASME B18.2.8 one. An inch design lists the inch sizes first, any other design
+the metric ones; both are always there. The diameter shows in **Clearance diameter**, in the
+design's unit, as a default you can change, the way **Tap drill diameter** works for a tapped
+hole; the section shows the bolt's shank through the hole. Scripts use `clearance: "M4"` with
+`fit: "normal"` on `solid.hole`, or an inch size: `clearance: "1/4"`, `"1/4-20 UNC"`, `"#10"` or
+`"No. 10"`. **Screw head** sizes metric screws only for now: for an inch screw, type the
+counterbore or countersink. The hole stores its diameter, not the bolt: **Edit Feature**
 opens it as a Simple hole of that diameter.
 
 With **Hole Type** Counterbore and Clearance, **Screw head** sizes the counterbore for a cap

@@ -1601,7 +1601,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // A clearance hole for a bolt: its size and fit set the diameter (ISO 273).
             if opts.clearance {
-                enter |= crate::dialogs_hole::clearance_rows(host, opts);
+                enter |= crate::dialogs_hole::clearance_rows(host, &app.session.doc, opts);
                 // A counterbore for a cap screw, a countersink for a countersunk one: the screw's
                 // head sets the recess (#12321, #17728).
                 match *kind {

@@ -18231,6 +18231,105 @@ fn clearance_takes_the_iso_273_sizes_between_the_first_choice_ones() {
     assert!((removed - want).abs() < 1e-3 * want, "an M18 clearance hole removed {removed} mm3, a 20 mm hole through 10 mm is {want}");
 }
 
+/// #32100: an inch screw's `clearance` takes ASME B18.2.8's table, #0 to 1-1/2". Every row and
+/// fit, drilled through a plate: the bore `inspect.holes` measures is the table's inches times
+/// 25.4. Rows as the standard gives them (minimum clearance hole diameters, in inches).
+#[test]
+fn clearance_takes_the_asme_b18_2_8_inch_sizes() {
+    const ROWS: [(&str, f64, f64, f64); 20] = [
+        ("#0", 0.067, 0.076, 0.094),
+        ("#2", 0.094, 0.102, 0.116),
+        ("#4", 0.120, 0.128, 0.144),
+        ("#5", 0.141, 0.156, 0.172),
+        ("#6", 0.154, 0.170, 0.185),
+        ("#8", 0.180, 0.196, 0.213),
+        ("#10", 0.206, 0.221, 0.238),
+        ("1/4", 0.266, 0.281, 0.297),
+        ("5/16", 0.328, 0.344, 0.359),
+        ("3/8", 0.391, 0.406, 0.422),
+        ("7/16", 0.453, 0.469, 0.484),
+        ("1/2", 0.531, 0.562, 0.609),
+        ("5/8", 0.656, 0.688, 0.734),
+        ("3/4", 0.781, 0.812, 0.906),
+        ("7/8", 0.906, 0.938, 1.031),
+        ("1\"", 1.031, 1.094, 1.156),
+        ("1-1/8", 1.156, 1.219, 1.312),
+        ("1-1/4", 1.281, 1.344, 1.438),
+        ("1-3/8", 1.438, 1.500, 1.609),
+        ("1-1/2", 1.562, 1.625, 1.734),
+    ];
+    assert_eq!(cmd::inch_clearance_sizes().len(), ROWS.len(), "{:?}", cmd::inch_clearance_sizes());
+    for (size, close, normal, loose) in ROWS {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 160, "width": 60, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+        for (x, fit, inches) in [(-50.0, "close", close), (0.0, "normal", normal), (50.0, "loose", loose)] {
+            let mm = inches * 25.4;
+            let d = cmd::clearance_diameter(size, fit).unwrap_or_else(|| panic!("{size} {fit}"));
+            assert!((d - mm).abs() < 1e-9, "{size} {fit}: {d} mm, the table's {inches} in is {mm} mm");
+            run(&mut s, "solid.hole", json!({"position": [x, 0, 10], "clearance": size, "fit": fit}));
+        }
+        let r = run(&mut s, "inspect.holes", json!({}));
+        let holes = r["holes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(holes.len(), 3, "{size}: {r}");
+        for (x, inches) in [(-50.0, close), (0.0, normal), (50.0, loose)] {
+            let hole =
+                holes.iter().find(|h| h["center"][0].as_f64().is_some_and(|c| (c - x).abs() < 1e-6)).unwrap_or_else(|| panic!("{size} at {x}: {r}"));
+            let d = hole["diameter"].as_f64().unwrap_or(f64::NAN);
+            assert!((d - inches * 25.4).abs() < 1e-6, "{size} at {x}: the bore is {d} mm, the table's {inches} in");
+        }
+    }
+}
+
+/// #32100: an inch size written any of the ways screws are named finds its row, and the hole
+/// keeps the size by the name the Hole window lists (`1/4"`, `#10`), so Edit Hole reopens it.
+/// A metric size still reads as before.
+#[test]
+fn an_inch_clearance_size_is_read_every_way_it_is_written() {
+    for (written, listed, normal_in) in [
+        ("1/4", "1/4\"", 0.281),
+        ("1/4\"", "1/4\"", 0.281),
+        ("1/4-20", "1/4\"", 0.281),
+        ("1/4-20 UNC", "1/4\"", 0.281),
+        ("#10", "#10", 0.221),
+        ("#10-24", "#10", 0.221),
+        ("No. 10", "#10", 0.221),
+        ("1-1/2-6 UNC", "1-1/2\"", 1.625),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10}));
+        run(&mut s, "solid.hole", json!({"position": [30, 30, 10], "clearance": written}));
+        match s.doc.features.last().map(|f| &f.kind) {
+            Some(solidcraft_doc::FeatureKind::Hole { diameter, clearance: Some(c), .. }) => {
+                assert_eq!((c.size.as_str(), c.fit.as_str(), c.head.as_deref()), (listed, "normal", None), "{written}");
+                let d = s.doc.eval(diameter, solidcraft_doc::expr::Kind::Length).unwrap_or(f64::NAN);
+                assert!((d - normal_in * 25.4).abs() < 1e-9, "{written}: {d} mm");
+            }
+            other => panic!("{written}: not a clearance hole: {other:?}"),
+        }
+    }
+    assert_eq!(cmd::clearance_diameter("M6", "normal"), Some(6.6), "a metric size is ISO 273's");
+    assert_eq!(cmd::clearance_diameter("6", "normal"), Some(6.6), "a plain number is a metric size");
+    assert_eq!(cmd::clearance_diameter("1", "normal"), None, "M1 is not in ISO 273, and a bare 1 is no inch size");
+}
+
+/// #32100: an inch size the table lacks names the inch range; a size that is neither names both.
+/// The head tables are metric, so `head` with an inch size is refused and says what to give.
+#[test]
+fn an_inch_clearance_size_outside_the_table_or_with_a_head_is_refused_with_the_range() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10}));
+    let err = |s: &mut Session, p: Value| s.execute("solid.hole", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    let e = err(&mut s, json!({"position": [30, 30, 10], "clearance": "1/16"}));
+    assert!(e.contains("no ASME B18.2.8 clearance for `1/16`: #0 to 1-1/2\""), "{e}");
+    let e = err(&mut s, json!({"position": [30, 30, 10], "clearance": "#12-24"}));
+    assert!(e.contains("no ASME B18.2.8 clearance for `#12-24`"), "{e}");
+    let e = err(&mut s, json!({"position": [30, 30, 10], "clearance": "M7"}));
+    assert!(e.contains("no clearance hole for `M7`") && e.contains("M1.6 to M64") && e.contains("#0 to 1-1/2\""), "{e}");
+    let e = err(&mut s, json!({"position": [30, 30, 10], "clearance": "1/4-20", "head": "ISO 4762"}));
+    assert!(e.contains("metric screw only") && e.contains("`1/4-20` is an inch size") && e.contains("cb_diameter"), "{e}");
+    assert_eq!(s.doc.features.len(), 1, "nothing was added");
+}
+
 /// The counterbore `head` makes, as the Hole dialog shows it before running the command: the
 /// head's diameter and height from the standard's table plus the default 0.5 mm gap each side
 /// and below. A size with its pitch finds the same head; a size or standard the tables do not

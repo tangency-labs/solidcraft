@@ -7436,6 +7436,57 @@ fn editing_a_clearance_hole_sizes_its_counterbore_for_a_new_bolt() {
     assert_eq!((cs_diameter.as_str(), cs_angle.as_str()), ("14.44 mm", "90 deg"));
 }
 
+/// #32100: the Clearance rows list the inch sizes (ASME B18.2.8, #0 to 1-1/2") first in an inch
+/// design and the metric ones (ISO 273) first in a millimetre design, both always. An inch
+/// clearance hole reopens in Edit Hole with its size and fit, and OK sends them back as listed.
+#[test]
+fn an_inch_design_lists_inch_clearance_sizes_first_and_reopens_an_inch_hole() {
+    crate::i18n::install();
+    let ctx = crate::fonts::test_context();
+    let mut h = Harness::new();
+    let metric_first = crate::dialogs_hole::clearance_size_list(crate::dialogs_hole::inch_design(&h.app.session.doc));
+    assert_eq!((metric_first.first().map(String::as_str), metric_first.get(30).map(String::as_str)), (Some("M1.6"), Some("#0")), "{metric_first:?}");
+    h.app.session.doc_mut().units = "in".into();
+    let inch_first = crate::dialogs_hole::clearance_size_list(crate::dialogs_hole::inch_design(&h.app.session.doc));
+    assert_eq!(inch_first.len(), 50, "30 metric and 20 inch sizes: {inch_first:?}");
+    assert_eq!((inch_first.first().map(String::as_str), inch_first.get(7).map(String::as_str)), (Some("#0"), Some("1/4\"")));
+    assert_eq!((inch_first.get(19).map(String::as_str), inch_first.get(20).map(String::as_str)), (Some("1-1/2\""), Some("M1.6")));
+    h.app.run("solid.box", json!({"length":"2 in","width":"2 in","height":"0.5 in"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[25.4,25.4,12.7],"clearance":"1/4-20 UNC","fit":"close"})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let mut d = for_feature(&h.app, id, None).unwrap();
+    let Kind::Hole { opts, .. } = &mut d.kind else { panic!("expected Hole") };
+    assert_eq!((opts.clearance, opts.clearance_size.as_str(), opts.clearance_fit), (true, "1/4\"", 0), "as saved");
+    assert_eq!(opts.clearance_diameter, None, "the table's diameter for 1/4\" close: 0.266 in");
+    assert_eq!(crate::dialogs_hole::clearance_table_diameter(opts), Some(6.7564));
+    let doc = h.app.session.doc.clone();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::dialogs_hole::clearance_rows(ui, &doc, opts);
+    });
+    output.textures_delta.clear();
+    assert_eq!((opts.clearance_size.as_str(), opts.clearance_diameter.as_deref()), ("1/4\"", None), "drawing the rows keeps the size");
+    assert_eq!(doc.design_length(6.7564).1, "0.266 in", "the default the diameter field shows");
+    // The head tables are metric: a socket head finds none for an inch size, and says so.
+    opts.head = crate::dialogs_hole::SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 4762")).unwrap();
+    assert!(crate::dialogs_hole::head_problem(opts).is_some_and(|p| p.contains("1/4")), "{:?}", crate::dialogs_hole::head_problem(opts));
+    opts.head = 0;
+    opts.clearance_size = "#10".into();
+    opts.clearance_fit = crate::dialogs_hole::NORMAL_FIT;
+    for (cmd, p) in apply_commands(&h.app, &d).unwrap() {
+        assert_eq!(cmd, "timeline.redefine");
+        assert_eq!((&p["params"]["clearance"], &p["params"]["fit"]), (&json!("#10"), &json!("normal")));
+        h.app.run(&cmd, p).unwrap();
+    }
+    match &h.app.session.doc.feature(id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::Hole { diameter, clearance: Some(c), .. } => {
+            assert_eq!((c.size.as_str(), c.fit.as_str()), ("#10", "normal"));
+            let d = h.app.session.doc.eval(diameter, ValueKind::Length).unwrap();
+            assert!((d - 0.221 * 25.4).abs() < 1e-9, "{d} mm");
+        }
+        other => panic!("not a clearance hole: {other:?}"),
+    }
+}
+
 #[test]
 fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
     for source in ["size_name", "size_name + ''"] {
