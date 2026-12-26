@@ -648,7 +648,7 @@ pub(crate) fn add_lost_crossings(
     if !lost.contains(&true) {
         return Ok(());
     }
-    let dips = wall.dips(k, &ends)?;
+    let dips = wall.dips(k, plane, &ends)?;
     let count = found.curves_3d.len();
     found.surface1_uv_curves.resize(count, None);
     found.surface2_uv_curves.resize(count, None);
@@ -698,7 +698,7 @@ struct Wall {
 impl Wall {
     /// Where the wall is farthest from the plane between each two neighbours of `contacts` and
     /// the profile's ends.
-    fn dips(&self, k: &Kernel, contacts: &[f64]) -> Result<Vec<Dip>> {
+    fn dips(&self, k: &Kernel, plane: &Plane, contacts: &[f64]) -> Result<Vec<Dip>> {
         let mut ends = contacts.to_vec();
         ends.extend([self.start, self.end]);
         ends.sort_by(f64::total_cmp);
@@ -706,6 +706,7 @@ impl Wall {
             k,
             &self.generator,
             &self.heights,
+            plane,
             &ends,
             self.along,
             self.tolerance,
@@ -762,17 +763,19 @@ const PLACE_HALVINGS: usize = 52;
 /// Points at which a profile's height is read between two contacts ([`dips_between`]).
 const DIP_READINGS: u32 = 16;
 
-/// Where the profile `generator` with the `heights` is farthest from the plane between each two
+/// Where the profile `generator` with the `heights` over `plane` is farthest from it between each two
 /// neighbours of `ends`, moved by `along` onto the stretch of the rulings that is looked at. How
 /// far is given in units of `tolerance`.
 fn dips_between(
     k: &Kernel,
     generator: &Curve,
     heights: &HeightProfile,
+    plane: &Plane,
     ends: &[f64],
     along: Point3,
     tolerance: f64,
 ) -> Result<Vec<Dip>> {
+    let (origin, normal, _) = plane.is_planar();
     let mut dips = Vec::new();
     for pair in ends.windows(2) {
         let &[a, b] = pair else { continue };
@@ -788,8 +791,10 @@ fn dips_between(
             }
         }
         let at = generator.evaluate_point(k, farthest)? + along;
+        let middle = at - 0.5 * normal.dot(at - origin) * normal;
         dips.push(Dip {
             at: [at.x, at.y, at.z],
+            middle: [middle.x, middle.y, middle.z],
             tolerances: far / tolerance,
         });
     }
@@ -1110,6 +1115,7 @@ mod tests {
             &Kernel::default(),
             &line,
             &profile,
+            &Plane::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::Z),
             &[0.0, 0.5, 1.0],
             along,
             1e-6,
@@ -1217,6 +1223,8 @@ mod tests {
                 (d.at[0] - at).abs() < 0.03 * long && (d.tolerances - deep).abs() < 0.02 * deep
             };
             assert!(dips.iter().any(gap), "{dips:?}");
+            let halfway = |d: &Dip| (d.middle[2] - 0.5 * d.at[2]).abs() < 1e-12;
+            assert!(dips.iter().all(halfway), "{dips:?}");
 
             // with its line there, or with the walls' crossings left out, nothing is added
             let (lines, _) = added(long, &side, &[near, crossing], &AddedCrossings::default());
