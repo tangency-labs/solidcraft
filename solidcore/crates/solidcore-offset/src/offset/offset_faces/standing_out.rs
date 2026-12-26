@@ -338,6 +338,29 @@ fn reaches_past(
     Ok(true)
 }
 
+/// Whether the plane face `f` goes round the corner where its edges `e` and `g`, lines, meet: it takes more
+/// than half a turn there, as at the inner corners of a notch. `false` where they do not meet.
+fn goes_round(k: &Kernel, b: &mut Brep, f: FaceId, [e, g]: [EdgeId; 2]) -> Result<bool> {
+    let ((Some(s), Some(t)), (Some(from), Some(to))) = (
+        edge::start_end_vertices(b, e)?,
+        edge::start_end_vertices(b, g)?,
+    ) else {
+        return Ok(false);
+    };
+    let (corner, other) = if from == s || from == t {
+        (from, to)
+    } else if to == s || to == t {
+        (to, from)
+    } else {
+        return Ok(false);
+    };
+    let Ok(leaving) = (vertex::point(b, other)? - vertex::point(b, corner)?).unitize() else {
+        return Ok(false);
+    };
+    let into = edge_inward(k, b, e, f)?.unitize()?;
+    Ok(leaving.dot(into) < -det::sin(TANGENCY_TOL_DEG.to_radians()))
+}
+
 /// The numbers of `b`'s material and empty regions.
 fn regions(b: &Brep) -> Result<(usize, usize)> {
     let (mut solid, mut empty) = (0_usize, 0_usize);
@@ -491,7 +514,8 @@ impl OffsetFacesExecutive {
     /// ([module](self)). `false`, `b` as it was, where that is not the move: a moved face beside
     /// another, or beside a face that does not run along its normal, a wall that ends on the way
     /// ([`reaches_past`]) and does not go on ([`goes_on`]), a hole or a boss of whose walls none reaches
-    /// past by itself, or a piece of the body, or of the space in it, cut loose.
+    /// past by itself, a notch two of whose neighbouring walls do not, or a piece of the body, or of the
+    /// space in it, cut loose.
     ///
     /// # Errors
     ///
@@ -547,13 +571,23 @@ impl OffsetFacesExecutive {
             let loops = face_get_boundary_loops(b, f)?;
             let mut uses = loops.edges.into_iter();
             for (at, &count) in loops.edge_counts.iter().enumerate() {
-                let mut ends = count > 0;
-                for e in uses.by_ref().take(count) {
-                    ends &= face_across(b, e, f)?.is_some_and(|wall| interrupted.contains(&wall));
+                let rim: Vec<EdgeId> = uses.by_ref().take(count).collect();
+                let mut ends = Vec::new();
+                for &e in &rim {
+                    let wall = face_across(b, e, f)?;
+                    ends.push(wall.is_some_and(|wall| interrupted.contains(&wall)));
                 }
                 // (the first loop is the face's outer one)
-                if at > 0 && ends {
+                if at > 0 && !ends.is_empty() && ends.iter().all(|&x| x) {
                     return Ok(false);
+                }
+                // So is a notch in its outline, where two such walls meet at a corner the face goes round.
+                // Those of a belt round the body, or of a groove round a slot, meet at corners in it.
+                let next = rim.iter().zip(&ends).cycle().skip(1);
+                for ((&e, &here), (&g, &there)) in rim.iter().zip(&ends).zip(next) {
+                    if here && there && goes_round(k, b, f, [e, g])? {
+                        return Ok(false);
+                    }
                 }
             }
             planes.push(p);

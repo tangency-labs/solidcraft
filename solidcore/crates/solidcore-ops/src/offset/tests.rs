@@ -8600,7 +8600,7 @@ fn moved_right_or_refused(what: &str, b: &Body, at: [f64; 3], by: f64, want: f64
 /// floor such a hole is gone, or the move is refused. The prism with the hole's outline went on down
 /// past the floor and left a plug standing on the new top, 2047.641 of 2022.508 for a round hole 3 deep.
 /// What ends on the way is told by the hole's wall where it is round, by its highest edge where the
-/// floor slants or a bore across ends it, and where another pocket lies in line below.
+/// floor slants or a bore across ends it, and where another pocket or notch lies in line below.
 #[test]
 fn a_top_moved_in_past_a_rod_and_the_end_of_a_hole_leaves_no_plug() {
     use crate::BooleanOp::{Subtract, Union};
@@ -8658,6 +8658,14 @@ fn a_top_moved_in_past_a_rod_and_the_end_of_a_hole_leaves_no_plug() {
             vec![square(7.0, 4.0), square(-1.0, 3.0)],
             block - 32.0,
         ),
+        (
+            "two notches in line",
+            vec![
+                make_box([8.0, 16.0, 7.0], [4.0, 5.0, 4.0]).unwrap(),
+                make_box([8.0, 16.0, -1.0], [4.0, 5.0, 3.0]).unwrap(),
+            ],
+            block - 32.0,
+        ),
     ];
     for (what, tools, want) in cases {
         let b = tools
@@ -8687,6 +8695,14 @@ fn a_top_moved_in_past_a_rod_keeps_a_hole_deeper_than_the_move() {
     let rod = || block_with_a_rod_in_its_side(0.0, 20.0);
     let cases = [
         ("7 deep", cut(rod(), round(3.0)), block - 8.0 * PI),
+        (
+            "7 deep, a groove across its floor that leaves the circle there in pieces",
+            cut(
+                cut(rod(), round(3.0)),
+                make_box([7.0, 11.5, 2.5], [6.0, 1.0, 0.5]).unwrap(),
+            ),
+            block - 8.0 * PI - 3.0,
+        ),
         (
             "through, with a bore across it",
             cut(cut(rod(), round(-1.0)), bore),
