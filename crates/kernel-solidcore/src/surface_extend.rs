@@ -2125,13 +2125,14 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
             }
             Err(e) => return Err(e.into()),
         };
+        let cut = crate::record::after(cut, &long, &crate::record::counts(&[body]));
         // short of the longest, a cut that keeps part of the far edge may only be too short
         if (shortened || length < longest)
             && keeps_far_edge(body, &long, &grown_in(&long, &grown)?, Some(&face_origins(&long)?), &cut, far_tolerance(body.size(), length))?
         {
             return Ok(None);
         }
-        Ok(Some((crate::record::after(cut, &long, &crate::record::counts(&[body])), free)))
+        Ok(Some((cut, free)))
     };
     let out = match searched(first, longest, "target", attempt)? {
         Reach::Cut(cut) => cut,
@@ -3258,10 +3259,12 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
 /// no far edge.
 ///
 /// `own` gives the face of `body` each face of `long` was ([`face_origins`]), for an extension: its
-/// edges touch the sheet where they touch that face. The face beside it is not asked: an arc that
-/// runs on from a flat wall comes back to it so flatly that its far end lies within `tol` of the
-/// wall while it is still far from the arc (#41326). A strip stands on edges of any face, and is
-/// asked of all (`None`).
+/// edges touch the sheet where they touch that face, and are left on `cut` (its history over
+/// `[body]`) where they lie on a piece of that face. The face beside it is not asked for either: an
+/// arc that runs on from a flat wall comes back to it so flatly that its far end lies within `tol`
+/// of the wall while it is still far from the arc, and the wall is there whether the target cut
+/// that end off or not (#41326). A piece of no one known face is asked for any. A strip stands on
+/// edges of any face, and is asked of all (`None`).
 fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, own: Option<&[usize]>, cut: &Body, tol: f64) -> Result<bool> {
     let r = long.record();
     // the edges of `faces`, each with the faces of `body` its own faces were
@@ -3280,17 +3283,34 @@ fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, own: Option
             None => body.face_at(p, tol).is_some(),
         })
     };
+    // the face of `body` each face of `cut` is a piece of, where its history names one
+    let piece_of: Vec<Option<usize>> = cut.history().map_or_else(Vec::new, |h| {
+        h.faces
+            .iter()
+            .map(|fp| match fp.origins.as_slice() {
+                [FaceOrigin::Face { operand: 0, face }] => Some(*face),
+                _ => None,
+            })
+            .collect()
+    });
+    let left_on = |p: Vec3, was: &BTreeSet<usize>| -> Result<bool> {
+        Ok(match own {
+            Some(_) => cut.faces_within(p, 2.0 * tol)?.iter().any(|(g, _)| piece_of.get(*g).copied().flatten().is_none_or(|f| was.contains(&f))),
+            None => cut.face_at(p, 2.0 * tol).is_some(),
+        })
+    };
     for e in long.edges(tol)? {
         let Some(was) = edges.get(&e.index) else { continue };
         let (Some(a), Some(b)) = (e.points.first(), e.points.last()) else { continue };
-        if on_sheet(*a, was)? || on_sheet(*b, was)? || !e.points.iter().chain([&e.mid]).any(|p| cut.face_at(*p, 2.0 * tol).is_some()) {
+        if on_sheet(*a, was)? || on_sheet(*b, was)? {
             continue;
         }
-        let mut over = false;
+        let (mut left, mut over) = (false, false);
         for p in e.points.iter().chain([&e.mid]) {
+            left = left || left_on(*p, was)?;
             over = over || on_sheet(*p, was)?;
         }
-        if !over {
+        if left && !over {
             return Ok(true);
         }
     }
@@ -3918,7 +3938,7 @@ mod tests {
                 let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(-6.0, 0.0, 0.0), normal).unwrap());
                 extend_surface(&sheet, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true))
             };
-            let got = to(Vec3::new(-1.0, 0.0, 0.0)).unwrap();
+            let got = to(Vec3::new(-1.0, 0.0, 0.0)).unwrap_or_else(|e| panic!("{height} high: {e}"));
             let want = height * (15.0 + 10.0 * (PI - 0.6f64.det_acos()));
             assert!(rel(area(&got), want) < 1e-6, "{height}: {} vs {want}", area(&got));
             assert_eq!(got.face_count(), 2, "{height}");
@@ -3930,7 +3950,8 @@ mod tests {
 
     /// #41326 on a tube trimmed to its half x > 0, whose length is named a hair short of the turn.
     /// Up to the plane x = -6 it ends at the first crossing, π / 2 and π - acos 0.6 round from
-    /// y = -10, at any height.
+    /// y = -10, at any height; up to a plane that leans away and crosses only the lower two thirds
+    /// of the cylinder it is refused.
     #[test]
     fn an_extension_of_a_tall_trimmed_tube_stops_at_the_first_crossing() {
         let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
@@ -3938,11 +3959,18 @@ mod tests {
             let tube = crate::extrude_sheet(&Plane::XY, &[circle.clone()], 0.0, height).unwrap();
             let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
             let half = crate::trim_keep(&tube, &cut, TrimKeep::Side(Vec3::new(10.0, 0.0, 0.5 * height))).unwrap();
-            let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(-6.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)).unwrap());
+            let what = format!("{height} high, a half of {} faces", half.face_count());
             let at = [Vec3::new(0.0, 10.0, 0.5 * height)];
-            let got = extend_surface(&half, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+            let to = |normal: Vec3| {
+                let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(-6.0, 0.0, 0.0), normal).unwrap());
+                extend_surface(&half, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true))
+            };
+            let got = to(Vec3::new(-1.0, 0.0, 0.0)).unwrap_or_else(|e| panic!("{what}: {e}"));
             let want = 10.0 * height * (FRAC_PI_2 + PI - 0.6f64.det_acos());
-            assert!(rel(area(&got), want) < 1e-6, "{height}: {} vs {want}", area(&got));
+            assert!(rel(area(&got), want) < 1e-6, "{what}: {} vs {want}", area(&got));
+            if let Ok(got) = to(Vec3::new(-1.0, 0.0, -6.0 / height)) {
+                panic!("{what}, up to the leaning plane: built, area {}", area(&got));
+            }
         }
     }
 
