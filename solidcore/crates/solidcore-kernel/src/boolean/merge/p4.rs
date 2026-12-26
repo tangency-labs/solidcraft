@@ -77,7 +77,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
-use crate::boolean::wall_strips::strip_witness;
+use crate::boolean::wall_strips::{is_cylinder_wall, outside_sliver, strip_witness};
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
@@ -1800,6 +1800,109 @@ fn remate_edges_beside(
     Ok(())
 }
 
+/// Not upstream (#37662): where the source face lies just outside a cylinder wall of the other
+/// operand that crosses its own by a hair, and a face of that wall lies on it within the tolerance
+/// and has the same edges ([`outside_sliver`], each of the other), classifies the two as the
+/// coincident pair they are: at most the primary's is kept ([`coincident_keep`]). The radial sector
+/// at either of their long edges, stepped off within the tolerance of both walls, reads either
+/// side, and could keep one of the two where the other was deleted. A cut reads the pair right by
+/// its sectors, and is left to them. Returns whether it did.
+fn classify_outside_slivers(
+    kernels: &BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &mut ManifoldState,
+    operation: BooleanOperation,
+    marks: (MarkType, MarkType),
+    (edge_id, other_edge): (EdgeId, EdgeId),
+    (source_face, reverse): (FaceId, bool),
+    faces: &mut Faces,
+) -> Result<bool> {
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Intersection
+    ) || !is_cylinder_wall(if reverse { &*other } else { &*primary }, source_face)?
+    {
+        return Ok(false);
+    }
+    let candidates = if reverse {
+        edge::faces(primary, edge_id, None)?
+    } else {
+        edge::faces(other, other_edge, None)?
+    };
+    for partner in candidates {
+        let (pf, of) = if reverse {
+            (partner, source_face)
+        } else {
+            (source_face, partner)
+        };
+        if state
+            .primary_marks
+            .is_marked(kernels.primary, Entity::Face(pf), marks.0)
+            || state
+                .other_marks
+                .is_marked(kernels.other(), Entity::Face(of), marks.1)
+            || !outside_sliver(kernels.primary, primary, pf, other, of)?
+            || !outside_sliver(kernels.other(), other, of, primary, pf)?
+        {
+            continue;
+        }
+        // each edge of the one is an edge of the other
+        let own: BTreeSet<_> = traverser::face_edges(primary, pf)?.into_iter().collect();
+        let its: BTreeSet<_> = traverser::face_edges(other, of)?.into_iter().collect();
+        let (mut mated, mut other_mated) = (BTreeSet::new(), BTreeSet::new());
+        for (&e, &oe) in state.edges.iter().zip(&state.other_edges) {
+            if own.contains(&e) && its.contains(&oe) {
+                mated.insert(e);
+                other_mated.insert(oe);
+            }
+        }
+        if mated != own || other_mated != its {
+            continue;
+        }
+        let Some((a, an)) = material_side(kernels.primary, primary, pf)? else {
+            continue;
+        };
+        let Some((b, bn)) = material_side(kernels.other(), other, of)? else {
+            continue;
+        };
+        let same_side = (a == b) == (an.dot(bn) > 0.0);
+        let Some(keep) = coincident_keep(operation, same_side, false, None) else {
+            continue;
+        };
+        state
+            .primary_marks
+            .mark(kernels.primary, Entity::Face(pf), marks.0);
+        state
+            .other_marks
+            .mark(kernels.other(), Entity::Face(of), marks.1);
+        if keep {
+            faces.keep.push(pf);
+        } else {
+            faces.delete.push(pf);
+        }
+        faces.other_delete.push(of);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Whether the region on the side the first normal of [`interior_face_sides`] tells of holds the
+/// material, and that normal, for a face with material on one side of it; `None` for another
+/// face, or where a query does not answer.
+fn material_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<(bool, Vec3)>> {
+    let Some(point) = ignored(face::calculate_an_internal_point_snapshot(k, b, f))? else {
+        return Ok(None);
+    };
+    let Some(((first, second), normal)) = ignored(interior_face_sides(k, b, f, point))? else {
+        return Ok(None);
+    };
+    let (Some(first), Some(second)) = (decided_void(b, first)?, decided_void(b, second)?) else {
+        return Ok(None);
+    };
+    Ok((first != second).then_some((!first, normal)))
+}
+
 // One direction of the common-edge face classification. Coincidence is always
 // recorded primary-to-other, including when reached from an other edge use.
 fn classify_edge_faces(
@@ -1905,6 +2008,21 @@ fn classify_edge_faces(
                 (true, Some(false)) => faces.other_delete.extend(collected),
                 (_, None) => {}
             }
+            continue;
+        }
+        if !source_marked
+            && classify_outside_slivers(
+                kernels,
+                primary,
+                other,
+                state,
+                operation,
+                marks,
+                (edge_id, other_edge),
+                (source_face, reverse),
+                faces,
+            )?
+        {
             continue;
         }
         let sector = if reverse {
@@ -2441,6 +2559,21 @@ fn clear_sector_class(
         return Ok(None);
     };
     let opposite: &Brep = if in_other { primary } else { other };
+    sector_keep(opposite, radial, operation, in_other)
+}
+
+/// The class ([`region_keep`]) of a face that lies in the sector of `opposite`'s edge use
+/// `radial`; `None` where the region there has no decided side.
+///
+/// # Errors
+///
+/// The B-rep walks'.
+fn sector_keep(
+    opposite: &Brep,
+    radial: crate::topology::EdgeuseId,
+    operation: BooleanOperation,
+    in_other: bool,
+) -> Result<Option<bool>> {
     let Some(shell) = eu::shell(opposite, radial)? else {
         return Ok(None);
     };
@@ -2627,6 +2760,18 @@ fn open_loop_evidence(
     clear: f64,
 ) -> Result<Vec<Misplaced>> {
     let mut proved = Vec::new();
+    let mut pairs: Vec<(EdgeId, EdgeId)> = state
+        .edges
+        .iter()
+        .copied()
+        .zip(state.other_edges.iter().copied())
+        .collect();
+    if clear > 0.0 {
+        pairs = edges_in_doubt(kernels, primary, other, pairs, operation, faces)?;
+    }
+    if pairs.is_empty() {
+        return Ok(proved);
+    }
     let (Ok(saved_primary), Ok(saved_other)) = (primary.snapshot(), other.snapshot()) else {
         return Ok(proved);
     };
@@ -2634,7 +2779,7 @@ fn open_loop_evidence(
         kernels,
         primary,
         other,
-        state,
+        &pairs,
         operation,
         faces,
         clear,
@@ -2742,6 +2887,128 @@ fn wrong_in_result(
     Ok(None)
 }
 
+/// Each face's recorded class, kept or deleted; a face in both lists has none.
+fn recorded_classes(keep: &[FaceId], delete: &[FaceId]) -> BTreeMap<FaceId, Option<bool>> {
+    let mut map = BTreeMap::new();
+    for (list, kept) in [(keep, true), (delete, false)] {
+        for &f in list {
+            map.entry(f)
+                .and_modify(|c: &mut Option<bool>| {
+                    if *c != Some(kept) {
+                        *c = None;
+                    }
+                })
+                .or_insert(Some(kept));
+        }
+    }
+    map
+}
+
+/// The common edges `pairs` that [`sector_conflict`] has to read: all but those where every
+/// face's sector is known by formula ([`crate::query::edge::faces_leaving_by_formula`]) and gives the class
+/// recorded for the face. Reading an edge in full builds trims, and needs a copy of both bodies
+/// to put back afterwards; a cut with a thousand flat or round edges has nothing to ask there.
+///
+/// # Errors
+///
+/// A cancellation or a spent work budget. An edge that cannot be read is one to read in full.
+fn edges_in_doubt(
+    kernels: &BooleanKernels<'_>,
+    primary: &Brep,
+    other: &Brep,
+    pairs: Vec<(EdgeId, EdgeId)>,
+    operation: BooleanOperation,
+    faces: &Faces,
+) -> Result<Vec<(EdgeId, EdgeId)>> {
+    let classes = [
+        recorded_classes(&faces.keep, &faces.delete),
+        recorded_classes(&faces.other_keep, &faces.other_delete),
+    ];
+    let mut doubt = Vec::new();
+    for pair in pairs {
+        match agrees_by_formula(kernels, primary, other, pair, operation, &classes) {
+            Ok(true) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => doubt.push(pair),
+        }
+    }
+    Ok(doubt)
+}
+
+/// Whether every classified face at the common edge `edge_id` and its mate `other_edge` lies in a
+/// sector of the other body that is known by formula at the edge's middle and gives the class
+/// recorded for the face (`classes`, of the first body and of the other).
+///
+/// # Errors
+///
+/// The B-rep walks' and those of the evaluations.
+fn agrees_by_formula(
+    kernels: &BooleanKernels<'_>,
+    primary: &Brep,
+    other: &Brep,
+    (edge_id, other_edge): (EdgeId, EdgeId),
+    operation: BooleanOperation,
+    classes: &[BTreeMap<FaceId, Option<bool>>; 2],
+) -> Result<bool> {
+    let (Some((at, first)), Some((other_at, second))) = (
+        crate::query::edge::faces_leaving_by_formula(kernels.primary, primary, edge_id)?,
+        crate::query::edge::faces_leaving_by_formula(kernels.other(), other, other_edge)?,
+    ) else {
+        return Ok(false);
+    };
+    // the two middles have to be one place for the directions to be compared
+    let tolerance = primary.edge(edge_id)?.tolerance + other.edge(other_edge)?.tolerance;
+    if !at.closer_than(tolerance, other_at) {
+        return Ok(false);
+    }
+    let [primary_classes, other_classes] = classes;
+    for (in_other, source, own, map, opposite, opposite_edge, sectors) in [
+        (
+            false,
+            primary,
+            &first,
+            primary_classes,
+            other,
+            other_edge,
+            &second,
+        ),
+        (
+            true,
+            other,
+            &second,
+            other_classes,
+            primary,
+            edge_id,
+            &first,
+        ),
+    ] {
+        for leaving in own.iter().step_by(2) {
+            if eu::is_shell_edgeuse(source, leaving.edgeuse)? {
+                continue;
+            }
+            let Some(face) = eu::face(source, leaving.edgeuse)? else {
+                continue;
+            };
+            let Some(recorded) = map.get(&face).copied().flatten() else {
+                continue;
+            };
+            let Some(radial) = crate::query::edge::radial_sector_by_formula(
+                opposite,
+                opposite_edge,
+                sectors,
+                leaving,
+            )?
+            else {
+                return Ok(false);
+            };
+            if sector_keep(opposite, radial, operation, in_other)?.is_some_and(|k| k != recorded) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream (#23570; `docs/booleans.md` §8, "an intersection loop stays open across a
 /// cut"): with the intersection loop left open, the first face whose class a radial sector at
 /// one of its common edges contradicts. `classify_edge_faces` classifies a face at the first
@@ -2767,7 +3034,7 @@ fn sector_conflict(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Brep,
     other: &mut Brep,
-    state: &ManifoldState,
+    pairs: &[(EdgeId, EdgeId)],
     operation: BooleanOperation,
     faces: &Faces,
     clear: f64,
@@ -2776,25 +3043,9 @@ fn sector_conflict(
     if !keeps_by_side(operation) {
         return Ok(());
     }
-    // each face's recorded class, kept or deleted; a face in both lists or neither has none
-    let classes = |keep: &[FaceId], delete: &[FaceId]| -> BTreeMap<FaceId, Option<bool>> {
-        let mut map = BTreeMap::new();
-        for (list, kept) in [(keep, true), (delete, false)] {
-            for &f in list {
-                map.entry(f)
-                    .and_modify(|c: &mut Option<bool>| {
-                        if *c != Some(kept) {
-                            *c = None;
-                        }
-                    })
-                    .or_insert(Some(kept));
-            }
-        }
-        map
-    };
     let (primary_classes, other_classes) = (
-        classes(&faces.keep, &faces.delete),
-        classes(&faces.other_keep, &faces.other_delete),
+        recorded_classes(&faces.keep, &faces.delete),
+        recorded_classes(&faces.other_keep, &faces.other_delete),
     );
     let class_of = |in_other: bool, f: FaceId| -> Option<bool> {
         let map = if in_other {
@@ -2804,13 +3055,7 @@ fn sector_conflict(
         };
         map.get(&f).copied().flatten()
     };
-    let pairs: Vec<(EdgeId, EdgeId)> = state
-        .edges
-        .iter()
-        .copied()
-        .zip(state.other_edges.iter().copied())
-        .collect();
-    for (edge_id, other_edge) in pairs {
+    for &(edge_id, other_edge) in pairs {
         for in_other in [false, true] {
             let edgeuses = if in_other {
                 edge::edgeuses(other, other_edge, None, None)?
