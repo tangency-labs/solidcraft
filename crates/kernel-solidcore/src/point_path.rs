@@ -234,7 +234,8 @@ const MAX_SPLINE_SPANS: usize = 1 << 14;
 /// intersection curve, which the record holds only as its surfaces and a leader near it, is
 /// refused.
 pub fn edge_path(body: &Body, edge: usize) -> Result<Vec<PathSeg>> {
-    let record = crate::native::brep_record(body)?;
+    crate::native::refuse_mesh(body)?;
+    let record = body.try_record()?;
     let e = record.edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("the body has no edge {edge}")))?;
     curve_path(e.parameters(), e.interval)
 }
