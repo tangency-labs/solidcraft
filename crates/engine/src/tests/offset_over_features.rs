@@ -397,6 +397,80 @@ fn offsets_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
     }
 }
 
+/// The hole's direction from the round's axis in [`drilled_corner`], along x and y.
+const BORE: [f64; 2] = [0.842_205_698, 0.539_156_342];
+
+/// A block 44.76 x `width` x 19.122 with its corner at x 44.76 rounded 3.722 by joining a whole
+/// cylinder, and a hole of radius 0.998 drilled along [`BORE`] through (41.038, 37.4), the round's
+/// axis while the block is 41.122 wide (#38221).
+fn drilled_corner(s: &mut Session, width: f64) {
+    let y = width - 3.722;
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 44.76, "width": width, "height": 19.122, "body_name": "Corner"}));
+    run(s, "solid.box", json!({"corner": [41.038, y, -1], "length": 4.722, "width": 4.722, "height": 21.122, "operation": "cut"}));
+    run(s, "solid.cylinder", json!({"base": [41.038, y, 0], "axis": [0, 0, 1], "radius": 3.722, "height": 19.122, "operation": "join"}));
+    let base = [41.038 - 296.294 * BORE[0], 37.4 - 296.294 * BORE[1], 11.866];
+    run(s, "solid.cylinder", json!({"base": base, "axis": [BORE[0], BORE[1], 0], "radius": 0.998, "height": 600, "operation": "cut"}));
+}
+
+/// The volume of [`drilled_corner`]: 19.122 of the block's section, less the square corner outside
+/// the round, less the hole. The hole's chord at `t` across its axis is `2 sqrt(q^2 - t^2)` high.
+/// It starts on the plane x 0, on average where the axis meets it, and ends on the round, `h`
+/// across from the hole's axis and `u` along it from (41.038, 37.4), at `u + sqrt(R^2 - (t - h)^2)`.
+/// With `t = q sin a` the sum over the hole's width has no root at its ends.
+fn drilled_corner_volume(width: f64) -> f64 {
+    let (r, q, high) = (3.722, 0.998, 19.122);
+    let [c, s] = BORE;
+    let up = width - 3.722 - 37.4;
+    let (u, h) = (up * s, up * c);
+    let n = 2_000;
+    let step = PI / f64::from(n);
+    let ends: f64 = (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step - PI / 2.0;
+            let off = q * a.det_sin() - h;
+            2.0 * q * q * a.det_cos() * a.det_cos() * (r * r - off * off).sqrt() * step
+        })
+        .sum();
+    high * (44.76 * width - (1.0 - PI / 4.0) * r * r) - PI * q * q * (41.038 / c + u) - ends
+}
+
+/// The round follows the side moved, in and out, though the seam of its cylinder splits it into two
+/// faces and the hole cuts that seam in two. Up to 0.70.0 it stayed behind: 34697.811 for 34680.825
+/// at -0.345, and 35367.856 for 35402.676 at 0.5. The hole itself stays where it was drilled.
+#[test]
+fn a_joined_round_with_a_hole_across_its_seam_follows_its_side() {
+    for d in [-0.345, 0.5] {
+        let mut s = Session::default();
+        drilled_corner(&mut s, 41.122);
+        let (got, want) = (volume(&mut s), drilled_corner_volume(41.122));
+        assert!((got - want).abs() < 1e-3, "as drawn: {got} against {want}");
+        run(&mut s, "solid.offset_face", json!({"faces": [[4, 41.122, 17.783_46]], "distance": d}));
+        let (got, want) = (volume(&mut s), drilled_corner_volume(41.122 + d));
+        assert!((got - want).abs() < 1e-3, "moved {d}: {got} against {want}");
+    }
+}
+
+/// `offset-round-split-by-hole-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`):
+/// [`drilled_corner`] 41.122 wide with its side moved in by 0.345, saved with no error and the
+/// round left behind (34697.81141157096). Opened, it is shown as saved; the rebuild says it came
+/// out differently and keeps the saved one, and Undo shows the rebuild, the round along.
+#[test]
+fn a_round_0_69_0_left_behind_says_so_when_opened() {
+    let saved = 34697.81141157096;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-round-split-by-hole-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume_of(&mut s, "Corner");
+    assert!((got - saved).abs() < 1e-5, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Corner") && said.contains("came out differently"), "{said}");
+    let got = volume_of(&mut s, "Corner");
+    assert!((got - saved).abs() < 1e-5, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let (got, want) = (volume_of(&mut s, "Corner"), drilled_corner_volume(40.777));
+    assert!((got - want).abs() < 1e-3, "rebuilt: {got} against {want}");
+}
+
 /// #37977: a tube in front of a wall, inside the width of the 6 mm fillet at the wall's foot, is
 /// kept: its outside trims the fillet and its bore stays open. 0.70.0 refused it.
 ///

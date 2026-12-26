@@ -2,9 +2,15 @@
 //! it: the fillet is put back round the pin or hole, which stays. Each result is compared with
 //! the same shape made the other way round: moved first, filleted, and the pin joined or the
 //! hole cut last.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::disallowed_methods, // closed-form oracles, not ops geometry
+)]
 
 use solidcore_ops::blend::{blend, Blend, Corners};
+use solidcore_ops::datum::{face_analytic, Analytic};
 use solidcore_ops::{
     boolean::boolean, make_box, make_cone, make_cylinder, offset_faces, Body, BooleanOp,
     CheckLevel, Error,
@@ -119,6 +125,112 @@ fn a_round_boss_grown_over_a_feature_keeps_it() {
             let [before, after] = tools(x, y);
             match moved(joined(boss(5.0), before, op), [-5.0, 0.0, 18.0], 1.0) {
                 Ok(got) => same_volume(&what, &got, &joined(boss(6.0), after, op)),
+                Err(e) => failed.push(format!("{what}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// `b` turned by `degrees` about the line along z through `at`.
+fn turned(b: Body, at: [f64; 2], degrees: f64) -> Body {
+    let (s, c) = solidcore::math::det::sin_cos(degrees.to_radians());
+    let [x, y] = at;
+    b.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [x - c * x + s * y, y - s * x - c * y, 0.0, 1.0],
+    ])
+    .unwrap();
+    b
+}
+
+/// A block 44.76 x `width` x 19.122, its corner at x 44.76 rounded 3.722 by joining a cylinder whose
+/// seam lies at `seam` degrees, and a hole of radius 0.998 drilled along `bore` degrees through
+/// (41.038, 37.4): the round's axis while the block is 41.122 wide (#38221).
+fn drilled_corner(width: f64, seam: f64, bore: f64) -> Body {
+    let (r, high) = (3.722, 19.122);
+    let axis = [44.76 - r, width - r];
+    let block = joined(
+        make_box([0.0; 3], [44.76, width, high]).unwrap(),
+        make_box([axis[0], axis[1], -1.0], [r + 1.0, r + 1.0, high + 2.0]).unwrap(),
+        BooleanOp::Subtract,
+    );
+    let round = make_cylinder([axis[0], axis[1], 0.0], r, high).unwrap();
+    let block = joined(block, turned(round, axis, seam), BooleanOp::Union);
+    // a cylinder along z stood on its side along x, then turned to the hole's direction
+    let drill = make_cylinder([0.0, 0.0, -300.0], 0.998, 600.0).unwrap();
+    drill
+        .transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [41.038, 37.4, 11.866, 1.0],
+        ])
+        .unwrap();
+    let drill = turned(drill, [41.038, 37.4], bore);
+    joined(block, drill, BooleanOp::Subtract)
+}
+
+/// `b` has a wall of radius 0.998, and every one is about the line of [`drilled_corner`]'s hole:
+/// through (41.038, 37.4, 11.866), along `bore` degrees in a plane of constant z.
+fn hole_where_drilled(what: &str, b: &Body, bore: f64) {
+    let (sin, cos) = solidcore::math::det::sin_cos(bore.to_radians());
+    let record = b.to_record().unwrap().0;
+    let mut walls = 0;
+    for f in 0..record.faces.len() {
+        let Ok(Analytic::Cylinder {
+            origin: [x, y, z],
+            axis: [u, v, w],
+            radius,
+        }) = face_analytic(&record, f)
+        else {
+            continue;
+        };
+        if (radius - 0.998).abs() > 1e-6 {
+            continue;
+        }
+        walls += 1;
+        let aside = (y - 37.4) * cos - (x - 41.038) * sin;
+        assert!(
+            aside.abs() < 1e-6 && (z - 11.866).abs() < 1e-6,
+            "{what}: the hole's axis passes {aside} beside its line, at z {z}"
+        );
+        assert!(
+            (u * sin - v * cos).abs() < 1e-9 && w.abs() < 1e-9,
+            "{what}: the hole runs along {u}, {v}, {w}"
+        );
+    }
+    assert!(walls > 0, "{what}: no hole of radius 0.998");
+}
+
+/// #38221: a corner rounded by joining a whole cylinder is two faces, split at the cylinder's seam,
+/// and a hole through the round cuts that seam in two. The round follows the side moved, as when the
+/// block is drawn at its new width. At 32.6 degrees and 41.122 moved in by 0.345 it stayed behind,
+/// and left 34697.811 for 34680.825. With the round off, that hole opens on the end x 44.76 up to
+/// y 37.4 + 3.722 tan 32.6266 + 0.998 / cos 32.6266 = 40.968, past the side's new place 40.777, so
+/// the move is made with it filled. At 20 degrees it reaches 39.817 only, and stays open. Either way
+/// the hole keeps its radius and stays on the line it was drilled along.
+#[test]
+fn a_round_split_at_its_seam_by_a_hole_follows_its_side() {
+    let mut failed = Vec::new();
+    for bore in [20.0, 32.626_6, 45.0] {
+        for d in [-0.345, 0.5] {
+            let what = format!("hole at {bore}, moved {d}");
+            let want = drilled_corner(41.122 + d, bore + 3.0, bore);
+            match moved(
+                drilled_corner(41.122, bore + 3.0, bore),
+                [4.0, 41.122, 17.8],
+                d,
+            ) {
+                Ok(got) => {
+                    hole_where_drilled(&what, &got, bore);
+                    let (got, want) = (got.volume(1e-10).unwrap(), want.volume(1e-10).unwrap());
+                    if (got - want).abs() >= 1e-4 {
+                        failed.push(format!("{what}: {got} against {want}"));
+                    }
+                }
                 Err(e) => failed.push(format!("{what}: {e}")),
             }
         }

@@ -449,6 +449,55 @@ fn a_side_that_would_take_the_tip_past_its_bore_is_refused_where_it_cannot_cut_t
     assert!(rel(volume, whole) < 1e-9 && now == faces, "{volume} with {now} faces, {whole} with {faces} before");
 }
 
+/// #38221: a lug with a hole across the seam of a joined round, whose side would take the tip off
+/// with the bore in it. Joined, the tip follows as an ordinary round, so nothing asked for the bore:
+/// the part came out as 11440.208 mm³, without a message. The side cutting the tip leaves 14728.584,
+/// which isn't built, as in 0.72.0, so the move is refused.
+#[test]
+fn a_joined_round_that_would_take_the_bore_with_it_is_refused() {
+    let corner = [-1.110198625, -5.114900619];
+    let outline = [
+        [-5.652042031, 4.368178649],
+        [-46.434874833, -52.390002431],
+        [-38.990696408, -58.143233046],
+        [2.526055849, -8.133630385],
+        corner,
+        [1.779788762, -1.375509104],
+        [-5.652042031, 4.368178649],
+    ];
+    let hole = (1.83, [-87.230826237, -31.253712751], [0.956895862, 0.290431246]);
+    let mut s = drilled_lug(&outline, 20.536, [[-42.612332001, -55.136639519], corner], [4.707, 4.726], (2.597, 0.0), hole);
+    let (whole, faces) = sheet(&mut s);
+    let moved = s.execute("solid.offset_face", &json!({"faces": [[-14.389943615, -28.510041492, 1.43752]], "distance": -1.489}));
+    let (volume, now) = sheet(&mut s);
+    assert!(moved.is_err(), "{moved:?}: {volume}");
+    assert!(rel(volume, whole) < 1e-9 && now == faces, "{volume} with {now} faces, {whole} with {faces} before");
+}
+
+/// #38221: a lug whose joined tip and corner can't follow the side, or would take the bore with
+/// them. The side cuts both rounds where they stand, as it does in 0.72.0, and the bore stays. The
+/// volumes are those of the part cut by the moved side.
+#[test]
+fn a_side_whose_joined_rounds_cannot_follow_cuts_them() {
+    let corner = [-2.596958027, -5.788507524];
+    let outline = [
+        [-5.865835205, 6.760922082],
+        [-40.820938492, -29.366924743],
+        [-34.831756284, -36.270015749],
+        [0.781290961, -10.447633921],
+        corner,
+        [1.750005188, -2.017044172],
+        [-5.865835205, 6.760922082],
+    ];
+    let hole = (2.23, [-90.153016185, -26.619654391], [0.972845091, 0.231457187]);
+    for (distance, want) in [(-1.081, 10922.789), (-1.351, 10676.571)] {
+        let mut s = drilled_lug(&outline, 18.01, [[-37.524376285, -32.556477473], corner], [4.587, 5.755], (2.281, 0.0), hole);
+        run(&mut s, "solid.offset_face", json!({"faces": [[-12.30187934, -19.934006056, 1.2607]], "distance": distance}));
+        let (volume, _) = sheet(&mut s);
+        assert!((volume - want).abs() < 1e-3, "{distance}: {volume} against {want}");
+    }
+}
+
 /// A lug like the one above that the side can cut, with a hole through the corner round that lies
 /// inside a face after the move and not before: its new outline makes up for the bore's, so the
 /// count of them did not tell that the bore was gone (18619.516 mm³). The bore stays, as in 0.70.0.

@@ -1,0 +1,1 @@
+offset: a round made by joining a cylinder, with a hole drilled through it across the cylinder's seam, follows a moved side (Offset Face, Press Pull) where it stayed behind beside a step, and an inward move cuts the round where it stands, as before, where the round can't follow or would take a hole off the part (#38221)

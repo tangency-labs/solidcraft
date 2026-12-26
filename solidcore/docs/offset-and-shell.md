@@ -976,6 +976,21 @@ past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cyl
 an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
 that failing too, the first refusal stands.
 
+**A round split at a holed seam.** A corner rounded by joining a whole cylinder keeps the
+cylinder's surface, seam and all. Where the seam runs along the round, the round is two faces, and
+neither is a blend between two planes: both stayed behind when a plane beside them moved. A hole
+drilled across the seam cuts it into pieces. Where a moved plane has such a half beside it, the
+halves are turned off the seam and joined across all its pieces together
+(`join_across_seam_pieces`, `seam_turn.rs`): the first piece joins the faces, and each other one is
+a slit, whose removal parts the hole's rim from the outline. The round's surface is trimmed to the
+round and the move is the ordinary one. Where that refuses (the hole reaches the sharp corner the
+planes meet at with the round off), each hole whose rims are inner outlines is filled, every face
+run on across its own rim, and drilled again after the move (`offset_faces/joined_rounds.rs`). The
+filled body drilled where it stands must have the volume it had; if not, the refusal stands. The new
+wall carries what every piece of the old one carried, merged; pieces about two axes that only cross
+are no such hole. A round turning half a circle or more, and the small end of a link, stay as they
+were.
+
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane not square to the pull turns about its
 line on the neutral plane until its angle with the pull is its own lean plus the draft angle (a
 side parallel to the pull ends at the draft angle); a cone or cylinder about the

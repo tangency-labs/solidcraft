@@ -50,10 +50,10 @@ pub(super) struct Hole {
 /// frame where it has one (so a drill along it starts its seam where the wall does).
 #[derive(Clone, Copy)]
 pub(super) struct Cylinder {
-    origin: Vec3,
+    pub(super) origin: Vec3,
     pub(super) axis: Vec3,
-    radius: f64,
-    x_axis: Option<Vec3>,
+    pub(super) radius: f64,
+    pub(super) x_axis: Option<Vec3>,
 }
 
 impl Cylinder {
