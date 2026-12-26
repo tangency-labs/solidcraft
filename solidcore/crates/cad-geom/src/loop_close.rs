@@ -7,7 +7,9 @@
 //! | Function | What it gives |
 //! |---|---|
 //! | [`close_chains`] | the closed loops of some open chains, and where their ends landed on the boundary |
+//! | [`without_runs_along`] | a chain less what its two ends run along the boundary |
 //! | [`orient_open_chain`] | a chain turned to have the cut's hole on its left, and a point of the hole beside it |
+//! | [`unhook_ends`] | a fitted chain whose first and last pieces don't start or end by running backwards |
 //!
 //! The boundary is walked in one direction: an outer loop anticlockwise, a hole clockwise, which
 //! is the way that keeps the material on the left. A chain has the cut's hole on its left, so
@@ -323,6 +325,55 @@ pub fn close_chains(
     })
 }
 
+/// `segs`, an open chain, less what its two ends run along lines of the boundary of `outline`,
+/// both within `tol` of one line: there the chain follows an edge the region already had (a cut's
+/// wall that lies in one plane with an older cut's beside it is one face with it), and closed along
+/// the boundary it would run out and back over it. A chain that runs along the boundary all the
+/// way is left as it is.
+#[must_use]
+pub fn without_runs_along(segs: Vec<Seg2>, outline: &[Region2], tol: f64) -> Vec<Seg2> {
+    let edges: Vec<[Vec2; 2]> = boundary_loops(outline)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| match s {
+            Seg2::Line { a, b } => Some([a, b]),
+            _ => None,
+        })
+        .collect();
+    let from_start = |mut segs: Vec<Seg2>| {
+        while let Some(&Seg2::Line { a, b }) = segs.first() {
+            let length = a.dist(b);
+            // How far along the chain's line, in mm, an edge that holds its start runs.
+            let run = |[c, d]: &[Vec2; 2]| {
+                let way = (b - a) * (1.0 / length);
+                let ([c, d], off) = (
+                    [*c - a, *d - a].map(|v| v.dot(way)),
+                    [c, d].map(|p| way.cross(*p - a).abs()),
+                );
+                (off.iter().all(|o| *o <= tol) && c.min(d) <= tol).then_some(c.max(d))
+            };
+            let along = edges.iter().filter_map(run).fold(0.0, f64::max);
+            if along <= tol {
+                break;
+            }
+            if along < length - tol {
+                if let Some(first) = segs.first_mut() {
+                    *first = Seg2::Line {
+                        a: a + (b - a) * (along / length),
+                        b,
+                    };
+                }
+            } else {
+                segs.remove(0);
+            }
+        }
+        segs
+    };
+    let turned = |segs: Vec<Seg2>| -> Vec<Seg2> { segs.iter().rev().map(Seg2::reversed).collect() };
+    let left = turned(from_start(turned(from_start(segs.clone()))));
+    if left.is_empty() { segs } else { left }
+}
+
 /// Why [`orient_open_chain`] refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrientRefused {
@@ -413,6 +464,61 @@ pub fn orient_open_chain(
         *segs = segs.iter().rev().map(Seg2::reversed).collect();
     }
     Ok(probe)
+}
+
+/// Straightens the first and the last piece of `segs`, cubics fitted through points in order,
+/// where one leaves its outer end backwards.
+///
+/// A spline that takes its points `a`, `b`, `c` as evenly spaced leaves `a` along `4 b - 3 a - c`.
+/// Where `b` is less than a quarter of the way to `c`, that points away from `b`: the curve runs
+/// past its end and doubles back. Such a piece is drawn again between the same two points. It
+/// leaves `a` the way the parabola through `a`, `b` and `c` does, spaced by their distances, and
+/// meets `b` the way the next piece leaves it, so that no corner is made there. Every other piece
+/// is kept, and with it every point the chain was fitted through.
+pub fn unhook_ends(segs: &mut [Seg2]) {
+    if let [first, next, ..] = segs
+        && let Some(s) = unhooked(first, next)
+    {
+        *first = s;
+    }
+    if let [.., before, last] = segs
+        && let Some(s) = unhooked(&last.reversed(), &before.reversed())
+    {
+        *last = s.reversed();
+    }
+}
+
+/// `first` drawn again without its hook ([`unhook_ends`]), with `next` the piece after it; none
+/// where it has no hook.
+fn unhooked(first: &Seg2, next: &Seg2) -> Option<Seg2> {
+    let Seg2::Cubic {
+        p0: a,
+        p1: control,
+        p3: b,
+        ..
+    } = *first
+    else {
+        return None;
+    };
+    if (control - a).dot(b - a) >= 0.0 {
+        return None;
+    }
+    let c = next.end();
+    let (near, far) = (a.dist(b), b.dist(c));
+    let (to_b, to_c) = ((b - a).normalized()?, (c - b).normalized()?);
+    let leave = (to_b * (2.0 * near + far) - to_c * near) * (1.0 / (near + far));
+    let meet = next.start_tangent();
+    // A chain that turns back at `b` has no hook of this kind to take out.
+    if leave.dot(to_b) <= 0.0 || meet.dot(to_b) <= 0.0 {
+        return None;
+    }
+    let third = near / 3.0;
+    Some(Seg2::Cubic {
+        p0: a,
+        p1: a + leave * third,
+        p2: b - meet * third,
+        p3: b,
+    })
 }
 
 #[cfg(test)]
@@ -586,6 +692,28 @@ mod tests {
         );
     }
 
+    /// A chain round a cut from (3, 4) to (6, 6) beside a hole from (4, 4) to (6, 6) runs along the
+    /// hole's edges to x = 6 at both ends: those runs come off, and what is left closes into the
+    /// 1 x 2 beside the hole. A chain clear of the edges, and one along them all the way, stay.
+    #[test]
+    fn runs_along_the_boundary_come_off_a_chains_ends() {
+        let beside = lines(&[(6.0, 6.0), (3.0, 6.0), (3.0, 4.0), (6.0, 4.0)]);
+        let left = without_runs_along(beside, &sheet(true), 1e-6);
+        assert_eq!(
+            left,
+            lines(&[(4.0, 6.0), (3.0, 6.0), (3.0, 4.0), (4.0, 4.0)])
+        );
+        let open = OpenChain {
+            segs: left,
+            probe: pt(3.5, 5.0),
+        };
+        let closed = close_chains(&[open], &sheet(true), 1e-2).unwrap();
+        assert!((area(&closed.loops[0]) - 2.0).abs() < 1e-12);
+        for kept in [notch().segs, lines(&[(2.0, 0.0), (5.0, 0.0)])] {
+            assert_eq!(without_runs_along(kept.clone(), &sheet(false), 1e-6), kept);
+        }
+    }
+
     /// A probe outside the loop it closes refuses it: a point in the sheet away from the notch,
     /// and the same notch run the other way, which closes the boundary round the material.
     #[test]
@@ -737,5 +865,72 @@ mod tests {
             "{}",
             area(l)
         );
+    }
+
+    /// The control points of a cubic, as numbers.
+    fn controls(s: &Seg2) -> [(f64, f64); 4] {
+        let Seg2::Cubic { p0, p1, p2, p3 } = *s else {
+            panic!("a cubic: {s:?}")
+        };
+        [p0, p1, p2, p3].map(|p| (p.x, p.y))
+    }
+
+    /// Points at 0, 0.3 and 3.3 along a line: evenly spaced, the spline leaves the first at the rate
+    /// (4 x 0.3 - 3.3) / 2 = -1.05, so its first control point is at -0.35, before the start. Drawn
+    /// again, the piece is straight and even: its control points are at 0.1 and 0.2. The next piece
+    /// is kept, and so is the chain run the other way round.
+    #[test]
+    fn a_hook_at_either_end_of_a_fitted_chain_is_straightened() {
+        let cubic = |x: [f64; 4]| Seg2::Cubic {
+            p0: pt(x[0], 0.0),
+            p1: pt(x[1], 0.0),
+            p2: pt(x[2], 0.0),
+            p3: pt(x[3], 0.0),
+        };
+        let hooked = [cubic([0.0, -0.35, -0.2, 0.3]), cubic([0.3, 0.8, 2.3, 3.3])];
+        let near = |s: &Seg2, want: [f64; 4]| {
+            for ((x, y), w) in controls(s).into_iter().zip(want) {
+                assert!(
+                    (x - w).abs() < 1e-12 && y.abs() < 1e-12,
+                    "{s:?} vs {want:?}"
+                );
+            }
+        };
+        let mut chain = hooked;
+        unhook_ends(&mut chain);
+        near(&chain[0], [0.0, 0.1, 0.2, 0.3]);
+        assert_eq!(chain[1], hooked[1]);
+        let mut back: Vec<Seg2> = hooked.iter().rev().map(Seg2::reversed).collect();
+        unhook_ends(&mut back);
+        near(&back[1], [0.3, 0.2, 0.1, 0.0]);
+        assert_eq!(back[0], hooked[1].reversed());
+    }
+
+    /// Off a line the piece still meets the next one with no corner, and only goes forward. A chain
+    /// that leaves both its ends forwards is kept as it is.
+    #[test]
+    fn a_straightened_end_meets_the_next_piece_with_no_corner() {
+        let next = Seg2::Cubic {
+            p0: pt(0.1, 0.01),
+            p1: pt(0.3, 0.05),
+            p2: pt(0.7, 0.45),
+            p3: pt(1.0, 1.0),
+        };
+        let first = Seg2::Cubic {
+            p0: pt(0.0, 0.0),
+            p1: pt(-0.1, -0.16),
+            p2: pt(-0.1, -0.03),
+            p3: pt(0.1, 0.01),
+        };
+        let mut chain = [first, next];
+        unhook_ends(&mut chain);
+        let [(x0, _), (x1, _), (x2, _), (x3, _)] = controls(&chain[0]);
+        assert!(x0 < x1 && x1 < x2 && x2 < x3, "{:?}", chain[0]);
+        assert_eq!((x0, x3), (0.0, 0.1));
+        assert!(chain[0].end_tangent().dot(next.start_tangent()) > 1.0 - 1e-12);
+        assert_eq!(chain[1], next);
+        let kept = chain;
+        unhook_ends(&mut chain);
+        assert_eq!(chain, kept);
     }
 }

@@ -120,6 +120,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("drawing.gdt.frame.inspect", "one drawing record"),
     ("drawing.inspect", "the drawing's records"),
     ("drawing.list", "lists the drawings"),
+    ("drawing.manual_weld.inspect", "one drawing record"),
     ("drawing.note.inspect", "one drawing record"),
     ("drawing.pattern.inspect", "one drawing record"),
     ("drawing.sketch.inspect", "one drawing record"),

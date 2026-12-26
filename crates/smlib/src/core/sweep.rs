@@ -1147,6 +1147,33 @@ pub(crate) fn project_curves(
     Ok(from_ops(made))
 }
 
+/// `smlib_project_curves_with_turns`: [`project_curves`], each curve with the parameters where it
+/// turns back at the outline of the face's surface seen along `direction`
+/// ([`solidcore_ops::sweep::project_curves_with_turns`]).
+pub(crate) fn project_curves_with_turns(
+    body: &Body,
+    face_point: [f64; 3],
+    pick_tolerance: f64,
+    curves: &[Profile],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(Profile, [f64; 2], Vec<f64>)>> {
+    if !face_point.iter().chain(&direction).all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
+        return Err(Error::Argument);
+    }
+    if !longer_than_1e_12(direction) || curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_project_curves_with_turns";
+    let given = ops_curves(curves);
+    let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
+    let made = super::call::ops_as(CALL, &[("brep", body)], sweep_error, || {
+        solidcore_ops::sweep::project_curves_with_turns(body, &order, face, &given, direction, tolerance)
+    })?;
+    let (curves, turns): (Vec<_>, Vec<_>) = made.into_iter().map(|(c, interval, turns)| ((c, interval), turns)).unzip();
+    Ok(from_ops(curves).into_iter().zip(turns).map(|((c, interval), turns)| (c, interval, turns)).collect())
+}
+
 /// `smlib_project_curves_past_face`: [`project_curves`] with each piece on the face continued
 /// past the face's edges on its surface extended ([`solidcore_ops::sweep::project_curves_past_face`]):
 /// per piece, the face's curves, the continuation (`None` where there is none) and whether it was
