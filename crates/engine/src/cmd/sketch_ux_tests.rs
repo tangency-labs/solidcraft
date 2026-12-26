@@ -2705,6 +2705,51 @@ fn finishing_a_sketch_reports_only_features_that_worked_when_it_was_opened() {
     }
 }
 
+/// Finish names the joined wall a sketch edit left floating (#36378), or on its plate again, since
+/// the sketch was opened: also when each sketch command rebuilds the wall, when the sketch was
+/// opened again on a worker, and only for a sketch that was there before.
+#[test]
+fn finishing_a_sketch_lists_the_warning_of_a_wall_it_leaves_floating() {
+    for (in_place, on_a_worker) in [(false, false), (true, false), (false, true)] {
+        let mut s = Session::default();
+        let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Plate"}));
+        // On the plate at x = 30 to 34.
+        let wall = json!({"name": "Wall", "corner": [30, 5, 10], "length": 4, "width": 10, "height": 10, "operation": "join", "targets": "Plate"});
+        let wall = run(&mut s, "solid.box", wall)["feature"].as_u64().unwrap();
+        let edit = if in_place { json!({"sketch": id, "restore_marker": false}) } else { json!({"sketch": id}) };
+        for (length, floats) in [(20, true), (40, false), (20, true)] {
+            run(&mut s, "sketch.edit", edit.clone());
+            let lines: Vec<String> = s.doc.sketch(id).unwrap().curves.iter().map(|curve| curve.id.clone()).collect();
+            run(&mut s, "sketch.delete", json!({"entities": lines}));
+            if on_a_worker {
+                let mut worker = s.scratch();
+                run(&mut worker, "sketch.edit", json!({"sketch": id}));
+                s.accept_computed(worker).unwrap();
+            }
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [length, 20]}));
+            let finish = run(&mut s, "sketch.finish", json!({}));
+            let result = s.model.result(wall).unwrap();
+            assert!(!result.skipped && result.error.is_none(), "{length}: {:?}", result.error);
+            assert_eq!(result.warning.as_ref().is_some_and(|w| w.contains("`Plate` is now in 2 separate pieces")), floats, "{:?}", result.warning);
+            assert_eq!(finish["warnings"], json!([{"feature": "Wall", "warning": result.warning}]), "{length}: {finish}");
+        }
+        // The same warning as when it was opened, and with the wall left after the marker.
+        for restore in [true, false] {
+            run(&mut s, "sketch.edit", json!({"sketch": id}));
+            let finish = run(&mut s, "sketch.finish", json!({"restore_marker": restore}));
+            assert_eq!(s.model.result(wall).unwrap().skipped, !restore);
+            assert!(finish.get("warnings").is_none(), "{finish}");
+        }
+        run(&mut s, "timeline.roll_to", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let created = run(&mut s, "sketch.finish", json!({}));
+        assert!(created.get("warnings").is_none(), "nothing uses the new sketch: {created}");
+    }
+}
+
 #[test]
 fn finishing_a_sketch_opened_on_a_worker_reports_failures_and_keeps_the_undo_boundary() {
     let (mut s, id) = sketch_below_a_solid();
