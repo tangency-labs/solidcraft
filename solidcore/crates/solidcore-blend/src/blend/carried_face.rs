@@ -1065,7 +1065,7 @@ fn one_circle(segs: &[Seg2], tol: f64) -> Option<Seg2> {
         turned += sweep;
     }
     let (center, radius, start) = whole?;
-    let turn = std::f64::consts::TAU;
+    let turn = TAU;
     // (a share of a turn: rounding, and the rim's own gaps, are far below it)
     ((turned.abs() - turn).abs() < 1e-3 * turn).then_some(Seg2::Arc {
         center,
@@ -1126,7 +1126,7 @@ fn round_bore(
             center: Point2::new(0.0, 0.0),
             radius,
             start: 0.0,
-            sweep: std::f64::consts::TAU,
+            sweep: TAU,
         };
         let bore = bore_along([origin, d, x, y], up, vec![circle], radius / steep)?;
         return Ok(Some((d, bore)));
