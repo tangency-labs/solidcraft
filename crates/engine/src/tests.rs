@@ -2788,6 +2788,7 @@ mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
+mod split_part_passed_by_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod steps_fixed_since_saved;
@@ -8404,6 +8405,56 @@ fn volumes_of(s: &Session, prefix: &str) -> Vec<f64> {
         st.bodies.iter().filter(|b| b.name.starts_with(prefix)).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
     v.sort_by(f64::total_cmp);
     v
+}
+
+/// A part of the body the curves pass by comes out once, not once for each side of the cut. The body
+/// is two blocks of 20 × 10 × 10 that do not touch.
+#[test]
+fn split_body_by_a_curve_beside_a_part_of_the_body_keeps_that_part_once() {
+    let ring = std::f64::consts::PI * 4.0 * 10.0;
+    for (curves, extend, want) in [
+        (vec!["ring"], true, vec![ring, 2000.0 - ring, 2000.0]),
+        (vec!["a", "b"], true, vec![500.0, 1500.0, 2000.0]),
+        (vec!["short"], false, vec![1000.0, 1000.0, 2000.0]),
+        // Across both parts, each is cut.
+        (vec!["c", "d"], true, vec![1000.0; 4]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Two"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 20, 0], "operation": "join", "targets": ["Two"]}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [15, 5], "radius": 2, "id": "ring"}));
+        for (id, a, b) in
+            [("a", [10, -5], [10, 5]), ("b", [10, 5], [30, 5]), ("short", [10, -5], [10, 15]), ("c", [10, -5], [10, 35]), ("d", [10, 35], [30, 35])]
+        {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_body", json!({"body": "Two", "sketch": sk, "curves": curves, "extend": extend}));
+        let got = volumes_of(&s, "Two");
+        assert!(got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| rel(*a, *b) < 1e-9), "{curves:?}: {got:?} against {want:?}");
+    }
+    // By a face of another body, a point on the part passed by naming the piece that keeps the name.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 20, 0], "body_name": "Two"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "join", "targets": ["Two"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 30, "base": [15, 5, -10], "body_name": "Pin"}));
+    run(&mut s, "solid.split_body", json!({"body": "Two", "tool": {"body": "Pin", "point": [17, 5, 15]}, "keep_name_at": [10, 25, 5]}));
+    let got = volumes_of(&s, "Two");
+    assert!(got.len() == 3 && got.iter().zip([ring, 2000.0 - ring, 2000.0]).all(|(a, b)| rel(*a, b) < 1e-9), "by a face: {got:?}");
+    let kept = solidcraft_kernel::measure(&s.world_state().unwrap().body("Two").unwrap().body).unwrap().volume;
+    assert!(rel(kept, 2000.0) < 1e-9, "{kept}");
+    // Both pieces of a rod cut to its middle have faces of the same three, and both stay.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Rod"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    for (id, a, b) in [("a", [0, -10], [0, 0]), ("b", [0, 0], [10, 0])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_body", json!({"body": "Rod", "sketch": sk, "curves": ["a", "b"]}));
+    let (got, quarter) = (volumes_of(&s, "Rod"), std::f64::consts::PI * 62.5);
+    assert!(got.len() == 2 && got.iter().zip([quarter, 3.0 * quarter]).all(|(a, b)| rel(*a, b) < 1e-9), "a rod: {got:?}");
 }
 
 /// Split Body by sketch curves that are not one straight line (#1552, #7492): the curve, or the

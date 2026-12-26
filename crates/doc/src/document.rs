@@ -2538,6 +2538,10 @@ pub enum FeatureKind {
         /// Designs saved before cut with a face per span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// A solid of the body that the tool passes by comes out once. Missing in older designs,
+        /// which have it once for each side of the cut, so what is built on either copy finds it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passed_by_once: bool,
     },
     /// A construction axis (CONSTRUCT axes).
     ConstructionAxis {

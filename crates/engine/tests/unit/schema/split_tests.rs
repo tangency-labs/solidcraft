@@ -547,6 +547,24 @@ fn split_body_cuts_with_several_whole_surface_bodies() {
     }
 }
 
+/// #40668: a part of the body that a whole surface body passes by comes out once. A split saved
+/// without `passed_by_once` keeps both copies, for what is built on them.
+#[test]
+fn split_body_by_several_surface_bodies_gives_a_part_passed_by_once() {
+    let mut s = flat_sheets();
+    s.execute("solid.box", &json!({"corner": [0, 30, 5], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Cube"]}))
+        .unwrap();
+    let p = json!({"body": "Cube", "tool": {"body": "AtX3", "point": [3, 2, 10]}, "tool_sheet": "body", "tool_bodies": ["AtX8"]});
+    s.execute("solid.split_body", &p).unwrap();
+    let near = |v: &[f64], want: &[f64]| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    assert!(near(&cube_parts(&s), &[200.0, 300.0, 500.0, 1000.0]), "{:?}", cube_parts(&s));
+    let mut older: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let split = older["features"].as_array_mut().unwrap().last_mut().unwrap();
+    assert_eq!(split.as_object_mut().unwrap().remove("passed_by_once"), Some(json!(true)));
+    let older = crate::session_new(solidcraft_doc::Document::from_json(&older.to_string()).unwrap());
+    assert!(near(&cube_parts(&older), &[200.0, 300.0, 500.0, 1000.0, 1000.0]), "{:?}", cube_parts(&older));
+}
+
 /// #13303: what Split Body with several surface bodies refuses, each leaving the design as it
 /// was: other bodies without `tool_sheet` "body" or with a plane, a body the design lacks, a solid that misses the body, the tool's
 /// body again, one body twice, and a body that cuts no piece.
