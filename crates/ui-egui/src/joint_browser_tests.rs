@@ -1000,6 +1000,85 @@ mod delete {
         assert_eq!(features(&h), before);
     }
 
+    /// #38098: Shift-click picks the joints from the one clicked last to this one, either way
+    /// round, as it does for features; Ctrl+Shift adds them. The range starts from a joint in a
+    /// placement's folder too, where a joint listed twice is picked once, and Delete takes it all.
+    #[test]
+    fn shift_click_picks_a_range_of_joints() {
+        let mut h = assembly();
+        for (name, x) in [("D", 90), ("E", 120)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let b = json!({"occurrence": format!("{name}:1"), "face": [x + 10, 10, 0]});
+            let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+            h.app.run("joint.create", json!({"type": "rigid", "name": format!("Fix {name}"), "a": a, "b": b})).unwrap();
+        }
+        h.frames(3);
+        let [hinge, glue, d, e] = ["Hinge", "Glue", "Fix D", "Fix E"].map(|n| joint(&h, n));
+        let shift = |h: &mut Harness, row: &str, ctrl: bool| {
+            h.step(&json!({"click": {"handle": row}, "shift": true, "ctrl": ctrl})).unwrap();
+            h.frames(3);
+        };
+
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d], "from the first to the third");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "the range starts from the same joint again");
+        click(&mut h, "row:Fix E");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [d, e], "upwards, and only the new range");
+        h.step(&json!({"click": {"handle": "row:Hinge"}, "ctrl": true})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Glue", true);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "Ctrl+Shift adds the range from the joint Ctrl picked");
+
+        // Shift with an arrow key takes the joints on the way, as on any row.
+        click(&mut h, "row:Glue");
+        h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [glue, d]);
+
+        // The range replaces a selection made since the first click, and hides and deletes as one.
+        click(&mut h, "row:Hinge");
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Fix D", false);
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d]);
+        h.step(&json!({"key": "V"})).unwrap();
+        h.frames(3);
+        assert_eq!([hinge, glue, d, e].map(|j| h.app.session.joint_visible(j)), [false, false, false, true]);
+
+        // From the design's folder down into A's own, which lists all four again: each once.
+        let a = h.app.session.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
+        h.app.tree.expanded.insert(format!("o:{a}"));
+        h.app.tree.expanded.insert(format!("o:{a}/joints"));
+        h.frames(3);
+        let rows =
+            |name: &str| -> Vec<egui::Pos2> { crate::browser::drawn_rows().into_iter().filter(|r| r.0 == name).map(|r| r.1.center()).collect() };
+        // The range starts and ends at Fix D: its two rows are both in it.
+        let (from, to) = (rows("Fix D"), rows("Fix D"));
+        assert_eq!((from.len(), to.len()), (2, 2), "each joint has a row in both folders");
+        h.step(&json!({"click": [from[0].x, from[0].y]})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": [to[1].x, to[1].y], "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "across the two folders");
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "a range inside a placement's folder");
+
+        let before = features(&h);
+        h.step(&json!({"key": "Delete"})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect::<Vec<_>>(), [d, e]);
+        assert_eq!(features(&h), before);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 4, "one undo step brings them back");
+    }
+
     #[test]
     fn picking_a_feature_after_a_joint_replaces_the_joint_selection() {
         for left in [false, true] {

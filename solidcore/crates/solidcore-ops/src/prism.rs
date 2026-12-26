@@ -576,6 +576,7 @@ fn sheet_of_working(
     tol: f64,
     origins: Option<&[sheet::RegionWithData<usize>]>,
     history: &mut BoundaryHistory,
+    span: &mut sheet::AreaSpan,
 ) -> solidcore::Result<std::result::Result<WorkingSheet, Error>> {
     let tracked = origins.is_some();
     let mut all_loops = Vec::with_capacity(regions.len());
@@ -597,7 +598,12 @@ fn sheet_of_working(
                 .map(|h| h.segs.iter().map(|_| None).collect())
                 .collect(),
         };
-        all_loops.push(sheet::region_loops_with_data(region, &outer, &holes, tol)?);
+        let mut loops = sheet::region_loops_with_data(region, &outer, &holes, tol)?;
+        for lp in loops.material.iter_mut().chain(&mut loops.holes) {
+            sheet::close_short_steps(lp, Tolerances::default().zone_tol_3d);
+        }
+        span.add(&loops)?;
+        all_loops.push(loops);
     }
     let mut sheets = Vec::new();
     let rest: Vec<usize> = match apart_regions_working(k, &all_loops, tracked, history) {
@@ -646,7 +652,9 @@ fn sheet_of(
     regions: &[kp::Region2],
     tol: f64,
 ) -> solidcore::Result<std::result::Result<Brep, Error>> {
-    Ok(sheet_of_working(k, regions, tol, None, &mut BoundaryHistory::untracked())?.map(|s| s.body))
+    let mut history = BoundaryHistory::untracked();
+    let mut span = sheet::AreaSpan::default();
+    Ok(sheet_of_working(k, regions, tol, None, &mut history, &mut span)?.map(|s| s.body))
 }
 
 /// The profile check's refusal as the call's, at the zone tolerance of the session's kernel,
@@ -667,8 +675,8 @@ fn checked<'a>(
 ///
 /// # Errors
 /// [`Error::Argument`] for a tolerance out of range; [`Error::Profile`] for a profile the kernel
-/// refuses; [`Error::Unsupported`] for a sheet the kernel cannot read back exactly; the kernel's
-/// error.
+/// refuses; [`Error::Unsupported`] for a sheet the kernel cannot read back exactly, or a result
+/// whose area no boolean of these regions can have; the kernel's error.
 pub fn planar_regions_boolean(
     a: &[Region2],
     b: &[Region2],
@@ -802,15 +810,20 @@ fn planar_regions_boolean_impl(
         BoundaryHistory::untracked()
     };
     let out = run("planar_regions_boolean", |k| {
-        let sa = match sheet_of_working(k, &ka, tolerance, oa.as_deref(), &mut history)? {
+        let (mut la, mut lb) = (sheet::AreaSpan::default(), sheet::AreaSpan::default());
+        let lost = Error::Unsupported("a planar boolean that lost a face or kept one whole");
+        let sa = match sheet_of_working(k, &ka, tolerance, oa.as_deref(), &mut history, &mut la)? {
             Ok(s) => s,
             Err(e) => return Ok(Out(Err(e))),
         };
-        let sb = match sheet_of_working(k, &kb, tolerance, ob.as_deref(), &mut history)? {
+        let sb = match sheet_of_working(k, &kb, tolerance, ob.as_deref(), &mut history, &mut lb)? {
             Ok(s) => s,
             Err(e) => return Ok(Out(Err(e))),
         };
         let Some(r) = combine_working(k, sa, sb, op, &mut history)? else {
+            if !sheet::AreaSpan::allows(&la, &lb, op2(op), 0.0) {
+                return Ok(Out(Err(lost)));
+            }
             return Ok(Out(Ok((Vec::new(), None))));
         };
         // Carry only actual edge IDs through loop splits and ordering. Expand
@@ -822,6 +835,14 @@ fn planar_regions_boolean_impl(
             tolerance,
             |edge, whole| (edge, whole),
         )?;
+        let area = read
+            .regions
+            .iter()
+            .map(|r| Ok(r.region.signed_area()?.value))
+            .sum::<solidcore::Result<f64>>()?;
+        if !sheet::AreaSpan::allows(&la, &lb, op2(op), area) {
+            return Ok(Out(Err(lost)));
+        }
         Ok(Out(Ok((read.regions, r.sources))))
     })?;
     let (regions, sources) = out.0?;
