@@ -99,7 +99,7 @@ pub fn pattern_guide_within(
             }
             let (origin, axis) = pattern_axis(doc, &vals, st, component, pattern)?;
             let turn = |axis| PatternGuide::Turn(PatternTurn { origin, axis, count, alignment: *alignment, reversed: *reversed });
-            Ok(axis.normalized().map(turn))
+            Ok(cad_geom::vector::unit(axis.into()).map(|axis| turn(axis.into())))
         }
         PatternKind::Path { count, extent, even_spacing, straight_spacing, .. } => {
             let count = pattern_count(&vals, count)?;
