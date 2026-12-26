@@ -85,6 +85,58 @@ on one page never differ only by case; give them different words.
 Customise, Organisation, Licence, colours, …); every other message falls back to English. When an
 English message with a US spelling is added, add its UK spelling there too.
 
+## Signs
+
+Text that a person reads shows the sign itself, not what is typed for it. This holds for new text
+in every language. It also holds for text written in the Rust code, such as readouts and messages
+from the engine, which no check looks at.
+
+| Sign | Code point | Instead of | Example |
+|---|---|---|---|
+| `−` | U+2212 | a hyphen as a minus | from −256 to 256, −X |
+| `×` | U+00D7 | `x` or `*` | 40 × 20 mm |
+| `±` | U+00B1 | `+/-` | ±0.1 mm |
+| `°` | U+00B0 | `deg` | 45° |
+| `⌀` | U+2300 | the letter `Ø` (U+00D8) or the empty set `∅` (U+2205) | ⌀12 mm |
+| `…` | U+2026 | three full stops (`...`) | Reading the file… |
+| `·` | U+00B7 | a space, a hyphen or `*` between units | N·m |
+| `≤` `≥` `≠` | U+2264, U+2265, U+2260 | `<=`, `>=`, `!=` | ≤ 1000 g/cm³ |
+| `²` `³` | U+00B2, U+00B3 | `mm2`, `cm3`, `mm^2` | mm², g/cm³ |
+| powers of ten | superscript digits, with `⁻` (U+207B) | `1.17e-5` | 1.17 × 10⁻⁵ |
+
+This section is about the words and signs you write. It does not say how the app formats a negative
+number, a formula or the text of a drawing.
+
+Some text keeps the typed form, because a program reads it or because it is a name:
+
+- stored designs, the JSON of the CLI, MCP and the control channel, STEP, IGES, SVG paths, G-code,
+  CSV and scripts;
+- names of faces, file names and code in backticks;
+- threads (`M5x0.5`, `1/4-20`), profiles (`SHS 100x100x5`) and standards (`ISO 7380-1`);
+- a hyphen that is not a minus: in a word, in a range (`0-255`), in section letters (`B-B`) and
+  between the length and pitch of a weld (`50-100`).
+
+Message IDs and catalog keys never change because of a sign. The ID `Counterbore Ø` keeps its
+letter, and its English text shows `⌀`. The English-label adapter finds the translations of some
+labels in the code by their English text. Change such a label in the code and in the English catalog
+together, or the app no longer finds its translations. `KEPT_STAND_INS` in `xtask/src/lists.rs` names
+the labels that still have a stand-in. Remove the entry when you change the label.
+
+What people type stays free. An expression (`crates/doc/src/expr.rs`) reads the typed form and the
+sign alike: `-` and `−`, `*` and `×` or `·`, `/` and `÷`, `deg` and `°`, `mm^2` and `mm²`. In an
+expression `x` and `mm2` are names, not a sign and a unit. An expression has no comparison signs,
+neither `<=` nor `≤`: `le(a, b)` compares.
+
+`cargo xtask lists` checks the catalogs and the pending files. It refuses `...`, `+/-`, `mm2`, `mm3`,
+`cm2`, `cm3`, a hyphen as a minus before a digit (`-5 mm`) and a hyphen in an exponent (`1e-6`).
+Text in backticks passes. The check does not find `x` for `×`, `deg`, `Ø`, `<=` or an axis name
+such as `-X`, and it does not read text in the code. Look for those yourself.
+
+Every character of an English message must be in a font that is always loaded. Otherwise some
+computers show an empty box. The test `the_bundled_faces_have_every_character_of_the_english_catalog`
+in `crates/ui-egui/src/fonts.rs` checks this. The signs in the table are all in those fonts. `ⓘ` is
+not: use the UI kit's info icon (`help_icon`).
+
 ## Coverage
 
 A message a locale never received falls back to English silently, so a gap shows up only as a row
