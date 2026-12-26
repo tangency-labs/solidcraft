@@ -1230,6 +1230,8 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+mod threaded_rod_shell_saved;
+
 #[test]
 fn round_as_tall_as_a_disc_uses_up_its_wall() {
     // #190: a disc 13 in radius and 2 high, its top edge rounded by 2.
@@ -2746,6 +2748,7 @@ mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
+mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_open_rim_saved;
@@ -2761,6 +2764,7 @@ mod cone_past_apex_import_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
+mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod curvature_mitre_saved;
 mod curvature_radius;
@@ -2887,8 +2891,11 @@ mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_post_with_a_side_boss;
+mod shell_round_past_corner_saved;
 mod shell_thin_rounds_saved;
+mod shell_uncut_saved;
 mod shelled_ball_saved;
+mod shelled_disc_two_pockets_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
@@ -5298,6 +5305,8 @@ fn a_hole_position_of_expressions_follows_the_parameters() {
     assert!(s.execute("solid.hole", &json!({"position": ["40", "nope/2", "t"], "diameter": 3})).is_err());
 }
 
+mod notched_cone_raised_saved;
+
 /// #9088: an unreadable hole direction must not silently drill along the face normal.
 #[test]
 fn hole_direction_rejects_malformed_vectors_without_changing_the_design() {
@@ -5656,7 +5665,7 @@ fn measure_items_reports_row_spacing_of_holes() {
     // Three items that are not all round are still refused, and so are holes across each other.
     let flat = json!({"type": "face", "body": "Panel", "point": [300.0, 20.0, 5.0]});
     let e = s.execute("inspect.measure", &json!({"items": [hole(22.5), flat, hole(111.25)]})).unwrap_err().to_string();
-    assert!(e.contains("measure one or two items, or three or more round edges or holes"), "{e}");
+    assert!(e.contains("measure one or two items, three or more round edges or holes"), "{e}");
     let too_many: Vec<Value> = (0..65).map(|_| hole(22.5)).collect();
     let e = s.execute("inspect.measure", &json!({"items": too_many})).unwrap_err().to_string();
     assert!(e.contains("measure at most 64 items"), "{e}");
@@ -5706,7 +5715,69 @@ fn measure_items_reports_a_bolt_circle() {
     // Bodies and vertices are never round: three of them are refused as a third item always was.
     let corner = json!({"type": "vertex", "body": "Flange", "point": [40, 0, 0]});
     let e = s.execute("inspect.measure", &json!({"items": [hole(0), hole(1), corner]})).unwrap_err().to_string();
-    assert!(e.contains("measure one or two items, or three or more round edges or holes"), "{e}");
+    assert!(e.contains("measure one or two items, three or more round edges or holes"), "{e}");
+}
+
+/// Edges that make one closed flat loop give the area inside it and its perimeter in any pick
+/// order (#37717), with or without a face across it, straight, round and free-form. Edges that
+/// don't close or aren't flat are refused with the reason.
+#[test]
+fn measure_items_gives_the_area_inside_a_loop_of_edges() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 24, "height": 5, "corner": [-20, -12, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 5, "corner": [-5, -3, 0], "operation": "cut"}));
+    let edge = |p: [f64; 3]| json!({"type": "edge", "body": "Plate", "point": p});
+    let enclosed = |s: &mut Session, items: Vec<Value>| {
+        let r = run(s, "inspect.measure", json!({ "items": items }));
+        assert!(r.get("spacing").is_none(), "{r}");
+        (r["enclosed"]["area_mm2"].as_f64().unwrap(), r["enclosed"]["perimeter_mm"].as_f64().unwrap())
+    };
+    let near = |got: (f64, f64), want: (f64, f64)| {
+        assert!((got.0 - want.0).abs() < 1e-6 * want.0 && (got.1 - want.1).abs() < 1e-6 * want.1, "{got:?} vs {want:?}");
+    };
+    let [a, b, c, d] = [[-5.0, 0.0, 5.0], [0.0, 3.0, 5.0], [5.0, 0.0, 5.0], [0.0, -3.0, 5.0]].map(edge);
+    near(enclosed(&mut s, vec![a.clone(), b.clone(), c.clone(), d.clone()]), (60.0, 32.0));
+    near(enclosed(&mut s, vec![c.clone(), a.clone(), d.clone(), b.clone(), a.clone()]), (60.0, 32.0));
+    let refused = |s: &mut Session, items: Vec<Value>| s.execute("inspect.measure", &json!({ "items": items })).unwrap_err().to_string();
+    // Not closed, one edge too many, and closed but round two sides of the plate.
+    let up = edge([-5.0, -3.0, 2.5]);
+    for items in [vec![a.clone(), b.clone(), c.clone()], vec![a, b.clone(), c.clone(), d.clone(), up.clone()]] {
+        assert!(refused(&mut s, items).contains("one closed loop"));
+    }
+    let bent = [[0.0, 3.0, 5.0], [5.0, 0.0, 5.0], [5.0, -3.0, 2.5], [0.0, -3.0, 0.0], [-5.0, 0.0, 0.0], [-5.0, 3.0, 2.5]].map(edge);
+    let error = refused(&mut s, bent.to_vec());
+    assert!(error.contains("isn't flat"), "{error}");
+    // Two edges that don't close measure as they always did.
+    let r = run(&mut s, "inspect.measure", json!({"items": [b, d]}));
+    assert!((r["distance_mm"].as_f64().unwrap() - 6.0).abs() < 1e-9 && r.get("enclosed").is_none(), "{r}");
+
+    // Lines and arcs, and a half circle closed by one line.
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 24, "height": 5, "corner": [-20, -12, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-15, 0], [-5, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-10, 0], "start": [-5, 0], "end": [-15, 0]}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0": [5, 0], "p1": [11, 0], "width": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut"}));
+    let pi = std::f64::consts::PI;
+    near(enclosed(&mut s, vec![edge([-10.0, 0.0, 5.0]), edge([-10.0, 5.0, 5.0])]), (12.5 * pi, 10.0 + 5.0 * pi));
+    let slot = [[3.0, 0.0, 5.0], [8.0, 2.0, 5.0], [13.0, 0.0, 5.0], [8.0, -2.0, 5.0]].map(edge);
+    near(enclosed(&mut s, slot.to_vec()), (24.0 + 4.0 * pi, 12.0 + 4.0 * pi));
+
+    // Three arcs that close a loop are round items beside one another too: the area comes with their spacing.
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let on = |degrees: f64, r: f64| [r * degrees.to_radians().det_cos(), r * degrees.to_radians().det_sin()];
+    for start in [0.0, 120.0, 240.0] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": on(start, 10.0), "through": on(start + 60.0, 14.0), "end": on(start + 120.0, 10.0)}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut"}));
+    let arcs = [60.0, 180.0, 300.0].map(|a| on(a, 14.0)).map(|[x, y]| edge([x, y, 5.0]));
+    let r = run(&mut s, "inspect.measure", json!({"items": arcs}));
+    assert!(r["enclosed"]["area_mm2"].as_f64().unwrap() > 100.0 * pi && r["spacing"].is_object(), "{r}");
 }
 
 /// The closest distance between a face and an edge, line or face that ends (#16270, #16271): a
@@ -12934,6 +13005,65 @@ fn hole_reference_box() -> Session {
     run(&mut s, "parameters.add", json!({"name": "D", "expression": "12 mm"}));
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "20 mm - D", "name": "Floor"}));
     s
+}
+
+/// A Hole's, Cylinder's or Cone's reference edges sent again with `timeline.edit` after the part
+/// changed size are the edges it is on, as `timeline.inspect` gives them back. On a 100 x 80 x 20
+/// box the feature is placed from the back edge (picked at (50, 80, 20)) and the right edge (at
+/// (100, 40, 20)). With the box then 70 x 130, the first point lies nearer the right edge than the
+/// back one: the edit was refused ("the reference edges are parallel"), and with one reference the
+/// feature moved to the right edge without a word.
+#[test]
+fn reference_edges_sent_again_keep_the_edges_they_were_on() {
+    let back = json!({"edge": [50, 80, 20], "distance": 10});
+    let right = json!({"edge": [100, 40, 20], "distance": 15});
+    let cases = [
+        ("solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5})),
+        ("solid.cylinder", json!({"base": [60, 70, 20], "radius": 4, "height": 5, "operation": "join"})),
+        ("solid.cone", json!({"base": [60, 70, 20], "radius": 4, "top_radius": 2, "height": 5, "operation": "join"})),
+    ];
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let c = &m["bodies"][0]["center_of_mass"];
+        [m["bodies"][0]["volume_mm3"].as_f64().unwrap(), c[0].as_f64().unwrap(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap()]
+    };
+    for (cmd, params) in cases {
+        for references in [vec![back.clone(), right.clone()], vec![back.clone()]] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+            run(&mut s, "parameters.add", json!({"name": "D", "expression": "80"}));
+            run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20}));
+            let mut params = params.clone();
+            params["references"] = json!(references);
+            let id = run(&mut s, cmd, params)["feature"].as_u64().unwrap();
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": "70"}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": "130"}));
+            let names = |s: &Session| s.doc.feature(id).map(|f| (f.edge_names.clone(), f.param_names.clone())).unwrap();
+            let (before, was) = (names(&s), measured(&mut s));
+            let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["references"].clone();
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": sent}}));
+            assert_eq!(names(&s), before, "{cmd} {}", references.len());
+            let now = measured(&mut s);
+            assert!(was.iter().zip(now).all(|(a, b)| (a - b).abs() < 1e-6), "{cmd} {}: {was:?} {now:?}", references.len());
+        }
+    }
+    // Two saved points closer together than that, at a corner: each keeps its own edge.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20}));
+    let corner = json!([{"edge": [99.9999999996, 80, 20], "distance": 10}, {"edge": [100, 79.9999999996, 20], "distance": 15}]);
+    let id =
+        run(&mut s, "solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5, "references": corner}))["feature"].as_u64().unwrap();
+    let names = s.doc.feature(id).map(|f| f.edge_names.clone());
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": corner}}));
+    assert_eq!(s.doc.feature(id).map(|f| f.edge_names.clone()), names);
+    // A point the edit moved is its own pick: the left edge, 10 in from it.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20}));
+    let id =
+        run(&mut s, "solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5, "references": [back]}))["feature"].as_u64().unwrap();
+    let names = s.doc.feature(id).map(|f| f.edge_names.clone());
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": [{"edge": [0, 40, 20], "distance": 10}]}}));
+    assert_ne!(s.doc.feature(id).map(|f| f.edge_names.clone()), names);
 }
 
 /// Hole To Object on a construction plane keeps the plane, so the hole follows it when a
