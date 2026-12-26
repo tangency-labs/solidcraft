@@ -2391,8 +2391,8 @@ fn a_reference_edge_beside_an_axis_is_the_closer_bodys() {
 /// those the features make at each rebuild. A narrow plate A and a wide one B lie over each other
 /// with one top. A hole and a cylinder 28 mm along x, placed by an offset from the origin or by a
 /// distance from the Y axis, are off A's top and on B's; with `target_features` naming the feature
-/// of B they are cut there and A stays whole, after an edit of the distance, after B grows and
-/// after saving and opening. Measured on every body they are refused, as off A's face.
+/// of B they are cut there and A stays whole, after the distance and the depth change, after B
+/// grows and after saving and opening. Measured on every body they are refused, as off A's face.
 #[test]
 fn references_are_measured_on_the_bodies_the_target_features_make() {
     let whole = |s: &Session, body: &str, want: f64| {
@@ -2408,15 +2408,14 @@ fn references_are_measured_on_the_bodies_the_target_features_make() {
     ];
     for (command, params) in features {
         for by_axis in [false, true] {
-            let references = |x: f64| {
-                if by_axis {
-                    json!([{"axis": "y", "distance": x}, {"axis": "x", "distance": 0}])
-                } else {
-                    json!([{"origin": true, "offset": [x, 0]}])
-                }
+            let references = if by_axis {
+                json!([{"axis": "y", "distance": "at"}, {"axis": "x", "distance": 0}])
+            } else {
+                json!([{"origin": true, "offset": ["at", 0]}])
             };
             let mut s = Session::default();
             run(&mut s, "parameters.add", json!({"name": "wide", "expression": "80 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "at", "expression": "28 mm"}));
             run(
                 &mut s,
                 "solid.box",
@@ -2427,8 +2426,8 @@ fn references_are_measured_on_the_bodies_the_target_features_make() {
                 "solid.box",
                 json!({"length": "wide", "width": 40, "height": 10, "corner": [-20, -20, 0], "operation": "new", "body_name": "B", "name": "WB"}),
             );
-            run(&mut s, command, params(references(28.0)));
-            let check = |s: &Session, x: f64, wide: f64, when: &str| {
+            run(&mut s, command, params(references));
+            let check = |s: &Session, x: f64, wide: f64, deep: f64, when: &str| {
                 let f = s.doc.find_feature("F").unwrap();
                 assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{command} {when}: {:?}", s.model.result(f.id).map(|r| &r.error));
                 assert!(
@@ -2439,16 +2438,19 @@ fn references_are_measured_on_the_bodies_the_target_features_make() {
                 );
                 body_bored_at(s, "B", [x, 0.0, 9.0], 2.0);
                 whole(s, "A", 16000.0);
-                whole(s, "B", wide * 400.0 - 12.0 * PI);
+                whole(s, "B", wide * 400.0 - 4.0 * deep * PI);
             };
-            check(&s, 28.0, 80.0, "made");
-            run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"references": references(33.0)}}));
-            check(&s, 33.0, 80.0, "edited");
+            check(&s, 28.0, 80.0, 3.0, "made");
+            run(&mut s, "parameters.change", json!({"name": "at", "expression": "33 mm"}));
+            check(&s, 33.0, 80.0, 3.0, "moved");
+            let depth = if command == "solid.hole" { "depth" } else { "height" };
+            run(&mut s, "timeline.edit", json!({"feature": "F", "set": {depth: 4}}));
+            check(&s, 33.0, 80.0, 4.0, "edited");
             run(&mut s, "parameters.change", json!({"name": "wide", "expression": "90 mm"}));
-            check(&s, 33.0, 90.0, "rebuilt");
+            check(&s, 33.0, 90.0, 4.0, "rebuilt");
             let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
             opened.refresh();
-            check(&opened, 33.0, 90.0, "opened");
+            check(&opened, 33.0, 90.0, 4.0, "opened");
         }
     }
 }
