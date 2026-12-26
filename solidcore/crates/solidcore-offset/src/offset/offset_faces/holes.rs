@@ -470,7 +470,7 @@ impl OffsetFacesExecutive {
         self.move_faces(k, b, distance, tol)?;
         if !blends.is_empty() {
             self.reblend(k, b, &blends)?;
-            Self::restore(b, &blends)?;
+            Self::restore(k, b, &blends)?;
         }
         FollowedBlendMark::remove_from_topology(b)?;
 
