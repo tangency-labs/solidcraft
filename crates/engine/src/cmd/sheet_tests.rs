@@ -1,6 +1,6 @@
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2};
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -17293,6 +17293,52 @@ fn a_wall_too_little_taller_than_a_leaning_one_to_step_out_is_cut_back_to_its_ti
         assert_eq!(run(&mut s, "diagnostics.validation", json!({"prove": true}))["crossings"], json!([]), "{what}");
         let got = volume(&mut s);
         assert!((got - want).abs() < 1e-3, "{what}: {got} mm³, not {want}");
+    }
+}
+
+/// #19758: the taller wall's end over the step is a short edge, 21 − 15.8 − √2 = 3.786 here, and
+/// a hem on it with a longer leg still closes the corner with a hem on the wall's top: the 45°
+/// line between the two leaves the end hem through its far side, and the end hem is the triangle
+/// left by its bend. Before, that line found no edge to end on, the corner stayed open and the
+/// two hems lay in each other (refused, "sew: ambiguous edge contact").
+///
+/// By hand (1 mm sheet, gap 2, hems at gap 1 folded outwards, the end `w` = 5.2 − √2 long): each
+/// hem's bend adds π for each mm of its edge, w and 60. Each leg gives up the gap's half, 1 mm
+/// square to the line, so √2 along its bend: the end hem's is the triangle of side w − √2, and
+/// the top hem's, `leg` deep, is leg·(60 − √2) less the triangle leg²/2 the line takes.
+#[test]
+fn two_hems_close_the_corner_over_a_taller_walls_step() {
+    let w = 5.2 - SQRT_2;
+    for (end, top) in [(5.5, 3.9), (6.5, 5.9)] {
+        for end_first in [true, false] {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "sheet.manage_rules",
+                json!({"name": "T1", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": "0.5", "gap": "2 mm", "active": true}),
+            );
+            base(&mut s, 60.0, 50.0);
+            run(&mut s, "sheet.flange", json!({"edges": [[0, 25, 1]], "height": 15.8}));
+            run(&mut s, "sheet.flange", json!({"edges": [[30, 50, 1]], "height": 21}));
+            let before = volume(&mut s);
+            let mut hems = [
+                json!({"edges": [[0, 50, 19.107]], "length": end, "gap": 1, "flip": true}),
+                json!({"edges": [[30, 50, 21]], "length": top, "gap": 1, "flip": true}),
+            ];
+            if !end_first {
+                hems.reverse();
+            }
+            for hem in hems {
+                run(&mut s, "sheet.hem", hem);
+            }
+            let what = format!("end hem {end}, top hem {top}, end first {end_first}");
+            assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{what}: {:?}", s.model.results);
+            assert_eq!(run(&mut s, "diagnostics.validation", json!({"prove": true}))["crossings"], json!([]), "{what}");
+            let leg = top - 1.5;
+            let want = PI * (w + 60.0) + (w - SQRT_2) * (w - SQRT_2) / 2.0 + leg * (60.0 - SQRT_2) - leg * leg / 2.0;
+            let got = volume(&mut s) - before;
+            assert!(rel(got, want) < 1e-9, "{what}: the hems add {got} mm³, not {want}");
+        }
     }
 }
 

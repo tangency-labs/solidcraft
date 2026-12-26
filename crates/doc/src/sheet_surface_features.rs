@@ -1102,7 +1102,8 @@ impl SurfaceSheet {
             let Some(s) = cross_lines((on_f.origin, on_f.dir), (a, m)).map(|c| (c - on_f.origin).dot(on_f.dir)) else { continue };
             let Some(region) = self.sheet.panels.get(on_f.panel).map(|x| x.region.clone()) else { continue };
             let cant = "a flange runs into the panel beside its own, and its side can't be cut back";
-            let Some(MovedSide { region, origins, .. }) = to_line(&region, self.panel_origins(on_f.panel), &on_f, -1.0, end, s, m, 0.0)? else {
+            let Some(MovedSide { region, origins, .. }) = to_line(&region, self.panel_origins(on_f.panel), &on_f, -1.0, end, s, m, 0.0, false)?
+            else {
                 return err(cant);
             };
             // Between the anchor and the panel's start the metal is the bend's. Where the side
@@ -1935,7 +1936,7 @@ impl SurfaceSheet {
                 }
                 let Some(region) = self.sheet.panels.get(an.panel).map(|p| p.region.clone()) else { continue };
                 let Some(MovedSide { region, origins, .. }) =
-                    to_line(&region, self.panel_origins(an.panel), &an, -1.0, end, end, an.dir * slant - an.dir.perp(), 0.0)?
+                    to_line(&region, self.panel_origins(an.panel), &an, -1.0, end, end, an.dir * slant - an.dir.perp(), 0.0, false)?
                 else {
                     return err("the edges beside it close the flange before it reaches its height");
                 };
@@ -1988,7 +1989,15 @@ impl SurfaceSheet {
             move |joint: usize, at_end: bool| crate::sheet_surface_convert::butts(&junctions, joint, at_end) || kept.contains(&(joint, at_end));
         let sources = self.panel_origin_seeds();
         let rips = self.rip_origin_seeds();
-        let (open, sources) = close_corners_on(&mut self.sheet, &sources, &places, self.reliefs.gap, j, None, &butt)?;
+        // A panel no feature is recorded for yet is the one being added.
+        let legs: Vec<bool> = (self.sheet.joints.iter())
+            .map(|joint| {
+                let made = self.sheet.panels.get(joint.b.panel).and_then(|p| self.recipes.iter().find(|(key, _)| *key == p.name));
+                made.is_none_or(|(_, made)| matches!(made, crate::sheet_surface_convert::PanelMade::Bend { .. }))
+            })
+            .collect();
+        let leg = move |joint: usize| legs.get(joint).copied().unwrap_or(false);
+        let (open, sources) = close_corners_on(&mut self.sheet, &sources, &places, self.reliefs.gap, j, None, &butt, &leg)?;
         let mut sources = sources.into_iter();
         for i in 0..self.sheet.panels.len() {
             self.remember_panel_origins(i, sources.next().unwrap_or_default());
@@ -4550,7 +4559,9 @@ impl SurfaceSheet {
 /// on the joints as they were, not as earlier closings left them, so that which corner closes
 /// does not depend on the order the bends are met in.) No corner is made at a bend's end that
 /// `butt` says butts the next bend of a split edge (by the bend's joint, and whether the end is at
-/// its anchors' length or their origin; see [`crate::SurfaceSheet::junctions`]).
+/// its anchors' length or their origin; see [`crate::SurfaceSheet::junctions`]). `leg` says
+/// whether a bend's flange is only a leg a feature added on an edge, which a hem's may be cut down
+/// to the piece left at a corner; a piece of the sheet a fold turned over never is.
 ///
 /// Two flanges closed against each other across a bend (side flanges across a bend) that stand
 /// on its outside, so that they part as they rise, would each have to grow past its end to meet
@@ -4565,6 +4576,7 @@ pub(crate) fn close_corners_on(
     j: usize,
     open_in: Option<&[Joint]>,
     butt: &dyn Fn(usize, bool) -> bool,
+    leg: &dyn Fn(usize) -> bool,
 ) -> Result<(Vec<Vec3>, Vec<RegionOrigins>)> {
     let mut history_work = crate::sheet::FlatWork::new();
     let mut origins: Vec<_> = if history_work.charge_history(sheet.panels.len().checked_mul(std::mem::size_of::<RegionOrigins>())) {
@@ -4749,6 +4761,7 @@ pub(crate) fn close_corners_on(
                     s_f,
                     -on_f.dir.perp(),
                     t,
+                    false,
                 )?,
                 to_line(
                     &rw,
@@ -4759,6 +4772,7 @@ pub(crate) fn close_corners_on(
                     s_w,
                     on_w.dir.perp() * side_w,
                     t,
+                    false,
                 )?,
             ) else {
                 return err(OUTSIDE_BEND_UNCUT);
@@ -4801,7 +4815,15 @@ pub(crate) fn close_corners_on(
         // leans backward out of either panel: exact-anchor corners (e.g. a leaning converted wall)
         // still close as before, while unstretched inside-bend parent panels stay open.
         let band = if !across && side_q < 0.0 && open_in.is_none() && (parts(mf, &on_f, e1) || parts(mw, &on_w, e2)) { 0.0 } else { t };
-        let (Some(moved_f), Some(moved_w)) = (to_line(&rf, of, &on_f, -1.0, e1, s1, mf, band)?, to_line(&rw, ow, &on_w, side_w, e2, s2, mw, band)?)
+        // A hem's leg is cut down to the piece left by its bend only where nothing else is made
+        // on it: no hole, and no joint but its own bend.
+        let bare = |x: usize, own: usize| {
+            sheet.panels.get(x).is_some_and(|panel| panel.region.holes.is_empty())
+                && sheet.joints.iter().enumerate().all(|(i, q)| i == own || (q.a.panel != x && q.b.panel != x))
+        };
+        let (through_f, through_w) = (hems && leg(j) && bare(f, j), hems && leg(k) && w == b.panel && bare(w, k));
+        let (Some(moved_f), Some(moved_w)) =
+            (to_line(&rf, of, &on_f, -1.0, e1, s1, mf, band, through_f)?, to_line(&rw, ow, &on_w, side_w, e2, s2, mw, band, through_w)?)
         else {
             continue;
         };
@@ -5876,7 +5898,22 @@ struct MovedSide {
 /// stops, where the line meets that. The new region and how far the side runs along the line;
 /// `None` where the side is not a straight edge from the anchor, the edge past it neither a line
 /// nor an arc, or the line meets either of them nowhere ahead.
-fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end: f64, at: f64, m: Vec2, band: f64) -> Result<Option<MovedSide>> {
+///
+/// `through` (two hems closing a corner) lets the line pass the far end of the edge past the
+/// side, on a panel whose edge is shorter than it is deep: the line then ends on the straight
+/// edge after that one, the edge past the side goes, and the panel is the piece left on the
+/// anchor's side of the line. Without it such a line gives `None`.
+fn to_line(
+    region: &Region2,
+    origins: RegionOrigins,
+    an: &Anchor,
+    side: f64,
+    end: f64,
+    at: f64,
+    m: Vec2,
+    band: f64,
+    through: bool,
+) -> Result<Option<MovedSide>> {
     let (o, d, n) = (an.origin, an.dir, an.dir.perp() * side);
     let offset = |p: Vec2| (p - o).dot(n);
     let segs = &region.outer.segs;
@@ -5969,6 +6006,30 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
         }
         _ => (base, top, (top - from).dot(m), None),
     };
+    // A line that passes the far end of the edge past the side ends on the edge after that one.
+    let beyond = match past {
+        Seg2::Line { a, b } if through && exact && collapsed_past.is_none() && count >= 4 && rise > tol => {
+            let (near, far) = if side_first { (a, b) } else { (b, a) };
+            let next_at = if side_first { (past_at + 1) % count } else { (past_at + count - 1) % count };
+            match segs.get(next_at).copied() {
+                Some(Seg2::Line { a: na, b: nb })
+                    if next_at != anchor_at && near.dist(top) > near.dist(far) + tol && top.dist(far) < top.dist(near) =>
+                {
+                    // On that edge itself, ahead: an outline that turns back there is not cut.
+                    cad_geom::plate_layout::lines_meet(na, nb - na, from, m)
+                        .filter(|x| x.dist(na) > tol && x.dist(nb) > tol && x.dist(na) + x.dist(nb) <= na.dist(nb) + tol)
+                        .filter(|x| (from + m * from.dist(*x)).dist(*x) <= tol)
+                        .map(|x| (next_at, x))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let (top, rise) = beyond.map_or((top, rise), |(_, x)| (x, from.dist(x)));
+    let gone = collapsed_past.is_some() || beyond.is_some();
+    // The edge that ends on the line.
+    let cut_at = beyond.map_or(past_at, |(next_at, _)| next_at);
     if !(rise > tol) {
         return Ok(None);
     }
@@ -6007,10 +6068,10 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
     if let Some(slot) = out.get_mut(side_at) {
         *slot = if side_first { Seg2::Line { a: base, b: top } } else { Seg2::Line { a: top, b: base } };
     }
-    if let Some(slot) = out.get_mut(past_at)
+    if let Some(slot) = out.get_mut(cut_at)
         && collapsed_past.is_none()
     {
-        *slot = moved(past, side_first, top);
+        *slot = moved(*slot, side_first, top);
     }
     // Nothing may run backwards or cross: the anchor's edge and the edge past the side keep their
     // way, and the outline stays one simple loop.
@@ -6019,13 +6080,13 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
         (Some(Seg2::Arc { sweep, .. }), Some(Seg2::Arc { sweep: was, .. })) => sweep * was > 0.0,
         _ => true,
     };
-    if !kept(out.get(anchor_at), segs.get(anchor_at)) || (collapsed_past.is_none() && !kept(out.get(past_at), segs.get(past_at))) {
+    if !kept(out.get(anchor_at), segs.get(anchor_at)) || (collapsed_past.is_none() && !kept(out.get(cut_at), segs.get(cut_at))) {
         return Ok(None);
     }
     let mut origins = origins;
     let mut work = crate::sheet::FlatWork::new();
-    for i in [anchor_at, side_at, past_at] {
-        if collapsed_past.is_some() && i == past_at {
+    for i in [Some(anchor_at), Some(side_at), Some(past_at), beyond.map(|_| cut_at)].into_iter().flatten() {
+        if gone && i == past_at {
             continue;
         }
         if out.get(i) != segs.get(i)
@@ -6035,7 +6096,7 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
             *source = if i != side_at && charge_sources(&mut work, std::iter::once(&*source), 1, false) { split_sources(source) } else { None };
         }
     }
-    if collapsed_past.is_some() {
+    if gone {
         out.remove(past_at);
         if past_at < origins.outer.len() {
             origins.outer.remove(past_at);
@@ -6045,7 +6106,7 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
     if crossed(&outer) {
         return Ok(None);
     }
-    let own = collapsed_past.is_none().then_some(if side_first { [*side_a, *side_b] } else { [*side_b, *side_a] });
+    let own = (!gone).then_some(if side_first { [*side_a, *side_b] } else { [*side_b, *side_a] });
     Ok(Some(MovedSide { region: Region2 { outer, holes: region.holes.clone() }, origins, rise, base, base_ext, collapsed_past, own }))
 }
 
@@ -7149,7 +7210,7 @@ mod tests {
         let tag = |edge| Some(vec![crate::sheet_surface::ConvertedEdge { edge, faces: [0, edge + 1] }]);
         let origins = RegionOrigins { outer: (0..4).map(tag).collect(), holes: vec![vec![tag(4)]] };
         let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::new(1.0, 0.0) };
-        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 1.0, Vec2::new(0.0, 1.0), 0.0).unwrap().unwrap();
+        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 1.0, Vec2::new(0.0, 1.0), 0.0, false).unwrap().unwrap();
         let (cut, source) = (moved.region, moved.origins);
         // The x=0 side is replaced by x=1; only the shortened bottom/top and unchanged right retain their sources.
         assert_eq!(source.outer, vec![tag(0), tag(1), tag(2), None]);
@@ -7161,7 +7222,7 @@ mod tests {
         for source in &mut mixed.outer {
             source.as_mut().unwrap().push(crate::sheet_surface::ConvertedEdge { edge: 8, faces: [8, 9] });
         }
-        let source = to_line(&region, mixed.clone(), &anchor, 1.0, 0.0, 1.0, Vec2::new(0.0, 1.0), 0.0).unwrap().unwrap().origins;
+        let source = to_line(&region, mixed.clone(), &anchor, 1.0, 0.0, 1.0, Vec2::new(0.0, 1.0), 0.0, false).unwrap().unwrap().origins;
         assert_eq!(source.outer, vec![None, mixed.outer[1].clone(), None, None]);
         assert_eq!(source.holes, mixed.holes);
     }
@@ -7504,7 +7565,7 @@ mod tests {
         let tag = |edge| Some(vec![crate::sheet_surface::ConvertedEdge { edge, faces: [0, edge + 1] }]);
         let origins = RegionOrigins { outer: (0..4).map(tag).collect(), holes: Vec::new() };
         let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X };
-        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 0.0, Vec2::Y, 0.0).unwrap().unwrap();
+        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 0.0, Vec2::Y, 0.0, false).unwrap().unwrap();
         let (kept, source) = (moved.region, moved.origins);
         assert_eq!(kept, region);
         assert_eq!(source, origins);
@@ -8079,8 +8140,8 @@ mod tests {
         let origins = RegionOrigins { outer: (0..4).map(tag).collect(), holes: Vec::new() };
         let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X };
         let m = Vec2::new(0.5, 1.0);
-        assert!(to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 3.0, m, 0.0).unwrap().is_none());
-        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 3.0, m, 2.0).unwrap().unwrap();
+        assert!(to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 3.0, m, 0.0, false).unwrap().is_none());
+        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 3.0, m, 2.0, false).unwrap().unwrap();
         assert!((moved.base - Vec2::new(2.0, -2.0)).len() <= 1e-12);
         assert!((moved.rise - 10.0 * 1.25_f64.sqrt()).abs() <= 1e-12);
         assert!((moved.base_ext - 2.0 * 1.25_f64.sqrt()).abs() <= 1e-12);
@@ -8107,9 +8168,9 @@ mod tests {
         let tag = |edge| Some(vec![crate::sheet_surface::ConvertedEdge { edge, faces: [0, edge + 1] }]);
         let origins = RegionOrigins { outer: (0..6).map(tag).collect(), holes: Vec::new() };
         let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X };
-        assert!(to_line(&region, origins.clone(), &anchor, 1.0, 10.0, 11.0, Vec2::Y, 0.0).unwrap().is_none());
+        assert!(to_line(&region, origins.clone(), &anchor, 1.0, 10.0, 11.0, Vec2::Y, 0.0, false).unwrap().is_none());
         for at in [10.0, 10.0 - 1e-8] {
-            let moved = to_line(&region, origins.clone(), &anchor, 1.0, 10.0, at, Vec2::Y, 0.0).unwrap().unwrap();
+            let moved = to_line(&region, origins.clone(), &anchor, 1.0, 10.0, at, Vec2::Y, 0.0, false).unwrap().unwrap();
             assert_eq!(moved.collapsed_past, Some([Vec2::new(8.0, 6.0), Vec2::new(10.0, 6.0)]));
             assert_eq!(moved.region.outer.segs.len(), 5);
             assert_eq!(moved.origins.outer, vec![tag(0), None, tag(3), tag(4), tag(5)]);
@@ -8129,6 +8190,42 @@ mod tests {
                 "at = {at}: setback should find the snapped side"
             );
         }
+    }
+
+    /// #19758: a hem on an edge shorter than its leg, mitred at 45° to the hem round the corner:
+    /// the line passes the leg's far corner and ends on the hem's other side, and the hem is the
+    /// triangle left by its bend.
+    #[test]
+    fn to_line_ends_on_the_edge_after_the_one_past_the_side() {
+        let v = Vec2::new;
+        let region = Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(4.0, 0.0), v(4.0, 5.0), v(0.0, 5.0)]), holes: Vec::new() };
+        let tag = |edge| Some(vec![crate::sheet_surface::ConvertedEdge { edge, faces: [0, edge + 1] }]);
+        let origins = RegionOrigins { outer: (0..4).map(tag).collect(), holes: Vec::new() };
+        let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X };
+        let m = v(-1.0, 1.0);
+        assert!(to_line(&region, origins.clone(), &anchor, 1.0, 4.0, 4.0, m, 0.0, false).unwrap().is_none());
+        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 4.0, 4.0, m, 0.0, true).unwrap().unwrap();
+        assert_eq!(moved.region.outer, Loop2::polygon(&[v(0.0, 0.0), v(4.0, 0.0), v(0.0, 4.0)]));
+        assert!((moved.rise - 4.0 * std::f64::consts::SQRT_2).abs() <= 1e-12);
+        assert_eq!((moved.collapsed_past, moved.own), (None, None));
+        assert_eq!(moved.origins.outer, vec![tag(0), None, tag(3)]);
+        // The same from the anchor's other end.
+        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 0.0, v(1.0, 1.0), 0.0, true).unwrap().unwrap();
+        assert_eq!(moved.region.outer, Loop2::polygon(&[v(0.0, 0.0), v(4.0, 0.0), v(4.0, 4.0)]));
+        assert_eq!(moved.origins.outer, vec![tag(0), tag(1), None]);
+        // A steeper line, which meets the edge past the side short of its far end, cuts as it did.
+        let steep = to_line(&region, origins.clone(), &anchor, 1.0, 4.0, 4.0, v(-1.0, 2.0), 0.0, true).unwrap().unwrap();
+        assert_eq!(steep.region.outer, Loop2::polygon(&[v(0.0, 0.0), v(4.0, 0.0), v(1.5, 5.0), v(0.0, 5.0)]));
+        assert_eq!(
+            Some(steep.region),
+            to_line(&region, origins.clone(), &anchor, 1.0, 4.0, 4.0, v(-1.0, 2.0), 0.0, false).unwrap().map(|x| x.region)
+        );
+        // An outline that turns back at the far end of the edge past the side has no edge there
+        // for the line to end on, and stays as it is.
+        let stepped =
+            Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(4.0, 0.0), v(4.0, 2.0), v(3.0, 2.0), v(3.0, 5.0), v(0.0, 5.0)]), holes: Vec::new() };
+        let origins = RegionOrigins { outer: (0..6).map(tag).collect(), holes: Vec::new() };
+        assert!(to_line(&stepped, origins, &anchor, 1.0, 4.0, 4.0, m, 0.0, true).unwrap().is_none());
     }
 
     #[test]
