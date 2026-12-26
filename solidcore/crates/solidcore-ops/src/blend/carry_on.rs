@@ -306,18 +306,28 @@ struct FilledBehind<B> {
 /// added in front of its other face. There `before` is the blend itself, whatever it filled behind
 /// that face, so the two differ in the blend: the next face, which is that other one, ends short
 /// of the blend's contact line, where the blend rolls on over what the face turns into, and what
-/// is kept over the face's outline stops there (solidcraft#38511). `true` too where a step fails:
-/// a blend that can't be compared isn't known to be whole.
+/// is kept over the face's outline stops there (solidcraft#38511). Not what `before` filled over
+/// the `open` bores of the next face, each a solid straight over its mouth and a little wider than
+/// it, since what is missing there ends on the bore's own wall (solidcraft#39492): the blend is open
+/// there. `true` too where a step fails: a blend that can't be compared isn't known to be whole.
 fn lacks_blend_of<O: CarryOnOps>(
     ops: &O,
     before: &FilledBehind<O::Body>,
     joined: &O::Body,
+    open: &[O::Body],
 ) -> bool {
-    let missing = match ops.boolean(&before.added, joined, CarryOnBool::Cut) {
+    let mut missing = match ops.boolean(&before.added, joined, CarryOnBool::Cut) {
         Ok(Some(missing)) => missing,
         Ok(None) => return false,
         Err(_) => return true,
     };
+    for bore in open {
+        missing = match ops.boolean(&missing, bore, CarryOnBool::Cut) {
+            Ok(Some(rest)) => rest,
+            Ok(None) => return false,
+            Err(_) => return true,
+        };
+    }
     let Some(front) = before.face.before_other(before.room) else {
         return true;
     };
@@ -347,8 +357,8 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// A face whose blend fails with the face carried on, that rolls off the other face and
 /// loses the carried face, or whose blend adds material behind the other face
 /// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
-/// taken only where it has all of the blend that the one before it has in front of its other face
-/// ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
+/// taken only where it has all of the blend that the one before it has in front of its other face,
+/// but for what stands over the open bores of that face ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -483,12 +493,16 @@ pub fn carry_on<O: CarryOnOps>(
             });
             return Err(None);
         }
-        if filled
-            .borrow()
-            .as_ref()
-            .is_some_and(|before| lacks_blend_of(ops, before, &joined))
-        {
-            return Err(None);
+        if let Some(before) = filled.borrow().as_ref() {
+            let open = if raised.open_wider.is_empty() {
+                Vec::new()
+            } else {
+                ops.extrude(&plane, &raised.open_wider, room.below, room.room)
+                    .map_err(failed("comparing the blends of the two faces"))?
+            };
+            if lacks_blend_of(ops, before, &joined, &open) {
+                return Err(None);
+            }
         }
         let joined = ops
             .closed(joined)

@@ -2275,6 +2275,65 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
     }
 }
 
+/// SolidCraft #36045: a round on a block's upright edge, wide enough to reach over a boss that
+/// stands on the block's end face across its front edge. The boss's opening splits that front
+/// edge into edges on one line, and the round's rail ends on the line in the gap between them,
+/// past the boss's near side: refused before as an end on the lines of two side edges. Just past
+/// that side the strip of the boss's top the round lays bare is a thin sliver, tapering along
+/// the rail (0.1 wide at most here for 2.6).
+///
+/// The block is 12.5 x 15 x 40 and the boss 15 high under it, so the round takes the corner's
+/// `(1 - pi / 4) r^2` over the block's 40 and nothing off the boss, whichever boss: a pin of
+/// radius 2.5 (as the issue has it, and off the front's plane), a square one, or two square ones
+/// side by side (three edges on the one line).
+#[test]
+fn a_round_reaching_over_a_boss_across_the_front_edge_builds() {
+    use solidcore_ops::boolean::boolean;
+    use std::f64::consts::PI;
+    type Case = (&'static str, Vec<Body>, f64, Vec<f64>);
+    all_fixes();
+    let pin = |x: f64, y: f64| make_cylinder([x, y, -15.0], 2.5, 15.0).unwrap();
+    let square = |x: f64, w: f64| make_box([x, -2.5, -15.0], [w, 5.0, 15.0]).unwrap();
+    let pin_volume = PI * 2.5 * 2.5 * 15.0;
+    let cases: [Case; 5] = [
+        ("pin", vec![pin(5.0, 0.0)], pin_volume, vec![2.6, 3.0, 5.0]),
+        ("pin nearer", vec![pin(4.0, 0.0)], pin_volume, vec![3.0]),
+        ("pin inside", vec![pin(5.0, 0.5)], pin_volume, vec![3.0]),
+        (
+            "square",
+            vec![square(2.5, 5.0)],
+            375.0,
+            vec![2.6, 3.0, 5.0, 7.0],
+        ),
+        (
+            "two squares",
+            vec![square(2.5, 4.0), square(8.0, 3.0)],
+            525.0,
+            vec![3.0, 5.0],
+        ),
+    ];
+    for (name, bosses, added, radii) in cases {
+        let mut part = make_box([0.0; 3], [12.5, 15.0, 40.0]).unwrap();
+        for boss in bosses {
+            part = boolean(part, boss, BooleanOp::Union).unwrap().unwrap();
+        }
+        for r in radii {
+            let b = part.copy().unwrap();
+            let e = edge_at(&b, [0.0, 0.0, 20.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{name}, round {r}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{name}, round {r}: {report}");
+            let want = 7500.0 + added - (1.0 - PI / 4.0) * r * r * 40.0;
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{name}, round {r}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
 /// #36291: a 0.4 x 0.4 pin on a step 0.2 high, 0.5 to 0.9 from the step's top edge, inside the
 /// strip a round of 1 rolled past the step's foot takes off, and a 0.5 x 2 block on a step 0.5
 /// high, 0.75 to 1.25 from the edge, inside the strip a chamfer of 2 keeping the foot takes off.
@@ -2287,8 +2346,8 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
 /// pin, as far from the edge, is cut through as before: of its 0.4 x 0.4 only what the round
 /// takes under the pocket's floor goes, the drop less 0.1 where that is over 0 (from
 /// `u = sqrt(0.19)`). A peg on the step's side wall alone loses all that holds it to the round
-/// and comes loose, two pieces: the pin beside it stays joined all the same. (The round's tool,
-/// which closes through the air past the side wall, takes a nick of the peg's foot too.) A pin
+/// and comes loose, two pieces: the pin beside it stays joined all the same, and the peg keeps
+/// all of itself past the wall (#36434). A pin
 /// 0.2 to 0.6 from the edge at its middle stands over the point the blend's piece is found by:
 /// `u` from 0.4 to 0.8, the drop the step's whole height from 0.6. A block 0.4 to 0.9 from the
 /// edge there, under the chamfer, keeps `2 int 0.5 (1 - x / 2) = 0.3375`.
@@ -2336,14 +2395,6 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
     let under_pocket = 0.4 * ((dropped(0.5) - dropped(u)) - 0.1 * (0.5 - u));
     let pocket_strip = 0.4 * (dropped(0.5) - dropped(0.1));
     let middle_column = 0.4 * (dropped(0.6) - dropped(0.4) + 0.2 * 0.2);
-    // out from the foot by 0.1 at 45 degrees, `out` across and up, then on to 0.2 at 45 degrees
-    // from the edge: how far past the side wall the round's tool runs, over the peg's height
-    let out = 0.1 * std::f64::consts::FRAC_1_SQRT_2;
-    let (low, high) = (0.05, 0.15);
-    let slope = out / (0.2 + out);
-    let peg_nick = 0.5 * (out * out - low * low)
-        + out * (high - out)
-        + 0.5 * slope * (high - out) * (high - out);
     for (label, kind, h, size, overflow, stands, pocket, solids, want_taken) in [
         (
             "pin, round",
@@ -2387,7 +2438,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             ((9.1, 9.5), (5.0, 5.4)),
             false,
             2,
-            round - pin_column + peg_nick,
+            round - pin_column,
         ),
         (
             "pin at the middle of the edge, round",
@@ -4494,6 +4545,67 @@ fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
     }
 }
 
+/// #36434: a peg 1 long and 0.1 high stands 0.5 off the side wall of a step 0.2 high, from
+/// 0.05 to 0.15 over the floor, and 0.1 into the step. A round of 1 takes the wall whole, so
+/// the peg comes loose, but all of it past the wall stays: the round takes
+/// [`step_round_taken`] along the step's 10 and nothing more. Of the body's
+/// `20 x 10 x 20 + 10 x 10 x 0.2 + 0.5 x 1 x 0.1 = 4020.05` that leaves `4019.667506` keeping
+/// the foot and `4018.867506` rolled past it. The round's tool closed through the air past the
+/// wall, 0.1 out from the foot, and took 0.007678 of the peg's foot.
+#[test]
+fn a_round_wider_than_a_low_step_takes_nothing_off_a_peg_on_its_side() {
+    all_fixes();
+    let step = || {
+        prism(
+            &[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 20.0),
+                (10.0, 20.0),
+                (10.0, 20.2),
+                (0.0, 20.2),
+            ],
+            10.0,
+        )
+    };
+    for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+        for (peg, solids) in [(false, 1), (true, 2)] {
+            let mut b = step();
+            if peg {
+                let p = make_box([9.9, 20.05, 5.0], [0.6, 0.1, 1.0]).unwrap();
+                b = boolean::boolean(b, p, BooleanOp::Union).unwrap().unwrap();
+            }
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [10.0, 20.2, 2.0]);
+            let options = BlendOptions {
+                edge_overflow: overflow,
+                ..BlendOptions::default()
+            };
+            let label = format!("peg {peg}, {overflow:?}");
+            blend_with(
+                &b,
+                Blend::Round,
+                &[e],
+                &[1.0],
+                &[],
+                Corners::Filled,
+                options,
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            assert_eq!(b.solid_count().unwrap(), solids, "{label}");
+            let keep = overflow == EdgeOverflow::KeepEdges;
+            let want = before - 10.0 * step_round_taken(1.0, 0.2, keep);
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
 /// A chamfer of a low step's top edge wider than the step is high, both ways a blend wider than
 /// its wall is asked to go. Keeping edges, it runs from its distance `d` back on the step's top to
 /// the step's foot: the side face is swallowed, the triangle of the edge, that contact and the
@@ -4550,6 +4662,53 @@ fn a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_p
             );
         }
     }
+}
+
+/// [`solidcore_ops::chamfers_cut_past`] counts a chamfer of one edge asked to keep edges that is
+/// wider than a face beside it and cuts past it all the same: here a rail 1 wide and 0.5 high,
+/// chamfered 2, both its faces narrower. A chamfer that fits them (0.25, and 0.5, the side face's
+/// whole height), one asked to roll past, and one ending on a low step's foot are not counted.
+#[test]
+fn chamfers_cut_past_counts_the_chamfers_that_cannot_keep_an_edge() {
+    all_fixes();
+    let cut = |top_from: f64, h: f64, d: f64, overflow: EdgeOverflow| {
+        let b = prism(
+            &[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 10.0),
+                (10.0, 10.0),
+                (10.0, 10.0 + h),
+                (top_from, 10.0 + h),
+                (top_from, 10.0),
+                (0.0, 10.0),
+            ],
+            20.0,
+        );
+        let e = edge_at(&b, [10.0, 10.0 + h, 10.0]);
+        let options = BlendOptions {
+            edge_overflow: overflow,
+            ..BlendOptions::default()
+        };
+        let before = chamfers_cut_past();
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[d],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("rail from {top_from}, h {h}, d {d}: {e:?}"));
+        chamfers_cut_past() - before
+    };
+    assert_eq!(cut(9.0, 0.5, 2.0, EdgeOverflow::KeepEdges), 1);
+    assert_eq!(cut(9.0, 0.5, 2.0, EdgeOverflow::RollPast), 0);
+    assert_eq!(cut(9.0, 0.5, 0.25, EdgeOverflow::KeepEdges), 0);
+    assert_eq!(cut(9.0, 0.5, 0.5, EdgeOverflow::KeepEdges), 0);
+    // the top 5 wide: only the side is narrower, and the chamfer ends on its foot
+    assert_eq!(cut(5.0, 0.5, 2.0, EdgeOverflow::KeepEdges), 0);
 }
 
 /// The same chamfer keeping the foot of a low step, where a notch splits the
@@ -5428,6 +5587,110 @@ fn a_rim_chamfer_near_the_short_face_s_height_is_the_executives_until_they_refus
             }
         }
     }
+}
+
+/// A slab stands on part of a block's top and reaches less past the block's upright edge than the
+/// edge's round is wide, so the round ends partly under the slab and partly on the block's top.
+/// The round takes `(1 - pi / 4) r^2` per length of its edge and no more. The same solid made with
+/// the round first has the same volume and faces. A slab that covers the whole end, and a round no
+/// wider than the slab reaches, built before and still do.
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+#[test]
+fn a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it() {
+    use solidcore_ops::boolean::boolean;
+    use std::f64::consts::PI;
+    all_fixes();
+    let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let block = || make_box([0.0; 3], [16.0, 19.0, 20.0]).unwrap();
+    let slab = |x: f64| make_box([x, -6.0, 20.0], [20.0, 30.0, 2.0]).unwrap();
+    let round = |b: &Body, at: &[[f64; 3]], r: f64| {
+        let picked: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
+        let each = vec![r; picked.len()];
+        blend(b, Blend::Round, &picked, &each, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+    };
+    let faces = |b: &Body| kernel_copy(b).1.face_list().len();
+    let upright = [16.0, 0.0, 10.0];
+    for (x, r) in [
+        (15.0, 0.9),
+        (15.0, 1.1),
+        (15.0, 2.5),
+        (13.6, 2.5),
+        (15.99, 2.5),
+        (12.0, 2.5),
+    ] {
+        let b = union(block(), slab(x));
+        round(&b, &[upright], r);
+        let first = block();
+        round(&first, &[upright], r);
+        let first = union(first, slab(x));
+        let want = 16.0 * 19.0 * 20.0 + 20.0 * 30.0 * 2.0 - (1.0 - PI / 4.0) * r * r * 20.0;
+        for (what, made) in [("round last", &b), ("round first", &first)] {
+            let got = volume(made);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{what}, slab from {x}, r {r}: {got} vs {want}"
+            );
+        }
+        assert_eq!(faces(&b), faces(&first), "slab from {x}, r {r}");
+    }
+    // corners of 60 and 120 degrees: the round takes `r t - (pi / 2 - half) r^2` per length, `t`
+    // the reach along each face
+    for (degrees, r) in [(60.0_f64, 1.0), (120.0, 3.0)] {
+        let half = degrees.to_radians() / 2.0;
+        let (sin, cos) = (det::sin(2.0 * half), det::cos(2.0 * half));
+        let corner = prism(&[(0.0, 0.0), (20.0, 0.0), (20.0 * cos, 20.0 * sin)], 10.0);
+        let b = union(
+            corner,
+            make_box([-20.0, -10.0, 10.0], [21.0, 40.0, 2.0]).unwrap(),
+        );
+        round(&b, &[[0.0, 0.0, 5.0]], r);
+        let taken = r * r / det::tan(half) - (PI / 2.0 - half) * r * r;
+        let want = 200.0 * sin * 10.0 + 21.0 * 40.0 * 2.0 - taken * 10.0;
+        let got = volume(&b);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "{degrees} degrees: {got} vs {want}"
+        );
+    }
+    // a slab whose side lies a hair from where the round meets the block's face: the right solid
+    // or a refusal that leaves the body as it was, never another solid
+    for off in [-1e-4, -1e-7, 0.0, 1e-7, 1e-5, 1e-4] {
+        let b = union(block(), slab(13.5 + off));
+        let sharp = volume(&b);
+        let e = edge_at(&b, upright);
+        let made = blend(&b, Blend::Round, &[e], &[2.5], &[], Corners::Filled);
+        let taken = if made.is_ok() {
+            (1.0 - PI / 4.0) * 6.25 * 20.0
+        } else {
+            0.0
+        };
+        let got = volume(&b);
+        assert!(
+            (got - (sharp - taken)).abs() < 1e-6,
+            "off {off}: {got}, {made:?}"
+        );
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "off {off}");
+    }
+    // a plate with an opening over the middle of a block: all four uprights end so
+    let plate = less(
+        make_box([-5.0, -5.0, 20.0], [50.0, 40.0, 2.0]).unwrap(),
+        make_box([2.0, -1.0, 19.0], [36.0, 32.0, 4.0]).unwrap(),
+    );
+    let b = union(make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap(), plate);
+    let uprights = [
+        [0.0, 0.0, 10.0],
+        [40.0, 0.0, 10.0],
+        [40.0, 30.0, 10.0],
+        [0.0, 30.0, 10.0],
+    ];
+    round(&b, &uprights, 3.0);
+    let want = 25_696.0 - 4.0 * (1.0 - PI / 4.0) * 9.0 * 20.0;
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-6, "four uprights: {got} vs {want}");
 }
 
 /// A strip with a notch in one of its long edges, that edge's upper piece and the whole other edge

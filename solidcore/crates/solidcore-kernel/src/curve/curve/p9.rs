@@ -894,6 +894,22 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             guesses2.push(ivl2.evaluate(0.5));
         }
 
+        // (not upstream, #36885) Where the first curve runs along the second at its
+        // midPoint the crossing equations are singular, and the solve ends at its guess. Such
+        // a guess is no crossing to an accuracy of its own, so look from either side of it,
+        // too: a curve that dips across the second crosses it on both sides.
+        let side_guesses = guesses1.len();
+        if op == Op::SurfaceProjectedIntersect && self.crossing_accuracy.is_some() {
+            for part in [0.25, 0.75] {
+                guesses1.push(ivl1.evaluate(part));
+                guesses2.push(ivl2.evaluate(0.5));
+            }
+        }
+        let solve_tol = match (op, self.crossing_accuracy) {
+            (Op::SurfaceProjectedIntersect, Some(accuracy)) => accuracy,
+            _ => tol,
+        };
+
         // for operation SM_SO_SIGNED_PIVOT_MINIMIZE
         if op == Op::SignedPivotMinimize {
             // Try to get a better guess point for this operation.
@@ -947,7 +963,7 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
 
         // for every guess point
         let local_solver_op = op;
-        for (&g1, &g2) in guesses1.iter().zip(&guesses2) {
+        for (guess, (&g1, &g2)) in guesses1.iter().zip(&guesses2).enumerate() {
             // call LocalCurveSolve (status ignored upstream; passed on as the fork,
             // tangency-labs/smlib 8311f8e)
             let result = if local_solver_op == Op::ProjectedMinimize {
@@ -972,16 +988,25 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
                     curve2,
                     &ivl2,
                     local_solver_op,
-                    tol,
+                    solve_tol,
                     Some(self.base.at_distance),
                     opt_slice,
                     [g1, g2],
                     handles,
                 )
             };
-            let found = match result? {
-                (true, s) => Some(s),
-                (false, _) => None,
+            let found = match result {
+                Ok((true, s)) => Some(s),
+                Ok((false, _)) => None,
+                // a side guess only adds crossings: one that fails finds none
+                Err(e)
+                    if op == Op::SurfaceProjectedIntersect
+                        && guess >= side_guesses
+                        && !e.is_unported_or_cancelled() =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
             };
 
             // when a solution was found
@@ -1206,6 +1231,10 @@ fn min_signed_angle_into<O: SolutionObject>(
 pub struct CurveSolveOptions<'a, O> {
     /// `cpdOptTargetDistance`: the target distance of [`SolverOperation::AtDistance`]
     /// (required there), else the limit a minimum must be below (a maximum above).
+    /// For [`SolverOperation::SurfaceProjectedIntersect`] (not upstream) the accuracy a
+    /// crossing must solve to: `|F0| + |F1|`, the parts of the gap along the surface's
+    /// two directions. `dist_tol` then only widens the search; with `None` it is the
+    /// accuracy, too.
     pub target_distance: Option<f64>,
     /// `cpOptVectors` (`None` = null): see [`SolverOperation`] for their meaning per
     /// operation.
@@ -1638,6 +1667,7 @@ impl Curve {
                 })?;
                 gs.base.set_at_distance(target);
             }
+            Op::SurfaceProjectedIntersect => gs.crossing_accuracy = opts.target_distance,
             Op::SignedDirectedMinimize | Op::Signed3dDirectedMinimize => {
                 if let Some(t) = opts.target_distance {
                     best_answer_so_far_sq = t * t.abs();

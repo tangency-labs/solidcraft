@@ -3812,6 +3812,13 @@ impl FilletBrep {
                 }
             }
 
+            // the other rail's side of the fillet surface
+            let far_v = if iso_v == uv_domain.min().y {
+                uv_domain.max().y
+            } else {
+                uv_domain.min().y
+            };
+
             // clean out existing primaryEdgeuse->UVTrimCurve; create the filletSurface
             // UV-Min/Max Line for this rail->PrimaryEdgeuse->UVTrimCurve, from
             // (trim_ivl.min(), v) to (trim_ivl.max(), v), exact (#10850)
@@ -3874,7 +3881,7 @@ impl FilletBrep {
                     // fork 7d79866: no end span shorter than the zone tolerance
                     let rail_tol = held_curve_zone_tol_3d(k, self.brep(), Some(rail))?;
                     let dropped = t;
-                    t = snap_rail_end_to_knot(
+                    t = snap_rail_end(
                         k,
                         &rail_curve,
                         rail_tol,
@@ -3882,6 +3889,8 @@ impl FilletBrep {
                         zone_tol,
                         true,
                         t,
+                        (&fillet_surface, far_v),
+                        app_tol,
                     )?;
 
                     // set Vertexuse0->UVPoint on filletSurface
@@ -3933,7 +3942,7 @@ impl FilletBrep {
                     from_start.set_min_max(param1, trim_ivl.max())?;
                     let rail_tol = held_curve_zone_tol_3d(k, self.brep(), Some(rail))?;
                     let solved = param2;
-                    param2 = snap_rail_end_to_knot(
+                    param2 = snap_rail_end(
                         k,
                         &rail_curve,
                         rail_tol,
@@ -3941,6 +3950,8 @@ impl FilletBrep {
                         zone_tol,
                         false,
                         param2,
+                        (&fillet_surface, far_v),
+                        app_tol,
                     )?;
 
                     // set Vertexuse1->UVPoint on filletSurface
@@ -4548,6 +4559,59 @@ fn user_surface(
         .surface
         .clone()
         .map(|s| crate::intersect::surface_intersector::p1::UserSurface(std::sync::Arc::new(s))))
+}
+
+/// Not upstream (#32353): where a rail of the fillet surface `across.0` ends for a vertex found
+/// at `param`, the surface's section there running to the other rail at `v = across.1`:
+/// [`snap_rail_end_to_knot`]'s answer, unless the section would end more than the zone tolerance
+/// from its place on the other rail. A rail 2e-5 off the axis its section turns about, beside
+/// one 4000 off it, moves the other end 2e8 times as far as its own. Then:
+///
+/// - an end within its point's rounding (`EFF_ZERO * (1 + |point|)`) of the rail's own end is
+///   that end;
+/// - a knot is not taken: one within the zone tolerance along the short rail can be 11 degrees
+///   round the axis.
+///
+/// Where the other rail is itself no wider than the part resolves (two approximation tolerances
+/// `app_tol`, as [`crate::blend::fillet_exact::rail_below_resolution`] reads it), its ends are
+/// one place to the part, and the knot is taken.
+///
+/// # Errors
+///
+/// Those of the evaluations and of [`snap_rail_end_to_knot`].
+#[allow(clippy::too_many_arguments)]
+fn snap_rail_end(
+    k: &Kernel,
+    rail: &Curve,
+    rail_tol: f64,
+    trim_ivl: &Extent1d,
+    zone_tol: f64,
+    start: bool,
+    param: f64,
+    across: (&Surface, f64),
+    app_tol: f64,
+) -> Result<f64> {
+    let (surface, far_v) = across;
+    let far_move = |u: f64| -> Result<f64> {
+        let far = |u: f64| surface.evaluate_point(k, Point2::new(u, far_v));
+        Ok(far(param)?.distance(far(u)?))
+    };
+    let whole = rail.natural_interval();
+    let own_end = if start { whole.min() } else { whole.max() };
+    let end_pnt = rail.evaluate_point(k, own_end)?;
+    let gap = rail.evaluate_point(k, param)?.distance(end_pnt);
+    if gap <= EFF_ZERO * (1.0 + end_pnt.max_dimension()) && far_move(own_end)? > zone_tol {
+        return Ok(own_end);
+    }
+    let knot = snap_rail_end_to_knot(k, rail, rail_tol, trim_ivl, zone_tol, start, param)?;
+    // (written to refuse only a move past the tolerance: a NaN keeps the knot)
+    if knot != param && far_move(knot)? > zone_tol {
+        let width = far_move(whole.min())?.max(far_move(whole.max())?);
+        if width > 2.0 * app_tol {
+            return Ok(param);
+        }
+    }
+    Ok(knot)
 }
 
 /// `SmTol::GetZoneTol3d(pCurve)` for a curve held by an edge, or by an edge use (a UV
@@ -5730,6 +5794,52 @@ mod tests {
         assert_eq!(snap(&fast, false, third + 1e-9), second);
         assert_eq!(snap(&fast, true, first - 1e-9), second);
         assert!(snap(&fast, false, f64::NAN).is_nan());
+    }
+
+    /// #32353: a rail of radius 2e-5 beside one of radius 4000, on one surface of revolution (a
+    /// full turn, u from 0 to 1, a knot at each quarter), so the other rail's end moves 2e8 times
+    /// as far as this one's. An end found 4e-6 along the small rail past the half turn stays: the
+    /// knot there is within the zone tolerance 1e-5 along that rail, but 800 away along the
+    /// other. One found 1e-11 along it (2e-3) stays too, and 2e-14 (4e-6) takes the knot. An end
+    /// 1e-12 along it from the rail's own end, within the point's rounding, is that end.
+    /// Where the part resolves nothing as wide as the other rail, every knot is taken.
+    #[test]
+    fn a_rail_far_shorter_than_the_other_takes_a_knot_only_with_the_whole_section() {
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let k = kernel();
+        let (r, far_r) = (2e-5, 4000.0);
+        let mut line = Line::from_points(Point3::new(r, 0.0, 1.0), Point3::new(far_r, 0.0, 0.0), 3);
+        line.make_nurb().unwrap();
+        let surface = Surface::from(
+            SurfOfRevolution::create_canonical(&k, Curve::from(line), Point3::ZERO, Vec3::Z, false)
+                .unwrap(),
+        );
+        let uv = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let rail = surface
+            .create_iso_parametric_curve(&k, SurfParamType::V, uv.min.y, 0.0, None, false)
+            .unwrap()
+            .curve;
+        let whole = rail.natural_interval();
+        assert_eq!((whole.min(), whole.max()), (0.0, 1.0));
+        let zone = 1e-5;
+        let snap = |start: bool, t: f64, app_tol: f64| {
+            let across = (&surface, uv.max.y);
+            snap_rail_end(&k, &rail, 0.0, &whole, zone, start, t, across, app_tol).unwrap()
+        };
+        let along = |d: f64| d / (2.0 * std::f64::consts::PI * r);
+        for d in [4e-6, 1e-11] {
+            assert_eq!(snap(false, 0.5 + along(d), zone), 0.5 + along(d));
+            assert_eq!(snap(true, 0.5 - along(d), zone), 0.5 - along(d));
+            assert_eq!(snap(false, 0.5 + along(d), 4000.0), 0.5);
+        }
+        assert_eq!(snap(false, 0.5 + along(2e-14), zone), 0.5);
+        assert_eq!(snap(true, 0.5 - along(2e-14), zone), 0.5);
+        // the rail's own ends (the point's rounding is 2e-12)
+        assert_eq!(snap(false, 1.0 - along(1e-12), zone), 1.0);
+        assert_eq!(snap(true, along(1e-12), zone), 0.0);
+        assert_eq!(snap(false, 1.0 - along(1e-10), zone), 1.0 - along(1e-10));
     }
 
     /// The read-only pre-filter of the tangent-seam check on an extended edge: a box's
