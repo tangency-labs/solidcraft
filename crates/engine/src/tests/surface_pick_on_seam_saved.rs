@@ -94,3 +94,18 @@ fn a_rim_picked_at_the_seam_of_a_ball_or_a_turned_body_is_the_rim() {
     let slant = 116.0_f64.sqrt();
     has(&mut s, "new", "Skirt", PI * (40.0 + 36.0 - 8.0 / slant) * (slant + 2.0));
 }
+
+/// The side of an extruded drop is one face that meets itself at a sharp upright edge, 12 high. Picked at
+/// either end, that edge is taken as at its middle: the strip on it is `12 * 1.5` (#41088).
+#[test]
+fn a_drops_sharp_edge_picked_at_its_end_is_that_edge() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "D"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, -8], [22, 0], [10, 9], [0, 0]], "degree": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "D", "profiles": "all", "distance": 12, "operation": "new", "body_name": "Drop"}));
+    for (name, z) in [("Middle", 6), ("Bottom", 0), ("Top", 12)] {
+        run(&mut s, "surface.ruled", json!({"body": "Drop", "edges": [[0, 0, z]], "distance": 1.5, "mode": "normal", "body_name": name}));
+        has(&mut s, "new", name, 12.0 * 1.5);
+    }
+}

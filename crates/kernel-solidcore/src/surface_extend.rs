@@ -3151,7 +3151,7 @@ mod tests {
             assert_eq!(taken, rim);
             let moved = off_seams(&record, tube.size(), &[corner]).unwrap();
             assert!(moved[0].dist(Vec3::new(-5.0, 0.0, 10.0)) < 1e-9, "{moved:?}");
-            record.edges.reverse();
+            crate::surfaces::list_edges_backwards(&mut record);
         }
     }
 

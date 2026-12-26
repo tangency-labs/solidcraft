@@ -194,14 +194,32 @@ fn station(face: &FaceEval, uv: [f64; 2]) -> Option<Option<Station>> {
     Some(Some(Station { point, normal: unit * face.side, su, sv, second, curvature }))
 }
 
+/// Whether edge `e` is a seam: one face lies on both its sides and runs on across it with one
+/// tangent plane (G1, within [`ANGLE`] at every station), as at the line that closes a cylinder's or
+/// a cone's side. Where a face meets itself at a corner, as an extruded drop does, the edge is a
+/// real one, and a sheet's rim has a face on one side only: neither is a seam. Nor is an edge whose
+/// face can't be measured.
+pub(crate) fn closes_smoothly(record: &Brep, e: usize) -> bool {
+    let Some([first, second]) = record.edges.get(e).map(|edge| edge.uses.as_slice()) else { return false };
+    if first.face != second.face {
+        return false;
+    }
+    let Some(surface) = record.faces.get(first.face as usize).and_then(|f| ExactSurface::new(f.parameters()).ok()) else { return false };
+    // Both sides are the one face's, so which way it faces is the same on both. Only the bend is
+    // measured against the edge's length, and it isn't asked for.
+    let face = FaceEval { surface, side: 1.0 };
+    join(record, |_| Some(&face), e, 1.0, &mut (2 * (STATIONS + 2))).tangent
+}
+
 /// How the two uses of edge `e` meet: their faces' outward normals compared at the middles of
-/// [`STATIONS`] spans and at the edge's two ends, each through its own pcurve.
-fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: &mut usize) -> Join {
+/// [`STATIONS`] spans and at the edge's two ends, each through its own pcurve. `face_of` gives a
+/// face, by its index, ready to evaluate.
+fn join<'a>(record: &Brep, face_of: impl Fn(usize) -> Option<&'a FaceEval>, e: usize, length: f64, work: &mut usize) -> Join {
     let unknown = Join::default();
     let Some(edge) = record.edges.get(e) else { return unknown };
     let [a, b] = edge.uses.as_slice() else { return unknown };
     let side = |u: &solidcore_record::brep::EdgeUseRef| {
-        let face = faces.get(u.face as usize)?.as_ref()?;
+        let face = face_of(u.face as usize)?;
         let Loop::Edges { edges } = record.faces.get(u.face as usize)?.loops.get(u.r#loop as usize)? else { return None };
         let used = edges.get(u.position as usize)?;
         (used.edge as usize == e).then_some((face, &used.pcurve))
@@ -327,7 +345,7 @@ fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> Flags {
             joins.push(current);
             let length: f64 = line.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0. }).sum();
             let Join { smooth: g2, crease, tangent } =
-                if length > 0. && length.is_finite() { join(&rec, &faces, current, length, &mut work) } else { Join::default() };
+                if length > 0. && length.is_finite() { join(&rec, |f| faces.get(f)?.as_ref(), current, length, &mut work) } else { Join::default() };
             if let (true, Some(flag)) = (g2 && one_kind(&rec, current), smooth.get_mut(current)) {
                 *flag = true;
             }
