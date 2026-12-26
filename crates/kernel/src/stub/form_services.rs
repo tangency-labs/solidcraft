@@ -94,6 +94,33 @@ pub mod form_cage {
         pub moving: &'a [(usize, f64)],
     }
 
+    /// One point that slides, and the points that give its way.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct SlideRail {
+        /// The point that moves.
+        pub point: usize,
+        /// The other end of the edge it slides along.
+        pub toward: usize,
+        /// The point on the other side, for a way along the curve through the three.
+        pub behind: Option<usize>,
+    }
+
+    /// How far the points slide.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum SlideAmount {
+        /// A share of each point's way to the next point.
+        Fraction(f64),
+        /// A length in millimetres.
+        Distance(f64),
+    }
+
+    /// A distance that is not shorter than every edge the points slide along.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TooFar {
+        /// The length of the shortest of those edges, in millimetres.
+        pub shortest: f64,
+    }
+
     /// What an extrusion moves: face slots onto the cap, or a strip on true free edges.
     #[derive(Clone, Copy, Debug)]
     pub enum ExtrusionSelection<'a> {
@@ -156,6 +183,11 @@ pub mod form_cage {
         iterations: usize,
     ) -> Result<Vec<(usize, Vec3)>> {
         refused("Form smoothing")
+    }
+
+    /// Refused: no kernel slides controls.
+    pub fn slide_points(points: &[Vec3], rails: &[SlideRail], amount: SlideAmount) -> Result<std::result::Result<Vec<(usize, Vec3)>, TooFar>> {
+        refused("Form edge slide")
     }
 
     /// Where interpolated points end.

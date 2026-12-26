@@ -469,6 +469,36 @@ pub struct Smooth {
     #[serde(default = "control_points")]
     pub points: ProjectionPoints,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SlidePath {
+    /// Along the curve through the point, the next point and the point on the other side.
+    #[default]
+    Curved,
+    /// Along the straight edge to the next point.
+    Straight,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlideEdge {
+    /// The edges to slide: one path or one closed loop of cage edges.
+    pub edges: Vec<[usize; 2]>,
+    /// The share of each point's way to the next point, above -1 and below 1 and not 0. Positive
+    /// slides toward the face that has the first edge in the direction it is given, negative
+    /// toward the face on the other side. Give this or `distance`.
+    pub fraction: Option<f64>,
+    /// How far each point moves, in mm in a straight line, with the sign of `fraction`: at most
+    /// 0.999999 of the shortest edge the points slide along.
+    pub distance: Option<f64>,
+    /// `curved` (each point follows the curve through the point behind it, itself and the next
+    /// point; the default) or `straight` (each point follows its cage edge).
+    #[serde(default)]
+    pub path: SlidePath,
+    /// `surface` (the points on the evaluated Form slide, and their control points are solved
+    /// for) or `control` (the cage points slide).
+    #[serde(default)]
+    pub points: ProjectionPoints,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Interpolate {
@@ -700,6 +730,7 @@ pub struct ToolPreview {
     pub project: Option<Project>,
     pub pull: Option<Pull>,
     pub smooth: Option<Smooth>,
+    pub slide_edge: Option<SlideEdge>,
     pub interpolate: Option<Interpolate>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub make_circular: Option<MakeCircular>,

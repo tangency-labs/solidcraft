@@ -9,6 +9,7 @@ pub mod pull;
 pub use kernel::bridge::MAX_SEGMENTS as MAX_BRIDGE_SEGMENTS;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
 pub use kernel::projection::Projection;
+pub use kernel::slide::{SlideAmount, SlideRail, TooFar};
 pub use kernel::smooth::{SmoothLevel, Smoothing};
 pub use kernel::{Primitive, MAX_FACES, MAX_POINTS};
 pub use solidcore::geom::regularized_fit::solve as fit_displacements;
@@ -84,6 +85,24 @@ pub fn smooth_points(
         .into_iter()
         .map(|(id, point)| (id, record_vec3(point)))
         .collect())
+}
+
+/// Slide Edge: move each point of `rails` toward the next point on its way, along the curve
+/// through the point behind it where the rail names one. Returns each point with where it ends,
+/// or [`TooFar`] with the shortest edge for a distance that is not shorter than every edge.
+pub fn slide_points(
+    points: &[Vec3],
+    rails: &[SlideRail],
+    amount: SlideAmount,
+) -> solidcore::Result<Result<Vec<(usize, Vec3)>, TooFar>> {
+    let points = checked_controls(points)?;
+    let slid = kernel::slide::slide_points(&points, rails, amount)?;
+    Ok(slid.map(|moved| {
+        moved
+            .into_iter()
+            .map(|(id, point)| (id, record_vec3(point)))
+            .collect()
+    }))
 }
 
 /// Where interpolated points end ([`interpolate`]).

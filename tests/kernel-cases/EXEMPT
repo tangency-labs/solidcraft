@@ -343,6 +343,7 @@ form.prototype.redo              Forms history: history_availability_tracks_real
 form.prototype.refine            Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.set_surface_vertices  Forms pulling: surface_pulling_uses_authored_work_budget_independently_of_cached_preview_density in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.set_vertices      Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.slide_edge        Forms shaping: slide_moves_a_row_along_the_cage_edges_by_a_share_or_a_length_in_one_undo_step in crates/engine/src/cmd/forms_prototype/slide_tests.rs
 form.prototype.smooth            Forms shaping: smooth_steps_points_toward_their_neighbours_in_one_undo_step in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.symmetry          Forms symmetry: mirrored_local_refinement_pulls_deletion_and_base_creases_preserve_symmetry in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.tool.apply        Forms tool lifecycle in crates/engine/src/cmd/forms_prototype.rs

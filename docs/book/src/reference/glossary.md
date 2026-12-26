@@ -1334,6 +1334,19 @@ group.
   curves; not a body, a component or a Rigid Group joint. A sketch group is not a shared
   definition with instances: copies are independent.
 
+### Slide edge
+
+A Form edit that moves the points of selected cage edges along the cage edges beside them, toward
+the next edges on one side. The cage keeps its faces, points and creases; only the place of the
+edge changes.
+
+- **In SolidCraft:** `form.prototype.slide_edge` with `edges`, `fraction` or `distance`, `path`
+  (`curved`, `straight`) and `points`.
+- **Don't use:** move edge (a move goes any way; a slide stays on the cage), offset edge, shift.
+- **Elsewhere:** edge slide, slide loop.
+- **For translators:** the edge travels across the faces next to it and stays on the cage; not
+  Even out, which other programs also call slide, and not a slider control.
+
 ### small icons
 
 Toolbar commands shown as unlabelled icon cells, up to three rows high, beside a panel's large
