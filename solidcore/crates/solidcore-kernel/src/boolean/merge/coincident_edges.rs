@@ -378,18 +378,45 @@ fn hull_from_segment(hull: &[(Point3, f64)], segment: [(Point3, f64); 2]) -> Opt
 
 /// A bound on how far `a` over `ia` parts from `b` over `ib`, every rounding included: every point
 /// of the one that is not a line lies within it of the other. That bounds the line's points too
-/// only where the two stretches' ends lie by each other. `None` for a pair with no bound
-/// ([`certified_line_gap`] for a line, [`coincidence_bound`] for two curves).
+/// only where the two stretches' ends lie by each other. `None` for a pair with no bound.
+///
+/// Two curves are bounded by [`coincidence_bound`] or through the chord of either, whichever is
+/// less: each point of the one is within `d1` of the other's chord, and each point of that chord
+/// within `d2` of the other, whose projection onto the chord runs from end to end, so `d1 + d2`
+/// bounds the pair. That is what a straight edge written as a spline needs.
 ///
 /// [`coincidence_bound`]: crate::boolean::api_brep::coincidence_bound
 pub(crate) fn certified_parting(a: &Curve, ia: &Extent1d, b: &Curve, ib: &Extent1d) -> Option<f64> {
-    let ((line, il), (curve, ic)) = match (a.kind(), b.kind()) {
-        (CurveKind::Line(_), _) => ((a, ia), (b, ib)),
-        (_, CurveKind::Line(_)) => ((b, ib), (a, ia)),
-        _ => return crate::boolean::api_brep::coincidence_bound(a, ia, b, ib),
+    let whole = crate::boolean::api_brep::coincidence_bound;
+    let (ha, hb) = (a.piece_hull_points(ia), b.piece_hull_points(ib));
+    let through_chord = |curve: &[(Point3, f64)], other: &[(Point3, f64)]| {
+        let chord = [*other.first()?, *other.last()?];
+        let (d1, d2) = (
+            hull_from_segment(curve, chord)?,
+            hull_from_segment(other, chord)?,
+        );
+        Some((d1 + d2) * (1.0 + gamma(1)))
     };
-    let segment = <[(Point3, f64); 2]>::try_from(line.piece_hull_points(il)?).ok()?;
-    hull_from_segment(&curve.piece_hull_points(ic)?, segment)
+    let lines = [a, b].map(|c| matches!(c.kind(), CurveKind::Line(_)));
+    match (lines, ha, hb) {
+        // (a line is its own chord)
+        ([true, _], Some(ha), Some(hb)) => {
+            hull_from_segment(&hb, <[(Point3, f64); 2]>::try_from(ha).ok()?)
+        }
+        ([_, true], Some(ha), Some(hb)) => {
+            hull_from_segment(&ha, <[(Point3, f64); 2]>::try_from(hb).ok()?)
+        }
+        ([false, false], Some(ha), Some(hb)) => [
+            whole(a, ia, b, ib),
+            through_chord(&ha, &hb),
+            through_chord(&hb, &ha),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min),
+        ([false, false], ..) => whole(a, ia, b, ib),
+        _ => None,
+    }
 }
 
 /// A bound `d` on the Hausdorff distance between `a` over `ia` and `b` over `ib`, every

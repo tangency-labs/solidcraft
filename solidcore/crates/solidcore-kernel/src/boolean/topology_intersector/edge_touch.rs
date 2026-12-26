@@ -375,14 +375,17 @@ mod tests {
         let crosses = |out: f64, ahead: f64, reach: f64, from: Point3| {
             let height = ahead + (7.0 * out - out * out).sqrt();
             let line = line(from, from + Point3::Y * 20.0);
+            // the same line written as a spline
+            let spline = Curve::from(line.b_spline_base().unwrap().clone());
             let centre = from + Point3::new(3.5 - out, ahead, 0.0);
             let arc = Curve::from(create_arc(centre, 3.5, 90.0, 180.0).unwrap());
             let met = from + Point3::Y * height;
-            let [a, b] = [
+            let [a, b, c] = [
                 crossing(&arc, &line, met, reach),
                 crossing(&line, &arc, met, reach),
+                crossing(&arc, &spline, met, reach),
             ];
-            assert_eq!(a, b, "{out:e} {ahead:e}");
+            assert!(a == b && b == c, "{out:e} {ahead:e}: {a} {b} {c}");
             a
         };
         let far = Point3::new(3e3, -2e3, 1e3);
