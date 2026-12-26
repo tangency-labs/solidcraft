@@ -532,6 +532,26 @@ fn a_freecad_files_hidden_link_starts_hidden_and_leaves_the_object_it_shows_in_s
     }
 }
 
+/// A shown link to an object a window hides shows it where the link puts it, whichever the file lists
+/// first. Its own place comes in with the STEP text alone, which cannot hide one place, and asked for
+/// it starts hidden with both readers.
+#[test]
+fn a_freecad_files_shown_link_brings_in_the_hidden_object_it_places() {
+    let block: Saved = ("Block", false, "Part::Feature", "");
+    let copy: Saved = ("Copy", true, "App::Link", leads_to!("Block"));
+    for objects in [[block, copy], [copy, block]] {
+        let bytes = saved(&objects, true);
+        for flatten in [false, true] {
+            let of = |reader, include| placed("shown-link", &bytes, reader, flatten, include);
+            assert_eq!(of("solidcraft", false), (vec![(0, true), (100, true)], vec![]), "flatten {flatten}");
+            assert_eq!(of("cadmpeg", false), (vec![(100, true)], vec![]), "flatten {flatten}");
+            for reader in ["solidcraft", "cadmpeg"] {
+                assert_eq!(of(reader, true), (vec![(0, false), (100, true)], vec![]), "{reader}, flatten {flatten}");
+            }
+        }
+    }
+}
+
 /// Of a file saved with a window each solid comes in and is in sight as the window has it: a shown
 /// one in a hidden part starts hidden, and so do all of them where the file shows none.
 #[test]

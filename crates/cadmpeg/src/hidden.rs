@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use cadmpeg_ir::NativeRecord;
 use cadmpeg_ir::appearance::AppearanceTarget;
 use cadmpeg_ir::document::CadIr;
-use cadmpeg_ir::products::{ProductDefinition, ProductDefinitionKind, RepresentationContent};
+use cadmpeg_ir::products::{Occurrence, ProductDefinition, ProductDefinitionKind, RepresentationContent};
 use cadmpeg_ir::tessellation::{Meshed, Tessellation};
 
 use crate::{HiddenShapes, LeftOut};
@@ -89,23 +89,21 @@ pub(crate) struct Marked {
 
 /// Mark in `ir` what a FreeCAD file hides. A file saved with a window says it with its views, which
 /// cadmpeg has put on the shapes and their placements; of a file without them, the hidden shapes
-/// another was made from are marked and, where those are asked for (`shapes`), the places hidden
-/// links put a shape at. A hidden shape that a shown link, link group or array of links shows is not
-/// hidden ([`Objects::shown_by_others`]).
+/// another was made from are marked, unless a shown link, link group or array of links shows them
+/// ([`Objects::shown_by_others`]), and, where those are asked for (`shapes`), the places hidden links
+/// put a shape at.
 pub(crate) fn mark_hidden(ir: &mut CadIr, shapes: HiddenShapes) -> Marked {
     if ir.native.namespace("fcstd").is_none() {
         return Marked::default();
     }
     let (visible, window) = stated(ir);
-    let hidden = |object: &str| visible.get(object) == Some(&false);
-    let objects = Objects::of(ir);
-    let shown = objects.shown_by_others(&hidden);
     if window {
         show_folders(ir);
-        show(ir, &shown);
         return Marked { held: held(ir), ..Marked::default() };
     }
-    let used: HashSet<String> = objects.used_up(&hidden).difference(&shown).cloned().collect();
+    let hidden = |object: &str| visible.get(object) == Some(&false);
+    let objects = Objects::of(ir);
+    let used: HashSet<String> = objects.used_up(&hidden).difference(&objects.shown_by_others(&hidden)).cloned().collect();
     for body in &mut ir.geometry.bodies {
         if object_key(body.id.as_str()).is_some_and(|key| used.contains(key)) {
             body.visible = Some(false);
@@ -127,7 +125,6 @@ pub(crate) fn mark_hidden(ir: &mut CadIr, shapes: HiddenShapes) -> Marked {
             occurrence.visible = Some(false);
         }
     }
-    show(ir, &shown);
     Marked { by_document: used, held: HashSet::new() }
 }
 
@@ -177,65 +174,41 @@ fn held(ir: &CadIr) -> HashSet<String> {
     bodies.chain(meshes.map(|mesh| mesh.id.as_str().to_string())).collect()
 }
 
-/// Show in `ir` the shapes of the objects `keys`: the bodies and meshes themselves and the place
-/// each object has of its own. Where only hidden placements lead there, the parts and assemblies
-/// above are shown for it, and what else those hold is hidden in their stead.
-fn show(ir: &mut CadIr, keys: &HashSet<String>) {
-    if keys.is_empty() {
+/// Settle where a hidden object that a shown link shows is out of sight: its own place, and those
+/// other hidden links give it. A STEP file does not say so of one place alone, and shows it there; read
+/// from the model (`places`), nothing comes in there, unless something else in `ir` names the place.
+fn settle_linked(ir: &mut CadIr, places: bool) {
+    let shown = reached(ir, false);
+    let objects: HashMap<&str, _> = ir.model.product_definitions.iter().map(|d| (d.id.as_str(), d.native_ref.as_ref())).collect();
+    // Whether each definition in sight is shown at a place of its own.
+    let mut own: HashMap<&str, bool> = HashMap::new();
+    for o in ir.model.occurrences.iter().filter(|o| shown.contains(o.prototype.as_str())) {
+        if o.native_ref.is_some() && objects.get(o.prototype.as_str()) == Some(&o.native_ref.as_ref()) {
+            *own.entry(o.prototype.as_str()).or_default() |= o.visible != Some(false);
+        }
+    }
+    let of_linked = |o: &&Occurrence| o.visible == Some(false) && own.get(o.prototype.as_str()) == Some(&false);
+    let mut settled: HashSet<String> = ir.model.occurrences.iter().filter(of_linked).map(|o| o.id.as_str().to_string()).collect();
+    if settled.is_empty() {
         return;
     }
-    for body in &mut ir.geometry.bodies {
-        if shape_key(body.id.as_str()).is_some_and(|key| keys.contains(key)) {
-            body.visible = None;
+    if !places {
+        for occurrence in ir.model.occurrences.iter_mut().filter(|o| settled.contains(o.id.as_str())) {
+            occurrence.visible = None;
         }
+        return;
     }
-    for mesh in &mut ir.model.tessellations {
-        let object = mesh.source_object.as_ref().map(|s| native_key(s.object_id.as_str()).to_string());
-        if let Meshed::Definition { visible, .. } = &mut mesh.of
-            && object.is_some_and(|key| keys.contains(&key))
-        {
-            *visible = None;
-        }
+    let m = &ir.model;
+    let others = (&m.drawings, &m.pmi, &m.attributes, &m.presentation_layers, &m.appearance_bindings);
+    let physics = (&m.mass_properties, &m.rigid_bodies, &m.colliders, &m.articulations, &m.physics_scenes, &m.solver_settings);
+    // What cannot be read here keeps every place.
+    let Ok(named) = serde_json::to_string(&(others, physics, &ir.design)) else { return };
+    for id in named.split('"') {
+        settled.remove(id);
     }
-    let native = |r: &Option<cadmpeg_ir::ids::Identity>| r.as_ref().map(|n| n.as_str().to_string());
-    let definitions = &ir.model.product_definitions;
-    let objects: HashMap<String, Option<String>> = definitions.iter().map(|d| (d.id.as_str().to_string(), native(&d.native_ref))).collect();
-    let holders: HashMap<String, String> =
-        definitions.iter().flat_map(|d| d.occurrences.iter().map(|o| (o.as_str().to_string(), d.id.as_str().to_string()))).collect();
-    // The places of each definition: the object's own, and those links give it.
-    let mut places: HashMap<String, (Vec<usize>, Vec<usize>)> = HashMap::new();
-    for (i, o) in ir.model.occurrences.iter().enumerate() {
-        let (own, linked) = places.entry(o.prototype.as_str().to_string()).or_default();
-        let object = objects.get(o.prototype.as_str());
-        if object.is_some_and(|object| native(&o.native_ref) == *object) { own.push(i) } else { linked.push(i) }
-    }
-    let mut seen: HashSet<String> = reached(ir, false).into_iter().map(str::to_string).collect();
-    let wanted = |definition: &str| objects.get(definition).and_then(Option::as_deref).is_some_and(|o| keys.contains(native_key(o)));
-    let mut next: Vec<String> = objects.keys().filter(|d| wanted(d)).cloned().collect();
-    let (mut lit, mut opened): (HashSet<usize>, HashSet<String>) = (HashSet::new(), HashSet::new());
-    while let Some(definition) = next.pop() {
-        let unseen = seen.insert(definition.clone());
-        if !unseen && !wanted(&definition) {
-            continue;
-        }
-        if !wanted(&definition) {
-            opened.insert(definition.clone());
-        }
-        // The links' where the file lists only those.
-        let of = places.get(&definition).map(|(own, linked)| if own.is_empty() { linked } else { own });
-        for i in of.into_iter().flatten().copied() {
-            if let Some(o) = ir.model.occurrences.get_mut(i)
-                && lit.insert(i)
-            {
-                o.visible = None;
-                next.extend(holders.get(o.id.as_str()).filter(|_| unseen).cloned());
-            }
-        }
-    }
-    for (i, o) in ir.model.occurrences.iter_mut().enumerate() {
-        if !lit.contains(&i) && holders.get(o.id.as_str()).is_some_and(|holder| opened.contains(holder)) {
-            o.visible = Some(false);
-        }
+    ir.model.occurrences.retain(|o| !settled.contains(o.id.as_str()));
+    for definition in &mut ir.model.product_definitions {
+        definition.occurrences.retain(|o| !settled.contains(o.as_str()));
     }
 }
 
@@ -397,8 +370,9 @@ pub(crate) fn is_binder(kind: &str) -> bool {
 /// Leave the hidden shapes of a FreeCAD file out of `ir`, or with [`HiddenShapes::Include`] only
 /// `binders`, the reference copies an import never brings in, adding to `warnings` what was left
 /// out. `marked` is what [`mark_hidden`] found; what is only held out of sight comes in and starts
-/// hidden, as does every other place a hidden link gives a shape. `meshes`: whether the import reads
-/// the meshes that are parts of their own, which count as shapes then.
+/// hidden, as does every other place a hidden link gives a shown object. `meshes`: whether the import
+/// reads `ir` itself, not a STEP file made from it: the meshes that are parts of their own too, which
+/// count as shapes then, and what each place hides.
 ///
 /// When the file shows no shape at all, nothing is left out, and all of them start hidden.
 ///
@@ -441,6 +415,8 @@ pub(crate) fn leave_out(
         let shapes = if meshes { "solid, surface or mesh" } else { "solid or surface" };
         let every = if count == 1 { "the one it hides was".to_string() } else { format!("all {count} it hides were") };
         warnings.push(format!("{name}: the file shows no {shapes}, so {every} imported, hidden"));
+    } else if hidden == HiddenShapes::LeaveOut {
+        settle_linked(ir, meshes);
     }
     let gone = |body: &cadmpeg_ir::topology::Body| is_binder(body.id.as_str()) || !all && body.visible == Some(false);
     let mesh_gone = |mesh: &Tessellation| !all && matches!(mesh.of, Meshed::Definition { visible: Some(false), .. });

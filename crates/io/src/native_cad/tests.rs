@@ -876,11 +876,10 @@ fn a_freecad_file_whose_only_part_is_hidden_brings_in_what_it_holds() {
     }
 }
 
-/// What a link or a container shows or hides in a file saved with a window: a shown link brings in
-/// the hidden object it places, a hidden one starts hidden at its own place and takes nothing away
-/// from a shown object, what a hidden container holds comes in hidden unless it is hidden itself,
-/// and a hidden folder hides nothing. What is left out is counted. Without a window all of it comes
-/// in, nothing being made from anything.
+/// What a link or a container shows or hides in a file saved with a window: a hidden link starts
+/// hidden at its own place and takes nothing away from a shown object, what a hidden container holds
+/// comes in hidden unless it is hidden itself, and a hidden folder hides nothing. What is left out is
+/// counted. Without a window all of it comes in, nothing being made from anything.
 #[test]
 fn freecad_links_and_containers_show_and_hide_what_they_place() {
     use crate::HiddenShapes::{Include, LeaveOut};
@@ -893,7 +892,6 @@ fn freecad_links_and_containers_show_and_hide_what_they_place() {
     let one = Some("1 hidden shape of 1 object left out");
     for (what, objects, bodies, left_out) in [
         // The tool where it is and where the link puts it.
-        ("a shown link to a hidden tool", linked(false, true), vec![last, seen, seen], None),
         ("a hidden link to a shown tool", linked(true, false), vec![last, seen, unseen], None),
         ("a hidden link to a hidden tool", linked(false, false), vec![last], one),
         ("a shown container", held("App::Part", true), vec![last, seen], one),
@@ -939,23 +937,46 @@ fn a_freecad_files_hidden_mesh_is_left_out_as_a_solid_is() {
     }
 }
 
-/// Each of `cases`, a block hidden and used up by a cut that something else in the file still shows,
-/// brings it in with every reader, shown whether or not the hidden shapes are asked for, and says
-/// nothing is left out: as saved without a window and with one. The block is there `times` times,
-/// where it is and where each hidden link the file lists puts it, which a window hides.
-fn brings_in_the_hidden_block(cases: &[(&str, Vec<Object>, usize)]) {
-    for (what, objects, times) in cases {
-        for (objects, links_hidden) in [(objects.clone(), false), (with_window(objects), true)] {
-            let mut bodies = vec![(BLOCK, false)];
-            bodies.extend(vec![(BLOCK, links_hidden); *times - 1]);
-            bodies.push((BRACKET, false));
-            imports(what, &objects, crate::HiddenShapes::LeaveOut, &bodies, None);
-        }
+/// A shown link shows the hidden object it places. In a file saved with a window the STEP text, which
+/// cannot hide one place of an object alone, shows it at its own place too, and the cadmpeg reader
+/// brings it in where the link puts it only. Asked for, its own place comes in hidden with both.
+#[test]
+fn a_shown_freecad_link_brings_in_the_hidden_object_it_places() {
+    use crate::HiddenShapes::{Include, LeaveOut};
+    use crate::StepReader::{Cadmpeg, SolidCraft};
+    let (last, seen, unseen) = ((BLOCK, false), (BRACKET, false), (BRACKET, true));
+    let link = naming("Holder", "App::Link", leads_to!("Tool"), true);
+    let part = naming("Tool", "App::Part", list!("Group", "1", "In"), false);
+    for (what, objects) in [
+        ("a tool", vec![bracket("Tool", Some(false)), link, block("Last", Some(true))]),
+        ("the link first", vec![link, block("Last", Some(true)), bracket("Tool", Some(false))]),
+        ("a part", vec![bracket("In", Some(true)), part, link, block("Last", Some(true))]),
+    ] {
+        imports(what, &objects, LeaveOut, &[last, seen, seen], None);
+        let objects = with_window(&objects);
+        let read = |reader| brought_in(&drawn(&objects), reader, LeaveOut);
+        assert_eq!(read(SolidCraft), (vec![last, seen, seen], vec![]), "{what}");
+        assert_eq!(read(Cadmpeg), (vec![last, seen], vec![]), "{what}");
+        imports(what, &objects, Include, &[last, seen, unseen], None);
     }
 }
 
-/// A shown link shows what it leads to over any number of hidden links, and links in a circle lead
-/// nowhere.
+/// Each of `cases`, a hidden block, used up by a cut or not, that something else in the file still
+/// shows. Saved without a window the block comes in with every reader, shown, `times` times: where it
+/// is and where each hidden link the file lists puts it. A window says itself that the block is off,
+/// so it stays out.
+fn brings_in_the_hidden_block(cases: &[(&str, Vec<Object>, usize)]) {
+    use crate::HiddenShapes::LeaveOut;
+    for (what, objects, times) in cases {
+        let mut bodies = vec![(BLOCK, false); *times];
+        bodies.push((BRACKET, false));
+        imports(what, objects, LeaveOut, &bodies, None);
+        imports(what, &with_window(objects), LeaveOut, &[(BRACKET, false)], Some("1 hidden shape of 1 object left out"));
+    }
+}
+
+/// In a file saved without a window a shown link shows what it leads to over any number of hidden
+/// links, and links in a circle lead nowhere.
 #[test]
 fn a_freecad_link_to_a_hidden_link_brings_in_the_shape_at_its_end() {
     use crate::HiddenShapes::LeaveOut;
@@ -970,16 +991,18 @@ fn a_freecad_link_to_a_hidden_link_brings_in_the_shape_at_its_end() {
         ("a link to a link", vec![a, l, m, z], 2),
         ("a link to a link, of a shape that is used up", vec![a, l, m, cut], 2),
         ("a link to a link to a link", vec![n, off, l, a, z], 2),
-        ("a link to a link to a part", held, 2),
     ]);
+    // The block is shown itself, in a part that a window hides.
+    imports("a link to a link to a part", &held, LeaveOut, &[(BLOCK, false), (BLOCK, false), (BRACKET, false)], None);
+    imports("a link to a link to a part", &with_window(&held), LeaveOut, &[(BLOCK, true), (BLOCK, true), (BRACKET, false)], None);
     let round = [a, link("L", leads_to!("M"), false), m, cut];
     for objects in [round.to_vec(), with_window(&round)] {
         imports("links in a circle", &objects, LeaveOut, &[(BRACKET, false)], Some("1 hidden shape of 1 object left out"));
     }
 }
 
-/// An array of links keeps no shape of its own and a link group none either: what they repeat or
-/// hold comes in with them, though it is hidden itself.
+/// An array of links keeps no shape of its own and a link group none either: in a file saved without
+/// a window what they repeat or hold comes in with them, though it is hidden itself.
 #[test]
 fn a_freecad_link_array_or_group_brings_in_its_hidden_source() {
     use crate::HiddenShapes::LeaveOut;

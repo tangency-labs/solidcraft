@@ -9,7 +9,8 @@ use cadmpeg_ir::tessellation::Meshed;
 use crate::validation::Origin;
 use crate::{ExchangeError, HiddenShapes, Refused, assembly, decode};
 
-/// What [`records_of`] returns: the records, the decoder's warnings and the bodies refused.
+/// What [`records_of`] returns: the records, the decoder's warnings, the bodies refused and the
+/// records not to be built ([`crate::Imported::unbuilt`]).
 pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, Vec<usize>);
 
 /// A model cadmpeg's codec `codec` decoded from `bytes` (the contents of file `name`), read into
