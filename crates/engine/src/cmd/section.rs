@@ -632,6 +632,19 @@ fn state_of(saved: &SavedSection) -> std::result::Result<crate::SectionState, St
     Ok(state)
 }
 
+/// The plane Look At faces for `view.normal_to`'s `section`: a plane of the section by its id,
+/// hidden or not, or a saved section's first plane by the section's name.
+pub(super) fn faced_plane(s: &Session, section: &Value, cmd: &str) -> Result<SectionPlane> {
+    if let Some(id) = section.as_u64() {
+        let plane = s.section.iter().chain(&s.section_hidden).find(|c| c.id == id).copied();
+        return plane.ok_or_else(|| bad(cmd, format!("the section has no plane {id}")));
+    }
+    let name = section.as_str().ok_or_else(|| bad(cmd, "`section` must be the id of one of the section's planes or the name of a saved section"))?;
+    let saved = s.doc.saved_sections.iter().find(|x| x.name == name).ok_or_else(|| bad(cmd, format!("no saved section `{name}`")))?;
+    let state = state_of(saved).map_err(|why| bad(cmd, why))?;
+    state.planes.first().or(state.hidden.first()).copied().ok_or_else(|| bad(cmd, format!("the saved section `{name}` has no plane")))
+}
+
 /// Saved planes are copies of the planes shown, so equal means the stored values are the same.
 fn same_planes(a: &[SectionPlane], b: &[SectionPlane]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.id == b.id && a.origin == b.origin && a.normal == b.normal)

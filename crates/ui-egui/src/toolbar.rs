@@ -4169,6 +4169,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     || app.tree.selected_weld.is_some()
                     || !app.tree.picked_canvases.is_empty()
                     || !app.tree.picked_joints.is_empty()
+                    || app.tree.picked_section.is_some()
                     || app.session.active_sketch.is_none()
                 {
                     crate::edit_clipboard::drop_cut(app);

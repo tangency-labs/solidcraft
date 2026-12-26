@@ -6532,6 +6532,80 @@ fn a_mesh_body_is_named_as_not_measured_in_a_section() {
     assert!(r["unmeasured"][0]["reason"].as_str().unwrap().contains("mesh body"), "{r}");
 }
 
+/// A 60 × 36 × 30 block with a hole of radius 8 through it, and a pin of radius 5 and height 20
+/// standing free in the hole.
+fn block_with_a_pin() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":60,"width":36,"height":30,"body_name":"Block"})).unwrap();
+    s.execute("solid.cylinder", &json!({"base":[30,18,-1],"axis":"Z","radius":8,"height":32,"operation":"cut","targets":["Block"]})).unwrap();
+    s.execute("solid.cylinder", &json!({"base":[30,18,5],"axis":"Z","radius":5,"height":20,"operation":"new","body_name":"Pin"})).unwrap();
+    s
+}
+
+/// Look At faces a section's cut from its open side, centred on the middle of the cut, for a plane
+/// on show, a hidden one and a saved section; asked again, from the other side (#40153).
+#[test]
+fn look_at_faces_a_section_squarely() {
+    let mut s = block_with_a_pin();
+    let start = solidcraft_viewport::Camera { yaw: 0.3, pitch: 0.4, roll: 0.7, fov: 0.6, distance: 123.0, ..Default::default() };
+    let face = |s: &mut Session, section: Value, camera: &solidcraft_viewport::Camera| {
+        s.execute("view.normal_to", &json!({"section": section, "camera": camera})).unwrap();
+        s.camera.unwrap()
+    };
+    // The cut at y = 18 spans x 0 to 60 and z 0 to 30; flipped, the plane hides what lies at y < 18.
+    s.execute("inspect.section", &json!({"plane":"XZ","at":18,"flip":true})).unwrap();
+    s.execute("inspect.section.save", &json!({"name":"Middle"})).unwrap();
+    let middle = Vec3::new(30.0, 18.0, 15.0);
+    let undo = s.undo.len();
+    s.selection = vec![Sel::Body { name: "Pin".into() }];
+    let first = face(&mut s, json!(1), &start);
+    assert!(first.back().dist(-Vec3::Y) < 2e-6 && first.target.dist(middle) < 1e-6, "{first:?}");
+    assert_eq!((first.distance, first.fov, first.up), (start.distance, start.fov, start.up));
+    let other = face(&mut s, json!(1), &first);
+    assert!(other.back().dist(Vec3::Y) < 2e-6 && other.target.dist(middle) < 1e-6, "asked again: {other:?}");
+
+    s.execute("inspect.section", &json!({"hide":1})).unwrap();
+    assert_eq!(face(&mut s, json!(1), &start), first, "a hidden plane");
+    assert!(s.section.is_empty() && s.section_hidden.len() == 1, "facing it doesn't show it");
+    s.execute("inspect.section", &json!({"clear":true})).unwrap();
+    assert_eq!(face(&mut s, json!("Middle"), &start), first, "a saved section, off");
+    assert!(s.section.is_empty() && s.section_hidden.is_empty());
+    assert_eq!(s.selection, [Sel::Body { name: "Pin".into() }]);
+    assert_eq!(s.undo.len(), undo + 2, "only hiding and clearing are undo steps");
+
+    // Turned by 30° about X through the block's middle, given by a point of the plane far from it:
+    // the cut runs through z 0 to 30 and stays between the block's sides, 15·tan 30° off the middle.
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    let normal = Vec3::new(0.0, -cos, sin);
+    let origin = middle + Vec3::new(-400.0, 100.0 * sin, 100.0 * cos);
+    s.execute("inspect.section", &json!({"plane":{"origin":origin,"normal":[normal.x, normal.y, normal.z]}})).unwrap();
+    let tilted = face(&mut s, json!(1), &start);
+    assert!(tilted.back().dist(normal) < 2e-6 && tilted.target.dist(middle) < 1e-6, "{tilted:?}");
+
+    // A plane beside the model cuts nothing: the view keeps looking where it did, on the plane.
+    s.execute("inspect.section", &json!({"plane":"XZ","at":100})).unwrap();
+    let aside = face(&mut s, json!(1), &solidcraft_viewport::Camera { target: Vec3::new(1.0, 2.0, 3.0), ..start });
+    assert!(aside.target.dist(Vec3::new(1.0, 100.0, 3.0)) < 1e-9, "{aside:?}");
+    // The reply tells the two apart; without a section it says nothing of a cut.
+    let mut cuts = |params: Value| s.execute("view.normal_to", &params).unwrap().get("cuts").cloned();
+    assert_eq!(cuts(json!({"section": 1})), Some(json!(false)));
+    assert_eq!(cuts(json!({"section": "Middle"})), Some(json!(true)));
+    s.selection = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    assert_eq!(s.execute("view.normal_to", &json!({})).unwrap().get("cuts"), None);
+}
+
+/// Look At on a section that isn't there, or isn't named as one, is refused and leaves the view.
+#[test]
+fn look_at_refuses_a_section_it_cannot_find() {
+    let mut s = block_with_a_pin();
+    s.execute("inspect.section", &json!({"plane":"XZ","at":18})).unwrap();
+    for section in [json!(2), json!(-1), json!(1.5), json!("Middle"), json!(true), json!([1]), json!({})] {
+        assert!(s.execute("view.normal_to", &json!({"section": section})).is_err(), "{section}");
+        assert!(s.camera.is_none(), "{section}");
+    }
+    assert!(s.execute("view.normal_to", &json!({})).is_err(), "a section on show is no selection");
+}
+
 /// A design keeps several named sections and switches between them; they are saved with the
 /// design, and a design without any saves nothing for them (#20649).
 #[test]

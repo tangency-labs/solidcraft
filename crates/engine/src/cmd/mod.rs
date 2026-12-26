@@ -844,6 +844,10 @@ impl CommandSpec {
         {
             return Ok(());
         }
+        // Look At on a plane of the section, named in the call, needs nothing selected.
+        if self.id == "view.normal_to" && p.get("section").is_some_and(|v| !v.is_null()) {
+            return mode::gate(s, self);
+        }
         self.allowed(s)
     }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the

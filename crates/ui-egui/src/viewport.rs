@@ -18221,6 +18221,9 @@ pub fn show_hidden_under_cursor(app: &mut SolveApp) {
 }
 
 pub fn look_at_selection(app: &mut SolveApp) {
+    if crate::section_look_at::look_at_picked(app) {
+        return;
+    }
     if solidcraft_engine::find_command("view.normal_to").is_some_and(|command| command.info(&app.session).disabled_reason.is_none()) {
         app.start("view.normal_to");
     } else {

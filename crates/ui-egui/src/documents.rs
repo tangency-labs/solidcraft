@@ -9888,8 +9888,8 @@ mod tests {
         assert!(h.app.session.doc.features.len() < first);
     }
 
-    /// #6990, case 2: what is picked in the browser (parts, canvases, joints, motion links,
-    /// timeline folders, and the timeline's Shift-click start) is named by numbers every design
+    /// #6990, case 2: what is picked in the browser (parts, canvases, joints, motion links, a
+    /// section, timeline folders, and the timeline's Shift-click start) is named by numbers every design
     /// reuses. Each design keeps its own: the design switched to never sees the other one's, so
     /// Delete there acts on nothing of it, and switching back brings them back. A design shown
     /// only to draw its view window (`select_tab`) leaves them as they were. Only the parts were
@@ -9910,17 +9910,24 @@ mod tests {
         a.tree.picked_canvases = vec![ObjectId::numbered(3)];
         a.tree.picked_joints = vec![4];
         a.tree.picked_links = vec![0];
+        a.tree.picked_section = Some((a.session.uid, crate::section_look_at::Section::Plane(1)));
         a.tree.picked_timeline_groups = vec![ObjectId::numbered(5)];
         a.tree.timeline_anchor = Some("f6".into());
         let picks = |a: &SolveApp| {
             let t = &a.tree;
             format!(
-                "{:?} {:?} {:?} {:?} {:?} {:?}",
-                t.picked_components, t.picked_canvases, t.picked_joints, t.picked_links, t.picked_timeline_groups, t.timeline_anchor
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                t.picked_components,
+                t.picked_canvases,
+                t.picked_joints,
+                t.picked_links,
+                t.picked_section,
+                t.picked_timeline_groups,
+                t.timeline_anchor
             )
         };
         let picked = picks(&a);
-        let none = "[] [] [] [] [] None";
+        let none = "[] [] [] [] None [] None";
         // Shown only to draw its view window, the other design brings none of its own and
         // leaves this one's.
         assert!(select_tab(&mut a, second));

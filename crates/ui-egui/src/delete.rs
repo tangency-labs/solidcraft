@@ -106,6 +106,10 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::browser::delete_selected_weld(app) {
         return;
     }
+    // A section picked by its row in the Analysis folder goes as its menu's Delete takes it.
+    if crate::section_look_at::delete_picked(app) {
+        return;
+    }
     if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
         return;
     }
@@ -136,6 +140,7 @@ pub fn nothing_to_delete(app: &SolveApp) -> bool {
         && app.viewport.notes.selected.is_none()
         && crate::drawing_sheet_page::auto_marks::picked(app).is_none()
         && crate::browser::weld_to_delete(app).is_none()
+        && !crate::section_look_at::deletable(app)
 }
 
 /// The joint the open Edit Joint dialog edits.

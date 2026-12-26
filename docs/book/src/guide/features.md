@@ -804,6 +804,11 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   it. Each separate piece of the cut is a cut face of its own. It is not a face of the body, so
   tools that change faces don't take it, and it is let go when its plane moves or is hidden. Cut
   faces of mesh bodies can't be selected.
+- **Look At** faces a cut squarely from its open side, centred on what the plane cuts, and from
+  the other side when asked again. Click the section's row in the browser and press Ctrl+8 or the
+  button, or choose it in the row's menu; in the cut face's menu it is **Look At Section**. A
+  hidden section can be faced too, and a saved one with several planes is faced on its first.
+  Scripts give `view.normal_to` a `section`: a plane's id or a saved section's name.
 - The browser's **Analysis** folder lists each plane as **Section 1**, **Section 2** and so on,
   by the plane's number. Its eye hides and shows that plane, a double-click edits it, and Delete
   in its menu removes it. The folder's own eye hides the planes on show and brings them back;
