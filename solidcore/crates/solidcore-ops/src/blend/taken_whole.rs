@@ -45,8 +45,8 @@ use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
 
 use super::{
-    blend_expect, blend_impl_in, done, Blend, BlendOptions, Contract, Corners, EdgeOverflow,
-    Expect, InTurn, LeftWithout, SplitEnds,
+    blend_expect, blend_impl_in, done, Blend, BlendOptions, Blended, Contract, Corners,
+    EdgeOverflow, Expect, InTurn, LeftWithout, SplitEnds,
 };
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
@@ -220,7 +220,9 @@ pub(super) fn at_limit_apart(
 /// upright at its end both rounded at 3.5 keeps 269.975402 of its 300, where the top edge's round
 /// alone leaves 273.770982. `body` takes the result; the faces all the blends made, by index in its
 /// face list (`made` are those it has now). `None`, `body` untouched, where one alone is refused
-/// or an intersection gives nothing.
+/// or an intersection gives nothing, or where the blends `body` has took more off than each of them
+/// takes alone: two rounds wider than the face between them can run through each other and come out
+/// wrong (tangency-labs/solidcraft#40783), and taking more off would put the part further off.
 ///
 /// # Errors
 /// A blend's cancellation, the session running out of fuel, a kernel failure of the
@@ -244,7 +246,7 @@ pub(super) fn with_taken_edges(
         edge_overflow: EdgeOverflow::RollPast,
         ..options
     };
-    for (_, edge, size) in left.edges {
+    let alone_at = |edge: usize, size: f64| -> Result<(Body, Blended)> {
         let alone = input.copy()?;
         let blended = crate::attempts::run("ops.blend.taken_edge_alone", || {
             blend_impl_in(
@@ -261,6 +263,20 @@ pub(super) fn with_taken_edges(
                 SplitEnds::No,
             )
         })?;
+        Ok((alone, blended))
+    };
+    if !left.together.is_empty() {
+        let mut alone = Vec::with_capacity(left.together.len());
+        for &(edge, size) in &left.together {
+            alone.push(alone_at(edge, size)?.0.volume(VOLUME_ACCURACY)?);
+        }
+        let (whole, made) = (input.volume(VOLUME_ACCURACY)?, out.volume(VOLUME_ACCURACY)?);
+        if takes_more_than_each(whole, made, &alone) {
+            return Ok(None);
+        }
+    }
+    for (_, edge, size) in left.edges {
+        let (alone, blended) = alone_at(edge, size)?;
         mark_made(&alone, &blended.made)?;
         out = match intersected(out, alone)? {
             Some(both) => both,
@@ -274,6 +290,22 @@ pub(super) fn with_taken_edges(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// The relative accuracy [`with_taken_edges`] measures its volumes to.
+const VOLUME_ACCURACY: f64 = 1e-6;
+
+/// Whether a part of volume `whole`, blended to `made` by blends that alone would leave `alone`, has
+/// lost more than all of them take off together. A blend of convex edges takes no more beside others
+/// than it does alone (a corner's ball takes less than its rounds one by one), so such a part is
+/// wrong. By more than a thousandth of what they take: the volumes are measured, not exact.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "measured volumes compared with one another, not a geometric quantity (docs/layers.md)"
+)]
+fn takes_more_than_each(whole: f64, made: f64, alone: &[f64]) -> bool {
+    let each: f64 = alone.iter().map(|v| whole - v).sum();
+    whole - made > each * 1.001
 }
 
 /// Marks the faces of `body` a blend `made` (by index in its face list), for [`finished`].

@@ -1437,6 +1437,9 @@ struct LeftWithout {
     input: Brep,
     /// Each such edge: its place among the asked edges, its place in `input`'s list, its size.
     edges: Vec<(usize, usize, f64)>,
+    /// The asked edges blended together in the pass that left those out, where they are two or
+    /// more: each one's place in `input`'s list, its size.
+    together: Vec<(usize, f64)>,
 }
 
 /// What the sessions of a blend noted of the polygon faces its blends take whole
@@ -8422,6 +8425,8 @@ fn blend_session(
 ///
 /// # Errors
 /// A cancellation, the fuel run out, or the body changed meanwhile.
+/// `body` then holds the blend without those edges' own, not what the caller gave: SolidCraft
+/// blends a copy it drops on any error.
 fn or_without_them(
     body: &Body,
     kind: Blend,
@@ -9325,8 +9330,23 @@ fn blend_on_body_inner(
                             };
                     }
                     if convex {
-                        trim.left_without
-                            .replace(Some(LeftWithout { input, edges: left }));
+                        let mut kept: Vec<(usize, f64)> = Vec::new();
+                        for (i, _) in first_picks.iter().enumerate().filter(|(_, &gone)| !gone) {
+                            if let (Some(at), Some(&size)) =
+                                (picked.get(i).and_then(at), each.get(i))
+                            {
+                                kept.push((at, size));
+                            }
+                        }
+                        // one blend alone runs through no other
+                        if kept.len() < 2 {
+                            kept.clear();
+                        }
+                        trim.left_without.replace(Some(LeftWithout {
+                            input,
+                            edges: left,
+                            together: kept,
+                        }));
                     }
                 }
                 made
