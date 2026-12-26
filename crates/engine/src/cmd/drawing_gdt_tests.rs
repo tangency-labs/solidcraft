@@ -1116,6 +1116,34 @@ fn annotation_check_finds_contradicting_textures_in_any_order() {
     }
 }
 
+/// A face without a path is the one at its component's own placement, the first: a texture there and
+/// one with that placement's path contradict each other. On another placement of the same part they
+/// are on another face, and don't.
+#[test]
+fn annotation_check_reads_a_face_without_a_path_as_at_its_first_placement() {
+    let mut s = Session::default();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}));
+    let first = plate["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let copied = run(&mut s, "occurrence.copy", json!({"component": plate["component"], "translate": [100, 0, 0]}));
+    let second = copied["occurrence"].as_u64().unwrap();
+    // The plate's top, 40 × 20 mm at z 10, and 100 mm further along X at its second placement.
+    let plain = json!([10, 10, 10]);
+    let at_first = json!({"point": [10, 10, 10], "path": [first]});
+    let at_second = json!({"point": [110, 10, 10], "path": [second]});
+    for (one, other, same) in [(&plain, &at_first, true), (&at_first, &plain, true), (&plain, &at_second, false), (&at_first, &at_second, false)] {
+        let (_, earlier) = textured(&mut s, one.clone(), at_most("Ra", 0.8));
+        let (_, later) = textured(&mut s, other.clone(), at_most("Ra", 1.6));
+        let checked = run(&mut s, "annotation.check", json!({}));
+        let conflicts = checked["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "conflicting_texture");
+        let told: Vec<_> = conflicts.map(|f| &f["object"]["id"]).collect();
+        assert_eq!(told, if same { vec![&later["id"]] } else { Vec::new() }, "{one} and {other}: {checked}");
+        for texture in [earlier, later] {
+            run(&mut s, "annotation.texture.delete", json!({"texture": texture["id"]}));
+        }
+    }
+}
+
 /// A body given another name keeps what is on it: a datum, a frame on a face and one on an edge, a
 /// surface texture, and an annotation plane on its face. Undo and redo keep them too.
 #[test]

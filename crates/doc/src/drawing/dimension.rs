@@ -1637,11 +1637,15 @@ impl Document {
         Lookup::new(self, model).finds_one(reference)
     }
 
-    /// The one face `face` finds on `model`, by its body's index and its own: none when the name finds
-    /// no face, or several, as [`Document::finds_one`]. Two references with the same path are on the
-    /// same face exactly when this is the same.
-    pub fn found_face(&self, model: &Model, face: &ModelFace) -> Option<(usize, usize)> {
-        Lookup::new(self, model).found_face(face)
+    /// The one face `face` finds on `model`: the occurrences its body is placed through, its body's
+    /// index and its own. None when the name finds no face, or several, as [`Document::finds_one`].
+    /// Without a path, the body is at its component's own placement ([`Document::body_frame_at`]), the
+    /// first. So two references are on the same face exactly when this is the same.
+    pub fn found_face(&self, model: &Model, face: &ModelFace) -> Option<(Vec<u64>, usize, usize)> {
+        let lookup = Lookup::new(self, model);
+        let (body, found) = lookup.found_face(face)?;
+        let path = if face.path.is_empty() { self.first_path(self.model_body_component(lookup.state.bodies.get(body)?)) } else { face.path.clone() };
+        Some((path, body, found))
     }
 
     /// Whether `reference` names, on `model`, the wall or a rim of one whole round hole or boss:

@@ -204,9 +204,8 @@ fn limits(indication: &Indication) -> Vec<Limit> {
     }
 }
 
-/// What a limit is on: a face of the model (its occurrence path, then its body's index and its own)
-/// and a parameter.
-type LimitOn<'a> = (&'a [u64], (usize, usize), &'static str);
+/// What a limit is on: a face of the model ([`solidcraft_doc::Document::found_face`]) and a parameter.
+type LimitOn = ((Vec<u64>, usize, usize), &'static str);
 
 /// The surface textures that ask of a parameter something else than an earlier one, in plane order,
 /// on the same face of the model now does: by texture, why, once for each parameter, with the first
@@ -214,14 +213,14 @@ type LimitOn<'a> = (&'a [u64], (usize, usize), &'static str);
 /// found whatever a third one says. A texture whose face isn't found as one face is on none.
 pub(super) fn conflicts(s: &Session) -> BTreeMap<u64, Vec<String>> {
     // The limits given on a face for a parameter, each with the first texture that gives it.
-    let mut given: BTreeMap<LimitOn<'_>, Vec<(u64, Limit)>> = BTreeMap::new();
+    let mut given: BTreeMap<LimitOn, Vec<(u64, Limit)>> = BTreeMap::new();
     let mut out: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for texture in s.doc.annotations.planes.iter().flat_map(|p| &p.textures) {
         let ModelControls::Face { face, .. } = &texture.controls else { continue };
         let Some(found) = s.doc.found_face(&s.model, face) else { continue };
         let mut told: Vec<&str> = Vec::new();
         for limit in limits(&texture.indication) {
-            let earlier = given.entry((face.path.as_slice(), found, limit.parameter)).or_default();
+            let earlier = given.entry((found.clone(), limit.parameter)).or_default();
             if !told.contains(&limit.parameter)
                 && let Some((id, other)) = earlier.iter().find(|(id, other)| *id != texture.id && limit.conflicts(other))
             {
