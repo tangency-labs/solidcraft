@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, HookTurns, Kernel,
+    KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -321,19 +321,49 @@ fn settled<T>(
     settling(first, others, attempt, stands)
 }
 
-/// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection
-/// drew the end of a curve straight at a point where two surfaces touch, though that turned it
-/// away from the curve it runs on into there: then with such ends as traced
-/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
-/// and what `stands` is to be, are as for [`settling_contacts`].
+/// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
+/// the end of a curve in a way in doubt at a point where two surfaces touch. The first round
+/// ([`settled_node_ends`]) turns such ends as the releases up to 0.72.0 do
+/// ([`HookTurns::ByControlPoint`], tangency-labs/solidcraft#40041), so what they build comes out
+/// the same. Where it has no answer that stands and the other way to turn an end differs, a
+/// second round turns them that way ([`HookTurns::ByCurve`]), and its answer is returned, a
+/// refusal too: a caller may act on what it was refused for, as [`HookTurns::ByCurve`] is what
+/// every other operation uses. Which answer a round gives, and what `stands` is to be, are as for
+/// [`settling_contacts`].
 pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let crossings = CONTACTS.with(|c| c.borrow().crossings().clone());
-    let readings = ContactReadings::default().with_crossings(&crossings);
-    let first = reading_contacts(readings.clone(), &mut attempt);
-    let paired = readings
-        .turned_a_pair()
-        .then(|| ContactReadings::drawing(NodeEnds::Paired).with_crossings(&crossings));
-    settling(first, paired.into_iter().collect(), attempt, stands).0
+    let mut round = |turns| settled_node_ends(turns, &crossings, &mut attempt, &stands);
+    let (first, stood, in_doubt) = round(HookTurns::ByControlPoint);
+    if !in_doubt || stood.unwrap_or_else(|| stands(&first)) {
+        return first;
+    }
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    round(HookTurns::ByCurve).0
+}
+
+/// One round of [`settling_node_ends`]: `attempt` with the ends of cut curves turned by `turns`,
+/// and once more where its answer does not stand and an end drawn straight was turned away from
+/// the curve it runs on into there, then with such ends as traced ([`NodeEnds::Paired`],
+/// tangency-labs/solidcraft#36869). The answer, whether it stands where that was asked, and
+/// whether the other [`HookTurns`] turned an end differently in either.
+fn settled_node_ends<T>(
+    turns: HookTurns,
+    crossings: &AddedCrossings,
+    attempt: &mut impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+) -> (T, Option<bool>, bool) {
+    let by = |ends| {
+        ContactReadings::drawing(ends)
+            .turning(turns)
+            .with_crossings(crossings)
+    };
+    let (straight, paired) = (by(NodeEnds::Straight), by(NodeEnds::Paired));
+    let first = reading_contacts(straight.clone(), &mut *attempt);
+    let others = straight.turned_a_pair().then(|| paired.clone());
+    let (answer, stood) = settling(first, others.into_iter().collect(), attempt, stands);
+    let in_doubt = straight.hook_in_doubt() || paired.hook_in_doubt();
+    (answer, stood, in_doubt)
 }
 
 /// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
@@ -462,9 +492,108 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     first
 }
 
+/// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,
+/// the same operation made another way, where that one does. Where neither stands it is `first`,
+/// with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) -> bool) -> T {
+    if stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = second();
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
+}
+
+/// [`settling_contacts`] for an operation whose booleans may also fail, or come apart, because an
+/// edge was split at a vertex exactly the tolerance off it ([`ContactReadings::strict`],
+/// tangency-labs/solidcraft#27209). An answer with such a split can stand and still have come
+/// apart (`whole` is `false`): the thin wall the split leaves can end as a solid of its own
+/// beside the one it belongs to. Where an edge was split so and the answer does not stand or is
+/// not whole, all of it is done once more without such splits. That answer is taken where it
+/// stands, and is whole if the first stood; the first is kept otherwise, as where the operation
+/// parts the body either way, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
+///
+/// `stands` and `whole` are asked only where a contact was in doubt or an edge was split so.
+/// Both are to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_splits<T>(
+    attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    whole: impl Fn(&T) -> bool,
+) -> T {
+    settling_splits_held(attempt, stands, whole, |_, _| None)
+}
+
+/// [`settling_splits`] of an operation whose answers can also be held against the dips beside its
+/// added crossings: `refuted` is as for [`settling_contacts_held`], and the refusal it gives does
+/// not stand, so the operation is done again without the splits there too.
+pub fn settling_splits_held<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    whole: impl Fn(&T) -> bool,
+    refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+) -> T {
+    let split = Cell::new(false);
+    // whether the last attempt's answer stands, where that was asked
+    let asked = Cell::new(None);
+    let ask = |answer: &T| {
+        let stood = stands(answer);
+        asked.set(Some(stood));
+        stood
+    };
+    // (a refusal takes the place of the answer it was asked of)
+    let refute = |answer: &T, dips: &[[f64; 3]]| {
+        let refusal = refuted(answer, dips)?;
+        asked.set(Some(stands(&refusal)));
+        Some(refusal)
+    };
+    let first = settling_contacts_held(
+        || {
+            asked.set(None);
+            let answer = attempt();
+            if CONTACTS.with(|c| c.borrow().split_at_tolerance()) {
+                split.set(true);
+            }
+            answer
+        },
+        ask,
+        refute,
+    );
+    if !split.get() {
+        return first;
+    }
+    let stood = asked.get().unwrap_or_else(|| stands(&first));
+    if stood && whole(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let unsplit = settling_contacts_held(
+        || {
+            asked.set(None);
+            let strict = CONTACTS.with(|c| c.borrow().strict());
+            reading_contacts(strict, &mut attempt)
+        },
+        ask,
+        refute,
+    );
+    if asked.get().unwrap_or_else(|| stands(&unsplit)) && (!stood || whole(&unsplit)) {
+        return unsplit;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
 }
 
 /// The names of the fixes the kernel runs with now.
@@ -748,6 +877,7 @@ where
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
+        let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
@@ -796,6 +926,7 @@ where
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
+                    wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
@@ -1343,6 +1474,7 @@ fn run_work(
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
+    k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
