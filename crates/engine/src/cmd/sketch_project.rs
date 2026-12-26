@@ -875,14 +875,19 @@ pub(super) fn placed_bodies(doc: &Document, st: &solidcraft_doc::ModelState) -> 
         placed.iter().for_each(|(world, ..)| {
             lost.remove(world.as_str());
         });
-        let used_up = doc.placed_bodies_named(&lost);
-        used_up.iter().for_each(|(world, ..)| {
-            lost.remove(world.as_str());
-        });
-        placed.extend(used_up);
-        if !lost.is_empty() && !doc.inactive_pattern_occurrences().is_empty() {
-            placed.extend(with_every_placement(doc).placed_bodies_named(&lost));
-        }
+        placed.extend(placed_by_name(doc, lost));
+    }
+    placed
+}
+
+/// The bodies `names` name where `doc` places them, or keeps a placement that it does not show.
+fn placed_by_name(doc: &Document, mut names: std::collections::HashSet<&str>) -> PlacedBodies {
+    let mut placed = doc.placed_bodies_named(&names);
+    placed.iter().for_each(|(world, ..)| {
+        names.remove(world.as_str());
+    });
+    if !names.is_empty() && !doc.inactive_pattern_occurrences().is_empty() {
+        placed.extend(with_every_placement(doc).placed_bodies_named(&names));
     }
     placed
 }
@@ -995,6 +1000,47 @@ pub(super) fn follow_placements(
     if !weighed.is_empty() {
         apply_placed_rename_map(doc, None, &renames, &weighed);
     }
+}
+
+/// A body can get the name that another one has where it is placed (`Block (Part:2)`), and that
+/// name can be left to the placed one when the body is deleted. A step of the root that weighs one
+/// of the two goes on naming that one, as it did in `was`, the design before: the placed one by the
+/// ids of its placement ([`solidcraft_doc::WorldNames::key`]), and a deleted body by a key that no
+/// placed one has, so the step fails. Returns whether a step names a body anew.
+pub(crate) fn follow_shared_names(s: &mut Session, was: &Document) -> bool {
+    let weighs = |f: &&solidcraft_doc::Feature| f.component == 0 && !f.kind.weighed_bodies().is_empty();
+    let before: std::collections::HashMap<u64, &[solidcraft_doc::BodyName]> =
+        was.features.iter().filter(weighs).map(|f| (f.id, f.kind.weighed_bodies())).collect();
+    if before.is_empty() || was.occurrences.is_empty() {
+        return false;
+    }
+    let kept = s.doc.features.iter().filter(weighs).filter_map(|f| Some(f.kind.weighed_bodies().iter().zip(*before.get(&f.id)?)));
+    let names: std::collections::HashSet<&str> = kept.flatten().filter(|(now, had)| now == had).map(|(_, had)| had.0.as_str()).collect();
+    let (own, other): (Vec<&str>, Vec<&str>) = names.into_iter().partition(|name| was.is_own_name(name));
+    let taken: std::collections::HashSet<&str> = other.into_iter().filter(|name| s.doc.is_own_name(name)).collect();
+    let left: std::collections::HashSet<&str> = own.into_iter().filter(|name| !s.doc.is_own_name(name)).collect();
+    if taken.is_empty() && left.is_empty() {
+        return false;
+    }
+    let st = s.model.state();
+    let world = solidcraft_doc::WorldNames::new(&s.doc, &st);
+    let mut renames: std::collections::HashMap<String, String> =
+        placed_by_name(was, taken).into_iter().map(|(name, own, _, path, _)| (name, world.key(&own, &path))).collect();
+    renames.extend(placed_by_name(&s.doc, left).into_iter().map(|(name, ..)| {
+        let key = world.key(&name, &[]);
+        (name, key)
+    }));
+    if renames.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for f in s.doc_mut().features.iter_mut().filter(|f| f.component == 0) {
+        let had = before.get(&f.id).copied().unwrap_or_default();
+        for (now, had) in f.kind.weighed_bodies_mut().iter_mut().zip(had).filter(|(now, had)| **now == **had) {
+            changed |= rename_kept(&mut now.0, &had.0, &renames);
+        }
+    }
+    changed
 }
 
 /// [`follow_placements`] once placements may have been removed from `s`, each body left where it

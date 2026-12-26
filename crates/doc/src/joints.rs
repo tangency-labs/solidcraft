@@ -6807,6 +6807,8 @@ mod tests {
             name: "Clocking".into(),
             geom: ConstructGeom::Axis { origin: Vec3::ZERO, dir: Vec3::X },
             bodies: Vec::new(),
+            placements: Vec::new(),
+            weights: Vec::new(),
         });
         for (direction, expected) in [(Vec3::X, Vec3::X), (Vec3::Y, Vec3::Y), (Vec3::new(1.0, 0.0, 1.0), Vec3::X), (-Vec3::X, -Vec3::X)] {
             st.construct[0].geom = ConstructGeom::Axis { origin: Vec3::new(9.0, 8.0, 7.0), dir: direction };
@@ -6868,6 +6870,8 @@ mod tests {
             name: "Foreign".into(),
             geom: ConstructGeom::Axis { origin: Vec3::ZERO, dir: Vec3::X },
             bodies: Vec::new(),
+            placements: Vec::new(),
+            weights: Vec::new(),
         });
         let r = SecondaryAlignmentX { reference: SecondaryAxisRef::Construction { feature: id }, reverse: false };
         assert!(face::alignment_direction(&doc, &st, &r.reference, 999, Vec3::ZERO).is_err());
@@ -6900,12 +6904,16 @@ mod tests {
             name: "Spine".into(),
             geom: ConstructGeom::Axis { origin: Vec3::new(10.0, 5.0, 0.0), dir: Vec3::Z },
             bodies: Vec::new(),
+            placements: Vec::new(),
+            weights: Vec::new(),
         });
         st.construct.push(crate::construct::Construct {
             feature: plane_feature,
             name: "WorkPlane".into(),
             geom: ConstructGeom::Plane(Plane::new(Vec3::new(0.0, 0.0, 15.0), Vec3::X, Vec3::Y).unwrap()),
             bodies: Vec::new(),
+            placements: Vec::new(),
+            weights: Vec::new(),
         });
 
         // 1. Origin plane XY

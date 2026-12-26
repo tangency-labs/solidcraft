@@ -6949,6 +6949,15 @@ impl Session {
                         self.pin_dropped_link_names();
                         self.settle_cap_names();
                     }
+                    // A body made or deleted can share its name with one a step weighs (#36623).
+                    if changed
+                        && !is_save
+                        && self.replacements == replacements
+                        && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+                        && cmd::follow_shared_names(self, &previous_doc)
+                    {
+                        self.refresh();
+                    }
                     // Checkpoint restoration restores matching provenance with history;
                     // its rollback delta must not re-mark the reverted owners.
                     if spec.id != "edit.restore_checkpoint" {
@@ -8872,8 +8881,9 @@ impl Session {
     }
 
     /// [`Session::loft_handles_at`] of the existing loft `edited` as `params` would redefine it: a
-    /// loft an older version made keeps how its sections are spaced, and unchanged connectors stay as
-    /// they were saved.
+    /// loft an older version made keeps how its sections are spaced, unchanged connectors stay as
+    /// they were saved, and a surface loft keeps whether it builds construction curves when `params`
+    /// leave that choice out.
     pub fn loft_handles_editing(
         &self,
         edited: Option<&str>,

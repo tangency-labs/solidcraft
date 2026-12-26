@@ -183,6 +183,8 @@ pub enum Mod {
         tolerance: String,
         range_unit: bool,
         radians_trig: bool,
+        /// The unit a curve brought from another design reads its plain numbers in, or empty.
+        units: String,
         three_d: bool,
     },
     /// `sketch.point.divide` (#8969): the curves picked are each divided into `count` pieces of equal
@@ -394,6 +396,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             tolerance: "0.01 mm".into(),
             range_unit: false,
             radians_trig: false,
+            units: String::new(),
             three_d: sketch_is_3d(app),
         },
         "sketch.point.divide" => Mod::Divide { count: "4".into() },
@@ -461,6 +464,7 @@ pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
         tolerance: format!("{} mm", eq.tolerance),
         range_unit: eq.x.is_some() && eq.variable_unit == VariableUnit::Range,
         radians_trig: eq.radians_trig,
+        units: eq.units.unwrap_or_default(),
         three_d,
     };
     let mut dialog = Dialog::new(Kind::SketchModify(kind), Vec::new());
@@ -1143,6 +1147,7 @@ pub fn rows(
             tolerance,
             range_unit,
             radians_trig,
+            units,
         } => {
             let note = if *radians_trig { "ui.equation_angles_legacy" } else { "ui.equation_angles_degrees" };
             let parametric = *form == 0;
@@ -1152,8 +1157,12 @@ pub fn rows(
                 ("x_start", "x_end", "x_unit", x_start, x_end, explicit_range_unit)
             };
             let uses_range_unit = *range_unit;
-            let mut fields =
-                vec![Field::hint("angle_units", solidcraft_ui_text::tr_by_id(note)), Field::choice("equation_form", "Form", form, &EQUATION_FORMS)];
+            let mut fields = vec![Field::hint("angle_units", solidcraft_ui_text::tr_by_id(note))];
+            let unit_note = (!units.is_empty()).then(|| tr!("ui.equation_copied_units", unit = units.as_str()));
+            if let Some(unit_note) = &unit_note {
+                fields.push(Field::hint("number_units", unit_note));
+            }
+            fields.push(Field::choice("equation_form", "Form", form, &EQUATION_FORMS));
             if parametric {
                 fields.push(Field::text("parametric_x", "x(t)", x, ""));
                 fields.push(Field::text("parametric_y", "y(t)", y, ""));
