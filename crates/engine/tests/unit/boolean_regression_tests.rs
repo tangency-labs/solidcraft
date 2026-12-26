@@ -3060,6 +3060,29 @@ fn an_intersect_takes_away_a_body_its_tool_only_touches_and_says_so() -> crate::
     Ok(())
 }
 
+/// #38620: Split Body with a closed tool parts a block along the tip of its notch as a cut does.
+/// The block is the 10 x 4 x 3 one of the test above, its notch's tip along the middle of the
+/// bottom face up to y = 2. The tool is a box round the open end, y < 1. The part inside it is
+/// two bodies that share the tip and no material, each (5 + 3.8) / 2 x 3 x 1 = 13.2 mm³. The rest
+/// is one body: 26.4 mm³ of notched block up to y = 2, joined to the 60 mm³ behind the notch.
+#[test]
+fn a_split_by_a_closed_tool_parts_a_notched_block_along_the_notchs_tip() -> crate::Result<()> {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"corner":[-5,0,0],"length":10,"width":4,"height":3,"body_name":"Block"}))?;
+    s.execute("sketch.create", &json!({"plane":{"origin":[0,-1,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"Notch"}))?;
+    s.execute("sketch.line", &json!({"points":[[0,0],[2,5],[-2,5]],"closed":true}))?;
+    s.execute("sketch.finish", &json!({}))?;
+    s.execute("solid.extrude", &json!({"sketch":"Notch","distance":-3,"operation":"cut"}))?;
+    s.execute("solid.box", &json!({"corner":[-6,-1,-1],"length":12,"width":2,"height":6,"body_name":"Tool","operation":"new"}))?;
+    s.execute("solid.split_body", &json!({"body":"Block","tool":{"body":"Tool","point":[0,1,1]},"tool_sheet":"body"}))?;
+    let mut pieces: Vec<f64> =
+        s.model.state().bodies.iter().filter(|b| b.name != "Tool").map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+    pieces.sort_by(f64::total_cmp);
+    let expected = [13.2, 13.2, 86.4];
+    assert!(pieces.len() == 3 && pieces.iter().zip(expected).all(|(v, e)| (v - e).abs() < 1e-6), "{pieces:?}");
+    Ok(())
+}
+
 /// A Combine cut, and a box or cylinder cut, whose tool lies clear of the body removes nothing
 /// and says so, naming the tool, as an extrude cut does (#9969). Moved to overlap half the body,
 /// each removes material and warns of nothing. `Base` is a 10 mm cube at the origin.
