@@ -7769,6 +7769,12 @@ impl Feature {
         !self.participant_features.is_empty() || self.kind.has_feature_body_inputs()
     }
 
+    /// Whether this is a Move with Copy that picks features: only an evaluation tells which bodies it
+    /// copies ([`Document::copied_bodies`]).
+    pub fn copies_by_feature(&self) -> bool {
+        matches!(&self.kind, FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty())
+    }
+
     /// Upstream features whose live bodies are dynamically targeted by this feature's boolean or
     /// hole operation (`FeatureKind::target_features` plus `Feature::participant_features`).
     pub fn all_target_features(&self) -> Vec<FeatureId> {
@@ -8481,6 +8487,12 @@ pub struct Document {
     /// saved; shared by this design's copies (a cache of the built beads, not an input).
     #[serde(skip)]
     pub weld_touches: crate::joints::WeldTouches,
+    /// Per Move with Copy that picks features, the bodies it copied, in the order of its copies, as
+    /// the last evaluation found them (#41327): the timeline alone cannot tell which bodies a feature
+    /// changed, nor the pieces a join left apart. A copy has its source's material by it. Never saved:
+    /// the session notes it after each evaluation, on opening too.
+    #[serde(skip)]
+    pub copied_bodies: std::sync::Arc<std::collections::BTreeMap<u64, Vec<String>>>,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
     #[serde(default, skip_serializing_if = "crate::render_settings::RenderSettings::is_empty")]
     pub render: std::sync::Arc<crate::render_settings::RenderSettings>,
@@ -9323,6 +9335,7 @@ impl Document {
             newer_file: None,
             container_generator: None,
             weld_touches: Default::default(),
+            copied_bodies: Default::default(),
             render: Default::default(),
             format: default_format(),
             format_pending: crate::format::pending_names(),
@@ -9490,6 +9503,14 @@ impl Document {
         remap_body_map(&mut self.body_offsets, pairs);
         remap_body_map(&mut self.body_components, pairs);
         let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+        // A rename need not evaluate the design again: the copies' sources have their new names at once.
+        if self.copied_bodies.values().flatten().any(|name| renames.contains_key(name.as_str())) {
+            for name in std::sync::Arc::make_mut(&mut self.copied_bodies).values_mut().flatten() {
+                if let Some(&new) = renames.get(name.as_str()) {
+                    *name = new.to_string();
+                }
+            }
+        }
         let targets: std::collections::HashSet<&str> = pairs.iter().map(|&(_, new)| new).collect();
         for f in &mut self.appearances.faces {
             if let Some(&new) = renames.get(f.body.as_str()) {
@@ -9815,6 +9836,8 @@ impl Document {
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
+            // read from the evaluation, never an edit
+            copied_bodies: _,
             body_name_log: _,
             newer_file,
             container_generator,
@@ -12090,6 +12113,8 @@ pub(crate) enum CopyMaterialSources<'a> {
 /// body and each seed it was copied from grew with the bodies times the timeline.
 pub(crate) struct BodyCreators<'a> {
     features: &'a [Feature],
+    /// [`Document::copied_bodies`].
+    copied_bodies: &'a std::collections::BTreeMap<u64, Vec<String>>,
     has_occurrences: bool,
     /// The index, built on the first lookup; `None` searches the timeline for each lookup.
     index: Option<std::cell::OnceCell<std::collections::HashMap<&'a str, (&'a Feature, usize)>>>,
@@ -12098,12 +12123,17 @@ pub(crate) struct BodyCreators<'a> {
 impl<'a> BodyCreators<'a> {
     /// For a single lookup: the timeline is searched.
     pub(crate) fn search(doc: &'a Document) -> Self {
-        BodyCreators { features: doc.lineage_features(), has_occurrences: !doc.occurrences.is_empty(), index: None }
+        BodyCreators {
+            features: doc.lineage_features(),
+            copied_bodies: &doc.copied_bodies,
+            has_occurrences: !doc.occurrences.is_empty(),
+            index: None,
+        }
     }
 
     /// For many lookups: the timeline is indexed on the first one.
     pub(crate) fn indexed(doc: &'a Document) -> Self {
-        BodyCreators { features: doc.lineage_features(), has_occurrences: !doc.occurrences.is_empty(), index: Some(std::cell::OnceCell::new()) }
+        BodyCreators { index: Some(std::cell::OnceCell::new()), ..Self::search(doc) }
     }
 
     /// The last active feature whose `body_names` holds `body`, and the first slot it has there.
@@ -12181,12 +12211,16 @@ impl<'a> BodyCreators<'a> {
                 if body_features.is_empty() {
                     bodies.get(idx).map(|b| b.0.as_str()).filter(|s| *s != body).map(CopyMaterialSources::Single)
                 } else {
-                    let seeds = self.move_copy_seeds(f.id, bodies, body_features);
-                    seeds
-                        .filter(|seeds| seeds.len() <= f.body_names.len())
-                        .and_then(|seeds| seeds.get(idx).copied())
-                        .filter(|s| *s != body)
-                        .map(CopyMaterialSources::Single)
+                    let seed = match self.copied_bodies.get(&f.id) {
+                        Some(copied) => copied.get(idx).map(String::as_str),
+                        // Not evaluated: what the timeline tells holds only while it has a source for
+                        // each copy. A body it misses would shift the ones after it.
+                        None => self
+                            .move_copy_seeds(f.id, bodies, body_features)
+                            .filter(|seeds| seeds.len() == f.body_names.len())
+                            .and_then(|seeds| seeds.get(idx).copied()),
+                    };
+                    seed.filter(|s| *s != body).map(CopyMaterialSources::Single)
                 }
             }
             _ => None,
@@ -12194,8 +12228,11 @@ impl<'a> BodyCreators<'a> {
         sources.unwrap_or(CopyMaterialSources::None)
     }
 
-    /// Ordered live seed body names for a `Move` copy that references `body_features`, matching
-    /// `resolve_body_inputs` order so each copied output inherits its source body's material even
+    /// What the timeline tells of the bodies a `Move` copy that references `body_features` copied, for a
+    /// design no evaluation has noted them for ([`Document::copied_bodies`]). It misses the bodies a
+    /// join or cut only changed, and the pieces a join left apart.
+    ///
+    /// The names are in the order of `resolve_body_inputs`, so each copy has its source body's material even
     /// when an earlier static or feature seed is suppressed, removed, or consumed. Returns `None`
     /// if an explicit seed might come from a placed occurrence whose liveness cannot be proven
     /// from `self.features` alone, preventing misaligned material inheritance.

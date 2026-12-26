@@ -4348,9 +4348,11 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        // Body-name pinning and dropped-link-name pinning (`#17229`) inspect per-feature results;
-        // fall back to full validation when the document statically needs either, or when the
-        // adopted final state reveals unpinned/unreserved body names.
+        // Body-name pinning and dropped-link-name pinning (`#17229`) inspect per-feature results, and
+        // so does noting which bodies a Move with Copy copied (#41327); fall back to full validation
+        // when the document statically needs any of them, or when the adopted final state reveals
+        // unpinned/unreserved body names.
+        let final_only = final_only && !Self::doc_copies_by_feature(&doc);
         let opened = if final_only && !Self::doc_needs_body_name_pinning(&doc) && !Self::doc_has_dropped_link_names(&doc) {
             let mut session = Self::opened_validating_final_only(doc, saved, validation);
             if session.model.has_unkept() {
@@ -4416,6 +4418,8 @@ impl Session {
         // 5,484-feature design). The pinned names are the ones the file's bodies have, so
         // opening is no change: the pinned design is the saved one.
         let unpinned = session.doc.reserved_body_names.is_empty() && session.doc.features.iter().all(|f| f.body_names.is_empty());
+        // Before `before`: read from the results, it is nothing opening changed.
+        session.note_copied_bodies();
         let before = session.doc.clone();
         session.pin_body_names();
         // Links whose design dropped a guessed name as it opened keep the name of what they were
