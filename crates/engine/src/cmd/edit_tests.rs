@@ -2357,10 +2357,22 @@ fn a_piece_made_while_a_cut_is_suppressed_keeps_its_move_when_that_cut_returns()
     let works = |s: &Session| s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none()));
 
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "name": "Bar", "body_name": "Body1"}));
-    run(&mut s, "solid.box", json!({"length": 1, "width": 30, "height": 30, "corner": [12, -10, -10], "operation": "cut", "name": "First", "targets": ["Body1"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "name": "Bar", "body_name": "Body1"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 1, "width": 30, "height": 30, "corner": [12, -10, -10], "operation": "cut", "name": "First", "targets": ["Body1"]}),
+    );
     run(&mut s, "timeline.suppress", json!({"features": ["First"], "suppressed": true}));
-    run(&mut s, "solid.box", json!({"length": 1, "width": 30, "height": 30, "corner": [5, -10, -10], "operation": "cut", "name": "Second", "targets": ["Body1"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 1, "width": 30, "height": 30, "corner": [5, -10, -10], "operation": "cut", "name": "Second", "targets": ["Body1"]}),
+    );
     let (piece, _) = measure(&s, 500.0);
     run(&mut s, "solid.move", json!({"bodies": [piece], "translate": [0, 0, 50], "name": "Lift"}));
     assert!((measure(&s, 500.0).1 - 55.0).abs() < 1e-6, "the second cut's piece starts lifted");
@@ -2375,10 +2387,22 @@ fn a_piece_made_while_a_cut_is_suppressed_keeps_its_move_when_that_cut_returns()
     assert!((measure(&s, 600.0).1 - 5.0).abs() < 1e-6, "the middle piece stays put");
 
     let mut joins = Session::default();
-    run(&mut joins, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "name": "Bar", "body_name": "Body1"}));
-    run(&mut joins, "solid.box", json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "First", "targets": ["Body1"]}));
+    run(
+        &mut joins,
+        "solid.box",
+        json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "name": "Bar", "body_name": "Body1"}),
+    );
+    run(
+        &mut joins,
+        "solid.box",
+        json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "First", "targets": ["Body1"]}),
+    );
     run(&mut joins, "timeline.suppress", json!({"features": ["First"], "suppressed": true}));
-    run(&mut joins, "solid.box", json!({"length": 8, "width": 10, "height": 10, "corner": [-8, -10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]}));
+    run(
+        &mut joins,
+        "solid.box",
+        json!({"length": 8, "width": 10, "height": 10, "corner": [-8, -10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]}),
+    );
     let (block, _) = measure(&joins, 800.0);
     run(&mut joins, "solid.move", json!({"bodies": [block], "translate": [0, 0, 50], "name": "Lift"}));
     assert!((measure(&joins, 800.0).1 - 55.0).abs() < 1e-6, "the second join's block starts lifted");
