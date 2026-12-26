@@ -9,6 +9,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_doc::point_cloud::{On, VIEW_FILTERS};
 use solidcraft_kernel::{Members, PointClass};
 
 use super::CommandSpec;
@@ -29,12 +30,12 @@ pub static COMMANDS: &[CommandSpec] =
         .contract(&CONTRACT)
         .output(output_schema_for::<PointCloudDeviationResult>)
         .params(
-            "cloud: id or name OR mesh: placed mesh body name (give exactly one); body: CAD body name; faces?: [face index] (default every face; \
+            "cloud: id or name OR mesh: placed mesh body name (give exactly one); body: CAD body name; shown_only?: bool (cloud only, default false); faces?: [face index] (default every face; \
              a face set is always unsigned); tolerance?: mm (0.0001 to 1000, default 0.1); max_samples? (1 to 2000000, default 100000: a larger \
              scan is sampled at every n-th point); signed?: bool (positive outside the material, negative inside, zero on the boundary; default \
              true for a body that encloses a volume measured on all its faces, refused for any other); worst? (0 to 1000, default 10); \
              per_point?: bool → cloud and cloud_points or mesh and mesh_vertices, body, faces, signed, sign_convention, tolerance_mm, \
-             sample_step, sampled, measured, failed, mean_abs_mm, mean_signed_mm, rms_mm, max_abs_mm, within_tolerance, within_tolerance_fraction, \
+             sample_step, sampled, measured, failed, left_out?, left_out_by?, sample_indices?, mean_abs_mm, mean_signed_mm, rms_mm, max_abs_mm, within_tolerance, within_tolerance_fraction, \
              outside, inside, on_boundary, worst: [{index, point, closest, distance_mm}], failures: [{index, reason}], distances (with per_point), \
              body_tolerance_mm, point_precision_mm (cloud only), warnings. Each sample measures one cloud point or shared mesh vertex in index \
              order against the exact faces, edges and vertices of the body. Both inputs keep their current placements. Statistics count each \
@@ -91,10 +92,15 @@ impl Samples<'_> {
         }
     }
 
-    fn describe(&self, warnings: &mut Vec<String>) -> DeviationSource {
+    /// Whether the view draws the source's cloud now ([`crate::view::point_cloud_shown`]).
+    fn cloud_shown(&self, s: &Session) -> bool {
+        matches!(self, Self::Cloud(cloud) if crate::view::point_cloud_shown(s, cloud))
+    }
+
+    fn describe(&self, s: &Session, shown_only: bool, warnings: &mut Vec<String>) -> DeviationSource {
         match self {
             Self::Cloud(cloud) => {
-                if !cloud.filters.is_empty() || !cloud.visible {
+                if !shown_only && (!cloud.filters.is_empty() || !self.cloud_shown(s)) {
                     warnings.push(
                         "the cloud's filters and visibility change only what the view shows: every point was a candidate to measure".to_string(),
                     );
@@ -165,6 +171,56 @@ enum Outcome {
     Failed(String),
 }
 
+/// How many rows qualify, their bit mask if filtered, and what filters were applied.
+fn shown_points(s: &Session, samples: &Samples<'_>, count: usize, shown_only: bool, cmd: &str) -> Result<(usize, Vec<u64>, Vec<String>)> {
+    let mut left_out_by = Vec::new();
+    let mut eligible = count;
+    let mut selected = Vec::new();
+    if shown_only {
+        let Samples::Cloud(cloud) = samples else {
+            return Err(bad(cmd, "`shown_only` needs a point cloud"));
+        };
+        // The view applies only the first filters. Never silently measure
+        // a different subset or treat a face property as a point property.
+        if cloud.filters.len() > VIEW_FILTERS {
+            return Err(bad(cmd, "keep at most four filters to measure the points shown in the view"));
+        }
+        for f in &cloud.filters {
+            if cloud.source(&f.property, On::Point).is_none() {
+                return Err(bad(cmd, format!("{} does not filter individual points", f.property)));
+            }
+            if !left_out_by.contains(&f.property) {
+                left_out_by.push(f.property.clone());
+            }
+        }
+        if !samples.cloud_shown(s) {
+            left_out_by = vec!["visibility".to_string()];
+            eligible = 0;
+        } else if !cloud.filters.is_empty() {
+            // One bit per source row. Evaluate the filters once, then choose the stride
+            // from the number of survivors, keeping the original point indices.
+            let filter = cloud.view_filter();
+            let watch = solidcraft_kernel::watch::current();
+            eligible = 0;
+            selected.reserve(count.div_ceil(64));
+            for start in (0..count).step_by(64) {
+                if watch.as_ref().is_some_and(|w| w.cancelled()) {
+                    return Err(EngineError::Cancelled(cmd.into()));
+                }
+                let mut bits = 0_u64;
+                for i in start..(start + 64).min(count) {
+                    if cloud.world_point(i).is_some_and(|p| filter.keeps(i, p)) {
+                        bits |= 1_u64 << (i - start);
+                    }
+                }
+                eligible += bits.count_ones() as usize;
+                selected.push(bits);
+            }
+        }
+    }
+    Ok((eligible, selected, left_out_by))
+}
+
 fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "pointcloud.deviation";
     let tolerance = number(cmd, p, "tolerance", TOLERANCE, 0.0001..=1000.0)?;
@@ -172,6 +228,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     let worst_count = number(cmd, p, "worst", WORST as f64, 0.0..=1000.0)? as usize;
     let want_signed = flag(cmd, p, "signed")?;
     let per_point = flag(cmd, p, "per_point")?.unwrap_or(false);
+    let shown_only = flag(cmd, p, "shown_only")?.unwrap_or(false);
     let body_name = match p.get("body") {
         Some(Value::String(n)) => n.clone(),
         _ => return Err(bad(cmd, "`body` must be a body name")),
@@ -224,19 +281,42 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         Samples::Cloud(cloud) => (cloud.len(), "cloud", "points"),
         Samples::Mesh { vertices, .. } => (vertices.len(), "mesh", "vertices"),
     };
-    let step = sample_step(count, max_samples);
-    let indices: Vec<usize> = (0..count).step_by(step).collect();
+    let (eligible, selected, left_out_by) = shown_points(s, &samples, count, shown_only, cmd)?;
+    let step = sample_step(eligible, max_samples);
+    let indices: Vec<usize> = if eligible == count || eligible == 0 {
+        (0..eligible).step_by(step).collect()
+    } else {
+        selected
+            .into_iter()
+            .enumerate()
+            .flat_map(|(block, mut bits)| {
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let offset = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(block * 64 + offset)
+                })
+            })
+            .step_by(step)
+            .collect()
+    };
     let mut warnings = Vec::new();
     if count == 0 {
         warnings.push(format!("the {kind} has no {unit}, so nothing was measured"));
+    } else if eligible == 0 {
+        warnings.push("no points are shown, so nothing was measured".to_string());
     }
     if step > 1 {
+        let count = eligible;
+        let qualifier = if shown_only { "shown " } else { "" };
         warnings.push(format!(
-            "the {kind} has {count} {unit}, more than max_samples ({max_samples}): one point in every {step} was measured, {} in all",
+            "the {kind} has {count} {qualifier}{unit}, more than max_samples ({max_samples}): one point in every {step} was measured, {} in all",
             indices.len()
         ));
     }
-    let source = samples.describe(&mut warnings);
+    let source = samples.describe(s, shown_only, &mut warnings);
 
     let outcomes: Vec<Outcome> = solidcraft_kernel::map_on_threads(&indices, THREADS, |&i| {
         let Some(point) = samples.point(i) else { return Outcome::Failed(format!("the point is missing from the {kind}")) };
@@ -339,6 +419,9 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         tolerance_mm: tolerance,
         sample_step: step,
         sampled: indices.len(),
+        left_out: shown_only.then_some(count - eligible),
+        left_out_by: shown_only.then_some(left_out_by),
+        sample_indices: (shown_only && per_point).then_some(indices),
         measured,
         failed,
         mean_abs_mm: mean(sum_abs),
@@ -593,6 +676,139 @@ mod tests {
         s2.execute("pointcloud.edit", &json!({"cloud": "scan", "units": "m"})).unwrap();
         let r = s2.execute("pointcloud.deviation", &json!({"cloud": "scan", "body": "Box"})).unwrap();
         assert!((f(&r, "max_abs_mm") - 2.0).abs() <= 1e-3, "{r}");
+    }
+
+    #[test]
+    fn only_a_cloud_supports_filtering_in_the_schema_contract_and_handler() {
+        let schema = crate::schema::input_schema_for::<super::PointCloudDeviationParams>().to_value();
+        let cmd = "pointcloud.deviation";
+        for (shown, valid) in [(true, false), (false, true)] {
+            let p = json!({"body":"Box", "mesh":"Scan", "shown_only":shown});
+            assert_eq!(crate::schema::tests::conforms(&schema, &schema, &p), valid);
+            assert_eq!(crate::schema::issues(cmd, &p).is_empty(), valid);
+        }
+        let pts: Vec<_> = (0..130).rev().map(|i| [i as f32, 4.0, 0.0]).collect();
+        let mut s = box_and_cloud("stride-shown", &pts);
+        s.execute("pointcloud.edit", &json!({"cloud": "scan", "filters": [{"property": "x", "range": [0, 66]}]})).unwrap();
+        let r = s.execute(cmd, &json!({"body":"Box", "cloud":"scan", "shown_only":true, "max_samples":3, "per_point":true})).unwrap();
+        assert_eq!(r["left_out"], 63);
+        assert_eq!(r["sample_indices"], json!([63, 86, 109]));
+        let output = crate::schema::output_schema_for::<super::PointCloudDeviationResult>().to_value();
+        assert!(crate::schema::tests::conforms(&output, &output, &r), "{r}");
+    }
+
+    #[test]
+    fn shown_points_omit_the_six_strays_around_a_plate() {
+        let mut points = Vec::new();
+        for x in 0..=40 {
+            for y in 0..=24 {
+                for z in 0..=10 {
+                    if x == 0 || x == 40 || y == 0 || y == 24 || z == 0 || z == 10 {
+                        points.push([x as f32, y as f32, z as f32]);
+                    }
+                }
+            }
+        }
+        assert_eq!(points.len(), 3202);
+        points.extend([[20., 12., 36.], [-15., 12., 5.], [55., 10., 8.], [20., -12., 4.], [30., 40., 12.], [10., 5., -9.]]);
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":24,"height":10,"corner":[0,0,0],"body_name":"Box"})).unwrap();
+        s.execute("pointcloud.insert", &json!({"path":ply("plate-strays", &points), "name":"scan"})).unwrap();
+        s.execute(
+            "pointcloud.edit",
+            &json!({"cloud":"scan","filters":[
+                {"property":"x","range":[0,40]}, {"property":"y","range":[0,24]}, {"property":"z","range":[0,10]}
+            ]}),
+        )
+        .unwrap();
+        let cmd = "pointcloud.deviation";
+        let all = s.execute(cmd, &json!({"cloud":"scan","body":"Box"})).unwrap();
+        // Five axial offsets and a corner offset of sqrt(16² + 2²) give 1611 mm² in all.
+        assert!(close(f(&all, "rms_mm"), (1611.0_f64 / 3208.0).sqrt()));
+        assert!(close(f(&all, "max_abs_mm"), 26.0));
+        let shown = s.execute(cmd, &json!({"cloud":"scan","body":"Box","shown_only":true})).unwrap();
+        assert_eq!(shown["left_out"], 6);
+        assert_eq!(shown["measured"], 3202);
+        assert!(close(f(&shown, "rms_mm"), 0.0));
+    }
+
+    #[test]
+    fn shown_points_are_filtered_before_sampling_and_keep_their_indices() {
+        let points: Vec<_> = (0..8).map(|i| [i as f32, 5.0, 11.0]).collect();
+        let mut s = box_and_cloud("shown", &points);
+        s.execute("pointcloud.edit", &json!({"cloud": "scan", "filters": [{"property": "x", "range": [1, 5]}]})).unwrap();
+        let cmd = "pointcloud.deviation";
+        let all = s.execute(cmd, &json!({"cloud": "scan", "body": "Box"})).unwrap();
+        assert_eq!(all["sampled"], 8);
+        assert!(all.get("left_out").is_none());
+        let params = json!({"cloud": "scan", "body": "Box", "shown_only": true, "per_point": true, "max_samples": 3});
+        let shown = s.execute(cmd, &params).unwrap();
+        assert_eq!(shown["cloud_points"], 8);
+        assert_eq!(shown["left_out"], 3);
+        assert_eq!(shown["left_out_by"], json!(["x"]));
+        assert_eq!(shown["sample_step"], 2);
+        assert_eq!(shown["sample_indices"], json!([1, 3, 5]));
+        assert_eq!(shown["distances"].as_array().map(Vec::len), Some(3));
+        s.execute("pointcloud.edit", &json!({"cloud": "scan", "visible": false})).unwrap();
+        let hidden = s.execute(cmd, &params).unwrap();
+        assert_eq!(hidden["sampled"], 0);
+        assert_eq!(hidden["left_out"], 8);
+        assert_eq!(hidden["left_out_by"], json!(["visibility"]));
+        assert!(hidden["rms_mm"].is_null());
+    }
+
+    #[test]
+    fn a_cloud_in_a_hidden_folder_has_no_shown_points() {
+        let mut s = box_and_cloud("folder", &[[1.0, 5.0, 11.0], [2.0, 5.0, 11.0]]);
+        let params = json!({"cloud": "scan", "body": "Box", "shown_only": true});
+        for visible in [true, false] {
+            s.execute("browser.visibility", &json!({"tree_folders": [crate::view::POINT_CLOUDS_FOLDER], "visible": visible})).unwrap();
+            let drawn = crate::view::shown_point_clouds(&s).count();
+            let r = s.execute("pointcloud.deviation", &params).unwrap();
+            assert_eq!((drawn, r["measured"].as_u64()), if visible { (1, Some(2)) } else { (0, Some(0)) }, "{r}");
+            assert_eq!(r["left_out_by"], if visible { json!([]) } else { json!(["visibility"]) });
+            // Without `shown_only` every point counts, in a hidden folder too.
+            let all = s.execute("pointcloud.deviation", &json!({"cloud": "scan", "body": "Box"})).unwrap();
+            assert_eq!(all["measured"], 2, "{all}");
+        }
+    }
+
+    #[test]
+    fn a_limit_counts_as_shown_in_the_single_precision_the_view_draws_with() {
+        // 0.1 as a 32-bit float lies a little above 0.1, and 0.3 a little above 0.3: the view rounds
+        // the limits the same way, so points on a limit are drawn.
+        let mut s = box_and_cloud("limits", &[[0.0, 5.0, 11.0], [0.1, 5.0, 11.0], [0.2, 5.0, 11.0], [0.3, 5.0, 11.0], [0.4, 5.0, 11.0]]);
+        let cmd = "pointcloud.deviation";
+        let params = json!({"cloud": "scan", "body": "Box", "shown_only": true, "per_point": true});
+        for (range, shown) in [([0.0, 0.1], json!([0, 1])), ([0.1, 0.3], json!([1, 2, 3])), ([0.31, 0.39], json!([]))] {
+            s.execute("pointcloud.edit", &json!({"cloud": "scan", "filters": [{"property": "x", "range": range}]})).unwrap();
+            assert_eq!(s.execute(cmd, &params).unwrap()["sample_indices"], shown, "{range:?}");
+        }
+    }
+
+    #[test]
+    fn a_named_value_past_the_views_32_is_not_shown() {
+        // The view holds a set of values as 32 bits from the smallest named one, here -1: 30 is
+        // the last it can show, 31 and 40 are named but never drawn.
+        let labels = [-1, 0, 30, 31, 40];
+        let names: Vec<String> = labels.iter().map(|v| format!("{v} n{v}")).collect();
+        let rows: String = labels.iter().enumerate().map(|(i, v)| format!("{} 5 11 {v}\n", i + 1)).collect();
+        let text = format!(
+            "ply\nformat ascii 1.0\ncomment role: {}\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty int role\nend_header\n{rows}",
+            names.join(", "),
+            labels.len()
+        );
+        let dir = crate::tests::Folder::new("deviation-labels");
+        let path = dir.path("scan.ply");
+        std::fs::write(&path, text).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+        s.execute("pointcloud.insert", &json!({"path": path, "name": "scan"})).unwrap();
+        let params = json!({"cloud": "scan", "body": "Box", "shown_only": true, "per_point": true});
+        for (values, shown) in [(json!([-1, 0, 30, 31, 40]), json!([0, 1, 2])), (json!([30, 40]), json!([2])), (json!([31, 40]), json!([]))] {
+            s.execute("pointcloud.edit", &json!({"cloud": "scan", "filters": [{"property": "role", "values": values}]})).unwrap();
+            assert_eq!(s.execute("pointcloud.deviation", &params).unwrap()["sample_indices"], shown, "{values}");
+        }
     }
 
     #[test]
