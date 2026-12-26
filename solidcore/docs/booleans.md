@@ -120,11 +120,35 @@ stepping off near-tangent ones). When the region found is shared by every mated 
 the wrong void/solid side of the operation, `recheck_wrong_void_region` (`merge/p1.rs`) checks
 clear-angle mated edges and, if all mated edges are near-tangent, an unmated edge midpoint or an
 internal point of the face before switching to a shared region on the kept side — leaving genuine
-void-space partition faces in void. A union and an intersection leave that failure to
+void-space partition faces in void. That check is skipped while an intersection loop is open,
+unless the classification settled and no common edge that reads clearly speaks against a face's
+class: a box side a hair inside a bore's wall touches it in a line that ends inside the side, which
+counts as an open loop but parts nothing (#37598). A face put elsewhere beside such a loop can leave
+the faces copied after it without a region they fit in, so a combine is done with the loop left open
+first (`LateSteps`, below). A union and an intersection
+leave that failure to
 the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
 proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
 prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
 retry of `union_copies` still starts with the plain union.
+
+A copied face that uses an edge twice (such a line drawn inside it) puts its second use in the part
+of the sector the first use left free (`slit_sector`, `topology/brep/p6.rs`). Where a face of A
+leaves the edge within 10° of the first use, rounding can make the narrow part between them read as
+a whole turn; the second use then goes in the other part, or the solid leaks out through the slit
+(#37598).
+
+That rule, and the one that reads a curve at a domain's end against that end
+(`SurfaceIntersector::is_gap_open`, #35332), each let some booleans build and make others fail, and
+so does the check for a face's side beside an open loop (above) once it puts a face elsewhere. Where
+one of the three makes a difference (`LateSteps`, `kernel.rs`), the app's combine is first done without
+them. It does the same with a curve in doubt beside a contact (`DoubtfulCurves`): it drops first what was
+dropped before there was a choice. Where that result does not stand, the combine is done again with every
+choice made, and then with each that came into it made otherwise by itself, the lens two cylinders
+crossing by a hair cut out of each other (`CylinderLenses`) too. The last is a short closed edge left
+where vertices were made one, between two faces that each have more edges (`ClosedEdges`): it is drawn
+into the vertex or kept, and deleted in that last try. Where none stands, the answer is the
+first, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
@@ -442,7 +466,10 @@ within the tolerance, and that result is taken if it stands (`session::settling_
 `solidcore-ops`; `ContactReadings::strict`). So it does where the result stands but came apart: the
 wall a tolerance thin can end as a solid of its own, two faces that meet all round, which passes
 the check beside its block and not alone. The result without the split is then taken if it stands in
-one piece (`session::settling_splits`). Two line edges whose ends then lie within
+one piece (`session::settling_splits`). The same retry holds for a vertex that splits an edge
+beside a seam of the other operand: it goes to the seam, and where the edge's own tolerance covers
+the seam's point (an edge read from a file up to 0.04 beside its face) a refused result is tried
+once more with the vertex left on the edge (`ContactReadings::on_loose_edges`). Two line edges whose ends then lie within
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;
@@ -560,7 +587,9 @@ inside the face, became a vertex short of the edge with the loop open beside it.
 
 **An edge that weaves about a face of the other operand.** A spline edge that should lie on a face of the other operand, and strays from it by the error of its own construction (a bead swept along a fitted helix on a cylinder: 8e-3 either way, against a body tolerance of 2e-5), crosses that face several times, and the face cuts a sliver off the edge's own faces between each two crossings. Those curves leave the edge and come back to it tangentially, farther from it than the band, so the run test above leaves them inside the face; imprinted, the slivers' sides run within tolerance of the edge and the result is refused ("Face has Coincident Edges") or the merge fails. After every pair is classified, `merge_runs_beside_edges` (`boolean/topology_intersector/edge_along_face.rs`) decides once per open B-spline edge, over the curves of all the other operand's faces in the edge's faces: when every piece that grazes the edge comes from a face on an analytic surface, is proved within one distance of the edge under 500 body tolerances (on enclosures) and runs parallel to it at both its ends, and at least one of those pieces has both its ends on the edge (it leaves the edge and returns: a weave, not a curve arriving at the edge), the edge's tolerance is raised to that distance and the pieces are classified as on the edge. When one grazing piece is not (it is farther off, turns into the face, or is cut by a fitted face, against which neither is the exact one), nothing changes for that edge. An edge on a line or a conic is never raised this way. The module's docs give the argument and what it does not cover; `a_bead_whose_edges_weave_about_a_cylinder_joins_to_it` (`solidcore-ops/tests/boolean.rs`) is the case.
 
-**A curve beside an edge both operands have.** Where some curve of the intersection is an edge of each operand from end to end, the operands share that edge, and a face of one at it can cross a face of the other at it at a shallow angle (a half joined to its mirror image, the walls leaning 6° to 7° out of the mirror plane). The two faces' curve is then fixed only to about the tolerance over the sine of that angle across the edge, and weaves about it, farther off than the band (1.4e-4 against a body tolerance of 1e-5). Imprinted, its pieces left slivers of both walls around the edge and the join was refused ("wrong sector"). `drop_runs_beside_shared_edges` (same module) drops every piece of that curve with both its ends on the shared edge, on both operands, when one of them is inside both faces and all are proved within 100 body tolerances of both copies of the edge, and raises the copies' tolerances to the largest distance. The faces may be fitted ones: the shared edge says where the boundary is. `a_half_with_leaning_end_walls_joins_to_its_mirror_image` (`solidcore-ops/tests/boolean.rs`) is the case.
+**A curve beside an edge both operands have.** Where some curve of the intersection is an edge of each operand from end to end, the operands share that edge, and a face of one at it can cross a face of the other at it at a shallow angle (a half joined to its mirror image, the walls leaning 6° to 7° out of the mirror plane). The two faces' curve is then fixed only to about the tolerance over the sine of that angle across the edge, and weaves about it, farther off than the band (1.4e-4 against a body tolerance of 1e-5). Imprinted, its pieces left slivers of both walls around the edge and the join was refused ("wrong sector"). `drop_runs_beside_shared_edges` (same module) drops every piece of that curve with both its ends on the shared edge, on both operands, when one of them is inside both faces and all are proved within 100 body tolerances of both copies of the edge, and raises the copies' tolerances to the largest distance. The faces may be fitted ones: the shared edge says where the boundary is. `a_half_with_leaning_end_walls_joins_to_its_mirror_image` (`solidcore-ops/tests/boolean.rs`) is the case. It drops them only where the walls cross at the edge, at a sine over 1/100 where the pieces' ends drop onto it: a round of varying radius starts along the wall of the slice a push takes off, and there the curve is what tells the two walls apart (#39489). An operation with such a curve whose result does not stand is done again by the other choices (`DoubtfulCurves`).
+
+**A curve with a loose end.** Where two faces run within the tolerance of each other, rounding decides whether the tracer finds a crossing, and one it finds can stop in the middle of both faces, joined to nothing. It divides neither face, and imprinted it left no region of the result bounded. `drop_curves_with_a_loose_end` (`topology_intersector/loose_end.rs`) drops it when its length times the largest sine between the faces along it is under the tolerance. Where the faces cross at an angle, a loose end is a curve the tracer lost, and it stays. An operation whose result does not stand is done again with every loose end kept, and with every one dropped (`DoubtfulCurves`).
 
 **A tangent touch that reaches the curve's end.** Where a curve touches a boundary edge tangentially, the distance between the two grows with the square of the distance from the touch, so the curve lies within the band of the edge over a stretch much longer than the band, and the point the intersector reports is some point of that stretch (an intersection curve arriving at a face's spline outline tangent to it: reported 2.4e-9 from the edge, 2.6e-4 before the curve's end on it). When the curve also ends on the edge within that stretch, the classification had two points on the edge for one touch, and the piece between them, within the band whatever it is, was taken for a run along the edge: the edge was split at both, and the imprint left a face with no area between them (the cut for a round on a cone's flat: an invalid body at one radius, refused at another, right at a third where the intersector happened to report the end). Now a point solution at which the two curves are tangent (upstream's tangency angle, five times the angle tolerance) is moved to an end of the classified interval when the piece of the curve from it to that end is proved within the band of the edge (`piece_within_band`) and so is the piece of the same parameter length on its other side. A run along the edge starts where the curve comes into the band, so the piece before a point of it is outside the band once it is as long as the run; a touch has the band on both sides. Two curves of nearly one curvature (two arcs whose axes lie 8.4e-5 apart) stay within the band of each other over a long stretch, any piece of which is a run: the stretch is a touch only when the curve is out of the band a twentieth of the classified interval before the solution, the size below which upstream takes a run for a tangent touch. Two curves that cross at a small angle meet at the solution itself: it is on the edge, where a point of a touch is off it by half its angle to the edge times its way to the touch, so a solution nearer the edge than an eighth of that product stays. An end at a vertex of the edge is that vertex's: only an end inside the edge, clear of both its vertices by the tolerance and the vertex's own tolerance together, takes the solution. A solution within the band's length of the end is that end already and stays (`snap_tangent_touch_to_end`, `intersect/curve_class/p3.rs`).
 
@@ -816,7 +845,12 @@ point goes to the closest proto vertex it is not proved apart from, so a point w
 reaches a second proto vertex (one made after it, or merely farther) leaves two proto vertices that
 nothing proves two places: once every face pair's proto vertices are made, each such pair is
 combined (`combine_proto_vertices_not_proved_apart`), and a proto edge between them becomes a
-self-loop that is dropped within its ends' reach or refused (WR-214). A box corner 1.58e-5 inside a
+self-loop that is dropped within its ends' reach or refused (WR-214), or kept where it is a ring
+whose ends both lie on the vertex, within its tolerance and the proto edge's: that is a closed edge on
+one vertex, and only the scraps beside it in the same proto edge are dropped (#39719). A scrap and a
+ring at one vertex are two proto edges to begin with, where the ring's midpoint is proved farther from
+the vertex than the scrap's hull reaches, by more than the capture distance: the scrap's midpoint lies
+on the ring, but the ring's does not lie on the scrap (`midpoint_leaves_definition`). A box corner 1.58e-5 inside a
 0.5 mm sphere (tess0033) crosses the sphere along its three edges 2.2e-5, 2.3e-5 and 9.9e-5 from the
 corner; the far crossing, on an edge 15° off the sphere, is fixed only to 1.2e-4 along it by one of
 its arcs, which reaches the corner: one point, the box and the sphere meeting there. A wall/round curve

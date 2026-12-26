@@ -159,15 +159,19 @@ mod smlib {
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
     /// a spherical face still fails, up to three times more with its sphere read another way
-    /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
+    /// ([`settled`]). Where one of the choices that let some booleans build and make others fail came
+    /// into it, all of that is done again with it made otherwise
+    /// ([`solidcore_ops::session::settling_choices`], #39510, #40067). A union of a body with a
+    /// spherical face that holds less than one of its pieces is tried again too, and refused where no
+    /// try holds them ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
+        let stood = |r: &Result<Option<Body>>| stands(r.as_ref().map(Option::as_ref)) && !lost(r);
         let contacts = || {
             solidcore_ops::session::settling_splits_held(
                 || boolean_as_read(a, b, op),
-                |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
+                stood,
                 |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
@@ -175,7 +179,7 @@ mod smlib {
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the second way now
-            let made = contacts();
+            let made = solidcore_ops::session::settling_choices(contacts, stood);
             match &made {
                 Ok(Some(body)) => {
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
@@ -191,7 +195,8 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
+        let right = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
+        let made = solidcore_ops::session::settling_choices(|| settled(&[a, b], contacts, right), right);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -339,7 +344,7 @@ mod smlib {
     fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
         match r {
             // (at [`Step::Check`] the operation has checked its result already)
-            Ok(Some(body)) if crate::validation::step() == Step::Defer => match crate::validation::check_decoded("SMLib boolean", body.record()) {
+            Ok(Some(body)) if crate::validation::step() == Step::Defer => match crate::validation::check_decoded_as_marked("SMLib boolean", body) {
                 Ok(check) => matches!(check, crate::validation::DecodedCheck::Valid),
                 Err(e) => stopped(&e),
             },
@@ -353,8 +358,64 @@ mod smlib {
         matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
     }
 
+    /// How thick a piece of a solid is on average at least, in millimetres, to be one somebody
+    /// made: ten times the tolerance the booleans work to. A leaf between two walls that all but
+    /// meet is thinner.
+    const LEAF: f64 = 1e-4;
+
+    /// The smallest piece somebody made, in cubic millimetres: a cube of about 0.05 mm. A chip left
+    /// where a wall runs a hair off a round can be thicker than a [`LEAF`], and is far smaller:
+    /// 0.000017 mm³ and less in the pushes it was seen in.
+    const CHIP: f64 = 1e-4;
+
+    /// `made`, what a boolean of `operands` gives, or its refusal where the boolean is done in a way
+    /// it was not before there was a choice ([`solidcore_ops::session::done_again_another_way`]) and
+    /// gives what no boolean of solids does, though the feature's check may accept it: an open body,
+    /// one without a positive volume, or one with a piece thinner than [`LEAF`] or smaller than
+    /// [`CHIP`]. Whether it passes the full check is for [`stands`] and [`passes`].
+    ///
+    /// Refused, the operation goes on as if there were no such way (#39740). The answer there was
+    /// before is left as it is, and nothing is asked of it.
+    fn sound(made: Result<Option<Body>>, operands: &[&Body]) -> Result<Option<Body>> {
+        let Ok(Some(body)) = &made else { return made };
+        if !solidcore_ops::session::done_again_another_way() || !operands.iter().all(|b| solid(b)) {
+            return made;
+        }
+        let leaf = |piece: &Body| crate::measure_mass(piece).map(|m| m.volume < CHIP || 2.0 * m.volume < LEAF * m.area);
+        let leaves = || -> Result<bool> {
+            for piece in body.lumps()? {
+                if leaf(&piece)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let what = if !solid(body) || !body.has_positive_volume() {
+            "is not a closed solid"
+        } else if body.material_region_count() > 1 && leaves().unwrap_or(true) {
+            "has a piece with no thickness"
+        } else {
+            return made;
+        };
+        // (stopped work cannot be measured, and is no answer about the bodies)
+        if crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+            return made;
+        }
+        Err(KernelError::Failed(format!("SMLib boolean: operation: done again another way, the result {what}")))
+    }
+
+    /// Whether `body` is a B-rep solid: material inside, and no shell left open.
+    fn solid(body: &Body) -> bool {
+        !body.is_mesh() && body.material_region_count() > 0 && body.topology().open_face_shells().is_empty()
+    }
+
     /// [`boolean`] with the contacts read as this thread's calls read them.
     fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        sound(boolean_as_given(a, b, op), &[a, b])
+    }
+
+    /// [`boolean_as_read`], its answer not looked at.
+    fn boolean_as_given(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         #[cfg(test)]
         TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;
@@ -486,12 +547,19 @@ mod smlib {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
-        let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
+        let right = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
+        let made = solidcore_ops::session::settling_choices(|| settled(bodies, contacts, right), right);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
     fn union_all_as_read(bodies: &[&Body]) -> Result<Body> {
+        let made = sound(union_all_as_given(bodies).map(Some), bodies)?;
+        made.ok_or_else(|| KernelError::Internal("a union came out empty".into()))
+    }
+
+    /// [`union_all_as_read`], its answer not looked at.
+    fn union_all_as_given(bodies: &[&Body]) -> Result<Body> {
         if bodies.len() > solidcraft_smlib::MAX_UNION_BREPS {
             return Err(KernelError::Invalid(format!("a union takes at most {} bodies", solidcraft_smlib::MAX_UNION_BREPS)));
         }

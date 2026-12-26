@@ -1477,28 +1477,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         #[cfg(feature = "usage-stats")]
         usage_http: Some(std::sync::Arc::new(usage_http)),
         ticket_secrets: Some(std::sync::Arc::new(Keychain("SolidCraft tickets"))),
-        show_in_folder: Some(Box::new(|path| {
-            let folder = std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new("."));
-            let mut command = std::process::Command::new(if cfg!(target_os = "windows") {
-                "explorer"
-            } else if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            });
-            command.arg(folder);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000);
-            }
-            if let Ok(mut child) = command.spawn() {
-                // The folder is open either way; a reaper thread the system refuses must not crash the app.
-                let _ = std::thread::Builder::new().name("show in folder reaper".into()).spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-        })),
+        show_in_folder: Some(Box::new(open_with::show_in_folder)),
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
         workshop_get: Some(std::sync::Arc::new(workshop_get)),

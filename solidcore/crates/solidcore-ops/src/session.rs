@@ -253,6 +253,14 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether this thread's operation is done in a way it was not before there was a choice
+/// ([`settling_choices`], [`ContactReadings::choose_otherwise`]). What it answers then may be valid and
+/// still not what the operation makes, so a caller can ask more of it than of the answer there was
+/// before.
+pub fn done_again_another_way() -> bool {
+    CONTACTS.with(|c| c.borrow().choose_otherwise())
+}
+
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
 /// where two surfaces coincide for a line along which they touch, or the other way round
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
@@ -342,7 +350,12 @@ fn settled<T>(
     attempt: &mut impl FnMut() -> T,
     stands: &impl Fn(&T) -> bool,
 ) -> (T, Option<bool>) {
-    let by = |reading| ContactReadings::by(reading).with_crossings(crossings);
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let by = |reading| {
+        ContactReadings::by(reading)
+            .with_crossings(crossings)
+            .choosing_as(&own)
+    };
     let mut readings = by(ContactReading::Exact);
     let mut first = reading_contacts(readings.clone(), &mut *attempt);
     if readings.gave_exact() {
@@ -356,6 +369,60 @@ fn settled<T>(
     }
     let others = readings.others().map(by).collect();
     settling(first, others, attempt, stands)
+}
+
+/// `attempt`, an operation whose booleans choose some ways they did not always go: they look for the
+/// lens two cylinders that cross by a hair cut out of each other's walls
+/// ([`solidcore::kernel::CylinderLenses`], tangency-labs/solidcraft#39510), take the late steps
+/// ([`solidcore::kernel::LateSteps`], tangency-labs/solidcraft#37951, #35339, #40067), and drop a
+/// curve in doubt beside a contact by the angle between the faces
+/// ([`solidcore::kernel::DoubtfulCurves`], tangency-labs/solidcraft#39489). Each lets some booleans
+/// build and makes others fail that built before it. A short closed edge left where vertices were
+/// made one is a choice too ([`solidcore::kernel::ClosedEdges`]), made first as it is by default.
+///
+/// It is done first as before there was a choice ([`ContactReadings::choosing_as_before`]), so what built
+/// then builds the same, in the same time. Where that answer does not stand (`stands`) and a choice
+/// makes a difference in it, it is done again with every choice made, and then with each that came into
+/// it made otherwise, one at a time ([`ContactReadings::other_choices`]). The first answer that stands
+/// is returned. Where none does, it is the first of all, a refusal too, with its own failure's words and
+/// code for [`take_failure_detail`] and [`take_failure_code`]: a caller may act on it, and one that is
+/// right may not stand, where a bound of a face in it can't be proved.
+///
+/// `attempt` is to settle all else in it, how contacts are read for one ([`settling_contacts`]).
+/// `stands` is asked only where a choice came into it. It is to be `true` for stopped work, which is
+/// then passed on and not tried again.
+pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let mut choosing = |by: &ContactReadings| {
+        let answer = reading_contacts(own.clone().choosing_as(by), &mut attempt);
+        // (whether it stands may be asked by work that fails in its own words)
+        (answer, take_failure_detail(), take_failure_code())
+    };
+    let put_back = |(answer, words, code): (T, Option<String>, Option<FailureCode>)| {
+        DETAIL.with(|d| d.replace(words));
+        CODE.with(|c| c.set(code));
+        answer
+    };
+    let before = ContactReadings::choosing_as_before();
+    let kept = choosing(&before);
+    if (!before.chose_apart() && before.other_choices().is_empty()) || stands(&kept.0) {
+        return put_back(kept);
+    }
+    let mut last = before;
+    if last.chose_apart() {
+        last = ContactReadings::default();
+        let made = choosing(&last);
+        if stands(&made.0) {
+            return put_back(made);
+        }
+    }
+    for other in last.other_choices() {
+        let made = choosing(&other);
+        if stands(&made.0) {
+            return put_back(made);
+        }
+    }
+    put_back(kept)
 }
 
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
@@ -390,10 +457,12 @@ fn settled_node_ends<T>(
     attempt: &mut impl FnMut() -> T,
     stands: &impl Fn(&T) -> bool,
 ) -> (T, Option<bool>, bool) {
+    let own = CONTACTS.with(|c| c.borrow().clone());
     let by = |ends| {
         ContactReadings::drawing(ends)
             .turning(turns)
             .with_crossings(crossings)
+            .choosing_as(&own)
     };
     let (straight, paired) = (by(NodeEnds::Straight), by(NodeEnds::Paired));
     let first = reading_contacts(straight.clone(), &mut *attempt);
@@ -565,7 +634,12 @@ pub(crate) fn ball_reading() -> BallReading {
 /// parts the body either way, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// `stands` and `whole` are asked only where a contact was in doubt or an edge was split so.
+/// An answer that does not stand is also tried with the vertices beside a seam left on their edges
+/// where one was moved off an edge whose tolerance covers the seam
+/// ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its face.
+///
+/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or a
+/// vertex was moved so.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -585,6 +659,7 @@ pub fn settling_splits_held<T>(
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
     let split = Cell::new(false);
+    let left_edge = Cell::new(false);
     // whether the last attempt's answer stands, where that was asked
     let asked = Cell::new(None);
     let ask = |answer: &T| {
@@ -602,33 +677,48 @@ pub fn settling_splits_held<T>(
         || {
             asked.set(None);
             let answer = attempt();
-            if CONTACTS.with(|c| c.borrow().split_at_tolerance()) {
-                split.set(true);
-            }
+            CONTACTS.with(|c| {
+                let readings = c.borrow();
+                split.set(split.get() || readings.split_at_tolerance());
+                left_edge.set(left_edge.get() || readings.left_a_loose_edge());
+            });
             answer
         },
         ask,
         refute,
     );
-    if !split.get() {
+    if !split.get() && !left_edge.get() {
         return first;
     }
     let stood = asked.get().unwrap_or_else(|| stands(&first));
-    if stood && whole(&first) {
+    if stood && (!split.get() || whole(&first)) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let unsplit = settling_contacts_held(
-        || {
-            asked.set(None);
-            let strict = CONTACTS.with(|c| c.borrow().strict());
-            reading_contacts(strict, &mut attempt)
-        },
-        ask,
-        refute,
-    );
-    if asked.get().unwrap_or_else(|| stands(&unsplit)) && (!stood || whole(&unsplit)) {
-        return unsplit;
+    let mut again = |readings: fn(&ContactReadings) -> ContactReadings| {
+        let answer = settling_contacts_held(
+            || {
+                asked.set(None);
+                let readings = CONTACTS.with(|c| readings(&c.borrow()));
+                reading_contacts(readings, &mut attempt)
+            },
+            ask,
+            refute,
+        );
+        let stands = asked.get().unwrap_or_else(|| stands(&answer));
+        (answer, stands)
+    };
+    if split.get() {
+        let (unsplit, stands) = again(ContactReadings::strict);
+        if stands && (!stood || whole(&unsplit)) {
+            return unsplit;
+        }
+    }
+    if left_edge.get() && !stood {
+        let (on_edge, stands) = again(ContactReadings::on_loose_edges);
+        if stands {
+            return on_edge;
+        }
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));

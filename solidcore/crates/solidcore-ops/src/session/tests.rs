@@ -1425,3 +1425,87 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
 }
+
+/// An operation is done first as before there was a choice, and where its answer does not stand and a
+/// choice came into it, again with every choice made and then with each that did made otherwise, one at
+/// a time. Where none stands, the answer is the first, with its own failure's words.
+#[test]
+fn an_operation_a_choice_came_into_is_done_again_with_it_made_otherwise() {
+    use solidcore::kernel::DoubtfulCurves;
+    // How each try chose: the late steps and the lenses in (`s`, `l`) or out, and the curves.
+    let run = |late: bool, lens: bool, curve: bool, right: &[&str]| {
+        let mut tries: Vec<String> = Vec::new();
+        let answer = settling_choices(
+            || {
+                let by = CONTACTS.with(|c| c.borrow().clone());
+                let steps = if by.late_steps().are_left_out() {
+                    ""
+                } else {
+                    "s"
+                };
+                let lenses = if by.lenses().are_left_out() { "" } else { "l" };
+                if late {
+                    let taken = u8::from(!by.late_steps().are_left_out());
+                    assert_eq!(by.late_steps().settle(1, 0), taken);
+                }
+                if lens && !by.lenses().are_left_out() {
+                    by.lenses().note();
+                }
+                if curve {
+                    by.note_shared_run_kept();
+                }
+                let curves = match by.doubtful_curves() {
+                    DoubtfulCurves::Measured => "",
+                    DoubtfulCurves::SharedRuns => " before",
+                    DoubtfulCurves::All => " all",
+                };
+                let way = format!("{steps}{lenses}{curves}");
+                DETAIL.with(|d| d.replace(Some(way.clone())));
+                tries.push(way.clone());
+                way
+            },
+            |r| right.contains(&r.as_str()),
+        );
+        assert_eq!(take_failure_detail().as_ref(), Some(&answer));
+        (answer, tries.join(","))
+    };
+    let gives = |answer: &str, tries: &str| (answer.to_owned(), tries.to_owned());
+    let before = "l before";
+    assert_eq!(run(false, false, false, &[]), gives(before, before));
+    assert_eq!(run(true, true, true, &[before]), gives(before, before));
+    // one choice came into it
+    assert_eq!(run(true, false, false, &["sl"]), gives("sl", "l before,sl"));
+    assert_eq!(run(true, false, false, &[]), gives(before, "l before,sl"));
+    assert_eq!(run(false, false, true, &[]), gives(before, "l before,sl"));
+    assert_eq!(run(false, true, false, &["s"]), gives("s", "l before,s"));
+    // more did
+    assert_eq!(run(true, false, true, &["l"]), gives("l", "l before,sl,l"));
+    assert_eq!(run(true, true, false, &[]), gives(before, "l before,sl,s"));
+    assert_eq!(
+        run(true, true, true, &[]),
+        gives(before, "l before,sl,l,sl before,s")
+    );
+}
+
+/// An operation that settles how it reads its contacts reads them by the choice it is done with, and
+/// what came into it there is known to the choice.
+#[test]
+fn a_choice_holds_for_every_reading_of_the_contacts() {
+    let mut tries = Vec::new();
+    let answer = settling_choices(
+        || {
+            settling_contacts(
+                || {
+                    let by = CONTACTS.with(|c| c.borrow().clone());
+                    let taken = u8::from(!by.late_steps().are_left_out());
+                    assert_eq!(by.late_steps().settle(1, 0), taken);
+                    tries.push(by.late_steps().are_left_out());
+                    tries.len()
+                },
+                |_| false,
+            )
+        },
+        |_| false,
+    );
+    assert_eq!((answer, tries), (1, vec![true, false]));
+}

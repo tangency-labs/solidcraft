@@ -166,7 +166,7 @@ use crate::intersect::point_class::{
     periodic_trim_witness, ClassGeometry, ClassObject, ClassObjectKind, PointClassType,
     PointClassification,
 };
-use crate::kernel::Kernel;
+use crate::kernel::{ClosedEdges, Kernel};
 use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -2608,16 +2608,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                     .filter(|m| m.class_kind() == ClassObjectKind::Vertex);
                                 let other_vtx = brep.edge_other_vertex(edge, Some(keep))?;
                                 let squeezed_vertex = other_vtx != Some(keep);
-                                let closed_pinch = if squeezed_vertex {
-                                    false
-                                } else {
-                                    is_closed_pinch_edge(&*brep, edge)?
-                                };
-                                if !squeezed_vertex && !closed_pinch {
-                                    // Never delete a closed edge that separates two distinct
-                                    // multi-edge faces: `delete_edge` would merge one face's
-                                    // boundary onto the other face's surface.
-                                    if separates_multi_edge_faces(&*brep, edge)? {
+                                let mut closed_pinch =
+                                    !squeezed_vertex && is_closed_pinch_edge(&*brep, edge)?;
+                                // Never delete a closed edge that separates two distinct
+                                // multi-edge faces: `delete_edge` would merge one face's
+                                // boundary onto the other face's surface. A boolean refused
+                                // so is done once more with such edges deleted.
+                                let kept = !squeezed_vertex
+                                    && !closed_pinch
+                                    && separates_multi_edge_faces(&*brep, edge)?;
+                                if closed_pinch || kept {
+                                    k.contact_readings().note_closed_edge();
+                                    if k.contact_readings().closed_edges() == ClosedEdges::Deleted {
+                                        closed_pinch = false;
+                                    } else if kept {
                                         continue;
                                     }
                                 }
@@ -2778,6 +2782,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                     <= reach
                             });
                             if !enclosed {
+                                continue;
+                            }
+                            // (what upstream leaves stays where such edges are deleted as it does)
+                            k.contact_readings().note_closed_edge();
+                            if k.contact_readings().closed_edges() == ClosedEdges::Deleted {
                                 continue;
                             }
                             let edge_mate = mates

@@ -15,6 +15,7 @@ pub mod curved_strip;
 mod duplicate_edge_run;
 mod edge_along_face;
 mod edge_touch;
+mod loose_end;
 pub mod p1;
 pub mod p2;
 pub mod p3;

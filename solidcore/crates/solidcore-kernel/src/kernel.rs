@@ -151,6 +151,21 @@ pub enum ContactReading {
     Exact,
 }
 
+/// Which ends of a cut crossing curve an intersection turns onto its branch where the curve was
+/// split at a point the two surfaces touch in, and how its UV curves follow (not upstream,
+/// tangency-labs/solidcraft#30928, #40041). Some joins of a torus and a cylinder that touches it
+/// need the one, and some shells whose offsets meet beside a loft's corner the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HookTurns {
+    /// An end whose curve moves by no more than the trace's tolerance; a UV curve whose end span
+    /// is not the 3D curve's gets its end leg from the turned 3D one.
+    #[default]
+    ByCurve,
+    /// An end whose control point moves by no more than that; every UV curve moves by the drop
+    /// of the 3D control point's move.
+    ByControlPoint,
+}
+
 /// How an intersection draws the last span of a crossing curve into a node, a point where the two
 /// surfaces touch and crossing curves meet (not upstream, tangency-labs/solidcraft#36869). An
 /// offset joins the pieces of a branch that runs through a node by their directions there. Where
@@ -183,22 +198,81 @@ enum Note {
     Exact = 1 << 2,
     /// An end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     PairTurned = 1 << 3,
+    /// A curve that leaves an edge both operands have and returns to it was kept, or would have been by
+    /// [`DoubtfulCurves::Measured`].
+    SharedRunKept = 1 << 4,
+    /// A curve joined to nothing was dropped, or would have been by [`DoubtfulCurves::Measured`].
+    LooseEndDropped = 1 << 5,
+    /// A curve joined to nothing was kept, or would have been by [`DoubtfulCurves::Measured`].
+    LooseEndKept = 1 << 6,
     /// An edge was split at a vertex exactly the tolerance off it
     /// ([`ContactReadings::strict`]).
     SplitAtTolerance = 1 << 7,
     /// The two [`HookTurns`] turned an end differently.
     HookInDoubt = 1 << 8,
+    /// Two walls cross at an angle a hair into each other (#36870).
+    Crossed = 1 << 9,
+    /// A short line leaving an edge was taken as running along it (#39060).
+    ShortLine = 1 << 10,
+    /// Two curves pass a near miss on either side (#39609).
+    PassedBeside = 1 << 11,
+    /// A near miss with a thin gap was taken as a touch (#39609).
+    ThinTouched = 1 << 12,
+    /// An edge was copied onto a face farther off it than the tolerance (#38386).
+    CopiedOff = 1 << 13,
+    /// An edge's offset was taken from another crossing (#37882).
+    CrossingChanged = 1 << 14,
+    /// Two crossings one vertex may stand for were each given one (#37966).
+    Apart = 1 << 15,
+    /// Two corners of a curve were made one (#38325).
+    CornersMerged = 1 << 16,
+    /// A vertex that splits an edge beside a seam was put on it (#39218).
+    PutOnSeam = 1 << 17,
+    /// A curve had a thin dip through a plane (#39024).
+    ThinDip = 1 << 18,
+    /// A step onto a near crossing of two branches was refused (#40934).
+    KeptApart = 1 << 19,
+    /// A step onto a near crossing of two branches was taken (#40934).
+    SteppedThrough = 1 << 20,
+    /// A short closed edge was left where vertices were made one ([`ClosedEdges`]).
+    ClosedEdgeLeft = 1 << 21,
 }
 
 impl Note {
+    /// Keeps this note in `record`.
+    fn keep_in(self, record: &AtomicU32) {
+        record.fetch_or(self as u32, Ordering::Relaxed);
+    }
+
+    /// Whether this note was kept in `record`.
+    fn is_in(self, record: &AtomicU32) -> bool {
+        record.load(Ordering::Relaxed) & self as u32 != 0
+    }
+
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 22] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
         Self::PairTurned,
+        Self::SharedRunKept,
+        Self::LooseEndDropped,
+        Self::LooseEndKept,
         Self::SplitAtTolerance,
         Self::HookInDoubt,
+        Self::Crossed,
+        Self::ShortLine,
+        Self::PassedBeside,
+        Self::ThinTouched,
+        Self::CopiedOff,
+        Self::CrossingChanged,
+        Self::Apart,
+        Self::CornersMerged,
+        Self::PutOnSeam,
+        Self::ThinDip,
+        Self::KeptApart,
+        Self::SteppedThrough,
+        Self::ClosedEdgeLeft,
     ];
 }
 
@@ -232,28 +306,14 @@ impl TraceEnds {
     }
 }
 
-/// Which ends of a cut crossing curve an intersection turns onto its branch where the curve was
-/// split at a point the two surfaces touch in, and how its UV curves follow (not upstream,
-/// tangency-labs/solidcraft#30928, #40041). Some joins of a torus and a cylinder that touches it
-/// need the one, and some shells whose offsets meet beside a loft's corner the other.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum HookTurns {
-    /// An end whose curve moves by no more than the trace's tolerance; a UV curve whose end span
-    /// is not the 3D curve's gets its end leg from the turned 3D one.
-    #[default]
-    ByCurve,
-    /// An end whose control point moves by no more than that; every UV curve moves by the drop
-    /// of the 3D control point's move.
-    ByControlPoint,
-}
-
 /// The [`ContactReading`], [`NodeEnds`] and [`HookTurns`] an operation's intersections use, and
 /// what was in doubt: which readings [`ContactReading::Measured`] gave, whether
 /// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, and whether the
-/// two [`HookTurns`] differed. A clone notes into the same record, so
-/// what an operation's worker threads read is known to the caller that made it.
+/// two [`HookTurns`] differed. A clone notes into the same record, so what an operation's worker
+/// threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
+    late_steps: LateSteps,
     reading: ContactReading,
     node_ends: NodeEnds,
     hook_turns: HookTurns,
@@ -261,7 +321,165 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    doubtful_curves: DoubtfulCurves,
+    closed_edges: ClosedEdges,
+    /// Which curves and closed edges were in doubt: a record apart from `given`, kept over every reading of the
+    /// contacts one way to choose is tried with ([`Self::choosing_as`]).
+    doubts: Arc<AtomicU32>,
     crossings: AddedCrossings,
+    loose_edges: LooseEdges,
+    lenses: CylinderLenses,
+}
+
+/// The lens two crossing cylinders cut out of each other's walls where they overlap by a hair
+/// (not upstream, tangency-labs/solidcraft#34616): whether an operation's booleans look for it, by
+/// the proof that a face is one (`boolean::wall_strips`) and by shorter steps off an edge where two
+/// surfaces part slowly (`query::edge`), and whether either came into it. So near the tolerance the
+/// lens's rim can bend too sharply for the body to pass its check
+/// (tangency-labs/solidcraft#39510); an operation refused where one of the two did is done again
+/// without both. A clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct CylinderLenses {
+    left_out: bool,
+    kept: Arc<AtomicBool>,
+}
+
+impl CylinderLenses {
+    /// Neither is done: the booleans read those walls as they did before #34616.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether such lenses are left out ([`Self::left_out`]).
+    #[must_use]
+    pub const fn are_left_out(&self) -> bool {
+        self.left_out
+    }
+
+    /// Notes that a face was proved to be such a lens, or a step was shortened for one.
+    pub fn note(&self) {
+        self.kept.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a face was proved to be such a lens, or a step was shortened for one.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.kept.load(Ordering::Relaxed)
+    }
+}
+
+/// Three steps that let some operations build and make others fail (not upstream): whether they are
+/// left out, and whether one gave something else than there was without it, or would have. A combine
+/// that is refused without them where one would have is done once more with them
+/// (`solidcore_ops::session::settling_choices`).
+/// A clone notes into the same record. The steps are:
+///
+/// - The second use a face makes of an edge drawn inside it goes in the other part of its sector
+///   where the part it was found in is a sliver (`slit_sector`, `topology::brep::p6`,
+///   tangency-labs/solidcraft#37598).
+/// - Where a curve that starts at a domain's end runs on is read against that end, not against the
+///   curve's own samples (`SurfaceIntersector::is_gap_open`, tangency-labs/solidcraft#35332).
+/// - A copied face is checked for the wrong side where an intersection loop is open but nothing
+///   beside it disagrees (`boolean::merge::p4`, tangency-labs/solidcraft#37598). A face put
+///   elsewhere so is on its right side there, but the faces copied after it can then fit in no
+///   region (tangency-labs/solidcraft#40067).
+#[derive(Clone, Debug, Default)]
+pub struct LateSteps {
+    left_out: bool,
+    told: Arc<AtomicBool>,
+    loop_taken_closed: Arc<AtomicBool>,
+}
+
+impl LateSteps {
+    /// The steps left out, with a record of their own.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the steps are left out.
+    #[must_use]
+    pub const fn are_left_out(&self) -> bool {
+        self.left_out
+    }
+
+    /// What to go by where a step gives `with` and there was `without`: `with`, noted where the two
+    /// differ, or `without` where the steps are left out, noted too.
+    #[must_use]
+    pub fn settle<T: PartialEq>(&self, with: T, without: T) -> T {
+        if with == without {
+            return with;
+        }
+        self.told.store(true, Ordering::Relaxed);
+        if self.left_out {
+            without
+        } else {
+            with
+        }
+    }
+
+    /// Whether an open intersection loop that nothing beside it speaks against is taken as closed,
+    /// so that the faces copied beside it are checked for the wrong side: noted where it is, as a
+    /// step that has told only once it put a face elsewhere ([`Self::note_face_put_elsewhere`]). Left
+    /// out, it has told here: whether a face would be put elsewhere is not known.
+    pub(crate) fn take_loop_closed(&self) -> bool {
+        if self.left_out {
+            self.told.store(true, Ordering::Relaxed);
+        } else {
+            self.loop_taken_closed.store(true, Ordering::Relaxed);
+        }
+        !self.left_out
+    }
+
+    /// Notes that a copied face was found on the wrong side and put in another region.
+    pub(crate) fn note_face_put_elsewhere(&self) {
+        if self.loop_taken_closed.load(Ordering::Relaxed) {
+            self.told.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether some step gave something else than there was without it, or left out, may have.
+    #[must_use]
+    pub fn told(&self) -> bool {
+        self.told.load(Ordering::Relaxed)
+    }
+}
+
+impl ContactReadings {
+    /// These readings, taking the late steps as `steps` says and noting them there.
+    #[must_use]
+    pub fn with_late_steps(self, steps: &LateSteps) -> Self {
+        Self {
+            late_steps: steps.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the late steps.
+    #[must_use]
+    pub const fn late_steps(&self) -> &LateSteps {
+        &self.late_steps
+    }
+}
+
+/// Where a boolean puts the vertex that splits an edge beside a seam of the other body, when the
+/// edge's own tolerance covers the seam's point (not upstream, tangency-labs/solidcraft#36678): an
+/// edge read from a file can lie 0.04 beside its face. The vertex goes to the seam, off the edge;
+/// a boolean may build only so, or only with the vertex on the edge. A clone notes into the same
+/// record.
+#[derive(Clone, Debug, Default)]
+struct LooseEdges {
+    /// The vertex stays on the edge ([`ContactReadings::on_loose_edges`]).
+    kept: bool,
+    /// Whether some vertex was put on the seam that the edge's tolerance would have kept.
+    left: Arc<AtomicBool>,
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -383,6 +601,22 @@ impl ContactReadings {
         &self.crossings
     }
 
+    /// These readings, taking the lenses of crossing cylinders as `lenses` says and noting them
+    /// there.
+    #[must_use]
+    pub fn with_lenses(self, lenses: &CylinderLenses) -> Self {
+        Self {
+            lenses: lenses.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the lenses of crossing cylinders.
+    #[must_use]
+    pub const fn lenses(&self) -> &CylinderLenses {
+        &self.lenses
+    }
+
     /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
     pub(crate) const fn adds_crossings(&self) -> bool {
         !self.crossings.left_out
@@ -435,12 +669,12 @@ impl ContactReadings {
 
     /// Keeps `note`.
     fn keep(&self, note: Note) {
-        self.given.fetch_or(note as u32, Ordering::Relaxed);
+        note.keep_in(&self.given);
     }
 
     /// Whether `note` was kept.
     fn has(&self, note: Note) -> bool {
-        self.given.load(Ordering::Relaxed) & note as u32 != 0
+        note.is_in(&self.given)
     }
 
     /// How contacts are read.
@@ -528,6 +762,215 @@ impl ContactReadings {
     }
 }
 
+/// Which curves of two faces that are tangent, or all but, are dropped: near such a contact
+/// rounding decides which curves the intersection finds, and a boolean may build with one of them
+/// and not without it, or the other way round (not upstream, tangency-labs/solidcraft#39489).
+///
+/// A *shared run* leaves an edge both operands have and returns to it. A *loose end* is a short
+/// curve that stops inside both faces, joined to nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DoubtfulCurves {
+    /// By the angle between the faces: a shared run where they cross at one, a loose end where
+    /// they stay within the tolerance of each other.
+    #[default]
+    Measured,
+    /// Every shared run and no loose end.
+    SharedRuns,
+    /// Every shared run and every loose end.
+    All,
+}
+
+/// What becomes of a short closed edge that is left where vertices nearer to each other than their
+/// tolerance are made one, and lies between two faces that each have more edges (not upstream). A
+/// boolean may build with it drawn into the vertex or kept, or only with it deleted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ClosedEdges {
+    /// It is drawn into the vertex where both faces run on past it, and else kept
+    /// (tangency-labs/solidcraft#37090).
+    #[default]
+    Kept,
+    /// It is deleted, which makes the two faces one, as upstream does.
+    Deleted,
+}
+
+/// What becomes of short closed edges ([`ClosedEdges`]), and whether there was one.
+impl ContactReadings {
+    /// These readings with short closed edges treated as `edges` says. They note into the same
+    /// record.
+    #[must_use]
+    pub fn with_closed_edges(&self, edges: ClosedEdges) -> Self {
+        Self {
+            closed_edges: edges,
+            ..self.clone()
+        }
+    }
+
+    /// What becomes of short closed edges.
+    #[must_use]
+    pub const fn closed_edges(&self) -> ClosedEdges {
+        self.closed_edges
+    }
+
+    /// Notes that a short closed edge was left that the two [`ClosedEdges`] treat differently.
+    pub(crate) fn note_closed_edge(&self) {
+        Note::ClosedEdgeLeft.keep_in(&self.doubts);
+    }
+}
+
+/// How curves in doubt are read ([`DoubtfulCurves`]), and which there were.
+impl ContactReadings {
+    /// These readings with the curves in doubt dropped by `curves`. They note into the same
+    /// record.
+    #[must_use]
+    pub fn with_doubtful_curves(&self, curves: DoubtfulCurves) -> Self {
+        Self {
+            doubtful_curves: curves,
+            ..self.clone()
+        }
+    }
+
+    /// Which curves in doubt are dropped.
+    #[must_use]
+    pub const fn doubtful_curves(&self) -> DoubtfulCurves {
+        self.doubtful_curves
+    }
+
+    /// Notes that a shared run was kept, or would have been by [`DoubtfulCurves::Measured`].
+    pub fn note_shared_run_kept(&self) {
+        Note::SharedRunKept.keep_in(&self.doubts);
+    }
+
+    /// Notes that a loose end was dropped (`dropped`) or kept, or would have been by
+    /// [`DoubtfulCurves::Measured`].
+    pub(crate) fn note_loose_end(&self, dropped: bool) {
+        let note = if dropped {
+            Note::LooseEndDropped
+        } else {
+            Note::LooseEndKept
+        };
+        note.keep_in(&self.doubts);
+    }
+
+    /// The choices that would have dropped other curves than [`DoubtfulCurves::Measured`] did, so
+    /// an operation that failed may succeed by one: none where no curve was in doubt.
+    pub fn other_curves(&self) -> impl Iterator<Item = DoubtfulCurves> {
+        let has = |note: Note| note.is_in(&self.doubts);
+        let (kept, dropped) = (has(Note::SharedRunKept), has(Note::LooseEndDropped));
+        [
+            (kept || dropped, DoubtfulCurves::SharedRuns),
+            // (with no loose end, both choices drop the same)
+            (
+                has(Note::LooseEndKept) || (kept && dropped),
+                DoubtfulCurves::All,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(differs, other)| differs.then_some(other))
+    }
+}
+
+/// The choices an operation makes that there were not before (not upstream): whether it looks for the
+/// lenses of crossing cylinders ([`CylinderLenses`]), takes the late steps ([`LateSteps`]), which
+/// curves in doubt it drops ([`DoubtfulCurves`]), and what becomes of short closed edges
+/// ([`ClosedEdges`]).
+impl ContactReadings {
+    /// These readings, choosing as `other` does and noting what came into it there.
+    #[must_use]
+    pub fn choosing_as(self, other: &Self) -> Self {
+        Self {
+            late_steps: other.late_steps.clone(),
+            lenses: other.lenses.clone(),
+            doubtful_curves: other.doubtful_curves,
+            closed_edges: other.closed_edges,
+            doubts: other.doubts.clone(),
+            ..self
+        }
+    }
+
+    /// The readings that choose as every operation did before there was a choice: the late steps left
+    /// out and every shared run too, no loose end dropped. The lenses are looked for.
+    #[must_use]
+    pub fn choosing_as_before() -> Self {
+        Self::default()
+            .with_late_steps(&LateSteps::left_out())
+            .with_doubtful_curves(DoubtfulCurves::SharedRuns)
+    }
+
+    /// Whether these choose otherwise than [`Self::choosing_as_before`].
+    #[must_use]
+    pub fn choose_otherwise(&self) -> bool {
+        !self.late_steps.are_left_out()
+            || self.lenses.are_left_out()
+            || self.doubtful_curves != DoubtfulCurves::SharedRuns
+            || self.closed_edges != ClosedEdges::Kept
+    }
+
+    /// Whether [`Self::choosing_as_before`] and the readings by default choose otherwise somewhere in
+    /// what was done with these, one of the two: known once it is done.
+    #[must_use]
+    pub fn chose_apart(&self) -> bool {
+        self.late_steps.told() || self.chose_curves_apart()
+    }
+
+    /// Whether [`DoubtfulCurves::Measured`] and [`DoubtfulCurves::SharedRuns`] drop other curves.
+    fn chose_curves_apart(&self) -> bool {
+        self.other_curves().any(|o| o == DoubtfulCurves::SharedRuns)
+    }
+
+    /// What an operation that failed as it was done before there was a choice, and with every choice
+    /// as it is made by default, may succeed by: each choice that came into it, noted in these, made
+    /// otherwise by itself. Two of them made otherwise at once built nothing that neither did alone,
+    /// over 2183 parts. The late steps and the shared runs are each left out alone only where the other
+    /// came into it too: else that is what was done before there was a choice.
+    #[must_use]
+    pub fn other_choices(&self) -> Vec<Self> {
+        let first = Self::default;
+        let mut others = Vec::new();
+        if self.late_steps.told() && self.chose_curves_apart() {
+            others.push(first().with_late_steps(&LateSteps::left_out()));
+            others.push(first().with_doubtful_curves(DoubtfulCurves::SharedRuns));
+        }
+        if self.other_curves().any(|o| o == DoubtfulCurves::All) {
+            others.push(first().with_doubtful_curves(DoubtfulCurves::All));
+        }
+        if self.lenses.any() {
+            others.push(first().with_lenses(&CylinderLenses::left_out()));
+        }
+        if Note::ClosedEdgeLeft.is_in(&self.doubts) {
+            others.push(first().with_closed_edges(ClosedEdges::Deleted));
+        }
+        others
+    }
+}
+
+impl ContactReadings {
+    /// These readings with the vertex that splits an edge beside a seam of the other body left on
+    /// the edge where the edge's own tolerance covers the seam's point, not moved to the seam.
+    /// They note into the same record.
+    #[must_use]
+    pub fn on_loose_edges(&self) -> Self {
+        let mut readings = self.clone();
+        readings.loose_edges.kept = true;
+        readings
+    }
+
+    /// Whether such a vertex stays on its edge ([`Self::on_loose_edges`]); where it does not, that
+    /// is noted ([`Self::left_a_loose_edge`]).
+    pub(crate) fn keeps_on_loose_edge(&self) -> bool {
+        if !self.loose_edges.kept {
+            self.loose_edges.left.store(true, Ordering::Relaxed);
+        }
+        self.loose_edges.kept
+    }
+
+    /// Whether a vertex was moved to a seam that [`Self::on_loose_edges`] leaves on its edge, so
+    /// an operation that failed with these may succeed with those.
+    #[must_use]
+    pub fn left_a_loose_edge(&self) -> bool {
+        self.loose_edges.left.load(Ordering::Relaxed)
+    }
+}
+
 /// Memoisation caches owned by a [`Kernel`] (upstream `SmCacheMgr*`).
 ///
 /// Clearing must never change results, only speed.
@@ -568,6 +1011,11 @@ pub struct Caches {
     /// option, only the import's narrow seam. (tangency-labs/solidcore#3368 makes the proved
     /// raise fast enough for import and removes the sampled path.)
     pub(crate) prove_lazy_trim_raise: bool,
+    /// Not upstream (tangency-labs/solidcraft#37409): whether such a trim of a long edge
+    /// (`topology::edgeuse::p3`'s `SEWN_EDGE_KNOTS`) raises it by its sampled distance, as a
+    /// file's import asks while it sews the faces it read
+    /// ([`Kernel::with_long_trims_sampled`]). Crate-private: not a kernel option.
+    pub(crate) sample_long_trim_raise: bool,
     /// Not upstream (#21105): whether a UV trim built now leaves its edge's tolerance as
     /// it is, as `SetUVTrimCurve` does on a B-rep marked `m_bValidateOnly`. Set only for
     /// the duration of a validate-only tolerance pass ([`Kernel::with_held_trim_raise`]),
@@ -668,6 +1116,7 @@ impl Default for Caches {
             face_box_memo: Arc::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
+            sample_long_trim_raise: false,
             hold_trim_raise: Cell::new(false),
             origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
@@ -692,6 +1141,7 @@ impl Caches {
     pub fn clear(&mut self) {
         *self = Self {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
+            sample_long_trim_raise: self.sample_long_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
@@ -831,6 +1281,7 @@ pub struct WorkCounters {
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
+    keep_feature_edge_drops: Cell<u64>,
     proto_edge_intersections: Cell<u64>,
     shell_traversal_faces: Cell<u64>,
     proto_vertex_point_solves: Cell<u64>,
@@ -918,6 +1369,7 @@ pub struct WorkCounters {
     face_trim_domains: Cell<u64>,
     flat_wall_snapshots: Cell<u64>,
     heal_candidate_snapshots: Cell<u64>,
+    heal_undo_records: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
 }
@@ -981,6 +1433,13 @@ impl WorkCounters {
     #[must_use]
     pub fn keep_feature_creases(&self) -> u64 {
         self.keep_feature_creases.get()
+    }
+
+    /// Points keep features drops on a crease or rim curve to find whether an edge lies along
+    /// it (`edge_along`). Not the fork's.
+    #[must_use]
+    pub fn keep_feature_edge_drops(&self) -> u64 {
+        self.keep_feature_edge_drops.get()
     }
 
     /// Curve intersections a boolean ran to split its proto edges where they cross
@@ -1693,13 +2152,22 @@ impl WorkCounters {
         self.flat_wall_snapshots.get()
     }
 
-    /// Copies of a whole B-rep that the partial-coincidence heal took to try a candidate edit
-    /// and roll it back if refused (`heal::partial_coincidence`'s rollback guard). A candidate
-    /// its certification refuses takes none (#32995): with one copy each, the heal grew with
-    /// the candidates times the body's size. Not the fork's.
+    /// Candidate edits the partial-coincidence heal tried so that it could roll them back if
+    /// refused (`heal::partial_coincidence`'s rollback guard). A candidate its certification
+    /// refuses is not tried (#32995): with a copy of the B-rep each, the heal grew with the
+    /// candidates times the body's size. Not the fork's.
     #[must_use]
     pub fn heal_candidate_snapshots(&self) -> u64 {
         self.heal_candidate_snapshots.get()
+    }
+
+    /// Records (topology and its geometry, and the notification records) copied so that a
+    /// refused heal edit could be put back (`Brep::with_undo_log`): those the edit wrote.
+    /// With a copy of the whole B-rep for each edit, the heal grew with its edits times the
+    /// body's size (#36256). Not the fork's.
+    #[must_use]
+    pub fn heal_undo_records(&self) -> u64 {
+        self.heal_undo_records.get()
     }
 
     /// Checks of a B-rep as it was before a candidate edit of the partial-coincidence heal
@@ -1728,6 +2196,7 @@ impl WorkCounters {
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
+        self.keep_feature_edge_drops.set(0);
         self.proto_edge_intersections.set(0);
         self.shell_traversal_faces.set(0);
         self.proto_vertex_point_solves.set(0);
@@ -1815,6 +2284,7 @@ impl WorkCounters {
         self.face_trim_domains.set(0);
         self.flat_wall_snapshots.set(0);
         self.heal_candidate_snapshots.set(0);
+        self.heal_undo_records.set(0);
         self.heal_candidate_checks.set(0);
         self.inner_shell_ray_solves.set(0);
     }
@@ -2118,6 +2588,12 @@ impl WorkCounters {
             .set(self.keep_feature_creases.get().saturating_add(1));
     }
 
+    /// Counts one point keep features drops on a curve to find whether an edge lies along it.
+    pub fn add_keep_feature_edge_drop(&self) {
+        self.keep_feature_edge_drops
+            .set(self.keep_feature_edge_drops.get().saturating_add(1));
+    }
+
     /// Counts one curve intersection of two proto edges.
     pub(crate) fn add_proto_edge_intersection(&self) {
         self.proto_edge_intersections
@@ -2200,10 +2676,17 @@ impl WorkCounters {
             .set(self.flat_wall_snapshots.get().saturating_add(1));
     }
 
-    /// Counts one copy of a B-rep taken to try a partial-coincidence heal candidate.
+    /// Counts one partial-coincidence heal candidate tried under the rollback guard.
     pub(crate) fn add_heal_candidate_snapshot(&self) {
         self.heal_candidate_snapshots
             .set(self.heal_candidate_snapshots.get().saturating_add(1));
+    }
+
+    /// Counts `records` copied to be able to put back a heal edit.
+    pub(crate) fn add_heal_undo_records(&self, records: usize) {
+        let records = u64::try_from(records).unwrap_or(u64::MAX);
+        self.heal_undo_records
+            .set(self.heal_undo_records.get().saturating_add(records));
     }
 
     /// Counts one check of a B-rep as it was before a partial-coincidence heal candidate.
@@ -2248,6 +2731,7 @@ impl WorkCounters {
             loops_classified,
             wall_body_copies,
             keep_feature_creases,
+            keep_feature_edge_drops,
             proto_edge_intersections,
             shell_traversal_faces,
             proto_vertex_point_solves,
@@ -2335,6 +2819,7 @@ impl WorkCounters {
             face_trim_domains,
             flat_wall_snapshots,
             heal_candidate_snapshots,
+            heal_undo_records,
             heal_candidate_checks,
             inner_shell_ray_solves,
         } = self;
@@ -2347,6 +2832,7 @@ impl WorkCounters {
             loops_classified,
             wall_body_copies,
             keep_feature_creases,
+            keep_feature_edge_drops,
             proto_edge_intersections,
             shell_traversal_faces,
             proto_vertex_point_solves,
@@ -2434,6 +2920,7 @@ impl WorkCounters {
             face_trim_domains,
             flat_wall_snapshots,
             heal_candidate_snapshots,
+            heal_undo_records,
             heal_candidate_checks,
             inner_shell_ray_solves,
         ]
@@ -3368,6 +3855,7 @@ impl Kernel {
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                sample_long_trim_raise: k.caches.sample_long_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
                 // (and trims meet at a vertex as the caller's do)
@@ -3600,6 +4088,25 @@ impl Kernel {
         self.caches.prove_lazy_trim_raise = false;
         let out = f(self);
         self.caches.prove_lazy_trim_raise = proved;
+        out
+    }
+
+    /// Internal to file import, not a kernel option: runs `f` with the UV trims built on long
+    /// edges (more than 256 knots) raised by their sampled distance, as with "Certify
+    /// geometry" off, or by the drop's own distance where that declines, instead of the proved
+    /// one, then restores the proved raise. Every other edge is raised as without it.
+    ///
+    /// Sewing the faces of a file proves each trim again for every place it is asked at, and
+    /// one proof cuts the edge at each of its knots first: a part with a thread's edges of
+    /// 8,192 arcs took most of an hour to open (tangency-labs/solidcraft#37409). For a part that
+    /// `topology::edgeuse::p3::has_very_long_edges` says it of. The result's
+    /// check is the one every stitch has. As with [`Kernel::with_sampled_trim_raise`], a faster
+    /// proof is what removes this path.
+    #[doc(hidden)]
+    pub fn with_long_trims_sampled<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = std::mem::replace(&mut self.caches.sample_long_trim_raise, true);
+        let out = f(self);
+        self.caches.sample_long_trim_raise = held;
         out
     }
 
@@ -3863,6 +4370,84 @@ mod tests {
             UpstreamFixes::all().flags().count(),
             UpstreamFixes::NAMES.len()
         );
+    }
+
+    /// Each choice that would drop other curves than were dropped is offered, and no other.
+    #[test]
+    fn the_other_choices_of_doubtful_curves_differ_from_the_one_made() {
+        use DoubtfulCurves::{All, SharedRuns};
+        let offered = |run_kept: bool, ends: &[bool]| {
+            let r = ContactReadings::default();
+            if run_kept {
+                r.note_shared_run_kept();
+            }
+            for &dropped in ends {
+                r.note_loose_end(dropped);
+            }
+            r.other_curves().collect::<Vec<_>>()
+        };
+        assert_eq!(offered(false, &[]), []);
+        assert_eq!(offered(true, &[]), [SharedRuns]);
+        assert_eq!(offered(false, &[true]), [SharedRuns]);
+        assert_eq!(offered(false, &[false]), [All]);
+        assert_eq!(offered(true, &[true]), [SharedRuns, All]);
+        assert_eq!(offered(true, &[false]), [SharedRuns, All]);
+        assert_eq!(offered(false, &[true, false]), [SharedRuns, All]);
+    }
+
+    /// What came into it is noted by the choices there were before as by those of today, and each
+    /// choice that did is made otherwise by itself.
+    #[test]
+    fn each_choice_that_came_into_it_is_made_otherwise_alone() {
+        use DoubtfulCurves::{All, Measured, SharedRuns};
+        let ways = |note: &dyn Fn(&ContactReadings)| {
+            let of = |r: ContactReadings| {
+                note(&r);
+                let otherwise = |o: &ContactReadings| {
+                    assert!(o.choose_otherwise());
+                    let (late, lens) = (o.late_steps().are_left_out(), o.lenses().are_left_out());
+                    // (a closed edge deleted, alone)
+                    if o.closed_edges() == ClosedEdges::Deleted {
+                        assert_eq!((late, lens, o.doubtful_curves()), (false, false, Measured));
+                        return None;
+                    }
+                    Some((late, lens, o.doubtful_curves()))
+                };
+                let others: Vec<_> = r.other_choices().iter().map(otherwise).collect();
+                (r.chose_apart(), others)
+            };
+            let before = of(ContactReadings::choosing_as_before());
+            assert_eq!(before, of(ContactReadings::default()));
+            before
+        };
+        let late = |r: &ContactReadings| {
+            let taken = u8::from(!r.late_steps().are_left_out());
+            assert_eq!(r.late_steps().settle(1, 0), taken);
+        };
+        let late_alone = Some((true, false, Measured));
+        let lens_alone = Some((false, true, Measured));
+        let runs_alone = Some((false, false, SharedRuns));
+        let all_alone = Some((false, false, All));
+        assert_eq!(ways(&|_| ()), (false, vec![]));
+        assert_eq!(ways(&late), (true, vec![]));
+        assert_eq!(ways(&|r| r.lenses().note()), (false, vec![lens_alone]));
+        assert_eq!(
+            ways(&|r| {
+                late(r);
+                r.lenses().note();
+                r.note_shared_run_kept();
+                r.note_loose_end(true);
+            }),
+            (true, vec![late_alone, runs_alone, all_alone, lens_alone])
+        );
+        assert_eq!(ways(&|r| r.note_shared_run_kept()), (true, vec![]));
+        assert_eq!(ways(&|r| r.note_loose_end(false)), (false, vec![all_alone]));
+        assert_eq!(
+            ways(&ContactReadings::note_closed_edge),
+            (false, vec![None])
+        );
+        assert!(!ContactReadings::choosing_as_before().choose_otherwise());
+        assert!(ContactReadings::default().choose_otherwise());
     }
 
     /// Each note is read back as itself alone, and a clone keeps into the same record.
