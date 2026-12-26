@@ -8,16 +8,20 @@
 //! the chamfer (solidcraft#38840). A pocket in the top of a
 //! boss that stands out of a chamfer is kept.
 
+use std::collections::BTreeSet;
+
 use solidcore::blend::band_islands::{islands_in_band, BandIsland, BandSize};
 use solidcore::blend::fillet_executive::session::{
     noting_narrow_rims, with_features_kept_in_fills,
 };
 use solidcore::math::Point3;
-use solidcore::topology::edge;
+use solidcore::query::brep::{face_hits, Ray};
+use solidcore::topology::{edge, FaceId};
 
 use super::{point, round_bands, BandFeatureKind};
 use crate::blend::{side_size, Blend, ChamferSecond};
 use crate::body::Body;
+use crate::session::with_body;
 use crate::{Error, Order, PointClass, Result};
 
 /// The hole or boss of `body` beside its edge `edge` (an index in `order.edges`) that `made`,
@@ -43,7 +47,7 @@ pub fn lost_beside(
     let Some(&e) = input.edges.get(edge) else {
         return Ok(None);
     };
-    let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
+    let islands = with_body("blend_band_features", &copy, |k, b| {
         let mut picked = Vec::new();
         for kind in [Blend::Round, Blend::Chamfer] {
             let bands = round_bands(k, b, kind, &[e], &[reach])?;
@@ -211,7 +215,7 @@ impl Watch {
     /// # Errors
     /// A classification's cancellation, and running out of fuel.
     fn mouths(&self, made: &Body, of: impl Fn(&[Option<PointClass>]) -> bool) -> Result<Vec<bool>> {
-        let run: std::collections::BTreeSet<usize> = self
+        let run: BTreeSet<usize> = self
             .probes
             .iter()
             .filter(|w| w.run)
@@ -253,6 +257,29 @@ fn sides(body: &Body, points: &[[f64; 3]]) -> Result<Vec<Option<PointClass>>> {
         .collect()
 }
 
+/// Whether the line on from `last` through `past`, both in void, first meets a face of one of
+/// `islands` on `body`: the hole it comes into there has no way out but the one it comes in by.
+/// `false` where that cannot be read.
+///
+/// # Errors
+/// A cancellation, and running out of fuel.
+fn ends_in(
+    body: &Body,
+    islands: &[BTreeSet<FaceId>],
+    (last, past): (Point3, Point3),
+) -> Result<bool> {
+    let Ok(ray) = Ray::new(past, past - last) else {
+        return Ok(false);
+    };
+    match with_body("blend_band_features", body, |k, b| face_hits(k, b, ray)) {
+        Ok(hits) => Ok(hits
+            .first()
+            .is_some_and(|hit| islands.iter().any(|faces| faces.contains(&hit.face)))),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
 /// The probes of `islands` in `body` as it comes in: a hole's in its void, a boss's in its
 /// material, and a pocket's in its void with its mouth clear.
 ///
@@ -281,6 +308,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
         .map(point)
         .collect();
     let mut read = sides(body, &asked)?.into_iter();
+    let faces: Vec<_> = islands.iter().map(|i| i.faces.clone()).collect();
     let mut probes = Vec::new();
     let mut tops = Vec::new();
     let mut rims = Vec::new();
@@ -302,7 +330,8 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
             .into_iter()
             .filter(|_| read.next().flatten() == Some(PointClass::Outside))
             .collect();
-        let leans = island.below.iter().any(|run| run.leans);
+        // whether the hole can come out of the blend beside the place where its run ends
+        let mut slips = island.below.iter().any(|run| run.leans);
         let mut standing = !island.below.is_empty();
         let mut ends = true;
         let (mut feet, mut above, mut runs) = (Vec::new(), Vec::new(), Vec::new());
@@ -323,8 +352,16 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
                     }
                 }
             }
-            if run.past.is_some() {
-                ends &= read.next().flatten() == Some(PointClass::Inside);
+            if let (Some(past), Some([.., last])) = (run.past, run.inside) {
+                match read.next().flatten() {
+                    Some(PointClass::Inside) => {}
+                    // (the cut goes on behind that face, and ends there: one hole met by another)
+                    Some(PointClass::Outside) if ends => {
+                        ends = ends_in(body, &faces, (last, past))?;
+                        slips = true;
+                    }
+                    _ => ends = false,
+                }
             }
         }
         rims.push(
@@ -335,14 +372,14 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
                 .collect(),
         );
         if first == Some(PointClass::Outside) && (standing || (bare && ends)) {
-            if standing || !leans {
+            if standing || !slips {
                 top.extend(above);
             }
             // (no tube there: the hole ends on the bare face)
             if !standing {
-                // one that ends on a face leaning over it is closed where the blend holds all of its
-                // run, and comes out through the blend where it does not
-                top.extend(if leans { &runs } else { &feet });
+                // such a hole is closed where the blend holds all of its run, and comes out through the
+                // blend where it does not
+                top.extend(if slips { &runs } else { &feet });
             }
         }
         tops.push(if fills { top } else { Vec::new() });
@@ -368,7 +405,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
             });
         }
         for probe in runs {
-            if fills && bare && ends && !leans && matches!(kind, BandFeatureKind::Hole) {
+            if fills && bare && ends && !slips && matches!(kind, BandFeatureKind::Hole) {
                 probes.push(Watched {
                     kind,
                     at,
