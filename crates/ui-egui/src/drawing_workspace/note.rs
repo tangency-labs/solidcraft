@@ -246,6 +246,7 @@ mod wrap_tests {
         assert_eq!(wrap_mm("90"), Ok(Some(90.0)));
         assert_eq!(wrap_mm(" 90 mm "), Ok(Some(90.0)));
         assert_eq!(wrap_mm("90mm"), Ok(Some(90.0)));
+        assert_eq!(wrap_mm("62,5 mm"), Ok(Some(62.5)));
         // The unit alone, or twice, is a mistake, not a request to take the width away.
         assert_eq!(wrap_mm("mm"), Err(()));
         assert_eq!(wrap_mm(" mm "), Err(()));

@@ -312,6 +312,21 @@ mod tests {
     use super::*;
     use crate::scenario::Harness;
 
+    /// The region's rows take a decimal comma, as the other number fields do (#1347).
+    #[test]
+    fn a_region_typed_with_decimal_commas_is_the_one_typed_with_points() {
+        let rows = |circle: bool, texts: [&str; 4]| {
+            let [x, y, a, b] = texts.map(str::to_owned);
+            RegionRows { circle, centre: [x, y], size: [a, b] }.boundary()
+        };
+        for circle in [true, false] {
+            let points = rows(circle, ["1.5", "-2.25", "10.5", "4.5"]);
+            assert!(points.is_some());
+            assert_eq!(rows(circle, ["1,5", "-2,25", "10,5", "4,5"]), points);
+            assert_eq!(rows(circle, ["1.234,5", "0", "10", "10"]), None, "a comma beside a point is not guessed at");
+        }
+    }
+
     /// Detail View on the ribbon opens its panel; a click inside the front view, a click 10 mm away
     /// and a click beside the sheet's views make a detail of the front view, a circle of 10 mm on
     /// the sheet round the first click, placed at the third, and the tool is put away.
