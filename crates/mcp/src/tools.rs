@@ -3365,6 +3365,36 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
     b.call("document.inspect", json!({})).ok().and_then(|d| d["undo"].as_u64())
 }
 
+/// Go back to checkpoint `id`, also when the client's cancel is what ends the call (#39579). The
+/// app is told to cancel whatever this client has running, on a connection of its own: coming
+/// late, that takes the way back itself, which then changed nothing. One cancel is sent, so it is
+/// asked once more; and waiting for it no longer looks at the call's cancel flag.
+///
+/// When the app does not answer on this connection, or a step sent there is still running, the way
+/// back is asked on a fresh one (#41005). The app runs it after that step: `SolveApp::drain_control`
+/// holds design-changing `engine.execute` requests while `control_waits()` sees a job at work, also
+/// one computed again for a design that changed. A refusal by the app is its answer.
+fn restore(b: &mut dyn Backend, id: u64) -> Result<Value, String> {
+    b.set_cancel_flag(None);
+    let params = json!({"checkpoint": id});
+    let back = match exec(b, "edit.restore_checkpoint", params.clone()) {
+        Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params.clone()),
+        back => back,
+    };
+    if back.as_ref().is_err_and(|e| unanswered(e))
+        && let Some(mut side) = b.side_channel()
+    {
+        return exec(&mut side, "edit.restore_checkpoint", params);
+    }
+    back
+}
+
+/// Whether the error `e` of a call says that the app gave no answer to it: it went away, lost the
+/// request, or still runs it or an earlier one.
+fn unanswered(e: &str) -> bool {
+    e.starts_with(STILL_RUNNING) || ["did not answer", "connection to the app was lost", "timed out in the app"].iter().any(|said| e.contains(said))
+}
+
 /// How a failed batch goes back to where it started.
 pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
@@ -3391,7 +3421,7 @@ impl Undo {
     pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
         b.set_cancel_flag(None);
         match self {
-            Undo::Checkpoint(id) => match restore_checkpoint_with_fallback(b, id) {
+            Undo::Checkpoint(id) => match restore(b, id) {
                 Ok(_) => (true, steps as u64),
                 Err(_) => (false, 0),
             },
@@ -3416,27 +3446,6 @@ impl Undo {
         b.set_cancel_flag(None);
         if let Undo::Checkpoint(id) = self {
             let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
-        }
-    }
-}
-
-/// Restore `checkpoint_id`, falling back to a fresh side channel when the primary connection fails
-/// or is still settling an un-cancellable request in the app.
-///
-/// The app runs the side-channel `edit.restore_checkpoint` strictly after any still-running step:
-/// `SolveApp::drain_control` holds design-changing `engine.execute` requests in `control_held` while
-/// `control_waits()` sees an active `control_job`, `chat_jobs.job`, or `agent` job, including
-/// across synchronous `Ahead` `tries + 1` retries in `poll_foreground_job`.
-pub(crate) fn restore_checkpoint_with_fallback(b: &mut dyn Backend, checkpoint_id: u64) -> Result<Value, String> {
-    b.set_cancel_flag(None);
-    let params = json!({"checkpoint": checkpoint_id});
-    match exec(b, "edit.restore_checkpoint", params.clone()) {
-        Ok(v) => Ok(v),
-        Err(first_err) => {
-            if let Some(mut side) = b.side_channel() {
-                return exec(&mut side, "edit.restore_checkpoint", params);
-            }
-            Err(first_err)
         }
     }
 }
@@ -3577,7 +3586,7 @@ fn finish_dry_run(
         forget_checkpoint(b, Some(checkpoint_id));
         Ok(Value::Null)
     } else {
-        restore_checkpoint_with_fallback(b, checkpoint_id)
+        restore(b, checkpoint_id)
     };
     match back {
         Ok(_) => {

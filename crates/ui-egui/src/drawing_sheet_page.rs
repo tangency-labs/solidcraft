@@ -132,7 +132,7 @@ const MAX_POINTS: usize = 1 << 22;
 /// How far from a mark's true path its flattened lines may stray, in physical pixels.
 const TOLERANCE_PX: f64 = 0.2;
 /// How close the pointer must come to an object's box to be over it, in points.
-const HOVER_BAND: f64 = 6.0;
+pub(crate) const HOVER_BAND: f64 = 6.0;
 /// The paper's corner radius on screen, in points: very slight (D29).
 const PAPER_CORNER: u8 = 4;
 

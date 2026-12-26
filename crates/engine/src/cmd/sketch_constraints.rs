@@ -13,8 +13,8 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2};
 use crate::schema::sketch_constraints::{
     AutoConstrainDatumParams, AutoConstrainParams, AutoConstrainResult, ConstrainerParams, ConstrainerResult, ConstraintAdded, CurvatureParams,
-    FinishAutoConstrainParams, Glyph, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, Snap, SnapParams, SnapResult, ToggleDiameterParams,
-    ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
+    FinishAutoConstrainParams, Glyph, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, Snap, SnapParams, SnapResult, SnapStep,
+    SnapStepParams, ToggleDiameterParams, ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -29,6 +29,7 @@ const CONSTRAINER_CONTRACT: TypedContract<ConstrainerParams> = TypedContract::ne
 const TOGGLE_DRIVEN_CONTRACT: TypedContract<ToggleDrivenParams> = TypedContract::new();
 const GLYPHS_CONTRACT: TypedContract<GlyphsParams> = TypedContract::new();
 const SNAP_CONTRACT: TypedContract<SnapParams> = TypedContract::new();
+const SNAP_STEP_CONTRACT: TypedContract<SnapStepParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sketch.constraint.curvature", "Curvature", crate::checked!("sketch.constraint.curvature", c_smooth))
@@ -98,7 +99,29 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SNAP_CONTRACT)
         .output(output_schema_for::<SnapResult>)
         .params("at: [x,y], from?: [x,y] (previous click), radius?: mm (snap distance, default 1): what a click there would snap to and infer"),
+    CommandSpec::new("sketch.snap.next", "Next Snap", crate::checked!("sketch.snap.next", snap_next)).in_sketch_part().icon("snap")
+        .key("CloseBracket")
+        .enabled(in_sketch)
+        .noundo().doc_only()
+        .contract(&SNAP_STEP_CONTRACT)
+        .output(output_schema_for::<SnapStep>)
+        .params("no parameters → step: 1; while a sketch tool places a point, the window holds its snap on the next curve, crossing, midpoint or point, going outwards from the cursor and round to the nearest again; the click places the point there. Never edits the design"),
+    CommandSpec::new("sketch.snap.previous", "Previous Snap", crate::checked!("sketch.snap.previous", snap_previous)).in_sketch_part().icon("snap")
+        .key("OpenBracket")
+        .enabled(in_sketch)
+        .noundo().doc_only()
+        .contract(&SNAP_STEP_CONTRACT)
+        .output(output_schema_for::<SnapStep>)
+        .params("no parameters → step: -1; as sketch.snap.next, the other way round. Never edits the design"),
 ];
+
+fn snap_next(_s: &mut Session, _p: &Value) -> Result<Value> {
+    reply("sketch.snap.next", SnapStep { step: 1, param_warnings: Vec::new() })
+}
+
+fn snap_previous(_s: &mut Session, _p: &Value) -> Result<Value> {
+    reply("sketch.snap.previous", SnapStep { step: -1, param_warnings: Vec::new() })
+}
 
 fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.curvature";

@@ -1,0 +1,1 @@
+boolean: a planar region whose outline has a step shorter than the tolerance (1e-5 mm) is cut out of a region that it lies inside of, instead of the whole region going with it: a slanted hole through a sheet metal bend no longer takes the bend away (#31849)

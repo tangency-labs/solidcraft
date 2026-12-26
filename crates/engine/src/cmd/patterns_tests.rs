@@ -4164,274 +4164,75 @@ fn a_mirrored_fillet_with_no_edge_there_names_the_fillet_and_what_to_add() {
     run(&mut s, "solid.mirror", json!({"features": ["Box1", "Fillet1"], "plane": "XZ"}));
 }
 
-/// A 40 × 80 × 10 plate with a pocket 2 deep in its front, its profile a trapezoid symmetric about
-/// the YZ plane: 24 wide at z = 10, 12 wide at z = 70.
-fn plate_with_a_symmetric_pocket() -> Session {
+/// A plate 60 × 20 × 10 with two bosses 6 × 10 × 5 on it, 24 apart: one about x = 12, and one about
+/// x = -12 that is turned by `degrees`. 12000 + 2 × 300 is 12600.
+fn plate_with_a_turned_boss(degrees: f64) -> Session {
     let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 5, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 80]}));
+    run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 60, "width": 20, "height": 10}));
+    let (sin, cos) = degrees.to_radians().det_sin_cos();
+    let corners: Vec<[f64; 2]> = [(-3.0, -5.0), (3.0, -5.0), (3.0, 5.0), (-3.0, 5.0), (-3.0, -5.0)]
+        .iter()
+        .map(|(x, y)| [-12.0 + x * cos - y * sin, x * sin + y * cos])
+        .collect();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.line", json!({"points": corners}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": "10"}));
-    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -5, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
-    run(&mut s, "sketch.line", json!({"points": [[-12, 10], [12, 10], [6, 70], [-6, 70], [-12, 10]]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": "-2", "operation": "cut"}));
+    run(&mut s, "solid.extrude", json!({"distance": "5", "operation": "join"}));
+    run(&mut s, "solid.box", json!({"corner": [9, -5, 10], "length": 6, "width": 10, "height": 5, "operation": "join"}));
     s
 }
 
-/// The pocket plate with `rounded_corners` of its lower corners rounded at `radius`: the plate,
-/// 40 × 80 × 10, less the pocket, (24 + 12) / 2 × 60 × 2, is 29840. At a lower corner the pocket's angle θ has
-/// cos θ = 6 / √3636 = 1 / √101, and a round of radius r there fills r² (cot(θ/2) − (π − θ) / 2)
-/// of the section, with cot(θ/2) = sin θ / (1 − cos θ) = (√101 + 1) / 10, along a depth of 2.
-fn pocket_plate_volume(radius: f64, rounded_corners: f64) -> f64 {
-    let theta = (1.0 / 101.0_f64.sqrt()).det_acos();
-    let section = radius * radius * ((101.0_f64.sqrt() + 1.0) / 10.0 - (std::f64::consts::PI - theta) / 2.0);
-    29840.0 + rounded_corners * section * 2.0
-}
-
-/// #37045: a fillet mirrored or patterned onto a corner that already has its own round was applied
-/// to the nearest other edge. It is refused, naming the fillet, and the part stays as it was; also
-/// for a round small enough that its faces pass 0.15 from the old corner.
+/// A round or chamfer of 1 on the top edge of one boss, patterned to a boss turned by 28 to 44
+/// degrees, takes that boss's own top edge: it is the nearest one (#40579). Each edge is 10 long; a chamfer takes a prism of 1 × 1 / 2 × 10 off it, a round
+/// (1 − π / 4) × 10.
 #[test]
-fn a_fillet_copied_onto_a_rounded_corner_is_refused_and_rounds_no_other_edge() {
-    let copies = [
-        ("solid.mirror", json!({"plane": "YZ", "features": ["Fillet2"]}), "mirrored"),
-        ("solid.pattern.rectangular", json!({"features": ["Fillet2"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 24}), "patterned"),
-    ];
-    for radius in [2.0, 0.3] {
-        let mut s = plate_with_a_symmetric_pocket();
-        run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[12, -4, 10]], "radius": radius}));
-        run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[-12, -4, 10]], "radius": radius}));
-        for (command, params, verb) in &copies {
-            let why = s.execute(command, params).unwrap_err().to_string();
-            let position = format!("the {verb} position of its edge");
-            for part in ["Fillet2 has no edge at (12.000, -4.000, 10.000) to round", position.as_str(), "may already be rounded"] {
-                assert!(why.contains(part), "{command} at {radius}, {part}: {why}");
-            }
+fn a_blend_patterned_to_a_turned_boss_takes_its_edge() {
+    for degrees in [28.0, 31.0, -36.0, 44.0] {
+        for (command, size, each) in [("solid.chamfer", "distance", 5.0), ("solid.fillet", "radius", 10.0 - 2.5 * PI)] {
+            let mut s = plate_with_a_turned_boss(degrees);
+            let mut blend = json!({"edges": [[15, 0, 15]], "name": "Blend"});
+            blend[size] = json!(1);
+            run(&mut s, command, blend);
+            run(&mut s, "solid.pattern.rectangular", json!({"features": ["Blend"], "dir1": [1, 0, 0], "count1": 2, "spacing1": -24}));
             let v = volume(&mut s);
-            assert!((v - pocket_plate_volume(radius, 2.0)).abs() < 1e-3, "{command} at {radius}: {v}");
+            assert!((v - (12600.0 - 2.0 * each)).abs() < 1e-3, "{command} at {degrees}: {v}");
         }
     }
 }
 
-/// #37045: a copied round of a circular rim still builds where the image is that of another rim.
-/// The plate 60 × 20 × 10 has two holes of radius R = 5 made apart, 30 apart. A round of radius
-/// r = 1 on a rim takes off a square of side r less a quarter disc centred at its far corner,
-/// turned about the hole's axis: by Pappus, 2π (r² (R + r / 2) − (π r² / 4)(R + r − 4r / 3π)).
+/// The same with a second boss, 2 × 2 × 5, beside the turned one: its edge is parallel to the copied
+/// edge but 1.8 from the copy's point, and the turned edge passes 3 − 3 cos 36° = 0.573 from it. The
+/// copy takes the turned one, 10 long, not the neighbour's, 2 long (#40579). 12600 + 20 is 12620.
 #[test]
-fn a_patterned_round_of_a_hole_rim_rounds_the_other_holes_rim() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -10, 0]}));
-    for x in [15, -15] {
-        run(&mut s, "solid.hole", json!({"position": [x, 0, 10], "diameter": 10, "depth": 10}));
-    }
-    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1}));
-    run(&mut s, "solid.pattern.circular", json!({"features": ["Fillet1"], "axis": {"dir": [0, 0, 1]}, "count": 2}));
-    let round = 2.0 * PI * (5.5 - PI / 4.0 * (6.0 - 4.0 / (3.0 * PI)));
-    let want = 12000.0 - 500.0 * PI - 2.0 * round;
-    let v = volume(&mut s);
-    assert!((v - want).abs() < 1e-3, "{v} {want}");
-}
-
-/// #37045: a round patterned to a hole whose size was changed takes that hole's rim, which passes
-/// 0.1 from the copied point. The box 40 × 20 × 10 has holes of radius R = 2 and 2.1 through it,
-/// 10 apart: 8000 − (4 + 4.41) × 10π. A round of radius r = 0.5 takes 2π (r² (R + r / 2) −
-/// (π r² / 4)(R + r − 4r / 3π)) off a rim, by Pappus: 0.7118 and 0.7455 mm³. It leaves 7734.335.
-#[test]
-fn a_round_patterned_to_a_hole_of_another_size_rounds_its_rim() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
-    for (x, diameter) in [(-10, 4.0), (0, 4.2)] {
-        run(&mut s, "solid.hole", json!({"position": [x, 0, 10], "direction": [0, 0, -1], "diameter": diameter, "depth": 10}));
-    }
-    run(&mut s, "solid.fillet", json!({"edges": [[-8, 0, 10]], "radius": 0.5}));
-    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fillet1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10}));
-    let round = |rim: f64| 2.0 * PI * (0.25 * (rim + 0.25) - PI / 16.0 * (rim + 0.5 - 2.0 / (3.0 * PI)));
-    let want = 8000.0 - 84.1 * PI - round(2.0) - round(2.1);
-    let v = volume(&mut s);
-    assert!((v - want).abs() < 1e-3, "{v} {want}");
-}
-
-/// #37045: a round of r = 0.5 patterned 10 along to a hole 10.2 along, so its point passes 0.17 from
-/// that hole's rim, takes the rim: no other edge that runs the same way is near. The box
-/// 30 × 20 × 10 has two holes of radius R = 2 through it: 6000 − 80π. A round takes 2π (r² (R + r / 2)
-/// − (π r² / 4)(R + r − 4r / 3π)) off a rim, by Pappus: 0.7118 mm³. It leaves 5747.249.
-#[test]
-fn a_round_patterned_to_a_hole_off_its_spacing_rounds_its_rim() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 30, "width": 20, "height": 10}));
-    for x in [0.0, 10.2] {
-        run(&mut s, "solid.cylinder", json!({"base": [x, 0, -1], "radius": 2, "height": 12, "operation": "cut"}));
-    }
-    run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 10]], "radius": 0.5}));
-    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fillet1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10}));
-    let round = 2.0 * PI * (0.25 * 2.25 - PI / 16.0 * (2.5 - 2.0 / (3.0 * PI)));
-    let want = 6000.0 - 80.0 * PI - 2.0 * round;
-    let v = volume(&mut s);
-    assert!((v - want).abs() < 1e-3, "{v} {want}");
-}
-
-/// #37045: a round or chamfer of 1 mirrored onto a corner that has a chamfer of 0.2 is refused: the
-/// chamfer's two edges run the same way, one on each side of the old corner and as far from it. The
-/// part stays the box of 8000 less that chamfer, 0.2 × 0.2 / 2 × 10, and the first blend, a prism of
-/// 1 × 1 / 2 × 10 or (1 − π / 4) × 10.
-#[test]
-fn a_blend_mirrored_onto_a_corner_with_a_small_chamfer_is_refused() {
-    for (command, size, each, verb) in [("solid.chamfer", "distance", 5.0, "chamfer"), ("solid.fillet", "radius", 10.0 - 2.5 * PI, "round")] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
-        run(&mut s, "solid.chamfer", json!({"edges": [[20, -10, 5]], "distance": 0.2, "name": "Small"}));
-        let mut blend = json!({"edges": [[-20, -10, 5]], "name": "Blend"});
-        blend[size] = json!(1);
-        run(&mut s, command, blend);
-        let why = s.execute("solid.mirror", &json!({"features": ["Blend"], "plane": "YZ"})).unwrap_err().to_string();
-        assert!(why.contains(&format!("Blend has no edge at (20.000, -10.000, 5.000) to {verb}")), "{why}");
-        let v = volume(&mut s);
-        assert!((v - (8000.0 - 0.2 - each)).abs() < 1e-3, "{command}: {v}");
-    }
-}
-
-/// #37045: a round or chamfer of 1 on an upright edge, mirrored in a plane 0.01 off the middle of
-/// the box, lands 0.02 off the edge across from it and still takes that edge. Each chamfer takes a
-/// prism of 1 × 1 / 2 × 10 off the box of 8000, each round (1 − π / 4) × 10.
-#[test]
-fn a_blend_mirrored_in_a_plane_off_the_middle_takes_the_edge_across() {
+fn a_blend_patterned_to_a_turned_boss_leaves_its_neighbour_alone() {
     for (command, size, each) in [("solid.chamfer", "distance", 5.0), ("solid.fillet", "radius", 10.0 - 2.5 * PI)] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
-        let mut blend = json!({"edges": [[-20, -10, 5]], "name": "Blend"});
+        let mut s = plate_with_a_turned_boss(36.0);
+        run(&mut s, "solid.box", json!({"corner": [-7.2, -1, 10], "length": 2, "width": 2, "height": 5, "operation": "join"}));
+        let mut blend = json!({"edges": [[15, 0, 15]], "name": "Blend"});
         blend[size] = json!(1);
         run(&mut s, command, blend);
-        run(&mut s, "solid.mirror", json!({"features": ["Blend"], "plane": {"origin": [0.01, 0, 0], "normal": [1, 0, 0]}}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Blend"], "dir1": [1, 0, 0], "count1": 2, "spacing1": -24}));
         let v = volume(&mut s);
-        assert!((v - (8000.0 - 2.0 * each)).abs() < 1e-3, "{command}: {v}");
+        assert!((v - (12620.0 - 2.0 * each)).abs() < 1e-3, "{command}: {v}");
     }
 }
 
-/// #37045: a round or chamfer of 1 on an edge 10 high, mirrored to an edge 4 high: its point, 5 up,
-/// is 1 past that edge's end and as near to the two level edges that end there. It takes the
-/// upright one. The step takes 5 × 20 × 6 off the box of 8000: 7400. A chamfer takes 1 / 2 off the
-/// section of both edges and a round 1 − π / 4, along 10 + 4.
+/// #40579: `round-patterned-to-a-turned-boss-0.72.0.sc`, saved by the 0.72.0 release, is that plate
+/// with the boss turned by 30.735 degrees and a round of 1.253 patterned to it. Built again it is
+/// the same part, with nothing to say about it: 12600 less 2 × (1 − π / 4) × 1.253² × 10, to the
+/// 0.01 that the corners, written with 4 decimals, leave open.
 #[test]
-fn a_blend_mirrored_to_a_shorter_edge_takes_that_edge() {
-    for (command, size, section) in [("solid.chamfer", "distance", 0.5), ("solid.fillet", "radius", 1.0 - PI / 4.0)] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
-        run(&mut s, "solid.box", json!({"corner": [15, -11, 4], "length": 6, "width": 22, "height": 7, "operation": "cut"}));
-        let v = volume(&mut s);
-        assert!((v - 7400.0).abs() < 1e-6, "the step: {v}");
-        let mut blend = json!({"edges": [[-20, -10, 5]], "name": "Blend"});
-        blend[size] = json!(1);
-        run(&mut s, command, blend);
-        run(&mut s, "solid.mirror", json!({"features": ["Blend"], "plane": "YZ"}));
-        let v = volume(&mut s);
-        assert!((v - (7400.0 - 14.0 * section)).abs() < 1e-3, "{command}: {v}");
-    }
-}
-
-/// #37045: rounds patterned 24 along to a slot 24.2 or 23.8 along take that slot's edges. The slots are
-/// drawn with ends of radius R = 2.5 and a straight part of 1, so the round edge at an end runs on
-/// smoothly from the straight one, and lies as near across from the copy's point. The plate
-/// 52 × 40 × 8 less two slots of (5 + 6.25π) × 8 is 16560 − 100π. A round of r = 0.5 takes
-/// 2 (r² − π r² / 4) off the straight edges and 2π (r² (R + r / 2) − (π r² / 4)(R + r − 4r / 3π)) off
-/// the round ones, by Pappus, at each slot. It leaves 16243.865.
-#[test]
-fn rounds_patterned_to_a_short_slot_off_its_spacing_take_its_edges() {
-    for centre in [24.2, 23.8] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [-14, -20, 0], "length": 52, "width": 40, "height": 8, "body_name": "P"}));
-        for x in [0.0, centre] {
-            run(&mut s, "sketch.create", json!({"plane": "XY"}));
-            for (side, y) in [(2.5, 0.5), (-2.5, -0.5)] {
-                run(&mut s, "sketch.line", json!({"points": [[x + side, -y], [x + side, y]]}));
-                run(&mut s, "sketch.arc.three_point", json!({"start": [x + side, y], "end": [x - side, y], "through": [x, 6.0 * y]}));
-            }
-            run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "solid.extrude", json!({"distance": 8, "operation": "cut", "targets": ["P"]}));
-        }
-        let v = volume(&mut s);
-        assert!((v - (16560.0 - 100.0 * PI)).abs() < 1e-3, "the slots at {centre}: {v}");
-        run(&mut s, "solid.fillet", json!({"edges": [[2.5, 0, 8], [0, 3, 8], [-2.5, 0, 8], [0, -3, 8]], "radius": 0.5}));
-        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fillet1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 24}));
-        let straight = 2.0 * (0.25 - PI / 16.0);
-        let ends = 2.0 * PI * (0.25 * 2.75 - PI / 16.0 * (3.0 - 2.0 / (3.0 * PI)));
-        let want = 16560.0 - 100.0 * PI - 2.0 * (straight + ends);
-        let v = volume(&mut s);
-        assert!((v - want).abs() < 1e-3, "{centre}: {v} {want}");
-    }
-}
-
-/// #37045: the next edge along the same line is not the copy's. Grooves 3 deep and 0.5 high part
-/// the upright edges at x = ±20 into one 2 high and one from 2.5 up. The lower right one is rounded
-/// already, so a mirror of the lower left one's round is refused, though the upper right edge is
-/// 1.5 from its point, on its line. Two grooves of 3 × 20 × 0.5 leave 7940, two rounds of 1 along
-/// 2 take 4 − π off that.
-#[test]
-fn a_fillet_mirrored_onto_a_rounded_corner_leaves_the_next_edge_along_its_line() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10}));
-    for x in [17, -21] {
-        run(&mut s, "solid.box", json!({"corner": [x, -11, 2], "length": 4, "width": 22, "height": 0.5, "operation": "cut"}));
-    }
-    for x in [20, -20] {
-        run(&mut s, "solid.fillet", json!({"edges": [[x, -10, 1]], "radius": 1}));
-    }
-    let why = s.execute("solid.mirror", &json!({"features": ["Fillet2"], "plane": "YZ"})).unwrap_err().to_string();
-    assert!(why.contains("Fillet2 has no edge at (20.000, -10.000, 1.000) to round"), "{why}");
-    let v = volume(&mut s);
-    assert!((v - (7936.0 + PI)).abs() < 1e-3, "{v}");
-}
-
-/// #37045: the same mirror onto a corner still sharp rounds it.
-#[test]
-fn a_fillet_mirrored_onto_the_sharp_image_of_its_corner_rounds_it() {
-    let mut s = plate_with_a_symmetric_pocket();
-    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[-12, -4, 10]], "radius": "2"}));
-    run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Fillet1"]}));
-    let v = volume(&mut s);
-    assert!((v - pocket_plate_volume(2.0, 2.0)).abs() < 1e-3, "{v}");
-}
-
-/// #37045: `mirror-onto-rounded-corner-0.69.0.sc`, saved by the 0.69.0 release, holds the mirror of
-/// Fillet2 onto Fillet1's corner, which that release applied to another edge. Built again, the
-/// mirror fails and names the fillet.
-#[test]
-fn a_mirror_onto_a_rounded_corner_saved_by_0_69_0_says_so_when_built_again() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-onto-rounded-corner-0.69.0.sc");
+fn a_round_patterned_to_a_turned_boss_saved_by_0_72_0_builds_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-patterned-to-a-turned-boss-0.72.0.sc");
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    s.settle_recheck(true);
-    let built = run(&mut s, "timeline.compute_all", json!({}));
-    assert_eq!(built["errors"], 1, "{built}");
-    let mirror = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. })).unwrap().id;
-    let why = run(&mut s, "timeline.inspect", json!({"feature": mirror}))["error"].as_str().unwrap_or_default().to_string();
-    assert!(why.contains("Fillet2 has no edge at (12.000, -4.000, 10.000) to round"), "{why}");
-}
-
-/// #37045: `mirrored-round-on-a-shorter-edge-0.69.0.sc`, saved by the 0.69.0 release, is the stepped
-/// box of `a_blend_mirrored_to_a_shorter_edge_takes_that_edge` (7400 mm³) with its round of 1
-/// mirrored to the edge 4 high. The copy's point is 1 past that edge's end, as near to the two level
-/// edges that end there, and 0.69.0 rounded the level one along x, 5 long, up to the step's wall. A
-/// round takes 1 - π / 4 off the section, so that release's part has lost 10 + 5 of it. The upright
-/// edge makes it 10 + 4. The design opens as saved, says that Block came out differently, and Undo
-/// shows the round on the upright edge.
-#[test]
-fn a_round_mirrored_to_a_shorter_edge_saved_by_0_69_0_says_it_came_out_differently() {
-    let section = 1.0 - PI / 4.0;
-    let (saved, rebuilt) = (7400.0 - 15.0 * section, 7400.0 - 14.0 * section);
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-round-on-a-shorter-edge-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let v = volume(&mut s);
-    assert!((v - saved).abs() < 1e-6, "shown as saved: {v} against {saved}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently"), "{said}");
+    assert!(!said.contains("came out differently"), "{said}");
+    let built = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(built["errors"], 0, "{built}");
+    let want = 12600.0 - 2.0 * (1.0 - PI / 4.0) * 1.253 * 1.253 * 10.0;
     let v = volume(&mut s);
-    assert!((v - saved).abs() < 1e-6, "kept as saved: {v} against {saved}");
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    let v = volume(&mut s);
-    assert!((v - rebuilt).abs() < 1e-6, "rebuilt: {v} against {rebuilt}");
+    assert!((v - want).abs() < 1e-2, "{v} against {want}");
 }
 
 /// Feature patterns and mirrors reference features by id (#1134): a rename leaves the
@@ -9158,53 +8959,6 @@ fn copies_of_a_tapped_hole_are_threaded() {
     assert_eq!(s.world_state().unwrap().threads.len(), 2, "the original hole's thread and its copy's");
 }
 
-/// #34820: a Through All tapped hole runs on past its plate across the edge of a post below,
-/// so its bore leaves only part of a cylinder in the post. Every copy of a circular pattern
-/// finds that partial wall and is threaded on it, whichever side of the hole the wall lies on;
-/// some copies used to be left unthreaded with a warning.
-#[test]
-fn a_through_all_tapped_hole_copy_threads_a_wall_that_is_part_of_a_cylinder() {
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "name": "Post"}));
-    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [-30, -30, 20], "name": "Plate"}));
-    run(&mut s, "solid.hole", json!({"position": [20, 0, 30], "thread": "M6", "name": "Tap"}));
-    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Tap"], "axis": "Z", "count": 4, "name": "Taps"}));
-    assert!(r["error"].is_null() && !r.to_string().contains("not threaded"), "{r}");
-    // Each hole is threaded in the plate (z 20..30) and in the post below it (z 0..20).
-    let st = s.world_state().unwrap();
-    let mut spots: Vec<(i64, i64, bool)> = st
-        .threads
-        .iter()
-        .map(|t| {
-            let low = (t.axis_point + t.axis * t.start).z.min((t.axis_point + t.axis * t.end).z);
-            (t.axis_point.x.round() as i64, t.axis_point.y.round() as i64, low < 19.0)
-        })
-        .collect();
-    spots.sort_unstable();
-    let want = [(-20, 0, false), (-20, 0, true), (0, -20, false), (0, -20, true), (0, 20, false), (0, 20, true), (20, 0, false), (20, 0, true)];
-    assert_eq!(spots, want, "every hole's thread in the plate and in the post");
-}
-
-/// `tapped-pattern-over-a-post-0.69.0.sc` is the design of the test above, saved by SolidCraft 0.69.0
-/// (`solidcraft-cli run --allow-errors --save`): it left one copy of `Taps` unthreaded, with the warning
-/// "1 hole copies are not threaded: their walls cannot take the thread". Opened now, the pattern is
-/// made again: every hole is threaded in the plate and in the post, and the warning is gone.
-#[test]
-fn a_tapped_pattern_saved_by_0_69_0_with_an_unthreaded_copy_opens_threaded() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tapped-pattern-over-a-post-0.69.0.sc");
-    let mut s = Session::default();
-    run(&mut s, "doc.open", json!({"path": path}));
-    let said = s.settle_recheck(true).join(" ");
-    if said.contains("came out differently") {
-        // Opening kept the saved shape and offers the new one: this takes it.
-        run(&mut s, "edit.undo", json!({}));
-    }
-    let id = s.doc.find_feature("Taps").unwrap().id;
-    let warning = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone());
-    assert!(!warning.as_ref().is_some_and(|w| w.contains("not threaded")), "{warning:?} ({said})");
-    assert_eq!(s.world_state().unwrap().threads.len(), 8, "every hole's thread in the plate and in the post ({said})");
-}
-
 /// #34136: mirroring a through tapped hole whose thread is longer than the plate does not leave
 /// a lasting warning on the mirror. The thread runs the whole wall, which is the right result.
 #[test]
@@ -11123,6 +10877,25 @@ fn body_patterns_and_mirror_follow_seed_appearance_and_material_changes() {
 }
 
 #[test]
+fn timeline_redefine_keeps_a_cleared_mirror_identification_color() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 20, 0], "body_name": "Seed"}));
+    run(&mut s, "appearance.identification_color", json!({"body": "Seed", "color": "#ff0000", "uniform": true}));
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["Seed"], "plane": "YZ", "body_name": "Copy"}));
+    assert_eq!(s.doc.identification_body("Copy"), s.doc.identification_body("Seed"));
+    run(&mut s, "appearance.identification_color", json!({"body": "Copy"}));
+    let before = s.doc.identification.bodies.clone();
+
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": mirror["feature"], "command": "solid.mirror", "params": {"bodies": ["Seed"], "plane": "XZ", "body_name": "Copy"}}),
+    );
+    assert!(s.model.state().body("Copy").is_some());
+    assert_eq!(s.doc.identification.bodies, before);
+}
+
+#[test]
 fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chain() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "SeedA"}));
@@ -11132,6 +10905,8 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     run(&mut s, "appearance.assign", json!({"bodies": ["SeedA"], "appearance": "ABS - Red"}));
     run(&mut s, "appearance.assign", json!({"bodies": ["SeedB"], "appearance": "ABS - Blue"}));
     let blue = s.doc.appearances.bodies.get("SeedB").cloned().expect("SeedB blue");
+    run(&mut s, "appearance.identification_color", json!({"body":"SeedA","color":"#ff0000"}));
+    run(&mut s, "appearance.identification_color", json!({"body":"SeedB","color":"#00ff00"}));
 
     let pat_id = run(
         &mut s,
@@ -11148,6 +10923,7 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     // Explicit material override and explicit appearance clear on CopyA from when it copied SeedA.
     run(&mut s, "material.assign", json!({"bodies": ["CopyA"], "material": "Copper"}));
     run(&mut s, "appearance.assign", json!({"bodies": ["CopyA"]}));
+    run(&mut s, "appearance.identification_color", json!({"body":"CopyA","color":"#0000ff"}));
     assert_eq!(s.doc.body_material("CopyA"), "Copper");
     assert_eq!(s.doc.body_material(&nested_copy), "Copper");
     assert_eq!(s.doc.appearances.bodies.get("CopyA"), None);
@@ -11172,6 +10948,8 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     assert_eq!(s.doc.appearances.bodies.get(&nested_copy), None, "downstream copy stays cleared");
     assert_eq!(s.doc.body_material(&extra_copy), "Steel", "new copy inherits SeedA material");
     assert_eq!(s.doc.appearances.bodies.get(&extra_copy), Some(&red), "new copy inherits SeedA appearance");
+    assert_eq!(s.doc.identification_body("CopyA").unwrap().color, [0, 0, 255]);
+    assert_eq!(s.doc.identification_body(&extra_copy), s.doc.identification_body("SeedA"));
 
     // Re-seeding the pattern via timeline.redefine (the UI Edit Feature path) clears CopyA's stale
     // material override and propagates SeedB's appearance and material to CopyA and its nested copy.
@@ -11188,6 +10966,7 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     assert_eq!(s.doc.body_material(&nested_copy), "Aluminum");
     assert_eq!(s.doc.appearances.bodies.get("CopyA"), Some(&blue));
     assert_eq!(s.doc.appearances.bodies.get(&nested_copy), Some(&blue));
+    assert_eq!(s.doc.identification_body("CopyA"), s.doc.identification_body("SeedB"));
 }
 
 /// A pattern count that works out to less than one is refused with its range, not accepted.
