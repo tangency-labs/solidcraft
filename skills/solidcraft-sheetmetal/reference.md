@@ -82,7 +82,7 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
   and recorded on the hole (`hardware`: kind, thread, `length`, `part` such as `nut.m3`). `length` is
   required for a stud or standoff and refused for a nut; `diameter?` is the table's size to 0.08 mm over.
 - The hole is a plain through hole: folded, in the flat pattern and in the DXF. It has no thread of its
-  own. Sizes: `docs/hardware-catalogue.md` (nuts M2.5-M8, flush nuts M2.5-M6, studs M3-M8, standoffs M3-M5).
+  own. Sizes: `docs/hardware-catalogue.md` (nuts M2-M8, flush nuts M2.5-M6, studs M3-M8, standoffs M3-M5).
 - A sheet thinner than the hardware needs is refused. A centre nearer an edge, a cut-out or a bend than
   the table's minimum is a `warning` in the reply (the hole is still cut); a bend is measured to where the
   bend starts. A later change of gauge warns instead of failing the timeline.
