@@ -192,26 +192,22 @@ fn a_leaning_side_that_would_leave_its_corner_behind_is_refused() {
     }
 }
 
-/// A side moved in under the foot chamfers of a boss at each end. They were left whole and hung over
-/// it: 26005.034 for 26002.493. Refused as in 0.73.0, the part as it was.
+/// A side moved in under the foot chamfers of a boss at each end cuts them, where they were left
+/// whole and hung over it, 26005.034. 26002.4928 is the plate, the bosses, and `f (1 - u)` over the
+/// part on the plate of each circle of radius `b + f u` about a boss, summed over `u` and the angle:
+/// each chamfer runs over the corner's round and the straight side.
 #[test]
-fn a_side_is_not_moved_in_under_a_foot_chamfer_left_whole() {
+fn a_side_moved_in_under_two_foot_chamfers_cuts_them() {
     let (l, w, t) = (60.135, 41.9822, 10.0465);
+    let boss = Boss { b: 3.6165, h: 14.9742, f: 1.2692, x: 55.2472, y: 34.1381, chamfer: true };
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
     run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8.2865, "edges": [[l, 0, t / 2.0], [l, w, t / 2.0]]}));
-    for y in [34.1381, 7.8441] {
-        run(
-            &mut s,
-            "solid.cylinder",
-            json!({"base": [55.2472, y, t - 1.0], "radius": 3.6165, "height": 15.9742, "operation": "join", "targets": ["P"]}),
-        );
-        run(&mut s, "solid.chamfer", json!({"body": "P", "distance": 1.2692, "edges": [[51.6307, y, t]]}));
-    }
-    let before = volume(&mut s);
-    let moved = s.execute("solid.offset_face", &json!({"body": "P", "faces": [[l, w / 2.0, t / 2.0]], "distance": -0.7912}));
-    assert!(moved.is_err(), "{moved:?}: {}", volume(&mut s));
-    assert!(rel(volume(&mut s), before) < 1e-9);
+    boss.on_plate(&mut s, t);
+    Boss { y: w - boss.y, ..boss }.on_plate(&mut s, t);
+    run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[l, w / 2.0, t / 2.0]], "distance": -0.7912}));
+    let got = volume(&mut s);
+    assert!((got - 26_002.4928).abs() < 1e-3, "{got}");
 }
 
 /// The issue's first plate made at its moved size: the foot round runs over the corner by 0.09 and
