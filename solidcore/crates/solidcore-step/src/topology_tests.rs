@@ -878,6 +878,40 @@ fn a_cylinder_has_a_seam_used_twice_by_its_side() {
     );
 }
 
+/// The top of a plate with 10,000 round holes, one face with 10,001 loops, is read: such a face was
+/// left out for having too many loops, and the plate came in open (#8873).
+#[test]
+fn a_face_with_ten_thousand_holes_is_read() {
+    const SIDE: u32 = 100;
+    let mut w = W::default();
+    let edge = 2.0 * f64::from(SIDE) + 2.0;
+    let corners = [[0.0; 3], [edge, 0.0, 0.0], [edge, edge, 0.0], [0.0, edge, 0.0]].map(|p| (w.vertex(p), p));
+    let rim: Vec<u64> = (0..4)
+        .map(|i| {
+            let line = w.line_edge(corners[i], corners[(i + 1) % 4], true, 1.0);
+            w.oe(line, true)
+        })
+        .collect();
+    let mut bounds = vec![w.bound(&rim, true, true)];
+    // Holes of diameter 1 on a 2 mm grid.
+    for i in 0..SIDE * SIDE {
+        let c = [2.0 + 2.0 * f64::from(i % SIDE), 2.0 + 2.0 * f64::from(i / SIDE), 0.0];
+        let v = w.vertex([c[0] + 0.5, c[1], 0.0]);
+        let circle = w.circle(c, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 0.5);
+        let hole = w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"));
+        let hole = w.oe(hole, false);
+        bounds.push(w.bound(&[hole], false, true));
+    }
+    let plane = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let face = w.face(&bounds, plane, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
+    let s = one_solid(&w.file(&[model]));
+    assert!(s.sheet);
+    assert_eq!(s.brep.faces.len(), 1);
+    assert_eq!(s.brep.faces[0].loops.len(), 10_001);
+}
+
 /// A kernel making the pcurves a use has no closed form for as solidcore's pcurve of a spline on
 /// a cylinder or cone ([`solidcore_ops::pcurve::folded_pcurve`]), on the face's NURBS form.
 struct FoldedTrims;

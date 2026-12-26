@@ -73,8 +73,9 @@ pub const MAX_FIT_TOLERANCE: f64 = 1.0;
 pub const MAX_FACES: usize = 500_000;
 /// Most edges in one loop, and in all of one face's loops.
 pub const MAX_LOOP: usize = 100_000;
-/// Most bounds of one face.
-pub const MAX_BOUNDS: usize = 10_000;
+/// Most bounds of one face: as many as it may have edges, so a perforated plate is held to the one
+/// limit (#8873).
+pub const MAX_BOUNDS: usize = MAX_LOOP;
 /// Most faces read in one file, counting a shell again for each solid that uses it.
 pub const MAX_FILE_FACES: usize = 5_000_000;
 /// Most solid items read from one file.
