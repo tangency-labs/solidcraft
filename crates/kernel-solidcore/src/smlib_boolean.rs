@@ -157,12 +157,14 @@ mod smlib {
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
-    /// a spherical face still fails, up to three times more with its sphere read another way
-    /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]). Where all
-    /// that fails and an operand was read on a written cylinder off the one its face's form gives,
-    /// it is all tried once more on the found ones ([`cylinders_found`]).
+    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), where a curve ends
+    /// beside a pole with its end put on it ([`solidcore_ops::session::settling_poles`],
+    /// #29854), and where a body with a spherical face still fails, up to three times more with its
+    /// sphere read another way ([`settled`]). A union of a body with a spherical face that holds
+    /// less than one of its pieces is tried again too, and refused where no try holds them
+    /// ([`lost_a_piece`]). Where all that fails and an operand was read on a written cylinder off
+    /// the one its face's form gives, it is all tried once more on the found ones
+    /// ([`cylinders_found`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
@@ -174,10 +176,13 @@ mod smlib {
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
         };
+        let passes = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
+        let integrates = |r: &Result<Option<Body>>| passes(r) && r.as_ref().map_or(true, |made| made.as_ref().is_none_or(integrates));
+        let attempt = || solidcore_ops::session::settling_poles(contacts, integrates);
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the second way now
-            let made = contacts();
+            let made = attempt();
             match &made {
                 Ok(Some(body)) => {
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
@@ -193,8 +198,7 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let holds = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
-        let made = cylinders_found(&[a, b], || settled(&[a, b], &contacts, holds), holds);
+        let made = cylinders_found(&[a, b], || settled(&[a, b], attempt, passes), passes);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -221,13 +225,34 @@ mod smlib {
     /// the bodies' tolerances takes away, far below a face or a piece gone missing.
     const LOST: f64 = 1e-4;
 
+    /// How far (as a share of its volume) a union must stand clear of every piece by the rough
+    /// volumes to hold it without a closer look: ten times what those are measured to.
+    const CLEAR: f64 = 10.0 * crate::body::ROUGH;
+
     /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
     /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
     /// union that cannot be measured says nothing here, nor do sheets, which have no volume.
+    ///
+    /// Most unions stand well clear, and a rough volume shows it: a piece holds at most its box,
+    /// so only the pieces whose box is larger than the union are measured, roughly too. Where
+    /// that leaves a doubt, every volume is measured in full.
     fn lost_a_piece(body: &Body, pieces: &[&Body]) -> bool {
+        if clear_of(body, pieces) {
+            return false;
+        }
         let Ok(volume) = body.measured_volume() else { return false };
         let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
         volume < largest * (1.0 - LOST)
+    }
+
+    /// Whether rough volumes already show that `body` holds more than each of `pieces`.
+    fn clear_of(body: &Body, pieces: &[&Body]) -> bool {
+        let Some(volume) = body.rough_volume() else { return false };
+        let reach = volume * (1.0 - CLEAR);
+        pieces.iter().all(|p| {
+            let boxed = p.exact_bounds().ok().map(|b| b.volume());
+            boxed.is_some_and(|v| v < reach) || p.rough_volume().is_some_and(|v| v < reach)
+        })
     }
 
     /// The refusal of a union that [`lost_a_piece`].
@@ -315,7 +340,14 @@ mod smlib {
     /// measures 0. Its volume is integrated, and kept with the body, only where the cheap answer
     /// does not settle it. `true` for stopped work, which is not to be tried again.
     fn measures(body: &Body) -> bool {
-        crate::blend::clearly_encloses_volume(body) || body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
+        crate::blend::clearly_encloses_volume(body) || integrates(body)
+    }
+
+    /// Whether the volume of `body` integrates. Beside a pole a trim within its tolerance can
+    /// still sweep far round it, and a body that passes the check then has no measure (#29854).
+    /// `true` for stopped work, which is not to be tried again.
+    fn integrates(body: &Body) -> bool {
+        body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
     }
 
     /// Whether `made` is in no more pieces than `of`, the body it was made from (or is no body).
@@ -481,8 +513,10 @@ mod smlib {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
-        let holds = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
-        let made = cylinders_found(bodies, || settled(bodies, &contacts, holds), holds);
+        let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
+        let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
+        let attempt = || solidcore_ops::session::settling_poles(contacts, integrates);
+        let made = cylinders_found(bodies, || settled(bodies, attempt, passes), passes);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
@@ -556,10 +590,11 @@ mod smlib {
         let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", body.record())? else {
             return Ok(());
         };
-        // Each operand is checked as a copy: a check edits the body it is given, and an operand may
-        // be its body's own form, shared (`crate::native::smlib_operand_ordered`).
-        let checks: Vec<_> = operands.iter().map(|s| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All))).collect();
-        if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies) {
+        // Each operand may be its body's own form, shared (`crate::native::smlib_operand_ordered`).
+        let checks: Vec<_> = operands.iter().map(|s| crate::validation::operand_check(crate::validation::Judged::Open(s), &detail)).collect();
+        if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies)
+            || cut.is_some() && crate::validation::cut_keeps_untouched_fold(body, &detail, &checks)
+        {
             return Ok(());
         }
         let face = cut.and_then(|(a, b)| {

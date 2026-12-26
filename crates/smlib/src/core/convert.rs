@@ -175,12 +175,14 @@ struct EdgeIds {
     circle_center: i32,
     circle_axis: i32,
     circle_ref: i32,
+    circle_y_axis: i32,
     circle_radius: i32,
     line_origin: i32,
     line_direction: i32,
     ellipse_center: i32,
     ellipse_axis: i32,
     ellipse_ref: i32,
+    ellipse_y_axis: i32,
     ellipse_x: i32,
     ellipse_y: i32,
     form: i32,
@@ -198,12 +200,14 @@ const EDGES: EdgeIds = EdgeIds {
     circle_center: EDGE_CIRCLE_CENTER,
     circle_axis: EDGE_CIRCLE_AXIS,
     circle_ref: EDGE_CIRCLE_REF_DIRECTION,
+    circle_y_axis: EDGE_CIRCLE_Y_AXIS,
     circle_radius: EDGE_CIRCLE_RADIUS,
     line_origin: EDGE_LINE_ORIGIN,
     line_direction: EDGE_LINE_DIRECTION,
     ellipse_center: EDGE_ELLIPSE_CENTER,
     ellipse_axis: EDGE_ELLIPSE_AXIS,
     ellipse_ref: EDGE_ELLIPSE_REF_DIRECTION,
+    ellipse_y_axis: EDGE_ELLIPSE_Y_AXIS,
     ellipse_x: EDGE_ELLIPSE_X_RADIUS,
     ellipse_y: EDGE_ELLIPSE_Y_RADIUS,
     form: EDGE_NURBS_FORM,
@@ -221,12 +225,14 @@ const WIRE_EDGES: EdgeIds = EdgeIds {
     circle_center: WIRE_EDGE_CIRCLE_CENTER,
     circle_axis: WIRE_EDGE_CIRCLE_AXIS,
     circle_ref: WIRE_EDGE_CIRCLE_REF_DIRECTION,
+    circle_y_axis: WIRE_EDGE_CIRCLE_Y_AXIS,
     circle_radius: WIRE_EDGE_CIRCLE_RADIUS,
     line_origin: WIRE_EDGE_LINE_ORIGIN,
     line_direction: WIRE_EDGE_LINE_DIRECTION,
     ellipse_center: WIRE_EDGE_ELLIPSE_CENTER,
     ellipse_axis: WIRE_EDGE_ELLIPSE_AXIS,
     ellipse_ref: WIRE_EDGE_ELLIPSE_REF_DIRECTION,
+    ellipse_y_axis: WIRE_EDGE_ELLIPSE_Y_AXIS,
     ellipse_x: WIRE_EDGE_ELLIPSE_X_RADIUS,
     ellipse_y: WIRE_EDGE_ELLIPSE_Y_RADIUS,
     form: WIRE_EDGE_NURBS_FORM,
@@ -487,6 +493,8 @@ struct EdgeExport {
     center: Point3,
     axis: Vec3,
     refd: Vec3,
+    /// A circle's or ellipse's own Y axis.
+    y_axis: Vec3,
     r1: f64,
     r2: f64,
     /// The imported curve's parameter is an affine image of the edge's.
@@ -502,6 +510,7 @@ const NURBS_EXPORT: EdgeExport = EdgeExport {
     center: Vec3::new(0.0, 0.0, 0.0),
     axis: Vec3::new(0.0, 0.0, 0.0),
     refd: Vec3::new(0.0, 0.0, 0.0),
+    y_axis: Vec3::new(0.0, 0.0, 0.0),
     r1: 0.0,
     r2: 0.0,
     affine: false,
@@ -536,15 +545,28 @@ fn circle_test_finds(k: &Kernel, nurbs: &BSplineCurve) -> Result<bool> {
     Ok(answer(Ellipse::is_nurb_curve_circle(k, &test, None)).map_err(sc("SmCircle::IsNurbCurveCircle"))?.flatten().is_some())
 }
 
+/// `position`, or where its axes are too far from unit and square for a record (the kernel makes
+/// conics up to about 1e-12 off, and refuses a record's frame past a few roundings), the placement
+/// made again from its Z and X axes.
+fn squared(position: Axis2Placement) -> Axis2Placement {
+    let mut made = position;
+    if position.is_orthonormal() || made.set_step_canonical(position.origin(), position.z_axis(), position.x_axis()).is_err() {
+        return position;
+    }
+    made
+}
+
 fn classify(k: &Kernel, c: &Curve, ivl: &Extent1d) -> std::result::Result<Option<EdgeExport>, SolidError> {
     let mut e = NURBS_EXPORT;
     match c.kind() {
         CurveKind::Ellipse(el) => {
             let can = el.canonical();
+            let position = squared(can.position);
             e.ty = if el.is_circle_class() { CURVE_CIRCLE_I } else { CURVE_ELLIPSE_I };
-            e.center = can.position.origin();
-            e.axis = can.position.z_axis();
-            e.refd = can.position.x_axis();
+            e.center = position.origin();
+            e.axis = position.z_axis();
+            e.refd = position.x_axis();
+            e.y_axis = position.y_axis();
             e.r1 = can.radius_x;
             e.r2 = if el.is_circle_class() { can.radius_x } else { can.radius_y };
         }
@@ -574,6 +596,7 @@ fn classify(k: &Kernel, c: &Curve, ivl: &Extent1d) -> std::result::Result<Option
         s0 = -s0;
         s1 = -s1;
         e.axis = Vec3::new(-e.axis.x, -e.axis.y, -e.axis.z);
+        e.y_axis = Vec3::new(-e.y_axis.x, -e.y_axis.y, -e.y_axis.z);
     }
     if !(s1 > s0) {
         return Ok(None);
@@ -708,11 +731,13 @@ fn write_edge_curve(k: &Kernel, o: &mut Out, ids: &EdgeIds, e: &EdgeExport, c: O
         o.r3(ids.circle_center, e.center);
         o.r3(ids.circle_axis, e.axis);
         o.r3(ids.circle_ref, e.refd);
+        o.r3(ids.circle_y_axis, e.y_axis);
         o.r(ids.circle_radius).push(e.r1);
     } else {
         o.r3(ids.ellipse_center, e.center);
         o.r3(ids.ellipse_axis, e.axis);
         o.r3(ids.ellipse_ref, e.refd);
+        o.r3(ids.ellipse_y_axis, e.y_axis);
         o.r(ids.ellipse_x).push(e.r1);
         o.r(ids.ellipse_y).push(e.r2);
     }
@@ -1375,12 +1400,14 @@ struct EdgeIn<'a> {
     circle_center: &'a [f64],
     circle_axis: &'a [f64],
     circle_ref: &'a [f64],
+    circle_y_axis: &'a [f64],
     circle_radius: &'a [f64],
     line_origin: &'a [f64],
     line_direction: &'a [f64],
     ellipse_center: &'a [f64],
     ellipse_axis: &'a [f64],
     ellipse_ref: &'a [f64],
+    ellipse_y_axis: &'a [f64],
     ellipse_x: &'a [f64],
     ellipse_y: &'a [f64],
     form: &'a [i64],
@@ -1400,12 +1427,14 @@ impl<'a> EdgeIn<'a> {
             circle_center: f.r(ids.circle_center),
             circle_axis: f.r(ids.circle_axis),
             circle_ref: f.r(ids.circle_ref),
+            circle_y_axis: f.r(ids.circle_y_axis),
             circle_radius: f.r(ids.circle_radius),
             line_origin: f.r(ids.line_origin),
             line_direction: f.r(ids.line_direction),
             ellipse_center: f.r(ids.ellipse_center),
             ellipse_axis: f.r(ids.ellipse_axis),
             ellipse_ref: f.r(ids.ellipse_ref),
+            ellipse_y_axis: f.r(ids.ellipse_y_axis),
             ellipse_x: f.r(ids.ellipse_x),
             ellipse_y: f.r(ids.ellipse_y),
             form: f.i(ids.form),
@@ -1444,12 +1473,14 @@ fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
     if e.circle_center.len() != 3 * n_c
         || e.circle_axis.len() != 3 * n_c
         || e.circle_ref.len() != 3 * n_c
+        || !(e.circle_y_axis.is_empty() || e.circle_y_axis.len() == 3 * n_c)
         || e.circle_radius.len() != n_c
         || e.line_origin.len() != 3 * n_l
         || e.line_direction.len() != 3 * n_l
         || e.ellipse_center.len() != 3 * n_e
         || e.ellipse_axis.len() != 3 * n_e
         || e.ellipse_ref.len() != 3 * n_e
+        || !(e.ellipse_y_axis.is_empty() || e.ellipse_y_axis.len() == 3 * n_e)
         || e.ellipse_x.len() != n_e
         || e.ellipse_y.len() != n_e
     {
@@ -2402,26 +2433,29 @@ fn make_edge_curve(k: &Kernel, ty: i64, d_min: f64, d_max: f64, e: &EdgeIn<'_>, 
             c.ellipse - 1
         };
         let nurbs = bspline_curve_3d(e, c)?;
-        let (o, mut z, mut x, rx, ry) = if circle {
+        let (o, z, x, y, rx, ry) = if circle {
             let r = get(e.circle_radius, i)?;
-            (get3(e.circle_center, i)?, get3(e.circle_axis, i)?, get3(e.circle_ref, i)?, r, r)
+            (get3(e.circle_center, i)?, get3(e.circle_axis, i)?, get3(e.circle_ref, i)?, get3(e.circle_y_axis, i).ok(), r, r)
         } else {
-            (get3(e.ellipse_center, i)?, get3(e.ellipse_axis, i)?, get3(e.ellipse_ref, i)?, get(e.ellipse_x, i)?, get(e.ellipse_y, i)?)
+            let (rx, ry) = (get(e.ellipse_x, i)?, get(e.ellipse_y, i)?);
+            (get3(e.ellipse_center, i)?, get3(e.ellipse_axis, i)?, get3(e.ellipse_ref, i)?, get3(e.ellipse_y_axis, i).ok(), rx, ry)
         };
         if circle && !circle_test_finds(k, &nurbs)? {
             return Ok(Curve::from(nurbs));
         }
-        let domain = conic_domain_of_nurbs(&nurbs, o, &mut z, &mut x, rx, ry).ok_or_else(|| bad("a conic NURBS off its conic"))?;
+        let placement = conic_placement(o, z, x, y)?;
+        let (x, y) = (placement.x_axis(), placement.y_axis());
+        let domain = conic_domain_of_nurbs(&nurbs, o, x, y, rx, ry).ok_or_else(|| bad("a conic NURBS off its conic"))?;
         let opts = EllipseOptions { dim: 3, nurb: Some(&nurbs), inside_out: false };
         if circle {
-            let cir = Ellipse::new_circle(k, o, x, z.cross(x), domain, rx, &opts).map_err(sc("SmCircle::SmCircle"))?;
+            let cir = Ellipse::new_circle(k, o, x, y, domain, rx, &opts).map_err(sc("SmCircle::SmCircle"))?;
             let kept = nurb_of(cir.base())?;
             if !nurbs.gw_nurb().is_some_and(|want| same_nurbs_curve(want, kept)) {
                 return Err(bad("a circle that does not keep its NURBS"));
             }
             return Ok(Curve::from(cir));
         }
-        let el = Ellipse::new(k, o, x, z.cross(x), domain, rx, ry, &opts).map_err(sc("SmEllipse::SmEllipse"))?;
+        let el = Ellipse::new(k, o, x, y, domain, rx, ry, &opts).map_err(sc("SmEllipse::SmEllipse"))?;
         return Ok(Curve::from(el));
     }
     if ty == CURVE_NURBS_I {
@@ -2462,24 +2496,34 @@ fn conic_match_tol(r1: f64, r2: f64, a: Point3, b: Point3) -> f64 {
     1e-9 * (1.0 + r1 + r2 + a.max_dimension() + b.max_dimension())
 }
 
-/// `ConicDomainOfNurbs`: the domain in degrees of the conic (centre `o`, axis `z`, reference `x`,
-/// radii `rx`, `ry`) the NURBS traces, `z` and `x` made an orthonormal frame; `None` when a point
-/// is off that conic by more than [`conic_match_tol`] or the NURBS turns clockwise about `z`.
-fn conic_domain_of_nurbs(nurbs: &BSplineCurve, o: Point3, z: &mut Vec3, x: &mut Vec3, rx: f64, ry: f64) -> Option<Extent1d> {
-    *z = z.unitize().ok()?;
-    *x = (*x - *z * x.dot(*z)).unitize().ok()?;
+/// The placement of the conic with axis `z`, reference `x` and Y axis `y`: made from `z` and `x`
+/// (`SetSTEPCanonical`), or `x` and `y` to the bit where the kernel takes them as they are
+/// ([`plane_placement`]), a record may hold them ([`squared`]) and they are the same placement. Made again each time, their last digits
+/// moved whenever a body was read, so nothing on its circles was the same after a boolean and all
+/// of it was checked anew.
+fn conic_placement(o: Point3, z: Vec3, x: Vec3, y: Option<Vec3>) -> Result<Axis2Placement> {
+    let mut made = Axis2Placement::default();
+    made.set_step_canonical(o, z, x).map_err(|_| bad("a conic NURBS off its conic"))?;
+    let own = y.and_then(|y| plane_placement(o.to_array(), x.to_array(), y.to_array()).ok().filter(|p| p.x_axis() == x && p.y_axis() == y));
+    Ok(own.filter(|own| own.is_orthonormal() && own.approx_eq(&made)).unwrap_or(made))
+}
+
+/// `ConicDomainOfNurbs`: the domain in degrees of the conic (centre `o`, orthonormal axes `x` and
+/// `y`, radii `rx`, `ry`) the NURBS traces; `None` when a point is off that conic by more than
+/// [`conic_match_tol`] or the NURBS turns clockwise about its axis.
+fn conic_domain_of_nurbs(nurbs: &BSplineCurve, o: Point3, x: Vec3, y: Vec3, rx: f64, ry: f64) -> Option<Extent1d> {
     if !(rx > 0.0 && ry > 0.0) {
         return None;
     }
-    let y = z.cross(*x);
+    let z = x.cross(y);
     let ivl = nurbs.natural_interval();
     let tol = conic_match_tol(rx, ry, nurbs.evaluate_point(ivl.min()).ok()?, nurbs.evaluate_point(ivl.max()).ok()?);
     let angle = |t: f64| -> Option<f64> {
         let p = nurbs.evaluate_point(t).ok()?;
         let d = p - o;
-        let (u, v) = (d.dot(*x) / rx, d.dot(y) / ry);
+        let (u, v) = (d.dot(x) / rx, d.dot(y) / ry);
         // (hypot - 1) scaled by the larger radius bounds the point's distance off the conic in its plane
-        let on = ((u.det_hypot(v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(*z).abs() <= tol;
+        let on = ((u.det_hypot(v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(z).abs() <= tol;
         on.then(|| v.det_atan2(u) * 180.0 / std::f64::consts::PI)
     };
     let n = 16;
