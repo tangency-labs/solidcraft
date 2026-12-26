@@ -1933,7 +1933,7 @@ fn profiles_cut_short_note() -> String {
 }
 
 /// Add `note` to a feature's warning.
-fn append_warning(warning: &mut Option<String>, note: String) {
+pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     *warning = Some(match warning.take() {
         Some(w) => format!("{w}; {note}"),
         None => note,
@@ -7177,7 +7177,10 @@ fn chain_fingerprint_unsalted(
     // A pose-only feature's placement is checked on its own ([`Model::poses`]), so moving the
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
     let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st, components) };
-    let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions, steps);
+    let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps)
+        ^ placed
+        ^ construct_digest(doc, vals, f, st, constructions, steps)
+        ^ mass_digest(doc, f, st);
     // When a referenced sketch is absent from the state before this feature (e.g. reordered later
     // in the timeline), the diagnostic names that sketch; hash its current document name so
     // renaming it refreshes the cached error without changing valid features' fingerprints (#9076).
@@ -8307,6 +8310,36 @@ fn hole_start_digest(doc: &Document, f: &Feature) -> u64 {
     h.finish()
 }
 
+/// What the bodies a step weighs ([`crate::weigh`]) add to its keys beside their geometry: which
+/// body each chosen name is now (a further placement's, or one an earlier Combine joined into
+/// another), its density and whether it counts towards the mass, none of which the bodies hold. A
+/// material that changes nothing but the look, or another body's, leaves the step as it is.
+/// Nothing for a step that weighs nothing.
+fn mass_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
+    let names = f.kind.weighed_bodies();
+    if names.is_empty() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "weighed bodies".hash(&mut h);
+    for name in names {
+        name.0.hash(&mut h);
+    }
+    let Some(st) = st else {
+        doc.materials.hash(&mut h);
+        for m in &doc.user_materials {
+            (&m.name, m.density.to_bits()).hash(&mut h);
+        }
+        doc.massless_bodies.hash(&mut h);
+        return h.finish();
+    };
+    for chosen in crate::weigh::chosen(doc, st, f, names) {
+        // One that is not there fails the step, whatever the materials are.
+        chosen.map(|c| (doc.density(&c.own).to_bits(), doc.adds_mass(&c.own), c.own, c.seen, c.path, c.joined)).hash(&mut h);
+    }
+    h.finish()
+}
+
 impl EvalKey {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -8381,7 +8414,8 @@ impl EvalKey {
             ^ depth_digest(st)
             ^ missing_sketches_digest(doc, f, st)
             ^ skipped_sources_digest(doc, f, st)
-            ^ hole_start_digest(doc, f);
+            ^ hole_start_digest(doc, f)
+            ^ mass_digest(doc, f, Some(st));
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st_digest);
         let parts = (fp, local, reached, st_digest);
@@ -11701,6 +11735,9 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             for r in def.refs() {
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
             }
+            for body in def.bodies() {
+                reads.placed_body(st, &body.0);
+            }
         }
         FeatureKind::Move { rotate_about: Some(about), .. } => {
             reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
@@ -11739,6 +11776,22 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             return h.finish() | 1;
         }
         _ => {}
+    }
+    // A center of mass the bodies are weighed for goes with them where each is placed, and a turn
+    // of a placement about the point leaves the model before the Move as it was.
+    if let (FeatureKind::Move { bodies, body_features, copy: false, .. }, Some(st)) = (&f.kind, st) {
+        let made: Vec<&str> = body_features.iter().flat_map(|id| st.feature_body_names(id.0)).collect();
+        let moved = |name: &str| bodies.iter().any(|b| *b == name) || made.contains(&name);
+        for c in st.construct.iter().filter(|c| !(c.weights.is_empty() && c.placements.is_empty()) && c.bodies.iter().all(|b| moved(b))) {
+            reads.components.extend(doc.feature(c.feature).map(|g| g.component));
+            for (body, path) in c.sources() {
+                if path.is_empty() {
+                    reads.placed_body(Some(st), body);
+                } else {
+                    reads.paths.push(path.to_vec());
+                }
+            }
+        }
     }
     // A Frame Member's pairs join points on bodies, sketches and construction points of any
     // component, found again in its own frame (#15705): moving any of them moves the member.
@@ -15086,6 +15139,10 @@ impl Model {
                     for b in st.moved.values_mut().flat_map(|r| r.bodies.iter_mut()).filter(|b| b.as_str() == old) {
                         *b = new.to_string();
                     }
+                    // Construction geometry names the bodies it goes with when they move (#10127).
+                    for b in st.construct.iter_mut().flat_map(|c| c.bodies.iter_mut()).filter(|b| b.as_str() == old) {
+                        *b = new.to_string();
+                    }
                     // A feature's touched-body record names the bodies it changed (#39643).
                     for b in st.feature_bodies.values_mut().flatten().filter(|b| b.as_str() == old) {
                         *b = new.to_string();
@@ -17335,6 +17392,57 @@ thread_local! {
     static IMPORT_READS: std::cell::RefCell<Option<ImportsRead>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The names of the bodies a feature before `g` that takes `bodies` and those of the features
+/// `of` can mean: the ones listed, and each body those features made or changed.
+fn listed_bodies<'a>(doc: &'a Document, state: &'a ModelState, g: &Feature, bodies: &'a [crate::BodyName], of: &[FeatureId]) -> Vec<&'a str> {
+    let mut names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    if !of.is_empty() {
+        for h in doc.features.iter().take_while(|h| h.id != g.id).filter(|h| !h.suppressed && of.iter().any(|id| id.0 == h.id)) {
+            names.extend(state.feature_bodies.get(&h.id).into_iter().flatten().map(String::as_str));
+            names.extend(h.body_names.iter().map(|n| n.trim()));
+        }
+    }
+    names
+}
+
+/// Every body the Combines before `f` joined into another one, by its own name, with the body it
+/// is part of now. Unlike [`joined_into`], which goes by what a Combine lists, only a body that
+/// was there when it ran: one whose feature is suppressed or failed, or that an earlier step
+/// removed or cut with, is part of nothing.
+pub(crate) fn joined_bodies<'a>(doc: &'a Document, state: &'a ModelState, f: &Feature) -> BTreeMap<&'a str, &'a str> {
+    // Each body there so far, with the one it is part of: itself until it is joined.
+    let mut part_of: BTreeMap<&str, &str> = BTreeMap::new();
+    for g in doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed) {
+        // The bodies it made or changed: a Combine that failed has none.
+        let made = state.feature_bodies.get(&g.id);
+        let (gone, into) = match &g.kind {
+            FeatureKind::Combine { target, tools, tool_features, operation, keep_tools: false, .. } if made.is_some() => {
+                let target = target.0.as_str();
+                let mut gone = listed_bodies(doc, state, g, tools, tool_features);
+                gone.retain(|name| *name != target);
+                (gone, matches!(operation, Operation::Join | Operation::NewBody).then_some(target))
+            }
+            FeatureKind::Remove { bodies, body_features }
+            | FeatureKind::BoundaryFill { tools: bodies, tool_features: body_features, remove_tools: true, .. } => {
+                (listed_bodies(doc, state, g, bodies, body_features), None)
+            }
+            _ => (Vec::new(), None),
+        };
+        if !gone.is_empty() {
+            part_of.retain(|_, now| {
+                let taken = gone.contains(now);
+                if let Some(target) = into.filter(|_| taken) {
+                    *now = target;
+                }
+                !taken || into.is_some()
+            });
+        }
+        part_of.extend(made.into_iter().flatten().map(|name| (name.as_str(), name.as_str())));
+    }
+    part_of.retain(|name, now| name != now && state.body(now).is_some());
+    part_of
+}
+
 /// The body that the target `name`, gone from the model, is part of now: a Combine before `f`
 /// joined it into its target, which a later Combine may have joined on in turn (#17807). `None`
 /// when no such Combine took it (a cut or intersect consumes its tools: they are part of
@@ -17343,19 +17451,9 @@ fn joined_into<'d>(doc: &'d Document, state: &ModelState, f: &Feature, name: &st
     let mut now: Option<&'d str> = None;
     for g in doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed) {
         if let FeatureKind::Combine { target, tools, tool_features, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } = &g.kind
+            && listed_bodies(doc, state, g, tools, tool_features).contains(&now.unwrap_or(name))
         {
-            let current = now.unwrap_or(name);
-            let by_name = tools.iter().any(|t| t.0.as_str() == current);
-            let by_feature = !tool_features.is_empty()
-                && doc.features.iter().take_while(|h| h.id != g.id).filter(|h| !h.suppressed && tool_features.iter().any(|id| id.0 == h.id)).any(
-                    |h| {
-                        state.feature_bodies.get(&h.id).is_some_and(|names| names.iter().any(|n| n.as_str() == current))
-                            || h.body_names.iter().any(|n| n.trim() == current)
-                    },
-                );
-            if by_name || by_feature {
-                now = Some(target.0.as_str());
-            }
+            now = Some(target.0.as_str());
         }
     }
     now.filter(|b| state.body(b).is_some())
@@ -39794,12 +39892,7 @@ fn eval_feature_kind(
             if let Some(note) = Document::at_angle_precision_note(vals, plane) {
                 append_warning(warning, note);
             }
-            st.construct.push(crate::construct::Construct {
-                feature: f.id,
-                name: f.name.clone(),
-                geom: crate::construct::ConstructGeom::Plane(pl),
-                bodies: Vec::new(),
-            });
+            st.construct.push(crate::construct::Construct::on(f, crate::construct::ConstructGeom::Plane(pl), Vec::new()));
             Ok(())
         }
         FeatureKind::ConstructionAxis { def, reverse } => {
@@ -39809,25 +39902,19 @@ fn eval_feature_kind(
             // Reverse direction (#30164): what reads the axis reads it pointing the other way.
             let dir = if *reverse { -dir } else { dir };
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
-            st.construct.push(crate::construct::Construct {
-                feature: f.id,
-                name: f.name.clone(),
-                geom: crate::construct::ConstructGeom::Axis { origin, dir },
-                bodies,
-            });
+            st.construct.push(crate::construct::Construct::on(f, crate::construct::ConstructGeom::Axis { origin, dir }, bodies));
             Ok(())
         }
         FeatureKind::ConstructionPoint { def } => {
             let cst = construction_state(doc, st, f.component)?;
-            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
-            let p = crate::construct::resolve_point(&ctx, def)?;
-            let bodies = crate::construct::source_bodies(&ctx, &def.refs());
-            st.construct.push(crate::construct::Construct {
-                feature: f.id,
-                name: f.name.clone(),
-                geom: crate::construct::ConstructGeom::Point(p),
-                bodies,
-            });
+            let point = if let crate::construct::PointDef::MassCenter { bodies } = def {
+                crate::weigh::Weighed::at_step(doc, f, st, &cst, bodies, warning)?.point(f)?
+            } else {
+                let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                let geom = crate::construct::ConstructGeom::Point(crate::construct::resolve_point(&ctx, def)?);
+                crate::construct::Construct::on(f, geom, crate::construct::source_bodies(&ctx, &def.refs()))
+            };
+            st.construct.push(point);
             Ok(())
         }
         FeatureKind::BoundaryFill { tools, tool_features, planes, cells, operation, remove_tools } => {
@@ -42572,36 +42659,52 @@ fn move_threads(st: &mut ModelState, bodies: &[crate::BodyName], m: &Mat) {
 /// bodies alone (`Construct::bodies`) follow; one also held by a fixed point, a plane or another
 /// body stays. The Move's `carry` list takes others along too, and its `leave` list keeps
 /// some of those built on the bodies where they are. `m` is the move in the bodies' own frame; each construction is kept in its
-/// component's frame (`construction_state`), so the move is carried over into that frame.
+/// component's frame (`construction_state`), so the move is carried over into that frame. A center
+/// of mass is found again from its bodies, each moved where it is weighed: two placements of one
+/// body turned differently don't move alike.
 fn move_constructions_with(doc: &Document, st: &mut ModelState, moved: &[crate::BodyName], m: &Mat, carry: &[FeatureId], leave: &[FeatureId]) {
     let frame_of = |feature: u64| {
         let comp = doc.feature(feature).map(|f| f.component).unwrap_or(0);
         if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) }
     };
-    let world: BTreeMap<&str, Mat> =
-        st.bodies.iter().filter(|b| moved.iter().any(|n| *n == b.name)).map(|b| (b.name.as_str(), body_world(doc, b))).collect();
+    let world: BTreeMap<&str, (&ModelBody, Mat)> =
+        st.bodies.iter().filter(|b| moved.iter().any(|n| *n == b.name)).map(|b| (b.name.as_str(), (b, body_world(doc, b)))).collect();
+    let placed_at = |(name, path): (&str, &[u64])| {
+        let (b, first) = world.get(name)?;
+        if path.is_empty() { Some(*first) } else { body_world_at(doc, b, path) }
+    };
     let mut placed = Vec::new();
     for (k, c) in st.construct.iter().enumerate() {
         if leave.iter().any(|f| *f == c.feature) {
             continue;
         }
+        let frame = frame_of(c.feature);
+        // The move of a body placed by `body`, as the construction's frame sees it.
+        let in_frame = |body: &Mat| {
+            let (body_inv, frame_inv) = crate::mat_inverse(body).zip(crate::mat_inverse(&frame))?;
+            Some(crate::mat_mul(&crate::mat_mul(&frame_inv, body), &crate::mat_mul(m, &crate::mat_mul(&body_inv, &frame))))
+        };
+        let on: Option<Vec<Mat>> = c.sources().map(placed_at).collect();
+        if let Some(on) = on.as_ref().filter(|_| !c.weights.is_empty()) {
+            let weights: Option<Vec<_>> = c.weights.iter().zip(on).map(|(w, body)| Some(w.moved(&in_frame(body)?))).collect();
+            if let Some((weights, center)) = weights.and_then(|w| crate::weigh::center(&w).map(|center| (w, center))) {
+                placed.push((k, crate::construct::ConstructGeom::Point(center), weights));
+            }
+            continue;
+        }
         // A carried construction moves in the frame of the first moved body.
         let body = if carry.iter().any(|f| *f == c.feature) {
-            moved.first().and_then(|n| world.get(AsRef::<str>::as_ref(n)))
-        } else if c.bodies.iter().all(|b| world.contains_key(b.as_str())) {
-            c.bodies.first().and_then(|b| world.get(b.as_str()))
+            moved.first().and_then(|n| world.get(AsRef::<str>::as_ref(n))).map(|(_, m)| *m)
         } else {
-            None
+            on.and_then(|on| on.first().copied())
         };
-        let Some(body) = body else { continue };
-        let frame = frame_of(c.feature);
-        let (Some(body_inv), Some(frame_inv)) = (crate::mat_inverse(body), crate::mat_inverse(&frame)) else { continue };
-        let in_frame = crate::mat_mul(&crate::mat_mul(&frame_inv, body), &crate::mat_mul(m, &crate::mat_mul(&body_inv, &frame)));
-        placed.push((k, c.geom.placed(&in_frame)));
+        let Some(in_frame) = body.and_then(|body| in_frame(&body)) else { continue };
+        placed.push((k, c.geom.placed(&in_frame), c.weights.iter().map(|w| w.moved(&in_frame)).collect()));
     }
-    for (k, geom) in placed {
+    for (k, geom, weights) in placed {
         if let Some(c) = st.construct.get_mut(k) {
             c.geom = geom;
+            c.weights = weights;
         }
     }
 }
@@ -42741,6 +42844,14 @@ fn tab_slot_stopped(e: &DocError) -> bool {
 fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
     let m = doc.component_transform(doc.model_body_component(mb));
     doc.model_body_offset(mb).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
+}
+
+/// [`body_world`] at the placement `path` of the body's component, where the design has it;
+/// `None` when that no longer places it.
+fn body_world_at(doc: &Document, mb: &ModelBody, path: &[u64]) -> Option<Mat> {
+    let component = path.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id))?.component;
+    let placement = path_frame(doc, path).filter(|_| component == doc.model_body_component(mb))?;
+    Some(doc.placed_body_frame(mb, &placement))
 }
 
 impl Document {

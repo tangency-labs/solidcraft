@@ -1547,9 +1547,10 @@ fn tracks_profile_selection(kind: &Kind) -> bool {
 impl Dialog {
     /// The command this dialog runs, whose icon and label its header shows.
     /// An Edit Feature form with a method chosen in its Type row (#30164): its rows take the
-    /// picks, and keep what they saved, rather than the picks choosing the method again.
+    /// picks, and keep what they saved, rather than the picks choosing the method again. So do
+    /// the rows of a method made of whole bodies, which the tool itself doesn't pick.
     fn rows_take_picks(&self) -> bool {
-        self.editing.is_some() && self.auto.as_ref().is_some_and(auto::Auto::method_asked)
+        self.auto.as_ref().is_some_and(auto::Auto::method_asked) && (self.editing.is_some() || auto::weighs_bodies(self))
     }
 
     pub(crate) fn command(&self) -> Option<&'static str> {
@@ -12876,6 +12877,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let mut p = serde_json::Map::new();
             for (i, key) in keys.iter().enumerate() {
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
+                // Whole bodies are listed by name: one is enough.
+                if d.inputs.get(i).is_some_and(|inp| inp.accept == BODIES) {
+                    let bodies = sels(d, i).body_names();
+                    if bodies.is_empty() {
+                        return Err(tr!("dialog.pick_bodies_to_weigh").into());
+                    }
+                    p.insert((*key).to_string(), json!(bodies));
+                    continue;
+                }
                 if d.inputs.get(i).is_some_and(|inp| inp.multi) {
                     // A list parameter takes everything picked: two points or twenty, in any order.
                     let picked = sels(d, i);
@@ -14899,7 +14909,8 @@ fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::E
 /// Plane, Midplane, Plane Along Path and Plane At Angle have dialogs of their own.
 ///
 /// An input that takes any number of picks fills a list parameter: everything picked goes into
-/// it, in the order it was picked. Only the average of points does, and its order means nothing.
+/// it, in the order it was picked. Only the average of points and what is placed by the mass of
+/// bodies do, and their order means nothing.
 fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Accept, &'static str, bool)])> {
     const PLANE: Accept = PLANES | PLANAR_FACES;
     const POINT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | selection::CLOUD_POINTS;
@@ -14936,6 +14947,7 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         }
         "construct.point.along_path" => ("construct.point.along_path", "POINT ALONG PATH", &[("Path", CURVE, "path", false)]),
         "construct.point.average" => ("construct.point.average", "POINT AT AVERAGE OF POINTS", &[("Points", POINT, "points", true)]),
+        "construct.point.mass_center" => ("construct.point.mass_center", "cmd.construct.point.mass_center", &[("Bodies", BODIES, "bodies", true)]),
         "construct.plane.axis_point" => (
             "construct.plane.axis_point",
             "cmd.construct.plane.axis_point",
@@ -17294,6 +17306,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     input.items = vec![pick];
                 }
                 d.extra.insert(key.into(), saved);
+            }
+            d
+        }
+        // A point at the center of mass lists its bodies, one that is gone too: its row names it,
+        // to be taken out or picked again.
+        FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::MassCenter { bodies } } => {
+            let mut d = start("construct.point.mass_center")?;
+            if let Some(input) = d.inputs.first_mut() {
+                input.items = bodies.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
             }
             d
         }
@@ -19945,6 +19966,7 @@ mod construct_ask_tests {
         "construct.point.edge_plane",
         "construct.point.along_path",
         "construct.point.average",
+        "construct.point.mass_center",
         "construct.plane.axis_point",
         "construct.plane.two_edges",
         "construct.plane.three_points",

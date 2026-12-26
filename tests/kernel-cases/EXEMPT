@@ -122,6 +122,7 @@ construct.plane                   builds with the first construct.plane.* method
 construct.plane.square_to_line    a plane through a point, square to a line: plane_through_point_square_to_line_* (crates/engine/tests/unit/construct_tests.rs)
 construct.point                   builds with the first construct.point.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.point.average           the point at the average of two or more points: tested in crates/engine/tests/unit/construct_tests.rs
+construct.point.mass_center       the center of mass of bodies, weighed by their materials: tested in crates/engine/tests/unit/construct_tests.rs
 design_notes.clear                the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 design_notes.list                 the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
 design_notes.record               the assistant's design notes: no geometry, tested in crates/ui-egui/src/agent_chat/tests.rs

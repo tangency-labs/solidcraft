@@ -11,7 +11,7 @@
 //! for Automatic, which hands the choice back to the picks.
 
 use super::{
-    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face, selection,
+    AXES, Accept, BODIES, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face, selection,
     takes_as_axis,
 };
 use crate::SolveApp;
@@ -24,7 +24,8 @@ use solidcraft_engine::{Sel, Session};
 
 /// Whatever a method builds from.
 pub(super) const PICKS: Accept = PLANES | FACES | EDGES | AXES | CURVES | selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
-/// The most references a method takes.
+/// The most references a method takes. Whole bodies are none: a method made of them takes any
+/// number.
 const MAX: usize = 3;
 const REFERENCES: &str = "ui.construct_auto.refs";
 
@@ -84,15 +85,23 @@ impl Auto {
         self.asked.is_some()
     }
 
+    /// Whether something is picked that chooses the method. The bodies that wait for a method made
+    /// of them don't.
+    fn chooses(&self) -> bool {
+        self.picks.iter().any(|pick| !whole_body(pick))
+    }
+
     /// A click: a new reference is added (the oldest goes past [`MAX`]); one picked already is
-    /// taken out.
+    /// taken out. The bodies that wait for a method made of them stay.
     pub(super) fn toggle(&mut self, sel: Sel) {
         if let Some(i) = self.picks.iter().position(|p| selection::same_item(p, &sel)) {
             self.picks.remove(i);
         } else {
             self.picks.push(sel);
-            if self.picks.len() > MAX {
-                self.picks.remove(0);
+            if self.picks.iter().filter(|p| !whole_body(p)).count() > MAX
+                && let Some(oldest) = self.picks.iter().position(|p| !whole_body(p))
+            {
+                self.picks.remove(oldest);
             }
         }
         self.dirty = true;
@@ -106,13 +115,24 @@ pub(super) fn hint(a: &Auto) -> String {
     if a.asked.is_some() {
         return tr!("ui.construct_auto.asked").to_owned();
     }
-    (if a.picks.is_empty() { tr!("ui.construct_auto.pick") } else { tr!("ui.construct_auto.chosen") }).to_owned()
+    (if a.chooses() { tr!("ui.construct_auto.chosen") } else { tr!("ui.construct_auto.pick") }).to_owned()
+}
+
+/// Whether the window's method is made of whole bodies (a point at their center of mass) rather
+/// than of the references the tool picks: its rows take the bodies.
+pub(super) fn weighs_bodies(d: &Dialog) -> bool {
+    !d.inputs.is_empty() && d.inputs.iter().all(|input| input.accept == BODIES)
+}
+
+/// Whether `pick` is a whole body, which a method made of them takes and no other does.
+fn whole_body(pick: &Sel) -> bool {
+    matches!(pick, Sel::Body { .. })
 }
 
 /// Why OK does nothing while no method takes the picks.
 pub(super) fn refusal(d: &Dialog) -> String {
-    let none = d.auto.as_ref().is_none_or(|a| a.picks.is_empty());
-    (if none { tr!("ui.construct_auto.select") } else { tr!("ui.construct_auto.no_fit") }).to_owned()
+    let chooses = d.auto.as_ref().is_some_and(Auto::chooses);
+    (if chooses { tr!("ui.construct_auto.no_fit") } else { tr!("ui.construct_auto.select") }).to_owned()
 }
 
 /// Every method of the tool's family, in the engine's order, and which of them the window is
@@ -137,13 +157,17 @@ pub(super) fn set_automatic(app: &SolveApp, d: &mut Dialog) {
 
 /// Choose again for `asked`: `dirty` carries the picks over whole, as a click does.
 fn ask(app: &SolveApp, d: &mut Dialog, asked: Option<&'static str>) {
-    // An Edit Feature form's rows hold its picks: the method asked for takes them from there,
-    // with their saved references.
-    let rows = d.editing.is_some().then(|| carried(d));
+    // Where the rows take the picks (an Edit Feature form's, or those of a method made of whole
+    // bodies), the method asked for takes them from there, with their saved references. What
+    // those rows cannot hold, whole bodies or everything else, stays with the tool.
+    let rows = d.rows_take_picks().then(|| carried(d));
+    let weighs = weighs_bodies(d);
     let Some(a) = &mut d.auto else { return };
     if let Some((picks, saved)) = rows {
-        a.picks = picks;
-        a.saved = saved;
+        a.picks.retain(|pick| whole_body(pick) != weighs);
+        a.picks.extend(picks);
+        a.saved.retain(|(pick, _)| whole_body(pick) != weighs);
+        a.saved.extend(saved);
     }
     a.asked = asked;
     a.dirty = true;
@@ -269,7 +293,8 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
     let Some(a) = &d.auto else { return };
     // An Edit Feature form with a method chosen keeps its rows, with what they saved, until its
     // Type row asks for another (#30164). With Automatic, the picks choose again.
-    if d.editing.is_some() && a.asked.is_some() && !a.dirty {
+    // So do the rows of a method made of whole bodies.
+    if d.rows_take_picks() && !a.dirty {
         return;
     }
     let items = d.items();
@@ -278,7 +303,8 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
     }
     let mut picks = a.picks.clone();
     if !a.dirty {
-        picks.retain(|p| items.iter().any(|x| selection::same_item(x, p)));
+        // These rows hold no whole body: one that waits for its method is not taken out.
+        picks.retain(|p| whole_body(p) || items.iter().any(|x| selection::same_item(x, p)));
         for x in items {
             if !picks.iter().any(|p| selection::same_item(p, &x)) {
                 picks.push(x);
@@ -352,6 +378,11 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     let asked = was.and_then(|w| w.auto.as_ref()).and_then(|a| a.asked);
     let saved = was.and_then(|w| w.auto.as_ref()).map(|a| a.saved.clone()).unwrap_or_default();
     let methods = solidcraft_engine::cmd::construct_methods(tool);
+    // Whole bodies are for a method made of them and every other pick for the rest: the ones the
+    // window can't take now stay with the tool.
+    let weighs = asked.and_then(|id| Dialog::for_command(app, id)).is_some_and(|d| weighs_bodies(&d));
+    let all = picks;
+    let picks: Vec<Sel> = all.iter().filter(|pick| whole_body(pick) == weighs).cloned().collect();
     let mut chosen = None;
     // A method asked for in the Type row comes before the one the picks would choose, and keeps
     // the window whatever they are. Its rows take the newest picks they can hold, since those are
@@ -361,8 +392,10 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
         let builds = |d: &Dialog| apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
         let complete = |d: &Dialog| apply_commands(app, d).is_ok();
         let any = |_: &Dialog| true;
+        // Whole bodies are weighed together: why they can't be is said, none is dropped for it.
+        let fewest = if weighs { picks.len() } else { 0 };
         'asked: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete, &any] {
-            for n in (0..=picks.len()).rev() {
+            for n in (fewest..=picks.len()).rev() {
                 if let Some(d) = for_method(app, spec, &picks[picks.len() - n..], was, good) {
                     chosen = Some(d);
                     break 'asked;
@@ -415,7 +448,7 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     if let Some(w) = was.filter(|w| w.command() != d.command()) {
         kept.keep(w);
     }
-    d.auto = Some(Auto { tool, placed: d.items(), picks, dirty: false, asked, saved, kept });
+    d.auto = Some(Auto { tool, placed: d.items(), picks: all, dirty: false, asked, saved, kept });
     d
 }
 

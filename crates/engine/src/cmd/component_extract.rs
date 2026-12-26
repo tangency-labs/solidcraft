@@ -1649,6 +1649,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         }
     }
     let before = Before::take(s)?;
+    let design_before = s.doc.clone();
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, sc);
     let d = s.doc_mut();
@@ -1672,6 +1673,9 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         return Err(EngineError::Other(e));
     }
     inherit_properties(s, comp, &properties)?;
+    // The bodies of its subcomponents are its own now.
+    let linked = s.model.state();
+    crate::cmd::sketch_project::follow_inside(s.doc_mut(), &linked, (&design_before, &state), comp);
     s.refresh();
     let mut warnings = sf.warnings;
     warnings.extend(before.check(s, CMD, &sc.name, HistoryChange::Removed)?);
@@ -1764,6 +1768,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{} is not the same as {lname}", sc.name)));
         }
         let before = Before::take(s)?;
+        let design_before = s.doc.clone();
         clear_history(s, &sc);
         let d = s.doc_mut();
         // Named as the linked component's next placements, as add_occurrence names them: the
@@ -1790,6 +1795,10 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             s.active_component = 0;
             s.active_occurrence_path = None;
         }
+        // One of these can be the linked component's first placement now.
+        crate::cmd::sketch_project::follow_placements(s.doc_mut(), &state, (&design_before, &state), |_, own, component, path| {
+            (!path.iter().any(|o| sc.own.contains(o))).then(|| (own.to_string(), component, path.to_vec()))
+        });
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
@@ -2134,6 +2143,10 @@ fn bring_history(
     let ids: BTreeSet<u64> = new_ids.iter().copied().collect();
     rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
+    // The design's own components hold the bodies now, inside the component that was linked.
+    let state = next.model.state();
+    crate::cmd::sketch_project::follow_inside(next.doc_mut(), &state, (&s.doc, &old_state), comp);
+    drop(state);
     next.refresh();
     number_the_only_part(&mut next, s, comp, &new_ids);
     out.warnings.extend(before.check(&next, cmd, &name, HistoryChange::BroughtIn).map_err(text)?);

@@ -882,6 +882,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             gone.extend(s.doc_mut().delete_feature(id)?);
         }
     }
+    // The copies of a deleted Pattern of components went with it.
+    super::sketch_project::follow_removed_placements(s, (&placed_doc, &placed_state));
     let gone_ids: std::collections::BTreeSet<u64> = gone.iter().copied().collect();
     let gone_inputs: Vec<String> = inputs.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).collect();
     s.doc_mut().forget_input_marks(&gone_inputs);
@@ -3426,7 +3428,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         super::piece_names::touching_chosen(s.doc_mut(), &f);
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
+        let was = (s.doc.clone(), s.model.state());
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
+        super::sketch_project::follow_removed_placements(s, (&was.0, &was.1));
         if let Some(FeatureKind::Pattern { occurrences, seeds, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
             occurrences.clear();
             seeds.clear();
@@ -6649,7 +6653,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => occurrences.clone(),
         };
+        let was = (trial.doc.clone(), trial.model.state());
         trial.doc_mut().remove_occurrences(&removed.into_iter().collect());
+        super::sketch_project::follow_removed_placements(&mut trial, (&was.0, &was.1));
     }
     // A box or wedge moved or pasted into a turned component keeps its turn through an edit of its
     // size: the edit rebuilds it square to the component, which would swing it (and its holes) back.

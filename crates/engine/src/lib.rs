@@ -4831,8 +4831,13 @@ impl Session {
         // live document stays the same document otherwise (undo, checkpoints and Save rely on it).
         let patterns_components = has_component_pattern(&self.doc);
         let no_keep = std::collections::BTreeSet::new();
-        if patterns_components {
-            self.reconcile_component_patterns_if_changed(&no_keep);
+        // A step that weighs bodies weighs them where they are placed now (#36623).
+        if patterns_components
+            && self.reconcile_component_patterns_if_changed(&no_keep)
+            && self.doc.features.iter().any(|f| !f.kind.weighed_bodies().is_empty())
+        {
+            self.model.evaluate(&self.doc);
+            self.evaluations = self.evaluations.saturating_add(1);
         }
         self.revision += 1;
         self.prune_occurrence_state();
@@ -4952,6 +4957,7 @@ impl Session {
                 }
             }
             if doc != *self.doc {
+                cmd::follow_removed_placements_in(&mut doc, &state, (&self.doc, &state));
                 self.set_doc(doc);
                 return true;
             }
@@ -6975,6 +6981,15 @@ impl Session {
                         self.pin_body_names();
                         self.pin_dropped_link_names();
                         self.settle_cap_names();
+                    }
+                    // A body made or deleted can share its name with one a step weighs (#36623).
+                    if changed
+                        && !is_save
+                        && self.replacements == replacements
+                        && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+                        && cmd::follow_shared_names(self, &previous_doc)
+                    {
+                        self.refresh();
                     }
                     // Checkpoint restoration restores matching provenance with history;
                     // its rollback delta must not re-mark the reverted owners.

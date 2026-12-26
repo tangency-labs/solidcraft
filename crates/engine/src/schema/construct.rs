@@ -8,7 +8,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, StringList, feature_common, present};
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -170,6 +170,19 @@ pub struct PointAverageParams {
     /// new point stays at their average as they move.
     #[schemars(length(min = 2, max = 1000))]
     pub points: Vec<GeoRefParam>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: ConstructionCommon,
+}
+
+/// Add a construction point at the centre of mass of bodies, found again on each rebuild.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PointMassCenterParams {
+    /// The bodies weighed together, by name (at least one): each by its volume and the density of
+    /// its material, as `inspect.center_of_mass` weighs them. One left out of the mass
+    /// (`body.mass`) or enclosing no volume does not count; with none left to weigh the feature
+    /// fails and says why.
+    pub bodies: StringList,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }
