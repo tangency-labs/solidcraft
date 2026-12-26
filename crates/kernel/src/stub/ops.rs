@@ -263,7 +263,14 @@ pub fn loft_to_point(_plane: &Plane, _lp: &Loop2, _apex: Vec3) -> Result<Body> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sections_to_point(_sections: &[(Plane, Loop2)], _joins: &[bool], _apex: Vec3, _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+pub fn loft_sections_to_point(
+    _sections: &[(Plane, Loop2)],
+    _joins: &[bool],
+    _apex: Vec3,
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+    _point_first: bool,
+) -> Result<Body> {
     refused("loft through sections to a point")
 }
 

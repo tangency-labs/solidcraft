@@ -15663,8 +15663,8 @@ fn loft_sections_to_point(
         return Err(DocError::Invalid("a loft's point section must be its first or last section, and only one".into()));
     }
     // the profiles from the one farthest from the point on, then the point
-    let ordered: Vec<&crate::LoftSection> =
-        if sections.first().is_some_and(|s| s.point.is_some()) { sections.iter().rev().collect() } else { sections.iter().collect() };
+    let point_first = sections.first().is_some_and(|s| s.point.is_some());
+    let ordered: Vec<&crate::LoftSection> = if point_first { sections.iter().rev().collect() } else { sections.iter().collect() };
     let Some((pt, profiles)) = ordered.split_last() else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
     if pt.tip == crate::LoftTip::Tangent {
         return Err(DocError::Invalid("not supported yet: a tangent tip on a loft of three or more sections".into()));
@@ -15700,7 +15700,7 @@ fn loft_sections_to_point(
         let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
         rail_polylines(doc, st, rails, f.component, start)?
     };
-    let body = kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?;
+    let body = kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit), point_first)?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }
 

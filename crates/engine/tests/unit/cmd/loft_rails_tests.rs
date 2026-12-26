@@ -890,3 +890,101 @@ fn a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited()
     assert!(moved["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{moved}");
     assert!((area(&mut s) - flat).abs() < 1e-6 * flat, "its rails changed, its walls are flat: {}, wanted {flat}", area(&mut s));
 }
+
+/// Draws `rails` on XZ, each a chain of lines through its (x, z) points, and lofts `sections` along
+/// them: the refusal, `None` when the loft builds.
+fn refusal(s: &mut Session, sections: &Value, rails: &[Vec<[f64; 2]>]) -> Option<String> {
+    let mut chains = Vec::new();
+    for (k, points) in rails.iter().enumerate() {
+        let name = format!("Guide{k}");
+        run(s, "sketch.create", json!({"plane": "XZ", "name": name}));
+        let points: Vec<[f64; 2]> = points.iter().map(|[x, z]| [*x, -z]).collect();
+        let ids: Vec<String> = (1..points.len()).map(|i| format!("g{i}")).collect();
+        run(s, "sketch.line", json!({"points": points, "ids": ids}));
+        run(s, "sketch.finish", json!({}));
+        chains.push(json!({"sketch": name, "curves": ids}));
+    }
+    s.execute("solid.loft", &json!({"sections": sections, "rails": chains, "operation": "new"})).err().map(|e| e.to_string())
+}
+
+/// A rail that misses a section of a loft closing at a point names the section by its number as
+/// picked, also when the point is picked first (#36713): the loft then runs through the sections
+/// last picked first, and of four circles the first picked, section 2, was called section 4. With
+/// one circle, that is the profile, and the point is the point. Circles of radius 10 every 20 up
+/// from z = 0, the point 20 past the last, and a rail up their edges but 2 mm off one, 3 mm off the
+/// point, or ending 5 mm short of it.
+#[test]
+fn a_rail_of_a_loft_from_a_point_names_the_section_it_misses_as_picked() {
+    for count in [1usize, 2, 4] {
+        for point_first in [true, false] {
+            let tip = 20.0 * count as f64;
+            let session = || {
+                let mut s = crate::session();
+                for (name, z) in (0..count).map(|k| (format!("C{k}"), 20.0 * k as f64)).chain([("Tip".to_string(), tip)]) {
+                    run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+                    if name == "Tip" {
+                        run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+                    } else {
+                        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+                    }
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                s
+            };
+            let mut sections: Vec<Value> = (0..count).map(|k| json!({"sketch": format!("C{k}")})).collect();
+            sections.push(json!({"sketch": "Tip", "point": "apex"}));
+            if point_first {
+                sections.reverse();
+            }
+            let sections = Value::Array(sections);
+            // Up the edges at x = `side` · 10, 2 mm farther out at circle `miss`, on to `end`.
+            let rail = |side: f64, miss: Option<usize>, end: [f64; 2]| -> Vec<[f64; 2]> {
+                let edge = |k: usize| [side * if miss == Some(k) { 12.0 } else { 10.0 }, 20.0 * k as f64];
+                (0..count).map(edge).chain([end]).collect()
+            };
+            let what = format!("{count} circles, point first {point_first}");
+            let fits = rail(1.0, None, [0.0, tip]);
+            assert_eq!(refusal(&mut session(), &sections, std::slice::from_ref(&fits)), None, "{what}");
+            for miss in 0..count {
+                let picked = if point_first { count + 1 - miss } else { miss + 1 };
+                let section = if count == 1 { "the profile".to_string() } else { format!("section {picked}") };
+                let off = rail(1.0, Some(miss), [0.0, tip]);
+                let e = refusal(&mut session(), &sections, std::slice::from_ref(&off)).unwrap();
+                assert!(e.contains(&format!("guide rail 1 crosses {section}'s plane 2.000 mm")), "{what}, circle {miss}: {e}");
+                let e = refusal(&mut session(), &sections, &[rail(-1.0, None, [0.0, tip]), off]).unwrap();
+                assert!(e.contains(&format!("guide rail 2 crosses {section}'s plane 2.000 mm")), "{what}, circle {miss}: {e}");
+            }
+            let e = refusal(&mut session(), &sections, &[rail(1.0, None, [2.5, tip - 5.0])]).unwrap();
+            assert!(e.contains("guide rail 1 does not reach the point"), "{what}: {e}");
+            let e = refusal(&mut session(), &sections, &[rail(1.0, None, [3.0, tip])]).unwrap();
+            assert!(e.contains("guide rail 1 passes the point 3.000 mm away"), "{what}: {e}");
+        }
+    }
+}
+
+/// A rail that turns back between two sections names them as picked too (#36713). Circles of
+/// radius 10 on planes turned 0, 40 and 60 deg about one line, their middles 20 from it, and a rail
+/// that swings out past that line and back between the first two before it runs on up the edges.
+/// Picked that way round they are lofted last first, and the message named the other two.
+#[test]
+fn a_rail_that_turns_back_names_the_sections_as_picked() {
+    // The point `far` from the line x = 20, z = 0 on the plane turned `deg` about it.
+    let on = |deg: f64, far: f64| {
+        let (sin, cos) = deg.to_radians().det_sin_cos();
+        [20.0 - far * cos, -far * sin]
+    };
+    let rail = vec![on(0.0, 10.0), [30.0, 4.0], [30.0, -6.0], on(40.0, 10.0), on(60.0, 10.0)];
+    for (picked, named) in [([0.0f64, 40.0, 60.0], "section 1 and section 2"), ([60.0, 40.0, 0.0], "section 2 and section 3")] {
+        let mut s = crate::session();
+        for (k, deg) in picked.iter().enumerate() {
+            let ([x, z], (sin, cos)) = (on(*deg, 20.0), deg.to_radians().det_sin_cos());
+            let plane = json!({"origin": [x, 0, z], "x_dir": [cos, 0, sin], "y_dir": [0, 1, 0]});
+            run(&mut s, "sketch.create", json!({"name": format!("C{k}"), "plane": plane}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections = json!([{"sketch": "C0"}, {"sketch": "C1"}, {"sketch": "C2"}]);
+        let e = refusal(&mut s, &sections, std::slice::from_ref(&rail)).unwrap();
+        assert!(e.contains(&format!("guide rail 1 turns back between {named}:")), "{picked:?}: {e}");
+    }
+}

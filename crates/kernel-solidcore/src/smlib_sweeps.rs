@@ -3491,20 +3491,22 @@ mod imp {
     /// [`loft_sections_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (#15860):
     /// polylines through every section on to the apex, `fit` as [`loft_to_point_with_rails`]
     /// takes it. The sections are matched already (one piece each per wall); the first is the
-    /// base, the start cap, and each wall comes from the base segment it stands on.
+    /// base, the start cap, and each wall comes from the base segment it stands on. `point_first`
+    /// as [`crate::loft_sections_to_point`] takes it.
     pub(crate) fn loft_sections_to_point_with_rails(
         sections: &[(Plane, Vec<Piece>)],
         apex: Vec3,
         rails: &[Vec<Vec3>],
         fit: crate::RailFit,
         runs: bool,
+        point_first: bool,
     ) -> Result<Body> {
         check_rail_count(rails.len())?;
         let Some((plane, pieces)) = sections.first() else { return Err(KernelError::Invalid("loft to a point: no section".into())) };
         // with `runs`, each run of one drawn curve is one curve, so one wall, as in the railed
         // loft between two sections (#34991 review)
         let secs = rail_sections(sections, runs)?;
-        let (rows, along) = crate::loft_rails::railed_sections_to_point(&secs, apex, rails, fit)?;
+        let (rows, along) = crate::loft_rails::railed_sections_to_point(&secs, apex, rails, fit, point_first)?;
         let rows: Vec<Vec<Curve>> = rows.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
         let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
         let body = body_of(brep, "loft to a point")?;
