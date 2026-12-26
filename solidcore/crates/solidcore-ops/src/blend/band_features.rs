@@ -407,9 +407,15 @@ pub(super) fn round_over(
         return Err(Error::ChangedMeanwhile);
     }
     let mut made = normal(&plain, &plain_order)?;
-    let refused = |w: &Watched| Error::BandFeatureLost {
-        kind: w.kind,
-        at: [w.at.x, w.at.y, w.at.z],
+    // this refusal is not a kernel call's: the code and words of one that failed on the way (a
+    // route of the round given up, the join that was to give a piece back) are not its own
+    // (solidcraft#39484)
+    let refused = |w: &Watched| {
+        crate::session::failure_back((None, None));
+        Error::BandFeatureLost {
+            kind: w.kind,
+            at: [w.at.x, w.at.y, w.at.z],
+        }
     };
     let mut plain = plain;
     let mut gone = lost(&plain, &watch)?;
