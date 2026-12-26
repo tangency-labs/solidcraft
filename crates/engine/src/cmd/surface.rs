@@ -7478,13 +7478,6 @@ mod tests {
         rectangle(s, name, [at, along, Z], length, 30.0);
     }
 
-    /// Faces, edges, vertices, shells and free edges of body `name`.
-    fn topology(s: &Session, name: &str) -> [usize; 5] {
-        let st = s.world_state().unwrap();
-        let b = &st.body(name).unwrap().body;
-        [b.face_count(), b.edge_count(), b.vertex_count(), b.shell_count(), b.open_edge_count().unwrap()]
-    }
-
     /// The x of both ends of each edge of body `name` along the line y 30, z 0, in order.
     fn on_the_foot_line(s: &Session, name: &str) -> Vec<[i64; 2]> {
         let st = s.world_state().unwrap();
@@ -7790,6 +7783,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `stitch-wall-over-a-gap-0.73.0.sc`, written by the 0.73.0 release CLI: the U-shaped floor above and
+    /// the wall that hangs over its gap, stitched. It opens as it was saved, two shells of 5200 + 40 x 30
+    /// with all 12 edges free, and is the same rebuilt and computed anew. Edited to divide faces, which a
+    /// Stitch refused before for the second leg, it is one shell with the foot over the gap named.
+    #[test]
+    fn a_stitch_of_a_wall_over_a_gap_saved_by_0_73_0_divides_one_leg_when_asked() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-wall-over-a-gap-0.73.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let as_saved = |s: &Session, when: &str| {
+            assert_eq!(topology(s, "Floor"), [2, 12, 12, 2, 12], "{when}");
+            assert!((area(s, "Floor") - 6400.0).abs() < 1e-6, "{when}: {}", area(s, "Floor"));
+            let result = s.model.result(s.doc.find_feature("Join").unwrap().id).unwrap();
+            assert_eq!(result.warning.as_deref(), Some("Stitch result `Floor` remains open (boundary edges: 12)."), "{when}");
+        };
+        as_saved(&s, "opened");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("failed"), "{said}");
+        as_saved(&s, "rechecked");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        as_saved(&cold, "rebuilt from the design alone");
+        let r = run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(r["errors"], json!(0), "{r}");
+        as_saved(&s, "computed anew");
+
+        let edit = json!({"feature": "Join", "command": "surface.stitch", "params": {"bodies": ["Floor", "Wall"], "divide_faces": true}});
+        run(&mut s, "timeline.redefine", edit);
+        assert_eq!(topology(&s, "Floor"), [3, 17, 14, 1, 15]);
+        assert!((area(&s, "Floor") - 6400.0).abs() < 1e-6, "{}", area(&s, "Floor"));
+        let result = s.model.result(s.doc.find_feature("Join").unwrap().id).unwrap();
+        let said = result.warning.as_deref().unwrap();
+        assert!(said.ends_with(" 1 edge of `Wall` runs on past `Floor`, near (45.000, 40.000, 0.000): it is left open there."), "{said}");
     }
 
     /// The same with holes in the leg ahead of the wall: the cut goes on across a hole of radius 2 at

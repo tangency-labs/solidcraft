@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/stitch-wall-over-a-gap-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a flat U-shaped floor of 100 x 60 mm stitched with a wall of 40 x 30 mm that stands on one of its legs and hangs over the gap, saved with SolidCraft 0.73.0 (#24356) | MIT OR Apache-2.0 |
