@@ -2347,6 +2347,19 @@ fn assert_no_zone(zone: &Value, status: &str, why: &str) {
     }
 }
 
+/// Without a zone there is no verdict on points either: `annotation.zone.check` (#36630) gives the
+/// status and the reason that `annotation.zone` gives for the same `params`.
+fn assert_no_zone_and_no_verdict(s: &mut Session, mut params: Value, status: &str, why: &str) {
+    let zone = zone(s, params.clone());
+    assert_no_zone(&zone, status, why);
+    params["points"] = json!([[5, 5, 30], [25, 5, 30], [25, 35, 30], [5, 35, 30]]);
+    let checked = read_only(s, "annotation.zone.check", params);
+    assert_eq!((&checked["verdict"], &checked["reason"], &checked["why"]), (&json!("undecided"), &zone["status"], &zone["why"]), "{checked}");
+    for key in ["held", "free", "width_mm", "middle", "coverage"] {
+        assert!(checked.get(key).is_none(), "{key} is a guess: {checked}");
+    }
+}
+
 /// `annotation.zone` (#36626) on the 80 × 40 × 30 box, whose faces have their middles where half
 /// its sizes put them (the hole through the front is centred on that face).
 #[test]
@@ -2529,8 +2542,8 @@ fn a_tolerance_zone_is_not_described_on_a_face_that_may_be_another() {
     assert_eq!(zone(&mut s, json!({"frame": front}))["status"], "ok");
 
     run(&mut s, "solid.box", cut(35, 46, "Step"));
-    assert_no_zone(&zone(&mut s, json!({"frame": right})), "unmeasurable", "the frame's face");
-    assert_no_zone(&zone(&mut s, json!({"frame": front})), "unmeasurable", "datum A");
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": right}), "unmeasurable", "the frame's face");
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": front}), "unmeasurable", "datum A");
     assert_middle(&zone(&mut s, json!({"frame": left})), [15.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
 
     // A strip from z 0 to z 20 on a line along X, then 5 longer.
@@ -2544,7 +2557,7 @@ fn a_tolerance_zone_is_not_described_on_a_face_that_may_be_another() {
     assert_eq!(zone(&mut s, json!({"frame": id}))["status"], "ok");
     run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [[5, 0, 20]], "distance": "5 mm"}));
     assert_eq!(run(&mut s, "annotation.frame.inspect", json!({"frame": id}))["status"], "ok", "its name still finds one face");
-    assert_no_zone(&zone(&mut s, json!({"frame": id})), "unmeasurable", "exact history");
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": id}), "unmeasurable", "exact history");
 }
 
 /// A face of another component's body, picked without a placement of it, is one that
@@ -2572,7 +2585,7 @@ fn a_tolerance_zone_is_not_described_with_another_components_face() {
     let why = format!("body `Plate` belongs to component {plate}, and the frame to component {base}");
     for (id, what) in [(on_datum, "datum A"), (on_face, "the frame's face")] {
         for params in [json!({"frame": id}), json!({"frame": id, "occurrence": [stands]})] {
-            assert_no_zone(&zone(&mut s, params), "invalid", &format!("{what}: {why}"));
+            assert_no_zone_and_no_verdict(&mut s, params, "invalid", &format!("{what}: {why}"));
         }
     }
 
@@ -2581,10 +2594,10 @@ fn a_tolerance_zone_is_not_described_with_another_components_face() {
     run(&mut s, "annotation.datum.edit", json!({"datum": datum, "set": {"controls": in_place}}));
     let reply = zone(&mut s, json!({"frame": on_datum}));
     assert_middle(&reply, [40.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
-    assert_no_zone(&zone(&mut s, json!({"frame": on_datum, "occurrence": [stands]})), "not_yet", "belongs to component");
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": on_datum, "occurrence": [stands]}), "not_yet", "belongs to component");
     // A face whose body is gone is lost, not another component's.
     run(&mut s, "timeline.delete", json!({"feature": "Block"}));
-    assert_no_zone(&zone(&mut s, json!({"frame": on_face})), "lost", "the frame's face");
+    assert_no_zone_and_no_verdict(&mut s, json!({"frame": on_face}), "lost", "the frame's face");
 }
 
 #[test]
