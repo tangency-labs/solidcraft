@@ -499,7 +499,7 @@ pub fn limit_with_steps(body: &Body, opts: &Options) -> Result<f64> {
     }
     let analysis = analyze(body, &Options { max_thickness: probe, ..*opts })?;
     let walls = analysis.pairs.iter().filter(|p| p.confidence == Confidence::High && p.thickest <= opts.max_thickness).cloned().collect();
-    let all = with_their_steps(body, &analysis, walls, &[]);
+    let all = with_their_steps(body, &analysis, walls, &[], &[]);
     Ok(all.iter().map(|p| p.thickest).fold(opts.max_thickness, f64::max))
 }
 
