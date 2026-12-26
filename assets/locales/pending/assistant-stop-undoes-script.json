@@ -1,0 +1,56 @@
+{
+  "en": {
+    "ui.agent_chat_stopped_undone_one": "Stopped, 1 step undone",
+    "ui.agent_chat_stopped_undone": "Stopped, {n} steps undone",
+    "ui.agent_chat_stopped_kept_changed": "Stopped. You changed the design in the meantime, so the steps already done stay in it.",
+    "ui.agent_chat_stopped_kept": "Stopped. The steps already done couldn't be undone and stay in the design."
+  },
+  "de": {
+    "ui.agent_chat_stopped_undone_one": "Gestoppt, 1 Schritt rückgängig gemacht",
+    "ui.agent_chat_stopped_undone": "Gestoppt, {n} Schritte rückgängig gemacht",
+    "ui.agent_chat_stopped_kept_changed": "Gestoppt. Sie haben die Konstruktion inzwischen geändert, daher bleiben die bereits ausgeführten Schritte erhalten.",
+    "ui.agent_chat_stopped_kept": "Gestoppt. Die bereits ausgeführten Schritte konnten nicht rückgängig gemacht werden und bleiben in der Konstruktion."
+  },
+  "es": {
+    "ui.agent_chat_stopped_undone_one": "Detenido, 1 paso deshecho",
+    "ui.agent_chat_stopped_undone": "Detenido, {n} pasos deshechos",
+    "ui.agent_chat_stopped_kept_changed": "Detenido. Has cambiado el diseño mientras tanto, así que los pasos ya hechos se mantienen.",
+    "ui.agent_chat_stopped_kept": "Detenido. Los pasos ya hechos no se pudieron deshacer y se mantienen en el diseño."
+  },
+  "fr": {
+    "ui.agent_chat_stopped_undone_one": "Arrêté, 1 étape annulée",
+    "ui.agent_chat_stopped_undone": "Arrêté, {n} étapes annulées",
+    "ui.agent_chat_stopped_kept_changed": "Arrêté. Vous avez modifié la conception entre-temps ; les étapes déjà effectuées sont donc conservées.",
+    "ui.agent_chat_stopped_kept": "Arrêté. Les étapes déjà effectuées n’ont pas pu être annulées et restent dans la conception."
+  },
+  "ar": {
+    "ui.agent_chat_stopped_undone_one": "تم الإيقاف، وتم التراجع عن خطوة واحدة",
+    "ui.agent_chat_stopped_undone": "تم الإيقاف، عدد الخطوات التي تم التراجع عنها: {n}",
+    "ui.agent_chat_stopped_kept_changed": "تم الإيقاف. لقد غيّرت التصميم في هذه الأثناء، لذلك تبقى الخطوات المنفذة فيه.",
+    "ui.agent_chat_stopped_kept": "تم الإيقاف. تعذّر التراجع عن الخطوات المنفذة، وستبقى في التصميم."
+  },
+  "he": {
+    "ui.agent_chat_stopped_undone_one": "נעצר, צעד אחד בוטל",
+    "ui.agent_chat_stopped_undone": "נעצר, {n} צעדים בוטלו",
+    "ui.agent_chat_stopped_kept_changed": "נעצר. שינית את התכן בינתיים, ולכן הצעדים שכבר בוצעו נשארים בו.",
+    "ui.agent_chat_stopped_kept": "נעצר. לא ניתן היה לבטל את הצעדים שכבר בוצעו, והם נשארים בתכן."
+  },
+  "ja": {
+    "ui.agent_chat_stopped_undone_one": "停止しました。1 ステップを元に戻しました",
+    "ui.agent_chat_stopped_undone": "停止しました。{n} ステップを元に戻しました",
+    "ui.agent_chat_stopped_kept_changed": "停止しました。その間にデザインが変更されたため、実行済みのステップはそのまま残ります。",
+    "ui.agent_chat_stopped_kept": "停止しました。実行済みのステップは元に戻せなかったため、デザインに残ります。"
+  },
+  "vi": {
+    "ui.agent_chat_stopped_undone_one": "Đã dừng, đã hoàn tác 1 bước",
+    "ui.agent_chat_stopped_undone": "Đã dừng, đã hoàn tác {n} bước",
+    "ui.agent_chat_stopped_kept_changed": "Đã dừng. Bạn đã thay đổi thiết kế trong lúc đó nên các bước đã thực hiện được giữ lại.",
+    "ui.agent_chat_stopped_kept": "Đã dừng. Không thể hoàn tác các bước đã thực hiện nên chúng vẫn còn trong thiết kế."
+  },
+  "zh": {
+    "ui.agent_chat_stopped_undone_one": "已停止，已撤销 1 个步骤",
+    "ui.agent_chat_stopped_undone": "已停止，已撤销 {n} 个步骤",
+    "ui.agent_chat_stopped_kept_changed": "已停止。您在此期间更改了设计，因此已完成的步骤会保留。",
+    "ui.agent_chat_stopped_kept": "已停止。已完成的步骤无法撤销，仍保留在设计中。"
+  }
+}
