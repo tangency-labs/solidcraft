@@ -478,7 +478,26 @@ mod smlib {
             }),
             _ => None,
         };
-        let body = with_history(body, history, a, b);
+        let mut body = with_history(body, history, a, b);
+        // A union's intersection curve can leave a tangent contact with a hook, or a 2D trim with
+        // an almost kink, inside its tolerance (`SmBSplineCurve` tests 13 and 14, #34109, #3421):
+        // SMLib's check refuses the result at the end of the feature, where the union can no
+        // longer answer. The certified cusp heal trims, splits or refits only such curves, within
+        // the tolerances the body already has and raising none, and is kept only where the check
+        // strictly improves; a body it cannot improve is the union's as before. A cut's cusp can
+        // be the near-tangent cut the check names to the user (`grazing_cut_face`), so a cut is
+        // left to that check rather than healed here.
+        if op == BoolOp::Union && step != crate::validation::Step::Skip {
+            match crate::heal_curve_cusps(&body) {
+                Ok(Some((healed, _))) => {
+                    let history = body.history().cloned();
+                    body = healed.with_checked_history(history, &record::counts(&[a, b]));
+                }
+                Ok(None) => {}
+                Err(e) if stopped(&e) || matches!(&e, KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+                Err(e) => log::debug!(target: "smlib", "the cusp heal of a boolean result could not run: {e}"),
+            }
+        }
         if let Some((sa, sb)) = check_operands {
             checked_decoded(&body, &[&sa, &sb], &[a, b], (op == BoolOp::Cut).then_some((a, b)))?;
         }

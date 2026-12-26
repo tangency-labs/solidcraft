@@ -7415,3 +7415,69 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
     }
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
+
+/// #3421: a boolean's result can carry a curve cusp that SMLib's check refuses
+/// (`SmBSplineCurve::Test #13`/`#14`). The certified cusp heal runs on the result before the
+/// feature's end, where the check would otherwise refuse it. The synthetic case is a 10 mm box
+/// whose bottom-front edge has a 1.5e-3 mm bump (within its 5e-3 mm tolerance), joined with a lug
+/// on its top face so the boolean keeps that edge and its cusp as they are; the union's 2D trim of
+/// the edge then fails Test #13 too, as the ticket's curve does.
+#[test]
+fn a_boolean_result_with_a_curve_cusp_is_healed_before_the_feature_check() {
+    let mut rec = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().record().clone();
+    let (edge, ends) = rec
+        .edges
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| match e.curve {
+            Curve::Line { start, end }
+                if (start == [0.0, 0.0, 0.0] && end == [10.0, 0.0, 0.0]) || (start == [10.0, 0.0, 0.0] && end == [0.0, 0.0, 0.0]) =>
+            {
+                Some((i as u32, [start, end]))
+            }
+            _ => None,
+        })
+        .expect("the bottom-front edge");
+    let lerp =
+        |t: f64| [ends[0][0] + t * (ends[1][0] - ends[0][0]), ends[0][1] + t * (ends[1][1] - ends[0][1]), ends[0][2] + t * (ends[1][2] - ends[0][2])];
+    let bump = |t: f64, dz: f64| {
+        let p = lerp(t);
+        [p[0], p[1], p[2] + dz]
+    };
+    // The heal's own 3D-cusp fixture: a clamped cubic whose middle three control points bump
+    // 0.3, 1 and 0.3 times the amplitude, inside the edge's 5e-3 mm tolerance.
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.4999, 0.49995, 0.5, 0.50005, 0.5001, 0.75, 1.0, 1.0, 1.0, 1.0];
+    let points = vec![
+        lerp(0.0),
+        lerp(0.08),
+        lerp(0.20),
+        lerp(0.35),
+        bump(0.4999, 0.3 * 1.5e-3),
+        bump(0.5, 1.5e-3),
+        bump(0.5001, 0.3 * 1.5e-3),
+        lerp(0.65),
+        lerp(0.80),
+        lerp(0.92),
+        lerp(1.0),
+    ];
+    rec.edges[edge as usize].interval = [0.0, 1.0];
+    rec.edges[edge as usize].curve = Curve::Spline { knots, points };
+    // The heal's own test box: a 5e-3 mm edge tolerance, so the 1.5e-3 mm bump is a cusp within it.
+    rec.tolerance = 1e-4;
+    for edge in &mut rec.edges {
+        edge.tolerance = 5e-3;
+    }
+    for vertex in &mut rec.vertices {
+        vertex.tolerance = 5e-3;
+    }
+    let cusped = Body::from_record(rec).unwrap();
+    let before = cusped.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(before.text.contains("SmBSplineCurve::Test #14"), "the fixture fails Test #14: {}", before.text);
+
+    let lug = box_solid(Vec3::new(8.0, 8.0, 10.0), Vec3::new(12.0, 12.0, 12.0)).unwrap();
+    let joined = crate::validating(Validation::EachFeature, || crate::boolean(&cusped, &lug, BoolOp::Union)).0.unwrap().unwrap();
+    crate::check_kept(&joined).unwrap();
+    let after = joined.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert_eq!(after.failures, 0, "the boolean result still fails the check: {}", after.text);
+    assert!(joined.history().is_some(), "the heal kept the boolean's history");
+}
