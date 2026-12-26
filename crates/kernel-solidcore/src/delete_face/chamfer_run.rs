@@ -374,7 +374,7 @@ pub(super) fn heal(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Opt
                     // The edge and its corners take over the tolerance of the edge replaced, whose faces
                     // may meet only within that, but at most `2 * tol`: the new edge is on both faces
                     // within `tol`, and a pcurve is proved within half its edge's tolerance, so a very
-                    // loose edge is replaced by a tighter one.
+                    // loose edge can get a tighter one ([`hold_end_vertices`]: not where a corner kept is loose).
                     let was = asm.edges.get(u.edge as usize).map_or(0.0, |e| e.tolerance).min(2.0 * tol);
                     if let Some(e) = asm.edges.get_mut(edge.edge as usize) {
                         e.tolerance = e.tolerance.max(was);
