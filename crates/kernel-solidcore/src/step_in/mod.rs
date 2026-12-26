@@ -220,29 +220,42 @@ fn unit_name(ex: &Exchange, id: u64) -> Option<String> {
     named.iter().find_map(Param::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
 }
 
-/// Whether the unit `#id` counts pieces: it is `each`, or has no name.
-fn counts_pieces(ex: &Exchange, id: u64) -> bool {
-    let Some(e) = ex.get(id) else { return true };
-    if let Some(si) = e.record("SI_UNIT") {
-        return si.iter().take(2).all(|p| p.as_enum().is_none());
-    }
-    let named = e.record("CONVERSION_BASED_UNIT").or_else(|| e.record("CONTEXT_DEPENDENT_UNIT")).unwrap_or_default();
-    named.iter().find_map(Param::as_str).map(str::trim).is_none_or(|n| n.is_empty() || n.eq_ignore_ascii_case("each"))
+/// The value and the unit of a measure with a unit, whatever its subtype.
+fn measure_params(e: &Entity) -> Option<&[Param]> {
+    e.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2).map(|r| r.params.as_slice())
 }
 
-/// How much of its component a usage says the assembly holds: the amount and its unit (`2.5
-/// metre`), or no unit for pieces. `None` when it says nothing that can be read, or one piece,
-/// which is what a usage without a quantity means.
-fn stated_quantity(ex: &Exchange, usage: &Entity) -> Option<(f64, Option<u64>)> {
-    let measure = ex.get(usage.record("QUANTIFIED_ASSEMBLY_COMPONENT_USAGE")?.last()?.as_ref_id()?)?;
-    let p = &measure.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?.params;
+/// Whether the unit `#id` of a quantity counts pieces: it is `each`, or has no name. A `count`
+/// counts pieces in any unit but one of several pieces, such as a dozen, and one that is missing.
+fn counts_pieces(ex: &Exchange, id: u64, count: bool) -> bool {
+    let Some(e) = ex.get(id) else { return false };
+    let each = |unit: &[Param]| unit.iter().find_map(Param::as_str).map(str::trim).is_none_or(|n| n.is_empty() || n.eq_ignore_ascii_case("each"));
+    if let Some(unit) = e.record("CONVERSION_BASED_UNIT") {
+        let factor = unit.last().and_then(Param::as_ref_id).and_then(|id| measure_params(ex.get(id)?)?.first()?.as_f64());
+        return factor == Some(1.0) && (count || each(unit));
+    }
+    count || e.record("CONTEXT_DEPENDENT_UNIT").is_some_and(each)
+}
+
+/// How much of its component a usage says the assembly holds.
+struct Quantity {
+    amount: f64,
+    /// Whether the amount is a number of pieces; if not, `unit` is what it is in, when the file
+    /// says.
+    pieces: bool,
+    unit: Option<u64>,
+}
+
+/// The quantity a usage states. `None` when it says nothing that can be read, or one piece, which
+/// is what a usage without a quantity means.
+fn stated_quantity(ex: &Exchange, usage: &Entity) -> Option<Quantity> {
+    let p = measure_params(ex.get(usage.record("QUANTIFIED_ASSEMBLY_COMPONENT_USAGE")?.last()?.as_ref_id()?)?)?;
     let value = p.first()?;
     let amount = value.as_f64().filter(|a| (1e-9..1e12).contains(a))?;
     let count = matches!(value, Param::Typed(kind, _) if kind == "COUNT_MEASURE");
-    match p.get(1).and_then(Param::as_ref_id).filter(|unit| !count && !counts_pieces(ex, *unit)) {
-        Some(unit) => Some((amount, Some(unit))),
-        None => (amount != 1.0).then_some((amount, None)),
-    }
+    let unit = p.get(1).and_then(Param::as_ref_id);
+    let pieces = unit.map_or(count, |unit| counts_pieces(ex, unit, count));
+    (!pieces || amount != 1.0).then_some(Quantity { amount, pieces, unit })
 }
 
 /// A placement: a column-major 4×4 matrix (columns 0–2 the images of x, y and z, column 3 the
@@ -861,7 +874,9 @@ impl Reader {
                 self.children.entry(parent).or_default().push(id);
             }
         }
-        self.say_unused_usages(&nauos, &deeper, &styled);
+        let placed_by = self.place_from_above(&nauos, &deeper);
+        let moved: BTreeSet<u64> = deeper.keys().filter(|id| self.placements.contains_key(id) && !placed_by.contains(id)).copied().collect();
+        self.say_unused_usages(&nauos, &deeper, &moved, &styled);
         // A file without component occurrences walks each product definition once, so a
         // representation reached from exactly one of them is walked once too. The walk follows
         // MAPPED_ITEM targets as the reader does: a mapping in one product can walk a
@@ -910,19 +925,55 @@ impl Reader {
         }
     }
 
+    /// Places a component by the usage that names it from an assembly further up (`deeper`), where
+    /// the file gives its place there alone: neither the usage of its assembly nor its own has one,
+    /// so the two assemblies share their origin. Only where that assembly is used once, so that no
+    /// other placement of it moves the component too. Returns the usages placed by.
+    fn place_from_above(&mut self, placed: &[(u64, u64, u64)], deeper: &BTreeMap<u64, u64>) -> BTreeSet<u64> {
+        let mut used = BTreeSet::new();
+        let mut ends: HashMap<u64, (u64, u64)> = HashMap::new();
+        let mut uses: HashMap<u64, usize> = HashMap::new();
+        if deeper.keys().any(|id| self.placements.contains_key(id)) {
+            for &(id, parent, child) in placed {
+                ends.insert(id, (parent, child));
+                *uses.entry(child).or_default() += 1;
+            }
+        }
+        for (id, component) in deeper {
+            let place = self.placements.get(id).copied();
+            let found = place.zip(self.ex.get(*id)).and_then(|(place, e)| {
+                let [.., upper, next] = e.record("SPECIFIED_HIGHER_USAGE_OCCURRENCE")? else { return None };
+                let (upper, next) = (upper.as_ref_id()?, next.as_ref_id()?);
+                let ((top, middle), (parent, child)) = (*ends.get(&upper)?, *ends.get(&next)?);
+                let path = usage_params(e).get(3)?.as_ref_id()? == top && middle == parent && child == *component;
+                let free = !self.placements.contains_key(&upper) && !self.placements.contains_key(&next);
+                (path && free && uses.get(&middle) == Some(&1)).then_some((next, place))
+            });
+            if let Some((next, place)) = found {
+                self.placements.insert(next, place);
+                used.insert(*id);
+            }
+        }
+        used
+    }
+
     /// Warns of what the assembly usages say and the import cannot hold: a quantity (each usage
     /// is one placement), and a place or a style of its own for one placement deeper in the
     /// assembly (every placement of a part shares both with the part and assembly it is in).
-    fn say_unused_usages(&mut self, placed: &[(u64, u64, u64)], deeper: &BTreeMap<u64, u64>, styled: &BTreeSet<u64>) {
+    fn say_unused_usages(&mut self, placed: &[(u64, u64, u64)], deeper: &BTreeMap<u64, u64>, moved: &BTreeSet<u64>, styled: &BTreeSet<u64>) {
         let mut n = 0;
         // Only the ones shown have their names copied: thousands of usages can share a long one.
         let mut named: Vec<String> = Vec::new();
         for (id, _, child) in placed {
-            let Some((amount, unit)) = self.ex.get(*id).and_then(|usage| stated_quantity(&self.ex, usage)) else { continue };
+            let Some(Quantity { amount, pieces, unit }) = self.ex.get(*id).and_then(|usage| stated_quantity(&self.ex, usage)) else { continue };
             n += 1;
             if named.len() < NAMED_QUANTITIES {
-                let unit = unit.map_or_else(|| "pieces".into(), |unit| unit_name(&self.ex, unit).unwrap_or_default());
-                named.push(format!("{amount} {unit} of \"{}\" (#{id})", self.product_name(*child)));
+                let name = self.product_name(*child);
+                let unit = if pieces { Some("pieces".into()) } else { unit.and_then(|unit| unit_name(&self.ex, unit)) };
+                named.push(match unit {
+                    Some(unit) => format!("{amount} {unit} of \"{name}\" (#{id})"),
+                    None => format!("{amount} of \"{name}\" in a unit that can't be read (#{id})"),
+                });
             }
         }
         if n > 0 {
@@ -930,8 +981,7 @@ impl Reader {
             let more = if more > 0 { format!(", and {more} more") } else { String::new() };
             self.warn(format!("{n} component(s) state a quantity, and each is placed once: the file gives {named}{more}"));
         }
-        let moved: BTreeSet<u64> = deeper.keys().filter(|id| self.placements.contains_key(id)).copied().collect();
-        for (usages, what) in [(&moved, "a position"), (styled, "a colour or visibility")] {
+        for (usages, what) in [(moved, "a position"), (styled, "a colour or visibility")] {
             let Some(first) = usages.first() else { continue };
             let name = deeper.get(first).map(|pd| self.product_name(*pd)).unwrap_or_default();
             self.warn(format!(

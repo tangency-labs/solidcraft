@@ -1954,6 +1954,49 @@ fn a_design_with_an_older_readers_assembly_opens_with_its_parts_in_place() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The older reader made two pins of one whose only place is in the name it has from the rig: one
+/// at its arm's origin, and one where that name puts it (#40820). Nested, a design it saved keeps
+/// both. Flattened, it keeps one of them, where it was.
+#[test]
+fn an_older_readers_part_placed_from_further_up_stays_in_place() {
+    let dir = temp_dir("older-assembly-above");
+    let mut seen = std::fs::read_to_string(rig_file(&dir)).unwrap();
+    // One arm, with no place, and its pin with none.
+    let (_, second) = usage_line(&seen, "Arm-2");
+    seen = with_record(&seen, second, "UNREAD()");
+    for name in ["Arm-1", "Pin-1"] {
+        let (usage, _) = usage_line(&seen, name);
+        let shape = seen.lines().find(|l| l.contains("=PRODUCT_DEFINITION_SHAPE(") && l.ends_with(&format!(",{usage});"))).expect("its shape");
+        let shape = shape.split('=').next().unwrap();
+        let place = seen.lines().find(|l| l.contains("=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(") && l.ends_with(&format!(",{shape});")));
+        seen = with_record(&seen, place.expect("its place"), "UNREAD()");
+    }
+    let (_, line) = usage_line(&seen, "Pin-3");
+    let ends: Vec<&str> = line.split([',', ')']).filter(|p| p.starts_with('#') && !p.contains('=')).collect();
+    let (arm, inner) = (usage_line(&seen, "Arm-1").0, usage_line(&seen, "Pin-1").0);
+    let named = format!("SPECIFIED_HIGHER_USAGE_OCCURRENCE('Pin-3','','',{},{},$,{arm},{inner})", ends[0], ends[1]);
+    let file = with_record(&seen, line, &named);
+    for flatten in [false, true] {
+        let (older, doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+        let before = shown_bodies(&older);
+        assert_eq!(before.len(), 4, "the base, the beam and two pins: {before:?}");
+        let opened = opened_clean(doc, &format!("flatten {flatten}"));
+        let shown = shown_bodies(&opened);
+        assert!(shown.iter().all(|body| before.contains(body)), "flatten {flatten}: {shown:?}, before {before:?}");
+        assert_eq!(shown.len(), if flatten { 3 } else { 4 }, "{shown:?}");
+        assert_eq!(shown_bodies(&opened_clean((*opened.doc).clone(), "again")), shown, "flatten {flatten}, opened again");
+    }
+    // Inserted now, the file has one pin, where the name puts it.
+    let mut s = Session::default();
+    let path = dir.join("rig.step");
+    std::fs::write(&path, &file).unwrap();
+    let reply = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(reply["warnings"], json!([]), "{reply}");
+    let pins: Vec<_> = shown_bodies(&s).into_iter().filter(|(name, _)| name.contains("Pin")).map(|(_, at)| at).collect();
+    assert_eq!(pins, [[90000, 50000, 5000, 92000, 52000, 15000]]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The steps before such an import take or leave names the import's bodies have (#40820): a
 /// suppressed import and a removed body have theirs no more, and a box has one of them. Each
 /// body stays in place under the name it had, and a design that stores no names for the import,

@@ -5359,6 +5359,49 @@ fn a_place_or_a_colour_for_one_deeper_placement_is_said_not_to_be_kept() {
     );
 }
 
+/// `text` without its records `ids`.
+fn without_records(text: &str, ids: &[u64]) -> String {
+    let left_out: Vec<String> = ids.iter().map(|id| format!("#{id}=")).collect();
+    assert!(left_out.iter().all(|id| text.lines().any(|line| line.starts_with(id.as_str()))), "{ids:?}");
+    text.lines().filter(|line| !left_out.iter().any(|id| line.starts_with(id.as_str()))).map(|line| format!("{line}\n")).collect()
+}
+
+/// A file can give a wheel its place only in the record that names it from the car: neither the
+/// axle's usage nor the wheel's own has one. The wheel is there. An axle used twice can't hold a
+/// wheel in one of its two places, which is said.
+#[test]
+fn a_place_given_only_from_further_up_places_the_part() {
+    let named = "#700=SPECIFIED_HIGHER_USAGE_OCCURRENCE('W0','Wheel 0','',#90,#50,$,#600,#620);\n".to_string()
+        + &usage_place(710, CAR, WHEEL, [5.0, 6.0, 7.0]).replace("('','',#710)", "('','',#700)");
+    // The places of the front axle and of its left wheel, and the rear axle.
+    let one_axle = without_records(&car(&named), &[606, 626, 610, 616]);
+    let imp = step_import(&one_axle).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.iter().map(|b| b.path.join("/")).collect::<Vec<_>>(), ["Car/Axle/Wheel", "Car/Axle/Wheel"]);
+    let corners: Vec<Vec3> = imp.bodies.iter().map(low_corner).collect();
+    assert!(corners[0].dist(Vec3::new(5.0, 6.0, 7.0)) < 1e-6 && corners[1].dist(Vec3::new(0.0, 30.0, 0.0)) < 1e-6, "{corners:?}");
+
+    let two_axles = step_import(&without_records(&car(&named), &[606, 626])).unwrap();
+    assert_eq!(two_axles.bodies.len(), 4);
+    assert!(low_corner(&two_axles.bodies[0]).dist(Vec3::new(0.0, 0.0, 0.0)) < 1e-6);
+    assert!(two_axles.warnings.len() == 1 && two_axles.warnings[0].contains("have a position given for one placement only (first \"Wheel\", #700)"));
+}
+
+/// A wheel whose axle is not in the file, which nothing else uses, still comes in, and the message
+/// names it: the record that names it from the car says no path to it.
+#[test]
+fn a_part_named_from_further_up_with_its_assembly_missing_still_comes_in() {
+    let named = "#700=SPECIFIED_HIGHER_USAGE_OCCURRENCE('W0','Wheel 0','',#90,#50,$,#600,#620);\n";
+    let imp = step_import(&without_records(&car(named), &[70, 600, 610])).unwrap();
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 1.0) < 1e-9);
+    assert!(
+        imp.warnings.len() == 1 && imp.warnings[0].contains("not reachable from any top-level product (first #50, \"Wheel\")"),
+        "{:?}",
+        imp.warnings
+    );
+}
+
 /// A deeper placement can be hidden with no style at all: an `INVISIBILITY` of the representation
 /// that stands for it, of an item styled there, of a layer with one of these, or one given for it
 /// as its context. Each is said too, and nothing else is hidden.
@@ -5445,6 +5488,32 @@ fn a_usage_with_a_quantity_places_its_part_and_the_quantity_is_said() {
     assert!(measured("MEASURE_WITH_UNIT($,$)").is_empty(), "a quantity that can't be read says nothing");
     let wire = measured("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.5),#1)");
     assert!(wire.len() == 1 && wire[0].contains("the file gives 2.5 millimetre of \"Screw\""), "{wire:?}");
+
+    // A dozen is one unit of twelve pieces, however its amount is written, not one piece. An amount
+    // whose unit can't be read is given as that, not as pieces.
+    let of_pieces = |id: u32, name: &str, factor: &str| {
+        format!(
+            "#{id}=(CONVERSION_BASED_UNIT('{name}',#{})NAMED_UNIT(#182));\n#{}=MEASURE_WITH_UNIT(COUNT_MEASURE({factor}),#183);\n",
+            id + 1,
+            id + 1
+        )
+    };
+    let units = of_pieces(900, "dozen", "12.") + &of_pieces(910, "", "12.") + &of_pieces(920, "piece", "1.");
+    for (measure, said) in [
+        ("COUNT_MEASURE(1.),#900", "1 dozen of \"Screw\""),
+        ("RATIO_MEASURE(1.),#900", "1 dozen of \"Screw\""),
+        ("COUNT_MEASURE(1.),#910", "1 of \"Screw\" in a unit that can't be read"),
+        ("MASS_MEASURE(2.5),#999", "2.5 of \"Screw\" in a unit that can't be read"),
+        ("MASS_MEASURE(2.5),$", "2.5 of \"Screw\" in a unit that can't be read"),
+        ("COUNT_MEASURE(4.),#920", "4 pieces of \"Screw\""),
+        ("COUNT_MEASURE(4.),$", "4 pieces of \"Screw\""),
+    ] {
+        let t = text.replace("#184=MEASURE_WITH_UNIT(COUNT_MEASURE(4.),#183)", &format!("{units}#184=MEASURE_WITH_UNIT({measure})"));
+        assert_ne!(t, text);
+        let imp = step_import(&t).unwrap();
+        assert_eq!(imp.tree, simple.tree, "{measure}");
+        assert_eq!(imp.warnings, [format!("1 component(s) state a quantity, and each is placed once: the file gives {said} (#189)")], "{measure}");
+    }
 }
 
 /// The definition of a top part that lists its documents is a top part like any other: the
