@@ -95,7 +95,7 @@ use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2::{evaluate_binormal_step_off_into, BinormalEval, StepOffOptions};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{Brep, BrepEdit, EdgeId, EdgeuseId, FaceId, VertexId};
 
 /// The angle (10°, radians) every face at an edge must leave the classified face's binormal by
 /// for the sector test to decide at the edge, without stepping off it.
@@ -540,7 +540,7 @@ impl Default for StepOffVectors {
 /// `TRUE`.
 fn evaluate_binormal_step_off(
     k: &Kernel,
-    brep: &mut Brep,
+    brep: BrepEdit<'_>,
     eu: EdgeuseId,
     param: f64,
     step_off_distance: f64,
@@ -781,11 +781,11 @@ pub(crate) fn radial_sector_classify_stepped(
     let mut steps = Steps::default();
     let class = sector_classify(
         k,
-        brep,
+        brep.into(),
         edge,
         point,
         sector_eu,
-        other_brep,
+        other_brep.map(BrepEdit::new),
         classify_eu,
         true,
         &mut steps,
@@ -809,16 +809,16 @@ pub(crate) fn radial_sector_classify_stepped(
 /// As [`radial_sector_classify_between`].
 pub fn radial_sector_classify_at_edge(
     k: &Kernel,
-    brep: &mut Brep,
+    brep: BrepEdit<'_>,
     edge: EdgeId,
     normalized_param: f64,
     sector_eu: EdgeuseId,
-    other_brep: Option<&mut Brep>,
+    other_brep: Option<BrepEdit<'_>>,
     classify_eu: EdgeuseId,
 ) -> Result<Option<RadialSectorClass>> {
     let point = edge_point(
         k,
-        brep,
+        &brep,
         edge,
         normalized_param,
         other_brep.as_deref(),
@@ -993,7 +993,7 @@ pub fn lamina_side_classify_at_edge(
     let mut s3 = StepOffVectors::default();
     let off1 = stepped_off(evaluate_binormal_step_off(
         k,
-        brep,
+        (&mut *brep).into(),
         lamina_eu,
         this_param,
         0.0,
@@ -1003,7 +1003,7 @@ pub fn lamina_side_classify_at_edge(
     ))?;
     let off3 = stepped_off(evaluate_binormal_step_off(
         k,
-        other_brep,
+        (&mut *other_brep).into(),
         material.map_or(classify_eu, |(_, wall)| wall),
         other_param,
         0.0,
@@ -1032,11 +1032,11 @@ pub fn lamina_side_classify_at_edge(
         };
         let sector = sector_classify(
             k,
-            other_brep,
+            other_brep.into(),
             solid_edge,
             point,
             wall,
-            Some(brep),
+            Some(brep.into()),
             lamina_eu,
             true,
             &mut Steps::default(),
@@ -1216,19 +1216,19 @@ fn side_read(steps: Steps, class: RadialSectorClass) -> SideRead {
 #[allow(clippy::too_many_arguments)] // upstream's arguments and the step choice
 fn sector_classify(
     k: &Kernel,
-    brep: &mut Brep,
+    mut brep: BrepEdit<'_>,
     edge: EdgeId,
     point: EdgePoint,
     sector_eu: EdgeuseId,
-    mut other_brep: Option<&mut Brep>,
+    mut other_brep: Option<BrepEdit<'_>>,
     classify_eu: EdgeuseId,
     step: bool,
     shown: &mut Steps,
 ) -> Result<Option<RadialSectorClass>> {
     // locals
     let eu_radial =
-        eu1::radial(brep, sector_eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without radial"))?;
-    let lamina_edge = eu1::edge_is_lamina(brep, edge)?;
+        eu1::radial(&brep, sector_eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without radial"))?;
+    let lamina_edge = eu1::edge_is_lamina(&brep, edge)?;
     let EdgePoint {
         start_point,
         this_param,
@@ -1251,9 +1251,9 @@ fn sector_classify(
     let mut last_step_off_distance: f64;
 
     // detect special case: all planar surfaces
-    let all_planes = on_plane(brep, sector_eu)?
-        && on_plane(brep, eu_radial)?
-        && on_plane(other_brep.as_deref().unwrap_or(&*brep), classify_eu)?;
+    let all_planes = on_plane(&brep, sector_eu)?
+        && on_plane(&brep, eu_radial)?
+        && on_plane(other_brep.as_deref().unwrap_or(&brep), classify_eu)?;
 
     let mut num_consecutive_coincidences: u32 = 0;
     // The class of a zero sector, read where the sector's faces are first seen parallel and
@@ -1288,7 +1288,7 @@ fn sector_classify(
         let off1 = !sector_left
             && stepped_off(evaluate_binormal_step_off(
                 k,
-                brep,
+                brep.reborrow(),
                 sector_eu,
                 this_param,
                 step_off_distance,
@@ -1301,7 +1301,7 @@ fn sector_classify(
         let off2 = !radial_left
             && stepped_off(evaluate_binormal_step_off(
                 k,
-                brep,
+                brep.reborrow(),
                 eu_radial,
                 this_param,
                 step_off_distance,
@@ -1313,9 +1313,9 @@ fn sector_classify(
         // 3. get ClassifyEdge->face stepoff binormal
         let off3 = stepped_off(evaluate_binormal_step_off(
             k,
-            match other_brep.as_deref_mut() {
-                Some(o) => o,
-                None => &mut *brep,
+            match other_brep.as_mut() {
+                Some(o) => o.reborrow(),
+                None => brep.reborrow(),
             },
             classify_eu,
             other_param,
@@ -1346,13 +1346,13 @@ fn sector_classify(
         // faces meet at 5.5e-13 rad and part faster than the square of the step
         // (6.8e-6 at 0.069, 5.6e-4 at 0.21).
         if count > 0 && !off3 && off1 != off2 && zero_sector.is_none() {
-            let classify_brep = other_brep.as_deref().unwrap_or(&*brep);
+            let classify_brep = other_brep.as_deref().unwrap_or(&brep);
             let follow = if off2 {
                 ang2 <= ang3 + EFF_ZERO
                     && ang2 < EFF_ZERO_SQRT
                     && on_other_surfaces(
                         k,
-                        brep,
+                        &brep,
                         sector_eu,
                         classify_brep,
                         classify_eu,
@@ -1363,7 +1363,7 @@ fn sector_classify(
                     && ang3 < EFF_ZERO_SQRT
                     && on_other_surfaces(
                         k,
-                        brep,
+                        &brep,
                         eu_radial,
                         classify_brep,
                         classify_eu,
@@ -1502,7 +1502,7 @@ fn sector_classify(
             let parted = s1.point.distance(s2.point) > tolerance;
             if (zero_sector.is_some() || ang1 < EFF_ZERO_SQRT)
                 && !parted
-                && edge_faces(brep, edge)?.len() < 3
+                && edge_faces(&brep, edge)?.len() < 3
             {
                 if zero_sector.is_none() {
                     zero_sector = Some(if ang2 > EFF_ZERO_SQRT {
@@ -1653,7 +1653,7 @@ fn sector_classify(
             // enough part), and are one only where they stay within the tolerance. Their
             // coincidence is held back while steps are left (`done` is the last): the steps
             // go on to where the faces part (the exit above) or a step leaves a face.
-            let classify_brep = other_brep.as_deref().unwrap_or(&*brep);
+            let classify_brep = other_brep.as_deref().unwrap_or(&brep);
             // when ang2 (TargetFaceuse/ClassifyFaceuse angle) is small and less than ang3
             let on_sector = ang2 <= ang3 + EFF_ZERO && ang2 < 0.5 * PI / 180.0;
             // else when ang3 (RadialMateFaceuse/ClassifyFaceuse angle) is small and less
@@ -1664,7 +1664,7 @@ fn sector_classify(
                     || !holds_coincidence(
                         on_other_surfaces(
                             k,
-                            brep,
+                            &brep,
                             sector_eu,
                             classify_brep,
                             classify_eu,
@@ -1683,7 +1683,7 @@ fn sector_classify(
                     || !holds_coincidence(
                         on_other_surfaces(
                             k,
-                            brep,
+                            &brep,
                             eu_radial,
                             classify_brep,
                             classify_eu,
@@ -1775,7 +1775,7 @@ pub fn radial_sector_of_curve_classify(
         // calculate this faceuse stepOff, binormal and normal vectors.
         evaluate_binormal_step_off(
             k,
-            brep,
+            (&mut *brep).into(),
             sector_eu,
             edge_param,
             step_off_distance,
@@ -1788,7 +1788,7 @@ pub fn radial_sector_of_curve_classify(
         // calculate radialMate faceuse stepOff and binormal vector positions.
         evaluate_binormal_step_off(
             k,
-            brep,
+            (&mut *brep).into(),
             eu_radial,
             edge_param,
             step_off_distance,
