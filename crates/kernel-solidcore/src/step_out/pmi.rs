@@ -28,8 +28,8 @@
 //!   `SHAPE_ASPECT_DERIVING_RELATIONSHIP` from a shape aspect of its cylinder face, identified with
 //!   the cylinder's axis, an `AXIS1_PLACEMENT` in a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` of
 //!   supplemental geometry related to the face's representation (RP 4.1, §5.1.4);
-//! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`,
-//!   with its `DATUM` as a datum feature has;
+//! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`
+//!   that applies to itself, with its `DATUM` as a datum feature has;
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
 //!   named `dimensional note` with that word in its value's representation.
 
@@ -421,18 +421,17 @@ pub fn write_pmi(
                     let (aspect, rep) = aspect(&mut out, items)?;
                     (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(aspect), string(size.name()))), rep)
                 }
-                // One entity is both the datum feature and the size, so what the size applies to is
-                // the entity itself: the schema asks for that reference, `applies_to` is not derived.
+                // One entity is both the datum feature and the size, so its `applies_to` is the
+                // entity itself: an explicit attribute, and from edition 2 on the schema's WR1.
                 Some(label) => {
                     if label.is_empty() || datums.contains_key(label.as_str()) {
                         return Err(invalid(format!("datum `{label}` is empty or repeated")));
                     }
-                    let feature = out.next;
-                    out.add(&format!(
-                        "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},'',{},.T.,{},{})",
+                    let itself = r(out.next);
+                    let feature = out.add(&format!(
+                        "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},'',{},.T.,{itself},{})",
                         string(label),
                         r(pds),
-                        r(feature),
                         string(size.name())
                     ));
                     let rep = usages(&mut out, feature, items)?;
@@ -555,7 +554,8 @@ pub fn write_pmi(
             Some(out.add(&format!("DATUM_SYSTEM('','',{},.F.,{})", r(pds), refs(&compartments))))
         };
         // A simple instance when its records are one supertype chain (the kind and its datum
-        // reference supertype); otherwise a complex instance, records in alphabetical order.
+        // reference supertype); otherwise a complex instance, records in alphabetical order. No
+        // kind has explicit attributes besides the ones it inherits.
         let base = format!("{},'',{},{}", string(&t.name), r(magnitude), r(aspect));
         let datum_ref = system.map(|system| refs(&[system]));
         let tolerance = if t.material.is_none() && (datum_ref.is_none() || t.kind.needs_datums()) {
