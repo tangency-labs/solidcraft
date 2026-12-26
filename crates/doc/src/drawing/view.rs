@@ -241,6 +241,28 @@ fn is_yes(v: &bool) -> bool {
     *v
 }
 
+/// The most scales of its own a drawing keeps ([`Drawing::scales`]).
+pub const MAX_OWN_SCALES: usize = 32;
+/// The longest name a scale of a drawing's own may have, in characters.
+pub const MAX_SCALE_NAME_CHARS: usize = 40;
+
+/// A scale of a drawing's own (`drawing.set` `scales`): offered with the presets wherever a scale is
+/// chosen, and, with a name, written by it in view labels and the title block's scale field
+/// (`HALF SIZE` for 1:2). A template carries them into every drawing made from it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnScale {
+    pub scale: Scale,
+    /// What it is written as; empty: the drawing's notation writes it ([`Drawing::scale_notation`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// Whether two scales are the same ratio, however written (`1:24` and `0.5:12`).
+pub fn same_scale(a: Scale, b: Scale) -> bool {
+    (a.factor() - b.factor()).abs() <= 1e-12 * a.factor().max(b.factor())
+}
+
 /// How a drawing gives its views their letters ([`Drawing::give_letter`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1383,7 +1405,7 @@ impl Drawing {
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
     /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name (else the view's), then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
-    /// it (`SCALE 2:1`). A section is named by its cutting line, so its letter reads twice about a
+    /// it ([`Drawing::write_scale`]: `SCALE 2:1`, `SCALE 1/2" = 1'-0"`). A section is named by its cutting line, so its letter reads twice about a
     /// dash (`B-B`, #26386): the words a made label carries are not its name and print as none, and
     /// words of its own print before it. None when it draws no label: it has none, doesn't need one,
     /// is hidden, or shows no part.
@@ -1401,12 +1423,63 @@ impl Drawing {
             },
             // The label's own name line, else the view's name (#24734).
             [&label.name, &view.name].into_iter().find(|name| !name.is_empty()).cloned(),
-            scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, scale.to_string())),
+            scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, self.write_scale(scale))),
         ]
         .into_iter()
         .flatten()
         .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// How the drawing writes `scale`: by the name of its own scale of that ratio when it has one
+    /// ([`OwnScale`]), else in its notation ([`Drawing::scale_notation`]: `1:24` or `1/2" = 1'-0"`).
+    pub fn write_scale(&self, scale: Scale) -> String {
+        self.scales
+            .iter()
+            .find(|own| !own.name.is_empty() && same_scale(own.scale, scale))
+            .map(|own| own.name.clone())
+            .unwrap_or_else(|| scale.written(self.scale_notation))
+    }
+
+    /// The scales offered wherever one is chosen, none twice: the drawing's own first, in their
+    /// order, then the presets of its notation largest first
+    /// ([`ScaleNotation::presets`](solidcraft_geom::drawing_view::ScaleNotation::presets)). With
+    /// `all`, the other notation's presets follow, so a metric scale can be picked on an imperial
+    /// drawing now and then.
+    pub fn scale_choices(&self, all: bool) -> Vec<Scale> {
+        use solidcraft_geom::drawing_view::ScaleNotation;
+        let other = match self.scale_notation {
+            ScaleNotation::Ratio => ScaleNotation::Architectural,
+            ScaleNotation::Architectural => ScaleNotation::Ratio,
+        };
+        let sorted = |notation: ScaleNotation| {
+            let mut presets = notation.presets();
+            presets.sort_by(|a, b| b.factor().total_cmp(&a.factor()));
+            presets
+        };
+        let others = if all { sorted(other) } else { Vec::new() };
+        let mut choices: Vec<Scale> = Vec::new();
+        for scale in self.scales.iter().map(|own| own.scale).chain(sorted(self.scale_notation)).chain(others) {
+            if !choices.iter().any(|seen| same_scale(*seen, scale)) {
+                choices.push(scale);
+            }
+        }
+        choices
+    }
+
+    /// Its own scales' rules: at most [`MAX_OWN_SCALES`], none twice, each name a line of at most
+    /// [`MAX_SCALE_NAME_CHARS`] characters.
+    pub(super) fn check_own_scales(&self) -> Result<()> {
+        let message = || format!("a drawing has at most {MAX_OWN_SCALES} scales of its own");
+        require(self.scales.len() <= MAX_OWN_SCALES, message)?;
+        for (at, own) in self.scales.iter().enumerate() {
+            require(own.name.chars().count() <= MAX_SCALE_NAME_CHARS, || format!("a scale's name has at most {MAX_SCALE_NAME_CHARS} characters"))?;
+            require(!own.name.contains(['\n', '\r']), || "a scale's name is one line".into())?;
+            require(own.name.trim() == own.name, || "a scale's name has no spaces round it".into())?;
+            let twice = self.scales[..at].iter().any(|seen| same_scale(seen.scale, own.scale));
+            require(!twice, || format!("the drawing has the scale {} twice", own.scale))?;
+        }
+        Ok(())
     }
 
     /// The scale set on sheet `sheet` ([`super::Sheet::scale`]).
