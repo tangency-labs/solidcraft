@@ -45,7 +45,7 @@ pub struct RunsPast {
     pub body: usize,
     /// The body it runs on past.
     pub past: usize,
-    /// The middle of the edge left open there.
+    /// The middle of the edge left open there; the end of the line where the edge turns off it.
     pub at: Vec3,
     /// Whether the line they are joined on runs through `body`, and through `past`, as they were
     /// before they were cut there.

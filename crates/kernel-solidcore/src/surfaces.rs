@@ -1330,7 +1330,7 @@ pub fn sewn_beside_shared_edge(sewn: &Body, tol: f64) -> Result<Option<usize>> {
 /// [`KernelError::Failed`] for a mesh body and the kernel's failure; [`KernelError::Stopped`]
 /// where the work was stopped.
 pub fn sewn_open_slots(sewn: &Body, tol: f64) -> Result<Vec<OpenSlot>> {
-    Ok(sewn_left_open(sewn, &[], tol)?.slots)
+    Ok(sewn_left_open(sewn, &[], tol, true)?.slots)
 }
 
 /// What a body sewn from several leaves open between them, where they were to meet: the narrow
@@ -1339,11 +1339,12 @@ pub fn sewn_open_slots(sewn: &Body, tol: f64) -> Result<Vec<OpenSlot>> {
 /// hole or a notch under that line is none, nor is a side that a gap ends). `wholes` are the bodies
 /// sewn as they were before they were cut to each other, in their order and the frame they were
 /// sewn in: they tell through which of them the line runs. One whose whole is not given is not
-/// looked at for such an edge.
+/// looked at for such an edge, nor is one told of where that can't be said. Without `gaps` the gaps
+/// are not looked for, and a side that runs on along one is listed like any other.
 ///
 /// # Errors
 /// As [`sewn_open_slots`], and for a mesh among `wholes`.
-pub fn sewn_left_open(sewn: &Body, wholes: &[&Body], tol: f64) -> Result<LeftOpen> {
+pub fn sewn_left_open(sewn: &Body, wholes: &[&Body], tol: f64, gaps: bool) -> Result<LeftOpen> {
     const WHAT: &str = "gaps a stitch leaves open";
     let mesh = || failed(format!("{WHAT}: a mesh body has none"));
     let form = sewn.ops_body_result(WHAT, mesh)?;
@@ -1352,18 +1353,20 @@ pub fn sewn_left_open(sewn: &Body, wholes: &[&Body], tol: f64) -> Result<LeftOpe
     let reach = pairing_distance(sewn.size(), tol);
     let sheet = |face: usize| sheets.get(face).copied().flatten();
     let failure = |e| crate::body::ops_failure(WHAT, e);
-    let found = crate::watch::under_stop(|| solidcore_ops::stitch::open_slots(body, order, &sheets, reach)).map_err(failure)?;
+    let look = || if gaps { solidcore_ops::stitch::open_slots(body, order, &sheets, reach) } else { Ok(Vec::new()) };
+    let found = crate::watch::under_stop(look).map_err(failure)?;
     let mut left = LeftOpen::default();
     if !wholes.is_empty() {
         let past = crate::watch::under_stop(|| solidcore_ops::stitch::overhangs(body, order, &sheets, &found, reach)).map_err(failure)?;
         for o in &past {
             let (Some(from), Some(past)) = (sheet(o.face), sheet(o.past)) else { continue };
             let (Some(own), Some(theirs)) = (wholes.get(from), wholes.get(past)) else { continue };
-            let through = |whole: &Body| -> Result<bool> {
+            let through = |whole: &Body| -> Result<Option<bool>> {
                 let form = whole.ops_body_result(WHAT, mesh)?;
                 crate::watch::under_stop(|| solidcore_ops::stitch::runs_through(&form.0, o.joint, o.tolerance)).map_err(failure)
             };
-            left.runs_past.push(RunsPast { body: from, past, at: Vec3::new(o.at.x, o.at.y, o.at.z), through: [through(own)?, through(theirs)?] });
+            let (Some(own), Some(theirs)) = (through(own)?, through(theirs)?) else { continue };
+            left.runs_past.push(RunsPast { body: from, past, at: Vec3::new(o.at.x, o.at.y, o.at.z), through: [own, theirs] });
         }
     }
     let at = |side: &solidcore_ops::stitch::ShortSide| Vec3::new(side.at.x, side.at.y, side.at.z);

@@ -11,12 +11,17 @@
 //!
 //! - a free edge of `F` leaves `v` in line with the joint, away from it: nearer straight on than
 //!   square, as [`super::open_slots`] tells along from across;
-//! - `G`'s member has no edge there that goes on beside it, within half of that half right angle:
-//!   it ends, or turns away. One that goes on beside it leaves a gap between the two, which is for
-//!   `open_slots`;
-//! - that free edge, and the free edges that go on from it in line, never come to `G`'s member
-//!   again: between two places where they meet lies a hole or a notch, not an end;
-//! - its middle lies on no face of `G`'s member, or the two would only be left unsewn there.
+//! - that edge goes on along the line the two surfaces meet on (it lies on `G`'s surface
+//!   continued), or, where it turns off that line, no free edge of `G`'s member goes on along the
+//!   line at `v`: the rim of a disc turns away from a wall that crosses the disc and reaches past
+//!   it, and it is the wall that runs on;
+//! - that free edge, and the free edges that go on from it in line, don't come to `G`'s member
+//!   again farther on: between two places where they meet lies a hole or a notch, not an end. An
+//!   outline that leads round the sheet to the other end of the joint comes back behind `v`, and
+//!   is no opening;
+//! - its middle is known to lie on no face of `G`'s member, or the two may only be left unsewn there.
+//!
+//! A joint that ends at a slot ([`super::open_slots`]) is told of there, when the slot is.
 //!
 //! The joint is one edge both faces use, or two edges along each other where a third face already
 //! has the place in the first ([`super::shared_edges`]).
@@ -36,17 +41,18 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use crate::curve::curve::CurveKind;
 use crate::error::query::QueryFailure;
 use crate::kernel::Kernel;
-use crate::query::api_queries::{faces_closest_distances_within, get_edges, get_faces};
-use crate::query::edge::closest_point;
-use crate::query::open_slots::{known, point_and_tangent};
+use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
+use crate::query::api_queries::{face_distances_or_beyond, get_edges, get_faces, FaceDistance};
+use crate::query::edge::{calculate_bounding_box, closest_point};
+use crate::query::open_slots::{heights, known, point_and_tangent};
 use crate::topology::edgeuse::p1::edge_is_lamina;
-use crate::topology::{edge, Brep, BrepId, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, FaceId, VertexId};
 use crate::{Point3, Result, SolidError, Vec3};
 
 const OP: &str = "query::overhangs";
 
-/// The cosine of 22.5 degrees: two edges that part from one vertex by less go on beside each other.
-const BESIDE: f64 = 0.923_879_532_511_286_7;
+/// Where an edge is asked for on a surface, as fractions of its interval.
+const ALONG: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
 
 /// A free edge that runs on past the end of the joint of two sheets ([`overhangs`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,12 +63,22 @@ pub struct Overhang {
     pub face: FaceId,
     /// The face it runs on past: one of those joined to its member at the joint.
     pub past: FaceId,
-    /// The middle of the free edge.
+    /// The middle of the free edge; the end of the joint where the edge turns off the joint's line,
+    /// as an outline does that may lead far round its sheet.
     pub at: Point3,
     /// The middle of the joint.
     pub joint: Point3,
     /// How far apart two things at the joint are taken for one.
     pub tolerance: f64,
+}
+
+/// An overhang not yet known to lie on none of the faces it runs on past.
+struct Candidate {
+    overhang: Overhang,
+    /// The member it runs on past.
+    past: usize,
+    /// The middle of the free edge.
+    middle: Point3,
 }
 
 /// An edge at a vertex.
@@ -160,20 +176,26 @@ impl Sides {
         members.any(|m| Some(m) != first) && sides().any(|s| s.free)
     }
 
-    /// Whether the free edge `from`, followed away from its vertex and on along the free edges in
-    /// line with it, comes to a vertex of `member`.
-    fn comes_back(&self, k: &Kernel, brep: &Brep, from: &Spoke, member: usize) -> Result<bool> {
+    /// Where the free edge `from`, followed away from its vertex and on along the free edges in
+    /// line with it, first comes to a vertex of `member`.
+    fn meets_again(
+        &self,
+        k: &Kernel,
+        brep: &Brep,
+        from: &Spoke,
+        member: usize,
+    ) -> Result<Option<VertexId>> {
         let mut seen = BTreeSet::from([from.edge]);
         let (mut on, mut entered_at_end) = (from.edge, from.at_end);
         loop {
             k.check_cancelled(OP)?;
             let [start, end] = self.all.get(&on).map_or([None, None], |s| s.ends);
             let Some(v) = (if entered_at_end { start } else { end }) else {
-                return Ok(false);
+                return Ok(None);
             };
             let mut here = self.at.get(&v).into_iter().flatten();
             if here.any(|(e, _)| self.all.get(e).is_some_and(|s| s.of(member).is_some())) {
-                return Ok(true);
+                return Ok(Some(v));
             }
             let spokes = self.spokes(k, brep, v)?;
             let arrives = spokes
@@ -187,7 +209,7 @@ impl Sides {
                 })
             });
             let Some(next) = next else {
-                return Ok(false);
+                return Ok(None);
             };
             seen.insert(next.edge);
             (on, entered_at_end) = (next.edge, next.at_end);
@@ -204,8 +226,8 @@ fn goes_on(a: &Spoke, b: &Spoke) -> bool {
 /// The free edges of `brep` that run on past the end of a joint of two members (the module's rule),
 /// in the edges' order. `members` names the faces to look at, each with its member. `gaps` are the
 /// short edges of the slots the body leaves open ([`super::open_slots`]): a joint that ends at one of
-/// their ends ends at that gap, which is told of already. `reach` is the distance the body was sewn at. Missing
-/// UV trims may be created on `brep`, as a face classification does.
+/// their ends ends at that gap, which is told of already. `reach` is the distance the body was sewn
+/// at. Missing UV trims may be created on `brep`, as a face classification does.
 ///
 /// A curve or a surface the kernel has no answer for is passed over: the overhang is not told of.
 ///
@@ -236,34 +258,67 @@ pub fn overhangs(
             found.extend(at_vertex(k, brep, &sides, v, reach)?);
         }
     }
+    let mut by_member: BTreeMap<usize, Vec<Candidate>> = BTreeMap::new();
+    for c in found {
+        // An edge that leaves both ends of a joint is one edge.
+        let all = by_member.entry(c.past).or_default();
+        if all.iter().all(|o| o.overhang.edge != c.overhang.edge) {
+            all.push(c);
+        }
+    }
     let mut out = Vec::new();
-    for (o, past) in found {
+    for (past, all) in by_member {
+        k.check_cancelled(OP)?;
         let theirs: Vec<FaceId> = members
             .iter()
             .filter(|m| m.1 == past)
             .map(|m| m.0)
             .collect();
-        let id = BrepId::from_index(0);
-        let rows = faces_closest_distances_within(k, brep, id, &theirs, &[o.at], o.tolerance);
-        let rows = known(rows)?.unwrap_or_default();
-        let mut distances = rows.iter().flatten().flatten();
-        if distances.all(|d| *d > o.tolerance) {
-            out.push(o);
-        }
+        let points: Vec<(Point3, f64)> = all
+            .iter()
+            .map(|c| (c.middle, c.overhang.tolerance))
+            .collect();
+        let clear = clear_of(k, brep, &theirs, &points)?;
+        let told = all.iter().zip(clear).filter(|(_, clear)| *clear);
+        out.extend(told.map(|(c, _)| c.overhang));
     }
     out.sort_by(|a, b| a.edge.cmp(&b.edge).then(a.past.cmp(&b.past)));
     Ok(out)
 }
 
-/// The overhangs that start at `v`, each with the member it runs on past; not yet known to lie on
-/// none of that member's faces.
+/// Whether each of `points` is known to be farther than its distance from every one of `faces`. A
+/// face that could not be measured may be anywhere, on the point too.
+fn clear_of(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    faces: &[FaceId],
+    points: &[(Point3, f64)],
+) -> Result<Vec<bool>> {
+    let at: Vec<Point3> = points.iter().map(|p| p.0).collect();
+    let widest = points.iter().fold(0.0, |w: f64, p| w.max(p.1));
+    let id = BrepId::from_index(0);
+    let rows = known(face_distances_or_beyond(k, brep, id, faces, &at, widest))?;
+    let Some(rows) = rows else {
+        return Ok(vec![false; points.len()]);
+    };
+    let clear = points.iter().enumerate().map(|(j, (_, within))| {
+        rows.iter().all(|row| match row.get(j) {
+            Some(FaceDistance::Measured(d)) => d > within,
+            Some(FaceDistance::Beyond) => true,
+            Some(FaceDistance::NotMeasured) | None => false,
+        })
+    });
+    Ok(clear.collect())
+}
+
+/// The overhangs that start at `v`.
 fn at_vertex(
     k: &Kernel,
     brep: &Brep,
     sides: &Sides,
     v: VertexId,
     reach: f64,
-) -> Result<Vec<(Overhang, usize)>> {
+) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     let spokes = sides.spokes(k, brep, v)?;
     for h in &spokes {
@@ -288,37 +343,68 @@ fn at_vertex(
             }
         }
         for (m, (past, a, b)) in joined {
-            let goes_beside = spokes.iter().any(|c| {
-                sides.all.get(&c.edge).is_some_and(|s| s.of(m).is_some())
-                    && c.out.dot(h.out) > BESIDE
-            });
-            if goes_beside {
-                continue;
-            }
             let tolerance =
                 reach.max(edge::tolerance(brep, a.edge)? + edge::tolerance(brep, b.edge)?);
-            let (Some(at), Some(joint)) = (middle(k, brep, h.edge)?, middle(k, brep, a.edge)?)
+            let (Some(there), Some(joint)) = (middle(k, brep, h.edge)?, middle(k, brep, a.edge)?)
             else {
                 continue;
             };
             if a.edge != b.edge && !along_each_other(k, brep, [a.edge, b.edge], joint, tolerance)? {
                 continue;
             }
-            if sides.comes_back(k, brep, h, m)? {
-                continue;
+            let end = vertex::point(brep, v)?;
+            let turns_off = !lies_on(k, brep, h.edge, past, tolerance)?;
+            if turns_off {
+                let mut theirs_goes_on = false;
+                for c in spokes.iter().filter(|c| goes_on(c, b)) {
+                    let side = sides.all.get(&c.edge);
+                    theirs_goes_on = theirs_goes_on
+                        || (side.is_some_and(|s| s.free && s.of(m).is_some())
+                            && lies_on(k, brep, c.edge, face, tolerance)?);
+                }
+                if theirs_goes_on {
+                    continue;
+                }
+            }
+            if let Some(again) = sides.meets_again(k, brep, h, m)? {
+                if (vertex::point(brep, again)? - end).dot(h.out) > 0.0 {
+                    continue;
+                }
             }
             let overhang = Overhang {
                 edge: h.edge,
                 face,
                 past,
-                at,
+                at: if turns_off { end } else { there },
                 joint,
                 tolerance,
             };
-            out.push((overhang, m));
+            out.push(Candidate {
+                overhang,
+                past: m,
+                middle: there,
+            });
         }
     }
     Ok(out)
+}
+
+/// Whether edge `id` goes on along face `f`'s surface continued: its points at [`ALONG`] lie on it
+/// within `tolerance`. Not where the kernel can't say.
+fn lies_on(k: &Kernel, brep: &Brep, id: EdgeId, f: FaceId, tolerance: f64) -> Result<bool> {
+    let interval = edge::interval(brep, id)?;
+    let mut points = Vec::new();
+    for s in ALONG {
+        match known(point_and_tangent(k, brep, id, interval.evaluate(s)))? {
+            Some((at, _)) => points.push(at),
+            None => return Ok(false),
+        }
+    }
+    let over = heights(k, brep, f, &points)?;
+    Ok(over.len() == points.len()
+        && over
+            .iter()
+            .all(|h| h.is_some_and(|h| h.height <= tolerance)))
 }
 
 /// The point of edge `id` at the middle of its interval; `None` where the kernel has none.
@@ -348,36 +434,102 @@ fn near(k: &Kernel, brep: &Brep, id: EdgeId, p: Point3, tolerance: f64) -> Resul
     Ok(nearest.is_some_and(|c| c.distance <= tolerance))
 }
 
+/// Whether `p` can be within `tolerance` of edge `id`: its box holds it, or the kernel has none.
+fn may_be_near(k: &Kernel, brep: &Brep, id: EdgeId, p: Point3, tolerance: f64) -> Result<bool> {
+    let request = BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+    let bounds = known(calculate_bounding_box(k, brep, id, request, false))?;
+    let holds = bounds.and_then(|b| b.normal);
+    Ok(holds.is_none_or(|b| b.contains_point(p, tolerance)))
+}
+
 /// Whether the sheet `brep` goes on all round the point `p`: `p` lies on it within `tolerance`, and
 /// on none of its free edges. A sheet that two others were joined on, before it was cut there, is
 /// one that their joint runs through; one that only reached the joint, or was carried on to it, is
-/// not. Not where the kernel can't say. Missing UV trims may be created on `brep`.
+/// not. `None` where the kernel can't say: no face is known to hold `p`, and one could not be
+/// measured. Missing UV trims may be created on `brep`.
 ///
 /// # Errors
 /// [`QueryFailure::InvalidReach`] for a `tolerance` that is not finite and at least zero; a
 /// dangling id; a cancellation.
-pub fn runs_through(k: &mut Kernel, brep: &mut Brep, p: Point3, tolerance: f64) -> Result<bool> {
+pub fn runs_through(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    p: Point3,
+    tolerance: f64,
+) -> Result<Option<bool>> {
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
     }
-    let faces = known(get_faces(brep))?.unwrap_or_default();
+    let Some(faces) = known(get_faces(brep))? else {
+        return Ok(None);
+    };
     let id = BrepId::from_index(0);
-    let rows = known(faces_closest_distances_within(
-        k,
-        brep,
-        id,
-        &faces,
-        &[p],
-        tolerance,
-    ))?;
-    let rows = rows.unwrap_or_default();
-    if !rows.iter().flatten().flatten().any(|d| *d <= tolerance) {
-        return Ok(false);
+    let rows = face_distances_or_beyond(k, brep, id, &faces, &[p], tolerance);
+    let Some(rows) = known(rows)? else {
+        return Ok(None);
+    };
+    let holds = |d: &FaceDistance| matches!(d, FaceDistance::Measured(d) if *d <= tolerance);
+    if !rows.iter().flatten().any(holds) {
+        let measured = |d: &FaceDistance| *d != FaceDistance::NotMeasured;
+        return Ok(rows.iter().flatten().all(measured).then_some(false));
     }
     for e in known(get_edges(brep))?.unwrap_or_default() {
-        if edge_is_lamina(brep, e)? && near(k, brep, e, p, tolerance)? {
-            return Ok(false);
+        k.check_cancelled(OP)?;
+        if edge_is_lamina(brep, e)?
+            && may_be_near(k, brep, e, p, tolerance)?
+            && near(k, brep, e, p, tolerance)?
+        {
+            return Ok(Some(false));
         }
     }
-    Ok(true)
+    Ok(Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitive::api_primitives::create_plane;
+    use crate::query::api_queries::forced;
+
+    /// A square 10 x 10 in the plane z = 0. A point 1 over its middle is clear of it at 0.1 and not
+    /// at 2, one 50 over it is clear unasked, and where the square could not be measured a point its
+    /// box holds is not known to be clear and the one out of reach still is. The sheet goes on
+    /// round its middle, not round a point of its side or one 1 over it; not measured, that is not
+    /// known, and a point out of reach is still off it.
+    #[test]
+    fn a_face_that_was_not_measured_is_not_taken_for_absent() {
+        let mut k = Kernel::default();
+        let k = &mut k;
+        let mut b = create_plane(k, Point3::ZERO, 10.0, 10.0).unwrap();
+        let faces = get_faces(&b).unwrap();
+        let (on, over, far) = (
+            Point3::new(5.0, 5.0, 0.0),
+            Point3::new(5.0, 5.0, 1.0),
+            Point3::new(5.0, 5.0, 50.0),
+        );
+        let points = [(over, 0.1), (over, 2.0), (far, 2.0)];
+        let side = Point3::new(5.0, 0.0, 0.0);
+        assert_eq!(
+            clear_of(k, &mut b, &faces, &points).unwrap(),
+            [true, false, true]
+        );
+        for (p, through) in [(on, true), (side, false), (over, false), (far, false)] {
+            assert_eq!(
+                runs_through(k, &mut b, p, 0.1).unwrap(),
+                Some(through),
+                "{p:?}"
+            );
+        }
+        let _clear = forced::shape(0, SolidError::sm_err("forced"));
+        assert_eq!(
+            clear_of(k, &mut b, &faces, &points).unwrap(),
+            [false, false, true]
+        );
+        assert_eq!(runs_through(k, &mut b, on, 0.1).unwrap(), None);
+        assert_eq!(runs_through(k, &mut b, far, 0.1).unwrap(), Some(false));
+    }
 }

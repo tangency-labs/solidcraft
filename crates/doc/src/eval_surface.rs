@@ -3164,9 +3164,10 @@ fn note_kept_apart(kept: &Kept, names: &[&str], extend: bool, warning: &mut Opti
 /// Adds to a Trim's warning what stays open between what it `kept` of the surfaces `names`, where
 /// they were to meet: the narrow gaps, then the sides of one that run on past another
 /// ([`said_past`]). The gaps only where the Trim extends its surfaces, which asks for them to meet:
-/// one without Extend leaves a surface short by the user's choice. The sides wherever the Trim
-/// extends or stitches. Pieces it left apart are sewn here to look, so that a Trim that extends says
-/// the same whether it stitches or not; a sew that fails says nothing.
+/// one without Extend leaves a surface short by the user's choice, and they are not looked for. The
+/// sides wherever the Trim extends or stitches, those along such a gap too when it is not said.
+/// Pieces it left apart are sewn here to look, so that a Trim that extends says the same whether it
+/// stitches or not; a sew that fails says nothing.
 fn note_left_open_after_trim(kept: &Kept, names: &[&str], extend: bool, warning: &mut Option<String>) -> Result<()> {
     if !extend && kept.sewn.is_none() {
         return Ok(());
@@ -3180,9 +3181,9 @@ fn note_left_open_after_trim(kept: &Kept, names: &[&str], extend: bool, warning:
         },
     };
     let wholes: Vec<&Body> = kept.wholes.iter().collect();
-    let left = unless_stopped(kernel::sewn_left_open(&sewn, &wholes, kernel::stitch_distance(&pieces, 0.0)).map_err(DocError::from))?;
+    let left = unless_stopped(kernel::sewn_left_open(&sewn, &wholes, kernel::stitch_distance(&pieces, 0.0), extend).map_err(DocError::from))?;
     let left = left.unwrap_or_default();
-    let gaps = said_of_gaps(&left.slots, names).filter(|_| extend);
+    let gaps = said_of_gaps(&left.slots, names);
     for said in gaps.into_iter().chain(said_past(&left.runs_past, names)) {
         append_warning(warning, said);
     }
