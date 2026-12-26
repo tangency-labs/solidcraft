@@ -371,10 +371,11 @@ impl Palette {
     }
 
     /// Say whether entry `i` draws the edges of a closed body whose faces are all drawn and opaque:
-    /// the shader then leaves out the edges the body itself hides ([`sided_width`]).
+    /// the shader then leaves out the edges the body itself hides ([`sided_width`]). Entry 0 stays
+    /// as it is: every body shares it once the palette is full, so it speaks for none of them.
     pub fn set_solid(&mut self, i: PaletteIndex, solid: bool) {
         let at = i.0 as usize;
-        if at >= self.entries.len() || (!solid && at >= self.solid.len()) {
+        if at == 0 || at >= self.entries.len() || (!solid && at >= self.solid.len()) {
             return;
         }
         if self.solid.len() <= at {
@@ -8377,6 +8378,8 @@ mod tests {
         p.set_solid(PaletteIndex(1), true);
         assert_eq!(p.texel(1)[1], 3 | (9 << 8) | (1 << 31), "a solid body's edges, above the slot");
         p.set_solid(PaletteIndex(1), false);
+        p.set_solid(PaletteIndex(0), true);
+        assert!(!p.is_solid(PaletteIndex(0)), "the entry bodies share when the palette is full");
         let plain = p.intern([9, 9, 9, 255]);
         let moved = p.intern_moved([9, 9, 9, 255], 12);
         assert_ne!(plain, moved);
@@ -9143,12 +9146,13 @@ mod glass_tests {
     /// a boss meets the underside of a plate. Its body hides it, so it is not drawn, from a block
     /// and from a part's shared edges alike. It is where the edge's colour does not say the body is
     /// drawn solid, where a section may open the body, and where the part is placed mirrored, its
-    /// face looking up. Skipped without a GPU.
+    /// face looking up. Skipped without a GPU, unless one is required.
     #[test]
     fn an_edge_its_solid_body_hides_is_not_drawn() {
-        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else {
-            eprintln!("skipping: no GPU adapter");
-            return;
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the edge check needs a GPU: {e}"),
         };
         let edges = edges::supported(&device);
         let sides = solidcraft_viewport::EdgeSides { normals: [Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO], inner: true };
