@@ -8,6 +8,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 
 use crate::Aabb2;
+use crate::det::DetMath as _;
 use cad_values::{Vec2, Vec3};
 
 /// Whether a chain's last item joins its first.
@@ -140,6 +141,27 @@ impl<P: Planar> Ring<P> {
                 ax * by - ay * bx
             })
             .sum::<f64>()
+    }
+
+    /// Whether the ring turns one way, once round, with no corner sharper than `sharpest` (radians
+    /// between its two edges). A turn under a thousandth of a radian the other way counts as straight.
+    /// No for a ring with a repeated corner, or one that is not finite.
+    pub fn is_convex(&self, sharpest: f64) -> bool {
+        let turns = self.corners().map(|(before, here, after)| {
+            let [before, here, after] = [before, here, after].map(|p| {
+                let (x, y) = p.xy();
+                Vec2::new(x, y)
+            });
+            let (into, out) = (here - before, after - here);
+            into.cross(out).det_atan2(into.dot(out))
+        });
+        let round: f64 = turns.clone().sum();
+        let least = std::f64::consts::PI - sharpest;
+        self.len() > 2
+            && (round.abs() - std::f64::consts::TAU).abs() < 1e-6
+            && turns
+                .map(|turn| turn * round.signum())
+                .all(|turn| (-1e-3..=least).contains(&turn))
     }
 
     /// Nonzero containment: directed crossings of a ray from `p` along +x.
@@ -415,5 +437,39 @@ mod tests {
             let n = lifted.area_vector();
             assert!(n.dist(Vec3::new(0.0, 0.0, 1e-4)) < 1e-10, "{far}: {n:?}");
         }
+    }
+
+    /// A ring is convex whichever way round it runs, with a point in the middle of an edge too; not when
+    /// it turns back, goes round twice, has a corner sharper than asked, repeats a point or isn't finite.
+    #[test]
+    fn a_convex_ring_turns_one_way_once_round() {
+        let convex = |points: &[[f64; 2]]| Ring::new(points.to_vec()).is_convex(0.25);
+        let square = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        assert!(convex(&square));
+        assert!(convex(&[square[3], square[2], square[1], square[0]]));
+        assert!(convex(&[[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [0.5, 1.0]]));
+        assert!(!convex(&[
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 2.0],
+            [0.0, 2.0]
+        ]));
+        // A five-pointed star drawn in one stroke turns one way, but twice round.
+        let star: Vec<[f64; 2]> = (0..5)
+            .map(|i| f64::from(i) * 0.8 * std::f64::consts::PI)
+            .map(|a| [a.det_cos(), a.det_sin()])
+            .collect();
+        assert!(!convex(&star));
+        // A tip of 0.3 radians is allowed at 0.25, one of 0.2 is not.
+        let tip = |angle: f64| {
+            let half = (angle / 2.0).det_tan();
+            convex(&[[0.0, 0.0], [1.0, half], [1.0, -half]])
+        };
+        assert!(tip(0.3) && !tip(0.2));
+        assert!(!convex(&[[0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]));
+        assert!(!convex(&square[..2]) && !convex(&[]));
+        assert!(!convex(&[[0.0, 0.0], [f64::NAN, 0.0], [0.0, 1.0]]));
     }
 }

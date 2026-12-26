@@ -29,6 +29,7 @@
 //!   selected, is drawn in the accent colour, with no box round it.
 
 use cad_geom::det::DetMath;
+use cad_geom::ring::Ring;
 
 pub(crate) mod auto_marks;
 
@@ -1740,10 +1741,12 @@ pub(crate) enum Mark {
         width_mm: f64,
         bounds: Aabb2,
     },
-    /// Triangles, and the outlines they fill, stroked a hair wide so their edges are smooth.
+    /// Triangles, and the outlines they fill, stroked a hair wide so their edges are smooth. A `smooth`
+    /// one, an arrowhead or a dot at the end of a line, has egui's own smooth edge instead.
     Fill {
         triangles: Vec<[Vec2; 3]>,
         outlines: Vec<Vec<Vec2>>,
+        smooth: bool,
         bounds: Aabb2,
     },
     /// Pixels from [`PictureTextures`] or their frame. View shading follows its lines across the
@@ -2557,8 +2560,16 @@ fn ink_mark(
             let points: Vec<Pos2> = points.iter().map(|p| at.screen(*p)).collect();
             round_line(shapes, &points, *closed, Stroke::new(width, ink));
         }
-        Mark::Fill { triangles, outlines, bounds } => {
+        Mark::Fill { triangles, outlines, smooth, bounds } => {
             if !bounds.meets(&visible) {
+                return;
+            }
+            // Half of a stroke round it lies outside: a small arrowhead would be twice its size.
+            if let ([outline], true) = (outlines.as_slice(), *smooth) {
+                let points: Vec<Pos2> = outline.iter().map(|p| at.screen(*p)).collect();
+                let mut path = egui::epaint::tessellator::Path::default();
+                path.add_line_loop(&points);
+                path.fill(hair, ink, mesh);
                 return;
             }
             // Each corner once: a glyph's neighbouring triangles share theirs (#30733).
@@ -2609,6 +2620,10 @@ fn ink_mark(
 /// (which has no limit) would show past the round join the writers draw, by more than 3.5% of the
 /// half width.
 const SMOOTH_TURN_COS: f64 = 0.866;
+
+/// The sharpest corner of a fill that egui smooths, in radians: just under the sharpest arrowhead's
+/// ([`solidcraft_geom::paper::annotate::ARROW_ANGLES`]). Its edge reaches far past a sharper one.
+const SHARPEST_FILL: f64 = 0.25;
 
 /// Points of a line closer than this on screen are one point, in pixels.
 const SAME_POINT_PX: f64 = 1e-3;
@@ -2980,6 +2995,17 @@ fn mark_group(
     if !detail && group.kind == ObjectKind::Fill {
         return Ok(GroupMarks { owner: group.object, kind: group.kind, callout, marks, roles: Vec::new(), points: 0 });
     }
+    // The other kinds' fills may touch, as two parts' cut faces do: their strokes hide the seam.
+    let ends = matches!(
+        group.kind,
+        ObjectKind::Dimension
+            | ObjectKind::Note
+            | ObjectKind::Balloon
+            | ObjectKind::ViewLabel
+            | ObjectKind::FeatureFrame
+            | ObjectKind::DatumFeature
+            | ObjectKind::WeldAnnotation
+    );
     for item in &group.items {
         match item {
             Item::Stroke { path, closed, width_mm, pattern } => {
@@ -3003,7 +3029,7 @@ fn mark_group(
                     None => marks.push(line(points, *closed, *width_mm)),
                 }
             }
-            Item::Fill { region } => marks.extend(fill(&region.loops().cloned().collect::<Vec<_>>(), tol, budget)?),
+            Item::Fill { region } => marks.extend(fill(&region.loops().cloned().collect::<Vec<_>>(), ends, tol, budget)?),
             Item::Text(run) => {
                 if !detail {
                     continue;
@@ -3023,7 +3049,7 @@ fn mark_group(
                         rtl: run.rtl,
                     };
                     let loops: Vec<Loop2> = one.outlines(font).collect();
-                    marks.extend(fill(&loops, tol, budget)?);
+                    marks.extend(fill(&loops, false, tol, budget)?);
                 }
             }
             Item::Picture(picture) => {
@@ -3129,12 +3155,22 @@ thread_local! {
     static FILL_TESSELLATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A filled region of `loops` (even-odd), triangulated within `tol`; none for no loops.
-fn fill(loops: &[Loop2], tol: f64, budget: &mut usize) -> Result<Option<Mark>, Fault> {
+/// A filled region of `loops` (even-odd), the `end` of a line or not, triangulated within `tol`; none for no loops.
+fn fill(loops: &[Loop2], end: bool, tol: f64, budget: &mut usize) -> Result<Option<Mark>, Fault> {
     let mut each = loops.iter().cloned();
     let Some(outer) = each.next() else { return Ok(None) };
     let region = Region2 { outer, holes: each.collect() };
-    let outlines = loops.iter().map(|l| flatten(&l.segs, tol, budget)).collect::<Result<Vec<_>, _>>()?;
+    let mut outlines = loops.iter().map(|l| flatten(&l.segs, tol, budget)).collect::<Result<Vec<_>, _>>()?;
+    // Asked once, on the paper: no zoom changes a corner's angle.
+    let smooth = match outlines.as_mut_slice() {
+        [outline] if end => {
+            if outline.first() == outline.last() {
+                outline.pop();
+            }
+            Ring::new(outline.clone()).is_convex(SHARPEST_FILL)
+        }
+        _ => false,
+    };
     #[cfg(test)]
     FILL_TESSELLATIONS.update(|count| count + 1);
     let triangles = region.triangulate(tol);
@@ -3143,7 +3179,7 @@ fn fill(loops: &[Loop2], tol: f64, budget: &mut usize) -> Result<Option<Mark>, F
     for outline in &outlines {
         bounds = bounds.union(&bounds_of(outline));
     }
-    Ok(Some(Mark::Fill { triangles, outlines, bounds }))
+    Ok(Some(Mark::Fill { triangles, outlines, smooth, bounds }))
 }
 
 #[cfg(test)]

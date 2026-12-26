@@ -1,6 +1,7 @@
 use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use serde_json::{Value, json};
+use solidcraft_engine::geom::paper::annotate::{ArrowShape, Leader, Terminator};
 use solidcraft_engine::geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
 use solidcraft_engine::{Sel, geom::Loop2Geom};
 
@@ -8370,6 +8371,41 @@ fn a_run_cut_by_the_clip_is_tessellated_again_when_a_pan_shows_more_of_it() {
     assert!(painted.iter().any(|x| (795.0..=855.0).contains(x)), "the first square, moved with the pan: {painted:?}");
     assert!(painted.iter().any(|x| (905.0..=965.0).contains(x)), "the second square shows, not cut off: {painted:?}");
 }
+/// An arrowhead and a dot at a leader's end cover on screen the area they have on paper, at 42 % and at
+/// 100 %, whichever way the leader points: a stroke round each made them about twice their size at 42 %.
+/// Letters and other fills keep that stroke, so text looks as it did and two fills that touch show no seam.
+#[test]
+fn a_leaders_end_keeps_its_size_on_screen() {
+    let arrow = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: 3.0, angle: std::f64::consts::PI / 9.0 };
+    for (terminator, zoom) in [arrow, Terminator::Dot { diameter_mm: 1.25 }].into_iter().flat_map(|end| [(end, 0.42), (end, 1.0)]) {
+        let scale = 96.0 / 25.4 * zoom;
+        let (mut on_screen, mut on_paper) = (0.0, 0.0);
+        for turn in 0..24 {
+            let way = Vec2::from_angle(0.07 + f64::from(turn) * std::f64::consts::PI / 12.0);
+            let leader = Leader { points: vec![Vec2::ZERO, way * 10.0], landing_mm: None, terminator, width_mm: 0.25 };
+            let region =
+                leader.items().unwrap().into_iter().find_map(|item| if let Item::Fill { region } = item { Some(region) } else { None }).unwrap();
+            let loops: Vec<Loop2> = region.loops().cloned().collect();
+            let inked = |end: bool| {
+                let mark = fill(&loops, end, 0.01, &mut { MAX_POINTS }).unwrap().unwrap();
+                let at = OnScreen { centre: Pos2::new(24.3, 24.6), target: Vec2::ZERO, scale };
+                let (mut shapes, mut mesh) = (Vec::new(), egui::Mesh::default());
+                ink_mark(&mut shapes, &mut mesh, &mark, &at, ALL_PAPER, Color32::BLACK, 1.0, &mut { MAX_POINTS });
+                let stroked = !shapes.is_empty();
+                flush(&mut shapes, &mut mesh);
+                let kept = tessellated(shapes, Rect::EVERYTHING, 1.0, egui::epaint::TessellationOptions::default());
+                let meshes = kept.iter().filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(&**mesh) } else { None });
+                let pixels = picture_of(meshes, [0, 0], [48, 48], 1.0);
+                (stroked, pixels.iter().map(|p| f64::from(p.a()) / 255.0).sum::<f64>())
+            };
+            assert!(inked(false).0, "any other fill's edge is stroked");
+            on_screen += inked(true).1 / 24.0;
+            on_paper += region.triangulate(0.01).iter().map(|[a, b, c]| (*b - *a).cross(*c - *a).abs() / 2.0).sum::<f64>() * scale * scale / 24.0;
+        }
+        assert!((on_screen - on_paper).abs() < 1.0, "{terminator:?} at {zoom}: {on_screen:.2} pixels for {on_paper:.2}");
+    }
+}
+
 /// A fill's triangles share their corners in its mesh: the same triangles as its triangulation,
 /// each corner once, not three new corners a triangle (#30733).
 #[test]
