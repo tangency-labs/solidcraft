@@ -44418,3 +44418,61 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// solidcore#3750: a ruled loft from a square (corner radius 20) at z = 0 to a circle of radius 8
+/// at z = 25, whose corner edges fade to tangent at the circle. A round of 22 of one of them is too
+/// large, and the size its refusal names was built to know that it builds. That build is thrown
+/// away, so no skin is refined for it at the point end; the round of the size named builds when it
+/// is asked for, with its skin refined.
+#[test]
+fn a_size_named_for_a_round_to_a_point_is_tried_without_refining_its_skin() {
+    use solidcore::blend::fillet_standard_solver::p2::noting_refined_point_skins;
+
+    all_fixes();
+    let turn = |i: usize| PI / 2.0 * i as f64;
+    let foot = |i: usize| [20.0 * det::cos(turn(i)), 20.0 * det::sin(turn(i)), 0.0];
+    let square: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: foot(i),
+            end: foot((i + 1) % 4),
+        })
+        .collect();
+    let circle: Vec<Curve> = (0..4)
+        .map(|i| Curve::Arc {
+            center: [0.0, 0.0, 25.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 8.0,
+            start: turn(i),
+            end: turn(i + 1),
+        })
+        .collect();
+    let b = solidcore_ops::sweep::loft(&[square, circle], 1, true).unwrap();
+    let before = volume(&b);
+    // the middle of the corner edge from (20, 0, 0) to (8, 0, 25)
+    let e = edge_at(&b, [14.0, 0.0, 12.5]);
+    let round = |r: f64| {
+        noting_refined_point_skins(|| blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled))
+    };
+
+    let named = match round(22.0) {
+        (
+            Err(Error::TooLarge {
+                size, builds: true, ..
+            }),
+            refined,
+        ) => {
+            assert!(
+                !refined,
+                "a skin was refined for a build that is thrown away"
+            );
+            size
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!(named > 7.0 && named < 8.0, "{named}");
+    let (made, refined) = round(named);
+    made.unwrap();
+    assert!(refined);
+    assert!(volume(&b) < before);
+}

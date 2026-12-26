@@ -2567,6 +2567,7 @@ mod leg_foot_cut_saved;
 mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
+mod loft_rounded_to_a_point_saved;
 mod loft_spacing;
 mod loose_hole_rim_join_refused_saved;
 mod lost_piece_beside_rounded_bore_saved;

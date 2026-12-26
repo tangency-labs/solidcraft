@@ -84,6 +84,10 @@ use solidcore::blend::fillet_law::{ProofWork, RunOn};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::blend::fillet_standard_solver::p2::{
+    noting_ordinary_point_skins, noting_refined_point_skins, ordinary_point_skins_asked,
+    with_ordinary_point_skins,
+};
 use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
@@ -3989,19 +3993,21 @@ fn blend_impl_tried(
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_without_knot_stops(|| {
             or_with_swept_walls(body, order, edges, || {
-                blend_impl_in(
-                    body,
-                    order,
-                    kind,
-                    edges,
-                    sizes,
-                    edge_turns,
-                    setbacks,
-                    corners,
-                    options,
-                    InTurn::No,
-                    SplitEnds::No,
-                )
+                with_point_skins(body, order, kind, edges, |body, order| {
+                    blend_impl_in(
+                        body,
+                        order,
+                        kind,
+                        edges,
+                        sizes,
+                        edge_turns,
+                        setbacks,
+                        corners,
+                        options,
+                        InTurn::No,
+                        SplitEnds::No,
+                    )
+                })
             })
         })
     };
@@ -4257,10 +4263,15 @@ fn blend_impl_tried(
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
         // as the blend asked was built, its retry with one offset included: a size that builds
-        // only so is one that builds. How narrow it came out is not noted: the copy is dropped
+        // only so is one that builds. How narrow it came out is not noted: the copy is dropped.
+        // So are its skins, which are not refined at a point end: a round whose refined skin is
+        // refused is built with the ordinary one ([`with_point_skins`]), so a size that builds
+        // with that one builds when it is asked for
         let verified = with_estimated_sizes(|| {
-            not_noting_narrow_rims(|| {
-                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+            with_ordinary_point_skins(|| {
+                not_noting_narrow_rims(|| {
+                    held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+                })
             })
         });
         tried.end(&verified);
@@ -4570,6 +4581,114 @@ where
         })
         .ok()
         .flatten(),
+    }
+}
+
+/// What `build` makes of the blend of `edges` of `body`, the skins of its rounds refined at a
+/// point end where that builds (solidcore#3750).
+///
+/// Refining is dear, and wasted on a round that is too large. So where a picked edge ends with
+/// its two faces tangent, where a round narrows to a point, the blend is built with the ordinary
+/// skins first, on a copy, and refused as too large if those are. Only where a skin was left
+/// without its refinement is it built again, with it, on a copy of its own. Refused then: what the
+/// ordinary skins gave. `body` changes once, when the result is put in its place: a refused build
+/// may put a body back as it was yet leave it counted as changed ([`Body::take_from_unchanged`]).
+/// Any other blend is built with the refinement at once ([`or_with_ordinary_point_skins`]), and
+/// where the ordinary skins are asked for ([`with_ordinary_point_skins`]) once, with those.
+fn with_point_skins<T>(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    build: impl Fn(&Body, Option<&crate::Order>) -> Result<T>,
+) -> Result<T> {
+    let at_tangent_end = |k: &mut Kernel, b: &mut Brep, _: &[EdgeId], picked: &[EdgeId]| {
+        Ok(chord_round_at_tangent_end(k, b, picked)?.map(|p| [p.x, p.y, p.z]))
+    };
+    let copy_of_body = || match order {
+        Some(order) => body
+            .copy_counted_with_order(order)
+            .map(|(copy, mapped, seen)| (copy, Some(mapped), seen))
+            .ok(),
+        None => body
+            .copy_counted()
+            .map(|(copy, seen)| (copy, None, seen))
+            .ok(),
+    };
+    let copied = if kind == Blend::Round && !ordinary_point_skins_asked() {
+        // a question that cannot be asked, or a copy that cannot be made, refuses nothing
+        let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+        let copied = asked_of_picked("with_point_skins", body, order, edges, at_tangent_end)
+            .and_then(|_| copy_of_body());
+        if copied.is_none() {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+        }
+        copied
+    } else {
+        None
+    };
+    let Some((copy, mapped, seen)) = copied else {
+        return or_with_ordinary_point_skins(|| build(body, order));
+    };
+    let (made, built_on) = match noting_ordinary_point_skins(|| build(&copy, mapped.as_ref())) {
+        (
+            Err(
+                e @ (Error::Argument
+                | Error::Cancelled
+                | Error::OutOfFuel { .. }
+                | Error::ChangedMeanwhile
+                | Error::TooLarge { .. }),
+            ),
+            _,
+        ) => return Err(e),
+        (ordinary, true) => {
+            let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+            let refined = copy_of_body().map(|(again, mapped, _)| {
+                let made = build(&again, mapped.as_ref());
+                (made, again)
+            });
+            match refined {
+                Some((Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })), _)) => return Err(e),
+                Some((Ok(made), again)) => (made, again),
+                Some((Err(_), _)) | None => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    (ordinary?, copy)
+                }
+            }
+        }
+        (ordinary, false) => (ordinary?, copy),
+    };
+    if body.take_from_unchanged(&built_on, seen) {
+        Ok(made)
+    } else {
+        Err(Error::ChangedMeanwhile)
+    }
+}
+
+/// What `build` makes of a blend, and where it is refused with a skin refined at a point end
+/// ([`noting_refined_point_skins`], solidcore#3750), what it makes with the ordinary skin
+/// there. The finer skin is a smoother fit, no reason to lose a round that builds without it.
+/// Refused both times: the first refusal.
+fn or_with_ordinary_point_skins<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    let refused = match noting_refined_point_skins(&build) {
+        (
+            Err(
+                e @ (Error::Argument
+                | Error::Cancelled
+                | Error::OutOfFuel { .. }
+                | Error::ChangedMeanwhile),
+            ),
+            _,
+        ) => return Err(e),
+        (Err(e), true) => e,
+        (made, _) => return made,
+    };
+    match with_ordinary_point_skins(build) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => Err(refused),
+        made => made,
     }
 }
 
