@@ -102,7 +102,7 @@
     "ui.model_gdt.no_datums": "Am Modell gibt es noch keine Bezugselemente: Fügen Sie eines mit Bezugselement hinzu.",
     "ui.model_gdt.pick_datum": "Wählen Sie die Fläche, die Kante oder das Größenmaß für den Bezug.",
     "ui.model_gdt.pick_dimension": "Wählen Sie eine oder zwei Kanten oder Eckpunkte zum Messen.",
-    "ui.model_gdt.pick_first": "Wählen Sie zuerst eine Fläche oder Kante.",
+    "ui.model_gdt.pick_first": "Wählen Sie zuerst eine Fläche, eine Kante oder ein Größenmaß.",
     "ui.model_gdt.pick_frame": "Wählen Sie die Fläche, die Kante oder das Größenmaß, für das der Toleranzrahmen gilt.",
     "ui.model_gdt.pick_plane": "Wählen Sie eine Ebene oder ebene Fläche, oder die Ebene einer Ansicht.",
     "ui.model_gdt.place": "Klicken Sie in die Ansicht, um es auf seiner Ebene zu platzieren.",

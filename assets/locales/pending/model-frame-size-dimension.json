@@ -15,6 +15,11 @@
     "ui.model_gdt.other_plane": "この枠またはデータムがある平面上の寸法を選択してください。"
   },
   "ko": {
+    "ui.model_gdt.feature_datum_tip": "데이텀 형체가 되는 면, 모서리 또는 크기 치수입니다.",
+    "ui.model_gdt.feature_frame_tip": "틀이 규제하는 면, 모서리 또는 크기 치수입니다. 위치도, 동심도, 대칭도에는 크기 치수가 필요합니다.",
+    "ui.model_gdt.pick_datum": "데이텀이 놓일 면, 모서리 또는 크기 치수를 선택하세요.",
+    "ui.model_gdt.pick_first": "먼저 면, 모서리 또는 크기 치수를 선택하세요.",
+    "ui.model_gdt.pick_frame": "틀이 규제할 면, 모서리 또는 크기 치수를 선택하세요.",
     "ui.model_gdt.other_plane": "이 틀 또는 데이텀이 있는 평면의 치수를 선택하세요."
   },
   "vi": {

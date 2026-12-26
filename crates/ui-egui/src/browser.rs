@@ -6440,7 +6440,8 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// panels and the ribbon over the viewport cover them (#16846). A double-click on a value edits
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
 pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
-    crate::dim_view::set_model_drawn(Vec::new());
+    let window = painter.ctx().viewport_id();
+    crate::dim_view::set_model_drawn_in(window, app.viewport.tile, Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
     let edit = app.viewport.edit_dimensions;
@@ -6473,7 +6474,7 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     if annotations {
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
-    crate::dim_view::set_model_drawn(drawn);
+    crate::dim_view::set_model_drawn_in(window, app.viewport.tile, drawn);
 }
 
 /// A hidden sketch's lines (`sk`, on `plane`) under the dimensions Edit Dimensions shows for it

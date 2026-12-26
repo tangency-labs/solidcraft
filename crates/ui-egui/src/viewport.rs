@@ -13525,7 +13525,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.viewport.hover_glyph = hover_glyph;
     // So does an annotation plane's dimension the GD&T tool's Feature takes: its value text lies
     // over the model.
-    let over_dimension = over_view.is_some_and(|p| crate::model_gdt::dimension_at(app, p).is_some());
+    let over_dimension = over_view.is_some_and(|p| crate::model_gdt::dimension_at(app, ui.ctx().viewport_id(), p).is_some());
     let cand = if hover_glyph.is_some() || over_dimension { None } else { cand };
     let cand = if resp.clicked() { cand.map(|(hit, sel)| clicked_pick(app, hit, sel)) } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it
@@ -14345,7 +14345,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
-            } else if app.tool.is_none() && crate::model_gdt::click(app, &proj, p) {
+            } else if app.tool.is_none() && crate::model_gdt::click(app, ui.ctx().viewport_id(), &proj, p) {
                 // The GD&T tool's place on its plane, a plane dimension picked into its Feature, or a
                 // placed frame or datum opened in it.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {

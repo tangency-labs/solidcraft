@@ -87,6 +87,8 @@ pub struct Draft {
     repick: bool,
     moving: bool,
     pub(crate) characteristic: Characteristic,
+    /// Whether the user chose it in Type, so a pick leaves it.
+    pub(crate) type_chosen: bool,
     tolerance: String,
     diameter: bool,
     material: Option<MaterialModifier>,
@@ -114,6 +116,7 @@ impl Draft {
             repick: false,
             moving: false,
             characteristic: Characteristic::Flatness,
+            type_chosen: false,
             tolerance: "0.1".into(),
             diameter: false,
             material: None,
@@ -737,6 +740,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
         && let Some(c) = Characteristic::ALL.iter().find(|c| word(**c) == value)
     {
         draft.characteristic = *c;
+        draft.type_chosen = true;
         let now = choices(standard, draft.feature_for(*c), *c);
         // What the new type refuses is cleared, so the frame stays one the rules take.
         if now.diameter.is_some() {
