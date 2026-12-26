@@ -7078,7 +7078,7 @@ fn add_link_meshes(s: &mut Session, comp: u64, name: &str, file: &str, meshes: V
 fn stored_body_names(doc: &Document) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
     for f in &doc.features {
-        names.extend(f.body_names.iter().chain(&f.kept_names).filter(|n| !n.is_empty()).cloned());
+        names.extend(f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).filter(|n| !n.is_empty()).cloned());
         if let FeatureKind::FrameMember { names: members, .. } = &f.kind {
             names.extend(members.values().cloned());
         }
