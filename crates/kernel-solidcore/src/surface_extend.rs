@@ -97,7 +97,7 @@ use crate::body::Body;
 use crate::history::{Change, FaceOrigin, FaceProv};
 use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::surface_trim::TrimKeep;
-use crate::surfaces::{Parts, nearest_record_edge};
+use crate::surfaces::{Parts, nearest_rim_edge};
 use crate::{KernelError, Result, SplitTool, record};
 
 /// Most edge picks.
@@ -375,7 +375,7 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     let curves = edge_curves(record)?;
     let mut out = at.to_vec();
     for p in &mut out {
-        let Some((d, taken)) = nearest_record_edge(record, *p, size * 0.05 + 1e-6) else { continue };
+        let Some((d, taken)) = nearest_rim_edge(record, *p, size * 0.05 + 1e-6) else { continue };
         let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
         // Only a pick at an end moves: one along an edge's middle is on it. A closed rim moves
         // too where an edge that can't be extended ends on it: a later pick there can take that one.
@@ -397,13 +397,13 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
 }
 
 /// The boundary edges the points pick, each with its face: for each point, the record edge
-/// nearest it ([`nearest_record_edge`]), within a twentieth of the body's size. An edge two
+/// nearest it ([`nearest_rim_edge`]), within a twentieth of the body's size. An edge two
 /// faces share, or one of a hole, is refused.
 fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
     let reach = size * 0.05 + 1e-6;
     let mut picked = Vec::with_capacity(at.len());
     for p in at {
-        let (index, edge) = nearest_record_edge(record, *p, reach)
+        let (index, edge) = nearest_rim_edge(record, *p, reach)
             .and_then(|(_, i)| record.edges.get(i).map(|e| (i, e)))
             .ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         let [only] = edge.uses.as_slice() else {
@@ -3252,7 +3252,7 @@ mod tests {
                 e.interval.into_iter().any(|t| c.point(t).unwrap().dist(corner) < 1e-9)
             };
             let rim = record.edges.iter().position(|e| ends_there(e) && e.uses.len() == 1);
-            let taken = nearest_record_edge(&record, corner, tube.size() * 0.05 + 1e-6).map(|(_, i)| i);
+            let taken = nearest_rim_edge(&record, corner, tube.size() * 0.05 + 1e-6).map(|(_, i)| i);
             assert!(rim.is_some());
             assert_eq!(taken, rim);
             let moved = off_seams(&record, tube.size(), &[corner]).unwrap();

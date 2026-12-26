@@ -211,6 +211,43 @@ pub(crate) fn closes_smoothly(record: &Brep, e: usize) -> bool {
     join(record, |_| Some(&face), e, 1.0, &mut (2 * (STATIONS + 2))).tangent
 }
 
+/// Whether edge `e` is the seam ([`closes_smoothly`]) of a turned or an extruded face: it is straight,
+/// or lies in a half plane from the axis its face is turned about. A coil's or a bent pipe's seam,
+/// which goes along the way the section went, is neither.
+pub(crate) fn runs_down_its_face(record: &Brep, e: usize) -> bool {
+    let Some(edge) = record.edges.get(e) else { return false };
+    let Some(face) = edge.uses.first().and_then(|u| record.faces.get(u.face as usize)) else { return false };
+    let Ok(curve) = ExactCurve::read(edge.parameters()) else { return false };
+    let [a, b] = edge.interval;
+    let Some(points) = (0..=8).map(|k| curve.point(a + (b - a) * f64::from(k) / 8.)).collect::<Option<Vec<Vec3>>>() else { return false };
+    let (Some(first), Some(last)) = (points.first(), points.last()) else { return false };
+    let straight = (*last - *first).normalized().is_some_and(|along| points.iter().all(|q| (*q - *first).cross(along).len() <= edge.tolerance));
+    let down_the_axis = || {
+        let (origin, axis) = turned_about(&face.surface)?;
+        // Each point's way out from the axis; a pole has none.
+        let out: Vec<Vec3> = points.iter().map(|q| *q - origin).map(|q| q - axis * q.dot(axis)).collect();
+        let way = out.iter().copied().max_by(|x, y| x.len().total_cmp(&y.len()))?.normalized()?;
+        Some(out.iter().all(|w| (*w - way * w.dot(way)).len() <= edge.tolerance && w.dot(way) >= -edge.tolerance))
+    };
+    (straight || down_the_axis() == Some(true)) && closes_smoothly(record, e)
+}
+
+/// A point on the axis `surface` is turned about, and the axis's unit direction.
+fn turned_about(surface: &Surface) -> Option<(Vec3, Vec3)> {
+    let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    match surface {
+        Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } | Surface::Sphere { frame, .. } | Surface::Torus { frame, .. } => {
+            Some((v(frame.origin), v(frame.x_axis).cross(v(frame.y_axis)).normalized()?))
+        }
+        Surface::PlacedRevolution { origin, axis, matrix: [x, y, z, at], .. } => {
+            let col = |[a, b, c, _]: [f64; 4]| Vec3::new(a, b, c);
+            let turned = |w: [f64; 3]| col(*x) * w[0] + col(*y) * w[1] + col(*z) * w[2];
+            Some((turned(*origin) + col(*at), turned(*axis).normalized()?))
+        }
+        _ => None,
+    }
+}
+
 /// How the two uses of edge `e` meet: their faces' outward normals compared at the middles of
 /// [`STATIONS`] spans and at the edge's two ends, each through its own pcurve. `face_of` gives a
 /// face, by its index, ready to evaluate.

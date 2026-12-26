@@ -31,7 +31,7 @@ use crate::body::Body;
 use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
-use crate::surfaces::nearest_record_edge;
+use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
 use solidcore_nurbs::loop_dome::dome_loop;
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
@@ -224,7 +224,7 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     let chain = picked_loop(&record, at, pick_reach(body))?;
     let mut orders = vec![spec.continuity; chain.len()];
     for (p, g) in &spec.edges {
-        let (_, e) = nearest_record_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let (_, e) = nearest_rim_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         let k = chain.iter().position(|c| c.0 == e).ok_or_else(|| KernelError::Invalid("a continuity pick is not on an edge of the loop".into()))?;
         if let Some(slot) = orders.get_mut(k) {
             *slot = *g;
@@ -791,7 +791,7 @@ fn picked_loop(record: &b::Brep, at: &[Vec3], reach: f64) -> Result<Vec<(usize, 
         if !p.is_finite() {
             return Err(KernelError::Invalid(format!("no edge at {p}")));
         }
-        let (_, e) = nearest_record_edge(record, *p, reach).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let (_, e) = nearest_rim_edge(record, *p, reach).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         if !picked.contains(&e) {
             picked.push(e);
         }
