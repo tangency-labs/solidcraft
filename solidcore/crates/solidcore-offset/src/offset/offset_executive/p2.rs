@@ -6198,12 +6198,12 @@ pub fn shell_brep_simple_reporting(
         Ok(made) => made,
     };
     let wall = -options.offset.distance;
-    if proved || shell_is_whole(kernel, original, &kept.shell, faces, wall)? {
+    if proved || keeps_its_wall(kernel, original, &kept.shell, faces, wall)? {
         return Ok(kept);
     }
     // what was made before keeps a strip that runs backwards: it stands only where it passes
     let again = shell_cutting_zones(kernel, original, options, faces)?;
-    if shell_is_whole(kernel, original, &again.shell, faces, wall)?
+    if keeps_its_wall(kernel, original, &again.shell, faces, wall)?
         || crate::offset::wall_room::opening_lost(kernel, original, &kept.shell, faces, wall)?
     {
         return Ok(again);
@@ -6248,7 +6248,7 @@ fn whole_or_refused(
 ) -> Result<SimpleShell> {
     let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
-        let whole = shell_is_whole(kernel, original, &made.shell, faces, wall)?;
+        let whole = keeps_its_wall(kernel, original, &made.shell, faces, wall)?;
         Ok(whole.then_some(made))
     });
     match kept {
@@ -6260,7 +6260,7 @@ fn whole_or_refused(
 
 /// Whether the inward shell `made` of `original` lost no hollow behind an open face, and its wall
 /// is nowhere thinner than `wall`.
-fn shell_is_whole(
+fn keeps_its_wall(
     kernel: &mut Kernel,
     original: &Brep,
     made: &Brep,
