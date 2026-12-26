@@ -465,7 +465,10 @@ fn load_canvas(canvas: &Canvas, resolution: u32) -> Option<Loaded> {
             let edge = edge_ink(photo.width() as usize, photo.height() as usize, |x, y| {
                 photo.get_pixel_checked(x as u32, y as u32).map_or(0.0, |px| ink_of(px, 0.0))
             });
-            load(super::canvas_perspective::laid_flat(&photo, &flat, resolution), Some(edge), resolution)
+            // Finer than it is traced: laid flat at that size at once, the far side of the rectangle,
+            // which the photo shows smaller, would lose detail that the photo has.
+            let finer = resolution.saturating_mul(4);
+            load(super::canvas_perspective::laid_flat(&photo, &flat, finer), Some(edge), resolution)
         }
         None => load(photo, None, resolution),
     }

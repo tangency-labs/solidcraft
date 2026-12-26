@@ -253,8 +253,13 @@ mod tests {
 
     /// A photo of the plate, one colour on another.
     fn photo(plate: Rgba<u8>, table: Rgba<u8>) -> RgbaImage {
-        let corners = PLATE.map(|(x, y)| Vec2::new(x, y));
-        RgbaImage::from_fn(600, 400, |x, y| {
+        larger_photo(1, plate, table)
+    }
+
+    /// The same photo with `n` times as many pixels each way.
+    fn larger_photo(n: u32, plate: Rgba<u8>, table: Rgba<u8>) -> RgbaImage {
+        let corners = PLATE.map(|(x, y)| Vec2::new(x, y) * f64::from(n));
+        RgbaImage::from_fn(600 * n, 400 * n, |x, y| {
             let p = Vec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
             let mut inside = true;
             for (i, a) in corners.iter().enumerate() {
@@ -342,6 +347,14 @@ mod tests {
             let got = traced(&s, &r);
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.3), "{plate:?} on {table:?}: {got:?}, not {want:?}");
         }
+        // A photo whose straightened picture is much larger than what is traced: 4882 pixels wide.
+        let mut s = design(&png(&larger_photo(3, BLACK, WHITE)));
+        let corners = PLATE.map(|(x, y)| [3.0 * x, 3.0 * y]);
+        let r = s.execute(COMMAND, &json!({"canvas": "Canvas1", "corners": corners, "width": 40, "height": 24})).unwrap();
+        assert_eq!(r["pixels"][0], 4882, "{r}");
+        let r = s.execute("canvas.to_sketch", &json!({})).unwrap();
+        let got = traced(&s, &r);
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.3), "{got:?}, not {want:?}");
         // A photo with nothing on it still has no outline, its own edge least of all.
         let mut s = design(&png(&photo(WHITE, WHITE)));
         straighten(&mut s);
