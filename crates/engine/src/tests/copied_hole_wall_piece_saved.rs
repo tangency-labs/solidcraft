@@ -435,7 +435,7 @@ fn a_pick_on_a_merged_side_of_a_moved_copied_mirrored_or_patterned_plate_stays_o
 fn a_pick_where_two_pieces_of_a_merged_side_lie_on_each_other_stays_on_the_one_that_is_left() {
     let body = json!(["Body1"]);
     let mirror = ("solid.mirror", json!({"bodies": body, "plane": "YZ", "combine": true}));
-    let pattern = ("solid.pattern.rectangular", json!({"bodies": body, "direction": "X", "count": 2, "spacing": 30, "operation": "join"}));
+    let pattern = ("solid.pattern.rectangular", json!({"bodies": body, "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "join": true}));
     let offset = vec![("solid.offset_face", json!({"faces": [[30, -44, 3]], "distance": 1}))];
     let middle = json!({"a": {"face": [30, -44, 3]}, "b": "XZ", "name": "Middle"});
     let disc = vec![
@@ -541,8 +541,9 @@ fn a_plane_a_projection_a_joint_and_a_dimension_on_a_merged_side_stay_on_the_pie
 }
 
 /// #35622: Press Pull by 2 on that side, picked right and left of the joint at x = 10 in a plate just drawn, in one saved
-/// and opened before the pick, and in one saved and opened after it. Once a corner moves up by 3, the pull adds `12`
-/// times the length of the piece picked.
+/// and opened before the pick, and in one saved and opened after it. Once the corner at the other end moves up by 3, the
+/// pull adds `12` times the length of the piece picked. When the piece picked slopes itself, the pull asks for a new pick,
+/// as no line ran exactly along the side it was put on.
 #[test]
 fn a_pull_on_a_merged_side_stays_on_the_piece_picked() {
     let joint = -44.000000038;
@@ -573,12 +574,16 @@ fn a_pull_on_a_merged_side_stays_on_the_piece_picked() {
         }
         let to = if corner == "l1.start" { [45.0, right] } else { [-45.0, left] };
         run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
-        let (wide, up) = if x > 0.0 { (35.0_f64, right + 44.0) } else { (55.0, -44.0 - left) };
-        let length = (wide * wide + up * up).sqrt();
-        let plate = 6.0 * (90.0 * 68.0 - 3.0 * if corner == "l1.start" { 35.0 } else { 55.0 } / 2.0);
-        let (volume, warnings) = volume_and_warnings(&mut s);
         let when = format!("saved {saved}, picked at {x}, {corner} moved");
-        assert!((volume - plate - 12.0 * length).abs() < 2e-3 && warnings.is_empty(), "{when}: {volume}, {warnings:?}");
+        if (x > 0.0) == (corner == "l1.start") {
+            let errors: Vec<&String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+            assert!(errors.iter().any(|error| error.contains("no longer exists as it was picked; reselect it")), "{when}: {errors:?}");
+            continue;
+        }
+        let (length, sloped) = if x > 0.0 { (35.0, 55.0) } else { (55.0, 35.0) };
+        let (volume, warnings) = volume_and_warnings(&mut s);
+        let wanted = 6.0 * (90.0 * 68.0 - 3.0 * sloped / 2.0) + 12.0 * length;
+        assert!((volume - wanted).abs() < 2e-3 && warnings.is_empty(), "{when}: {volume}, {warnings:?}");
     }
 }
 
