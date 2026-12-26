@@ -279,7 +279,8 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
     })
 }
 
-/// CPU viewport only: some of each shown cloud's points over the rendered model.
+/// CPU viewport only: some of each shown cloud's points over the rendered model, those its
+/// filters (as drawn) and the section keep, as the GPU view shows them.
 pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
     if app.viewport.gpu.is_some() {
         return;
@@ -290,13 +291,20 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
         return;
     }
     let stride = total.div_ceil(MAX_CPU_POINTS).max(1);
+    let section = crate::viewport::section_planes(app);
     let mut shapes = Vec::new();
     for raw_c in clouds {
-        let c = previewed(app, raw_c);
+        let placed = previewed(app, raw_c);
+        let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_c.id, k));
+        let c = as_drawn(&placed, playing);
         let r = (c.point_size as f32 / painter.ctx().pixels_per_point() * 0.5).max(0.5);
         let shade = c.shade(color_range(painter.ctx(), &c));
+        let filter = c.point_filter();
         for i in (0..c.len()).step_by(stride) {
             let Some(p) = c.world_point(i) else { continue };
+            if !filter.keeps(i, p) || !solidcraft_engine::point_cloud_pick::section_keeps(&section, p) {
+                continue;
+            }
             let Some(q) = proj.to_screen(p) else { continue };
             shapes.push(Shape::rect_filled(egui::Rect::from_center_size(q, egui::vec2(r * 2.0, r * 2.0)), 0.0, crate::theme::model_color(shade(i))));
         }

@@ -316,7 +316,7 @@ impl PointCloud {
         let o = turn([self.origin.x, self.origin.y, self.origin.z]);
         let points: Vec<f32> = self.points.iter().flat_map(|p| turn(p.map(f64::from)).map(|v| v as f32)).collect();
         self.origin = Vec3::new(o[0], o[1], o[2]);
-        self.points = Points::new(points.into());
+        self.points = self.points.moved(points.into());
         self.up = up;
     }
     pub fn is_empty(&self) -> bool {
@@ -547,11 +547,26 @@ type Corners = Option<([f32; 3], [f32; 3])>;
 pub struct Points {
     values: Arc<[f32]>,
     bounds: Arc<std::sync::OnceLock<Corners>>,
+    /// Which samples these are: new ones for points read or made afresh, the same for the same
+    /// samples at other coordinates ([`Points::moved`]). Never stored.
+    samples: Arc<()>,
 }
 
 impl Points {
+    /// New samples at `values`.
     pub fn new(values: Arc<[f32]>) -> Points {
-        Points { values, bounds: Default::default() }
+        Points { values, bounds: Default::default(), samples: Default::default() }
+    }
+    /// The same samples, in the same order, at the coordinates `values` (the file read in another
+    /// unit or with another up axis): what refers to them by number, such as a selection, still
+    /// names the same ones.
+    pub fn moved(&self, values: Arc<[f32]>) -> Points {
+        Points { values, bounds: Default::default(), samples: self.samples.clone() }
+    }
+    /// Which samples these are: the same for points [`moved`](Points::moved) from them, another
+    /// for points read or made afresh.
+    pub fn samples(&self) -> &Arc<()> {
+        &self.samples
     }
     /// x, y, z per point.
     pub fn values(&self) -> &Arc<[f32]> {

@@ -313,6 +313,71 @@ pub(crate) fn brush_face(
     Some(hit.map(|hit| crate::viewport::Hit::Face { body: hit.body, index: hit.face, point: o + d * hit.t }))
 }
 
+/// How deep the shown faces lie under points of the view: what a pick sees, worked out once for
+/// many points (a cloud brush asks it for every screen cell it covers).
+pub(crate) struct FaceDepth<'a> {
+    app: &'a SolveApp,
+    world: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    bounds: std::sync::Arc<Vec<(String, solidcraft_engine::geom::Aabb3)>>,
+    active: Option<crate::viewport::ActiveBodyNames>,
+    section: &'a [SectionPlane],
+}
+
+impl<'a> FaceDepth<'a> {
+    pub(crate) fn new(app: &'a SolveApp, section: &'a [SectionPlane]) -> Self {
+        let world = crate::open_meshing::shown_world(app);
+        let bounds = crate::viewport::body_bounds(app, &world);
+        FaceDepth { app, world, bounds, active: crate::viewport::active_body_names(app), section }
+    }
+    /// How far along the ray through `pos` the nearest surface hiding what lies behind it is, as
+    /// a pick finds it: the nearest enabled face the section keeps, or the section's cut face
+    /// where the cut crosses material. `None` where nothing does; no answer yet while a body's
+    /// pick index builds, when `feedback` is given.
+    pub(crate) fn at(&self, proj: &crate::viewport::Proj, pos: Pos2, feedback: Option<&egui::Context>) -> Option<Option<f64>> {
+        let (o, d) = proj.ray(pos);
+        let input = Input { raw: &Value::Null, pixel: Some(pos), o, d };
+        let replaced = self.app.preview.effective_replaced();
+        let mut cands = face_candidates(self.app, &self.world, &self.bounds, &input, &self.active, replaced, false, feedback)?;
+        sort_enabled_first(self.app, &mut cands);
+        let first = cands.iter().find(|c| section_keeps(self.section, c.point)).map(|c| c.t);
+        let cap = section_cap(self.app, &self.world, &self.bounds, &input, self.section, first, false, replaced, &self.active).map(|c| c.t);
+        Some(match (first, cap) {
+            (Some(f), Some(c)) => Some(f.min(c)),
+            (f, c) => f.or(c),
+        })
+    }
+}
+
+/// Whether a pick sees body `b`'s faces: shown, not stood in for by a preview, within the part
+/// you are working in (unless ghosts are asked for), and not let through: Ghost Frame Members
+/// lets clicks through a member's faces, as the mouse picker does, and so do an Isolate's
+/// wireframe, whose edges alone are drawn, and a weld bead.
+fn pickable(
+    app: &SolveApp,
+    b: &solidcraft_engine::doc::ModelBody,
+    active_bodies: &Option<crate::viewport::ActiveBodyNames>,
+    replaced: &[String],
+    include_ghosted: bool,
+) -> bool {
+    crate::viewport::body_shown(app, &b.name)
+        && !replaced.contains(&b.name)
+        && (include_ghosted || !crate::viewport::body_out_of_scope(app, b, active_bodies))
+        && !crate::viewport::frame_ghosted(app, b)
+        && !crate::viewport::wire_ghost(app, b)
+        && !crate::viewport::bead_passes_click(app, b)
+}
+
+/// The bodies of `world` whose faces [`FaceDepth`] sees, each with whether its placement is
+/// disabled (those are found after every enabled one): with the world and the view, all that
+/// decides what hides what. The session's visibility and opacities, the part you work in, an
+/// Isolate's ghosts and a preview standing in for bodies change it without changing the design.
+pub(crate) fn depth_bodies(app: &SolveApp, world: &solidcraft_engine::doc::ModelState) -> Vec<(String, bool)> {
+    let active = crate::viewport::active_body_names(app);
+    let replaced = app.preview.effective_replaced();
+    let off = app.session.disabled_bodies();
+    world.bodies.iter().filter(|b| pickable(app, b, &active, replaced, false)).map(|b| (b.name.clone(), off.contains(&b.name))).collect()
+}
+
 /// The nearest face of every pickable body along the ray, nearest first. Bodies the
 /// viewport hides, ghosts (unless asked for) or stands in for with a preview are skipped,
 /// exactly as the mouse picker skips them.
@@ -328,19 +393,10 @@ fn face_candidates(
 ) -> Option<Vec<Cand>> {
     let mut out = Vec::new();
     for (i, b) in st.bodies.iter().enumerate() {
-        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
+        if !pickable(app, b, active_bodies, replaced, include_ghosted) {
             continue;
         }
         let ghosted = crate::viewport::body_out_of_scope(app, b, active_bodies);
-        // Ghost Frame Members lets clicks through a member's faces, as the mouse picker does, and so
-        // does an Isolate's wireframe: only its edges are drawn.
-        if (ghosted && !include_ghosted)
-            || crate::viewport::frame_ghosted(app, b)
-            || crate::viewport::wire_ghost(app, b)
-            || crate::viewport::bead_passes_click(app, b)
-        {
-            continue;
-        }
         if let Some((_, bb)) = bounds.get(i) {
             let pad = bb.diagonal() * 1e-6 + 1e-9;
             if crate::viewport::ray_box(input.o, input.d, bb, pad).is_none() {
@@ -544,15 +600,9 @@ pub(crate) fn body_cut_at(
 ) -> Option<String> {
     let walk_eps = 1e-6 * (1.0 + crate::viewport::scene_radius(app));
     for (i, b) in st.bodies.iter().enumerate() {
-        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
-            continue;
-        }
-        if !include_ghosted && crate::viewport::body_out_of_scope(app, b, active_bodies) {
-            continue;
-        }
         // Ghost Frame Members lets picks through a member, its cut too, as `face_candidates` does;
         // an Isolate's wireframe has no faces to cut.
-        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) || crate::viewport::bead_passes_click(app, b) {
+        if !pickable(app, b, active_bodies, replaced, include_ghosted) {
             continue;
         }
         // A sheet or an open shell has no inside to cut: a ray crossing it once is not within

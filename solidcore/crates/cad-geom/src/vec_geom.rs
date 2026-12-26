@@ -288,6 +288,95 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// Whether `p`, a point of a plane (a screen, say), lies within `radius` of `centre`.
+#[must_use]
+pub fn within_radius(p: [f64; 2], centre: [f64; 2], radius: f64) -> bool {
+    let (dx, dy) = (p[0] - centre[0], p[1] - centre[1]);
+    radius >= 0.0 && dx * dx + dy * dy <= radius * radius
+}
+
+/// The places along the segment from `from` to `to` (in a plane) evenly at most `spacing` apart,
+/// after `from` and ending at `to`: only `to` when they are closer, and at most `max` of them
+/// (then farther apart). A brush dragged from one place to the next dabs at them.
+#[must_use]
+pub fn steps_along(from: [f64; 2], to: [f64; 2], spacing: f64, max: usize) -> Vec<[f64; 2]> {
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    let len = (dx * dx + dy * dy).sqrt();
+    let n = if spacing > 0.0 && len.is_finite() {
+        (len / spacing).ceil() as usize
+    } else {
+        1
+    };
+    let n = n.clamp(1, max.max(1));
+    (1..=n)
+        .map(|k| {
+            let f = k as f64 / n as f64;
+            [from[0] + dx * f, from[1] + dy * f]
+        })
+        .collect()
+}
+
+/// The part of the segment from `from` to `to` (in a plane) inside the box `min`..`max`, as
+/// (where it enters, where it leaves), in the segment's direction; `None` when it misses the box
+/// or anything is not finite. A brush dragged through a view paints only what lies in it.
+#[must_use]
+pub fn clip_segment(
+    from: [f64; 2],
+    to: [f64; 2],
+    min: [f64; 2],
+    max: [f64; 2],
+) -> Option<([f64; 2], [f64; 2])> {
+    if ![from, to, min, max].iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let ([fx, fy], [tx, ty], [x0, y0], [x1, y1]) = (from, to, min, max);
+    let (dx, dy) = (tx - fx, ty - fy);
+    // The fraction of the way along the segment it is within `lo`..`hi` on one axis.
+    let span = |f: f64, d: f64, lo: f64, hi: f64| {
+        if d == 0.0 {
+            (lo..=hi)
+                .contains(&f)
+                .then_some((f64::NEG_INFINITY, f64::INFINITY))
+        } else {
+            let (a, b) = ((lo - f) / d, (hi - f) / d);
+            Some((a.min(b), a.max(b)))
+        }
+    };
+    let (ax, bx) = span(fx, dx, x0, x1)?;
+    let (ay, by) = span(fy, dy, y0, y1)?;
+    let (enter, leave) = (ax.max(ay).max(0.0), bx.min(by).min(1.0));
+    let at = |f: f64| [fx + dx * f, fy + dy * f];
+    (enter <= leave).then(|| (at(enter), at(leave)))
+}
+
+/// How deep along the ray `origin` + `dir`·t (as a distance, `dir` of any length) the point lies
+/// that is `t` along another ray `from` + `toward`·t: the depth of a hit found along one view ray,
+/// in the frame of another, so points on one ray from the eye keep their order. `None` for a
+/// zero `dir` or anything not finite.
+pub fn depth_on_ray(origin: Vec3, dir: Vec3, from: Vec3, toward: Vec3, t: f64) -> Option<f64> {
+    let len = dir.dot(dir).sqrt();
+    let depth = (from + toward * t - origin).dot(dir) / len;
+    (len > 0.0 && depth.is_finite()).then_some(depth)
+}
+
+/// How deep `point` lies along the ray from `origin` along unit `dir`, when it lies inside the
+/// cone around it: ahead of `origin` (`t >= 0`) and no farther from the ray than `a + b·t` at that
+/// depth (`a`, `b` taken as at least 0). `None` when it lies outside, or a number is not finite.
+/// A screen-space brush is such a cone: `a` its radius in an orthographic view, `b` its widening
+/// with depth in perspective.
+#[must_use]
+pub fn ray_cone_depth(origin: Vec3, dir: Vec3, a: f64, b: f64, point: Vec3) -> Option<f64> {
+    let rel = point - origin;
+    let t = rel.dot(dir);
+    if !(t >= 0.0 && t.is_finite()) {
+        return None;
+    }
+    let reach = a.max(0.0) + b.max(0.0) * t;
+    let off = rel - dir * t;
+    let off2 = off.dot(off);
+    (off2.is_finite() && off2 <= reach * reach).then_some(t)
+}
+
 /// The point of the line through `through` along `axis` nearest the line of the ray from
 /// `origin` along `direction`, no farther than `reach` from `through`: where a pointer's ray
 /// through the view crosses an axis line drawn through a point. `axis` and `direction` need not
@@ -573,6 +662,116 @@ pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point on the radius is in and one past it out; steps along a stroke are evenly
+    /// spaced, end at its end and are capped at `max`.
+    #[test]
+    fn a_point_is_within_a_radius_and_steps_reach_the_end_evenly() {
+        assert!(within_radius([3.0, 4.0], [0.0, 0.0], 5.0));
+        assert!(!within_radius([3.0, 4.1], [0.0, 0.0], 5.0));
+        assert!(!within_radius([0.0, 0.0], [0.0, 0.0], -1.0));
+        let steps = steps_along([0.0, 0.0], [10.0, 0.0], 4.0, 64);
+        let want = [[10.0 / 3.0, 0.0], [20.0 / 3.0, 0.0], [10.0, 0.0]];
+        assert_eq!(steps.len(), want.len());
+        for (got, want) in steps.iter().zip(want) {
+            assert!(
+                (got[0] - want[0]).abs() < 1e-12 && got[1] == want[1],
+                "{got:?}"
+            );
+        }
+        assert_eq!(
+            steps_along([1.0, 1.0], [1.0, 2.0], 4.0, 64),
+            vec![[1.0, 2.0]],
+            "closer than the spacing: the end alone"
+        );
+        assert_eq!(
+            steps_along([0.0, 0.0], [100.0, 0.0], 1.0, 4).len(),
+            4,
+            "no more than `max`"
+        );
+        assert_eq!(
+            steps_along([0.0, 0.0], [5.0, 0.0], 0.0, 64),
+            vec![[5.0, 0.0]]
+        );
+    }
+
+    /// A hit along a ray beside the brush's keeps its order with a point just behind it on the
+    /// same ray: a plane at z = 10 hides a sample at z = 10.02 on the slanted ray too.
+    #[test]
+    fn a_segment_is_clipped_to_the_part_inside_a_box() {
+        let (min, max) = ([0.0, 0.0], [10.0, 10.0]);
+        assert_eq!(
+            clip_segment([2.0, 3.0], [8.0, 4.0], min, max),
+            Some(([2.0, 3.0], [8.0, 4.0]))
+        );
+        assert_eq!(
+            clip_segment([-10.0, 5.0], [20.0, 5.0], min, max),
+            Some(([0.0, 5.0], [10.0, 5.0]))
+        );
+        assert_eq!(
+            clip_segment([5.0, 20.0], [5.0, 5.0], min, max),
+            Some(([5.0, 10.0], [5.0, 5.0]))
+        );
+        assert_eq!(clip_segment([-5.0, -5.0], [15.0, -1.0], min, max), None);
+        assert_eq!(clip_segment([-1.0, 5.0], [-1.0, 6.0], min, max), None);
+        assert_eq!(clip_segment([f64::NAN, 0.0], [1.0, 1.0], min, max), None);
+    }
+
+    #[test]
+    fn a_hit_on_one_ray_is_measured_along_another() {
+        let o = Vec3::new(0.0, 0.0, 0.0);
+        let (brush, cell) = (
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(40.0 / 401.0, 0.0, 399.0 / 401.0),
+        );
+        let plane = depth_on_ray(o, brush, o, cell, 10.0 / cell.z).unwrap();
+        let sample = depth_on_ray(o, brush, o, cell, 10.02 / cell.z).unwrap();
+        assert!(
+            (plane - 10.0).abs() < 1e-12 && sample > plane,
+            "{plane} {sample}"
+        );
+        assert_eq!(
+            depth_on_ray(o, brush * 3.0, o, brush, 5.0),
+            Some(5.0),
+            "any length of `dir`"
+        );
+        assert_eq!(
+            depth_on_ray(o, Vec3::new(0.0, 0.0, 0.0), o, brush, 5.0),
+            None
+        );
+        assert_eq!(depth_on_ray(o, brush, o, brush, f64::NAN), None);
+    }
+
+    /// A brush's cone: a point within reach at its depth is in, one beyond it, behind the
+    /// origin or not finite is out; the reach widens with depth by `b`.
+    #[test]
+    fn a_point_is_in_a_ray_cone_within_its_reach_at_its_depth() {
+        let (o, d) = (Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.0, Vec3::new(0.5, 0.5, 0.0)),
+            Some(10.0)
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.0, Vec3::new(1.5, 0.0, 0.0)),
+            None
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.1, Vec3::new(1.5, 0.0, 0.0)),
+            Some(10.0)
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.0, Vec3::new(0.0, 0.0, 11.0)),
+            None
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, -1.0, 0.0, Vec3::new(0.0, 0.0, 5.0)),
+            Some(5.0)
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.0, Vec3::new(f64::NAN, 0.0, 0.0)),
+            None
+        );
+    }
 
     /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
     /// of the line is level with the ray, (1, 2, 7). Held to a reach of 2 it stops at (1, 2, 5).
