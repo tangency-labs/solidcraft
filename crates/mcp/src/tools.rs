@@ -402,7 +402,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              uses. Give one of the two (both only when they agree). Returns the new value, the features recomputed (`recomputed`), the \
              features whose earlier result for the same inputs was reused instead (`restored`, e.g. after setting a value back), any \
              features that now fail, and the features whose warning the change gave, changed or ended (`warnings`: [{feature, \
-             warning}], the warning now, null when it ended).",
+             warning}], the warning now, null when it ended), and each sketch whose corners of lines the change turned the other way \
+             (`sketch_notes`: check that it is intended).",
             object(
                 json!({
                     "name": string("Parameter name"),

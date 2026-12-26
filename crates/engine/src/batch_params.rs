@@ -105,9 +105,12 @@ pub fn step_results(steps: &[Value], indices: &[usize], result: &Value) -> Vec<V
                 "restored": result.get("restored").cloned().unwrap_or(Value::Null),
                 "errors": result.get("errors").cloned().unwrap_or(Value::Null),
             });
-            // The features whose warning the run changed, as the combined step lists them.
-            if let (Some(w), Some(o)) = (result.get("warnings"), r.as_object_mut()) {
-                o.insert("warnings".into(), w.clone());
+            // The features whose warning the run changed and the sketches whose corners it turned
+            // over, as the combined step lists them.
+            for key in ["warnings", "sketch_notes"] {
+                if let (Some(v), Some(o)) = (result.get(key), r.as_object_mut()) {
+                    o.insert(key.into(), v.clone());
+                }
             }
             // So with what went with a sketch pattern's copies (#39672).
             if let (Some(lost), Some(o)) = (result.get("lost_with_copies"), r.as_object_mut()) {
@@ -188,9 +191,11 @@ mod tests {
     fn each_step_gets_its_own_result() {
         let steps = vec![edit("a", json!("2 mm")), json!({"command": "parameters.change", "params": {"changes": {"b": "3", "c": "4"}}})];
         let warnings = json!([{"feature": "Extrude1", "warning": null}]);
-        let result = json!({"changed": {"a": 2.0, "b": 3.0, "c": 4.0}, "recomputed": 5, "restored": 0, "errors": [], "warnings": warnings});
+        let notes = json!(["sketch `Profile`: a corner turned"]);
+        let changed = json!({"a": 2.0, "b": 3.0, "c": 4.0});
+        let result = json!({"changed": changed, "recomputed": 5, "restored": 0, "errors": [], "warnings": warnings, "sketch_notes": notes});
         let rows = step_results(&steps, &[0, 1], &result);
-        assert!(rows.iter().all(|r| r["warnings"] == warnings), "{rows:?}");
+        assert!(rows.iter().all(|r| r["warnings"] == warnings && r["sketch_notes"] == notes), "{rows:?}");
         assert_eq!(rows[0]["name"], "a");
         assert_eq!(rows[0]["value"], 2.0);
         assert_eq!(rows[0]["coalesced"], 2);

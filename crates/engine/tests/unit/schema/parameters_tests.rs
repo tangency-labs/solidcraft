@@ -583,6 +583,7 @@ fn a_switched_feature_serializes_as_the_schema_says() {
         recomputed: 2,
         restored: 0,
         errors: Vec::new(),
+        sketch_notes: Vec::new(),
         warnings: Vec::new(),
         switched: vec![SwitchedFeature { feature: 3, name: Some("Hole".into()), suppressed: true }],
     };

@@ -12032,6 +12032,20 @@ impl Document {
                 }
             }
         }
+        // A corner of two lines that this edit of a dimension's value turned over (a chamfer's
+        // corner solved already, on the wrong side, where the points were stored) is solved
+        // again from a start that carries what the dimension leaves behind. Only when a corner
+        // turned, and kept only when it turns fewer: a solution that is already right is
+        // untouched, and costs nothing more.
+        if report.keeps_orientation()
+            && !offsets
+            && let Some(from) = moved_from
+            && let Some(again) = solidcraft_sketch::solve_carried(sk, from, &[], |trial| {
+                solidcraft_sketch::solve_after_edit_with_analysis(trial, stored, was(trial).as_deref(), first_analysis)
+            })
+        {
+            report = again;
+        }
         if offsets {
             // Source dimensions may have moved curves during the solve.
             sk.refresh_offsets()?;

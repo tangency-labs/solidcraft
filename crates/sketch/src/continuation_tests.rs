@@ -8,6 +8,7 @@ use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::construct::switch;
+use crate::corners::{corner_flips, solve_carried};
 use crate::model::{ConstraintKind, CurveKind, Sketch};
 use crate::solver::{DrivingValues, edit_work_override, lm_work, solve, solve_after_value_edit};
 
@@ -613,4 +614,84 @@ fn a_small_edit_on_a_large_sketch_still_solves() {
             assert!((measured - d).abs() < 1e-6, "k={k} {a}-{b}: {measured} for {d}");
         }
     }
+}
+
+/// A turned part's profile in the plane: a wall of 12.5 up from the origin, a top line of 100, a
+/// 0.5 chamfer and an end face of 12 down to the axis. The chamfer has its own length and the
+/// end face its own length, so the chamfer's corner has two places. Returns the sketch, the
+/// profile's points and the constraints of the top line's and the end face's lengths.
+fn chamfered_profile() -> (Sketch, [usize; 5], String, String) {
+    let (r, c) = (12.5, 0.5);
+    let mut sk = Sketch::new();
+    let at = [(0.0, 0.0), (0.0, r), (100.0, r), (100.0 + c, r - c), (100.0 + c, 0.0)];
+    let p: Vec<usize> = at.iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+    sk.add_constraint(ConstraintKind::Fix { p: p[0] }, None).unwrap();
+    let wall = sk.add_line_pts(p[0], p[1], None).unwrap();
+    let top = sk.add_line_pts(p[1], p[2], None).unwrap();
+    let chamfer = sk.add_line_pts(p[2], p[3], None).unwrap();
+    let face = sk.add_line_pts(p[3], p[4], None).unwrap();
+    let bottom = sk.add_line_pts(p[4], p[0], None).unwrap();
+    for kind in [
+        ConstraintKind::Vertical { l: wall },
+        ConstraintKind::Horizontal { l: top },
+        ConstraintKind::Vertical { l: face },
+        ConstraintKind::Horizontal { l: bottom },
+        ConstraintKind::Length { l: wall, value: r },
+        ConstraintKind::Length { l: chamfer, value: c * 2f64.sqrt() },
+    ] {
+        sk.add_constraint(kind, None).unwrap();
+    }
+    let top_length = sk.add_constraint(ConstraintKind::Length { l: top, value: 100.0 }, None).unwrap();
+    let face_length = sk.add_constraint(ConstraintKind::Length { l: face, value: r - c }, None).unwrap();
+    (sk, [p[0], p[1], p[2], p[3], p[4]], top_length, face_length)
+}
+
+fn set_dimension(sk: &mut Sketch, id: &str, value: f64) {
+    if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == id) {
+        c.kind.set_value(value);
+    }
+}
+
+/// A top line lengthened by a value edit takes the chamfer after it along: its corner is at the
+/// end of the line (x + 1, + 10, + 50, - 10), the end face under it, and no corner is turned over.
+/// The first solve may leave the chamfer where it was (its two places are both solved from the
+/// stored points); what the edit gives after the second one is what counts.
+#[test]
+fn a_lengthened_line_carries_the_chamfer_after_it_instead_of_turning_it_over() {
+    for step in [1.0, 10.0, 50.0, -10.0] {
+        let (mut sk, p, top, _) = chamfered_profile();
+        assert!(solve(&mut sk.clone()).ok());
+        let stored = sk.clone();
+        let old = stored.driving_values();
+        set_dimension(&mut sk, &top, 100.0 + step);
+        let report = solve_after_value_edit(&mut sk, &old);
+        assert!(report.keeps_orientation(), "{step}: {report:?}");
+        let turned_first = corner_flips(&sk, &stored).len();
+        let again = solve_carried(&mut sk, &stored, &[], |t| solve_after_value_edit(t, &old));
+        println!("step {step}: turned corners {turned_first}, solved again {}, points {:?}", again.is_some(), p.map(|i| sk.points[i].pos));
+        assert!(corner_flips(&sk, &stored).is_empty(), "{step}: {:?}", p.map(|i| sk.points[i].pos));
+        let x = |i: usize| sk.points[p[i]].pos;
+        assert!((x(2) - Vec2::new(100.0 + step, 12.5)).len() < 1e-6, "{step}: {:?}", x(2));
+        assert!((x(3) - Vec2::new(100.5 + step, 12.0)).len() < 1e-6, "{step}: {:?}", x(3));
+        assert!((x(4) - Vec2::new(100.5 + step, 0.0)).len() < 1e-6, "{step}: {:?}", x(4));
+    }
+}
+
+/// An end face made longer than the wall's top turns the chamfer's corner over legitimately: the
+/// bevel becomes a bump, and the only solution of the new value has it so. The second solve
+/// finds nothing better, and the solution of the edit stands.
+#[test]
+fn a_corner_a_value_edit_has_to_turn_over_stays_turned() {
+    let (mut sk, p, _, face) = chamfered_profile();
+    assert!(solve(&mut sk.clone()).ok());
+    let stored = sk.clone();
+    let old = stored.driving_values();
+    set_dimension(&mut sk, &face, 13.0);
+    let report = solve_after_value_edit(&mut sk, &old);
+    assert!(report.keeps_orientation(), "{report:?}");
+    let solved = sk.clone();
+    assert!((sk.points[p[3]].pos.y - 13.0).abs() < 1e-6, "{:?}", sk.points[p[3]].pos);
+    assert!(!corner_flips(&sk, &stored).is_empty());
+    assert!(solve_carried(&mut sk, &stored, &[], |t| solve_after_value_edit(t, &old)).is_none());
+    assert!(sk.points.iter().zip(&solved.points).all(|(a, b)| a.pos == b.pos));
 }

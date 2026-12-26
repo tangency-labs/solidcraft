@@ -4601,7 +4601,7 @@ fn senses(before: &State, now: &State, sub: &[(Block, Vec<usize>)], reach: f64) 
 }
 
 /// Points no solve moves: fixed or linked ones, and those coincident with one.
-fn given_points(sk: &Sketch) -> Vec<bool> {
+pub(crate) fn given_points(sk: &Sketch) -> Vec<bool> {
     let n = sk.points.len();
     let mut parent: Vec<usize> = (0..n).collect();
     for c in &sk.constraints {

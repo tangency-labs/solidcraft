@@ -56,7 +56,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          or sets `new` when the expression is just `new`); or delete: name; or changes: {name: expression, …} (existing \
          parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
          restored: features whose earlier result for the same inputs was reused (e.g. a value set back), warnings?: [{feature, warning}] (the \
-         features whose warning the change gave, changed or ended: the warning now, null when it ended), switched?: [{feature, name, suppressed}] \
+         features whose warning the change gave, changed or ended: the warning now, null when it ended), sketch_notes?: [text] (each sketch \
+         whose corners of lines this change turned the other way, with the dimensions and where: check that it is intended), \
+         switched?: [{feature, name, suppressed}] \
          (the configuration rules that switch a feature's suppression and read a parameter whose value changed run in their order, as on \
          activation; driven parameters and restrictions wait for a configuration edit or activation), mate_warnings?: [one line for each assembly joint that held before and no longer does after the value changed: its name, the occurrences it joins and how far off it is, in the design's length unit; the change is kept; left out when every joint holds], lost_with_copies?: [{sketch, constraint, type}] (the sketch constraints and dimensions that were on copies a sketch pattern no longer makes: they went with the copies)",
     ),
@@ -327,6 +329,7 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
+    let sketches_before = solved_sketches_before(&s.model.results);
     let issues_before = s.joint_issues().clone();
     if let Some(changes) = p.get("changes") {
         return change_many(s, changes, &solved, &issues_before);
@@ -431,6 +434,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         keep_dimension_start(s, &name);
     }
     s.settle_value_edit(&solved)?;
+    let sketch_notes = if e.is_some() { turned_corner_notes(&sketches_before, &s.model.results) } else { Vec::new() };
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Only a new expression is refused for a text it can't make; a comment or a rename alone
@@ -449,6 +453,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         recomputed: s.model.last_recomputed,
         restored: s.model.last_restored,
         errors: failing(s),
+        sketch_notes,
         warnings: WarnedFeature::changed(&warned, &s.model.results),
         name,
         expression: e,
@@ -594,7 +599,9 @@ fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) 
 /// the design evaluates from its stored positions. Where holding them can't solve (a symmetry
 /// moves both ends), evaluation solves as before. A sketch that already has offset curves pins
 /// that dimension's first point and runs the full solve, so a tangent cap does not jump to
-/// another branch (#4823).
+/// another branch (#4823). A corner of two lines that the new value turned over is solved again
+/// from a start that carries what the dimension leaves behind; one that stays turned is stored
+/// as solved and told in `sketch_notes` after the edit settles.
 fn keep_dimension_start(s: &mut Session, name: &str) {
     let exprs = param_exprs(&s.doc);
     let targets: Vec<(u64, Vec<usize>)> = s
@@ -619,7 +626,14 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
             let hold = Hold { points, radii: Vec::new() };
-            solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
+            let first = solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None);
+            let kept = first.keeps_orientation();
+            if kept {
+                let _ = solidcraft_sketch::solve_carried(&mut trial, stored, &hold.points, |t| {
+                    solve_with(t, &hold, Some(&reference), Analysis::StatusOnly, None)
+                });
+            }
+            kept
         } else {
             // A solve against stale offset points can stretch an attached cap into a different
             // tangency branch. Keep the start through the complete solve/refresh sequence.
@@ -649,6 +663,44 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
     }
 }
 
+/// Each sketch solved cleanly before a parameter change, by feature id.
+fn solved_sketches_before(results: &[solidcraft_doc::FeatureResult]) -> HashMap<u64, std::sync::Arc<solidcraft_doc::SolvedSketch>> {
+    results
+        .iter()
+        .filter(|r| !r.skipped && r.error.is_none())
+        .filter_map(|r| r.state.sketches.iter().find(|k| k.feature == r.id && k.report.keeps_orientation()).cloned().map(|k| (r.id, k)))
+        .collect()
+}
+
+/// Notes for sketches whose corners of lines this parameter change turned over, comparing each
+/// sketch as solved before the edit against its solved result after `settle_value_edit`.
+fn turned_corner_notes(
+    before: &HashMap<u64, std::sync::Arc<solidcraft_doc::SolvedSketch>>,
+    results: &[solidcraft_doc::FeatureResult],
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for r in results {
+        if r.skipped || r.error.is_some() {
+            continue;
+        }
+        let Some(now) = r.state.sketches.iter().find(|k| k.feature == r.id && k.report.keeps_orientation()) else {
+            continue;
+        };
+        let Some(was) = before.get(&r.id) else {
+            continue;
+        };
+        if std::sync::Arc::ptr_eq(was, now) {
+            continue;
+        }
+        let paired = now.sketch.stored_with_rebuilt_texts(&was.sketch);
+        let baseline = paired.as_ref().unwrap_or(&was.sketch);
+        if let Some((dimensions, corners)) = solidcraft_sketch::turned_corners(&now.sketch, baseline) {
+            notes.push(solidcraft_doc::turned_corners_note(&r.name, &dimensions, &corners));
+        }
+    }
+    notes
+}
+
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
 /// rebuilt once for all of them instead of once per parameter.
 fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, issues_before: &crate::JointIssues) -> Result<Value> {
@@ -672,6 +724,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
     super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
     let warned = WarnedFeature::before(&s.model.results);
+    let sketches_before = solved_sketches_before(&s.model.results);
     let patterned = patterned_sketches(s);
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
@@ -683,6 +736,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         keep_dimension_start(s, name);
     }
     s.settle_value_edit(solved)?;
+    let sketch_notes = turned_corner_notes(&sketches_before, &s.model.results);
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
@@ -692,6 +746,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         recomputed: s.model.last_recomputed,
         restored: s.model.last_restored,
         errors: failing(s),
+        sketch_notes,
         warnings,
         switched,
     };

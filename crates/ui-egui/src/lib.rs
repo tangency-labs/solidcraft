@@ -2887,6 +2887,11 @@ impl SolveApp {
                 }
             }
             match id {
+                "parameters.change" => {
+                    for note in v.get("sketch_notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(note.to_string(), false);
+                    }
+                }
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),
                 "sketch.create" | "sketch.edit" => {

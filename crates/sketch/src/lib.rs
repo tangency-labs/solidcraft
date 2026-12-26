@@ -18,6 +18,7 @@
 
 pub mod cancel;
 mod construct;
+mod corners;
 mod curves;
 mod decompose;
 mod dims;
@@ -59,6 +60,12 @@ mod wire_fillet;
 mod wire_modify;
 mod wire_solve;
 
+pub use corners::Corner;
+pub use corners::carried_seed;
+pub use corners::changed_dimensions;
+pub use corners::corner_flips;
+pub use corners::solve_carried;
+pub use corners::turned_corners;
 pub use curves::MAX_SPLINE_POINTS;
 pub use curves::ToleranceFit;
 pub use curves::arc_middle;

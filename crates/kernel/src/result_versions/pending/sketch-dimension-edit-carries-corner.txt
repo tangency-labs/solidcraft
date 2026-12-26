@@ -1,0 +1,1 @@
+sketch: a value edit that turns a corner of two lines over solves again from a start carrying the points the changed dimension leaves behind (#34639)

@@ -42109,6 +42109,20 @@ fn eval_sketch(
     Ok(())
 }
 
+/// The note for a sketch whose new values turned corners of its lines over: the sketch, the
+/// dimensions that changed and where the corners are (the first three). A value can turn a corner
+/// on purpose (a bevel made a bump), so it asks to check rather than says it is wrong.
+pub fn turned_corners_note(sketch: &str, dimensions: &[String], corners: &[Vec2]) -> String {
+    let shown: Vec<String> = corners.iter().take(3).map(|c| format!("({:.3}, {:.3})", c.x, c.y)).collect();
+    let more = if corners.len() > 3 { format!(" and {} more", corners.len() - 3) } else { String::new() };
+    let dims = dimensions.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", ");
+    format!(
+        "sketch `{sketch}`: the new value of {dims} turned {} corner(s) of its lines the other way, at {}{more}; check that this is intended",
+        corners.len(),
+        shown.join("; ")
+    )
+}
+
 /// Edge `index`'s length and the point halfway along it, measured by the kernel on its exact curve
 /// ([`kernel::curves::length_and_midpoint`]) rather than on the polyline [`Body::edges`] samples
 /// ([`ModelBody::edge_measures`], #25739). `None` where the kernel gives no exact curve or no
