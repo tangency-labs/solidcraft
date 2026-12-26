@@ -900,7 +900,6 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     geom.extend(scratch.link_points(&fresh).into_iter().filter(|q| !used.contains(q)).filter_map(|q| scratch.point(q)).map(LinkGeom::Point));
     let wires: Vec<Vec<cad_values::Vec3>> = scratch.link_wires(&fresh).iter().filter_map(|w| scratch.wires.get(*w).map(|w| w.pts.clone())).collect();
     let before = sk.clone();
-    sk.source_now.0 = scratch.made_from(&fresh).map(|made| made.source.clone());
     if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
         l.source = new.source;
         l.face_name = new.face_name;
@@ -919,7 +918,9 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.omit_edges.clear();
         l.curve_edges.clear();
     }
+    // Another curve, so its 3D copy is taken start to start: its points say nothing of the old one's.
     sk.set_link_wires(&link, &wires)?;
+    sk.source_now.0 = scratch.made_from(&fresh).map(|made| made.source.clone());
     sk.named_outside = doc.named_outside(id);
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
     let turned = sk.turned_since(&before, std::slice::from_ref(&link));

@@ -11,7 +11,8 @@
 //!   to the copy meanwhile (it was frozen, or pasted).
 //! - Where they don't, the shape tells and then the places of the ends: for a copy that a release up
 //!   to 0.74.0 stored with other points than its source has now, and for a source whose sketch was
-//!   replaced by another one with the same ids ([`Sketch::replaced`]).
+//!   replaced by another one with the same ids ([`Sketch::replaced`]). Not for 3D curves: what is held
+//!   on those goes by the ids alone ([`Sketch::turn_link_wires`]).
 //! - For a curve picked in place of the old one (Repair Link) the places tell.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -445,6 +446,43 @@ impl Sketch {
         self.set_made_from(id, made);
         self.follow_turned_curves(&turned, &curves.into_iter().collect());
         true
+    }
+
+    /// The curve that the 3D curves of link `id` are read from was reversed: they stay where they are
+    /// and run the other way, and the next reading has them in the other order (the pieces of one that
+    /// a hole cuts). Each keeps its id, and what is held on an end of one stays there: 3D constraints
+    /// (`WireConstraintKind::follow_turned_wires`) and blends.
+    ///
+    /// Both the stored copy and the one a reading replaces ([`Sketch::set_link_wires`]) are turned
+    /// here, so that they hold the same. The points and exact curves of each still run as before
+    /// after this: the caller turns or replaces them. What the link was made from is reversed here
+    /// if it has no curves in the plane, else by [`Sketch::turn_link_curves`].
+    pub fn turn_link_wires(&mut self, id: &str) {
+        let slots = self.link_wires(id);
+        for (a, b) in slots.iter().zip(slots.iter().rev()).filter(|(a, b)| a < b) {
+            self.wires.swap(*a, *b);
+        }
+        let turned: BTreeSet<String> = slots.iter().filter_map(|w| self.wires.get(*w)).filter(|w| w.pts.len() > 1).map(|w| w.id.clone()).collect();
+        for k in &mut self.wire_constraints {
+            k.kind.follow_turned_wires(&turned);
+        }
+        for blend in self.wires.iter_mut().filter_map(|w| w.blend.as_mut()) {
+            for (wire, end) in [(&blend.a, &mut blend.a_end), (&blend.b, &mut blend.b_end)] {
+                if turned.contains(wire) {
+                    *end = end.other();
+                }
+            }
+        }
+        if self.link_curves(id).is_empty() {
+            let made = self.made_from(id).map(|made| made.source.reversed());
+            self.set_made_from(id, made);
+        }
+    }
+
+    /// Whether the source of link `id`, with the points [`Sketch::source_now`], runs the other way
+    /// than the copy was made from. False where the points don't tell.
+    pub(crate) fn source_turned(&self, id: &str) -> bool {
+        self.made_from(id).zip(self.source_now.0.as_ref()).and_then(|(made, now)| made.source.turned_to(now)) == Some(true)
     }
 
     /// Curves `ids`, at the indices `curves`, run the other way now, in place. What goes by the way

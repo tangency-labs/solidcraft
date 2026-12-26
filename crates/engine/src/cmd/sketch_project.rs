@@ -1875,6 +1875,7 @@ pub(super) fn relink<T>(
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
         let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
+        let made_from = solidcraft_doc::project::source_points(&st, &r.source);
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.sketch_placements = sketch_placements;
@@ -1882,6 +1883,8 @@ pub(super) fn relink<T>(
         sk.set_link_lost(link, false);
         sk.set_link_wires(link, &r.wires)?;
         sk.set_link_wire_curves(link, &r.exact)?;
+        // It can be another curve than before, with points of the same names.
+        sk.set_made_from(link, made_from);
         let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D
         // constraints on the pieces that went would name curves the sketch no longer has.

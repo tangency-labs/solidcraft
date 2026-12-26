@@ -2174,24 +2174,23 @@ fn runs_as_stored(doc: &Document, id: u64, link: &str) -> Option<bool> {
 }
 
 /// Turn what link `link` of the stored sketch `sk` holds: its curves
-/// ([`Sketch::turn_link_curves`]) and its 3D curves, each in place, with what it says it was made
-/// from. False, and nothing changed, where a curve of it can't be turned.
+/// ([`Sketch::turn_link_curves`]) and its 3D curves ([`Sketch::turn_link_wires`]), each in place, with
+/// what is held on them and what it says it was made from. False, and nothing changed, where a curve
+/// of it can't be turned.
 pub(crate) fn turn_stored_copy(sk: &mut Sketch, link: &str) -> bool {
     let wires = sk.link_wires(link);
-    let back = |wire: usize| -> Option<(usize, Vec<Vec3>, Vec<WireCurve>)> {
-        let wire_now = sk.wires.get(wire)?;
-        let exact = wire_now.exact.iter().rev().map(reversed).collect::<Option<_>>()?;
-        Some((wire, wire_now.pts.iter().rev().copied().collect(), exact))
+    let back = |wire: &usize| -> Option<(String, (Vec<Vec3>, Vec<WireCurve>))> {
+        let wire = sk.wires.get(*wire)?;
+        let exact = wire.exact.iter().rev().map(reversed).collect::<Option<_>>()?;
+        Some((wire.id.clone(), (wire.pts.iter().rev().copied().collect(), exact)))
     };
-    let Some(turned) = wires.into_iter().map(back).collect::<Option<Vec<_>>>() else { return false };
-    if sk.link_curves(link).is_empty() {
-        let made = sk.made_from(link).map(|made| made.source.reversed());
-        sk.set_made_from(link, made);
-    } else if !sk.turn_link_curves(link) {
+    let Some(turned) = wires.iter().map(back).collect::<Option<Vec<_>>>() else { return false };
+    if !sk.link_curves(link).is_empty() && !sk.turn_link_curves(link) {
         return false;
     }
-    for (wire, pts, exact) in turned {
-        if let Some(wire) = sk.wires.get_mut(wire) {
+    sk.turn_link_wires(link);
+    for (wire, (pts, exact)) in turned {
+        if let Some(wire) = sk.wires.iter_mut().find(|w| w.id == wire) {
             (wire.pts, wire.exact) = (pts, exact);
         }
     }
@@ -4480,6 +4479,8 @@ pub(crate) fn refresh_sketch_links_with(
                     {
                         link.read_planes = unturned_planes(doc, sketch_id);
                     }
+                    // Before the 3D curves are replaced: what is held on them goes by the way they run.
+                    sk.source_now.0 = source_points(st, &l.source);
                     if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
                         warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                     }
@@ -4499,7 +4500,6 @@ pub(crate) fn refresh_sketch_links_with(
                     {
                         sk.named_outside = named_outside.get_or_init(|| doc.named_outside(id)).clone();
                     }
-                    sk.source_now.0 = source_points(st, &l.source);
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {

@@ -506,13 +506,17 @@ impl Sketch {
         Ok(id)
     }
 
-    /// Replace a link's wires (ids are kept in order; extra wires get new ids).
+    /// Replace a link's wires (ids are kept in order; extra wires get new ids). Where the source runs
+    /// the other way now ([`Sketch::source_now`]), what is held on them is turned first.
     pub fn set_link_wires(&mut self, id: &str, wires: &[Vec<Vec3>]) -> Result<()> {
         if self.link(id).is_none() {
             return Err(SketchError::Unknown(id.into()));
         }
         let ws = clean_wires(wires)?;
         self.wire_budget(Some(id), ws.len(), ws.iter().map(Vec::len).sum())?;
+        if self.source_turned(id) && !self.link_wires(id).is_empty() {
+            self.turn_link_wires(id);
+        }
         let old: Vec<String> = self.link_wires(id).iter().filter_map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
         self.wires.retain(|w| w.link.as_deref() != Some(id));
         for (k, pts) in ws.into_iter().enumerate() {
