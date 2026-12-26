@@ -1238,7 +1238,8 @@ are kept, not deleted.
 A plane of a Section Analysis; the view hides what lies beyond any section plane.
 
 One section plane hides its normal's side, and the view keeps what every plane keeps: two square
-to each other keep a quarter, three an eighth. A section has at most six.
+to each other keep a quarter, three an eighth. A section has at most six. A saved plane can stay
+fixed in the world or follow a reference on a specific part or occurrence.
 
 - **In SolidCraft:** `inspect.section` (`plane`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
   `section_plane` of a `view.pick` hit on a cut face; the viewport menu's Section View, Edit Section View
@@ -1421,7 +1422,8 @@ A point of a Form where more or fewer than four patches meet, or more than three
 boundary.
 
 - **In SolidCraft:** Check Form CAD (`form.prototype.validate`) sorts the fitted patches' seams by
-  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`). On a
+  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`); Check Form
+  Cage (`form.prototype.cage_check`) lists them (`star_points`, with each one's `valence`). On a
   T-spline Surface, an inner cage point where 3, or 5 and more, charts meet: `surface.tspline`
   with `sides` makes one, `surface.tspline.net` lists them (`stars`), and the cage editor's Split
   Round Star Point and Merge Round Star Point act on the rings round one.
@@ -1455,6 +1457,16 @@ parameters and a production-process symbol.
   standard, parameter limits, lay, process note and all-round intent.
 - **Don't use:** appearance, render material.
 - **For translators:** describes manufactured geometry and acceptance requirements.
+
+### T-point
+
+A point of a refined Form that lies on the side of a face, where an edge of a finer neighboring
+face ends.
+
+- **In SolidCraft:** Check Form Cage (`form.prototype.cage_check`) lists them (`t_points`).
+- **Don't use:** hanging node (for the Form's point).
+- **Elsewhere:** T-junction, T-vertex, hanging vertex.
+- **For translators:** the letter T, for the shape the edges make there; not a T-spline.
 
 ### tab and slot
 

@@ -236,6 +236,7 @@ mod imp {
     use solidcraft_smlib::{Blend, Brep, ChamferSecond, Error as SmError, Turn};
 
     use super::Kind;
+    use crate::blend_corner::OnRecord;
     use crate::blend_variable::RadiusSpline;
     use crate::body::Body;
     use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, History};
@@ -456,15 +457,62 @@ mod imp {
         if let Some(done) = turns {
             return Ok(done);
         }
-        let out = match blend_at_once(body, what, kind, &picked, sizes, square_walls) {
+        let with = |on_record: OnRecord| match blend_at_once(body, what, kind, &picked, sizes, square_walls, on_record) {
             // A corner no blend builds in one: where it is two edges running on into each other
             // past a step, their blends build one after the other.
             Err(e @ KernelError::Invalid(_)) if edges.len() > 1 && !crate::blend::cancelled() => {
-                crate::blend::or_refused(e, || run_on_in_turns(body, what, kind, &picked, sizes_of, square_walls))
+                crate::blend::or_refused(e, || run_on_in_turns(body, what, kind, &picked, sizes_of, square_walls, on_record))
             }
             out => out,
         };
+        let out = match (kind, with(OnRecord::All)) {
+            // The rounds a move or a mirror carried to a copy may not build again with the new
+            // ones: the copy then takes the round its own rounds alone give it (#34474).
+            (Kind::Round(turn), Err(e)) => {
+                let differ = || crate::blend_corner::own_rounds_differ(body, &picked.edges, sizes, turn).unwrap_or(false);
+                or_own_rounds(e, sizes, differ, || with(OnRecord::Own))
+            }
+            (_, out) => out,
+        };
         out.map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+    }
+
+    /// What `own` builds after a later round failed with `e` on a copy whose carried rounds are
+    /// blended again with it, where the copy's own rounds alone make another blend (`differ`), or a
+    /// refusal. Stopped work (cancelled, or out of fuel) is passed on, never tried again. Where
+    /// both fail, the refusal is `own`'s, the round the copy is left with, but for two cases:
+    /// - `e` names a larger size that fits, under every one of `sizes`. That is a size of the blend
+    ///   with the carried rounds: the kernel's estimate where the radii differ, and where they are
+    ///   equal one it built with the carried rounds at that size too. It says where to look, not
+    ///   that the copy's round builds there.
+    /// - `own` is refused as input ([`KernelError::Invalid`]) and `e` is a failure of the operation,
+    ///   or too large without a size: the callers' search for the largest size that fits, and their
+    ///   other ways to build the round, go on from `e` and would stop at `own`'s.
+    pub(super) fn or_own_rounds<T>(e: KernelError, sizes: &[f64], differ: impl FnOnce() -> bool, own: impl FnOnce() -> Result<T>) -> Result<T> {
+        let stopped = |e: &KernelError| matches!(e, KernelError::Stopped(_)) || crate::blend::cancelled();
+        if stopped(&e) || !differ() {
+            return Err(e);
+        }
+        let code = crate::failure::code_for(&e);
+        let named = e.largest_fit().filter(|fit| sizes.iter().all(|size| fit < size));
+        let goes_on = match &e {
+            KernelError::Failed(_) | KernelError::Wrapper { .. } => true,
+            KernelError::TooLarge(_) => e.largest_fit().is_none(),
+            _ => false,
+        };
+        let stands = |last: &KernelError| {
+            named.is_some_and(|fit| last.largest_fit().is_none_or(|other| fit > other)) || (goes_on && matches!(last, KernelError::Invalid(_)))
+        };
+        match solidcore_ops::attempts::run("app.fillet.own_rounds", own) {
+            Err(last) if !stopped(&last) && stands(&last) => {
+                // As in `crate::blend::or_refused`: without the proofs `e` is not the last word.
+                if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                    crate::rigor::worded_by_rigor();
+                }
+                Err(crate::failure::remember(e, code))
+            }
+            out => out,
+        }
     }
 
     /// The blend of picks where two run on into each other past a step
@@ -478,6 +526,7 @@ mod imp {
         picked: &Picked,
         sizes_of: impl Fn(&[usize]) -> Vec<f64>,
         square_walls: bool,
+        on_record: OnRecord,
     ) -> Result<Option<(Body, Vec<bool>)>> {
         let groups = crate::blend::run_on_groups(body, &picked.edges)?;
         let built = in_turns(body, picked, groups, |b, group, at| {
@@ -485,7 +534,7 @@ mod imp {
             if !at.iter().all(|p| super::edge_still_at(b, *p)) {
                 return Err(KernelError::Invalid(format!("an earlier turn of the {what} took an edge picked for a later one")));
             }
-            blend_at_once(b, what, kind, &resolve(b, at)?, &sizes_of(group), square_walls)
+            blend_at_once(b, what, kind, &resolve(b, at)?, &sizes_of(group), square_walls, on_record)
         });
         match built {
             Err(e) if crate::blend::cancelled() || matches!(e, KernelError::TooLarge(_)) => Err(e),
@@ -495,8 +544,17 @@ mod imp {
     }
 
     /// The blend of `picked` at `sizes` in one, every corner where they meet built with them.
-    /// `square_walls` as [`blend_dropping`] takes it.
-    fn blend_at_once(body: &Body, what: &str, kind: Kind, picked: &Picked, sizes: &[f64], square_walls: bool) -> Result<(Body, Vec<bool>)> {
+    /// `square_walls` as [`blend_dropping`] takes it; `on_record`: which earlier rounds a later one
+    /// is blended again with ([`crate::blend_corner::later_corners`]).
+    fn blend_at_once(
+        body: &Body,
+        what: &str,
+        kind: Kind,
+        picked: &Picked,
+        sizes: &[f64],
+        square_walls: bool,
+        on_record: OnRecord,
+    ) -> Result<(Body, Vec<bool>)> {
         let tol = pick_tolerance(body);
         let Kind::Round(turn) = kind else {
             let kind = blend_kind(kind);
@@ -512,16 +570,20 @@ mod imp {
         // corner where they meet blends them again with it (crate::blend_corner).
         let fillet_turn = turn;
         let turn = smlib_turn(fillet_turn);
-        match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn)? {
-            Some((later, new)) => reblend(body, what, &later, turn).map(|(b, dropped_new)| {
+        match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn, on_record)? {
+            Some((later, new)) => {
+                let (b, dropped_new) = reblend(body, what, &later, turn)?;
+                // Left open, a blend with carried rounds has failed here, where the copy's own
+                // rounds are still to be tried ([`blend_dropping`]), not in the caller's check.
+                let b = if later.carried { crate::blend::closed(body, b)? } else { b };
                 // A picked seam has no round of its own: only the new edges can be removed.
                 let dropped = picked
                     .edges
                     .iter()
                     .map(|e| new.iter().position(|(n, _)| n == e).is_some_and(|j| dropped_new.get(j).copied().unwrap_or(false)))
                     .collect();
-                (b.with_rounds(body, new, fillet_turn), dropped)
-            }),
+                Ok((b.with_rounds(body, new, fillet_turn), dropped))
+            }
             None => run_with(body, what, &picked.edges, BlendInput::Round, |b, edge_ids| match (edge_ids, square_walls) {
                 (Some(edge_ids), false) => b.blend_dropping_edges(Blend::Round, turn, edge_ids, sizes),
                 (Some(edge_ids), true) => b.blend_dropping_edges_into_square_walls(Blend::Round, turn, edge_ids, sizes),
@@ -989,7 +1051,7 @@ mod imp {
                     turn.to_degrees(),
                     (smallest * 1e3).ceil() / 1e3
                 )),
-                SmError::Refused(e @ (solidcore_ops::Error::StripEdgeLeftSharp { .. } | solidcore_ops::Error::ChamferUnderBoss { .. })) => KernelError::Invalid(e.to_string()),
+                SmError::Refused(e @ (solidcore_ops::Error::StripEdgeLeftSharp { .. } | solidcore_ops::Error::StripEndLeftOver { .. } | solidcore_ops::Error::ChamferUnderBoss { .. })) => KernelError::Invalid(e.to_string()),
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
                     Some(p) => KernelError::Invalid(format!(
@@ -1228,6 +1290,42 @@ mod tests {
     use crate::{box_solid, measure};
 
     const QUARTER: f64 = 1.0 - std::f64::consts::FRAC_PI_4;
+
+    /// #34474 review: after a blend with the rounds a move carried to a copy failed, the copy's own
+    /// rounds are tried, but not after a stop or a spent budget, nor where they would only make the
+    /// same blend again. Where both fail, the refusal is the one that names the larger size that
+    /// fits, else the copy's own; a size that is not under the one asked for names nothing. The
+    /// copy's own refusal as input does not replace a failure the callers go on from.
+    #[test]
+    fn a_failed_blend_with_carried_rounds_is_tried_with_the_copys_own_unless_stopped() {
+        use super::imp::or_own_rounds;
+        let large = |r: f64| KernelError::TooLarge(format!("too large; {}", crate::blend::largest_fit_note("radius", r)));
+        let open = || KernelError::Failed("not a closed solid".into());
+        let corner = || KernelError::Invalid("a corner of this kind".into());
+        assert_eq!(or_own_rounds(open(), &[4.0], || true, || Ok(3_u8)), Ok(3));
+
+        let never = || -> Result<u8> { panic!("tried again") };
+        let out_of_fuel = crate::body::ops_failure("fillet", solidcore_ops::Error::OutOfFuel { op: "blend", spent: 11, limit: 10 });
+        assert_eq!(or_own_rounds(out_of_fuel.clone(), &[4.0], || true, never), Err(out_of_fuel.clone()));
+        assert_eq!(or_own_rounds(open(), &[4.0], || false, never), Err(open()));
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        assert_eq!(stop.within(|| or_own_rounds(open(), &[4.0], || true, never)), Err(open()));
+
+        for (carried, own, said) in [
+            (large(2.5), corner(), large(2.5)),
+            (large(2.5), large(1.5), large(2.5)),
+            (large(1.5), large(2.5), large(2.5)),
+            (open(), large(1.5), large(1.5)),
+            (corner(), open(), open()),
+            (open(), corner(), open()),
+            (KernelError::TooLarge("too large".into()), corner(), KernelError::TooLarge("too large".into())),
+            (large(5.0), open(), open()),
+            (large(2.5), out_of_fuel.clone(), out_of_fuel),
+        ] {
+            assert_eq!(or_own_rounds(carried, &[4.0, 6.0], || true, || Err::<u8, _>(own)), Err(said));
+        }
+    }
 
     fn cube() -> Body {
         box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap()

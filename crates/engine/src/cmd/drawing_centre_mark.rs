@@ -7,12 +7,10 @@ use crate::params::bad;
 use crate::schema::drawing_centre_mark::{AddParams, ChangeResult, EditParams, MarkParams, MarkResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
-use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
-use solidcraft_doc::drawing::dimension::{EdgePick, Reference, Status};
+use solidcraft_doc::drawing::dimension::{Reference, Status};
 use solidcraft_doc::ids;
-use solidcraft_geom::Vec2Geom;
 use std::sync::Arc;
 
 const ADD: &str = "drawing.center_mark.add";
@@ -62,40 +60,6 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     answer(s, ADD, id)
-}
-
-/// The round edge of face `face` (named as a picked outline's face is, on body `body`, placed through
-/// `path`) whose circle view `view` draws through `at_mm`, a point of the sheet in paper mm from its
-/// lower-left corner, within `band_mm`: where a click lands on the outline of a round face (a
-/// fillet's torus, a rounded corner) with no edge drawn under it, the rim the outline traces is the
-/// face's edge that is a circle there (#33115). Of the face's round edges, the one a centre mark
-/// takes in this view (face on) whose paper circle is nearest the point. None when neither is.
-pub fn outline_rim(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2, band_mm: f64) -> Option<usize> {
-    let d = s.drawing(ADD).ok()?;
-    let basis = d.resolve_view(view).ok()?.basis;
-    let on = crate::drawing_view::view_on_sheet(s, d, view, true, ADD).ok()?;
-    let ends = s.doc.face_round_edges(&s.model, &EdgePick::Index { body: body.to_owned(), index: face }, path);
-    let id = d.centre_marks.iter().map(|m| m.id).max().map_or(1, |id| id + 1);
-    let mut best: Option<(usize, f64)> = None;
-    for index in ends {
-        let Ok(edge) = s.doc.edge_reference(&s.model, &EdgePick::Index { body: body.to_owned(), index }, path) else { continue };
-        let mut probe = (**d).clone();
-        probe.add_centre_marks([Arc::new(CentreMark { id, view, edge, overshoot_mm: 0.0, end_overshoot_mm: None })]);
-        let Ok(resolved) = s.doc.resolve_centre_marks(&s.model, &probe, &[id]) else { continue };
-        let Some(resolved) = resolved.first() else { continue };
-        let (Status::Ok, Some(centre), Some(radius)) = (&resolved.status, resolved.centre, resolved.radius_mm) else { continue };
-        // An open arc seen at an angle has a centre to mark too, but the view draws it as an ellipse:
-        // no outline runs along the circle.
-        if resolved.projected_radii_mm.is_none_or(|seen| seen.iter().any(|r| (r - radius).abs() > 1e-6 * radius)) {
-            continue;
-        }
-        let (at, out) = (on.frame.to_paper(centre), on.frame.to_paper(centre + basis.x * radius));
-        let gap = (at_mm.dist(on.centre + at) - out.dist(at)).abs();
-        if gap <= band_mm && best.is_none_or(|(_, nearest)| gap < nearest) {
-            best = Some((index, gap));
-        }
-    }
-    best.map(|(index, _)| index)
 }
 
 #[cfg(test)]
