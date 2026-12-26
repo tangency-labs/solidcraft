@@ -5812,12 +5812,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if let Some(ids) = steps.projection_ids.get(&f.id) {
         ("projection-ids-named", ids).hash(&mut h);
     }
-    // A refined projection of a spline that an older build may have reversed is told by its shape
-    // which way it runs: another result than the same sketch without that doubt.
-    if let FeatureKind::Sketch { sketch, .. } = &f.kind
-        && crate::projected_ids::direction_unknown(doc, sketch)
-    {
-        "projection-direction-unknown".hash(&mut h);
+    // Which way the source of a projection runs now goes by the points it had, or by the shape
+    // ([`crate::projected_ids`]): where the stored sketches don't say the same, that is another result.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+        let told = crate::projected_ids::told_by(doc, sketch);
+        if !told.is_empty() {
+            ("projection-sources", told).hash(&mut h);
+        }
     }
     // A plane's offset or origin like `1 - w` reads its bare number in the design's unit, where
     // it read millimetres before #31221: in a design in other units, a saved feature holding such
@@ -6527,8 +6528,8 @@ fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
         if let solidcraft_sketch::LinkSource::Text { color, .. } = &mut link.source {
             *color = None;
         }
-        // Hashed only where it changes the result ([`crate::projected_ids::direction_unknown`]).
-        link.source_runs = None;
+        // Hashed only where it changes the result ([`crate::projected_ids::told_by`]).
+        link.made_from = None;
     }
     sk.view.no_plane_chosen = false;
 }

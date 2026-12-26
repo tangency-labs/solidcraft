@@ -11157,23 +11157,144 @@ fn a_projection_follows_a_source_reversed_and_refined_over_several_edits() {
     }
 }
 
-/// A frozen projection keeps its geometry and the way it runs when its source is reversed. All that
-/// the sketch stores besides is that the source runs the other way now.
+/// A projection finds by itself which way its source runs: reversing that changes nothing in the
+/// sketch that is stored, whether the projection is frozen or not.
 #[test]
-fn a_frozen_projection_is_not_turned_with_its_source() {
-    let mut s = Session::default();
-    station(&mut s);
-    let lower = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}))["sketch"].as_u64().unwrap();
-    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
-    run(&mut s, "sketch.freeze_link", json!({"links": ["j1"]}));
-    run(&mut s, "sketch.finish", json!({}));
-    let before = s.doc.sketch(lower).unwrap().clone();
-    edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
-    let mut after = s.doc.sketch(lower).unwrap().clone();
-    assert_eq!(after.links[0].source_runs.take(), Some(solidcraft_sketch::SourceRuns::OtherWay));
-    assert_eq!(after, before);
-    edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
-    assert_eq!(s.doc.sketch(lower).unwrap(), &before, "reversed twice");
+fn reversing_a_source_leaves_the_stored_projection_as_it_is() {
+    for frozen in [false, true] {
+        let mut s = Session::default();
+        station(&mut s);
+        let lower = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+        if frozen {
+            run(&mut s, "sketch.freeze_link", json!({"links": ["j1"]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let before = s.doc.sketch(lower).unwrap().clone();
+        edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
+        assert_eq!(s.doc.sketch(lower).unwrap(), &before, "frozen: {frozen}");
+    }
+}
+
+/// `s` saved and opened again, with the record of what its projections were made from taken out, as a
+/// release up to 0.74.0 leaves it.
+fn saved_by_an_older_release(s: &Session) -> Session {
+    let mut doc = (*s.doc).clone();
+    let sketches: Vec<u64> = doc.features.iter().map(|f| f.id).filter(|id| doc.sketch(*id).is_ok()).collect();
+    for id in sketches {
+        doc.sketch_mut(id).unwrap().links.iter_mut().for_each(|l| l.made_from = None);
+    }
+    Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap())
+}
+
+/// A sketch copied before its source is reversed and pasted after that holds on to the same end as the
+/// one it was copied from, with as many points and with one more. In 0.74.0 both lines jumped to the
+/// other end with as many.
+#[test]
+fn a_projection_pasted_after_a_reversal_keeps_its_ends() {
+    for more in [false, true] {
+        let mut s = Session::default();
+        drawn_on_xy(&mut s, "A", json!([[10, 0], [20, 16], [70, 0]]), false);
+        hung_on(&mut s, "B", "A", "p1", false);
+        run(&mut s, "timeline.copy", json!({"features": ["B"]}));
+        edit_spline(&mut s, "A", "sketch.spline.reverse", json!({}));
+        if more {
+            edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [40, 14]}));
+        }
+        run(&mut s, "timeline.paste", json!({}));
+        for name in ["B", "B (2)"] {
+            let is = hangs_at(&s, name);
+            assert!(is.dist(cad_values::Vec2::new(10.0, 0.0)) < 1e-9 && said(&s).is_empty(), "{name}, more: {more}: at {is:?}, {:?}", said(&s));
+        }
+    }
+}
+
+/// Replace Sketch with `keep_ids` puts other points under the ids of the old ones. A line on a
+/// projection stays at its end where the new spline is drawn from the other one, with as many points
+/// (in 0.74.0 it jumped) and with one more, and where it is drawn from the same one.
+#[test]
+fn a_projection_of_a_replaced_sketch_keeps_its_ends() {
+    let cases = [
+        ("the other way", json!([[70, 0], [20, 16], [10, 0]])),
+        ("the other way, a point more", json!([[70, 0], [45, 13], [20, 16], [10, 0]])),
+        ("the same way", json!([[10, 0], [20, 16], [70, 0]])),
+    ];
+    for (what, points) in cases {
+        let mut s = Session::default();
+        drawn_on_xy(&mut s, "A", json!([[10, 0], [20, 16], [70, 0]]), false);
+        hung_on(&mut s, "B", "A", "p1", false);
+        drawn_on_xy(&mut s, "A2", points, false);
+        run(&mut s, "sketch.replace", json!({"sketch": "A", "from": "A2", "keep_ids": true}));
+        let is = hangs_at(&s, "B");
+        assert!(is.dist(cad_values::Vec2::new(10.0, 0.0)) < 1e-9, "{what}: at {is:?}");
+        // From then on the projection knows the new points.
+        run(&mut s, "sketch.edit", json!({"sketch": "B"}));
+        run(&mut s, "sketch.point", json!({"point": [0, -40]}));
+        run(&mut s, "sketch.finish", json!({}));
+        edit_spline(&mut s, "A", "sketch.spline.reverse", json!({}));
+        let is = hangs_at(&s, "B");
+        assert!(is.dist(cad_values::Vec2::new(10.0, 0.0)) < 1e-9 && said(&s).is_empty(), "{what}, reversed: at {is:?}, {:?}", said(&s));
+    }
+}
+
+/// 0.74.0 keeps the record of what a projection was made from in a design it saves again, and doesn't
+/// follow it. Where it only reversed the source, the line is on its end here. Where it stored the
+/// sketch with the projection again after that, start to start, the line is where it put it, and stays
+/// there when the source is reversed here.
+#[test]
+fn a_design_saved_again_by_an_older_release_keeps_what_that_stored() {
+    let v = cad_values::Vec2::new;
+    for (stored_again, at) in [(false, v(10.0, 0.0)), (true, v(70.0, 0.0))] {
+        let mut s = Session::default();
+        drawn_on_xy(&mut s, "A", json!([[10, 0], [20, 16], [70, 0]]), false);
+        let lower = hung_on(&mut s, "B", "A", "p1", false);
+        edit_spline(&mut s, "A", "sketch.spline.reverse", json!({}));
+        let mut doc = (*s.doc).clone();
+        if stored_again {
+            let sketch = doc.sketch_mut(lower).unwrap();
+            for (id, at) in [("p1", v(70.0, 0.0)), ("p3", v(10.0, 0.0))] {
+                let i = sketch.point_index(id).unwrap();
+                sketch.points[i].pos = at;
+            }
+        }
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        for step in ["opened", "reversed"] {
+            let is = hangs_at(&s, "B");
+            assert!(is.dist(at) < 1e-9 && said(&s).is_empty(), "stored again: {stored_again}, {step}: at {is:?}, {:?}", said(&s));
+            edit_spline(&mut s, "A", "sketch.spline.reverse", json!({}));
+        }
+    }
+}
+
+/// A projection that 0.74.0 saved with as many points as its source runs as that does, so it is known
+/// from then on: a reversal here leaves the line on its end, also while the projection is frozen, on a
+/// plane at an angle, and for a projection of a projection.
+#[test]
+fn a_projection_in_an_older_design_is_known_from_when_it_opens() {
+    for (what, plane) in [("live", "XY"), ("frozen", "XY"), ("at an angle", "Tilt")] {
+        let mut s = Session::default();
+        drawn_on_xy(&mut s, "A", json!([[10, 0], [20, 16], [70, 0]]), false);
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "X", "angle": "30 deg", "name": "Tilt"}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "B"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "A", "curve": "s1"}]}));
+        run(&mut s, "sketch.line", json!({"points": ["p1", [-40, -30]], "ids": ["hang"], "infer": false}));
+        if what == "frozen" {
+            run(&mut s, "sketch.freeze_link", json!({"links": ["j1"]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        hung_on(&mut s, "C", "B", "p1", false);
+        let was = [hangs_at(&s, "B"), hangs_at(&s, "C")];
+        let mut s = saved_by_an_older_release(&s);
+        edit_spline(&mut s, "A", "sketch.spline.reverse", json!({}));
+        edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [40, 14]}));
+        if what == "frozen" {
+            run(&mut s, "sketch.resume_link", json!({"sketch": "B", "links": ["j1"]}));
+        }
+        for (name, was) in ["B", "C"].into_iter().zip(was) {
+            let is = hangs_at(&s, name);
+            assert!(is.dist(was) < 1e-6 && said(&s).is_empty(), "{what}, {name}: {was:?} went to {is:?}, {:?}", said(&s));
+        }
+    }
 }
 
 /// `reversed-source-refined-0.73.0.sc`, saved by the 0.73.0 release: a spline from (-30, 0) over
@@ -11327,6 +11448,55 @@ fn a_piece_of_a_frozen_projection_stays_when_it_is_resumed_after_a_reversal() {
     }
 }
 
+/// A piece trimmed from a projected spline is the same stretch of it wherever the sketch learns that
+/// the source runs the other way now: in one pasted after the reversal, in a design saved in between
+/// by a release that keeps no record of the source's points, where the source's sketch was replaced by
+/// one drawn from the other end, and where the projection was repaired to such a spline.
+#[test]
+fn a_piece_stays_on_its_part_however_its_source_came_to_run_the_other_way() {
+    for what in ["pasted", "older", "replaced", "repaired"] {
+        let mut s = Session::default();
+        drawn_on_xy(&mut s, "Station", json!([[-30, 0], [-20, 16], [30, 0]]), false);
+        drawn_on_xy(&mut s, "Other", json!([[30, 0], [-20, 16], [-30, 0]]), false);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+        rail(&mut s, "cut", -10.0);
+        let r = run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [-30, 0]}));
+        let piece = ids(&r["result"]["pieces"])[0].clone();
+        run(&mut s, "sketch.delete", json!({"entities": ["cut"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let along = |s: &Session, name: &str| {
+            let state = s.model.state();
+            along_piece(&state.sketches.iter().find(|k| k.name == name).unwrap().sketch, &piece)
+        };
+        let before = along(&s, "Target");
+        let name = if what == "pasted" { "Target (2)" } else { "Target" };
+        match what {
+            "pasted" => {
+                run(&mut s, "timeline.copy", json!({"features": ["Target"]}));
+                edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
+                run(&mut s, "timeline.paste", json!({}));
+            }
+            "older" => {
+                s = saved_by_an_older_release(&s);
+                edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
+            }
+            "replaced" => {
+                run(&mut s, "sketch.replace", json!({"sketch": "Station", "from": "Other", "keep_ids": true}));
+            }
+            _ => {
+                run(&mut s, "sketch.edit", json!({"sketch": "Target"}));
+                let r = run(&mut s, "sketch.repair_link", json!({"link": "j1", "ref": {"sketch": "Other", "curve": "s1"}}));
+                assert!(r.get("released").is_none(), "{r}");
+                run(&mut s, "sketch.finish", json!({}));
+            }
+        }
+        assert_eq!(said(&s), Vec::<String>::new(), "{what}");
+        let miss = along(&s, name).iter().zip(&before).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+        assert!(miss < 1e-5, "{what}: {miss} off");
+    }
+}
+
 /// Repair Link names the pieces that the new source has no place for: one cut from a projected
 /// spline can't follow a line. It names none where the new source is a spline.
 #[test]
@@ -11425,25 +11595,24 @@ fn a_flipped_plane_is_not_taken_for_a_reversed_source() {
 }
 
 /// An arch that is its own mirror image, mirrored, and an S turned half round, then refined, have
-/// the points they have when they are reversed. In a design of this release the line goes along to
-/// the other side. In one of an older release, which may have reversed the source and left the
-/// projection, the line stays where it was and the sketch warns, until it is edited.
+/// the points they have when they are reversed. The projection knows the points of its source, and
+/// the line goes along to the other side: in a design of this release, and in one of an older release
+/// from when it was opened. Where that one refined the source and left the stored projection, nothing
+/// tells: the line stays where it was and the sketch warns, until it is edited.
 #[test]
-fn a_curve_like_its_own_image_is_guessed_at_only_in_an_older_design() {
+fn a_curve_like_its_own_image_is_guessed_at_only_where_an_older_release_refined_it() {
     let v = cad_values::Vec2::new;
     let cases = [
         ("arch", json!([[-30, 0], [0, 14], [30, 0]]), "sketch.redefine", json!({"sketch": "A", "plane": "XY", "flip": "y"})),
         ("S", json!([[-30, 0], [-15, 10], [0, 0], [15, -10], [30, 0]]), "sketch.move", json!({"angle": 180})),
     ];
     for (what, points, command, params) in cases {
-        for older in [false, true] {
+        for older in ["no", "before", "after"] {
             let mut s = Session::default();
             drawn_on_xy(&mut s, "A", points.clone(), false);
-            let lower = hung_on(&mut s, "B", "A", "p1", false);
-            if older {
-                let mut doc = (*s.doc).clone();
-                doc.sketch_mut(lower).unwrap().doubt_link_directions();
-                s = Session::new(doc);
+            hung_on(&mut s, "B", "A", "p1", false);
+            if older == "before" {
+                s = saved_by_an_older_release(&s);
             }
             if command == "sketch.move" {
                 edit_spline(&mut s, "A", command, params.clone());
@@ -11453,10 +11622,14 @@ fn a_curve_like_its_own_image_is_guessed_at_only_in_an_older_design() {
             let is = hangs_at(&s, "B");
             assert!(is.dist(v(30.0, 0.0)) < 1e-9 && said(&s).is_empty(), "{what}, {older}: at {is:?}, {:?}", said(&s));
             edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [-8, if what == "S" { 7 } else { 13 }]}));
+            let guess = older == "after";
+            if guess {
+                s = saved_by_an_older_release(&s);
+            }
             let (is, says) = (hangs_at(&s, "B"), said(&s));
-            assert!(is.dist(v(if older { -30.0 } else { 30.0 }, 0.0)) < 1e-9, "{what}, {older}: at {is:?}");
-            assert_eq!(says.len(), usize::from(older), "{what}, {older}: {says:?}");
-            assert!(says.iter().all(|w| w.contains("reversed, mirrored or turned round")), "{says:?}");
+            assert!(is.dist(v(if guess { -30.0 } else { 30.0 }, 0.0)) < 1e-9, "{what}, {older}: at {is:?}");
+            assert_eq!(says.len(), usize::from(guess), "{what}, {older}: {says:?}");
+            assert!(says.iter().all(|w| w.contains("reversed, mirrored, turned round or replaced")), "{says:?}");
             run(&mut s, "sketch.edit", json!({"sketch": "B"}));
             run(&mut s, "sketch.point", json!({"point": [0, -40]}));
             run(&mut s, "sketch.finish", json!({}));
@@ -11465,32 +11638,35 @@ fn a_curve_like_its_own_image_is_guessed_at_only_in_an_older_design() {
     }
 }
 
-/// The projections of a design that 0.73.0 saved are marked: nothing says whether their source was
-/// reversed since. The mark is saved, and goes when the sketch is stored again. A design made here
-/// has none, also opened again.
+/// A projection keeps which points of its source it was made from. In a design that 0.73.0 saved with
+/// other points in the source than the projection was made from, nothing says that, until the sketch is
+/// stored again.
 #[test]
-fn a_projection_saved_by_0_73_0_is_marked_until_its_sketch_is_edited() {
+fn a_projection_left_behind_by_0_73_0_is_unknown_until_its_sketch_is_edited() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reversed-source-refined-0.73.0.sc");
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
-    let marks = |s: &Session| {
+    let known = |s: &Session| {
         let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-        let of = |doc: &solidcraft_doc::Document| -> Vec<_> {
-            doc.features.iter().filter_map(|f| doc.sketch(f.id).ok()).flat_map(|sketch| sketch.links.iter().map(|l| l.source_runs)).collect()
+        let of = |doc: &solidcraft_doc::Document| -> Vec<Option<Vec<String>>> {
+            let sketches = doc.features.iter().filter_map(|f| doc.sketch(f.id).ok());
+            sketches.flat_map(|sk| sk.links.iter().map(|l| sk.made_from(&l.id).map(|made| made.source.points.clone()))).collect()
         };
         assert_eq!(of(&doc), of(&s.doc), "saved and opened");
         of(&doc)
     };
-    assert_eq!(marks(&s), [Some(solidcraft_sketch::SourceRuns::Unknown)]);
+    assert_eq!(known(&s), [None]);
     run(&mut s, "sketch.edit", json!({"sketch": "Lower"}));
     run(&mut s, "sketch.point", json!({"point": [0, -40]}));
     run(&mut s, "sketch.finish", json!({}));
-    assert_eq!(marks(&s), [None]);
+    let points =
+        |s: &Session, name: &str| s.model.state().sketches.iter().find(|k| k.name == name).unwrap().sketch.source_points("s1").unwrap().points;
+    assert_eq!(known(&s), [Some(points(&s, "Station"))]);
 
     let mut s = Session::default();
     drawn_on_xy(&mut s, "A", json!([[10, 0], [20, 16], [70, 0]]), false);
     hung_on(&mut s, "B", "A", "p1", false);
-    assert_eq!(marks(&s), [None]);
+    assert_eq!(known(&s), [Some(["p1", "p2", "p3"].map(String::from).to_vec())]);
 }
 
 /// Repair Link to a spline drawn the other way turns the projection, and with it what is projected

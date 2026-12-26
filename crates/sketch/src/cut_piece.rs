@@ -326,17 +326,16 @@ impl Source {
         Some([share(a)?, share(b)?])
     }
 
-    /// Which way `new` reads this curve. `turned`: whether it runs the other way, for a curve of
-    /// another sketch, which has a start and a direction of its own ([`Sketch::way_read`]). Where
-    /// it runs the other way and is closed, its start may be another place, which the shapes tell.
-    /// They tell all of it for a model edge and an ellipse (measured from its major axis, which can
-    /// change ends when it is tilted), which have none of their own, and for a picked curve whose
-    /// ends say nothing. Nothing is told of a closed curve that was opened or an open one closed.
-    fn read_as(&self, new: &Source, turned: Option<bool>) -> Option<bspline::Carried> {
-        if turned == Some(false) || self.closed != new.closed {
+    /// Which way `new` reads this curve. `as_before`: it runs as this one, from the same start
+    /// ([`Sketch::reads_as_before`]). Else the shapes tell: for a model edge and an ellipse (measured
+    /// from its major axis, which can change ends when it is tilted), which have no start of their
+    /// own, and for a picked curve whose ends say nothing. Nothing is told of a closed curve that was
+    /// opened or an open one closed.
+    fn read_as(&self, new: &Source, as_before: bool) -> Option<bspline::Carried> {
+        if as_before || self.closed != new.closed {
             return Some(bspline::Carried { reversed: false, shift: 0.0 });
         }
-        bspline::carried(|s| self.point_at_share(s).map(lifted), |s| new.point_at_share(s).map(lifted), self.closed, turned)
+        bspline::carried(|s| self.point_at_share(s).map(lifted), |s| new.point_at_share(s).map(lifted), self.closed, None)
     }
 }
 
@@ -938,11 +937,10 @@ impl Sketch {
     /// they had of the old one's, and the piece is computed there. `before`: the sketch before the
     /// update ([`Sketch::before_cut_update`]), whose shares are those of its positions, as a stored
     /// span may be older. `update`: what the update did, by which a piece goes the way that all else
-    /// on its source went. `picked`: another curve was picked for the link (Repair Link). A piece
-    /// whose source is gone, is no spline, ellipse or conic any more, or no longer has that stretch
+    /// on its source went. A piece whose source is gone, is no spline, ellipse or conic any more, or no longer has that stretch
     /// (a closed curve opened inside it) is released. Returns those, by id. Where the update changed
     /// nothing, nothing is measured.
-    pub(crate) fn place_cut_pieces(&mut self, id: &str, before: Option<Sketch>, update: &LinkUpdate, picked: bool) -> Vec<String> {
+    pub(crate) fn place_cut_pieces(&mut self, id: &str, before: Option<Sketch>, update: &LinkUpdate) -> Vec<String> {
         let Some(before) = before else { return self.settle_cut_pieces() };
         let mut read: BTreeMap<usize, Option<Updated>> = BTreeMap::new();
         let mut pieces = Vec::new();
@@ -960,7 +958,7 @@ impl Sketch {
                 if old.same(&new) {
                     return Some(Updated { old, new: None });
                 }
-                let reading = old.read_as(&new, before.way_read(from, update, picked))?;
+                let reading = old.read_as(&new, before.reads_as_before(from, update))?;
                 Some(Updated { old, new: Some((new, reading)) })
             });
             let placed = match updated {
@@ -980,19 +978,13 @@ impl Sketch {
         pieces
     }
 
-    /// Whether `curve`, of a link of this sketch, runs the other way after `update` of the link, by
-    /// what the update itself did with everything on it: read in place, it took its new points start
-    /// to start; made again, the update says which way it runs. `None` where that says nothing: for a
-    /// curve that is not of another sketch or has no start of its own (an ellipse), and for one of
-    /// which the update couldn't tell.
-    fn way_read(&self, curve: &Curve, update: &LinkUpdate, picked: bool) -> Option<bool> {
-        let link = self.link(curve.link.as_deref()?).filter(|l| matches!(l.source, LinkSource::SketchCurve { .. }))?;
-        if !matches!(curve.kind, CurveKind::Spline { .. } | CurveKind::Conic { .. }) {
-            return None;
-        }
-        // The same curve runs as its copy does, unless the copy is marked.
-        let unsure = picked || link.source_runs.is_some();
-        (!(unsure && update.undirected.contains(&curve.id))).then(|| update.turned.contains(&curve.id))
+    /// Whether `curve`, of a link of this sketch, runs after `update` of the link as it did before:
+    /// a curve of another sketch, which has a start of its own, was turned before the reading was
+    /// taken where that ran the other way ([`Sketch::face_source`]). Of any other curve nothing says
+    /// so, nor of a picked one of which the update couldn't tell.
+    fn reads_as_before(&self, curve: &Curve, update: &LinkUpdate) -> bool {
+        let of_sketch = curve.link.as_deref().and_then(|l| self.link(l)).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
+        of_sketch && !update.undirected && matches!(curve.kind, CurveKind::Spline { .. } | CurveKind::Conic { .. })
     }
 
     fn place_cut_piece(&mut self, ci: usize, new: &Source, reading: bspline::Carried, span: [f64; 2]) -> bool {
