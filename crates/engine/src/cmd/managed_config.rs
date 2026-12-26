@@ -4,7 +4,8 @@ use crate::schema::managed_config::{ConfigReply, KeygenParams, SignParams, Verif
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session, config_signing};
 use serde_json::Value;
-use std::io::{Read, Write};
+use solidcraft_io::vfs;
+use std::io::Write;
 use std::path::Path;
 const KEYGEN: TypedContract<KeygenParams> = TypedContract::new();
 const SIGN: TypedContract<SignParams> = TypedContract::new();
@@ -29,19 +30,18 @@ fn arg<'a>(p: &'a Value, name: &str) -> Result<&'a str> {
 fn error(e: impl std::fmt::Display) -> crate::EngineError {
     crate::params::bad("config", e.to_string())
 }
-fn read(path: &str, max: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).map_err(error)?.take(max + 1).read_to_end(&mut bytes).map_err(error)?;
-    if bytes.len() as u64 > max {
-        return Err(error("configuration input exceeds size limit"));
-    }
-    Ok(bytes)
+fn read(path: &str, max: usize) -> Result<Vec<u8>> {
+    vfs::read(path, max).map_err(error)
 }
 fn reply(path: &str, public_key: Option<String>) -> Result<Value> {
     serde_json::to_value(ConfigReply { path: path.into(), public_key }).map_err(error)
 }
 fn keygen(_: &mut Session, p: &Value) -> Result<Value> {
     let out = arg(p, "out")?;
+    let pub_path = format!("{out}.pub");
+    // Both files are asked for before the first is written, so a refusal leaves neither behind.
+    vfs::check_write(out).map_err(error)?;
+    vfs::check_write(&pub_path).map_err(error)?;
     let (private, public) = config_signing::keypair().map_err(error)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -53,7 +53,6 @@ fn keygen(_: &mut Session, p: &Value) -> Result<Value> {
     let mut file = options.open(out).map_err(error)?;
     file.write_all(private.as_bytes()).map_err(error)?;
     file.sync_all().map_err(error)?;
-    let pub_path = format!("{out}.pub");
     let mut pub_file = std::fs::OpenOptions::new().write(true).create_new(true).open(pub_path).map_err(error)?;
     pub_file.write_all(public.as_bytes()).map_err(error)?;
     pub_file.sync_all().map_err(error)?;
@@ -67,6 +66,7 @@ fn sign(_: &mut Session, p: &Value) -> Result<Value> {
     let private = std::str::from_utf8(&private).map_err(error)?;
     let signature = config_signing::sign(&bytes, private).map_err(error)?;
     let path = format!("{document}.sig");
+    vfs::check_write(&path).map_err(error)?;
     solidcraft_io::safe_write::write_atomic(Path::new(&path), signature.as_bytes(), false).map_err(error)?;
     reply(&path, None)
 }

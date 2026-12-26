@@ -263,6 +263,8 @@ const MAX_FILE: u64 = 64 << 10;
 pub enum Value {
     Number(u32),
     Text(String),
+    /// Set, but to neither: no policy takes it.
+    Other,
 }
 
 /// One level of policy: each field is `None` until the administrator sets it.
@@ -391,10 +393,18 @@ impl Layer {
                 Some(Value::Text(s)) => clean_feed_url(&s),
                 _ => None,
             },
-            config_signing_key: match get(document::CONFIG_SIGNING_KEY) {
-                Some(Value::Text(s)) => Some(s),
-                _ => None,
-            },
+            // A key that is set but isn't text stays set, as one no signature fits: dropped, it
+            // would let an unsigned document through.
+            config_signing_key: get(document::CONFIG_SIGNING_KEY).map(|value| match value {
+                Value::Text(key) => key,
+                other => {
+                    log::warn!(
+                        "policy: {} is {other:?}, expected text; the configuration document is refused until it is corrected",
+                        document::CONFIG_SIGNING_KEY
+                    );
+                    String::new()
+                }
+            }),
             settings,
             allowed,
             usage_statistics,
@@ -752,11 +762,11 @@ impl Policy {
             Layer::read(&|name| match object?.get(name)? {
                 // A number with a fraction (a macOS real, say) is read as its text.
                 serde_json::Value::Number(n) => match n.as_u64() {
-                    Some(n) => u32::try_from(n).ok().map(Value::Number),
+                    Some(n) => Some(u32::try_from(n).map_or(Value::Other, Value::Number)),
                     None => Some(Value::Text(n.to_string())),
                 },
                 serde_json::Value::String(s) => Some(Value::Text(s.clone())),
-                _ => None,
+                _ => Some(Value::Other),
             })
         };
         Policy {
@@ -1092,7 +1102,9 @@ fn system() -> Policy {
             .filter_map(|hive| RegKey::predef(hive).open_subkey(path).ok())
             .map(|key| {
                 Layer::read(&|name| {
-                    key.get_value::<u32, _>(name).ok().map(Value::Number).or_else(|| key.get_value::<String, _>(name).ok().map(Value::Text))
+                    let number = key.get_value::<u32, _>(name).ok().map(Value::Number);
+                    let text = || key.get_value::<String, _>(name).ok().map(Value::Text);
+                    number.or_else(text).or_else(|| key.get_raw_value(name).ok().map(|_| Value::Other))
                 })
             })
             .fold(Layer::default(), Layer::or)
@@ -1267,6 +1279,15 @@ mod tests {
         std::fs::remove_file(cache).unwrap();
 
         assert!(validate(br#"{"Policies":{}}"#, &signature, &signed_local).is_err());
+        // A key that is set but can't be used refuses the document, signed or not.
+        for key in ["3", "4294967296", "1.5", "true", "null", "[]", "{}", r#""""#, r#""abc""#] {
+            let set = Policy::from_json(&format!(r#"{{"ConfigUrl":"https://example.org/solidcraft.json","ConfigSigningKey":{key}}}"#));
+            assert!(set.mandatory.config_signing_key.is_some(), "{key}");
+            for signature in ["", signature.as_str()] {
+                assert!(validate(bytes, signature, &set).is_err(), "{key}");
+            }
+            assert!(refresh_with(set, &|_, _| Ok(bytes.to_vec())).is_err(), "{key}");
+        }
         // A failed refresh never produces a replacement for the last applied policy.
         let last_good = merged.clone();
         let result = refresh_with(signed_local, &|_, _| Err("unreachable".into()));

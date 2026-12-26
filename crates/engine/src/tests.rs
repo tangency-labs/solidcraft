@@ -16345,6 +16345,46 @@ fn managed_config_signing_commands_have_schemas_and_verify_public_key_only() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The signing commands read and write only inside the caller's folders: a key, its public half,
+/// a document and its signature outside them, or written to a folder granted for reading, are
+/// refused before anything is made.
+#[test]
+fn managed_config_signing_commands_stay_inside_the_callers_folders() {
+    use solidcraft_io::vfs::{PathScope, scoped};
+    let root = std::env::temp_dir().join(format!("solidcraft-config-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (inside, outside) = (root.join("inside"), root.join("outside"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("document.json"), b"{}").unwrap();
+    }
+    let mut session = crate::Session::default();
+    let made = session.execute("config.keygen", &serde_json::json!({"out": outside.join("key")})).unwrap();
+    let public = made["public_key"].as_str().unwrap().to_owned();
+    std::fs::copy(outside.join("key"), inside.join("own")).unwrap();
+    let sign =
+        |key: &std::path::Path, folder: &std::path::Path| ("config.sign", serde_json::json!({"key": key, "document": folder.join("document.json")}));
+    let mut refused = |scope: PathScope, (id, params): (&str, serde_json::Value)| {
+        let said = scoped(Some(scope), || session.execute(id, &params));
+        assert!(said.is_err(), "{id} {params}: {said:?}");
+    };
+    let own = || PathScope::new([inside.clone()]);
+    refused(own(), ("config.keygen", serde_json::json!({"out": outside.join("new")})));
+    refused(own(), sign(&outside.join("key"), &inside));
+    refused(own(), sign(&inside.join("own"), &outside));
+    refused(own(), ("config.verify", serde_json::json!({"public_key": public, "document": outside.join("document.json")})));
+    let reading = || own().with_read_only([outside.clone()]);
+    refused(reading(), ("config.keygen", serde_json::json!({"out": outside.join("new")})));
+    refused(reading(), sign(&inside.join("own"), &outside));
+    for left in ["new", "new.pub", "document.json.sig"] {
+        assert!(!outside.join(left).exists() && !inside.join(left).exists(), "{left} was written");
+    }
+    let (id, params) = sign(&inside.join("own"), &inside);
+    scoped(Some(own()), || session.execute(id, &params)).unwrap();
+    assert!(inside.join("document.json.sig").is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The constraint a drag lets go on takes its `params` as an object too.
 #[test]
 fn a_drag_end_constraint_whose_params_are_not_an_object_is_refused() {

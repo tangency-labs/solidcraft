@@ -357,7 +357,8 @@ inside `Policies` keeps its existing local-path type.
 5. On each of the ten computers, set `ConfigUrl` to that raw file address and
    `ConfigSigningKey` to the public key's text. The signature is fetched from the
    same address with `.sig` appended. When a signing key is configured, unsigned
-   documents and signatures from another key are refused.
+   documents and signatures from another key are refused. A `ConfigSigningKey` that is set but
+   is not a public key, such as a number, refuses every document, and the log says why.
 6. To change the fleet later, edit the document, sign it again, and commit both
    files. Each computer follows the change on its next configuration check.
 
@@ -369,7 +370,11 @@ With no cached copy, only local policies apply and the notice remains visible.
 Unknown keys are ignored and listed once in the log.
 
 The document cannot disable package verification. Update packages must still match
-`SHA256SUMS`, whatever a configuration document or update feed says.
+`SHA256SUMS`, whatever a configuration document or update feed says. It can set
+`UpdateFeedUrl`, though, and a feed names both the packages and their `SHA256SUMS`: whoever
+can change the document can choose where updates come from. Set `UpdateFeedUrl` locally, which
+the document cannot override, or sign the document and keep the key safe. Builds that carry an
+update signing key check a package's signature in any case.
 
 ## A policy is not a launcher
 

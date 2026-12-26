@@ -41,6 +41,9 @@ pub(crate) fn validate(bytes: &[u8], signature: &str, local: &Policy) -> Result<
         return Err("configuration document exceeds the size limit".into());
     }
     if let Some(key) = &local.mandatory.config_signing_key {
+        if key.is_empty() {
+            return Err(format!("{CONFIG_SIGNING_KEY} is set but is not a public key"));
+        }
         solidcraft_engine::config_signing::verify(bytes, signature, key)?;
     }
     let value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;

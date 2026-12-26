@@ -595,6 +595,8 @@ pub fn command_group(id: &str) -> Option<&'static str> {
         "doc" => Some("doc"),
         // Markups are a file beside the design, with their pictures.
         "file" | "library" | "markup" => Some("file"),
+        // Signing keys, configuration documents and their signatures are files.
+        "config" => Some("file"),
         "settings" | "ui" | "diagnostics" => Some("app"),
         _ if FILE_COMMANDS.contains(&id) || id.starts_with("sketch.insert_") => Some("file"),
         _ => None,
