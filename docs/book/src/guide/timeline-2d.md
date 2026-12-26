@@ -198,7 +198,7 @@ You can put features in named groups:
 A suppressed feature stays in the timeline, but SolidCraft does not compute it.
 
 - **How it looks**: A suppressed chip has a dashed outline and a crossed-out eye
-  (`assets/icons/ui/design/svg/flat/suppress.svg`) at 50% opacity over its icon, so you can still
+  (`crates/look/icons/design/svg/flat/suppress.svg`) at 50% opacity over its icon, so you can still
   see which feature it is.
 - **Dependents follow**: When you suppress a feature, the features that depend on it are suppressed
   too, because they need its geometry.
