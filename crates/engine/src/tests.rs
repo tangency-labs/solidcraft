@@ -2786,6 +2786,7 @@ mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
 mod fillet_reduce_failed;
+mod fillet_slit_past_a_stepped_wall_saved;
 mod fillet_thin_round_end_saved;
 mod flush_join_loft;
 mod flush_side_that_dips;
