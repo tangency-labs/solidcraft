@@ -2713,6 +2713,40 @@ fn end_them_and_quit_signals_only_what_the_question_named() {
     assert!(log.contains(&"ask 8".into()) && log.contains(&"ask 12".into()), "the named ones are ended: {log:?}");
 }
 
+/// After a chosen quit the app closes without asking about unsaved changes again. So it takes no
+/// edit while it looks for the programs at work, nor while it asks about them: it would be lost.
+#[test]
+fn a_window_looking_for_programs_at_work_takes_no_edit() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.file_operations_wait = false;
+    h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+    h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+    crate::view_memory::wait_for_pending().unwrap();
+    at_quit::set_root(&mut h.app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    h.app.updater.release = Some(Release { tag: "v999.0.0".into(), ..release() });
+    crate::documents::request_quit(&mut h.app);
+    assert!(h.app.quit_requested, "a saved design has nothing to ask about");
+    let edits = |app: &mut crate::SolveApp| {
+        for (id, params) in [("solid.box", json!({"length": 1, "width": 1, "height": 1})), ("edit.undo", json!({}))] {
+            assert!(app.run(id, params).is_err(), "{id} would be lost");
+        }
+        assert!(!app.session.is_dirty(), "nothing changed");
+    };
+    assert!(!at_quit::settled(&h.app) && !at_quit::asking(&h.app), "the look is still to come");
+    edits(&mut h.app);
+    at_quit::decide(&mut h.app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 13)] }));
+    assert!(at_quit::asking(&h.app));
+    edits(&mut h.app);
+    // The answer still counts, and the window closes.
+    h.frames(2);
+    let at = h.widget("Leave them running").unwrap();
+    h.call("ui.click", json!({"x": at[0], "y": at[1]}));
+    h.frames(2);
+    assert!(!h.app.session.is_dirty());
+    crate::view_memory::wait_for_pending().unwrap();
+    assert!(h.app.ready_to_quit());
+}
+
 /// With no update waiting, a quit looks for nothing except where there are Quick Look
 /// extensions to end (macOS): elsewhere the window closes at once.
 #[test]
