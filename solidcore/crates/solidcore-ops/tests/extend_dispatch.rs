@@ -19,7 +19,8 @@ mod common;
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{
-    extend_sheet, extend_sheet_measured, Continuation, ExtendNote, ExtendRefusal, Measure,
+    extend_sheet, extend_sheet_measured, shrink_sheet, Continuation, ExtendNote, ExtendRefusal,
+    Measure,
 };
 use solidcore_ops::sweep::{extrude, loft, planar_faces, Curve, DraftCorner};
 use solidcore_ops::trim::trim_sheet;
@@ -151,6 +152,50 @@ fn one_face_is_extended_as_that_face() {
     ] {
         assert!(has_vertex(&out, p), "{p:?}");
     }
+}
+
+/// The 9 by 8 plane sheet's bottom pulled back 5: the bottom at y = 5, the sides x = 0 and x = 9
+/// cut there (one face, four edges, 9 by 3). Its sides x = 9 then y = 8 pulled back 2 together:
+/// the corner (7, 6). Pulled back its whole height 8 (or past it) it is refused as reaching its
+/// far side, naming the longest that builds: within the body's tolerance below 8.
+#[test]
+fn one_face_is_pulled_back_within_itself() {
+    let (sheet, order) = flat();
+    let bottom = edge_through(&sheet, &order, [4.5, 0.0, 0.0]);
+    let out = shrink_sheet(&sheet, &order, &[bottom], DISTANCE).unwrap();
+    assert_eq!(out.counts().unwrap(), [1, 4, 4]);
+    for p in [
+        [0.0, 5.0, 0.0],
+        [9.0, 5.0, 0.0],
+        [0.0, 8.0, 0.0],
+        [9.0, 8.0, 0.0],
+    ] {
+        assert!(has_vertex(&out, p), "{p:?}");
+    }
+    let right = edge_through(&sheet, &order, [9.0, 4.0, 0.0]);
+    let top = edge_through(&sheet, &order, [4.5, 8.0, 0.0]);
+    let out = shrink_sheet(&sheet, &order, &[right, top], 2.0).unwrap();
+    assert_eq!(out.counts().unwrap(), [1, 4, 4]);
+    assert!(has_vertex(&out, [7.0, 6.0, 0.0]));
+    // the longest is 8 less the search's step (a millionth of the distance asked, 9e-6) and the
+    // narrowest face the kernel keeps (a few tolerances)
+    for d in [8.0, 9.0] {
+        match shrink_sheet(&sheet, &order, &[bottom], d) {
+            Err(Error::TooFar {
+                largest: Some(l),
+                why: ExtendRefusal::PastFarSide,
+            }) => assert!(l < 8.0 && 8.0 - l < 1e-4, "{d}: {l}"),
+            other => panic!("{d}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        shrink_sheet(&sheet, &order, &[bottom], -1.0).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        shrink_sheet(&sheet, &order, &[], 1.0).err(),
+        Some(Error::Argument)
+    );
 }
 
 #[test]

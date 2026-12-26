@@ -74,6 +74,12 @@
 //! meets the moved edge; the moved edge folds over itself, the distance past its radius of
 //! curvature across the surface; the surface cannot be continued where the moved edge runs).
 //!
+//! A negative distance pulls the edges back into their face instead ([`pulled_back`]): each
+//! edge moved into the face across its surface by the distance, the measure a positive extension
+//! grows by turned inward, the face trimmed along it and its neighbouring edges cut where they
+//! meet it (solidcore's `trim_extend::shrink`); one face, in natural, tangent or curvature mode
+//! alike, refused past the face's far side with the longest pull-back that builds.
+//!
 //! A fourth mode, law, builds the extension from the picked edges themselves, not from the
 //! surface's box, so a trimmed edge extends too: a ruled strip leaving the edge at a constant
 //! angle to the surface (0: tangent), by a distance, up to a plane, a face or sketch curves (the
@@ -184,11 +190,13 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
         return Err(KernelError::Invalid("an edge point is not finite".into()));
     }
     match opts.limit {
-        ExtendLimit::Distance(d) if !(d.is_finite() && d > 0.0) => {
-            return Err(KernelError::Invalid("the extension distance must be positive".into()));
+        ExtendLimit::Distance(d) if !d.is_finite() || d == 0.0 => {
+            return Err(KernelError::Invalid(
+                "the extension distance must be a number other than zero (a negative one pulls the edges back into their face)".into(),
+            ));
         }
-        ExtendLimit::Distance(d) if d > MAX_DISTANCE => {
-            return Err(KernelError::Invalid(format!("the extension distance must be at most {MAX_DISTANCE} mm")));
+        ExtendLimit::Distance(d) if d.abs() > MAX_DISTANCE => {
+            return Err(KernelError::Invalid(format!("the extension distance must be at most {MAX_DISTANCE} mm either way")));
         }
         ExtendLimit::Bounds if opts.mode != ExtendMode::Natural => {
             return Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into()));
@@ -214,6 +222,13 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
     }
     let record = crate::native::shared_brep_record(body)?;
     let at = &off_seams(&record, body.size(), at)?;
+    // A negative distance pulls the edges back into their face, whatever the continuation (the
+    // face only shrinks within its surface).
+    if let ExtendLimit::Distance(d) = opts.limit
+        && d < 0.0
+    {
+        return pulled_back(body, &record, at, -d, opts.mode).map(alone);
+    }
     if let ExtendLimit::EachOther = opts.limit {
         // The usual refusals: edges between two faces, edges of holes.
         let picked = picked_edges(&record, body.size(), at)?;
@@ -1706,6 +1721,115 @@ fn one_face(
     Ok((out.with_checked_history(history, &crate::record::counts(&[body])), notes))
 }
 
+/// The face of the one-face sheet `body` pulled back `distance` (positive) from the boundary
+/// edges the points `at` pick (an extension by `-distance`), one after another in the order
+/// picked: each edge moved into the face across its surface by `distance`, the measure a
+/// positive extension grows by (on a plane its in-plane offset, on a curved surface its geodesic
+/// offset), the face trimmed along it, its neighbouring edges cut where they meet it (solidcore's
+/// `trim_extend::shrink`, through SMLib's `shrink_sheet`). The face is the face it was, bounded
+/// differently. Refused: an Angle extension (it builds a strip off the edges, which has no inside to
+/// pull back into), the usual picks ([`picked_edges`]: an edge between two faces, an edge of a
+/// hole), a sheet of several faces and an edge that ends at an inner corner of the face (neither
+/// supported yet), and a distance that reaches the face's
+/// far side or folds a curved edge's offset, naming the longest pull-back that builds.
+fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result<Body> {
+    if mode == ExtendMode::Law {
+        return Err(KernelError::Invalid(
+            "an Angle extension builds a new strip off the edges: a negative distance pulls the edges back into their face in natural, tangent or curvature mode".into(),
+        ));
+    }
+    // The usual refusals: edges between two faces, edges of holes.
+    let picked = picked_edges(record, body.size(), at)?;
+    if body.face_count() != 1 {
+        return Err(KernelError::Invalid("not supported yet: pulling back an edge of a sheet of several faces (one face at a time)".into()));
+    }
+    // Each edge once, picked again on SMLib's sheet by its middle: on the edge itself, so no
+    // other edge is as near.
+    let mut edges: Vec<usize> = Vec::with_capacity(picked.len());
+    for (e, _) in &picked {
+        if !edges.contains(e) {
+            edges.push(*e);
+        }
+    }
+    let middles = edges.iter().map(|e| edge_middle(record, *e)).collect::<Result<Vec<_>>>()?;
+    let points: Vec<[f64; 3]> = middles.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let reach = body.size() * 0.05 + 1e-6;
+    let (sb, ob) = smlib_operand_ordered(body)?;
+    let sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
+    let one = match middles.as_slice() {
+        [p] => Some(*p),
+        _ => None,
+    };
+    let sheet = match sheet.shrink_sheet(&points, reach, distance) {
+        Ok(out) => out,
+        Err(e) => {
+            // Which of several edges is not supported: the first that is refused so alone. Work
+            // stopped while asking is a stop, not that refusal.
+            let at = match &e {
+                solidcraft_smlib::Error::Unported(_) if one.is_none() => {
+                    first_refused(&middles, |p| match sheet.shrink_sheet(&[[p.x, p.y, p.z]], reach, distance) {
+                        Err(solidcraft_smlib::Error::Unported(_)) => Ok(true),
+                        Err(e) if crate::smlib_stopped(&e) => Err(failed("extend", e)),
+                        _ => Ok(false),
+                    })?
+                }
+                _ => one,
+            };
+            return Err(pull_back_error(e, at, distance));
+        }
+    };
+    let (out, order) = body_from_smlib_ordered(&sheet)?;
+    let history = match (ob, order) {
+        (Some(ob), Some(or)) => sheet.history().map_err(|e| failed("history", e))?.history(&[ob], &or).ok().map(|mut h| {
+            // The face pulled back is the face it was, bounded differently.
+            for f in &mut h.faces {
+                if f.origins.contains(&FaceOrigin::Face { operand: 0, face: 0 }) {
+                    f.change = Change::Modified;
+                }
+            }
+            h
+        }),
+        _ => None,
+    };
+    Ok(out.with_checked_history(history, &crate::record::counts(&[body])))
+}
+
+/// SMLib's refusal `e` of the edge at `at` (the edges, with no one edge) pulled back `distance`,
+/// as this command says it: too far, with the longest pull-back that builds, as a negative
+/// distance ([`solidcraft_kernel_api::fit::built_fit_note`]), rounded toward zero to the note's
+/// micrometre ([`NOTE_STEP`]).
+fn pull_back_error(e: solidcraft_smlib::Error, at: Option<Vec3>, distance: f64) -> KernelError {
+    let edge = at.map_or_else(|| "the edges".to_string(), |at| format!("the edge at {at}"));
+    match e {
+        solidcraft_smlib::Error::ExtendTooFar { largest, why } => {
+            let because = match why {
+                ExtendRefusal::Folds => "its offset into the face folds over itself: the distance is past its radius of curvature on the surface",
+                ExtendRefusal::LeavesSurface => "its offset into the face leaves the surface",
+                _ => "it would reach the far side of the face (or cross its other edges)",
+            };
+            let note = largest
+                .filter(|l| l.is_finite())
+                .map(|l| (l / NOTE_STEP).floor() * NOTE_STEP)
+                .filter(|l| *l > 0.0)
+                .map(|l| format!("; {}", solidcraft_kernel_api::fit::built_fit_note("distance", -l)))
+                .unwrap_or_default();
+            KernelError::Invalid(format!("{edge} cannot be pulled back {distance} mm: {because}{note}"))
+        }
+        solidcraft_smlib::Error::Unported(why) => KernelError::Invalid(format!("not supported yet: pulling back {edge}: {why}")),
+        solidcraft_smlib::Error::NotExact => KernelError::Invalid(format!(
+            "{edge} cannot be pulled back {distance} mm: its offset into the face can't be built within the body's tolerance"
+        )),
+        solidcraft_smlib::Error::NoMatch { .. } => {
+            KernelError::Invalid(format!("no edge at {}", at.map_or_else(|| "a pick".to_string(), |p| p.to_string())))
+        }
+        solidcraft_smlib::Error::Argument => {
+            KernelError::Invalid(format!("{edge} cannot be pulled back: it is not an edge of its face's outer boundary"))
+        }
+        solidcraft_smlib::Error::Rejected { reason, .. } => KernelError::Invalid(format!("{edge} cannot be pulled back {distance} mm: {reason}")),
+        e => failed("extend", e),
+    }
+}
+
 /// solidcore-ops' note on the extension of the edge picked at `at`, as the adapter says it.
 fn said(n: solidcraft_smlib::trim::ExtendNote, at: Vec3) -> Option<ExtendNote> {
     match n {
@@ -1845,6 +1969,7 @@ fn reason(why: ExtendRefusal) -> &'static str {
         ExtendRefusal::LeavesSurface => "the moved edge's offset leaves the surface",
         ExtendRefusal::PastContinuation => "the grown trim runs past the surface's continuation",
         ExtendRefusal::CrossesOutline => "the grown trim crosses the face's own outline",
+        ExtendRefusal::PastFarSide => "it would reach the far side of the face",
         ExtendRefusal::PastPole => "it would run past a pole of its surface",
         ExtendRefusal::PastApex => "it would run past the apex of its cone",
         ExtendRefusal::OverATurn => "it would wrap round its surface past a full turn",
@@ -3194,6 +3319,16 @@ fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, cut: &Body,
     Ok(false)
 }
 
+/// The first of `points` that `refused` answers yes for; its error ends the search.
+fn first_refused(points: &[Vec3], refused: impl Fn(Vec3) -> Result<bool>) -> Result<Option<Vec3>> {
+    for p in points {
+        if refused(*p)? {
+            return Ok(Some(*p));
+        }
+    }
+    Ok(None)
+}
+
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
@@ -4412,6 +4547,17 @@ mod tests {
         let bb = measure(&out).unwrap().bbox;
         assert!((bb.min.x + 5.0 / run).abs() < 1e-6 && (bb.min.z + 0.375 * 5.0 / run).abs() < 1e-6, "flat: {bb:?}");
         assert!(rel(area(&out), area(&cut) + 50.0) < 1e-4, "{} vs {} + 50", area(&out), area(&cut)); // (measured on meshes)
+    }
+
+    /// Asking which of several edges is refused: the first that is; none where none is alone; and
+    /// work stopped while asking ends the search as a stop, not as the refusal.
+    #[test]
+    fn the_search_for_the_refused_edge_stops_when_the_work_does() {
+        let points = [1.0, 2.0, 3.0].map(|x| Vec3::new(x, 0.0, 0.0));
+        assert_eq!(first_refused(&points, |p| Ok(p.x > 1.5)).unwrap(), Some(points[1]));
+        assert_eq!(first_refused(&points, |_| Ok(false)).unwrap(), None);
+        let e = first_refused(&points, |p| if p.x < 1.5 { Ok(false) } else { Err(KernelError::Stopped("extend".into())) }).unwrap_err();
+        assert!(matches!(e, KernelError::Stopped(_)), "{e:?}");
     }
 
     /// The floor of #30988, 0…20 × 0…20 in z = 0.
@@ -6110,9 +6256,12 @@ mod tests {
     fn hostile_requests_are_refused() {
         let s = square();
         let at = [Vec3::new(10.0, 5.0, 0.0)];
-        for d in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e9] {
+        for d in [0.0, f64::NAN, f64::INFINITY, 1e9, -1e9, -10.0] {
             assert!(extend_surface(&s, &at, &natural(d)).is_err(), "{d}");
         }
+        // -1 is valid: the edge x = 10 pulled back to x = 9, 9 by 10
+        let pulled = extend_surface(&s, &at, &natural(-1.0)).unwrap();
+        assert!((area(&pulled) - 90.0).abs() < 1e-9, "{}", area(&pulled));
         assert!(extend_surface(&s, &[], &natural(1.0)).is_err());
         assert!(extend_surface(&s, &[Vec3::new(f64::NAN, 0.0, 0.0)], &natural(1.0)).is_err());
         assert!(extend_surface(&s, &vec![Vec3::ZERO; MAX_PICKS + 1], &natural(1.0)).is_err());

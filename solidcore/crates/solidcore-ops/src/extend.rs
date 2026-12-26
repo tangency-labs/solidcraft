@@ -72,6 +72,7 @@ use solidcore::topology::brep::trim_extend::curved::{
     extend_trim_on_surface, extend_trim_past_the_sides_told,
 };
 use solidcore::topology::brep::trim_extend::extend_trim;
+use solidcore::topology::brep::trim_extend::shrink::shrink_trim;
 use solidcore::topology::brep::trim_extend::turn::room_to_a_turn;
 /// The room a sheet's edges have round their cylinder ([`extend_room_to_a_turn`]).
 pub use solidcore::topology::brep::trim_extend::turn::TurnRoom;
@@ -518,6 +519,62 @@ fn extend_sheet_with_splits(
         }
     })
     .and_then(|r| r.map(|(b, note)| (Body::new(b), note)))
+}
+
+/// The one-face sheet `sheet` pulled back `distance` from each of its record edges `edges`, one
+/// after another in that order: each edge moved into the face across its surface by `distance`
+/// (on a plane its in-plane offset, on a curved surface its geodesic offset: the measure
+/// [`extend_sheet`] grows by, turned inward), the face trimmed along it, its neighbouring edges
+/// cut where they meet it, as the kernel's [`shrink_trim`] makes it. A new sheet, `sheet`
+/// unchanged; the face and each edge carry the attributes of those they are (a moved edge the
+/// picked edge's, a cut neighbour its own), the face facing the way it did.
+///
+/// # Errors
+/// - [`Error::Argument`]: a distance not finite and positive, no edges, an edge past the
+///   record's list; the kernel's refusal of an edge given twice or not on the face's outer loop
+///   as its calls are worded;
+/// - [`Error::Unsupported`] (with what): a sheet of no face or of several faces, and the
+///   kernel's refusals of the face ([`shrink_trim`]: an outer loop of two edges, a seam, an edge
+///   curve it cannot offset, a picked edge with a corner within it, one that ends at an inner
+///   corner of the face or runs on smoothly into an edge the moved one never meets);
+/// - [`Error::TooFar`], with the kernel's reason and the longest distance that builds where one
+///   does: a moved edge reaching the face's far side (it passes a neighbour's far end, the
+///   neighbours meet before it, or it crosses the face's other edges), or a curved edge's
+///   geodesic offset folding over itself or leaving the surface;
+/// - [`Error::NotExact`]: an offset or a geodesic not within a tenth of the body's tolerance;
+/// - the kernel's errors.
+pub fn shrink_sheet(sheet: &Body, order: &Order, edges: &[usize], distance: f64) -> Result<Body> {
+    if !(distance.is_finite() && distance > 0.0) || edges.is_empty() {
+        return Err(Error::Argument);
+    }
+    let mut picked = Vec::with_capacity(edges.len());
+    for e in edges {
+        picked.push(*order.edges.get(*e).ok_or(Error::Argument)?);
+    }
+    read_body("shrink_sheet", sheet, |k, b| {
+        let faces = brep_p1::faces(b, None)?;
+        let f = match faces.as_slice() {
+            [] => return Ok(Err(Error::Unsupported("a sheet with no faces"))),
+            [f] => *f,
+            _ => {
+                return Ok(Err(Error::Unsupported(
+                    "pulling back an edge of a sheet of several faces",
+                )))
+            }
+        };
+        let made = match shrink_trim(k, b, f, &picked, distance) {
+            Ok(made) => made,
+            Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
+            Err(e) => return Ok(Err(refused(e))),
+        };
+        let mut r = made.brep;
+        copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(made.face))?;
+        for (from, to) in made.edges {
+            copy_attributes(b, EntityRef::Edge(from), &mut r, EntityRef::Edge(to))?;
+        }
+        finish(k, r, Expect::FACES)
+    })
+    .and_then(|r| r.map(Body::new))
 }
 
 /// An extension with nothing to say about it.

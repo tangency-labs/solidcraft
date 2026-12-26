@@ -614,7 +614,9 @@ pub struct SurfaceExtendParams {
     #[serde(default, deserialize_with = "extend_edges", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extend_edges_schema")]
     pub edges: Option<FacePoints>,
-    /// How far the edges move.
+    /// How far the edges move: outward past them, or, negative, back into their face along its
+    /// surface (the face trimmed along each edge's offset across it, its neighbouring edges cut
+    /// there; not in Angle mode, `law`).
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     #[serde(default, deserialize_with = "extend_mode", skip_serializing_if = "Option::is_none")]

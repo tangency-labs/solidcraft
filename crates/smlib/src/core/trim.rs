@@ -211,6 +211,49 @@ fn nearest_edge(
     Ok(nearest_within(distances, tol).and_then(|i| candidates.get(i).copied()))
 }
 
+/// `smlib_shrink_sheet`: the one-face sheet `sheet` pulled back `distance` from each edge
+/// nearest one of `points` (within `tol`, each picked as [`extend_sheet_measured`] picks one: the
+/// nearest by the kernel's closest point, the first of equal ones in the face's loop order),
+/// one after another in the order of the points: solidcore-ops' [`solidcore_ops::extend::shrink_sheet`],
+/// each edge moved into the face across its surface by `distance`, the face trimmed along it.
+/// The edges are picked on `sheet` before any moves, so a later point names the edge it was on.
+/// A point near no edge is [`Error::NoMatch`] (its index); two points on one edge
+/// [`Error::Argument`]; a distance too far for the face [`Error::ExtendTooFar`] with the kernel's
+/// reason and the longest that builds; the rest as [`extend_error`] words them.
+pub(crate) fn shrink_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance: f64) -> Result<Body> {
+    const CALL: &str = "smlib_shrink_sheet";
+    if points.is_empty()
+        || !points.iter().flatten().all(|x| x.is_finite())
+        || !tol.is_finite()
+        || !(tol > 0.0)
+        || !distance.is_finite()
+        || !(distance > 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let order = sheet.own_order();
+    let candidates: Vec<usize> = if order.faces.len() == 1 {
+        ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.face_loops(&order, 0))?.concat()
+    } else {
+        (0..order.edges.len()).collect()
+    };
+    let mut edges = Vec::with_capacity(points.len());
+    for (i, point) in points.iter().enumerate() {
+        let mut distances = Vec::with_capacity(candidates.len());
+        for &e in &candidates {
+            let at = ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.edge_closest_point(&order, e, *point))?;
+            distances.push(at.map(|c| c.distance));
+        }
+        let picked = nearest_within(distances, tol).ok_or(Error::NoMatch { point: i })?;
+        let edge = *candidates.get(picked).ok_or(Error::NoMatch { point: i })?;
+        if edges.contains(&edge) {
+            return Err(Error::Argument);
+        }
+        edges.push(edge);
+    }
+    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::shrink_sheet(sheet, &order, &edges, distance))
+}
+
 /// How far each edge of `sheet` nearest one of `points` (within `tol`, each the nearest by the
 /// kernel's closest point, the first of equal ones in the body's order) moves across its face
 /// when they are extended `distance` together as `how` says, in the order of the points, so that
