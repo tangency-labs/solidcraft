@@ -121,6 +121,7 @@ use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 use crate::body::{
     finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
 };
+use crate::boolean::touching;
 use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
@@ -4054,14 +4055,116 @@ pub fn blend_with_turns(
     )
 }
 
-/// [`blend`] and [`blend_ordered`]: the edges and setback vertices picked natively or through
+/// [`blend`] and [`blend_ordered`]. Where solids of `body` touch at faces, the edges of each are
+/// blended on that solid on its own ([`touching::where_picked`], tangency-labs/solidcraft#41633):
+/// the blend of the body as it is could turn the solid into a hollow of the others. With corners
+/// left open the body is blended as it is.
+#[allow(clippy::too_many_arguments)]
+fn blend_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+) -> Result<Blended> {
+    let each_has_its_own = (sizes.len() == 1 || sizes.len() == edges.len())
+        && (edge_turns.is_empty() || edge_turns.len() == edges.len());
+    if corners == Corners::Filled && each_has_its_own {
+        let vertices: Vec<usize> = setbacks.iter().map(|s| s.vertex).collect();
+        let done = touching::where_picked(
+            body,
+            order,
+            edges,
+            &vertices,
+            options.contract,
+            |body, picks| {
+                let sizes: Vec<f64> = match sizes {
+                    [_] => sizes.to_vec(),
+                    _ => picks
+                        .places
+                        .iter()
+                        .filter_map(|&i| sizes.get(i).copied())
+                        .collect(),
+                };
+                let turns: Vec<EdgeTurn> = picks
+                    .places
+                    .iter()
+                    .filter_map(|&i| edge_turns.get(i).copied())
+                    .collect();
+                let back: Vec<SetBack> = (picks.vertices.iter().zip(&picks.corners))
+                    .filter_map(|(&vertex, &i)| {
+                        Some(SetBack {
+                            vertex,
+                            ..*setbacks.get(i)?
+                        })
+                    })
+                    .collect();
+                // the check the caller has passed was of the body as it is
+                let options = BlendOptions {
+                    input_checked: false,
+                    ..options
+                };
+                let made = blend_as_one(
+                    body,
+                    None,
+                    kind,
+                    &picks.edges,
+                    &sizes,
+                    &turns,
+                    &back,
+                    corners,
+                    options,
+                )
+                .map_err(|e| match e {
+                    Error::CornerRefused { corner } => Error::CornerRefused {
+                        corner: picks.corners.get(corner).copied().unwrap_or(corner),
+                    },
+                    e => e,
+                })?;
+                if picks.alone {
+                    taken_whole::mark_made(body, &made.made)?;
+                }
+                Ok(made)
+            },
+        )?;
+        if let Some(done) = done {
+            let mut blended = Blended {
+                dropped: vec![false; edges.len()],
+                ..Blended::default()
+            };
+            for (picks, made) in done {
+                for (&place, dropped) in picks.places.iter().zip(made.dropped) {
+                    if let Some(of) = blended.dropped.get_mut(place) {
+                        *of = dropped;
+                    }
+                }
+                if !picks.alone {
+                    blended.made = made.made;
+                }
+            }
+            if blended.made.is_empty() {
+                blended.made = taken_whole::made_by_marks(body)?;
+            }
+            return Ok(blended);
+        }
+    }
+    blend_as_one(
+        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+    )
+}
+
+/// [`blend_impl`] of the body as it is: the edges and setback vertices picked natively or through
 /// `order`, blended with every pass turning and chamfers closing as `options` says (or per-edge
 /// `edge_turns` when non-empty). A blend of one size refused as too large names the kernel's
 /// estimate of the largest that fits only where the blend builds at it, built once with the
 /// same `options` (its contract: the rigor the blend asked is built at); else it names none
 /// (size 0). [`with_estimated_sizes`] skips that build.
 #[allow(clippy::too_many_arguments)]
-fn blend_impl(
+fn blend_as_one(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
@@ -13111,6 +13214,23 @@ pub fn fillet_two_distances(
     if edges.is_empty() || !distances.into_iter().all(size_ok) {
         return Err(Error::Argument);
     }
+    let contract = Contract::Closed;
+    let done = touching::where_picked(body, None, edges, &[], contract, |body, picks| {
+        two_distances_as_one(body, &picks.edges, distances, flip)
+    })?;
+    match done {
+        Some(_) => Ok(()),
+        None => two_distances_as_one(body, edges, distances, flip),
+    }
+}
+
+/// [`fillet_two_distances`] of the body as it is.
+fn two_distances_as_one(
+    body: &Body,
+    edges: &[usize],
+    distances: [f64; 2],
+    flip: bool,
+) -> Result<()> {
     let [a, b] = distances;
     let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
     let contract = Contract::Closed;
@@ -13201,6 +13321,50 @@ enum Along<'a> {
 /// [`sides_turned_over_in_turns`]; refused, built once more as [`or_with_swept_walls`] does.
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    in_turn: InTurn,
+) -> Result<()> {
+    // each on the solid it is on, as in [`blend_impl`]; faces by index are the whole body's
+    if in_turn == InTurn::No && !matches!(along, Along::Faces(_)) {
+        let done = touching::where_picked(body, order, edges, &[], contract, |body, picks| {
+            let each: Vec<[f64; 3]>;
+            let along = match along {
+                Along::FacingEach(all) => {
+                    let of = picks.places.iter().filter_map(|&i| all.get(i).copied());
+                    each = of.collect();
+                    Along::FacingEach(&each)
+                }
+                along => along,
+            };
+            chamfer_sides_as_one(
+                body,
+                None,
+                &picks.edges,
+                along,
+                distance,
+                second,
+                contract,
+                in_turn,
+            )
+        })?;
+        if done.is_some() {
+            return Ok(());
+        }
+    }
+    chamfer_sides_as_one(
+        body, order, edges, along, distance, second, contract, in_turn,
+    )
+}
+
+/// [`chamfer_sides_impl`] of the body as it is.
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sides_as_one(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
@@ -14036,6 +14200,25 @@ fn variable_chain(
     (degree, knots, radii): (usize, &[f64], &[f64]),
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
 ) -> Result<()> {
+    // on the solid it is on, as in [`blend_impl`]
+    let law = (degree, knots, radii);
+    let done = touching::where_picked(body, None, edges, &[], Contract::Closed, |body, picks| {
+        variable_chain_as_one(body, &picks.edges, start, law, with)
+    })?;
+    match done {
+        Some(_) => Ok(()),
+        None => variable_chain_as_one(body, edges, start, law, with),
+    }
+}
+
+/// [`variable_chain`] of the body as it is.
+fn variable_chain_as_one(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
+) -> Result<()> {
     let once = || variable_chain_once(body, edges, start, (degree, knots, radii), with);
     let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
     or_with_wider_crossings(
@@ -14260,6 +14443,44 @@ enum VariableStart {
 
 #[allow(clippy::too_many_arguments)] // the plain call's, the contract and the section
 fn fillet_variable_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edge: usize,
+    start: VariableStart,
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    contract: Contract,
+    section: RoundSection,
+) -> Result<()> {
+    // on the solid it is on, as in [`blend_impl`]
+    let vertex = match start {
+        VariableStart::Vertex(v) => vec![v],
+        VariableStart::Point(_) => Vec::new(),
+    };
+    let done = touching::where_picked(body, order, &[edge], &vertex, contract, |body, picks| {
+        let &[edge] = picks.edges.as_slice() else {
+            return Err(Error::Argument);
+        };
+        let start = picks
+            .vertices
+            .first()
+            .map_or(start, |&v| VariableStart::Vertex(v));
+        variable_as_one(
+            body, None, edge, start, degree, knots, radii, contract, section,
+        )
+    })?;
+    match done {
+        Some(_) => Ok(()),
+        None => variable_as_one(
+            body, order, edge, start, degree, knots, radii, contract, section,
+        ),
+    }
+}
+
+/// [`fillet_variable_impl`] of the body as it is.
+#[allow(clippy::too_many_arguments)] // [`fillet_variable_impl`]'s
+fn variable_as_one(
     body: &Body,
     order: Option<&crate::Order>,
     edge: usize,

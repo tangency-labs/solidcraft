@@ -309,7 +309,7 @@ fn takes_more_than_each(whole: f64, made: f64, alone: &[f64]) -> bool {
 }
 
 /// Marks the faces of `body` a blend `made` (by index in its face list), for [`finished`].
-fn mark_made(body: &Body, made: &[usize]) -> Result<()> {
+pub(super) fn mark_made(body: &Body, made: &[usize]) -> Result<()> {
     with_body("taken_whole_at_limit", body, |_, b| {
         let faces = b.face_list().to_vec();
         for f in made.iter().filter_map(|&m| faces.get(m)) {
@@ -339,24 +339,36 @@ fn finished(body: &Body, expect: Expect, contract: Contract) -> Result<Option<Ve
         if let Err(e) = finished {
             return Ok(Err(e));
         }
-        let mut made = Vec::new();
-        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
-            let marks: Vec<AttributeHandle> = b
-                .entity_attributes(EntityRef::Face(f))
-                .iter()
-                .filter(|(_, a)| a.attribute_id() == TAKEN_WHOLE_MADE_ID)
-                .map(|&(h, _)| h)
-                .collect();
-            if !marks.is_empty() {
-                made.push(i);
-            }
-            for h in marks {
-                b.remove_attribute(EntityRef::Face(f), h)?;
-            }
-        }
+        let made = marks_taken(b)?;
         if made.is_empty() {
             return Ok(Ok(None));
         }
         Ok(Ok(Some(made)))
     })?
+}
+
+/// The faces of `body` marked by [`mark_made`], by index in its face list, their marks taken off.
+pub(super) fn made_by_marks(body: &Body) -> Result<Vec<usize>> {
+    with_body("taken_whole_at_limit", body, |_, b| {
+        Ok(Ok::<_, Error>(marks_taken(b)?))
+    })?
+}
+
+fn marks_taken(b: &mut solidcore::topology::Brep) -> solidcore::Result<Vec<usize>> {
+    let mut made = Vec::new();
+    for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+        let marks: Vec<AttributeHandle> = b
+            .entity_attributes(EntityRef::Face(f))
+            .iter()
+            .filter(|(_, a)| a.attribute_id() == TAKEN_WHOLE_MADE_ID)
+            .map(|&(h, _)| h)
+            .collect();
+        if !marks.is_empty() {
+            made.push(i);
+        }
+        for h in marks {
+            b.remove_attribute(EntityRef::Face(f), h)?;
+        }
+    }
+    Ok(made)
 }

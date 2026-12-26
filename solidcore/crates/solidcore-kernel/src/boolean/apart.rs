@@ -40,7 +40,9 @@ use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
+use crate::math::Point2;
 use crate::query::face::p1::{probe, proved_face_box};
+use crate::query::pull_side::normal_at;
 use crate::topology::shell::ShellType;
 use crate::topology::{vertex, Brep, FaceId};
 
@@ -318,6 +320,76 @@ pub fn group_boxes(
         }
     }
     Ok((boxes, false))
+}
+
+/// Whether the solid `b` lies on itself somewhere: two of its faces hold the same point and face each
+/// other there, as the faces of two solids side by side do. A STEP file's solids with common edges
+/// can be read as one whose skin runs from the one to the other. The faces that may touch as by
+/// [`group_boxes`] are asked at a few points inside each.
+///
+/// # Errors
+/// A cancellation; those of comparing two faces and of the copy the faces are asked on.
+pub fn touches_itself(k: &Kernel, b: &Brep) -> Result<bool> {
+    let margin = brep_xsect_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut scratch = None;
+    let mut boxed: Vec<(FaceId, Extent3d)> = Vec::new();
+    for &f in b.face_list() {
+        k.check_cancelled(OP)?;
+        if let Some(at) = proved_face_box(k, b, f, &mut scratch)? {
+            boxed.push((f, at));
+        }
+    }
+    // by least x: only boxes whose x ranges meet are compared
+    boxed.sort_by(|p, q| p.1.min().x.total_cmp(&q.1.min().x));
+    let mut asked = None;
+    for (n, (f, at)) in boxed.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        for (g, beside) in boxed.iter().skip(n + 1) {
+            if beside.min().x > at.max().x + margin {
+                break;
+            }
+            if !more_than_a_line(at, beside, margin) || !faces_touch(k, b, *f, *g)? {
+                continue;
+            }
+            let copy = match &mut asked {
+                Some(copy) => copy,
+                none => none.insert(b.clone_for_trial()?),
+            };
+            if faces_meet_inside(k, copy, *f, *g)? || faces_meet_inside(k, copy, *g, *f)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one of a few points inside `f` lies on `g`, which faces the other way there.
+fn faces_meet_inside(k: &Kernel, b: &mut Brep, f: FaceId, g: FaceId) -> Result<bool> {
+    // parts of the face's domain off its middle and its quarters, where edges like to be
+    const INSIDE: [f64; 4] = [0.13, 0.37, 0.61, 0.87];
+    let domain = b.face(f)?.uv_domain;
+    let (least, most) = (domain.min(), domain.max());
+    for along in INSIDE {
+        for across in INSIDE {
+            let uv = Point2::new(
+                least.x + (most.x - least.x) * along,
+                least.y + (most.y - least.y) * across,
+            );
+            let Some(surface) = b.face(f)?.surface.as_ref() else {
+                return Ok(false);
+            };
+            let Some(p) = probe(surface.evaluate_point(k, uv))? else {
+                continue;
+            };
+            let Some(ours) = normal_at(k, b, f, p)? else {
+                continue;
+            };
+            if normal_at(k, b, g, p)?.is_some_and(|theirs| ours.dot(theirs) < -0.5) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether two groups may touch by their boxes of [`group_boxes`]: one without a box may.

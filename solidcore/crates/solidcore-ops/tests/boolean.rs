@@ -22710,3 +22710,157 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         cut.to_record().unwrap();
     }
 }
+
+/// Three stacked boxes in one body, `heights` high from the bottom one, `x` by `y`, times `scale`; the
+/// top one is the first of the solids and the bottom one the last.
+fn stacked([x, y]: [f64; 2], heights: [f64; 3], scale: f64) -> [Body; 3] {
+    [2, 1, 0].map(|i: usize| {
+        let z: f64 = heights[..i].iter().sum();
+        let size = [x, y, heights[i]].map(|x| x * scale);
+        make_box([0.0, 0.0, z * scale], size).unwrap()
+    })
+}
+
+fn cube(x: f64) -> f64 {
+    x * x * x
+}
+
+/// The places in `body`'s edge list of the edges at `at`.
+fn edges_at(body: &Body, at: &[[f64; 3]]) -> Vec<usize> {
+    let found = solidcore_ops::pick::edges(body, at, 1e-6).unwrap();
+    found.unwrap()
+}
+
+/// tangency-labs/solidcraft#41633: a round on an upright edge of the box in the middle of three takes
+/// `(1 - pi / 4) r^2 h` off it. The box had turned into a hollow of the other two: 50,383 mm3 were
+/// left of 130,857.
+#[test]
+fn a_round_on_one_of_stacked_boxes_leaves_all_three() {
+    all_fixes();
+    let (size, heights, r) = ([27.264, 46.64], [47.788, 31.648, 23.472], 1.3632);
+    let full = size[0] * size[1] * heights.iter().sum::<f64>();
+    let off = |h: f64| (1.0 - PI / 4.0) * r * r * h;
+    let [x, y] = size;
+    let middle = [x, y, 63.612];
+    let bottom = [0.0, y, 20.0];
+    for scale in [1.0, 4.0, 0.25] {
+        for (at, want) in [
+            (vec![middle], full - off(heights[1])),
+            (
+                vec![middle, bottom],
+                full - off(heights[1]) - off(heights[0]),
+            ),
+        ] {
+            let body = side_by_side(&stacked(size, heights, scale));
+            let at: Vec<[f64; 3]> = at.iter().map(|p| p.map(|x| x * scale)).collect();
+            let edges = edges_at(&body, &at);
+            let round = Blend::Round;
+            let corners = Corners::Filled;
+            let done = blend(&body, round, &edges, &[r * scale], &[], corners).unwrap();
+            let case = format!("{} rounds, scale {scale}", at.len());
+            assert_eq!(done.made.len(), at.len(), "{case}");
+            assert_eq!(done.dropped, vec![false; at.len()], "{case}");
+            holds_solids(Ok(Some(body)), 3, want * cube(scale), &case);
+        }
+    }
+}
+
+/// A blend of the edge at this place in a body's list.
+type OnEdge = Box<dyn Fn(&Body, usize) -> Result<(), Error>>;
+
+/// The other blends of an upright edge of the box in the middle (tangency-labs/solidcraft#41633) take off
+/// it what they take off the box alone: chamfers `a b h / 2`, a round with a radius that grows along
+/// the edge and one between two distances as measured there.
+#[test]
+fn every_blend_on_one_of_stacked_boxes_is_that_of_the_box_alone() {
+    use solidcore_ops::blend::fillet_two_distances;
+    use solidcore_ops::{chamfer_sides_facing, fillet_variable_from, ChamferSecond};
+    all_fixes();
+    let (size, heights) = ([27.264, 46.64], [47.788, 31.648, 23.472]);
+    let at = [27.264, 46.64, 63.612];
+    let low = [27.264, 46.64, 47.788];
+    let full = |h: f64| size[0] * size[1] * h;
+    let ops: [(&str, Option<f64>, OnEdge); 4] = [
+        (
+            "chamfer",
+            Some(1.4 * 1.4 / 2.0 * heights[1]),
+            Box::new(|b, e| {
+                let (kind, corners) = (Blend::Chamfer, Corners::Filled);
+                blend(b, kind, &[e], &[1.4], &[], corners).map(|_| ())
+            }),
+        ),
+        (
+            "chamfer of two distances",
+            Some(1.4 * 2.6 / 2.0 * heights[1]),
+            Box::new(|b, e| {
+                let second = ChamferSecond::Distance(2.6);
+                chamfer_sides_facing(b, &[e], 1.4, second, [1.0, 0.0, 0.0])
+            }),
+        ),
+        (
+            "round of two distances",
+            None,
+            Box::new(|b, e| fillet_two_distances(b, &[e], [1.4, 2.6], false)),
+        ),
+        (
+            "round that grows",
+            None,
+            Box::new(move |b, e| {
+                fillet_variable_from(b, e, low, 1, &[0.0, 0.0, 1.0, 1.0], &[1.2, 2.4])
+            }),
+        ),
+    ];
+    for (what, off, op) in ops {
+        let [_, alone, _] = stacked(size, heights, 1.0);
+        let edge = edges_at(&alone, &[at])[0];
+        op(&alone, edge).unwrap_or_else(|e| panic!("{what}, alone: {e:?}"));
+        let left = alone.volume(1e-9).unwrap();
+        if let Some(off) = off {
+            assert!(
+                (full(heights[1]) - off - left).abs() < 1e-6 * left,
+                "{what}: {left}"
+            );
+        }
+        let body = side_by_side(&stacked(size, heights, 1.0));
+        let edge = edges_at(&body, &[at])[0];
+        op(&body, edge).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let want = left + full(heights[0]) + full(heights[2]);
+        holds_solids(Ok(Some(body)), 3, want, what);
+    }
+}
+
+/// A round on the rim of the outer of two tubes in one another (tangency-labs/solidcraft#41633): with the
+/// rim's radius `b` it takes `2 pi ((b - r) (1 - pi / 4) r^2 + r^3 / 6)` off (Pappus). The
+/// round was refused as larger than the faces beside it allow.
+#[test]
+fn a_round_on_the_outer_of_two_tubes_builds() {
+    all_fixes();
+    let (h, r) = (30.0, 0.6);
+    let radii: [f64; 3] = [6.0, 10.0, 15.0];
+    for scale in [1.0, 6.0, 0.2] {
+        let tube = |i: usize| {
+            let rod = |r: f64, z: f64, h: f64| {
+                solidcore_ops::make_cylinder([0.0, 0.0, z * scale], r * scale, h * scale).unwrap()
+            };
+            let bore = rod(radii[i], -1.0, h + 2.0);
+            boolean(rod(radii[i + 1], 0.0, h), bore, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        for order in [[0, 1], [1, 0]] {
+            let body = side_by_side(&order.map(tube));
+            let edges = edges_at(&body, &[[0.0, 15.0 * scale, h * scale]]);
+            let round = Blend::Round;
+            let corners = Corners::Filled;
+            blend(&body, round, &edges, &[r * scale], &[], corners).unwrap();
+            let off = 2.0 * PI * ((15.0 - r) * (1.0 - PI / 4.0) * r * r + cube(r) / 6.0);
+            let want = PI * (15.0 * 15.0 - 36.0) * h - off;
+            holds_solids(
+                Ok(Some(body)),
+                2,
+                want * cube(scale),
+                &format!("{order:?}, scale {scale}"),
+            );
+        }
+    }
+}

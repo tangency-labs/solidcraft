@@ -54,7 +54,7 @@ use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
-mod touching;
+pub(crate) mod touching;
 
 pub use touching::kept_so_far;
 
