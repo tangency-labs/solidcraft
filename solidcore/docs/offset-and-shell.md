@@ -607,6 +607,13 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
+  Where the curve stays within the tolerance of a neighbour's offset over a stretch, comes up to
+  it and turns back (`touch_between`), and the edge's two faces carry the old vertex to that
+  touch (`carried_onto`), the curve ends there. The two places where such a dip crosses the
+  offset are no corner, nor is the place where the extension of another neighbour stops, one on
+  the plane of one of the edge's faces (`a_post_barely_proud_of_a_blocks_side_shells`,
+  `solidcore-ops/src/offset/tests.rs`). Under a sloping top the faces carry the vertex past the
+  touch, by the distance times the sine of the slope, and the end is found as anywhere else.
   Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
   offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.
   Both faces then take the one curve lifted on the first face's offset: a face keeps its own

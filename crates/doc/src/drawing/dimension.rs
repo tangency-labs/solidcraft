@@ -1308,6 +1308,21 @@ impl Document {
         round
     }
 
+    /// The edges between the face `pick` names and another face of its body, by their index among
+    /// the body's edges: the lines a view may draw where it draws the face's outline instead, such
+    /// as where a fillet runs into the face beside it. A seam, with this face on both sides, is none.
+    pub fn face_border_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Vec<usize> {
+        let mut picker = Picker::new(self, model, path);
+        let Ok((body, face)) = picker.face(pick) else { return Vec::new() };
+        let Some(state) = picker.state.bodies.get(body) else { return Vec::new() };
+        let beside: BTreeSet<usize> = solidcraft_kernel::face_neighbours(&state.body, face)
+            .into_iter()
+            .flat_map(|other| solidcraft_kernel::face_edge_indices(&state.body, other))
+            .collect();
+        let edges = solidcraft_kernel::face_edge_indices(&state.body, face);
+        edges.into_iter().filter(|edge| beside.contains(edge)).collect()
+    }
+
     /// Each edge of face `face` (its index among body `body`'s faces, placed through `path`) that lies
     /// on a torus: the edge's index among the body's edges and points along it in the design's frame,
     /// for display. None for a face of another surface, or one that can't be read.

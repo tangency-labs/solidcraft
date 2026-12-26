@@ -2788,9 +2788,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         Kind::Section { .. } => {
-            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
-                render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
-            }
             enter |= section::rows(app, d, host);
             let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
@@ -3654,6 +3651,58 @@ mod tests {
         cancel(&mut h.app);
         assert_eq!(serde_json::to_value(h.app.session.doc.feature(id).unwrap()).unwrap(), before);
         assert_eq!(h.app.session.doc.marker, None);
+    }
+
+    #[test]
+    fn feature_body_selection_action_dialogs() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A","operation":"new"})).unwrap();
+        let pat = h.app.run("solid.pattern.rectangular", json!({"bodies":["A"],"dir1":[1,0,0],"count1":3,"spacing1":20})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let pat_bodies: Vec<String> = h.app.session.model.state().feature_body_names(pat).into_iter().map(str::to_string).collect();
+        assert_eq!(pat_bodies.len(), 2);
+
+        for (cmd_id, expected_cmd, check_key) in [
+            ("component.from_bodies", "component.from_bodies", "bodies"),
+            ("component.create", "component.create", ""),
+            ("plastic.assign_rule", "plastic.assign_rule", "bodies"),
+            ("file.save_mesh", "file.save_mesh", "bodies"),
+        ] {
+            h.app.session.selection.clear();
+            h.app.start(cmd_id);
+            let mut dialog = h.app.dialog.take().unwrap();
+            assert_eq!(dialog.inputs[0].accept, crate::selection::BODY_OR_FEATURE, "{cmd_id}");
+            dialog.inputs[0].items = vec![Sel::Feature { id: pat }];
+            let cmds = apply_commands(&h.app, &dialog).unwrap();
+            assert_eq!(cmds[0].0, expected_cmd, "{cmd_id}");
+            if !check_key.is_empty() {
+                assert_eq!(cmds[0].1[check_key], json!(pat_bodies), "{cmd_id}");
+            } else {
+                // component.create appends a move command covering all resolved bodies.
+                assert_eq!(cmds.len(), 2, "{cmd_id}");
+                assert_eq!(cmds[1].1["bodies"], json!(pat_bodies), "{cmd_id}");
+            }
+        }
+
+        // Material dialog resolves upstream feature picks to live body names.
+        h.app.session.selection.clear();
+        h.app.start("material.assign");
+        let mut mat = h.app.dialog.take().unwrap();
+        assert_eq!(mat.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
+        mat.inputs[0].items = vec![Sel::Feature { id: pat }];
+        if let Kind::Material { index, .. } = &mut mat.kind {
+            *index = 0;
+        }
+        let cmds = apply_commands(&h.app, &mat).unwrap();
+        assert_eq!(cmds[0].0, "material.assign");
+        assert_eq!(cmds[0].1["bodies"], json!(pat_bodies));
+
+        // Interference dialog accepts BODY_OR_FEATURE.
+        h.app.session.selection.clear();
+        h.app.start("inspect.interference");
+        let intf = h.app.dialog.take().unwrap();
+        assert_eq!(intf.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
     }
 
     #[test]
