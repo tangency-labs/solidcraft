@@ -101,6 +101,10 @@ pub(super) fn mate_wide_seams(
         // (#34749 review)
         let margin = REACH * tolerance;
         kernel.check_cancelled("offset::offset_executive::wide_seams")?;
+        // (told before the copies of the body and of the stores: #39522 review)
+        if matches!(seam_to_mate(b, e, margin, &extended), Ok(None)) {
+            continue;
+        }
         // the rollback restores the B-rep only: the notification stores are kept beside it and
         // put back with it, and the attempt's observer calls wait for its outcome, so a seam
         // left as it was leaves no record of the edit and reaches no observer (#34749 review)
@@ -199,17 +203,9 @@ fn mate_seam(
     exact_offset: bool,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Option<[(FaceId, f64); 2]>> {
-    let Some(((f0, f1), (s0, s1))) = seam_faces(b, e)? else {
+    let Some(((f0, f1), (s0, s1))) = seam_to_mate(b, e, margin, extended)? else {
         return Ok(None);
     };
-    // (#34749 review) no extension keeps the definition a net carries (the net would stand in for
-    // it on the whole face), so a seam whose face would have to extend one, itself or as an
-    // offset's base, is left as it is
-    for (f, s) in [(f0, &s0), (f1, &s1)] {
-        if !extended.get(&f).is_some_and(|&reach| reach >= margin) && is_defined(s) {
-            return Ok(None);
-        }
-    }
     // each face's extended surface, with how far it reaches past the face
     let extend = |f: FaceId, s: Surface| -> Result<(Surface, f64)> {
         if let Some(&reach) = extended.get(&f).filter(|&&reach| reach >= margin) {
@@ -471,6 +467,26 @@ fn take_extension(
     // the larger one is found when next asked
     b.face_mut(f)?.rectangular_trim = crate::topology::face::p2::UNSURE;
     Ok(())
+}
+
+/// The two faces of the seam `e` where [`mate_seam`] may bring them together, `None` where it would
+/// leave them. No extension keeps the definition a net carries (the net would stand in for it on the
+/// whole face), so a seam whose face would have to extend one by `margin`, itself or as an offset's
+/// base, is left as it is (#34749 review).
+fn seam_to_mate(
+    b: &Brep,
+    e: EdgeId,
+    margin: f64,
+    extended: &BTreeMap<FaceId, f64>,
+) -> Result<Option<SeamFaces>> {
+    let Some(seam) = seam_faces(b, e)? else {
+        return Ok(None);
+    };
+    let ((f0, f1), (s0, s1)) = &seam;
+    let kept = [(f0, s0), (f1, s1)]
+        .into_iter()
+        .all(|(f, s)| extended.get(f).is_some_and(|&reach| reach >= margin) || !is_defined(s));
+    Ok(kept.then_some(seam))
 }
 
 /// A seam's two faces and their surfaces.

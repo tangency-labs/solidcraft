@@ -752,7 +752,7 @@ enum PiecesFor {
     /// A depth query: it keeps the patches and polls the kernel's work limit.
     Depth,
     /// The proof of a wall ([`clearance`]): the weights' error apart
-    /// ([`BezierPatches::weights_apart`]).
+    /// ([`BezierPatches::weights_apart`]). It polls the kernel's work limit.
     Wall,
 }
 
@@ -762,7 +762,8 @@ impl PiecesFor {
         match self {
             Self::Gap => Some(SOLID_GAP),
             Self::Depth => Some("query::contact::penetration"),
-            Self::Meeting | Self::Wall => None,
+            Self::Wall => Some(clearance::OP),
+            Self::Meeting => None,
         }
     }
 }
