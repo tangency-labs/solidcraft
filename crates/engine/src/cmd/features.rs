@@ -6543,7 +6543,7 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
     if bodies.is_empty() {
         return Ok((source_features(s, p, cmd)?, empty()));
     }
-    let resolved = placed_bodies(s, bodies, cmd)?;
+    let resolved = placed_bodies(s, bodies, cmd, KeepPlacement::Elsewhere)?;
     let st = s.model.state();
     let mut missing = resolved.bodies.iter().filter(|b| st.body(b).is_none()).peekable();
     if missing.peek().is_some() {
@@ -6910,11 +6910,16 @@ impl Session {
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
         // The preview of an edit takes a listed body that is left out for now as the edit itself
-        // does (#37850).
+        // does (#37850), and keeps saved placements as the edit does: a copy to skip is named with
+        // the placement it stands at.
         if editing.is_some() && self.redefining.is_none() {
+            let placed = matches!(
+                editing.and_then(|id| self.doc.feature(id)).map(|feature| &feature.kind),
+                Some(FeatureKind::Pattern { placements, .. }) if !placements.is_empty()
+            );
             let mut trial = self.scratch();
             trial.redefining = editing;
-            if !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
+            if placed || !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
                 return trial.pattern_marker_info_for_edit(command, p, editing);
             }
         }
@@ -7339,7 +7344,8 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let plane = mirror_plane(s, p, cmd)?;
     let combine = bool_(p, "combine").unwrap_or(false);
     let ResolvedBodies { bodies, placements, warning } = if explicit_placements.is_empty() {
-        placed_bodies(s, bodies, cmd)?
+        // A joined copy changes its own body, which every placement shows already.
+        placed_bodies(s, bodies, cmd, if combine { KeepPlacement::Always } else { KeepPlacement::Elsewhere })?
     } else {
         resolve_explicit_placements(s, bodies, explicit_placements, cmd)?
     };
@@ -7460,7 +7466,7 @@ impl Session {
         }
         let explicit_placements = body_placements(p, cmd)?;
         let resolved = if explicit_placements.is_empty() {
-            placed_bodies(self, sources, cmd)?
+            placed_bodies(self, sources, cmd, KeepPlacement::Always)?
         } else {
             resolve_explicit_placements(self, sources, explicit_placements, cmd)?
         };
@@ -7728,14 +7734,47 @@ fn resolve_explicit_placements(s: &Session, names: Vec<String>, placements: Vec<
     Ok(ResolvedBodies { bodies: resolved_bodies, placements: resolved_paths, warning: None })
 }
 
+/// When [`placed_bodies`] keeps the placement a body was picked at, once parts are placed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeepPlacement {
+    /// Always.
+    Always,
+    /// Not for the active component's own bodies picked at its active placement: the copies are
+    /// that component's bodies too, and every placement of it shows them.
+    Elsewhere,
+}
+
+/// Whether every body `picked` (its own name, component and placement) is geometry of the active
+/// component picked at the active placement. The feature is authored in that very frame, so the
+/// copies need no placement to be made where they are shown, and stay bodies of the component.
+/// With a placement they left it as soon as it was placed a second time, and only the first
+/// placement showed them. A body in a frame of its own, moved into the component by an offset,
+/// does need its placement.
+fn picked_in_active_component(s: &Session, picked: &[(String, u64, Vec<u64>, bool)]) -> bool {
+    let active = s.active_component;
+    if active == 0 {
+        return false;
+    }
+    let at = s.active_path();
+    let state = s.model.state();
+    picked.iter().all(|(own, component, path, _)| {
+        *component == active
+            && *path == at
+            && state
+                .bodies
+                .iter()
+                .any(|b| b.name == *own && b.component == active && s.doc.model_body_component(b) == active && s.doc.model_body_offset(b).is_none())
+    })
+}
+
 /// Bodies picked where the viewport shows them: each world name ("Body1", "Body1 (Occ:2)"
 /// for a further instance, or explicitly qualified "Body1 (Occ:1)") becomes its component's body
 /// name, with the occurrence path of the placement it was picked at (where the copy goes). Names
 /// stay as they are, and no placement is kept, while every body is in the active component and
-/// every component in place, or when one of them is not a body. Duplicate picks of the same
-/// body at the same placement are refused, and bare names that resolve to the first of several
-/// placements emit a warning naming all placements.
-fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedBodies> {
+/// every component in place, when one of them is not a body, or when `keep` needs none. Duplicate
+/// picks of the same body at the same placement are refused, and bare names that resolve to the
+/// first of several placements emit a warning naming all placements.
+fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str, keep: KeepPlacement) -> Result<ResolvedBodies> {
     if names.is_empty() {
         return Ok(ResolvedBodies { bodies: names, placements: Vec::new(), warning: None });
     }
@@ -7822,6 +7861,17 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
         return Ok(ResolvedBodies { bodies, placements: Vec::new(), warning });
     }
     shown_as_placed(s, picked.iter().map(|(own, _, path, _)| (own.clone(), path.as_slice())), cmd)?;
+    // An edit of a feature that saved placements keeps them: what follows it was made with its
+    // copies where those put them.
+    let saved_placements = matches!(
+        s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind),
+        Some(FeatureKind::Pattern { placements, .. } | FeatureKind::Mirror { placements, .. }) if !placements.is_empty()
+    );
+    if keep == KeepPlacement::Elsewhere && !saved_placements && picked_in_active_component(s, &picked) {
+        // No warning: every placement gets the copies, so none was chosen.
+        let bodies = picked.into_iter().map(|(own, ..)| own).collect();
+        return Ok(ResolvedBodies { bodies, placements: Vec::new(), warning: None });
+    }
     let (bodies, placements) = picked.into_iter().map(|(own, _, path, _)| (own, path)).unzip();
     Ok(ResolvedBodies { bodies, placements, warning })
 }
