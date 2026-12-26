@@ -477,18 +477,24 @@ pub(crate) fn view_badge(app: &SolveApp, id: u64, ctx: &egui::Context) -> Option
 pub(crate) fn active_sheet(app: &SolveApp) -> Option<u64> {
     let drawing = app.session.drawing(drawing_scene::CMD).ok()?;
     let page = &app.drawing_workspace.page;
-    page.sheet
-        .filter(|id| page.drawing == Some((app.session.uid, drawing.id)) && drawing.sheets.iter().any(|s| s.id == *id))
+    app.session
+        .open_sheet
+        .filter(|id| drawing.sheets.iter().any(|s| s.id == *id))
+        .or_else(|| page.sheet.filter(|id| page.drawing == Some((app.session.uid, drawing.id)) && drawing.sheets.iter().any(|s| s.id == *id)))
         .or_else(|| drawing.sheets.first().map(|s| s.id))
 }
 
 pub(crate) fn select_sheet(app: &mut SolveApp, sheet: u64) {
-    let Ok(drawing) = app.session.drawing(drawing_scene::CMD) else { return };
-    if !drawing.sheets.iter().any(|s| s.id == sheet) {
-        return;
-    }
+    let drawing_id = {
+        let Ok(drawing) = app.session.drawing(drawing_scene::CMD) else { return };
+        if !drawing.sheets.iter().any(|s| s.id == sheet) {
+            return;
+        }
+        drawing.id
+    };
+    app.session.open_sheet = Some(sheet);
     let page = &mut app.drawing_workspace.page;
-    let owner = (app.session.uid, drawing.id);
+    let owner = (app.session.uid, drawing_id);
     if page.drawing != Some(owner) || page.sheet != Some(sheet) {
         page.drawing = Some(owner);
         page.sheet = Some(sheet);

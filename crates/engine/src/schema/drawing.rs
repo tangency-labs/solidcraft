@@ -86,6 +86,11 @@ pub struct DrawingCreateParams {
 pub struct DrawingOpenParams {
     /// Its id (`drawing.list`), or a name only one drawing has.
     pub drawing: String,
+    /// A sheet of the drawing to show: its id (`drawing.inspect`), or a name only one sheet of
+    /// that drawing has. Default: its first sheet.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub sheet: Option<String>,
     /// What to return: `full`, as `drawing.inspect`, or `short`, the drawing's id and name and
     /// each sheet's id, name and view count. Default: full.
     #[serde(default)]

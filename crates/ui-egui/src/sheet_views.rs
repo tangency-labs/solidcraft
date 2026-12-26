@@ -216,13 +216,18 @@ pub(crate) fn command_opened(app: &mut SolveApp, id: &str, reply: &serde_json::V
     }
     let drawing =
         if id == "drawing.sheet.add" { app.session.open_drawing } else { reply.get("id").and_then(serde_json::Value::as_str).and_then(ids::decode) };
-    let sheet = if id == "drawing.sheet.add" {
-        reply.get("sheet")
+    let sheet = if id == "drawing.open" {
+        app.session.open_sheet
+    } else if id == "drawing.sheet.add" {
+        reply.get("sheet").and_then(serde_json::Value::as_str).and_then(ids::decode)
     } else {
-        reply.get("sheets").and_then(|sheets| sheets.get(0)).and_then(|sheet| sheet.get("id"))
-    }
-    .and_then(serde_json::Value::as_str)
-    .and_then(ids::decode);
+        reply
+            .get("sheets")
+            .and_then(|sheets| sheets.get(0))
+            .and_then(|sheet| sheet.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(ids::decode)
+    };
     if let Some((drawing, sheet)) = drawing.zip(sheet)
         && let Err(error) = open_in(app, drawing, sheet, false)
     {

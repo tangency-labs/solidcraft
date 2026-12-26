@@ -121,6 +121,7 @@ pub(crate) fn attach(cmd: &str, s: &mut Session, file: &str, mut drawing: Drawin
         s.drawing_files.iter().find(|(id, path)| s.doc.drawing(**id).is_some() && same_file(Path::new(path), Path::new(&whole_file)))
     {
         s.open_drawing = Some(id);
+        s.open_sheet = s.doc.drawing(id).and_then(|drawing| drawing.sheets.first()).map(|sheet| sheet.id);
         return Ok(opened(&whole_file, id, s, &design));
     }
     solidcraft_doc::drawing::check_count(s.doc.drawings.len() + 1).map_err(|e| bad(cmd, e.to_string()))?;
@@ -136,6 +137,7 @@ pub(crate) fn attach(cmd: &str, s: &mut Session, file: &str, mut drawing: Drawin
     s.join_saved_drawing(Arc::new(drawing));
     s.drawing_files.insert(id, whole_file.clone());
     s.open_drawing = Some(id);
+    s.open_sheet = s.doc.drawing(id).and_then(|drawing| drawing.sheets.first()).map(|sheet| sheet.id);
     Ok(opened(&whole_file, id, s, &design))
 }
 

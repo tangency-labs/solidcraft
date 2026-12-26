@@ -1290,6 +1290,33 @@ fn a_drawing_is_opened_and_deleted_by_its_name() {
     assert_eq!(s.open_drawing, Some(other.id));
 }
 
+/// Opening a drawing can choose its sheet, by id or by a name only one sheet has; without one the
+/// first sheet is shown, and a sheet the drawing has not is refused with the opening unchanged.
+#[test]
+fn opening_a_drawing_can_choose_its_sheet() {
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"name": "A"}));
+    let drawing = s.drawing("test").unwrap().id;
+    let first = s.drawing("test").unwrap().sheets[0].id;
+    let other = ids::decode(run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.close", json!({}));
+    assert_eq!((s.open_drawing, s.open_sheet), (None, None));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing), "sheet": "Other"}));
+    assert_eq!((s.open_drawing, s.open_sheet), (Some(drawing), Some(other)));
+    run(&mut s, "drawing.open", json!({"drawing": "A", "sheet": ids::encode(first), "reply": "short"}));
+    assert_eq!(s.open_sheet, Some(first));
+    let e = refused(&mut s, "drawing.open", json!({"drawing": "A", "sheet": "Nope"}));
+    assert!(e.contains("Nope") || e.contains("no sheet"), "{e}");
+    assert_eq!((s.open_drawing, s.open_sheet), (Some(drawing), Some(first)), "a refused opening leaves it as it was");
+    run(&mut s, "drawing.open", json!({"drawing": "A"}));
+    assert_eq!(s.open_sheet, Some(first), "without a sheet the first is shown");
+    run(&mut s, "drawing.close", json!({}));
+    assert_eq!((s.open_drawing, s.open_sheet), (None, None));
+    run(&mut s, "drawing.open", json!({"drawing": "A", "sheet": "Other"}));
+    run(&mut s, "drawing.delete", json!({"drawing": "A"}));
+    assert_eq!((s.open_drawing, s.open_sheet), (None, None), "deleting the open drawing clears its sheet");
+}
+
 /// A refused change leaves the drawing as it was, with no step, and a refused opening leaves the
 /// drawing open as it was.
 #[test]
