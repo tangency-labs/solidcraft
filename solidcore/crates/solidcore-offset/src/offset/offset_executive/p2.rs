@@ -6585,6 +6585,9 @@ fn run_shell_offset_closing(
             notifications.original_key_of,
             notifications.attributes,
         )?;
+        if let Some(cavity) = super::rim_bores::cavity(kernel, &attributed, faces, options)? {
+            return super::isolated::adopt(cavity, notifications);
+        }
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
         if let Some(cavity) =

@@ -25595,3 +25595,225 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// A cross hole divides the end into two faces. Only the larger is open.
+/// At height z the hole removes a strip from the bar's disc. The near segment
+/// reaches the opening, the far one stops one wall below it and can vanish
+/// altogether when the enlarged hole reaches the inset side.
+#[test]
+fn shell_keeps_the_wall_of_a_cross_hole_at_the_open_rim() {
+    all_fixes();
+    for (radius, height, hole, offset, depth, wall) in [
+        (20.0, 30.0, 4.0, 12.0, 2.0, 2.0),
+        (20.0, 30.0, 4.0, 12.001, 2.0, 2.0),
+        (20.0, 30.0, 4.0, 14.0, 3.0, 2.0),
+        (20.0, 30.0, 4.0, 15.0, 3.0, 2.0),
+        (20.0, 30.0, 4.0, 13.0, 3.5, 2.0),
+        (20.0, 30.0, 6.0, 12.0, 2.0, 1.0),
+        (20.0, 30.0, 4.0, 13.0, 2.0, 2.0),
+        (20.0, 30.0, 4.0, 11.0, 2.0, 2.0),
+        (20.0, 30.0, 4.0, 15.0, -1.0, 1.0),
+        (20.0, 30.0, 4.0, 14.0, -1.0, 1.0),
+        (32.0, 52.0, 6.0, 23.0, 1.5, 2.0),
+    ] {
+        let bar = turned_cylinder([0.0; 3], radius, height);
+        let z = height - depth;
+        let drill = lying_cylinder([-2.0 * radius, offset, z], hole, 4.0 * radius, false);
+        let b = crate::boolean::boolean(bar, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| bx.min().z > height - 1e-8 && bx.min().y < 0.0);
+        let section_volume = |t: f64| {
+            let (r, a) = (radius - t, hole + t);
+            let half = |h: f64| det::sqrt((a * a - h * h).max(0.0));
+            PI * r * r * (z - a - t)
+                + integral(-a, depth, |h| disc_short_of(r, offset - half(h)))
+                + integral(-a, depth - t, |h| disc_short_of(r, -offset - half(h)))
+        };
+        let want = section_volume(0.0) - section_volume(wall);
+        shell(&b, &o, &[top], -wall).unwrap_or_else(|e| panic!("offset {offset}: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "offset {offset}: {}", report.text);
+        for (distance, class) in [
+            (-0.5 * wall, crate::PointClass::Outside),
+            (0.5 * wall, crate::PointClass::Inside),
+            (1.5 * wall, crate::PointClass::Outside),
+        ] {
+            let r = hole + distance;
+            for point in [[0.0, offset, z - r], [0.0, offset - 0.8 * r, z - 0.6 * r]] {
+                assert_eq!(
+                    b.classify_point(point).unwrap(),
+                    class,
+                    "offset {offset}, {point:?}"
+                );
+            }
+        }
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-7, "offset {offset}: {got} vs {want}");
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // Rotate the test stock and drill into position.
+fn rim_bar(
+    radius: f64,
+    hole: f64,
+    offsets: &[f64],
+    depth: f64,
+    seam: f64,
+    angle: f64,
+) -> (Body, Order, usize) {
+    let mut b = make_cylinder([0.0; 3], radius, 30.0).unwrap();
+    let (s, c) = det::sin_cos(seam);
+    b.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    for &y in offsets {
+        let drill = lying_cylinder([-2.0 * radius, 0.0, 0.0], hole, 4.0 * radius, false);
+        let (s, c) = det::sin_cos(angle);
+        drill
+            .transform(&[
+                [c, 0.0, s, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-s, 0.0, c, 0.0],
+                [0.0, y, 30.0 - depth, 1.0],
+            ])
+            .unwrap();
+        b = crate::boolean::boolean(b, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        bx.min().z > 30.0 - 1e-8 && bx.min().y < 0.0 && (offsets.len() == 1 || bx.max().y > 0.0)
+    });
+    (b, o, top)
+}
+
+fn check_rim_shell(b: &Body, o: &Order, top: usize, want: f64) {
+    shell(b, o, &[top], -2.0).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = volume(b);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+}
+
+/// The two cut strips are disjoint. Subtract the volume of the uncut cup
+/// from twice the shell with one strip cut (disc segments as above).
+#[test]
+fn shell_keeps_both_cross_hole_walls_on_the_same_side_face() {
+    all_fixes();
+    for seam in [0.0, 0.6131] {
+        let (b, o, top) = rim_bar(20.0, 4.0, &[12.5, -12.5], 2.0, seam, 0.0);
+        check_rim_shell(&b, &o, top, 10_546.334_000);
+        for y in [12.5, -12.5] {
+            assert_eq!(
+                b.classify_point([0.0, y, 23.0]).unwrap(),
+                crate::PointClass::Inside
+            );
+            assert_eq!(
+                b.classify_point([0.0, y, 21.0]).unwrap(),
+                crate::PointClass::Outside
+            );
+        }
+    }
+}
+
+#[test]
+fn shell_at_a_cross_hole_touching_the_side_is_independent_of_the_seam() {
+    all_fixes();
+    for degrees in [0.0, 35.1, -54.9, 60.0, 90.0, 180.0] {
+        let (b, o, top) = rim_bar(20.0, 4.0, &[16.0], 2.0, degrees * PI / 180.0, 0.0);
+        check_rim_shell(&b, &o, top, 9_403.140_819);
+    }
+}
+
+/// In a slice at x the drill removes (y - d)² + ((z - 28) cos θ - x sin θ)² ≤ a².
+/// Integrate the remaining widths up to z = 30 on the open side and z = 28
+/// on the closed side of the cavity. At 12° the drill leaves a single
+/// connected top face, so both sides of the cavity reach z = 30.
+#[test]
+fn shell_keeps_the_wall_of_a_tilted_cross_hole() {
+    all_fixes();
+    for (angle, want) in [(5.0, 9_953.266_416), (12.0, 10_012.382_997)] {
+        let (b, o, top) = rim_bar(20.0, 4.0, &[12.0], 2.0, 0.6131, angle * PI / 180.0);
+        check_rim_shell(&b, &o, top, want);
+    }
+}
+
+#[test]
+fn shell_at_a_centred_cross_hole_follows_the_open_face_in_both_drill_directions() {
+    all_fixes();
+    for angle in [0.0, PI] {
+        let (b, o, top) = rim_bar(12.0, 8.0, &[0.0], 2.0, 0.6131, angle);
+        check_rim_shell(&b, &o, top, 5_099.507_029);
+    }
+}
+
+/// Integrate the two disc segments as above, starting at the inset floor
+/// when it lies above the lowest point of the enlarged bore. If the drill
+/// axis lies beyond the inset side the far segment is empty at every height.
+#[test]
+fn shell_rim_bore_clips_the_floor_or_lies_beyond_the_inset_side() {
+    all_fixes();
+    for (height, offset, depth, wall, want) in [
+        (8.0, 12.0, 2.0, 3.0, 5_641.735_886),
+        (9.0, 12.0, 2.0, 2.0, 4_809.838_426),
+        (10.0, 12.0, 2.0, 3.0, 6_828.882_386),
+        (11.0, 12.0, 2.0, 3.0, 7_374.256_710),
+        (30.0, 15.0, 2.0, 5.5, 22_015.734_954),
+        (30.0, 16.0, 2.0, 4.5, 18_772.746_657),
+        (30.0, 16.0, 2.0, 5.0, 20_359.843_405),
+        (30.0, 18.05, 3.5, 2.0, 9_303.154_738),
+    ] {
+        let bar = turned_cylinder([0.0; 3], 20.0, height);
+        let drill = lying_cylinder([-40.0, offset, height - depth], 4.0, 80.0, false);
+        let b = less(bar, drill);
+        let o = order(&b);
+        let top = face(&b, &o, |bx| bx.min().z > height - 1e-8 && bx.min().y < 0.0);
+        shell(&b, &o, &[top], -wall).unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        let got = volume(&b);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "H {height}, d {offset}, wall {wall}: {got} vs {want}"
+        );
+    }
+}
+
+/// The lower feature and the rim bore have disjoint height ranges even
+/// after offsetting. The bottom round removes a quarter-circle corner of
+/// revolution (radii 3 and 1 about radius 17). The second bore removes
+/// a central strip of half-width sqrt(a² - (z - 14)²), a = 3 and 5.
+fn check_rim_bore_above(bar: Body, want: f64) {
+    let b = less(bar, lying_cylinder([-40.0, 12.0, 28.0], 4.0, 80.0, false));
+    let o = order(&b);
+    let top = face(&b, &o, |bx| bx.min().z > 30.0 - 1e-8 && bx.min().y < 0.0);
+    check_rim_shell(&b, &o, top, want);
+    assert_eq!(
+        b.classify_point([0.0, 12.0, 23.0]).unwrap(),
+        crate::PointClass::Inside
+    );
+}
+
+#[test]
+fn shell_rim_bore_above_a_bottom_fillet() {
+    all_fixes();
+    let bar = turned_cylinder([0.0; 3], 20.0, 30.0);
+    let edge = edge_at(&bar, [20.0, 0.0, 0.0]);
+    blend(&bar, Blend::Round, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+    check_rim_bore_above(bar, 9_732.596_397);
+}
+
+#[test]
+fn shell_rim_bore_above_another_cross_hole() {
+    all_fixes();
+    let bar = turned_cylinder([0.0; 3], 20.0, 30.0);
+    let mid = lying_cylinder([-40.0, 0.0, 14.0], 3.0, 80.0, false);
+    check_rim_bore_above(less(bar, mid), 11_615.313_178);
+}

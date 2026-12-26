@@ -896,3 +896,20 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
     }
 }
+
+/// The hole splits the top. Opening its larger piece leaves the smaller piece solid
+/// where the enlarged bore (radius 6) meets the inset bar (radius 18).
+#[test]
+fn shell_keeps_the_wall_of_a_cross_hole_at_the_open_rim() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30, "axis": "Z", "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-40, 12, 28], "radius": 4, "height": 80, "axis": "X", "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, -18.6, 30]]}));
+    sound(&s);
+    let m = s.execute("inspect.measure", &json!({})).unwrap();
+    let got = m["total"]["volume_mm3"].as_f64().unwrap();
+    // Integrating the two circular segments on either side of the hole, as in
+    // solidcore-ops' test of the same name, gives the cut bar less its cavity.
+    let want = 36_422.812_973 - 26_479.609_337;
+    assert!((got - want).abs() < 0.01, "shell volume {got}, want {want}");
+}
