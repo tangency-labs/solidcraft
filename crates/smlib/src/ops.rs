@@ -172,6 +172,36 @@ pub fn paired_riser() -> bool {
     PAIRED_RISER.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static SPLIT_INSIDE_ENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread's blends may end a round on an inside edge on both faces that meet at the edge's end
+/// ([`solidcore_ops::BlendOptions::inside_ends`]) until it is dropped ([`split_inside_ends_scope`]).
+#[must_use = "such an end is split only while the scope is kept"]
+#[derive(Debug)]
+pub struct SplitInsideEndsScope {
+    before: bool,
+}
+
+impl Drop for SplitInsideEndsScope {
+    fn drop(&mut self) {
+        SPLIT_INSIDE_ENDS.with(|s| s.set(self.before));
+    }
+}
+
+/// This thread's blends may end a round on an inside edge on both faces that meet at the edge's
+/// end, where it is refused on one of them, until the returned scope is dropped.
+pub fn split_inside_ends_scope() -> SplitInsideEndsScope {
+    SplitInsideEndsScope { before: SPLIT_INSIDE_ENDS.with(|s| s.replace(true)) }
+}
+
+/// Whether a [`SplitInsideEndsScope`] is held on this thread.
+#[must_use]
+pub fn split_inside_ends() -> bool {
+    SPLIT_INSIDE_ENDS.with(std::cell::Cell::get)
+}
+
 /// How equal chamfers close a corner where every edge meeting it is chamfered (#14244), for every
 /// chamfer made on this thread while a [`ChamferCornerScope`] is held: with none held,
 /// [`ChamferCorner::Mitre`], as chamfers were built before the choice

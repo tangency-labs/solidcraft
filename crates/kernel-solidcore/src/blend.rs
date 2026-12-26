@@ -433,6 +433,35 @@ pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], ra
     })
 }
 
+/// `made`, the round a caller came to by every way it has ([`fillet_removing`],
+/// [`paired_riser_rounds`], a search for a radius that fits). Where it was refused, and on the way
+/// there a round on an inside edge was refused at an end between two faces that one of them cannot
+/// close, what `again` makes, with such an end on both
+/// ([`solidcore_ops::BlendOptions::inside_ends`], #39124). So a round that builds any other way,
+/// a smaller one of a caller that takes one among them, stays as it is.
+///
+/// # Errors
+/// The refusal in `made`, with the code it had, where that is not built either; or that the work
+/// was stopped.
+pub fn or_ending_on_both_faces<T>(made: impl FnOnce() -> Result<T>, again: impl FnOnce() -> Result<T>) -> Result<T> {
+    let counted = solidcore_ops::inside_end_refusals();
+    match made() {
+        Err(e) if cancelled() => Err(e),
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
+            if solidcore_ops::inside_end_refusals() == counted {
+                return Ok(None);
+            }
+            // Not traced, as [`paired_riser_rounds`]: a replay of a report's kernel case has no
+            // setting for it.
+            last_try(solidcraft_smlib::trace::scoped(None, || {
+                let _split = solidcraft_smlib::split_inside_ends_scope();
+                again()
+            }))
+        }),
+        made => made,
+    }
+}
+
 /// A caller's last try at a refused blend (the blend cut off by an open run of walls square to
 /// its face, [`crate::blend_smlib::fillet_removing_into_square_walls`]) as an answer: `None`
 /// where that is refused too, the refusal before it standing; a stop or a cancel is passed on.

@@ -801,6 +801,15 @@ pub fn paired_riser_rounds(
     refused("paired riser rounds")
 }
 
+/// `made`, a caller's round, or where it is refused at an inside edge's end between two faces,
+/// `again`, the round ending on both.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn or_ending_on_both_faces<T>(_made: impl FnOnce() -> Result<T>, _again: impl FnOnce() -> Result<T>) -> Result<T> {
+    refused("or ending on both faces")
+}
+
 /// Whether each pick takes a smooth edge, as a blend takes it (`blend_edges`): its faces meet
 /// tangentially all along it, so a blend of it is refused (there is nothing to round).
 ///

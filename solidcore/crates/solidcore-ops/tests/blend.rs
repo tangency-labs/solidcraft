@@ -45644,3 +45644,215 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Two walls that meet at an inside edge along z at (20, 0): one along x, the other turning away by
+/// atan(12 / 20). The part is cut below and above to outlines that pass the edge 60 apart, each
+/// with its own slope left and right of it (`low`, `high`): a sloping face on either side.
+fn flared_walls_between(low: [f64; 2], high: [f64; 2]) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let outline = |points: &[[f64; 3]]| -> Vec<Curve> {
+        let next = points.iter().cycle().skip(1);
+        let sides = points.iter().zip(next);
+        sides
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect()
+    };
+    let plan = [
+        [0.0, 0.0, -100.0],
+        [20.0, 0.0, -100.0],
+        [40.0, -12.0, -100.0],
+        [40.0, 30.0, -100.0],
+        [0.0, 30.0, -100.0],
+    ];
+    // a face that runs on across the edge is one face
+    let end = |slope: [f64; 2], z: f64| {
+        let mut points = vec![[0.0, -100.0, z - 20.0 * slope[0]]];
+        if slope[0].to_bits() != slope[1].to_bits() {
+            points.push([20.0, -100.0, z]);
+        }
+        points.push([40.0, -100.0, z + 20.0 * slope[1]]);
+        points
+    };
+    let mut side = end(high, 60.0);
+    side.extend(end(low, 0.0).into_iter().rev());
+    let solid = |points: &[[f64; 3]], along: [f64; 3], by: f64| {
+        extrude(
+            &outline(points),
+            along,
+            by,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let walls = solid(&plan, [0.0, 0.0, 1.0], 300.0);
+    let between = solid(&side, [0.0, 1.0, 0.0], 200.0);
+    boolean(walls, between, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// What a round of radius `r` adds on the edge of [`flared_walls_between`], each of its ends on
+/// the two faces there, continued: over its section at x from the edge, the depth between the
+/// wall and the ball times the height there, 60 + (high - low) x with the slopes of that side.
+/// By Simpson's rule, on either side of the edge. The contacts lie t = r tan(turn / 2) from it.
+fn added_between(low: [f64; 2], high: [f64; 2], r: f64) -> f64 {
+    let turn = (12.0_f64 / 20.0).atan();
+    let t = r * (turn / 2.0).tan();
+    let mut added = 0.0;
+    for (from, to, wall, side) in [(-t, 0.0, 0.0, 0), (0.0, t * turn.cos(), -turn.tan(), 1)] {
+        let steps = 20_000_u32;
+        let step = (to - from) / f64::from(steps);
+        for i in 0..=steps {
+            let x = from + f64::from(i) * step;
+            let ball = (r * r - (x + t) * (x + t)).max(0.0).sqrt() - r;
+            let height = 60.0 + (high[side] - low[side]) * x;
+            let weight = if i == 0 || i == steps {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            added += weight * step / 3.0 * (wall * x - ball) * height;
+        }
+    }
+    added
+}
+
+/// solidcraft#39124: a round of 2 on one straight inside edge between two flat walls, where the
+/// face that closes the part changes slope exactly at the edge's end. This call refuses 33 of the
+/// 49 pairs of ends: those where the two faces at either end meet in an outside crease (the part
+/// falls away on both sides of it). One of them continued over the whole end then passes the other
+/// wall's edge, and the round's contact runs off that wall. The app has more ways to build a round
+/// and refused 17 of the 33. As a caller's last try a refused round ends on both faces, each
+/// continued to the line they meet in, and has the volume worked out by hand. The other 16 build
+/// as before: what each adds is the measured value of a build without the split, which is up to
+/// 0.0036 off the one by hand where an end lies on one face continued.
+#[test]
+fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
+    all_fixes();
+    // by hand, both ends flat: 60 times the section, r t - r^2 turn / 2
+    assert!((added_between([0.0; 2], [0.0; 2], 2.0) - 1.625_812).abs() < 1e-6);
+    let slopes = [
+        [0.0, 0.0],
+        [1.0, 0.5],
+        [0.5, 1.0],
+        [0.0, 0.5],
+        [0.5, 0.0],
+        [-0.5, 0.5],
+        [0.5, -0.5],
+    ];
+    // what each pair adds without the split, measured; not a number where it was refused
+    let without_split = [
+        [
+            1.625_812,
+            f64::NAN,
+            1.625_378,
+            1.625_595,
+            f64::NAN,
+            1.625_595,
+            f64::NAN,
+        ],
+        [
+            1.626_245,
+            f64::NAN,
+            1.625_812,
+            1.626_028,
+            f64::NAN,
+            1.626_028,
+            f64::NAN,
+        ],
+        [
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ],
+        [
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ],
+        [
+            1.626_028,
+            f64::NAN,
+            1.625_595,
+            1.625_812,
+            f64::NAN,
+            1.625_812,
+            f64::NAN,
+        ],
+        [
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ],
+        [
+            1.626_028,
+            f64::NAN,
+            1.625_595,
+            1.625_812,
+            f64::NAN,
+            1.625_812,
+            f64::NAN,
+        ],
+    ];
+    for (&low, row) in slopes.iter().zip(without_split) {
+        for (&high, before_split) in slopes.iter().zip(row) {
+            let b = flared_walls_between(low, high);
+            let before = volume(&b);
+            let e = nearest_edge(&b, [20.0, 0.0, 30.0]);
+            let label = format!("below {low:?}, above {high:?}");
+            // refused, the refusal counted and the part untouched, unless it is asked for
+            let counted = solidcore_ops::inside_end_refusals();
+            let made = blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled);
+            let refused = made.is_err();
+            // an outside crease at either end
+            assert_eq!(
+                refused,
+                low[1] > low[0] || high[1] < high[0],
+                "{label}: {made:?}"
+            );
+            assert_eq!(refused, before_split.is_nan(), "{label}");
+            if refused {
+                assert!(solidcore_ops::inside_end_refusals() > counted, "{label}");
+                assert!((volume(&b) - before).abs() < 1e-9, "{label}: touched");
+                let last_try = BlendOptions {
+                    inside_ends: solidcore_ops::InsideEnds::OnBothFaces,
+                    ..BlendOptions::default()
+                };
+                blend_with(
+                    &b,
+                    Blend::Round,
+                    &[e],
+                    &[2.0],
+                    &[],
+                    Corners::Filled,
+                    last_try,
+                )
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            }
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+            let got = volume(&b) - before;
+            let want = if refused {
+                added_between(low, high, 2.0)
+            } else {
+                before_split
+            };
+            assert!((got - want).abs() < 1e-5, "{label}: {got}, not {want}");
+        }
+    }
+}

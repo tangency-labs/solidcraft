@@ -1,0 +1,1 @@
+blend: a round on an inside edge whose radius may be reduced, and that no smaller radius builds, is ended on both faces at its end, where 0.73.0 said it was reduced and left the edge sharp (#39124)

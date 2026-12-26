@@ -730,6 +730,9 @@ pub struct FilletExecutive<O> {
     /// notch's line, each part of its cap on its own face
     /// (`FilletSession::set_split_ends_at_notches`).
     pub split_ends_at_notches: bool,
+    /// Not upstream (tangency-labs/solidcraft#39124): with [`Self::split_ends_at_notches`], the
+    /// End of a concave round is split too (`FilletSession::set_split_inside_ends_at_notches`).
+    pub split_inside_ends_at_notches: bool,
     /// Not upstream (tangency-labs/solidcraft#36577): the solvers' approximation tolerance
     /// times this, 1 from the constructor (`FilletSession::set_tolerance_factor`).
     pub tolerance_factor: f64,

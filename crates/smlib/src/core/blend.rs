@@ -529,6 +529,7 @@ fn blend_call(
             crate::Overflow::RideEdges => solidcore_ops::EdgeOverflow::RideEdges,
         },
         paired_riser: crate::paired_riser(),
+        inside_ends: if crate::split_inside_ends() { solidcore_ops::InsideEnds::OnBothFaces } else { solidcore_ops::InsideEnds::OnOneFace },
         // How chamfers close a corner where every edge is chamfered (#14244); a round takes the
         // mitre, which ops asks of every blend that is not a chamfer.
         chamfer_corner: match crate::chamfer_corner() {

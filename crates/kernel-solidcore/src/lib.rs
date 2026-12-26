@@ -324,6 +324,7 @@ pub use blend::largest_fit_note;
 pub use blend::named_blend_fit;
 pub use blend::named_fit;
 pub use blend::names_largest_fit;
+pub use blend::or_ending_on_both_faces;
 pub use blend::paired_riser_rounds;
 pub use blend::scale_fit_note;
 pub use blend::sewn_seam_changing_chamfer_side;

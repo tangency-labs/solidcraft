@@ -467,6 +467,34 @@ pub struct BlendOptions {
     /// the edges one at a time, a face carried on) refuse too. `false` (the default): refused,
     /// as before, and counted ([`square_wall_refusals`]).
     pub square_wall_runs: bool,
+    /// (tangency-labs/solidcraft#39124) How a round on an inside edge ends where two faces meet at
+    /// the edge's end. For a caller's own last try, once every other answer it has to the refusal
+    /// refuses too. [`InsideEnds::OnOneFace`] (the default): refused where one face cannot close
+    /// the end, as before, and counted ([`inside_end_refusals`]).
+    pub inside_ends: InsideEnds,
+}
+
+/// How a round on an inside edge ends where two faces meet at the edge's end
+/// ([`BlendOptions::inside_ends`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InsideEnds {
+    /// On one of them, continued over the whole end.
+    #[default]
+    OnOneFace,
+    /// As [`InsideEnds::OnOneFace`], and where that is refused, split along the line the two faces
+    /// meet in, each part on its own face.
+    OnBothFaces,
+}
+
+/// [`inside_end_refusals`].
+static INSIDE_END_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times a blend asked without [`InsideEnds::OnBothFaces`] came to a refusal the option
+/// may answer, on any thread of this process since it started, as [`square_wall_refusals`]: a
+/// caller whose blend was refused while this did not change has its last try's answer already.
+#[must_use]
+pub fn inside_end_refusals() -> u64 {
+    INSIDE_END_REFUSALS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// [`square_wall_refusals`].
@@ -1454,11 +1482,18 @@ enum JointSides {
 /// than by cancellation or fuel exhaustion) having kept one, `run` again with those rolled over,
 /// whose result or refusal is the answer: some rounds that touch their own face at a joint have
 /// to roll onto the next face all the same. `run` says whether it kept one, and builds on the
-/// untouched body each time.
-fn with_joint_sides<T>(mut run: impl FnMut(JointSides) -> (Result<T>, bool)) -> Result<T> {
+/// untouched body each time. Only once in the last try of a refused round
+/// ([`SplitEnds::InsideToo`]): a second try starts no other inside it.
+fn with_joint_sides<T>(
+    split: SplitEnds,
+    mut run: impl FnMut(JointSides) -> (Result<T>, bool),
+) -> Result<T> {
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     match run(JointSides::Kept) {
-        (Err(e), true) if !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
+        (Err(e), true)
+            if split != SplitEnds::InsideToo
+                && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+        {
             crate::session::note_back(note);
             crate::session::failure_back(failed);
             crate::attempts::run("ops.blend.roll_over_at_joints", || {
@@ -1571,7 +1606,7 @@ impl ConcaveTrim {
     /// at a looser tolerance where that is what is left to try ([`or_at_a_looser_tolerance`]).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
         or_at_a_looser_tolerance(|| {
-            with_joint_sides(|sides| {
+            with_joint_sides(SplitEnds::No, |sides| {
                 let trim = Self::on().joining(sides);
                 let mut kept = false;
                 let made = match f(&trim) {
@@ -2201,7 +2236,8 @@ fn pass_on(
         s.set_keep_edges(p.trim.keep_edges.get());
         // read as the corners are made: an End split at a notch, only on a round's second try
         // (#34108, [`SplitEnds`])
-        s.set_split_ends_at_notches(p.trim.split_ends == SplitEnds::AtNotches);
+        s.set_split_ends_at_notches(p.trim.split_ends != SplitEnds::No);
+        s.set_split_inside_ends_at_notches(p.trim.split_ends == SplitEnds::InsideToo);
         // read as the corners are made: every side rolls over, only on a blend's second try
         // (#20018, [`with_joint_sides`])
         s.set_roll_over_at_joints(p.trim.at_joints == JointSides::RolledOver);
@@ -4176,8 +4212,8 @@ fn blend_impl_tried(
         Some(planned) => (&planned.body, planned.order.as_ref()),
         None => (body, order),
     };
-    let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
-        or_without_knot_stops(|| {
+    let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64], split: SplitEnds| {
+        let run = || {
             or_with_swept_walls(body, order, edges, || {
                 blend_impl_in(
                     body,
@@ -4190,10 +4226,16 @@ fn blend_impl_tried(
                     corners,
                     options,
                     InTurn::No,
-                    SplitEnds::No,
+                    split,
                 )
             })
-        })
+        };
+        // the last try starts no other inside it
+        if split == SplitEnds::InsideToo {
+            run()
+        } else {
+            or_without_knot_stops(run)
+        }
     };
     // an equal chamfer whose two ends run into each other ([`rim_round`], #38749)
     let round_the_rim = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
@@ -4224,7 +4266,7 @@ fn blend_impl_tried(
     };
     // a round over a hole or boss inside its band: refused where it would lose it
     // ([`band_features`], solidcraft#33635-#33637, #36692)
-    let over = || {
+    let over = |split: SplitEnds| {
         if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
             && setbacks.is_empty()
             && edge_turns.is_empty()
@@ -4239,20 +4281,30 @@ fn blend_impl_tried(
                 edges,
                 sizes,
                 options,
-                |copy, copy_order| build(copy, Some(copy_order), sizes),
+                |copy, copy_order| build(copy, Some(copy_order), sizes, split),
             )
         } else {
             Ok(None)
         }
     };
-    let made = or_size_carried_past(|| match over() {
+    let every_way = |split: SplitEnds| match over(split) {
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
         Ok(None) => held_or_one_offset(
             body,
-            || build(body, order, sizes),
+            || build(body, order, sizes, split),
             || round_the_rim(body, order, sizes),
         ),
+    };
+    let made = or_size_carried_past(|| {
+        let made = every_way(SplitEnds::No);
+        if kind != Blend::Round {
+            return made;
+        }
+        // (not upstream, #39124) last, so that a round built any other way stays as it is
+        or_split_between_end_faces(body, order, edges, options.inside_ends, made, || {
+            every_way(SplitEnds::InsideToo)
+        })
     });
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
@@ -4481,7 +4533,11 @@ fn blend_impl_tried(
         // only so is one that builds. How narrow it came out is not noted: the copy is dropped
         let verified = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
-                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each), || Ok(None))
+                held_or_one_offset(
+                    &copy,
+                    || build(&copy, mapped.as_ref(), &each, SplitEnds::No),
+                    || Ok(None),
+                )
             })
         });
         tried.end(&verified);
@@ -5166,11 +5222,17 @@ enum InTurn {
 /// End across a notch split along the notch's line, each part of its cap on its own face
 /// ([`FilletSession::set_split_ends_at_notches`]). [`blend_impl_in`] asks it only of a round's
 /// second try, after the first left a body whose pointer check failed; every blend inside that
-/// try (its turns, its pieces) is asked it too.
+/// try (its turns, its pieces) is asked it too. That try leaves an inside round's End on one
+/// face. Only a round refused every other way ([`blend_impl_tried`]) is asked for `InsideToo`,
+/// once more ([`or_split_between_end_faces`]), and only for a caller's last try
+/// ([`BlendOptions::inside_ends`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitEnds {
     No,
     AtNotches,
+    /// An inside round's too ([`FilletSession::set_split_inside_ends_at_notches`],
+    /// tangency-labs/solidcraft#39124).
+    InsideToo,
 }
 
 /// Where the split pass ([`pass_split_at_contact_crossings`]) may run, per thread: only once
@@ -5506,6 +5568,110 @@ fn blend_impl_in(
             }
         }
         (made, _) => made,
+    }
+}
+
+/// (not upstream, tangency-labs/solidcraft#39124) `made`, a round's blend; where it was refused at
+/// an end one face cannot close ([`end_refused_on_one_face`]) and an edge of it ends between two
+/// faces ([`ends_between_two_faces`]), what `split` makes, the blend with such an end split along
+/// the line the two faces meet in. Where that does not build, the first refusal stands. Only as a
+/// caller's last try (`ends`, [`BlendOptions::inside_ends`]): without it the refusal is counted
+/// ([`inside_end_refusals`]) and stands.
+fn or_split_between_end_faces(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    ends: InsideEnds,
+    made: Result<Blended>,
+    split: impl FnOnce() -> Result<Blended>,
+) -> Result<Blended> {
+    let refused = match made {
+        Err(e) if end_refused_on_one_face(&e) => e,
+        made => return made,
+    };
+    if !ends_between_two_faces(body, order, edges)? {
+        return Err(refused);
+    }
+    if ends == InsideEnds::OnOneFace {
+        INSIDE_END_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return Err(refused);
+    }
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    // at the first tolerance only: a second try starts no other inside it
+    let split = || match tolerance_try() {
+        ToleranceTry::Outside => in_tolerance_try(ToleranceTry::First, split),
+        _ => split(),
+    };
+    match crate::attempts::run("ops.blend.split_between_end_faces", split) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
+}
+
+/// Whether `e` is how a round is refused whose end lies on one end face continued, where the
+/// round's contact on the other side then runs off its wall: the wall's edge there is nearer
+/// than the continued face. The rail that left the wall is not taken on, or the round's face
+/// is not closed (both status 1001), or a body is left whose pointer check fails.
+fn end_refused_on_one_face(e: &Error) -> bool {
+    match e {
+        Error::NotSolidBecause(crate::SolidTest::PointersInvalid) => true,
+        Error::BlendFailed {
+            status: 1001,
+            phrase,
+            ..
+        } => {
+            phrase.contains("Fillet Solver Error: Unable to Process Rollover")
+                || phrase.contains("Fillet Surface Computation Failure: Fillet Face Creation Error")
+        }
+        _ => false,
+    }
+}
+
+/// Whether one of `edges` ends at a vertex of four edges, of which the one across from it lies
+/// on neither of its faces: two faces meet there, and the end lies partly on each. `false`
+/// where the question cannot be asked: it decides whether a refused round is built once more.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn ends_between_two_faces(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<bool> {
+    let run = |b: &Brep, list: &[EdgeId]| {
+        for e in edges.iter().filter_map(|&i| list.get(i).copied()) {
+            let sides = edge::faces(b, e, None)?;
+            let (s, z) = edge::start_end_vertices(b, e)?;
+            for v in [s, z].into_iter().flatten() {
+                let round = vertex::edges(b, v, None)?;
+                if round.len() != 4 {
+                    continue;
+                }
+                for x in round {
+                    if x != e && !edge::faces(b, x, None)?.iter().any(|f| sides.contains(f)) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("ends_between_two_faces", &copy, |_, b| {
+                run(b, &mapped.edges)
+            })
+        }),
+        None => measure_body("ends_between_two_faces", body, |_, b| run(b, b.edge_list())),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
     }
 }
 
@@ -8864,7 +9030,7 @@ fn blend_session(
         }
     };
     // with the sides at joints kept, then, where that refuses, rolled over (#20018)
-    with_joint_sides(|sides| {
+    with_joint_sides(split, |sides| {
         if sides == JointSides::RolledOver {
             crossing.clear();
         }
@@ -9041,7 +9207,7 @@ fn curved_rim_in_passes(
         edges,
         each,
         edge_turns,
-        split: _,
+        split,
     } = asked;
     let failed = crate::session::failed_so_far();
     let applies = measure_body("curved_rim_plan", body, |k, b| {
@@ -9063,7 +9229,7 @@ fn curved_rim_in_passes(
             return Ok(None);
         }
     }
-    let ran = with_joint_sides(|sides| {
+    let ran = with_joint_sides(split, |sides| {
         let mut kept = false;
         let ran = with_body("blend", body, |k, b| {
             with_made_faces(k, b, |k, b| {

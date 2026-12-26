@@ -3255,6 +3255,7 @@ impl<'target> FilletSession<'target> {
         let set_back_fills = &*set_back_fills;
         let expected_corners = self.executive.filleted_vertices.len();
         let split_ends_at_notches = self.executive.split_ends_at_notches;
+        let split_inside_ends = self.executive.split_inside_ends_at_notches;
         let mut completed_corners = 0;
         let mut unclassified_roll_over = false;
         let mut roll_over_refusal = None;
@@ -3510,6 +3511,7 @@ impl<'target> FilletSession<'target> {
                 corner.roll_over = roll_over_ends.contains(&vertex);
                 // (#34108) the End split along a notch's line, as the session's caller asked
                 corner.split_at_notch = split_ends_at_notches;
+                corner.split_inside_at_notch = split_inside_ends;
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two
@@ -4471,6 +4473,14 @@ impl<'target> FilletSession<'target> {
     /// its pointer check failed). Set it before [`Self::create_corners`], which reads it.
     pub fn set_split_ends_at_notches(&mut self, split: bool) {
         self.executive.split_ends_at_notches = split;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#39124): whether
+    /// [`Self::set_split_ends_at_notches`] splits the End of a concave round too. Off (the
+    /// default): it keeps its cap on one face, continued. A caller turns it on for a round that
+    /// is refused so. Set it before [`Self::create_corners`], which reads it.
+    pub fn set_split_inside_ends_at_notches(&mut self, split: bool) {
+        self.executive.split_inside_ends_at_notches = split;
     }
 
     /// Not upstream (tangency-labs/solidcraft#36577): the tolerance the blends are approximated to
