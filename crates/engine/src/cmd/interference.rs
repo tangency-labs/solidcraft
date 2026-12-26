@@ -1488,19 +1488,22 @@ impl<'a> Declared<'a> {
 
     /// The reason the pair of bodies `a` and `b` was declared intended with; `None`: it was not.
     pub(super) fn reason(&self, a: &str, b: &str) -> Option<&'a str> {
-        self.declaration(a, b).map(|d| d.reason)
+        self.declaration(a, b, false).map(|d| d.reason)
     }
 
     /// Why the pair of bodies `a` and `b` was declared intended, and the saved contact that
-    /// covers it; `None`: it was not declared.
-    pub(super) fn declaration(&self, a: &str, b: &str) -> Option<Declaration<'a>> {
+    /// covers it; `None`: it was not declared. Of several saved contacts that cover it, the first
+    /// saved; in a check that is `reviewed`, the one its decision is ([`Self::decided`]).
+    pub(super) fn declaration(&self, a: &str, b: &str, reviewed: bool) -> Option<Declaration<'a>> {
         if self.session.is_empty() && self.saved.is_empty() {
             return None;
         }
         let (sa, sb) = (self.sides_of(a), self.sides_of(b));
         let pairs = || sa.iter().flat_map(|x| sb.iter().map(move |y| (x.clone(), y.clone())));
         let session = pairs().filter_map(|k| self.session.get(&k)).max_by_key(|(i, _)| *i).map(|&(_, reason)| reason);
-        let saved = self.decided(&sa, &sb).and_then(|d| d.contact);
+        let decided = self.decided(&sa, &sb).and_then(|d| d.contact);
+        let first = || pairs().filter_map(|k| self.saved.get(&k)).min_by_key(|(i, _)| *i).map(|&(_, contact)| contact);
+        let saved = if reviewed { decided } else { decided.and_then(|_| first()) };
         let reason = session.or_else(|| saved.map(|c| c.reason.as_str()))?;
         Some(Declaration { reason, saved, session: session.is_some() })
     }

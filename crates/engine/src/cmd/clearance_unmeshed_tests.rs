@@ -2,7 +2,7 @@
 //! the exact B-rep faces of both bodies, so the face left out is checked like any other and the
 //! pair is not left unchecked.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use cad_values::Vec3;
@@ -19,6 +19,18 @@ thread_local! {
     static LEFT_OUT: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
     /// The bodies whose exact box fails, with the outline [`outlined`] gives them instead.
     static OUTLINED: RefCell<Vec<(String, Aabb3)>> = const { RefCell::new(Vec::new()) };
+    /// Whether [`lose_worker`] fails the first of a review's workers.
+    static LOST: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What a review's workers measured of the bodies, the first one failed when [`LOST`] says so.
+pub(in crate::cmd) fn lose_worker<T>(mut measured: Vec<solidcraft_kernel::Result<T>>) -> Vec<solidcraft_kernel::Result<T>> {
+    if LOST.get()
+        && let Some(first) = measured.first_mut()
+    {
+        *first = Err(solidcraft_kernel::KernelError::Internal("mesh worker failed".into()));
+    }
+    measured
 }
 
 /// The boxes `clearance` prunes by and whether each is exact, with the outlines [`OUTLINED`] names.
@@ -172,4 +184,23 @@ fn a_box_that_may_be_too_small_never_makes_a_clash_fixed() {
     OUTLINED.with_borrow_mut(Vec::clear);
     assert_eq!((&r["counts"]["fixed"], &r["counts"]["not_checked"]), (&json!(0), &json!(1)), "{r}");
     assert!(r["not_checked"][0]["why"].as_str().is_some_and(|w| w.contains("box")), "{r}");
+}
+
+/// A body that could not be measured is no answer about its pairs: the review and Save check fail
+/// with the reason and the saved findings stay, instead of a clash that quietly left the list.
+#[test]
+fn a_review_whose_worker_fails_says_so() {
+    let mut s = bar_and_plate([80.0, 18.0, 0.0], 20.0, SIDE);
+    run(&mut s, "assembly.clash_review.save_check", json!({}));
+    let kept = s.doc.assembly.clash_review.clone();
+    LOST.set(true);
+    let (review, save) =
+        (s.execute("inspect.clearance", &json!({"review": true})), s.execute("assembly.clash_review.save_check", &json!({"min_volume": 1})));
+    LOST.set(false);
+    for reply in [review, save] {
+        let e = reply.expect_err("a body was not measured").to_string();
+        assert!(e.contains("mesh worker failed"), "{e}");
+    }
+    assert_eq!(s.doc.assembly.clash_review, kept);
+    assert_eq!(run(&mut s, "inspect.clearance", json!({"review": true}))["review"]["counts"]["open"], json!(1));
 }

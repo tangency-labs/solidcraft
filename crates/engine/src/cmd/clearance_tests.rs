@@ -3182,6 +3182,89 @@ fn the_bodies_of_a_pattern_keep_their_own_findings() {
     assert_eq!(fixed[0]["gone"].as_array().map(Vec::len), Some(1), "{r}");
 }
 
+/// Without `review` a check says what it said before there were reviews: of several saved contacts
+/// that cover a pair, the first saved counts. A review names the one its decision is.
+#[test]
+fn a_check_without_review_names_the_contact_saved_first() {
+    let mut s = Session::default();
+    let k = run(&mut s, "component.create", json!({"name": "K"}))["occurrence"].as_u64().unwrap();
+    cube(&mut s, "KB", 10.0, [0.0, 0.0, 5.0]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "K:1", "b": "Plate", "reason": "all of it"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "KB", "b": "Plate", "reason": "press fit"}));
+    let check = |s: &mut Session, review: bool| run(s, "inspect.clearance", json!({"clearance": 0.5, "review": review}))["intended"][0].clone();
+    let (plain, reviewed) = (check(&mut s, false), check(&mut s, true));
+    assert_eq!((&plain["reason"], &plain["saved"]["a"]), (&json!("all of it"), &json!({"occurrence": k})), "{plain}");
+    let r = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(r["interferences"][0]["intent"], "intended: declared (all of it)", "{r}");
+    assert_eq!((&reviewed["reason"], &reviewed["saved"]["a"]), (&json!("press fit"), &json!({"body": "KB"})), "{reviewed}");
+    assert_eq!(reviewed["review"]["reason"], "press fit", "{reviewed}");
+
+    // A pair to deal with counts over the contact of the whole part, in both.
+    set(&mut s, "KB", "Plate", "to_fix", "too deep");
+    assert_eq!((check(&mut s, false), check(&mut s, true)), (Value::Null, Value::Null));
+}
+
+/// A setting given as `null` is one left out: the saved check's counts. `skip_within: null` alone
+/// says something, that no pair is skipped.
+#[test]
+fn a_review_takes_null_for_a_setting_left_out() {
+    let mut s = clash_on_a_plate();
+    cube(&mut s, "Lid", 10.0, [0.0, 0.0, 10.3]);
+    let settings = json!({"clearance": 0.5, "min_volume": 2, "tolerance": 0.001, "envelopes": true, "ignore_thread_engagement": true});
+    run(&mut s, "assembly.clash_review.save_check", settings.clone());
+    let left_out = reviewed_with(&mut s, json!({}));
+    assert_eq!(left_out["review"]["counts"]["open"], 2, "{left_out}");
+    let null: serde_json::Map<String, Value> = settings.as_object().unwrap().keys().map(|k| (k.clone(), Value::Null)).collect();
+    assert_eq!(reviewed_with(&mut s, Value::Object(null.clone())), left_out);
+    let saved = run(&mut s, "assembly.clash_review.save_check", Value::Object(null))["check"].clone();
+    for (key, value) in settings.as_object().unwrap() {
+        assert_eq!(saved[key].as_f64(), value.as_f64(), "{key}: {saved}");
+        assert_eq!(saved[key].as_bool(), value.as_bool(), "{key}: {saved}");
+    }
+
+    // Two bodies of one component.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "K"}));
+    cube(&mut s, "One", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Two", 10.0, [5.0, 0.0, 0.0]);
+    run(&mut s, "assembly.clash_review.save_check", json!({"skip_within": "occurrence"}));
+    assert_eq!(reviewed_with(&mut s, json!({}))["overlaps"], json!([]));
+    assert_eq!(reviewed_with(&mut s, json!({"skip_within": null}))["overlaps"].as_array().map(Vec::len), Some(1));
+}
+
+fn reviewed_with(s: &mut Session, mut p: Value) -> Value {
+    p["review"] = json!(true);
+    steady(run(s, "inspect.clearance", p))
+}
+
+/// Whatever settings a check takes, the design it is saved in opens again with them.
+#[test]
+fn the_limits_of_a_saved_check_open_again() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-clash-limits-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("limits.sc");
+    let mut s = clash_on_a_plate();
+    let kept = s.doc.to_json();
+    for too_much in [1e9, 2e9, 1e300] {
+        let e = s.execute("assembly.clash_review.save_check", &json!({"min_volume": too_much})).unwrap_err().to_string();
+        assert!(e.contains("below 1e9"), "{e}");
+    }
+    assert_eq!(s.doc.to_json(), kept);
+    for (min_volume, tolerance) in [(1e9_f64.next_down(), 1.0), (0.1 + 0.2, f64::MIN_POSITIVE), (0.0, 0.0), (5e-324, 5e-324)] {
+        run(&mut s, "assembly.clash_review.save_check", json!({"clearance": 0.5, "min_volume": min_volume, "tolerance": tolerance}));
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let check = opened.doc.assembly.clash_review.check.clone().unwrap();
+        assert_eq!((check.min_volume, check.tolerance), (min_volume, tolerance));
+        assert_eq!(opened.doc.assembly.clash_review, s.doc.assembly.clash_review);
+        reviewed(&mut opened);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two copies of one part keep separate decisions, also when the first is deleted and its name
 /// goes to the second. A decision for the two bodies counts over one for the whole part.
 #[test]
@@ -3357,4 +3440,37 @@ fn bad_review_calls_and_damaged_reviews_do_no_harm() {
     let e = s.execute(cmd, &json!({"a": "Clash", "b": "Plate", "state": "to_fix"})).unwrap_err().to_string();
     assert!(e.contains("at most 10000"), "{e}");
     assert_eq!(s.doc.assembly.clash_review.decisions.len(), MAX_CLASHES);
+}
+
+/// #27102: a ball in a socket of almost its radius. A 30 x 30 x 12 box with its top on Z 0 has a
+/// radius 10 bowl cut at the origin; a ball of radius r sits in it, its centre off the bowl's by
+/// 0.05 + (10 - r) - gap along (3, 0, -4) / 5. The two are nearest along the line through their
+/// centres, so the gap is 10 - r less the centres' distance: each case's `gap`.
+#[test]
+fn a_ball_in_its_socket_reports_the_gap_between_them() {
+    for (r, gap) in [(9.9, 0.05), (9.9, 0.01), (9.9, 0.005), (9.5, 0.05), (9.0, 0.05), (5.0, 0.05)] {
+        let off = 10.0 - r - gap;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 12, "corner": [-15, -15, -12], "body_name": "Socket"}));
+        run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "cut"}));
+        let centre = [off * 0.6, 0.0, -off * 0.8];
+        run(&mut s, "solid.sphere", json!({"radius": r, "center": centre, "operation": "new", "body_name": "Ball"}));
+        let c = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
+        let near = &c["near"][0];
+        assert!((f(&near["distance_mm"]) - gap).abs() < 1e-6, "r {r}, gap {gap}: {c}");
+    }
+}
+
+/// #27102 too: two cylinders of radius 5 side by side, nearest along the line x = 5 + gap / 2,
+/// y = 0. Touching, they read 0.0020 before, at points 1.15° round from that line.
+#[test]
+fn two_cylinders_side_by_side_report_the_gap_between_them() {
+    for gap in [0.0, 0.001, 0.5] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [0, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "A"}));
+        let b = json!({"radius": 5, "height": 20, "base": [10.0 + gap, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "B"});
+        run(&mut s, "solid.cylinder", b);
+        let c = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
+        assert!((f(&c["near"][0]["distance_mm"]) - gap).abs() < 1e-6, "gap {gap}: {c}");
+    }
 }
