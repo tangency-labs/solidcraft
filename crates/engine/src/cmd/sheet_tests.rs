@@ -17005,6 +17005,77 @@ fn cut_into_bend_along_coplanar_end_wall_remains_refused() {
     assert!(!err.is_empty());
 }
 
+/// An L-shaped plate in 1.5 mm sheet (R 1.5, K 0.5) whose inside corner at (50, 50) opens `deg`, and
+/// one flange 20 high at `angle` on one of the two edges that meet there: the level one, or the one
+/// that leans, bent up from the top face or down from the bottom one.
+fn flange_at_an_inside_corner(deg: f64, level: bool, up: bool, angle: f64) -> Session {
+    let mut s = Session::default();
+    let rule = json!({"name": "G", "thickness": "1.5 mm", "k_factor": 0.5, "bend_radius": "1.5 mm", "gap": "1 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    let (sin, cos) = deg.to_radians().det_sin_cos();
+    let far = [50.0 + 60.0 * cos, 50.0 + 60.0 * sin];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [120, 0], [120, 50], [50, 50], far, [0, far[1]]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    let z = if up { 1.5 } else { 0.0 };
+    let edge = if level { [85.0, 50.0, z] } else { [50.0 + 30.0 * cos, 50.0 + 30.0 * sin, z] };
+    run(&mut s, "sheet.flange", json!({"edges": [edge], "height": 20, "angle": format!("{angle} deg")}));
+    assert!(no_errors_or_warnings(&s), "{deg}, {level}, {up}, {angle}: {:?}", s.model.results);
+    s
+}
+
+/// A flange alone at an inside corner that isn't square keeps off the plate beside it. Its side
+/// follows the plate's there, at the corner's angle, while the bend relief was cut straight across the
+/// bend: the flat laid a wide corner's flange on the plate, up to 73 mm² of it, and at a sharp corner
+/// the two met along an edge and the flange was refused ("sew: ambiguous edge contact").
+///
+/// A flat that nothing lies double in is as large as the folded part's volume over the thickness (a
+/// K-factor of 0.5 keeps the volume), however the corner opens.
+#[test]
+fn a_flange_alone_at_an_inside_corner_keeps_off_the_plate_beside_it() {
+    for deg in [60.0, 75.0, 105.0, 135.0] {
+        for (level, up) in [(true, true), (true, false), (false, true), (false, false)] {
+            for angle in [45.0, 120.0] {
+                let mut s = flange_at_an_inside_corner(deg, level, up, angle);
+                let f = flat(&mut s);
+                assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{deg}, {level}, {up}, {angle}");
+                let (area, volume) = (flat_area(&f), exact_volume(&s));
+                assert!(rel(area * 1.5, volume) < 1e-6, "{deg}, {level}, {up}, {angle}: {area} mm² of flat, {volume} mm³ folded");
+            }
+        }
+    }
+}
+
+/// The relief beside a slanted flange is as wide along the bend as the rule's all the way up it. At a
+/// corner that opens 120 degrees the flange's side leans over the plate beside it by tan 30 of its
+/// height past the bend, 17 high there: from (50, y) on the bend's far line, y = 47 + BA, to
+/// (50 − 17·tan 30, y + 17). The plate beside keeps off both ends of it by the relief's width, 1.5.
+#[test]
+fn a_bend_relief_runs_beside_a_slanted_flange_as_wide_all_the_way() {
+    let mut s = flange_at_an_inside_corner(120.0, true, true, 90.0);
+    let f = flat(&mut s);
+    let line: Vec<[f64; 2]> = serde_json::from_value(f["outline"][0].clone()).unwrap_or_default();
+    let (y, lean) = (47.0 + 0.5 * PI * 2.25, 17.0 * 30f64.to_radians().det_tan());
+    for want in [[50.0, y], [50.0 - lean, y + 17.0], [48.5, y], [48.5 - lean, y + 17.0]] {
+        assert!(line.iter().any(|p| (p[0] - want[0]).abs() < 1e-6 && (p[1] - want[1]).abs() < 1e-6), "no {want:?} in {line:?}");
+    }
+}
+
+/// A plate 0.69.1 saved with its flange lying on it in the flat says it came out differently.
+#[test]
+fn a_plate_saved_with_a_flange_lying_on_it_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inside-corner.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-lone-flange-inside-corner-0.69.1.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    run(&mut s, "timeline.use_rebuilt", json!({}));
+    let area = flat_area(&flat(&mut s));
+    assert!(rel(area * 1.5, exact_volume(&s)) < 1e-6, "{area}");
+}
+
 #[test]
 fn symmetric_double_return_flanges_close_both_corners_across_positions_and_pick_order() {
     for (first_pos, second_pos) in [("inside", "inside"), ("outside", "inside"), ("material_outside", "inside"), ("outside", "outside")] {

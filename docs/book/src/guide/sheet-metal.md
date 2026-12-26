@@ -235,7 +235,8 @@ corner of the base (the base runs on past it, like the leg of an L), the rest of
 stays, and the rule's **bend relief** (`relief_width` and `relief_depth`; Relief Width and
 Relief Depth in Sheet Metal Rules) is cut into it beside the bend's end: a slot the relief
 width wide, from the relief depth before the bend line to the relief width past the flange's
-far edge in the flat pattern. The bend and the flange are then free of the base, folded and
+far edge in the flat pattern. Where the corner isn't square the flange's side leans, and the
+slot follows it. The bend and the flange are then free of the base, folded and
 flat. Where the base runs on past the bend's end by less than the relief width, no slot is
 cut: the base is cut back to the bend's tangent line there instead, so that none of it lies
 against the bend's end. A relief that can't be

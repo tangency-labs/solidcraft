@@ -1597,6 +1597,44 @@ fn add_zone(
             let past = beyond + depth.signum() * (across - setback + w);
             let l1 = if depth > 0.0 { (line + depth).max(past) } else { (line + depth).min(past) };
             let (l0, l1) = (line - depth.signum() * d.max(0.0), l1);
+            // An arm of this panel beside the other one (at a corner this panel turns in at) lies
+            // along that one's side, which may leave the zone at a slant. The slot follows the
+            // zone's end and that side there, as wide along the joint all the way.
+            let (over, over_ends) = if depth > 0.0 { (placed.1, far) } else { (placed.0, near) };
+            let u_over = if out_dir < 0.0 { over_ends.0 } else { over_ends.1 };
+            let turn = |a: f64, b: f64| if depth > 0.0 { a.max(b) } else { a.min(b) };
+            let past_band = turn(line + depth, beyond);
+            let (u_end, v_end) = side_end(sheet, other, over, frame, (u_over, beyond), depth.signum()).unwrap_or((u_over, beyond));
+            if (l1 - past_band) * depth.signum() > EDGE_TOL
+                && ((u_over - u).abs() > EDGE_TOL || (u_end - u_over).abs() > EDGE_TOL)
+                && band_extent(region, region_place, frame, past_band, l1 - past_band)
+                    .is_some_and(|(lo, hi)| if out_dir < 0.0 { lo < u } else { hi > u })
+            {
+                // Folded, the two sides are one line on the surfaces. The flat brings the other
+                // panel in by what the bend takes, so along a slant the arm may lie under it by
+                // that much of the slant: the strip takes that too.
+                let slant = if (v_end - beyond).abs() > EDGE_TOL { (u_end - u_over) / (v_end - beyond) } else { 0.0 };
+                let under = (slant * (2.0 * setback - width)).abs() + REACH_TOL;
+                // Along the strip: across the joint, and the zone's end and the side, with how
+                // far inside them the strip starts.
+                let foot = [(u, l0, 0.0), (u, line, 0.0)];
+                let way = [(u_over, beyond, under), (u_end, v_end, under), (u_end, turn(l1, v_end), under)];
+                let mut side: Vec<(f64, f64, f64)> = Vec::new();
+                for p in foot.into_iter().skip(usize::from(round)).chain(way) {
+                    if side.last().is_none_or(|q| (p.1 - q.1).abs() > EDGE_TOL) {
+                        side.push(p);
+                    }
+                }
+                let beside = side.iter().rev().map(|&(x, v, _)| frame.at(x + out_dir * w, v));
+                let strip: Vec<Vec2> = side.iter().map(|&(x, v, under)| frame.at(x - out_dir * under, v)).chain(beside).collect();
+                let ends = [frame.at(s0, l0), frame.at(s1, l0)];
+                out.trims.push(Trim { panel, joint: j, region: Region2 { outer: Loop2::polygon(&strip).ccw(), holes: Vec::new() }, line: ends });
+                if round {
+                    let outer = obround(frame, (s0, s1), (l0, line + depth), depth.signum()).ccw();
+                    out.trims.push(Trim { panel, joint: j, region: Region2 { outer, holes: Vec::new() }, line: ends });
+                }
+                continue;
+            }
             let corners = [frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)];
             let outer = if round { obround(frame, (s0, s1), (l0, l1), depth.signum()) } else { Loop2::polygon(&corners) };
             let region = Region2 { outer: outer.ccw(), holes: Vec::new() };
@@ -2766,6 +2804,25 @@ fn band_extent(region: &Region2, place: &Rigid2, frame: &JointFrame, line: f64, 
         }
     }
     extent
+}
+
+/// Where the straight side of panel `panel`'s outline that leaves a joint's zone at `(u, v)`, along
+/// the joint and across it, ends: `way` (1 or -1) is the way across the joint it runs on from there.
+/// `None` where no straight side does.
+fn side_end(sheet: &Sheet, panel: usize, place: &Rigid2, frame: &JointFrame, (u, v): (f64, f64), way: f64) -> Option<(f64, f64)> {
+    // Seen from the joint's frame: along it is x, and across it, toward the `b` panel, is -y.
+    let seen = place.then(&Rigid2::onto(frame.origin, frame.along, Vec2::ZERO, Vec2::X)?);
+    let uv = |q: Vec2| {
+        let p = seen.point(q);
+        (p.x, -p.y)
+    };
+    sheet.panels.get(panel)?.region.outer.segs.iter().find_map(|s| {
+        let Seg2::Line { a, b } = *s else { return None };
+        let (a, b) = (uv(a), uv(b));
+        let (from, to) = if (b.1 - a.1) * way > 0.0 { (a, b) } else { (b, a) };
+        let runs = (to.1 - v) * way > EDGE_TOL && (from.1 - v) * way <= EDGE_TOL;
+        (runs && (from.0 + (to.0 - from.0) * (v - from.1) / (to.1 - from.1) - u).abs() <= REACH_TOL).then_some(to)
+    })
 }
 
 /// How far panel `panel`'s region reaches across a joint from its anchor `at` there: what a bend
