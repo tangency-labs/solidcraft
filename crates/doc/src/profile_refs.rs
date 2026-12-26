@@ -1402,7 +1402,8 @@ fn set_construction(sketch: &mut solidcraft_sketch::Sketch, at: &[usize], constr
 
 /// `pieces` without those inside a hole the picked profile had (`holes`, the curves of each), and
 /// the holes that had a piece. A hole counts while its curves are all drawn: it is every region
-/// they alone bound that has all of them on its outline (holes that overlap bound several). All the pieces are kept when the holes would leave none.
+/// they alone bound that has all of them on its outline (holes that overlap bound several). All
+/// the pieces are kept when the holes would leave none.
 fn without_holes<'a>(ss: &SolvedSketch, pieces: Vec<usize>, holes: &[&'a Vec<String>]) -> (Vec<usize>, Vec<&'a Vec<String>>) {
     use std::collections::BTreeMap;
     if holes.is_empty() {
