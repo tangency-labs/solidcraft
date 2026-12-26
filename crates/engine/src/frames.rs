@@ -1524,7 +1524,8 @@ pub fn reset_inner_undoable() {
     INNER_UNDOABLE.with(|c| c.set(false));
 }
 
-/// An undoable command run inside another changed the design: the outer one saves the step.
+/// An undoable command run inside another changed the design: the outer one saves the step. So does
+/// a command that is mostly view state and has just changed the design (`view.apply`, a view's PMI).
 pub fn note_inner_undoable() {
     INNER_UNDOABLE.with(|c| c.set(true));
 }

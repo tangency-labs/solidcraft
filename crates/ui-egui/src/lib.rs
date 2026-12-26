@@ -2670,6 +2670,9 @@ impl SolveApp {
             let document_id = self.session.document_id.clone();
             control::post_design_saved(self, &document_id, saved_from);
         }
+        if self.session.provisional && id == "view.apply" && r.as_ref().is_ok_and(|reply| reply.get("pmi").is_some()) {
+            file_load::show_pmi_after_rebuild(self, &params);
+        }
         let r = r.map(|mut reply| {
             if let Some(event) = finished_sketch
                 && let Some(reply) = reply.as_object_mut()

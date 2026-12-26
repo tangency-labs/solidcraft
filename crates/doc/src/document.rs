@@ -8886,7 +8886,8 @@ impl Visibility {
     }
 }
 
-/// A saved orbit camera; roll and up default to the original Z-up view for older designs.
+/// A saved orbit camera, and the PMI it shows when it keeps some; roll and up default to the
+/// original Z-up view for older designs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamedView {
     #[serde(default)]
@@ -8905,6 +8906,11 @@ pub struct NamedView {
     /// saved them. A view applied in another frame turns into the design's own frame.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "solidcraft_viewport::frame_or_none")]
     pub frame: Option<solidcraft_viewport::ViewFrame>,
+    /// The PMI the view shows (#36554), by reference; the design's other PMI is hidden when the view
+    /// is restored. None: the camera only, as older designs saved every view. An item that is
+    /// deleted later stays listed and shows nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi: Option<Vec<crate::annotations::PmiRef>>,
 }
 
 /// A named selection (#18716): what was selected, kept under a name to select again in one

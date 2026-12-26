@@ -2530,6 +2530,17 @@ pub(crate) fn wait_for_rebuild(app: &mut SolveApp, id: &str, params: Value) -> R
     Ok(json!({"waiting_for_rebuild": true}))
 }
 
+/// Show the PMI of the named view that `view.apply` with `params` restored in the active tab's saved
+/// model also in the rebuilt design, which comes in with what its file hides. Of views restored one
+/// after the other, the last one counts.
+pub(crate) fn show_pmi_after_rebuild(app: &mut SolveApp, params: &Value) {
+    let tab = app.docs.current_tab();
+    match app.rebuild_queue.iter_mut().rev().find(|(t, _, _)| *t == tab) {
+        Some((_, id, waiting)) if id == "view.apply" => *waiting = params.clone(),
+        _ => app.rebuild_queue.push((tab, "view.apply".into(), params.clone())),
+    }
+}
+
 /// Run the commands waiting for the active tab's rebuild once its rebuilt design is in, in the
 /// order they were asked for; one that fails says so as any command does. Those of a tab closed
 /// meanwhile are dropped.
@@ -2546,8 +2557,14 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
     app.rebuild_queue = rest;
     for (_, id, params) in mine {
+        let camera = app.session.camera;
         if let Err(e) = app.run(&id, params) {
             app.set_status(crate::friendly_error(&id, &e), true);
+        }
+        // Only for the view's PMI ([`show_pmi_after_rebuild`]): the view turned when it was restored,
+        // and stays where the person took it since.
+        if id == "view.apply" {
+            app.session.camera = camera;
         }
     }
 }
@@ -5934,6 +5951,55 @@ M30
         assert!(app.status.as_ref().is_some_and(|s| s.2 && s.0.contains("junk.sc")), "{:?}", app.status);
         assert!(Arc::ptr_eq(&before, &app.session.doc));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A named view restored while the design is still rebuilt shows its PMI in the rebuilt design
+    /// too, whose file hides something else, and does not turn the view a second time.
+    #[test]
+    fn the_pmi_of_a_view_restored_during_the_rebuild_shows_in_the_rebuilt_design() {
+        crate::i18n::install();
+        let part = || {
+            let mut part = solidcraft_engine_app::session();
+            part.execute("solid.box", &json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+            let plane = part.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+            let datums = [0, 20].map(|x| {
+                let datum = json!({"plane": plane, "controls": {"face": [x, 5, 5]}, "at": [x, -10]});
+                part.execute("annotation.datum.add", &datum).unwrap()["id"].as_u64().unwrap()
+            });
+            let camera = json!({"target": [0, 0, 0], "yaw": 0.4, "pitch": 0.3, "distance": 200});
+            for (name, id) in [("First", datums[0]), ("Second", datums[1])] {
+                part.execute("view.save", &json!({"name": name, "camera": camera, "pmi": [{"kind": "datum", "id": id}]})).unwrap();
+            }
+            (part, datums)
+        };
+        let shows =
+            |app: &SolveApp, ids: [u64; 2]| ids.map(|id| app.session.pmi_item_shown(0, &solidcraft_engine::doc::annotations::PmiRef::Datum { id }));
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let (mut saved, shown) = part();
+        saved.provisional = true;
+        saved.read_only = true;
+        assert!(crate::documents::adopt(&mut app, saved));
+        app.run("view.apply", json!({"view": "First"})).unwrap();
+        assert!(app.rebuild_queue.is_empty(), "the camera alone waits for nothing");
+        for view in ["First", "Second"] {
+            app.run("view.apply", json!({"view": view, "pmi": true})).unwrap();
+        }
+        assert_eq!(shows(&app, shown), [false, true], "it shows at once");
+        assert_eq!(app.rebuild_queue.len(), 1, "the last view restored counts");
+        app.follow_view_request(false);
+        app.cam.yaw += 0.5;
+        let turned = app.cam;
+
+        let (rebuilt, ids) = part();
+        assert!(crate::documents::replace_provisional(&mut app, rebuilt));
+        assert_eq!(shows(&app, ids), [true, true], "the rebuilt design comes in as its file has it");
+        run_after_rebuild(&mut app);
+        assert!(app.rebuild_queue.is_empty());
+        assert_eq!(shows(&app, ids), [false, true]);
+        app.follow_view_request(false);
+        assert_eq!(app.cam, turned, "the view the person turned stays");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(shows(&app, ids), [true, true], "one undo step, as in any design");
     }
 
     #[test]

@@ -3095,7 +3095,7 @@ fn sketch_project_names_an_annotation_plane_and_a_spacing_is_measured_between_ce
 }
 
 /// RFC 0025 §5.2: the Annotations folder's type filter hides one kind at a time by its own key, one
-/// undo step each; a kind the folder doesn't have, or a deeper key, is refused.
+/// undo step each, or one item; a kind the folder doesn't have, or a key that names no item, is refused.
 #[test]
 fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     let mut s = Session::new(solidcraft_doc::Document::default());
@@ -3110,7 +3110,24 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     // and so is one weld's symbol, by its weld's id (W87)
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds/3"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/welds/3"));
-    let wrong = ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames", "c0/annotations/welds/x", "c0/annotations/frames/3"];
+    // and one frame, datum or dimension, as a named view hides them (#36554)
+    let items = ["c0/annotations/frames/3", "c0/annotations/datums/5", "c2/annotations/dimensions/3/c4"];
+    run(&mut s, "browser.visibility", json!({"tree_folders": items, "visible": false}));
+    assert!(items.iter().all(|key| s.folder_hidden(key)));
+    let wrong = [
+        "c0/annotations/widgets",
+        "c0/annotations/frames/x",
+        "o:4/annotations/frames",
+        "c0/annotations/welds/x",
+        "c0/annotations/welds/3/4",
+        "c0/annotations/frames/3/4",
+        "c0/annotations/datums/",
+        "c0/annotations/notes/3",
+        "c0/annotations/dimensions/3",
+        "c0/annotations/dimensions/3/",
+        "c0/annotations/dimensions/x/c4",
+        "c0/annotations/dimensions/3/c\n4",
+    ];
     for key in wrong {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
     }

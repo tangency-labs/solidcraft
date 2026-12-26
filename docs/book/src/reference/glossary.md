@@ -964,6 +964,18 @@ from anywhere in the design. It does not change how the Browser lists them, as a
 - **Elsewhere:** saved selection, selection set.
 - **For translators:** a saved choice of items, not the act of selecting.
 
+### named view
+
+A camera kept in the design under a name, so the model can be looked at from there again. It can also
+keep which PMI it shows: dimensions, feature control frames and datums on the model. It holds
+references to them, so several views can show the same item, and deleting a view deletes none.
+
+- **In SolidCraft:** `view.save`, `view.apply`, `view.rename`, `view.delete`, `view.list`; the Named Views
+  folder in the Browser and its views' **Include PMI**; the `named_views` design-file key.
+- **Don't use:** display state (that would be what is hidden and how bodies look, without a camera).
+- **Elsewhere:** saved view, annotation view.
+- **For translators:** a way of looking at the model, not a view on a drawing sheet.
+
 ### note
 
 Text on a sheet or a view of a drawing, in its fields and its words, that may point at the model

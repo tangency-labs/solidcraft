@@ -2298,6 +2298,64 @@ fn named_views_save_restore_rename_and_delete() {
     assert!(app.cam_anim.is_some());
 }
 
+/// #36554: a saved view's menu makes it keep the PMI that shows. Restoring it shows that PMI again and
+/// says what is deleted by now; Update to Current View takes what shows then.
+#[test]
+fn a_named_view_includes_the_pmi_that_shows() {
+    let mut app = sample_app();
+    act(&mut app, &Target::NamedViews, "New Named View");
+    let view = Target::NamedView { name: "Named View1".into() };
+    let has_entry = |app: &SolveApp| context_menu::items(app, &view).iter().any(|i| i.label == "Include PMI");
+    assert!(!has_entry(&app), "a design without PMI has nothing to include");
+
+    app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [200, 200, 0], "body_name": "Block"})).unwrap();
+    let plane = app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+    let mut datum = |x: i32| {
+        let params = json!({"plane": plane, "controls": {"face": [x, 205, 5]}, "at": [x, -10]});
+        app.run("annotation.datum.add", params).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (datum(200), datum(220));
+    let shows = |app: &SolveApp| -> Vec<u64> {
+        let shown = |id: u64| app.session.pmi_item_shown(0, &solidcraft_engine::doc::annotations::PmiRef::Datum { id });
+        if app.session.doc.annotations.planes[0].hidden { Vec::new() } else { [a, b].into_iter().filter(|id| shown(*id)).collect() }
+    };
+    let hide = |app: &mut SolveApp, id: u64| crate::browser::toggle_folder(app, &format!("c0/annotations/datums/{id}"));
+
+    let camera = app.session.doc.named_views[0].clone();
+    hide(&mut app, b);
+    app.cam.set_view(solidcraft_viewport::StandardView::Top);
+    act(&mut app, &view, "Include PMI");
+    assert_eq!(find(&context_menu::items(&app, &view), "Include PMI").checked, Some(true));
+    let kept = app.session.doc.named_views[0].clone();
+    assert_eq!(kept.pmi.as_ref().map(Vec::len), Some(1));
+    assert_eq!(solidcraft_engine::doc::NamedView { pmi: None, ..kept }, camera, "the view's camera stays");
+
+    // Both ways to restore it show its PMI, in one undo step.
+    for (id, params) in [("ui.restoreView", json!({"view": "Named View1"})), ("ui.restoreView", json!({"view": "Named View1", "saved": true}))] {
+        hide(&mut app, a);
+        hide(&mut app, b);
+        assert_eq!(shows(&app), [b]);
+        let steps = app.session.undo.len();
+        context_menu::run_item(&mut app, &crate::ui_kit::Item::action(id, "Restore", "home").with(params), pos2(0.0, 0.0));
+        assert_eq!((shows(&app), app.session.undo.len()), (vec![a], steps + 1));
+    }
+    // Show Datums in the folder's menu brings back the one hidden on its own.
+    let folder = crate::model_annotations::folder_items(&app, 0);
+    context_menu::run_item(&mut app, &find(&folder, "Show Datums"), pos2(0.0, 0.0));
+    assert_eq!(shows(&app), [a, b]);
+    act(&mut app, &view, "Update to Current View");
+    assert_eq!(app.session.doc.named_views[0].pmi.as_ref().map(Vec::len), Some(2));
+
+    hide(&mut app, a);
+    app.run("annotation.datum.delete", json!({"datum": a})).unwrap();
+    find(&crate::model_annotations::folder_items(&app, 0), "Hide Datums");
+    act(&mut app, &view, "Restore");
+    let said = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(said.contains("no longer in the design: 1"), "{said}");
+    act(&mut app, &view, "Include PMI");
+    assert!(app.session.doc.named_views[0].pmi.is_none(), "off, it keeps the camera only");
+}
+
 #[test]
 fn units_menu_changes_the_design_units_and_new_designs_take_the_preference() {
     let mut app = sample_app();

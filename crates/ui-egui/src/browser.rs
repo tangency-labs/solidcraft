@@ -387,6 +387,7 @@ use std::sync::{Arc, Weak};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::annotations::PmiRef;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{BrowserEntry, Document, FeatureKind};
 
@@ -4136,27 +4137,36 @@ pub fn restore_view(app: &mut SolveApp, name: &str) {
         app.animate_view(v);
         return;
     }
-    if app.run("view.apply", json!({ "view": name })).is_ok() {
-        app.follow_view_request(true);
+    apply_view(app, json!({ "view": name }));
+}
+
+/// Turn the camera to the saved view called `name`, also when a standard view has that name:
+/// `view.apply` reads a name as a standard view first, so a view saved as `Top` would restore the
+/// standard one.
+pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
+    apply_view(app, json!({ "view": name, "saved": true }));
+}
+
+/// Run `view.apply` and turn the viewport with it, animated, and show the PMI the view keeps. PMI it keeps
+/// that is deleted by now is said: the view shows less than it was saved with.
+fn apply_view(app: &mut SolveApp, mut params: Value) {
+    params["pmi"] = json!(true);
+    let Ok(reply) = app.run("view.apply", params) else { return };
+    app.follow_view_request(true);
+    if let Some(missing) = reply["pmi"]["missing"].as_array().filter(|missing| !missing.is_empty()) {
+        app.set_localized_status(tr!("ui.view_pmi_missing", count = &missing.len().to_string()), false);
     }
 }
 
-/// Turn the camera to the saved view called `name`, by its own camera: `view.apply` reads a
-/// name as a standard view first, so a view saved as `Top` would restore the standard one. The
-/// camera is set as `view.apply` sets it (it refuses a camera that carries its own `up`).
-pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
-    let frame = app.session.doc.view_frame;
-    let saved = app.session.doc.named_views.iter().find(|v| v.name == name);
-    let Some(camera) = saved.map(|v| solidcraft_engine::named_view_camera(v).in_frame(frame)) else { return };
-    app.session.camera = Some(camera);
-    app.follow_view_request(true);
-}
-
-/// Save the current camera as a named view.
+/// Save the current camera as a named view. A view that keeps PMI is saved with the PMI that shows now.
 pub fn save_view(app: &mut SolveApp, name: Option<&str>) -> Option<String> {
     // With its frame always said, so a camera still in another frame saves the view it shows.
     let cam = serde_json::to_value(app.cam.captured()).ok()?;
-    let r = app.run("view.save", json!({ "name": name, "camera": cam })).ok()?;
+    let mut params = json!({ "name": name, "camera": cam });
+    if app.session.doc.named_views.iter().any(|v| Some(v.name.as_str()) == name && v.pmi.is_some()) {
+        params["pmi"] = json!("shown");
+    }
+    let r = app.run("view.save", params).ok()?;
     app.tree.collapsed.remove("namedviews");
     app.tree.expanded.insert("namedviews".into());
     r.get("view").and_then(Value::as_str).map(str::to_string)
@@ -4164,14 +4174,30 @@ pub fn save_view(app: &mut SolveApp, name: Option<&str>) -> Option<String> {
 
 /// The menu of a named view.
 pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
-    let saved = app.session.doc.named_views.iter().any(|v| v.name == name);
-    vec![
+    let view = app.session.doc.named_views.iter().find(|v| v.name == name);
+    let saved = view.is_some();
+    let mut items = vec![
         Item::action("ui.restoreView", "Restore", "home").with(json!({ "view": name })),
         Item::action("ui.updateView", "Update to Current View", "perspective").with(json!({ "view": name })).on_if(saved),
+    ];
+    // The view's own camera stays: the entry changes only whether it keeps the PMI that shows now.
+    if let Some(view) = view.filter(|v| v.pmi.is_some() || app.session.doc.annotations.has_pmi()) {
+        let camera = solidcraft_engine::named_view_camera(view).captured();
+        let keeps = view.pmi.is_some();
+        let mut item = Item::action("view.save", tr!("ui.view_include_pmi"), "eye").checked(keeps).with(json!({
+            "name": name,
+            "camera": camera,
+            "pmi": if keeps { Value::Null } else { json!("shown") },
+        }));
+        item.tip = Some(tr!("ui.view_include_pmi_tip").to_string());
+        items.push(item);
+    }
+    items.extend([
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "view": name })).on_if(saved),
         Item::action("view.delete", "Delete", "delete").with(json!({ "view": name })).on_if(saved),
-    ]
+    ]);
+    items
 }
 
 /// The Analysis folder: a row per saved section of the design, each with an eye to show it beside
@@ -6554,7 +6580,11 @@ pub(crate) fn sketch_dims(
     }
     let doc = &app.session.doc;
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
-    for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
+    // An annotation plane's dimensions can be hidden one by one too, by a view that keeps PMI.
+    let component = doc.annotations.plane(id).filter(|_| annotation && !app.session.visibility.hidden_folders.is_empty()).map(|p| p.component);
+    let shown =
+        |dimension: &str| component.is_none_or(|c| app.session.pmi_item_shown(c, &PmiRef::Dimension { plane: id, id: dimension.to_string() }));
+    for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str()) && shown(&c.id)) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
