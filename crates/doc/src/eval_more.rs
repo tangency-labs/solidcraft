@@ -467,7 +467,9 @@ fn walls_before_fitting(
     at: Option<&crate::Mat>,
     own: &[WallSide],
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } = &f.kind else {
+    let FeatureKind::Rib { side_offset, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } =
+        &f.kind
+    else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -508,8 +510,23 @@ fn walls_before_fitting(
     } else {
         vec![ss.chain_order(curves).unwrap_or_else(|_| curves.clone())]
     };
+    let offset = side_offset.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or_default();
+    if offset != 0.0 && !*normal {
+        return Err(DocError::Invalid("a side offset requires Normal direction".into()));
+    }
+    let plane = ss.plane;
     let mut tools = Vec::new();
     for (i, g) in groups.iter().enumerate() {
+        // Each Web line has its own left side. Always start at the unshifted
+        // frame, including the transformed frame of a mirror or pattern copy.
+        if offset != 0.0 {
+            let line = g.first().and_then(|id| ss.sketch.curve_index(id)).map(|i| ss.sketch.exact_pieces(i));
+            let ([_], Some([Seg2::Line { a, b }])) = (g.as_slice(), line.as_deref()) else {
+                return Err(DocError::Invalid("a side offset needs one straight sketch line per wall".into()));
+            };
+            ss.plane =
+                cad_geom::sketch::plane_beside_line(plane, *a, *b, offset).ok_or_else(|| DocError::Invalid("invalid line or side offset".into()))?;
+        }
         tools.push(if *normal {
             let draft = RibDraft { both_sides: normal_there, ..draft };
             // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored

@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.rib_side_offset": "الإزاحة الجانبية"
+  },
+  "de": {
+    "ui.rib_side_offset": "Seitlicher Versatz"
+  },
+  "en": {
+    "ui.rib_side_offset": "Side offset"
+  },
+  "he": {
+    "ui.rib_side_offset": "היסט צדי"
+  },
+  "ja": {
+    "ui.rib_side_offset": "横方向のオフセット"
+  },
+  "ko": {
+    "ui.rib_side_offset": "측면 오프셋"
+  },
+  "vi": {
+    "ui.rib_side_offset": "Độ lệch ngang"
+  },
+  "zh": {
+    "ui.rib_side_offset": "侧向偏移"
+  }
+}

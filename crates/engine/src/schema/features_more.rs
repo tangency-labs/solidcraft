@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::config::NameList;
+use super::hole::{blank_or_length, blank_or_length_schema};
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, DomeShapeParam,
@@ -106,6 +107,11 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "rib_pull")]
     #[schemars(with = "Option<AxisDir>")]
     pub pull: Option<AxisDir>,
+    /// Signed offset of the wall center, positive to the left of each straight line as drawn.
+    /// Requires Normal direction for a nonzero offset. Defaults to zero.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub side_offset: Option<LengthExpr>,
     /// True: the wall grows to the other side of the curves. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
