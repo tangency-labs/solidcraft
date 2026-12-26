@@ -641,8 +641,7 @@ mod tests {
         // The geometric tolerance's own attributes: name, description, magnitude, toleranced aspect.
         let gt = |e: &p21::Entity| e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params()).to_vec();
         assert_eq!(tolerances[1].params().len(), 5, "perpendicularity carries its datum system");
-        assert_eq!(tolerances[3].params().len(), 6, "circular runout: datum system and its unset angle");
-        assert_eq!(tolerances[3].params()[5], p21::Param::Null);
+        assert_eq!(tolerances[3].params().len(), 5, "circular runout has no attribute of its own in any AP242 edition, only its datum system");
         let value = |e: &p21::Entity| {
             let m = ex.get(gt(e)[2].as_ref_id().unwrap()).unwrap();
             assert_eq!(m.name(), "LENGTH_MEASURE_WITH_UNIT");

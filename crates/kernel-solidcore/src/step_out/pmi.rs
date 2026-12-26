@@ -66,7 +66,6 @@ trait PmiToleranceKindStep {
     fn entity(self) -> &'static str;
     fn needs_datums(self) -> bool;
     fn takes_no_datums(self) -> bool;
-    fn own_params(self) -> &'static str;
 }
 
 impl PmiToleranceKindStep for PmiToleranceKind {
@@ -109,12 +108,6 @@ impl PmiToleranceKindStep for PmiToleranceKind {
     /// Whether the form tolerance has no datum at all.
     fn takes_no_datums(self) -> bool {
         matches!(self, Self::Straightness | Self::Flatness | Self::Roundness | Self::Cylindricity)
-    }
-
-    /// The entity's own explicit attributes after the inherited ones: the circular runout's
-    /// optional angle, left unset.
-    fn own_params(self) -> &'static str {
-        if self == Self::CircularRunout { "$" } else { "" }
     }
 }
 
@@ -560,11 +553,10 @@ pub fn write_pmi(
         let base = format!("{},'',{},{}", string(&t.name), r(magnitude), r(aspect));
         let datum_ref = system.map(|system| refs(&[system]));
         let tolerance = if t.material.is_none() && (datum_ref.is_none() || t.kind.needs_datums()) {
-            let params: Vec<&str> =
-                [Some(base.as_str()), datum_ref.as_deref(), Some(t.kind.own_params())].into_iter().flatten().filter(|p| !p.is_empty()).collect();
+            let params: Vec<&str> = [Some(base.as_str()), datum_ref.as_deref()].into_iter().flatten().collect();
             out.add(&format!("{}({})", t.kind.entity(), params.join(",")))
         } else {
-            let mut records: Vec<(&str, String)> = vec![("GEOMETRIC_TOLERANCE", base), (t.kind.entity(), t.kind.own_params().to_owned())];
+            let mut records: Vec<(&str, String)> = vec![("GEOMETRIC_TOLERANCE", base), (t.kind.entity(), String::new())];
             if let Some(datum_ref) = datum_ref {
                 records.push(("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE", datum_ref));
             }
