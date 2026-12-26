@@ -6868,13 +6868,13 @@ impl Document {
     /// another feature, a hole at its given point or at several sketch points, or one whose place
     /// can't be worked out now.
     pub fn hole_position_now(&self, st: &ModelState, f: &Feature) -> Option<Vec3> {
-        let FeatureKind::Hole { position, at, points, .. } = &f.kind else { return None };
+        let FeatureKind::Hole { position, at, points, direction, .. } = &f.kind else { return None };
         let i = self.feature_index(f.id)?;
         let vals = evaluation_values_for_state(self, i, st, &self.param_defs(), &self.driven_params()).0;
         match points {
             Some(sp) if !sp.single => None,
             None if at.is_none() => None,
-            _ => single_hole_position(self, &vals, st, position, at, points).ok(),
+            _ => single_hole_position(self, &vals, st, position, at, points, direction).ok(),
         }
     }
 
@@ -21815,7 +21815,7 @@ pub(crate) fn hole_spots<'a>(
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
-            let p = single_hole_position(doc, vals, st, position, at, points)?;
+            let p = single_hole_position(doc, vals, st, position, at, points, direction)?;
             if *from_position {
                 // The start is the position, in the air by intent; only one inside the material
                 // (a sealed void nobody can see) is said, as for a free start in a component.
@@ -22009,9 +22009,10 @@ fn moved_object(at: &crate::construct::ObjectAt, m: &crate::Mat, carried: Option
 }
 
 /// Whether face slot `k` of `kind` is a hole's To face: after its position when the position is a
-/// pick, first for a hole at sketch points, which picks no position.
+/// pick, first for a hole at sketch points, which picks no position unless it is drilled onto its
+/// face ([`crate::SketchPoints::onto_face`]).
 fn hole_to_slot(kind: &FeatureKind, k: usize) -> bool {
-    matches!(kind, FeatureKind::Hole { to: Some(_), to_ref: None, points, .. } if k == usize::from(points.is_none()))
+    matches!(kind, FeatureKind::Hole { to: Some(_), to_ref: None, points, .. } if k == usize::from(points.as_ref().is_none_or(|sp| sp.onto_face)))
 }
 
 /// A To Object depth `d` along the hole: refused unless it lies ahead of the hole.
@@ -22097,7 +22098,7 @@ fn hole_spots_raw<'a>(
         }
         _ => {
             let dir = self::direction(vals, direction, "direction")?;
-            let p = single_hole_position(doc, vals, st, position, at, points)?;
+            let p = single_hole_position(doc, vals, st, position, at, points, direction)?;
             if *from_position {
                 return Ok((vec![HoleSpot { at: p, point: None }], dir));
             }
@@ -22130,12 +22131,26 @@ fn single_hole_position(
     position: &crate::FacePick,
     at: &Option<crate::PointExpr>,
     points: &Option<crate::SketchPoints>,
+    direction: &crate::DirExpr,
 ) -> Result<Vec3> {
     let Some(sp) = points else { return hole_position(vals, position, at) };
     let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
     let id = sp.ids.first().ok_or_else(|| DocError::Invalid("a Single hole needs its sketch point".into()))?;
     let p = ss.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("sketch point `{id}`")))?;
-    Ok(ss.plane.to_world(p.pos))
+    let p = ss.plane.to_world(p.pos);
+    if !sp.onto_face {
+        return Ok(p);
+    }
+    // Off the face it was placed on (#34771): the point moved along the axis onto the plane of
+    // that face, which `position` picks (and follows), and it must land on the face.
+    let dir = self::direction(vals, direction, "direction")?;
+    let q = p + dir * (position.0 - p).dot(dir);
+    if !(q.is_finite() && on_a_face_exactly(st, q)) {
+        return Err(DocError::Invalid(format!(
+            "sketch point `{id}`, moved along the hole's axis onto the plane of its face, falls outside the face: move the point over the face or pick another face"
+        )));
+    }
+    Ok(q)
 }
 
 /// A hole's (#37), a cylinder's (#6380) or a cone's (#24230) reference edges; none for any other

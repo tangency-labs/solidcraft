@@ -1,0 +1,18 @@
+{
+  "en": {
+    "prefs.design_tools.hole_off_face_points": "Snap to sketch points off the face",
+    "prefs.design_tools.hole_off_face_points_help": "A click near a point of a sketch on another plane puts the hole where the point lands on the face, and the hole follows the point."
+  },
+  "de": {
+    "prefs.design_tools.hole_off_face_points": "An Skizzenpunkte außerhalb der Fläche fangen",
+    "prefs.design_tools.hole_off_face_points_help": "Ein Klick nahe einem Punkt einer Skizze auf einer anderen Ebene setzt die Bohrung dorthin, wo der Punkt auf der Fläche landet, und die Bohrung folgt dem Punkt."
+  },
+  "ja": {
+    "prefs.design_tools.hole_off_face_points": "面の外にあるスケッチ点にスナップ",
+    "prefs.design_tools.hole_off_face_points_help": "別の平面にあるスケッチの点の近くをクリックすると、その点が面上に落ちる位置に穴を置き、穴は点に追従します。"
+  },
+  "zh": {
+    "prefs.design_tools.hole_off_face_points": "捕捉面外的草图点",
+    "prefs.design_tools.hole_off_face_points_help": "在另一平面上草图的点附近单击，会把孔放在该点落到面上的位置，并且孔会跟随该点。"
+  }
+}

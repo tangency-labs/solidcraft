@@ -1508,6 +1508,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `hole_group` (default false: the holes one Hole command makes, two or more, go into a feature folder in History, closed at first)
 - `hole_last` (default null: the settings of the last new Hole applied with `hole_remember` on, in a Hole preset's form, without geometry references; set by the app, kept when defaults are restored; a row this version can't read is dropped)
 - `hole_moves` (default false: a placed Single hole has a drag handle (`hole:<n>`), and a pick on a face that has a hole moves it there)
+- `hole_off_face_points` (default true: a Single hole's pick near a sketch point off the picked flat face, such as a point of a sketch on another plane or a projected circle centre, takes the point where it lands on the face along its normal, and the hole follows it; false: such a pick stays where it was clicked, as before #34771)
 - `hole_remember` (default false; a mode of the Hole tool, set in the Options of a new Hole's dialog, not on a Preferences page: a new Hole opens with `hole_last`, the type, sizes, extent and thread or clearance of the last new hole applied, never its picks; kept across restarts; settings that don't evaluate in the open design are left out)
 - `hole_several` (default false: a face takes several Single holes; a pick elsewhere on a face that has a hole adds another, and a pick on a hole takes it out)
 - `hole_snaps` (default false: a Single hole snaps to its face's middle and round edges' centres)

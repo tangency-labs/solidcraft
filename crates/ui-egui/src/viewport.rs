@@ -10219,7 +10219,7 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
                 .or_else(|| hits.iter().find_map(|h| crate::sketch_modify_ui::entities_candidate(d, &app.session, h).map(|s| (h.clone(), s))));
             return (pick, false);
         }
-        let snap = d.face_snap(&app.session, hits);
+        let snap = d.face_snap(&app.session, hits, crate::hole_place::drops_off_face(app));
         let snaps = crate::dialogs_assembly::takes_snaps(d);
         let take = |h: &Hit| {
             d.candidate_on(&app.session, h, snap.as_ref())
@@ -10304,7 +10304,7 @@ pub fn candidates(app: &SolveApp, hits: &[Hit]) -> Vec<(Hit, Sel)> {
         }
         // The face under the cursor is looked up once for every sketch point a face place may
         // snap to, before Select Other caps its rows.
-        let snap = d.face_snap(&app.session, hits);
+        let snap = d.face_snap(&app.session, hits, crate::hole_place::drops_off_face(app));
         let snaps = crate::dialogs_assembly::takes_snaps(d);
         return hits
             .iter()

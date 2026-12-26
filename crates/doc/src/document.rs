@@ -2054,7 +2054,10 @@ pub enum FeatureKind {
     },
     /// A drilled hole (simple, counterbore or countersink) at a point, into the material.
     Hole {
-        #[walk(pick_if = points.is_none())]
+        /// The hole's place on its face; for a hole at sketch points, the point it was first
+        /// drilled at, unless it is drilled onto its face ([`SketchPoints::onto_face`]), which
+        /// this picks.
+        #[walk(pick_if = points.as_ref().is_none_or(|sp| sp.onto_face))]
         position: FacePick,
         /// The position as length expressions, when it was given that way (#1678): the hole is
         /// drilled where they evaluate, and follows the parameters. `position` keeps the point
@@ -5815,6 +5818,12 @@ pub struct SketchPoints {
     /// the hole's `direction` (into the face it was placed on) rather than across the sketch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single: bool,
+    /// A Single hole at a point off the face it was placed on, such as a point of a sketch on
+    /// another plane or a projected circle centre (#34771): the point moves along the hole's
+    /// `direction` onto the plane of that face, which the hole's `position` picks, and the hole
+    /// is drilled there. Both the point and the face are followed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub onto_face: bool,
     /// Keep the old position-numbered face names while the original selection is intact.
     /// Once a point is gone, those names would refer to other holes, so use point names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

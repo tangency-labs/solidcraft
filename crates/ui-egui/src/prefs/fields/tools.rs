@@ -45,6 +45,11 @@ macro_rules! tools_preferences {
             /// hole moves the hole there (`hole_place`). Off by default: a second pick on its face takes
             /// the hole out, and a hole is moved by taking it out and picking again.
             hole_moves: bool = false, PAGE_TOOLS => check("Move holes by clicking or dragging");
+            /// A Single hole's pick near a sketch point that lies off the picked face (a sketch on
+            /// another plane, a projected circle centre) takes the point, where it lands on the face
+            /// along the face's normal, and the hole follows it (#34771). On by default; off: such a
+            /// pick stays where it was clicked, as before.
+            hole_off_face_points: bool = true, PAGE_TOOLS => check_id("prefs.design_tools.hole_off_face_points");
             /// A face takes several Single holes: a pick elsewhere on a face that has a hole adds another,
             /// and a pick on a hole takes it out (`hole_place`). Off by default: a face takes one Single
             /// hole, and a second pick on it takes the hole out (or moves it, with `hole_moves`).

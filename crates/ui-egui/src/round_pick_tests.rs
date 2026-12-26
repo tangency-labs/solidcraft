@@ -262,7 +262,7 @@ fn point_inputs_take_a_circles_centre() {
     h.app.start("solid.hole");
     let d = h.app.dialog.clone().unwrap();
     let hits = [hit(&rim), hit(&cap)];
-    let snap = d.face_snap(&h.app.session, &hits);
+    let snap = d.face_snap(&h.app.session, &hits, true);
     let Some(Sel::Face { point, .. }) = d.candidate_on(&h.app.session, &hit(&rim), snap.as_ref()) else { panic!("no place") };
     assert!(point.dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6, "{point:?}");
 }

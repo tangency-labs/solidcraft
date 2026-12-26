@@ -5395,6 +5395,55 @@ fn hole_direction_is_checked_for_single_sketch_holes() {
     }
 }
 
+/// #34771: a Single hole at a point of a sketch off its face (here on the bottom face's plane,
+/// below the top face it is drilled into) goes where the point, moved along the face's normal,
+/// lands on the face, and follows the point. A point that lands off the face is refused.
+#[test]
+fn a_single_hole_at_a_sketch_point_off_its_face_is_drilled_where_the_point_lands_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Below"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [12, 9], "radius": 4, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let hole =
+        json!({"sketch": "Below", "points": ["c1.center"], "single": true, "position": [12, 9, 20], "diameter": 5, "depth": 10, "name": "Hole1"});
+    run(&mut s, "solid.hole", hole.clone());
+    let f = s.doc.find_feature("Hole1").unwrap();
+    assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { points: Some(sp), .. } if sp.single && sp.onto_face), "{:?}", f.kind);
+    let id = f.id;
+    let class = |s: &Session, p: [f64; 3]| s.model.state().bodies.first().unwrap().body.classify_point(p.into()).unwrap();
+    let drilled = |s: &mut Session, x: f64| {
+        assert!(s.model.result(id).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(id).map(|r| &r.error));
+        let v = volume(s);
+        assert!((v - (24_000.0 - PI * 2.5 * 2.5 * 10.0)).abs() < 1e-6, "one hole 10 deep: {v}");
+        assert_eq!(class(s, [x, 9.0, 15.0]), solidcraft_kernel::PointClass::Outside, "drilled down from the top face at x = {x}");
+        assert_eq!(class(s, [x, 9.0, 5.0]), solidcraft_kernel::PointClass::Inside, "and 10 deep");
+    };
+    drilled(&mut s, 12.0);
+    // The point moves: the hole follows it.
+    run(&mut s, "sketch.edit", json!({"sketch": "Below"}));
+    run(&mut s, "sketch.move_point", json!({"point": "c1.center", "to": [25, 9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    drilled(&mut s, 25.0);
+    assert_eq!(class(&s, [12.0, 9.0, 15.0]), solidcraft_kernel::PointClass::Inside, "the old place is solid again");
+    // The point moves past the face's edge: the hole says so.
+    run(&mut s, "sketch.edit", json!({"sketch": "Below"}));
+    run(&mut s, "sketch.move_point", json!({"point": "c1.center", "to": [55, 9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("falls outside the face"), "{error}");
+
+    // Made with the point off the face already, or with `position` off every face: refused.
+    let before = (*s.doc).clone();
+    assert!(s.execute("solid.hole", &hole).is_err(), "the point lands past the face");
+    assert_eq!(*s.doc, before);
+    let mut off = hole;
+    off["position"] = json!([12, 9, 25]);
+    let why = s.execute("solid.hole", &off).unwrap_err().to_string();
+    assert!(why.contains("not on a face"), "{why}");
+    assert_eq!(*s.doc, before);
+}
+
 /// Additive extrusions default to joining even when only a profile side touches material.
 #[test]
 fn auto_extrude_joins_side_contact_elbow_and_keeps_new_body_explicit() {

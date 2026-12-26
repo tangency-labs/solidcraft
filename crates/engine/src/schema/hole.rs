@@ -52,7 +52,10 @@ pub struct HoleParams {
     #[serde(default)]
     pub flip: Option<bool>,
     /// With one sketch point and no `flip`: a Single hole that follows the point, drilled into the
-    /// face there rather than square to the sketch. Default: false.
+    /// face there rather than square to the sketch. With a `position` on a face too, the point may
+    /// lie off that face (a sketch on another plane, a projected circle centre): the hole goes
+    /// where the point, moved along the face's normal (or `direction`), meets the face, and
+    /// follows both the point and the face. Default: false.
     #[serde(default)]
     pub single: Option<bool>,
     #[serde(default)]

@@ -6552,7 +6552,7 @@ fn hole_keeps_planar_point_when_a_3d_wire_point_is_nearer() {
         hits.iter().find(|hit| matches!(hit, Hit::SketchPoint { id, .. } if id == "hole_point")).expect("Hole retains the nearby planar point");
     assert!(!hits.iter().any(|hit| matches!(hit, Hit::SketchPoint3d { .. })));
     let d = h.app.dialog.as_ref().unwrap();
-    let snap = d.face_snap(&h.app.session, &hits);
+    let snap = d.face_snap(&h.app.session, &hits, true);
     let selected = d.candidate_on(&h.app.session, planar, snap.as_ref()).expect("point snaps onto the face");
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![selected];
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
@@ -6603,7 +6603,7 @@ fn hole_does_not_freeze_or_preselect_a_drawn_3d_wire_point() {
     let Sel::Face { body, index, point } = face(&app, at) else { panic!("top face") };
     let face = Hit::Face { body, index, point };
     let node = Hit::SketchPoint3d { sketch, id: format!("{wire}:2"), at };
-    assert!(d.face_snap(&app.session, &[face.clone(), node.clone()]).is_none());
+    assert!(d.face_snap(&app.session, &[face.clone(), node.clone()], true).is_none());
     assert!(d.candidate(&app.session, &node).is_none());
     assert!(d.candidate(&app.session, &face).is_some(), "ordinary face placement still works");
     if let Kind::Hole { opts, .. } = &mut d.kind {
