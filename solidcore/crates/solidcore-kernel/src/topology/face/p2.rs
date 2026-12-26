@@ -87,7 +87,8 @@
 //!   move of its end turned a sphere's meridian, a line in UV, up to 69 mm off its edge. Where
 //!   either trim is seen farther from its edge than the tolerance of its edge and of the corner,
 //!   and was not before (`leaves_edge`), both are put back and the gap stays, as one too wide
-//!   to close does.
+//!   to close does. Beside a pole is where the trim moved over ten times as far as its end
+//!   (`turned_at_a_pole`): a surface's pole can lie far from the corner.
 //! - **Not upstream (#14257): the end move is spread.** Upstream moves each trim's end
 //!   control point alone onto the vertex's UV point, which turns the end control leg by
 //!   any angle when the gap is not small against it (WR-794). Here the control points
