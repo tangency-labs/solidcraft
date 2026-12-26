@@ -11,7 +11,7 @@ use solidcore_ops::{make_box, make_cylinder, shell, BooleanOp, CheckLevel};
 fn shelled(at: f64, past: f64) -> Result<f64, String> {
     let block = make_box([0.0; 3], [33.0, 13.0, 17.0]).unwrap();
     let hole = make_cylinder([at, 13.0 - 4.7 + past, -1.0], 2.0, 19.0).unwrap();
-    let mut b = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let b = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
     let order = b.to_record().unwrap().1;
     let open = b.face_at(&order, [1.0, 13.0, 8.0], 1e-3).unwrap();
     shell(&b, &order, &[open.expect("the top")], -2.7).map_err(|e| e.to_string())?;
