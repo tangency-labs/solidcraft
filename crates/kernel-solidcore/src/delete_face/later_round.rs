@@ -720,7 +720,8 @@ struct Inside;
 
 impl Inside {
     fn enter() -> Option<Inside> {
-        (!INSIDE.with(|i| i.replace(true))).then_some(Inside)
+        // (made only where it is given: one dropped here would end the hold of the one there is)
+        (!INSIDE.with(|i| i.replace(true))).then(|| Inside)
     }
 }
 
