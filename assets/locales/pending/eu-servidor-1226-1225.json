@@ -1,0 +1,25 @@
+{
+  "eu": {
+    "diagnostic.boundary_side_eased": "Muga-gainazala: {side} aldean zeharreko tangentea {strength} indarrera laburtu da, luzera osoan gainazala bertan bere buruaren gainera itzuliko litzatekeelako",
+    "diagnostic.boundary_side_turns_back": "Muga-gainazala: gainazala {side} inguruan bere buruaren gainera itzultzen da, eta Josteak ez du onartzen: probatu beste tangente-indar edo jarraitutasun bat bertan",
+    "joint.limit_budget": "{side}: bilaketa lanik gabe geratu da {value} arte egiaztatu ondoren",
+    "measure.enclosed_area": "Inguratutako azalera",
+    "measure.enclosed_hint": "aukeratu begizta itxi baten ertz guztiak",
+    "measure.enclosed_option": "Hainbat ertzen barruko azalera",
+    "prefs.browser_scroll_wheel.help_desktop": "Automatikoak bi hatzeko korritzearekin lerratzen du, ukipen-paneletan espero den bezala, eta arratoi-gurpil koskaduekin zoom egiten du. Beti zoom aukerak korritze bertikalarekin zoom egiten du, korritze leuneko arratoi-gurpilekin ere; sakatu Maius edo nabigazio-aldatzaileak lerratzeko.",
+    "section.binding": "Posizioa",
+    "section.detach": "Askatu",
+    "section.fixed": "Finkoa",
+    "section.follow": "Jarraitu erreferentzia",
+    "section.instance": "Instantzia",
+    "section.keep_world": "Mantendu uneko munduko posizioa",
+    "section.pick_support": "Aukeratu jarraitzeko eraikuntza-plano, ardatz, aurpegi edo ertz bat.",
+    "section.reattach": "Berriro lotu",
+    "section.stale": "Erreferentzia ez dago erabilgarri. Azken ebakia erakusten da. Berriro lotu edo askatu.",
+    "ui.drawing_dimension_tool.slot_centre": "Neurtu artekaren zentrotik",
+    "ui.fullness": "Betetasuna",
+    "ui.fullness_boundary_tip": "Gainazalaren erdialdea zenbat mugitzen den: 0 gainazal arrunta da, gehiagok alde batera bultzatzen du, gutxiagok bestera. Bi kurbaren artean, alde irekiek duten kurbadura aldatzen du.",
+    "ui.fullness_patch_tip": "Adabakiaren erdialdea zenbat altxatzen den: 0 adabaki arrunta da, gehiagok betetzen du, gutxiagok laundu egiten du. Posizioan (G0) dagoen irekiera lau batek lau jarraitzen du.",
+    "ui.surface_fillet_hold_line": "Eutsi-lerroa"
+  }
+}
