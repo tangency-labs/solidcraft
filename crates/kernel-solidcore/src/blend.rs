@@ -2289,7 +2289,8 @@ fn left_by_a_chamfer(body: &Body, among: &[usize], e: usize, s: &EdgeSought) -> 
             // face i of the one edge is face j of the other: the chamfer; the faces beyond it
             let (Some((a, _)), Some((b, _))) = (sides.get(i), others.get(j)) else { continue };
             let (Some((_, m)), Some((_, n))) = (sides.get(1 - i), others.get(1 - j)) else { continue };
-            if a == b && (m.dot(*n) - want).abs() < (own_turn - want).abs() {
+            let beyond = solidcore_ops::measure::cosine_between((*m).into(), (*n).into());
+            if a == b && (beyond - want).abs() < (own_turn - want).abs() {
                 return Ok(true);
             }
         }

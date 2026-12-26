@@ -625,6 +625,12 @@ pub fn angle_between_deg(a: Vec3, b: Vec3) -> f64 {
     det::atan2(a.cross(b).length(), a.dot(b)).to_degrees()
 }
 
+/// The cosine of the angle between two unit directions.
+#[must_use]
+pub fn cosine_between(a: Vec3, b: Vec3) -> f64 {
+    a.dot(b)
+}
+
 /// How far point `p` lies from the line through `origin` along `dir`.
 #[must_use]
 pub fn distance_to_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {

@@ -1034,6 +1034,12 @@ pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool
     solidcore::query::edge_turn::directions_aligned(Vec3::from(a), Vec3::from(b), min_cos, unsigned)
 }
 
+/// The cosine of the angle between two unit directions (`query::edge_turn::cosine_between`).
+#[must_use]
+pub fn cosine_between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::cosine_between(Vec3::from(a), Vec3::from(b))
+}
+
 /// How far two stretches of one line overlap: each of `a` and `b` is an axis (origin, direction)
 /// and a span along it from its origin; 0 unless the axes are one line within `dist_tol` and
 /// `turn_tol` (`query::edge_turn::coaxial_overlap`).

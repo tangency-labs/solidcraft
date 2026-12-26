@@ -116,7 +116,7 @@ pub fn edge_beside(body: &Body, edge: usize, at: Vec3) -> Result<Option<EdgeBesi
     match solidcore_ops::datum::edge_beside(ops, order, body.record(), edge, at.into()) {
         Ok(found) => found
             .map(|b| {
-                let faces_turn = edge_normals(body, edge, at)?.map(|[(_, a), (_, b)]| a.dot(b));
+                let faces_turn = edge_normals(body, edge, at)?.map(|[(_, a), (_, b)]| solidcore_ops::measure::cosine_between(a.into(), b.into()));
                 Ok(EdgeBeside { direction: Vec3::from(b.direction), across: b.across, past: b.past, to_end: b.to_end, faces_turn })
             })
             .transpose(),
