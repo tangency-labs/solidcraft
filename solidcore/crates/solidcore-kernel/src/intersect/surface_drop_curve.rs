@@ -2315,14 +2315,14 @@ impl<'s> SurfaceDropCurve<'s> {
                 // its start goes into the span before it, or its end into the one after
                 if let Some(before) = before {
                     if self.one_span_follows(k, before, b)? {
-                        self.base.curve_points.remove(at);
+                        self.base.curve_points.retain(|&p| p != a);
                         at -= 1;
                         continue;
                     }
                 }
                 if let Some(after) = after {
                     if self.one_span_follows(k, a, after)? {
-                        self.base.curve_points.remove(at + 1);
+                        self.base.curve_points.retain(|&p| p != b);
                         continue;
                     }
                 }
