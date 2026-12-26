@@ -3681,31 +3681,33 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
     s.visibility = visibility;
     Ok(match moved? {
         Some(free) => {
-            follow_moved_body(s, name, &free);
+            follow_moved_bodies(s, &BTreeMap::from([(name.to_string(), free)]));
             Aside::Moved
         }
         None => Aside::Kept(remove),
     })
 }
 
-/// The display state a removed body has under `old` (hidden, locked, opacity, what an Isolate
-/// put back) follows it to `new`, as a rename's refresh does for a body in the model.
-fn follow_moved_body(s: &mut Session, old: &str, new: &str) {
+/// The display state bodies have under their old names (hidden, locked, opacity, what an Isolate
+/// put back) follows each to its new one (`names`), as a rename's refresh does for a body in the
+/// model.
+pub(in crate::cmd) fn follow_moved_bodies(s: &mut Session, names: &BTreeMap<String, String>) {
+    if names.is_empty() {
+        return;
+    }
     let rename = |b: &mut String| {
-        if b == old {
-            *b = new.to_string();
+        if let Some(new) = names.get(b) {
+            b.clone_from(new);
         }
     };
     let v = &mut s.visibility;
     v.hidden_bodies.iter_mut().chain(v.locked_bodies.iter_mut()).for_each(rename);
     if let Some(before) = v.before_isolate.as_mut() {
         before.hidden_bodies.iter_mut().for_each(rename);
-        if before.shown_bodies.remove(old) {
-            before.shown_bodies.insert(new.to_string());
-        }
+        before.shown_bodies = std::mem::take(&mut before.shown_bodies).into_iter().map(|b| names.get(&b).cloned().unwrap_or(b)).collect();
     }
     let mut opacity = (*v.opacity).clone();
-    opacity.rename_bodies(&BTreeMap::from([(old.to_string(), new.to_string())]), &BTreeSet::from([new.to_string()]));
+    opacity.rename_bodies(names, &names.values().cloned().collect());
     if opacity != *v.opacity {
         v.opacity = opacity.into();
     }

@@ -2,9 +2,12 @@
 //! every assembly record that refers to them.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{DocError, Document, FeatureKind, Result};
+use cad_values::Vec3;
+use solidcraft_geom::prelude::*;
+
+use crate::{DocError, Document, FeatureKind, Mat, ModelBody, Result};
 
 /// What [`Document::remove_component_tree`] removed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -21,6 +24,118 @@ pub struct RemovedTree {
     /// The removed joints: those with either side on a removed occurrence.
     pub joints: Vec<u64>,
 }
+
+/// Two bodies of `doc` of the same shape, to compare what is recorded for them: `moved` lays `b` on
+/// `a`, and points within `near` are the same place.
+struct Pair<'a> {
+    doc: &'a Document,
+    a: &'a ModelBody,
+    b: &'a ModelBody,
+    moved: &'a Mat,
+    near: f64,
+}
+
+impl Pair<'_> {
+    /// Whether `other`, a point of `b`, is where `own` is on `a`.
+    fn same_place(&self, own: Vec3, other: Vec3) -> bool {
+        own.dist(crate::apply_point(self.moved, other)) <= self.near
+    }
+
+    /// The faces of `a` that are face `face` of `b`: the one with its name, else those at its place.
+    fn faces_on_a(&self, face: usize) -> Vec<usize> {
+        let (own, other) = (crate::naming::face_names(self.a), crate::naming::face_names(self.b));
+        if let Some(named) = other.get(face).filter(|name| !name.is_empty()).and_then(|name| own.iter().position(|n| n == name)) {
+            return vec![named];
+        }
+        let Ok(inside) = self.b.body.point_inside_face(face) else { return Vec::new() };
+        crate::appearance::faces_within(self.a, crate::apply_point(self.moved, inside), self.near)
+    }
+}
+
+/// A record the design keeps for a body.
+trait Kept: PartialEq {
+    /// Whether `other`, kept for another body, says the same of it.
+    fn alike(&self, other: &Self, _pair: &Pair<'_>) -> bool {
+        self == other
+    }
+}
+
+impl Kept for String {}
+impl Kept for crate::appearance::Look {}
+impl Kept for crate::CollisionShape {}
+impl Kept for crate::component_color::Tint {}
+impl Kept for crate::config::ConfigFaceTarget {
+    fn alike(&self, other: &Self, pair: &Pair<'_>) -> bool {
+        self.name == other.name || pair.same_place(self.point, other.point)
+    }
+}
+
+/// Records the design keeps by body name.
+trait ByBody {
+    fn forget(&mut self, gone: &BTreeSet<String>);
+    /// Whether the two bodies of `pair` have the same records.
+    fn alike(&self, pair: &Pair<'_>) -> bool;
+}
+
+impl<V: Kept> ByBody for BTreeMap<String, V> {
+    fn forget(&mut self, gone: &BTreeSet<String>) {
+        self.retain(|name, _| !gone.contains(name));
+    }
+    fn alike(&self, pair: &Pair<'_>) -> bool {
+        match (self.get(&pair.a.name), self.get(&pair.b.name)) {
+            (Some(a), Some(b)) => a.alike(b, pair),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+}
+
+impl ByBody for BTreeSet<String> {
+    fn forget(&mut self, gone: &BTreeSet<String>) {
+        self.retain(|name| !gone.contains(name));
+    }
+    fn alike(&self, pair: &Pair<'_>) -> bool {
+        self.contains(&pair.a.name) == self.contains(&pair.b.name)
+    }
+}
+
+impl ByBody for Vec<crate::appearance::FaceLook> {
+    fn forget(&mut self, gone: &BTreeSet<String>) {
+        self.retain(|face| !gone.contains(&face.body));
+    }
+    /// Compared by what each face shows: the last look given to it, wherever on it that was picked.
+    fn alike(&self, pair: &Pair<'_>) -> bool {
+        if !self.iter().any(|f| f.body == pair.a.name || f.body == pair.b.name) {
+            return true;
+        }
+        let (own, other) = (pair.doc.authored_face_colors(pair.a), pair.doc.authored_face_colors(pair.b));
+        let on_a = |face: usize, look: &crate::appearance::Look| pair.faces_on_a(face).iter().any(|at| own.iter().any(|(i, l)| i == at && l == look));
+        own.len() == other.len() && other.iter().all(|(face, look)| on_a(*face, look))
+    }
+}
+
+/// One of the [`BODY_RECORDS`]: what a message calls it, and where the design keeps it.
+struct BodyRecord {
+    what: &'static str,
+    get: fn(&Document) -> &dyn ByBody,
+    get_mut: fn(&mut Document) -> &mut dyn ByBody,
+}
+
+/// Everything about a body that goes with it when it is deleted, besides its place (offset, folder
+/// and order) and the configuration columns. One list for [`Document::forget_bodies`] and
+/// [`Document::body_records_unlike`], so that nothing is dropped that the other doesn't compare.
+const BODY_RECORDS: &[BodyRecord] = &[
+    BodyRecord { what: "material", get: |d| &d.materials, get_mut: |d| &mut d.materials },
+    BodyRecord { what: "material from its file", get: |d| &d.file_materials, get_mut: |d| &mut d.file_materials },
+    BodyRecord { what: "appearance", get: |d| &d.appearances.bodies, get_mut: |d| &mut d.appearances.bodies },
+    BodyRecord { what: "identification colour", get: |d| &d.identification.bodies, get_mut: |d| &mut d.identification.bodies },
+    BodyRecord { what: "face appearances", get: |d| &d.appearances.faces, get_mut: |d| &mut d.appearances.faces },
+    BodyRecord { what: "collision shape", get: |d| &d.collision_shapes, get_mut: |d| &mut d.collision_shapes },
+    BodyRecord { what: "edge lines", get: |d| &d.edgeless_bodies, get_mut: |d| &mut d.edgeless_bodies },
+    BodyRecord { what: "triangle edges", get: |d| &d.triangle_edge_bodies, get_mut: |d| &mut d.triangle_edge_bodies },
+    BodyRecord { what: "left out of the mass", get: |d| &d.massless_bodies, get_mut: |d| &mut d.massless_bodies },
+    BodyRecord { what: "print face", get: |d| &d.print_faces, get_mut: |d| &mut d.print_faces },
+    BodyRecord { what: "plastic rule", get: |d| &d.plastic.assigned, get_mut: |d| &mut d.plastic.assigned },
+];
 
 impl Document {
     /// The assembly built at the current history position. A copy when necessary leaves the
@@ -87,17 +202,21 @@ impl Document {
     }
 
     fn drop_body_records(&mut self, gone: &BTreeSet<String>) {
-        self.materials.retain(|name, _| !gone.contains(name));
-        self.file_materials.retain(|name, _| !gone.contains(name));
-        self.appearances.bodies.retain(|name, _| !gone.contains(name));
-        self.identification.bodies.retain(|name, _| !gone.contains(name));
-        self.appearances.faces.retain(|face| !gone.contains(&face.body));
-        self.collision_shapes.retain(|name, _| !gone.contains(name));
-        self.edgeless_bodies.retain(|name| !gone.contains(name));
-        self.triangle_edge_bodies.retain(|name| !gone.contains(name));
-        self.massless_bodies.retain(|name| !gone.contains(name));
-        self.print_faces.retain(|name, _| !gone.contains(name));
-        self.plastic.assigned.retain(|name, _| !gone.contains(name));
+        for record in BODY_RECORDS {
+            (record.get_mut)(self).forget(gone);
+        }
+    }
+
+    /// What [`Self::forget_bodies`] drops for a body that the design records otherwise for `a` than
+    /// for `b`, a body of the same shape: `moved` takes `b`'s geometry onto `a`'s, and points on
+    /// them within `near` are the same place.
+    pub fn body_records_unlike(&self, a: &ModelBody, b: &ModelBody, moved: &Mat, near: f64) -> Vec<&'static str> {
+        let pair = Pair { doc: self, a, b, moved, near };
+        let mut unlike: Vec<&'static str> = BODY_RECORDS.iter().filter(|r| !(r.get)(self).alike(&pair)).map(|r| r.what).collect();
+        if self.configuration_cells(&a.name) != self.configuration_cells(&b.name) {
+            unlike.push("configuration columns");
+        }
+        unlike
     }
 
     /// Remove component `root` with every component inside it, the features made in them, their

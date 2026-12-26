@@ -3397,3 +3397,26 @@ fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
     assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
     assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
 }
+
+/// The copies a pattern of parts placed inside the pasted component are its copies in the paste
+/// too: they were placed twice, and shown though the pattern is suppressed.
+#[test]
+fn a_pasted_component_pattern_keeps_the_copies_it_placed() {
+    // Three cubes of 8 mm³, or the first alone when the pattern is suppressed.
+    for (suppressed, each) in [(false, 24.0), (true, 8.0)] {
+        let mut s = Session::default();
+        let rig = component(&mut s, "Rig");
+        component(&mut s, "Part");
+        box2(&mut s);
+        run(&mut s, "component.activate", json!({"component": rig}));
+        run(&mut s, "solid.pattern.rectangular", json!({"components": ["Part"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 5, "name": "Pat"}));
+        if suppressed {
+            run(&mut s, "timeline.suppress", json!({"feature": "Pat", "suppressed": true}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let pasted = copy(&mut s, rig)["component"].as_u64().unwrap();
+        near(volume(&mut s, rig), each);
+        near(volume(&mut s, pasted), each);
+        assert_eq!(s.doc.occurrences.iter().filter(|o| o.parent == pasted).count(), 3, "suppressed {suppressed}");
+    }
+}
