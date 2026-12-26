@@ -38745,6 +38745,185 @@ mod round_into_wall {
         rim_blend_takes(BOSS, Blend::Chamfer, 1.0, taken(BOSS, chamfer_section(1.0)));
     }
 
+    /// The volume a chamfer `along` back on a disc's top and `down` its wall takes at the rim,
+    /// outside a post of radius `post` whose axis is `off` from the disc's.
+    fn chamfer_beside_a_post(disc: f64, off: f64, post: f64, along: f64, down: f64) -> f64 {
+        let n = 400_000_u32;
+        (0..n)
+            .map(|i| {
+                let t = (f64::from(i) + 0.5) / f64::from(n);
+                let rho = disc - along * t;
+                let c = (rho * rho + off * off - post * post) / (2.0 * off * rho);
+                let angle = 2.0 * (PI - c.clamp(-1.0, 1.0).acos());
+                rho * angle * down * (1.0 - t) * along / f64::from(n)
+            })
+            .sum()
+    }
+
+    /// #39562: a cylinder with a round post on its top near the rim, where the kernel builds the
+    /// rim's chamfer on under the post and took what the post stands on. The chamfer takes the
+    /// ring's section outside the post's cylinder only: equal distances, two either way round,
+    /// and a distance and an angle. The part has six faces.
+    #[test]
+    fn a_rim_chamfer_in_under_a_post_leaves_what_the_post_stands_on() {
+        use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
+        all_fixes();
+        let (disc, high) = (10.081_943_167_526_692_f64, 6.468_004_513_072_573);
+        let (x, y, post) = (-6.948_944_186_f64, 1.172_659_626, 2.763_225_730_560_077_6);
+        let long = 1.512_291_475_129_003_7;
+        for (along, down, by_angle) in [
+            (long, long, false),
+            (long, 0.8, false),
+            (0.8, long, false),
+            (long, 0.8, true),
+            (0.2, 0.2, false),
+        ] {
+            let case = format!("{along} {down} {by_angle}");
+            let top = make_cylinder([x, y, 0.0], post, 4.0).unwrap();
+            let base = make_cylinder([0.0, 0.0, -high], disc, high).unwrap();
+            let b = boolean(base, top, BooleanOp::Union).unwrap().unwrap();
+            let before = volume(&b);
+            let rim = edge_at(&b, [0.0, -disc, 0.0]);
+            if along == down {
+                let made = blend(&b, Blend::Chamfer, &[rim], &[along], &[], Corners::Filled);
+                assert_eq!(made.unwrap().made.len(), 1, "{case}");
+            } else {
+                let second = if by_angle {
+                    ChamferSecond::Angle((down / along).atan())
+                } else {
+                    ChamferSecond::Distance(down)
+                };
+                chamfer_sides_facing(&b, &[rim], along, second, [0.0, 0.0, 1.0]).unwrap();
+            }
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{case}");
+            assert_eq!(b.to_record().unwrap().0.faces.len(), 6, "{case}");
+            let (got, want) = (
+                before - volume(&b),
+                chamfer_beside_a_post(disc, x.hypot(y), post, along, down),
+            );
+            assert!(rel(got, want) < 1e-7, "{case}: took {got} for {want}");
+        }
+    }
+
+    /// #4055: a bar 100 x 20 x 15 on a pin 30 tall, its bottom edge 10 from the pin's axis
+    /// chamfered in over the pin. The bar keeps what lies on the pin, so nothing is taken inside
+    /// the pin's circle: with the leg's end `a` from the axis, that is the integral of
+    /// `2 sqrt(r^2 - y^2) (y - a)` from `a` to `r`. The part has nine faces: the bar's six with the
+    /// bottom shortened, the chamfer, and the pin's side and bottom.
+    #[test]
+    fn a_bar_chamfered_in_over_its_pin_keeps_what_lies_on_the_pin() {
+        all_fixes();
+        for (r, d) in [(8.0_f64, 2.5), (8.0, 3.0), (6.0, 5.0)] {
+            let pin = make_cylinder([0.0; 3], r, 30.0).unwrap();
+            let bar = make_box([-50.0, -10.0, 30.0], [100.0, 20.0, 15.0]).unwrap();
+            let b = boolean(pin, bar, BooleanOp::Union).unwrap().unwrap();
+            let edge = edge_at(&b, [-30.0, -10.0, 30.0]);
+            blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{r} {d}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{r} {d}");
+            assert_eq!(b.to_record().unwrap().0.faces.len(), 9, "{r} {d}");
+            let a = 10.0 - d;
+            let half = (r * r - a * a).sqrt();
+            let segment = r * r * (a / r).acos() - a * half;
+            let kept = 2.0 / 3.0 * half * half * half - a * segment;
+            let want = PI * r * r * 30.0 + 30_000.0 - 50.0 * d * d + kept;
+            let got = volume(&b);
+            println!("pin {r}, chamfer {d}: {got} for {want}");
+            assert!((got - want).abs() < 1e-5, "{r} {d}: {got} for {want}");
+        }
+    }
+
+    /// The same on a plate 2 thick with both rims chamfered at once: the upper chamfer stops at
+    /// the post, the lower one, under the post too, is a whole ring.
+    #[test]
+    fn both_rims_of_a_thin_plate_under_a_post_are_chamfered() {
+        all_fixes();
+        let plate = make_cylinder([0.0, 0.0, -2.0], DISC, 2.0).unwrap();
+        let post = make_cylinder([-7.0, 0.0, 0.0], 2.5, 3.0).unwrap();
+        let b = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&b);
+        let rims = [-2.0, 0.0].map(|z| edge_at(&b, [0.0, -DISC, z]));
+        let d = 0.8;
+        blend(&b, Blend::Chamfer, &rims, &[d], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        // the whole ring: the section's area about its centroid, a third in from the rim
+        let ring = d * d * PI * (DISC - d / 3.0);
+        let want = ring + chamfer_beside_a_post(DISC, 7.0, 2.5, d, d);
+        let got = before - volume(&b);
+        assert!(rel(got, want) < 1e-7, "took {got} for {want}");
+    }
+
+    /// A plate 30 wide with a square post by its edge along `y = 0`, that edge and the one below it
+    /// chamfered at 45 degrees. What is under the post reaches the lower chamfer, so that one stays a
+    /// whole prism, wherever along the edge the post stands. Each row: the plate's length and height,
+    /// the chamfer, the post's width, its middle along the edge, its near side's `y`, and whether
+    /// the upper chamfer stops at the post.
+    #[test]
+    fn a_chamfer_under_a_narrow_post_leaves_the_chamfer_below_it() {
+        use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
+        all_fixes();
+        for ([long, thick, d, post, at, y], stops) in [
+            ([400.0, 6.0, 2.0, 1.0, 256.25, 0.67], true),
+            ([400.0, 6.0, 2.0, 1.0, 100.0, 0.349], true),
+            ([400.0, 5.2, 2.0, 1.0, 318.75, 0.617], true),
+            ([400.0, 6.0, 2.0, 2.0, 143.75, 0.361], false),
+            ([200.0, 3.0, 1.0, 1.5, 96.875, 0.201], false),
+            ([400.0, 2.2, 1.0, 5.0, 281.25, 0.118], false),
+        ] {
+            let case = format!("{long} x {thick}, {d}, a post {post} wide at {at}, {y}");
+            let plate = make_box([0.0, 0.0, -thick], [long, 30.0, thick]).unwrap();
+            let square = make_box([at - post / 2.0, y, 0.0], [post, post, 5.0]).unwrap();
+            let b = boolean(plate, square, BooleanOp::Union).unwrap().unwrap();
+            let before = volume(&b);
+            let both = [0.0, -thick].map(|z| edge_at(&b, [0.9 * long, 0.0, z]));
+            let second = ChamferSecond::Angle(std::f64::consts::FRAC_PI_4);
+            chamfer_sides_facing(&b, &both, d, second, [0.0, 0.0, 1.0]).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let got = before - volume(&b);
+            // under the post from its near side to where the chamfer or the post ends
+            let end = d.min(y + post);
+            let under = post * (end - y) * (d - f64::midpoint(y, end));
+            let want = d * d * long - if stops { under } else { 0.0 };
+            assert!(rel(got, want) < 1e-7, "{case}: took {got} for {want}");
+        }
+    }
+
+    /// A chamfer in under a post stopped anywhere, between the chamfer and what is given back to
+    /// it too, leaves the body as it was; not stopped, it takes the same as without a token.
+    #[test]
+    fn a_stopped_chamfer_in_under_a_post_changes_nothing() {
+        use solidcore_ops::cancel::{within, CancelToken};
+        all_fixes();
+        let plate = make_cylinder([0.0, 0.0, -4.0], DISC, 4.0).unwrap();
+        let post = make_cylinder([-7.0, 0.0, 0.0], 2.5, 3.0).unwrap();
+        let whole = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+        let (before, d) = (volume(&whole), 0.8);
+        let mut stopped = 0;
+        let mut polls = 1_u64;
+        loop {
+            let b = whole.copy().unwrap();
+            let rim = edge_at(&b, [0.0, -DISC, 0.0]);
+            let made = within(&CancelToken::after_polls(polls), || {
+                blend(&b, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled)
+            });
+            let took = before - volume(&b);
+            match made {
+                Ok(_) => {
+                    assert!(rel(took, chamfer_beside_a_post(DISC, 7.0, 2.5, d, d)) < 1e-7);
+                    break;
+                }
+                Err(e) => {
+                    assert!(matches!(e, Error::Cancelled), "{e:?}");
+                    assert!(took.abs() < 1e-9 * before, "after {polls}: took {took}");
+                    stopped += 1;
+                }
+            }
+            polls += 1 + polls / 12;
+        }
+        assert!(stopped > 5, "{stopped}");
+    }
+
     /// Where the bottom face is wider than the round everywhere, the round is the whole ring's,
     /// as before (the oracle there is Pappus's: the section `(1 - pi/4) r^2` about its centroid
     /// `r (5/6 - pi/4) / (1 - pi/4)` in from the rim).

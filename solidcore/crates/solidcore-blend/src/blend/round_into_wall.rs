@@ -127,9 +127,20 @@ pub const REACH: f64 = 3.0;
 /// on the picked edge's other face for an edge of 37 degrees or more (`cot(18.5 deg) = 3`).
 pub const ABOVE: f64 = 3.0;
 
+/// How far a chamfer's column reaches into the face's material ([`WallColumn::for_chamfer`]), in
+/// larger setbacks: a little past the chamfer, so that no side of the column lies along it.
+pub const CHAMFER_DEEP: f64 = 1.25;
+
 /// Samples along each piece of a loop for the distance to a picked edge (a filter only: a loop
 /// planned that the blend does not reach gives back nothing).
 const SAMPLES: u32 = 16;
+
+/// How much farther from its middle than its ends are a short piece of an edge may reach.
+const BENDS: f64 = 1.1;
+
+/// How long, to a chamfer's setback, a piece of an edge is that is not halved again
+/// ([`WallColumn::reaches_another`]).
+const SHORT: f64 = 1e-3;
 
 /// One piece of a wall loop in the face's plane, oriented along the loop.
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +289,64 @@ impl WallColumn {
         }
         Ok(false)
     }
+
+    /// A loop's column reaching only [`CHAMFER_DEEP`] of `size` into the face's material, for a
+    /// chamfer whose larger setback that is: it lies within its setbacks of its edge.
+    #[must_use]
+    pub fn for_chamfer(&self, size: f64) -> Self {
+        let above = self.above.min(CHAMFER_DEEP * size);
+        let up = self.up * (self.above - above);
+        Self {
+            pieces: self.pieces.iter().map(|p| moved(p.clone(), up)).collect(),
+            above,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the column's material above the face reaches the chamfer of an edge of `picked`
+    /// that is not on its face, `size` its larger setback: given back, it would undo that one.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the edges.
+    pub fn reaches_another(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        picked: &[EdgeId],
+        size: f64,
+    ) -> Result<bool> {
+        let [c0, ..] = self.box_corners;
+        for &e in picked {
+            if edge::faces(b, e, None)?.contains(&self.face) {
+                continue;
+            }
+            // pieces of the edge, each within `far` of its middle: halved until clear of the column
+            // or so short that they count as reaching it
+            let step = f64::from(2 * SAMPLES).recip();
+            let mut pieces: Vec<(f64, f64)> = (0..2 * SAMPLES)
+                .map(|i| (f64::from(i) * step, f64::from(i + 1) * step))
+                .collect();
+            while let Some((s, t)) = pieces.pop() {
+                let m = f64::midpoint(s, t);
+                let p = edge_point(k, b, e, m)?;
+                let ends = [edge_point(k, b, e, s)?, edge_point(k, b, e, t)?];
+                let far = BENDS * ends.iter().map(|q| (*q - p).length()).fold(0.0, f64::max);
+                let deep = (c0 - p).dot(self.up);
+                if deep - far >= self.above + size || !self.covers(p, size + far) {
+                    continue;
+                }
+                if far.is_nan()
+                    || far <= SHORT * size
+                    || (deep < self.above + size && self.covers(p, size))
+                {
+                    return Ok(true);
+                }
+                pieces.extend([(s, m), (m, t)]);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a wall of the column leans over its face: a half-space whose slope is more than
     /// [`LEANS`] off square to the face. A column of walls all square to the face (a boss, a
     /// cavity's sides) does not.
@@ -1584,6 +1653,25 @@ pub fn plan(
         }
     }
     Ok(columns)
+}
+
+/// The larger setback of a chamfer `distance` back along one face and at `angle` to it
+/// (radians), beside an edge square between its faces.
+#[must_use]
+pub fn larger_setback(distance: f64, angle: f64) -> f64 {
+    let (sin, cos) = (crate::math::det::sin(angle), crate::math::det::cos(angle));
+    if cos > 0.0 {
+        distance.max(distance * sin / cos)
+    } else {
+        distance
+    }
+}
+
+/// Whether a body of volume `after` holds more than the one of `before` it was made from by
+/// giving back `given`: more than the measures of the three can be off.
+#[must_use]
+pub fn holds_more(before: f64, after: f64, given: f64) -> bool {
+    after - before > 1e-7 * before.abs().max(given)
 }
 
 /// The order the application blends the picked edges in ([`turns`]), each edge by its place in

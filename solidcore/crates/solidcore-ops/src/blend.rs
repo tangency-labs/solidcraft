@@ -4072,6 +4072,12 @@ fn blend_impl(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
+    let under = if kind == Blend::Chamfer && setbacks.is_empty() && corners == Corners::Filled {
+        let size = sizes.iter().copied().fold(0.0, f64::max);
+        round_into_wall::under_posts(body, order, edges, size, true, options)?
+    } else {
+        None
+    };
     let mut op = crate::attempts::begin("ops.blend");
     if crate::attempts::enabled() {
         attempt_features::note_blend_features(
@@ -4089,12 +4095,27 @@ fn blend_impl(
     };
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
-    let made = or_with_trace_ends_closed(|| {
-        kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-        blend_impl_tried(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-        )
-    });
+    let tried = |body: &Body, order: Option<&crate::Order>| {
+        or_with_trace_ends_closed(|| {
+            kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+            blend_impl_tried(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+            )
+        })
+    };
+    // (#39562) a chamfer built through what stands under a post beside its edge stops at the
+    // post's side
+    let made = match under {
+        Some(under) => round_into_wall::chamfered_under_posts(
+            body,
+            order,
+            &under,
+            options.contract,
+            tried,
+            |blended| Some(&mut blended.made),
+        ),
+        None => tried(body, order),
+    };
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
@@ -13220,34 +13241,60 @@ fn chamfer_sides_tried(
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
-    let executives = |body: &Body, order: Option<&crate::Order>| {
-        or_refused_at_the_wall(|| {
-            chamfer_sides_by_executives(
-                body, order, edges, along, distance, second, contract, in_turn,
-            )
-        })
-    };
-    // (not upstream) beside a round face, at the size asked wherever it fits
-    let sized = in_turn == InTurn::No && sides_ok(edges, along, distance, second);
-    let made = if sized {
-        let asked = sized_cut::Asked {
-            body,
-            order,
-            edges,
-            along,
-            size: side_size(distance, second),
-            contract,
+    let under = if in_turn == InTurn::No {
+        let (size, measured) = match second {
+            ChamferSecond::Distance(d) => (distance.max(d), true),
+            ChamferSecond::Angle(a) => (
+                solidcore::blend::round_into_wall::larger_setback(distance, a),
+                false,
+            ),
         };
-        sized_cut::at_the_size_asked(asked, executives)
+        let options = BlendOptions {
+            contract,
+            ..BlendOptions::default()
+        };
+        round_into_wall::under_posts(body, order, edges, size, measured, options)?
     } else {
-        executives(body, order)
+        None
     };
-    match made {
-        Err(refused) if equal && in_turn == InTurn::No => {
-            let each = vec![distance; edges.len()];
-            cut_where_refused(body, order, edges, &each, contract, None, true, refused).map(|_| ())
+    let tried = |body: &Body, order: Option<&crate::Order>| {
+        let executives = |body: &Body, order: Option<&crate::Order>| {
+            or_refused_at_the_wall(|| {
+                chamfer_sides_by_executives(
+                    body, order, edges, along, distance, second, contract, in_turn,
+                )
+            })
+        };
+        // (not upstream) beside a round face, at the size asked wherever it fits
+        let sized = in_turn == InTurn::No && sides_ok(edges, along, distance, second);
+        let made = if sized {
+            let asked = sized_cut::Asked {
+                body,
+                order,
+                edges,
+                along,
+                size: side_size(distance, second),
+                contract,
+            };
+            sized_cut::at_the_size_asked(asked, executives)
+        } else {
+            executives(body, order)
+        };
+        match made {
+            Err(refused) if equal && in_turn == InTurn::No => {
+                let each = vec![distance; edges.len()];
+                cut_where_refused(body, order, edges, &each, contract, None, true, refused)
+                    .map(|_| ())
+            }
+            made => made,
         }
-        made => made,
+    };
+    // (#39562) as in [`blend_impl`]
+    match under {
+        Some(under) => {
+            round_into_wall::chamfered_under_posts(body, order, &under, contract, tried, |()| None)
+        }
+        None => tried(body, order),
     }
 }
 

@@ -67,18 +67,20 @@
 use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
-    any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
-    plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn, WallPiece,
+    any_on_an_edge, edge_samples, end_points, holds_more, join_pieces, on_feet, on_picked,
+    picked_points, plan, plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall,
+    WallColumn, WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::topology::face::p2::loops;
 use solidcore::topology::{edge, EdgeId};
-use solidcore::{EntityRef, Vec3};
+use solidcore::{Brep, EntityRef, Vec3};
 
 use super::{
     blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
 };
 use crate::body::Expect;
-use crate::session::with_body;
+use crate::session::{read_locked, with_body};
 use crate::sweep::Curve;
 use crate::{Body, BooleanOp, Error, Result, RoomReason};
 
@@ -435,22 +437,7 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         }
         Err(_) => return Ok(Through::Refused),
     };
-    with_body("blend_into_walls", on, |_, b| {
-        let faces = b.face_list().to_vec();
-        for i in &blended {
-            if let Some(&f) = faces.get(*i) {
-                b.add_attribute(
-                    EntityRef::Face(f),
-                    Attribute::application(
-                        INTO_WALL_MADE_ID,
-                        Behavior::Copy,
-                        IntoWallMade { blend },
-                    ),
-                )?;
-            }
-        }
-        Ok(Ok::<_, Error>(()))
-    })??;
+    mark_made(on, &blended, blend)?;
     Ok(Through::Made)
 }
 
@@ -795,6 +782,249 @@ pub(super) fn separate_square_runs(
             .any(|c| !c.half_spaces.is_empty() && !c.leans());
         Ok(Ok::<_, Error>(square.then_some(run)))
     })?
+}
+
+/// A part whose chamfer may reach in under posts standing on a flat face beside its edges
+/// (tangency-labs/solidcraft#39562), as it was before the chamfer, and the posts' columns.
+pub(super) struct UnderPosts {
+    part: Body,
+    columns: Vec<WallColumn>,
+    expect: Expect,
+}
+
+/// `body` as it is before a chamfer of its edges at `edges` (through `order`), `size` the larger
+/// setback (`measured`: given, not worked out from an angle beside a square edge), where a wall whose foot closes into a loop on a flat face beside them stands within
+/// its reach. `None` where none does, an edge is concave, or the walls' columns would give back
+/// material another of the edges' chamfer takes.
+///
+/// # Errors
+/// The cancellation, and the session running out of fuel.
+pub(super) fn under_posts(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    size: f64,
+    measured: bool,
+    options: BlendOptions,
+) -> Result<Option<UnderPosts>> {
+    let picks = |b: &Brep, order: Option<&crate::Order>| -> Option<Vec<EdgeId>> {
+        let list = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+        edges
+            .iter()
+            .map(|&i| list.get(i).copied().filter(|e| b.edge_list().contains(e)))
+            .collect()
+    };
+    // a post's foot is an inner loop of the face it stands on: most chamfers end here
+    let stands = !body.is_poisoned()
+        && read_locked(body, |b| {
+            picks(b, order).is_some_and(|picked| {
+                picked.iter().any(|&e| {
+                    edge::faces(b, e, None).is_ok_and(|faces| {
+                        faces
+                            .iter()
+                            .any(|&f| loops(b, f, false, None).is_ok_and(|l| l.len() > 1))
+                    })
+                })
+            })
+        });
+    if !stands {
+        return Ok(None);
+    }
+    let note = crate::session::note();
+    let failed = crate::session::failed_so_far();
+    let planned = (|| {
+        let (part, mapped) = match order {
+            Some(o) => {
+                let (part, mapped, _) = body.copy_counted_with_order(o)?;
+                (part, Some(mapped))
+            }
+            None => (body.copy()?, None),
+        };
+        let found = with_body("blend_under_posts", &part, |k, b| {
+            let Some(picked) = picks(b, mapped.as_ref()) else {
+                return Ok(Ok(None));
+            };
+            for &e in &picked {
+                if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
+                    return Ok(Ok(None));
+                }
+            }
+            let mut columns = plan(k, b, &picked, size, false)?;
+            columns.retain(|c| !c.open() && !c.outside);
+            if measured {
+                columns = columns.iter().map(|c| c.for_chamfer(size)).collect();
+            }
+            for column in &columns {
+                if column.reaches_another(k, b, &picked, size)? {
+                    return Ok(Ok(None));
+                }
+            }
+            if columns.is_empty() {
+                return Ok(Ok(None));
+            }
+            let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+            Ok(Ok::<_, Error>(Some((columns, expect))))
+        })??;
+        Ok(found.map(|(columns, expect)| UnderPosts {
+            part,
+            columns,
+            expect,
+        }))
+    })();
+    match planned {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Ok(None)
+        }
+        planned => planned,
+    }
+}
+
+/// Chamfers `body` by `chamfer` and gives it back what stands under the posts of `under`
+/// ([`give_back_under_posts`]), both on a copy that `body` takes at the end: an error, a cancellation
+/// between the two too, leaves `body` as it was. `chamfer` gets the copy and `order` of it;
+/// `faces` gives the faces its answer says it made, by index in the face list, where it says so.
+///
+/// # Errors
+/// Those of `chamfer` and of [`give_back_under_posts`]; [`Error::ChangedMeanwhile`] where `body`
+/// changed meanwhile.
+pub(super) fn chamfered_under_posts<T>(
+    body: &Body,
+    order: Option<&crate::Order>,
+    under: &UnderPosts,
+    contract: crate::Contract,
+    chamfer: impl FnOnce(&Body, Option<&crate::Order>) -> Result<T>,
+    faces: impl FnOnce(&mut T) -> Option<&mut Vec<usize>>,
+) -> Result<T> {
+    let (work, order, seen) = if let Some(o) = order {
+        let (work, order, seen) = body.copy_counted_with_order(o)?;
+        (work, Some(order), seen)
+    } else {
+        let (work, seen) = body.copy_counted()?;
+        (work, None, seen)
+    };
+    let mut made = chamfer(&work, order.as_ref())?;
+    let listed = faces(&mut made);
+    let before = listed.as_ref().map_or(&[][..], |f| f.as_slice());
+    let after = give_back_under_posts(&work, under, before, contract)?;
+    if let (Some(listed), Some(after)) = (listed, after) {
+        *listed = after;
+    }
+    if body.take_from_unchanged(&work, seen) {
+        Ok(made)
+    } else {
+        Err(Error::ChangedMeanwhile)
+    }
+}
+
+/// Gives the chamfered `body` back what its chamfer took from under the posts of `under`: the
+/// material the part had there within each post carried on through the face it stands on, so the
+/// chamfer stops at the post's side. `made` are the faces the chamfer made, by index in the face
+/// list; the same of the body with the material given back. `None`, `body` as it was, where the
+/// chamfer took nothing there, or a boolean or the check of the body built refuses.
+///
+/// # Errors
+/// The cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`] where
+/// `body` changed meanwhile.
+fn give_back_under_posts(
+    body: &Body,
+    under: &UnderPosts,
+    made: &[usize],
+    contract: crate::Contract,
+) -> Result<Option<Vec<usize>>> {
+    let note = crate::session::note();
+    let failed = crate::session::failed_so_far();
+    let given = (|| {
+        let (mut out, seen) = body.copy_counted()?;
+        mark_made(&out, made, 0)?;
+        let before = out.volume(MEASURED)?;
+        let solids = out.solid_count()?;
+        let mut held = 0.0_f64;
+        for column in &under.columns {
+            let profile: Vec<Curve> = column.pieces.iter().map(curve).collect();
+            let above = swept(&profile, column.up, column.above)?;
+            let part = under.part.copy()?;
+            let Some(kept) = crate::boolean::boolean(part, above, BooleanOp::Intersect)? else {
+                return Ok(None);
+            };
+            held = held.max(kept.volume(MEASURED)?);
+            let Some(joined) = crate::boolean::boolean(out, kept, BooleanOp::Union)? else {
+                return Ok(None);
+            };
+            out = joined;
+        }
+        if out.solid_count()? != solids || !holds_more(before, out.volume(MEASURED)?, held) {
+            return Ok(None);
+        }
+        let faces = with_body("blend_under_posts", &out, |k, b| {
+            if let Err(e) = done(k, b, under.expect, contract)? {
+                return Ok(Err(e));
+            }
+            Ok(Ok(take_marks(b)?))
+        })??;
+        if faces.is_empty() && !made.is_empty() {
+            return Ok(None);
+        }
+        if body.take_from_unchanged(&out, seen) {
+            Ok(Some(faces))
+        } else {
+            Err(Error::ChangedMeanwhile)
+        }
+    })();
+    match given {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) | Ok(None) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Ok(None)
+        }
+        given => given,
+    }
+}
+
+/// How finely the volumes compared are measured, relative to each.
+const MEASURED: f64 = 1e-9;
+
+/// Marks the faces of `on` at `made` as blend `blend`'s ([`IntoWallMade`]).
+fn mark_made(on: &Body, made: &[usize], blend: usize) -> Result<()> {
+    with_body("blend_into_walls", on, |_, b| {
+        let faces = b.face_list().to_vec();
+        for i in made {
+            if let Some(&f) = faces.get(*i) {
+                b.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::application(
+                        INTO_WALL_MADE_ID,
+                        Behavior::Copy,
+                        IntoWallMade { blend },
+                    ),
+                )?;
+            }
+        }
+        Ok(Ok::<_, Error>(()))
+    })?
+}
+
+/// The faces of `b` with a mark of [`mark_made`], by index in its face list, the marks taken off.
+fn take_marks(b: &mut Brep) -> solidcore::Result<Vec<usize>> {
+    let mut made = Vec::new();
+    for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+        let marks: Vec<AttributeHandle> = b
+            .entity_attributes(EntityRef::Face(f))
+            .iter()
+            .filter(|(_, a)| a.attribute_id() == INTO_WALL_MADE_ID)
+            .map(|&(h, _)| h)
+            .collect();
+        if !marks.is_empty() {
+            made.push(i);
+        }
+        for h in marks {
+            b.remove_attribute(EntityRef::Face(f), h)?;
+        }
+    }
+    Ok(made)
 }
 
 // whether the tests force the build with the columns of feet that close no loop to fail, to
@@ -1189,21 +1419,7 @@ fn build(
         if let Err(e) = done(k, b, expect, options.contract)? {
             return Ok(Err(e));
         }
-        let mut made = Vec::new();
-        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
-            let marks: Vec<AttributeHandle> = b
-                .entity_attributes(EntityRef::Face(f))
-                .iter()
-                .filter(|(_, a)| a.attribute_id() == INTO_WALL_MADE_ID)
-                .map(|&(h, _)| h)
-                .collect();
-            if !marks.is_empty() {
-                made.push(i);
-            }
-            for h in marks {
-                b.remove_attribute(EntityRef::Face(f), h)?;
-            }
-        }
+        let made = take_marks(b)?;
         if made.is_empty() {
             return Ok(Ok(None));
         }

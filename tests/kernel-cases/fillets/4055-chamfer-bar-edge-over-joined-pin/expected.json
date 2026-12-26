@@ -4,9 +4,9 @@
  ],
  "what": "a 3 mm chamfer on the bottom long edge of a bar joined on top of a pin, where the chamfer is wider than the 2 mm gap between that edge and the pin",
  "source": "analytic",
- "method": "pin R8 x 30 (z 0..30) under a bar 100x20x15 (x -50..50, y -10..10, z 30..45). The chamfer of the bar bottom long edge (y=-10, z=30) removes the triangle 3 x 3 along the whole 100 mm: 450. All of it is inside the bar (z>=30); the pin lies below z=30, so it is untouched and only uncovers a strip of its top: V = pi*64*30 + 30000 - 450 = 35581.858. The result must be a closed solid (the strip of the pin top becomes a face).",
+ "method": "pin R8 x 30 (z 0..30) under a bar 100x20x15 (x -50..50, y -10..10, z 30..45). The chamfer of the bar bottom long edge (y=-10, z=30) takes the triangle 3 x 3 along the whole 100 mm, 450, except what lies on the pin: the chamfer stops at the pin's side, as a fillet there does (#39562). Its leg ends 7 from the pin's axis, and at y the triangle is |y| - 7 high, so the bar keeps the integral of 2 sqrt(64 - y^2) (y - 7) dy from 7 to 8 = (2/3) 15^1.5 - 7 (64 acos(7/8) - 7 sqrt(15)) = 2.104509: V = pi*64*30 + 30000 - 450 + 2.104509 = 35583.962404. The result must be a closed solid of nine faces: the bar's top, bottom, two long sides and two ends, the chamfer, and the pin's side and bottom (no strip of the pin's top is uncovered).",
  "body_count": 1,
- "volume_mm3": 35581.857894892404,
+ "volume_mm3": 35583.96240371134,
  "continuity": {
   "order": "g0"
  }

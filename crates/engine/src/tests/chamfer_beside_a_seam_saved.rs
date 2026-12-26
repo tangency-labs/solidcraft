@@ -143,3 +143,60 @@ fn a_chamfer_0_69_0_made_too_narrow_past_a_seam_gets_its_size() {
     let got = hole_drilled() - volume(&mut s);
     assert!((got - TAKEN_1_444).abs() < 2e-3, "rebuilt: took {got}");
 }
+
+/// #39562: `chamfer-in-under-a-post-0.72.0.sc`, saved by SolidCraft 0.72.0: a cylinder of radius
+/// 10.082 and height 6.468, a round post of radius 2.763 joined on its top near the rim, and the rim
+/// chamfered 1.512, in under the post. 0.72.0 cut away what the post stands on, all of the ring.
+///
+/// The design opens as saved, the note says the part came out differently, and Undo shows the
+/// chamfer that stops at the post's side, which also follows a new distance. Both volumes are the
+/// two cylinders less the ring's section integrated outside the post's circle.
+#[test]
+fn a_chamfer_0_72_0_cut_in_under_a_post_stops_at_the_post_when_built_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-in-under-a-post-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let holds = |s: &mut Session, when: &str, volume: f64, faces: u64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        assert!(bodies.len() == 1 && bodies[0]["faces"] == faces, "{when}: {m}");
+        let got = bodies[0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - volume).abs() < 1e-5, "{when}: {got} against {volume}");
+    };
+    holds(&mut s, "shown as saved", 2_096.842_710_9, 7);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, "built again", 2099.1917257, 6);
+    run(&mut s, "timeline.edit", json!({"feature": "Chamfer1", "set": {"distance": 1.0}}));
+    holds(&mut s, "a chamfer of 1", 2135.6734542, 6);
+}
+
+/// #4055: `chamfer-in-under-a-pin-0.73.0.sc`, saved by SolidCraft 0.73.0: a bar 100 x 20 x 15 joined
+/// on a pin of radius 8 and height 30, and the bar's bottom edge 10 from the pin's axis chamfered 3,
+/// in over the pin. 0.73.0 took the chamfer's whole triangle, 450, and left a strip of the pin's top.
+///
+/// The design opens as saved, the note says the part came out differently, and Undo shows the
+/// chamfer that leaves what lies on the pin: 2.1045088 more, the triangle's height integrated over
+/// the pin's circle past the leg's end.
+#[test]
+fn a_chamfer_0_73_0_cut_in_over_a_pin_stops_at_the_pin_when_built_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-in-under-a-pin-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let holds = |s: &mut Session, when: &str, volume: f64, faces: u64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        assert!(bodies.len() == 1 && bodies[0]["faces"] == faces, "{when}: {m}");
+        let got = bodies[0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - volume).abs() < 1e-5, "{when}: {got} against {volume}");
+    };
+    holds(&mut s, "shown as saved", 35_581.857_894_9, 10);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    holds(&mut s, "kept as saved", 35_581.857_894_9, 10);
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, "built again", 35_583.962_403_7, 9);
+}
