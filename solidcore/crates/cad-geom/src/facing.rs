@@ -136,12 +136,11 @@ impl Spine {
                 radius,
                 ball,
             } => {
-                let [x, y, _] = crate::frame::z_frame(axis.vec().into(), None).ok()?;
+                // Square to the axis as given, however near an axis of the coordinates it is.
+                let x = axis.vec().any_perp();
+                let y = axis.vec().cross(x);
                 let (s, c) = t.det_sin_cos();
-                Some((
-                    center + (Vec3::from(x) * c + Vec3::from(y) * s) * radius,
-                    ball,
-                ))
+                Some((center + (x * c + y * s) * radius, ball))
             }
         }
     }
@@ -233,6 +232,31 @@ mod tests {
             assert!((p - center).dot(axis.vec()).abs() < 1e-12, "{turn}: {p:?}");
             let (across, _) = ring.ball(turn + std::f64::consts::PI).unwrap();
             assert!(((p + across) * 0.5).dist(center) < 1e-12, "{turn}: {p:?}");
+        }
+    }
+
+    /// A ring of radius 1000 whose axis leans by about 1e-6 from -Z, each way: a ball that went
+    /// round -Z itself would be up to 1000 * 1e-6 = 1e-3 out of the ring's plane. All of them are
+    /// in it, a quarter turn is square to the start, and they go round the axis the right way.
+    #[test]
+    fn a_rings_balls_stay_in_its_plane_when_its_axis_is_nearly_minus_z() {
+        let center = v(5.0, -7.0, 2.0);
+        for lean in [(1e-6, 0.0), (0.0, 1e-6), (-6e-7, 8e-7), (0.0, 0.0)] {
+            let axis = UnitVec3::new(v(lean.0, lean.1, -1.0)).unwrap();
+            let ring = Spine::Ring {
+                center,
+                axis,
+                radius: 1000.0,
+                ball: 2.0,
+            };
+            let out = |turn: f64| ring.ball(turn).unwrap().0 - center;
+            for turn in [0.0, 0.7, 2.0, 4.5] {
+                let p = out(turn);
+                assert!(p.dot(axis.vec()).abs() < 1e-9, "{lean:?}, {turn}: {p:?}");
+                assert!((p.len() - 1000.0).abs() < 1e-9, "{lean:?}, {turn}: {p:?}");
+            }
+            let quarter = out(0.0).cross(out(std::f64::consts::FRAC_PI_2)) * 1e-6;
+            assert!(quarter.dist(axis.vec()) < 1e-12, "{lean:?}: {quarter:?}");
         }
     }
 
