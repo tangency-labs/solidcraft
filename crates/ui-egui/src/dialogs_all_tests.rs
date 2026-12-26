@@ -8129,3 +8129,71 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
 }
+
+/// Audit what a command can open, even when the current selection cannot
+/// seed its dialog. Keep the exceptional routes beside the audit, since
+/// changing SolveApp::interactive would also change runtime dispatch.
+fn can_start_tool(app: &crate::SolveApp, id: &str) -> bool {
+    use crate::brush_3d;
+
+    // Dialog::for_command needs an existing stroke, text, gear or standard part.
+    matches!(id, brush_3d::EDIT | brush_3d::SCALE | "sketch.edit_text" | "sketch.move" | "gear.edit" | "parts.resize")
+        // SolveApp::start_with_variant_memory can delegate to another command
+        // or enter a tool directly, before the ordinary constructors run.
+        || matches!(
+            id,
+            "solid.press_pull" | "timeline.delete" | "edit.repeat" | "sketch.create3d" | brush_3d::ERASE
+                | "occurrence.move" | "drawing.sheet_sketch" | "drawing.sketch.create"
+                | "appearance.paint" | "appearance.pick_up"
+                | "sketch.insert_airfoil" | "sketch.insert_dxf" | "sketch.insert_svg" | "sheet.export_dxf"
+        )
+        || crate::drawing_workspace::can_open_options(id)
+        // The always-visible Sketch tab can first ask for a sketch plane.
+        || solidcraft_engine::find_command(id)
+            .and_then(crate::workspace::destination)
+            .is_some_and(|(tab, panel)| tab == "SKETCH" && matches!(panel, "CREATE" | "REFERENCE"))
+        || app.interactive(id)
+}
+
+#[test]
+fn command_registry_rejects_conditional_dialogs_and_delegated_tool_starts() {
+    use solidcraft_ui_intent::form::registration::{self, Registration};
+
+    let h = Harness::new();
+    let invalid: &[(&str, registration::Definition)] = &[
+        ("sketch.edit_ink", || Ok(Registration::NonInteractive { command: "sketch.edit_ink", reason: "no stroke selected" })),
+        ("sketch.scale_ink", || Ok(Registration::NonInteractive { command: "sketch.scale_ink", reason: "no stroke selected" })),
+        ("solid.press_pull", || Ok(Registration::NonInteractive { command: "solid.press_pull", reason: "delegates to another tool" })),
+    ];
+    for &(command, definition) in invalid {
+        let error = registration::audit([command], "", &[definition], |_| None, |id| can_start_tool(&h.app, id)).unwrap_err();
+        assert_eq!(error, format!("{command}: invalid non-interactive classification"));
+    }
+    for id in ["gear.edit", "parts.resize", "sketch.edit_text", "sketch.create3d", "occurrence.move", "solid.extrude", "sketch.line"] {
+        assert!(can_start_tool(&h.app, id), "{id}");
+    }
+    assert!(!can_start_tool(&h.app, "view.fit"));
+}
+
+#[test]
+fn command_registry_requires_classified_tool_modes_and_inputs() {
+    use solidcraft_ui_intent::form::registration;
+
+    let h = Harness::new();
+    let commands = solidcraft_engine_app::command_specs();
+    // Tools that were in review before definitions were required: exempt once they land. The list
+    // only shrinks (`cargo xtask ui-modules`), so every later tool gets the full check.
+    let in_review = include_str!("../../../xtask/viewport-tools-in-review.txt").lines().filter(|id| commands.iter().any(|spec| spec.id == *id));
+    let exempt = include_str!("../../../xtask/viewport-legacy.txt").lines().chain(in_review).collect::<Vec<_>>().join("\n");
+    let report = registration::audit(
+        commands.iter().map(|spec| spec.id),
+        &exempt,
+        crate::tools::REGISTRATIONS,
+        |id| solidcraft_engine_app::find_command(id)?.contract.map(|contract| contract.input_schema().as_value().clone()),
+        |id| can_start_tool(&h.app, id),
+    )
+    .unwrap_or_else(|missing| panic!("{missing}"));
+    for note in report {
+        eprintln!("Viewport registration: {note}");
+    }
+}
