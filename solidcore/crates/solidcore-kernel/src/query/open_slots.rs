@@ -43,7 +43,7 @@ use crate::error::query::QueryFailure;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
-use crate::query::api_queries::{faces_closest_distances_within, get_edges, get_faces};
+use crate::query::api_queries::{face_distances_or_beyond, get_edges, get_faces, FaceDistance};
 use crate::query::edge::{calculate_bounding_box, closest_point};
 use crate::query::face_surface::{face_surface_heights, SurfaceHeight};
 use crate::topology::edgeuse::p1::edge_is_lamina;
@@ -726,7 +726,7 @@ fn short_of_corners(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<
 struct Near {
     faces: Vec<FaceId>,
     /// Row per face, in `faces`' order; an entry per point, in the order they were given.
-    rows: Vec<Vec<Option<f64>>>,
+    rows: Vec<Vec<FaceDistance>>,
     /// The points, by their coordinates' bits.
     at: BTreeMap<[u64; 3], usize>,
 }
@@ -757,29 +757,32 @@ impl Near {
             .chain(corners.iter().map(|c| c.tolerance))
             .fold(0.0, f64::max);
         let id = BrepId::from_index(0);
-        let rows = known(faces_closest_distances_within(
+        let rows = known(face_distances_or_beyond(
             k, brep, id, &faces, &points, widest,
         ))?
         .unwrap_or_default();
         Ok(Self { faces, rows, at })
     }
 
-    /// The faces within `tolerance` of `p`; `None` where that was not measured.
+    /// The faces within `tolerance` of `p`; `None` where that was not measured, of any face that
+    /// may be there: a face not measured can cover the gap, so nothing is told of it.
     fn on(&self, p: Point3, tolerance: f64) -> Option<Vec<FaceId>> {
         let j = *self.at.get(&bits(p))?;
-        if self.rows.len() != self.faces.len() {
+        if self.faces.is_empty() || self.rows.len() != self.faces.len() {
             return None;
         }
-        let near = self.faces.iter().zip(&self.rows).filter(|(_, row)| {
-            row.get(j)
-                .copied()
-                .flatten()
-                .is_some_and(|d| d <= tolerance)
-        });
-        Some(near.map(|(f, _)| *f).collect())
+        let mut on = Vec::new();
+        for (f, row) in self.faces.iter().zip(&self.rows) {
+            match row.get(j)? {
+                FaceDistance::Measured(d) if *d <= tolerance => on.push(*f),
+                FaceDistance::Measured(_) | FaceDistance::Beyond => {}
+                FaceDistance::NotMeasured => return None,
+            }
+        }
+        Some(on)
     }
 
-    /// Whether `p`, a point of `own`, lies on no other face.
+    /// Whether `p`, a point of `own`, is known to lie on no other face.
     fn free(&self, p: Point3, own: FaceId, tolerance: f64) -> bool {
         self.on(p, tolerance)
             .is_some_and(|on| on.iter().all(|f| *f == own))
@@ -984,6 +987,46 @@ fn widest_of_each(mut found: Vec<Found>) -> Vec<OpenSlot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::primitive::api_primitives::{create_box, create_plane};
+    use crate::query::api_queries::{face_bounding_box, forced};
+    use crate::topology::brep::p7::copy_faces_carrying;
+
+    /// A floor 10 x 10 in the plane z = 0 from x = 3, and a wall 10 x 10 in the plane x = 0 on
+    /// z = 0: the floor stops 3 short of the wall. A strip `lift` over the floor runs over the
+    /// whole gap and past it. At a reach of 1e-3 a strip at 1e-4 covers the gap and one at 50
+    /// doesn't. Where the strip over the gap could not be measured, nothing is told of the gap;
+    /// where the one out of reach would fail, it is not asked and the gap is told.
+    #[test]
+    fn a_gap_under_a_face_that_was_not_measured_is_not_told() {
+        for (lift, told) in [(50.0, 1), (1e-4, 0)] {
+            for fails in [false, true] {
+                let mut k = Kernel::default();
+                let k = &mut k;
+                let mut b = create_plane(k, Point3::new(3.0, 0.0, 0.0), 10.0, 10.0).unwrap();
+                let floor = get_faces(&b).unwrap()[0];
+                let mut block = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+                let mut sides = get_faces(&block).unwrap();
+                sides.retain(|f| face_bounding_box(k, &block, *f, true).unwrap().max.x < 1.0);
+                assert_eq!(sides.len(), 1);
+                copy_faces_carrying(k, &mut block, &sides, &mut b).unwrap();
+                let two = get_faces(&b).unwrap();
+                let wall = *two.iter().find(|f| **f != floor).unwrap();
+                let mut strip = create_plane(k, Point3::new(-1.0, -1.0, lift), 5.0, 12.0).unwrap();
+                let over = get_faces(&strip).unwrap();
+                copy_faces_carrying(k, &mut strip, &over, &mut b).unwrap();
+                let all = get_faces(&b).unwrap();
+                assert_eq!((two.len(), all.len()), (2, 3));
+                let at = all.iter().position(|f| !two.contains(f)).unwrap();
+                let _clear = fails.then(|| forced::shape(at, SolidError::sm_err("forced")));
+                let found = open_slots(k, &mut b, &[(floor, 0), (wall, 1)], 1e-3).unwrap();
+                assert_eq!(found.len(), told, "{lift}, {fails}: {found:?}");
+                for s in found {
+                    assert_eq!((s.short.face, s.other), (floor, wall), "{lift}, {fails}");
+                    assert!((s.gap - 3.0).abs() < 1e-6, "{lift}, {fails}: {}", s.gap);
+                }
+            }
+        }
+    }
 
     /// Two gaps joined by a narrower slot that meets both are one gap, told at its widest: the
     /// slots of 3 and 2 have no edge or vertex in common, and the one of 1 has a vertex of each.
