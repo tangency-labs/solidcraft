@@ -1069,12 +1069,27 @@ fn a_kept_measurement_is_lost_where_its_edge_cannot_be_told_from_others_of_its_n
     assert!(kept(&mut s)[0]["why"].as_str().unwrap().contains("can't be told"));
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "10 mm"}));
     assert_numbers(&mut s, &[20.0]);
-    // The 10 mm edge, picked 4 mm up, in a surface 4 mm high: a corner now, on both edges.
+    // The middle of the 10 mm edge, 5 mm up, in a surface 5 mm high: a corner now, on both edges.
     let id = kept(&mut s)[0]["id"].clone();
     run(&mut s, "measurement.edit", json!({"measurement": id, "items": [{"type": "edge", "body": "Sheet", "at": [20, 4, 0]}]}));
     assert_numbers(&mut s, &[10.0]);
-    run(&mut s, "parameters.change", json!({"name": "h", "expression": "4 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "5 mm"}));
     assert_eq!(numbers(&mut s), [(None, "lost".to_string())]);
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "10 mm"}));
+    // An edge picked in a corner, where it meets another of its name, is that edge all the same.
+    let mut picked = Vec::new();
+    for index in 0..4 {
+        let length = run(&mut s, "inspect.measure", json!({"items": [{"type": "edge", "body": "Sheet", "index": index}]}));
+        let length = length["items"][0]["length_mm"].as_f64().unwrap();
+        for corner in [[0, 0, 0], [20, 0, 0], [20, 10, 0], [0, 10, 0]] {
+            let edge = json!({"type": "edge", "body": "Sheet", "index": index, "at": corner});
+            if s.execute("measurement.add", &json!({"value": "length", "items": [edge]})).is_ok() {
+                picked.push(length);
+            }
+        }
+    }
+    assert_eq!(picked.len(), 8, "each edge has two corners");
+    assert_numbers(&mut s, &[&[10.0], picked.as_slice()].concat());
 }
 
 /// Convert to Sheet Metal makes the body anew, here a 100 × 60 × 2 mm plate as a sheet of its rule's
