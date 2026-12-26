@@ -11680,12 +11680,12 @@ fn a_layup_comes_with_its_parts_bodies() {
     assert!(with.warnings.iter().any(|w| w.contains("(first #506, \"Ply 1\"): their assembly structure is left out")), "{:?}", with.warnings);
 
     let axes = "#5092=DIRECTION('',(0.,0.,1.));\n#5093=DIRECTION('',(-1.,0.,0.));\n";
-    let row = mapped_cube_row(&(MAPPED_CUBE_PRODUCT.to_string() + axes + &one_ply(6000, 93, 92)))
+    let row = mapped_cube_row(&(axes.to_string() + &one_ply(6000, 85, 84)))
         .replace("#5021=AXIS2_PLACEMENT_3D('',#5020,$,$)", "#5021=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',#5093,$,#5020,1.,#5092)");
     let imp = step_import(&row).unwrap();
     let mirrored = imp.bodies.iter().position(|b| (measure(&b.body).unwrap().bbox.max.x - 60.0).abs() < 1e-6).unwrap();
     let want: Vec<(usize, bool, bool)> = (0..3).map(|i| (i, i == mirrored, false)).collect();
-    assert_eq!(layups_of(&row, None), vec![(Some(93), 1, want)]);
+    assert_eq!(layups_of(&row, None), vec![(Some(85), 1, want)]);
 }
 
 /// A part the file places twice, once scaled: the second body says so. An import of one body has

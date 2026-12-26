@@ -139,6 +139,7 @@ Points and directions are in the part's own coordinates in the file, not in the 
 | `PERCENTAGE_LAMINATE_TABLE`: the share of each angle | `percentage` | no |
 | `COMPOSITE_ASSEMBLY_TABLE`: plies with cores | `assembly` | no |
 | `SMEARED_MATERIAL_DEFINITION`: one material for all plies | `smeared` | no |
+| `ZONE_STRUCTURAL_MAKEUP`, `PART_LAMINATE_TABLE`, `LAMINATE_TABLE`: a table that does not say which kind it is | `unstated` | no |
 
 A table that is not read is still listed, with the finding `table_not_read`.
 
@@ -170,9 +171,9 @@ has a part and its mirror image, the table is given for the part. The reply of `
 names every kind in its schema.
 
 The list says what the file states. SolidCraft does not compare it with the shape, nor with what
-the design changes later. Not read: outlines of plies, cores, ply pieces, the directions of the
-standard's first edition (`LAID_DEFINED_TRANSFORMATION`), and anything through the cadmpeg reader.
-A STEP export does not write the layup.
+the design changes later. Of a core it reads the name and the material only. Not read: outlines of
+plies, ply pieces, the directions of the standard's first edition (`LAID_DEFINED_TRANSFORMATION`),
+and anything through the cadmpeg reader. A STEP export does not write the layup.
 
 ## Imported appearances
 

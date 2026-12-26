@@ -1936,7 +1936,8 @@ impl Reader {
             items.any(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e))
         };
         let layers = self.children.iter().filter(|(parent, _)| self.ex.get(**parent).is_some_and(solidcore_step::layups::holds_plies));
-        let plies = layers.flat_map(|(_, used)| used).filter_map(child_of).filter(|pd| !has_solid(pd));
+        let is_part = |pd: &u64| self.ex.get(*pd).is_some_and(|e| e.name() == "PRODUCT_DEFINITION");
+        let plies = layers.flat_map(|(_, used)| used).filter_map(child_of).filter(|pd| is_part(pd) && !has_solid(pd));
         let mut todo: Vec<u64> = roots.iter().copied().chain(plies).collect();
         let mut reached: HashSet<u64> = todo.iter().copied().collect();
         while let Some(pd) = todo.pop() {
