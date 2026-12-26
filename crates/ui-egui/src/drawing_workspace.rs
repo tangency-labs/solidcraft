@@ -602,6 +602,20 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 /// hand for the next one ([`centre_line::finish_set`]). Only Cancel (Escape, the card's close
 /// button) drops picks. Whether a panel closed.
 pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
+    if placing_dimension(app) && dimension::has_picks(app) {
+        if let Some(reason) = dimension::refusal(app) {
+            app.set_status(reason.to_owned(), true);
+            return false;
+        }
+        if !dimension::place_preview(app) {
+            app.set_status(tr!("ui.drawing_dimension_tool.place"), true);
+            return false;
+        }
+        // Enter also consumes a refused placement, leaving its picks and error in place.
+        if dimension::has_picks(app) {
+            return false;
+        }
+    }
     if placing_centre_line(app) && centre_line::finish_set(app) {
         return false;
     }
