@@ -304,7 +304,7 @@ fn feature_previews_keep_moving_while_a_size_changes() {
     let pipe = |d: i32| vec![("solid.pipe".into(), json!({"path_body":"Block","path_edges":[[5,0,10]],"diameter":d,"operation":"new"}))];
     let tops = tops_while_dragged(&s, pipe, [2, 4, 6]);
     assert!(tops.iter().zip([11.0, 12.0, 13.0]).all(|(top, want)| (top - want).abs() < 0.05), "{tops:?}");
-    let hole = |d: i32| vec![("solid.hole".into(), json!({"position":[5,5,10],"type":"flat","diameter":d,"depth":4}))];
+    let hole = |d: i32| vec![("solid.hole".into(), json!({"position":[5,5,10],"type":"simple","diameter":d,"depth":4}))];
     tops_while_dragged(&s, hole, [2, 3, 4]);
 }
 
@@ -316,7 +316,7 @@ fn feature_sizes_stream_and_their_setup_does_not() {
         ("solid.revolve", json!({"sketch":"P","axis":"X","angle":1,"angle2":1}), &["angle", "angle2"][..], &["sketch", "axis", "direction"][..]),
         (
             "solid.hole",
-            json!({"position":[0,0,0],"type":"flat","diameter":1,"depth":1,"cb_diameter":1,"cb_depth":1,"cs_diameter":1,"cs_angle":1,"tip_angle":1,"thread_depth":1}),
+            json!({"position":[0,0,0],"type":"simple","diameter":1,"depth":1,"cb_diameter":1,"cb_depth":1,"cs_diameter":1,"cs_angle":1,"tip_angle":1,"thread_depth":1}),
             &["diameter", "depth", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"][..],
             &["position", "type", "thread", "clearance", "to"][..],
         ),
