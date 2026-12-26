@@ -5148,6 +5148,8 @@ fn solve_inner(
     }
     sk.prune_patterns();
     sk.prune_groups();
+    sk.prune_patterns();
+    sk.prune_groups();
     sk.refresh_pattern_shapes();
     place_pierced_points(sk);
     let mut orientation_before = Vec::new();
@@ -5830,7 +5832,7 @@ fn solve_inner(
             point.pos = position;
         }
     }
-    if status == SolveStatus::Solved && !sk.sync_group_texts() {
+    if status == SolveStatus::Solved && !sk.sync_group_sources() {
         status = SolveStatus::Failed;
         write_back(sk, &x0);
     }

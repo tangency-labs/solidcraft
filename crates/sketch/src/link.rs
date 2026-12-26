@@ -3223,7 +3223,29 @@ impl Sketch {
     /// two are the same entities or differ in anything else.
     pub fn stored_with_rebuilt_texts(&self, stored: &Sketch) -> Option<Sketch> {
         let texts: Vec<&str> = self.links.iter().filter(|l| matches!(l.source, LinkSource::Text { .. })).map(|l| l.id.as_str()).collect();
-        let in_text = |link: &Option<String>| link.as_deref().is_some_and(|l| texts.contains(&l));
+        let (self_copy_groups, stored_copy_groups) = (text_copy_groups(self, &texts), text_copy_groups(stored, &texts));
+        let self_copy_curves: std::collections::HashSet<&str> =
+            self.groups.iter().filter(|b| self_copy_groups.contains(b.id.as_str())).flat_map(|b| b.curves.iter().map(String::as_str)).collect();
+        let stored_copy_curves: std::collections::HashSet<&str> =
+            stored.groups.iter().filter(|b| stored_copy_groups.contains(b.id.as_str())).flat_map(|b| b.curves.iter().map(String::as_str)).collect();
+        let self_copy_points: std::collections::HashSet<&str> = self
+            .groups
+            .iter()
+            .filter(|b| self_copy_groups.contains(b.id.as_str()))
+            .flat_map(|b| b.points.iter().map(|(id, _)| id.as_str()))
+            .collect();
+        let stored_copy_points: std::collections::HashSet<&str> = stored
+            .groups
+            .iter()
+            .filter(|b| stored_copy_groups.contains(b.id.as_str()))
+            .flat_map(|b| b.points.iter().map(|(id, _)| id.as_str()))
+            .collect();
+        let in_self_text_pt =
+            |p: &crate::model::SPoint| p.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_points.contains(p.id.as_str());
+        let in_stored_text_pt =
+            |p: &crate::model::SPoint| p.link.as_deref().is_some_and(|l| texts.contains(&l)) || stored_copy_points.contains(p.id.as_str());
+        let in_self_text_cu = |c: &Curve| c.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_curves.contains(c.id.as_str());
+        let in_stored_text_cu = |c: &Curve| c.link.as_deref().is_some_and(|l| texts.contains(&l)) || stored_copy_curves.contains(c.id.as_str());
         let same = self.points.len() == stored.points.len()
             && self.curves.len() == stored.curves.len()
             && self.points.iter().zip(&stored.points).all(|(p, q)| p.id == q.id)
@@ -3232,23 +3254,31 @@ impl Sketch {
         if same
             || texts.is_empty()
             || ids(self) != ids(stored)
-            || !self.points.iter().filter(|p| !in_text(&p.link)).map(|p| &p.id).eq(stored.points.iter().filter(|p| !in_text(&p.link)).map(|p| &p.id))
-            || !self.curves.iter().filter(|c| !in_text(&c.link)).map(|c| &c.id).eq(stored.curves.iter().filter(|c| !in_text(&c.link)).map(|c| &c.id))
+            || !self.points.iter().filter(|p| !in_self_text_pt(p)).map(|p| &p.id).eq(stored
+                .points
+                .iter()
+                .filter(|p| !in_stored_text_pt(p))
+                .map(|p| &p.id))
+            || !self.curves.iter().filter(|c| !in_self_text_cu(c)).map(|c| &c.id).eq(stored
+                .curves
+                .iter()
+                .filter(|c| !in_stored_text_cu(c))
+                .map(|c| &c.id))
             || !self.constraints.iter().map(|c| &c.id).eq(stored.constraints.iter().map(|c| &c.id))
         {
             return None;
         }
         let mut out = self.clone();
         let points: std::collections::BTreeMap<&str, Vec2> =
-            stored.points.iter().filter(|p| !in_text(&p.link)).map(|p| (p.id.as_str(), p.pos)).collect();
-        for p in out.points.iter_mut().filter(|p| !in_text(&p.link)) {
+            stored.points.iter().filter(|p| !in_stored_text_pt(p)).map(|p| (p.id.as_str(), p.pos)).collect();
+        for p in out.points.iter_mut().filter(|p| !in_self_text_pt(p)) {
             if let Some(pos) = points.get(p.id.as_str()) {
                 p.pos = *pos;
             }
         }
         let curves: std::collections::BTreeMap<&str, &Curve> =
-            stored.curves.iter().filter(|c| !in_text(&c.link)).map(|c| (c.id.as_str(), c)).collect();
-        for c in out.curves.iter_mut().filter(|c| !in_text(&c.link)) {
+            stored.curves.iter().filter(|c| !in_stored_text_cu(c)).map(|c| (c.id.as_str(), c)).collect();
+        for c in out.curves.iter_mut().filter(|c| !in_self_text_cu(c)) {
             let Some(d) = curves.get(c.id.as_str()) else { continue };
             match (&mut c.kind, &d.kind) {
                 (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. }) | (CurveKind::Ellipse { r, .. }, CurveKind::Ellipse { r: s, .. }) => {
@@ -3294,12 +3324,34 @@ impl Sketch {
             && self.points.iter().zip(&solved.points).all(|(p, q)| p.id == q.id)
             && self.curves.iter().zip(&solved.curves).all(|(c, d)| c.id == d.id);
         let texts: Vec<&str> = changed.iter().filter_map(|i| self.links.get(*i)).map(|l| l.id.as_str()).collect();
-        let in_text = |link: &Option<String>| link.as_deref().is_some_and(|l| texts.contains(&l));
+        let (self_copy_groups, solved_copy_groups) = (text_copy_groups(self, &texts), text_copy_groups(solved, &texts));
+        let self_copy_curves: std::collections::HashSet<&str> =
+            self.groups.iter().filter(|b| self_copy_groups.contains(b.id.as_str())).flat_map(|b| b.curves.iter().map(String::as_str)).collect();
+        let solved_copy_curves: std::collections::HashSet<&str> =
+            solved.groups.iter().filter(|b| solved_copy_groups.contains(b.id.as_str())).flat_map(|b| b.curves.iter().map(String::as_str)).collect();
+        let self_copy_points: std::collections::HashSet<&str> = self
+            .groups
+            .iter()
+            .filter(|b| self_copy_groups.contains(b.id.as_str()))
+            .flat_map(|b| b.points.iter().map(|(id, _)| id.as_str()))
+            .collect();
+        let solved_copy_points: std::collections::HashSet<&str> = solved
+            .groups
+            .iter()
+            .filter(|b| solved_copy_groups.contains(b.id.as_str()))
+            .flat_map(|b| b.points.iter().map(|(id, _)| id.as_str()))
+            .collect();
+        let in_self_text_pt =
+            |p: &crate::model::SPoint| p.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_points.contains(p.id.as_str());
+        let in_solved_text_pt =
+            |p: &crate::model::SPoint| p.link.as_deref().is_some_and(|l| texts.contains(&l)) || solved_copy_points.contains(p.id.as_str());
+        let in_self_text_cu = |c: &Curve| c.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_curves.contains(c.id.as_str());
+        let in_solved_text_cu = |c: &Curve| c.link.as_deref().is_some_and(|l| texts.contains(&l)) || solved_copy_curves.contains(c.id.as_str());
         // Other words are other outlines, with other points and curves. An offset that follows
         // one of them would lose it: only then is the sketch not adopted.
         if !same {
-            let text_curves: std::collections::HashSet<&str> = self.curves.iter().filter(|c| in_text(&c.link)).map(|c| c.id.as_str()).collect();
-            let text_points: std::collections::HashSet<&str> = self.points.iter().filter(|p| in_text(&p.link)).map(|p| p.id.as_str()).collect();
+            let text_curves: std::collections::HashSet<&str> = self.curves.iter().filter(|c| in_self_text_cu(c)).map(|c| c.id.as_str()).collect();
+            let text_points: std::collections::HashSet<&str> = self.points.iter().filter(|p| in_self_text_pt(p)).map(|p| p.id.as_str()).collect();
             let curve = |id: &String| text_curves.contains(id.as_str());
             let point = |id: &String| text_points.contains(id.as_str());
             if self.offsets.iter().any(|o| {
@@ -3322,7 +3374,7 @@ impl Sketch {
         let points: Option<Vec<_>> = solved
             .points
             .iter()
-            .map(|q| if in_text(&q.link) { Some(q.clone()) } else { stored_points.get(q.id.as_str()).map(|p| (*p).clone()) })
+            .map(|q| if in_solved_text_pt(q) { Some(q.clone()) } else { stored_points.get(q.id.as_str()).map(|p| (*p).clone()) })
             .collect();
         let unmapped = std::cell::Cell::new(false);
         let renumber = |i: usize| match self.points.get(i).and_then(|p| adopted_at.get(p.id.as_str())) {
@@ -3336,7 +3388,7 @@ impl Sketch {
             .curves
             .iter()
             .map(|d| {
-                if in_text(&d.link) {
+                if in_solved_text_cu(d) {
                     return Some(d.clone());
                 }
                 let mut c = (*stored_curves.get(d.id.as_str())?).clone();
@@ -3353,12 +3405,13 @@ impl Sketch {
         if unmapped.get() {
             return false;
         }
+        let changed_links: Vec<String> = texts.iter().map(|s| (*s).to_string()).collect();
+        let adopted_copy_groups: std::collections::HashSet<String> = solved_copy_groups.iter().map(|s| (*s).to_string()).collect();
         self.points = points.into();
         self.curves = curves.into();
         if let Some(c) = constraints {
             self.constraints = c;
         }
-        let changed_links: Vec<String> = texts.iter().map(|s| (*s).to_string()).collect();
         for i in changed {
             let Some(source) = self.links.get(i).and_then(|l| solved.link(&l.id)).map(|d| d.source.clone()) else { continue };
             if let Some(l) = self.links.get_mut(i) {
@@ -3373,14 +3426,26 @@ impl Sketch {
                 group.open.clone_from(&sg.open);
             }
             if !group.is_open()
-                && group.texts.iter().any(|t| changed_links.contains(&t.link))
+                && (group.texts.iter().any(|t| changed_links.contains(&t.link)) || adopted_copy_groups.contains(&group.id))
                 && let Some(sg) = solved.groups.iter().find(|g| g.id == group.id && !g.is_open())
             {
                 group.curves.clone_from(&sg.curves);
                 group.points.clone_from(&sg.points);
                 group.radii.clone_from(&sg.radii);
                 group.texts.clone_from(&sg.texts);
+                group.patterns.clone_from(&sg.patterns);
+                group.loose.clone_from(&sg.loose);
                 group.length = sg.length;
+            }
+        }
+        if !adopted_copy_groups.is_empty() {
+            for pat in &mut self.patterns {
+                if pat.instances.iter().any(|inst| inst.groups.iter().any(|(_, c)| adopted_copy_groups.contains(c)))
+                    && let Some(sp) = solved.patterns.iter().find(|p| p.id == pat.id)
+                {
+                    pat.entities.clone_from(&sp.entities);
+                    pat.instances.clone_from(&sp.instances);
+                }
             }
         }
         true
@@ -3479,6 +3544,27 @@ impl Sketch {
         let mut k = keep.iter();
         self.links.retain(|_| k.next().copied().unwrap_or(true));
     }
+}
+
+fn text_copy_groups<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::HashSet<&'a str> {
+    let mut seed_groups: Vec<&str> =
+        sk.groups.iter().filter(|b| !b.is_open() && b.texts.iter().any(|t| texts.contains(&t.link.as_str()))).map(|b| b.id.as_str()).collect();
+    let mut copies: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut head = 0;
+    while head < seed_groups.len() {
+        let seed = seed_groups[head];
+        head += 1;
+        for pat in &sk.patterns {
+            for inst in &pat.instances {
+                for (s, c) in &inst.groups {
+                    if s == seed && copies.insert(c.as_str()) {
+                        seed_groups.push(c.as_str());
+                    }
+                }
+            }
+        }
+    }
+    copies
 }
 
 #[cfg(test)]

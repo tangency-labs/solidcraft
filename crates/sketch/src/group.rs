@@ -69,6 +69,33 @@ pub struct GroupText {
     pub letter_spacing: f64,
 }
 
+/// A sketch pattern carried by a sketch group: its pose- and scale-dependent parameters captured
+/// in the group's frame so the pattern stays valid as the group moves, turns and, in free scale,
+/// scales.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GroupPattern {
+    /// The sketch pattern's id (`SketchPattern::id`).
+    pub pattern: String,
+    /// For a rectangular pattern: the effective first direction unit vector in the group's frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<Vec2>,
+    /// For a rectangular pattern with a second direction: its unit vector in the group's frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir2: Option<Vec2>,
+    /// For a rectangular pattern: `spacing` at capture, in units of L0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub spacing: f64,
+    /// For a rectangular pattern: `spacing2` at capture, in units of L0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub spacing2: f64,
+    /// For a rectangular pattern with explicit `row.offsets`: each offset at capture, in units of L0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offsets: Vec<f64>,
+    /// The same for `row2.offsets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offsets2: Vec<f64>,
+}
+
 /// A set of sketch curves that keeps its shape (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SketchGroup {
@@ -91,6 +118,9 @@ pub struct SketchGroup {
     /// Each member text link and its pose in the group's frame.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texts: Vec<GroupText>,
+    /// Each member sketch pattern and its direction/spacing in the group's frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<GroupPattern>,
     /// The constraints wholly inside the group, kept but not solved while it exists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
@@ -149,9 +179,9 @@ pub struct GroupClosed {
     pub made: Option<GroupMade>,
     /// The curves drawn while it was open that became members.
     pub added: Vec<String>,
-    /// The curves that could not be members (projected curves, offset outputs, pattern geometry,
-    /// text on a path outside the group, curves of another group): they stay in the sketch,
-    /// outside the group.
+    /// The curves that could not be members (projected curves, offset outputs, text on a path
+    /// outside the group, patterns spanning outside the group, curves of another group): they stay
+    /// in the sketch, outside the group.
     pub left_out: Vec<String>,
 }
 
@@ -225,6 +255,7 @@ fn check_group(b: &SketchGroup) -> Result<()> {
         || b.points.len() > crate::CEILING_POINTS
         || b.radii.len() > crate::CEILING_CURVES
         || b.texts.len() > crate::CEILING_CURVES
+        || b.patterns.len() > crate::CEILING_CONSTRAINTS
     {
         return Err(SketchError::TooLarge);
     }
@@ -241,10 +272,14 @@ fn check_group(b: &SketchGroup) -> Result<()> {
     {
         return Err(SketchError::TooLarge);
     }
+    if b.is_open() && !b.patterns.is_empty() {
+        return Err(SketchError::Invalid(format!("open group `{}` cannot carry patterns", b.id)));
+    }
     if b.name.as_ref().is_some_and(|n| n.chars().count() > MAX_GROUP_NAME) {
         return Err(SketchError::Invalid(format!("group `{}` has too long a name", b.id)));
     }
     let bounded = |v: f64| v.is_finite() && v.abs() < crate::MAX_COORD;
+    let unit = |d: Vec2| bounded(d.x) && bounded(d.y) && (d.len() - 1.0).abs() < 1e-6;
     check_length(&b.id, b.length)?;
     if b.points.iter().any(|(_, uv)| !uv.iter().all(|v| bounded(*v)))
         || b.radii.iter().any(|(_, k)| !bounded(*k))
@@ -253,6 +288,18 @@ fn check_group(b: &SketchGroup) -> Result<()> {
                 || !t.angle.is_finite()
                 || !(t.height.is_finite() && t.height > 0.0 && t.height < crate::MAX_COORD)
                 || !bounded(t.letter_spacing)
+        })
+        || b.patterns.iter().any(|p| {
+            p.pattern.is_empty()
+                || p.pattern.len() > 512
+                || p.dir.is_some_and(|d| !unit(d))
+                || p.dir2.is_some_and(|d| !unit(d))
+                || !bounded(p.spacing)
+                || !bounded(p.spacing2)
+                || p.offsets.len() > 500
+                || p.offsets2.len() > 500
+                || p.offsets.iter().any(|v| !bounded(*v))
+                || p.offsets2.iter().any(|v| !bounded(*v))
         })
     {
         return Err(SketchError::Invalid(format!("group `{}` lies too far from its axis for its size", b.id)));
@@ -373,9 +420,6 @@ impl<'a> MemberCheck<'a> {
         if sk.offset_distance(id).is_some() {
             return Err(SketchError::Invalid(format!("`{id}` is the output of an offset: break the offset association before making a group of it")));
         }
-        if let Some(p) = sk.patterns.iter().find(|p| p.contains(id)) {
-            return Err(SketchError::Invalid(format!("not supported yet: groups of sketch pattern geometry (`{id}` is part of pattern {})", p.id)));
-        }
         Ok(c)
     }
 }
@@ -399,6 +443,72 @@ impl Sketch {
     /// Is curve `ci` owned by a text link carried by a closed sketch group?
     pub fn is_closed_group_text_curve(&self, ci: usize) -> bool {
         !self.groups.is_empty() && self.curves.get(ci).and_then(|c| c.link.as_deref()).is_some_and(|l| self.is_closed_group_text_link(l))
+    }
+
+    /// The closed sketch group carrying sketch pattern `pattern`, if any.
+    pub fn group_carrying_pattern(&self, pattern: &str) -> Option<&SketchGroup> {
+        self.groups.iter().find(|b| !b.is_open() && b.patterns.iter().any(|gp| gp.pattern == pattern))
+    }
+
+    /// Is sketch pattern `pattern` carried by a closed sketch group?
+    pub fn is_closed_group_pattern(&self, pattern: &str) -> bool {
+        !self.groups.is_empty() && self.group_carrying_pattern(pattern).is_some()
+    }
+
+    /// If `group_id` is a copy group created by a sketch pattern, return that pattern and its
+    /// seed group id.
+    pub fn pattern_copy_group(&self, group_id: &str) -> Option<(&crate::pattern::SketchPattern, &str)> {
+        for pat in &self.patterns {
+            for inst in &pat.instances {
+                for (seed, copy) in &inst.groups {
+                    if copy == group_id {
+                        return Some((pat, seed.as_str()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The sketch patterns that copy `group_id` as a seed group.
+    pub fn patterns_of_seed_group(&self, group_id: &str) -> Vec<&crate::pattern::SketchPattern> {
+        self.patterns
+            .iter()
+            .filter(|pat| pat.groups.iter().any(|g| g == group_id) || pat.instances.iter().any(|i| i.groups.iter().any(|(s, _)| s == group_id)))
+            .collect()
+    }
+
+    /// The ids of all constraints held by `group`: its own `held` list plus (while closed) every
+    /// relation and spacing dimension of every pattern in `group.patterns`.
+    pub fn group_held_constraint_ids<'a>(&'a self, group: &'a SketchGroup) -> HashSet<&'a str> {
+        let mut out: HashSet<&'a str> = group.held.iter().map(String::as_str).collect();
+        if group.is_open() || group.patterns.is_empty() {
+            return out;
+        }
+        let pats: HashSet<&str> = group.patterns.iter().map(|gp| gp.pattern.as_str()).collect();
+        for pat in &self.patterns {
+            if pats.contains(pat.id.as_str()) {
+                for inst in &pat.instances {
+                    out.extend(inst.constraints.iter().map(String::as_str));
+                }
+            }
+        }
+        for c in &self.constraints {
+            if let ConstraintKind::PatternSpacing { pattern, .. } = &c.kind
+                && pats.contains(pattern.as_str())
+            {
+                out.insert(c.id.as_str());
+            }
+        }
+        out
+    }
+
+    /// The closed group that holds constraint `id` (either directly in `held` or through a
+    /// carried pattern), if any.
+    pub fn holding_group(&self, id: &str) -> Option<&SketchGroup> {
+        self.groups
+            .iter()
+            .find(|b| !b.is_open() && (b.held.iter().any(|h| h == id) || (!b.patterns.is_empty() && self.group_held_constraint_ids(b).contains(id))))
     }
 
     /// The rigid frame and current length of group axis `axis`.
@@ -498,6 +608,234 @@ impl Sketch {
         true
     }
 
+    /// Update both closed-group text sources and closed-group pattern parameters atomically from
+    /// each closed group's current axis pose. Returns `false` (leaving links and patterns
+    /// untouched) if either would go out of range.
+    pub fn sync_group_sources(&mut self) -> bool {
+        let has_texts = self.groups.iter().any(|b| !b.is_open() && !b.texts.is_empty());
+        let has_patterns = self.groups.iter().any(|b| !b.is_open() && !b.patterns.is_empty());
+        if !has_texts && !has_patterns {
+            return true;
+        }
+        let saved_links = (has_texts && has_patterns).then(|| self.links.clone());
+        if has_texts && !self.sync_group_texts() {
+            return false;
+        }
+        if has_patterns && !self.sync_group_patterns() {
+            if let Some(links) = saved_links {
+                self.links = links;
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Update each closed group's carried sketch patterns from its current axis pose so
+    /// rectangular directions, spacings, offsets and `PatternPoint` relations stay in step with
+    /// where the group moved, turned and, in free scale, scaled. External `direction`/`direction2`
+    /// line references are kept unless the group turned relative to them. Returns `false` (leaving
+    /// patterns and constraints untouched) if any resulting value would be out of range.
+    pub fn sync_group_patterns(&mut self) -> bool {
+        if self.groups.is_empty() || self.patterns.is_empty() {
+            return true;
+        }
+        let line_dir = |sk: &Sketch, id: &str| -> Option<Vec2> {
+            let ci = sk.curve_index(id)?;
+            let (a, b) = sk.curves.get(ci)?.kind.ends()?;
+            cad_geom::sketch::line_direction(sk.point(a)?, sk.point(b)?)
+        };
+        struct PatternSync {
+            index: usize,
+            kind: crate::pattern::SketchPatternKind,
+            scaled1: bool,
+            scaled2: bool,
+            new_spacing: f64,
+            new_spacing2: f64,
+        }
+        let mut updates: Vec<PatternSync> = Vec::new();
+        for b in self.groups.iter().filter(|b| !b.is_open() && !b.patterns.is_empty()) {
+            let Some((frame, len)) = self.axis_frame(&b.axis) else {
+                return false;
+            };
+            let scale_len = if b.scale == GroupScale::Free { len } else { b.length };
+            if !(scale_len.is_finite() && scale_len > 1e-12) {
+                return false;
+            }
+            let member_curves: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
+            for gp in &b.patterns {
+                let Some(index) = self.patterns.iter().position(|p| p.id == gp.pattern) else { continue };
+                let Some(pat) = self.patterns.get(index) else { continue };
+                let mut kind = pat.kind.clone();
+                let (mut scaled1, mut scaled2, mut new_sp1, mut new_sp2) = (false, false, 0.0, 0.0);
+                if let crate::pattern::SketchPatternKind::Rectangular {
+                    dir,
+                    dir2,
+                    direction,
+                    direction2,
+                    count,
+                    spacing,
+                    count2,
+                    spacing2,
+                    alignment,
+                    alignment2,
+                    row,
+                    row2,
+                    ..
+                } = &mut kind
+                {
+                    if let Some(local_d1) = gp.dir {
+                        let Some(want_d1) = cad_geom::sketch::line_direction(Vec2::ZERO, frame.vector(local_d1)) else { return false };
+                        if let Some(lid) = direction.as_deref() {
+                            if !member_curves.contains(lid) {
+                                let aligned = line_dir(self, lid).is_some_and(|u| u.dist(want_d1) <= 1e-6);
+                                if !aligned {
+                                    *direction = None;
+                                    *dir = want_d1;
+                                }
+                            }
+                        } else {
+                            *dir = want_d1;
+                        }
+                    }
+                    if let Some(local_d2) = gp.dir2 {
+                        let Some(want_d2) = cad_geom::sketch::line_direction(Vec2::ZERO, frame.vector(local_d2)) else { return false };
+                        if let Some(lid) = direction2.as_deref() {
+                            if !member_curves.contains(lid) {
+                                let aligned = line_dir(self, lid).is_some_and(|u| u.dist(want_d2) <= 1e-6);
+                                if !aligned {
+                                    *direction2 = None;
+                                    *dir2 = Some(want_d2);
+                                }
+                            }
+                        } else if dir2.is_some() {
+                            *dir2 = Some(want_d2);
+                        }
+                    }
+                    let ns1 = gp.spacing * scale_len;
+                    let ns2 = gp.spacing2 * scale_len;
+                    if !(ns1.is_finite() && ns1.abs() <= crate::MAX_COORD && ns2.is_finite() && ns2.abs() <= crate::MAX_COORD) {
+                        return false;
+                    }
+                    let no1: Vec<f64> = gp.offsets.iter().map(|v| v * scale_len).collect();
+                    let no2: Vec<f64> = gp.offsets2.iter().map(|v| v * scale_len).collect();
+                    if no1.iter().chain(&no2).any(|v| !v.is_finite() || v.abs() > crate::MAX_COORD) {
+                        return false;
+                    }
+                    scaled1 = (ns1 - *spacing).abs() > 1e-9
+                        || (no1.len() == row.offsets.len() && no1.iter().zip(&row.offsets).any(|(a, b)| (a - b).abs() > 1e-9));
+                    scaled2 = (ns2 - *spacing2).abs() > 1e-9
+                        || (no2.len() == row2.offsets.len() && no2.iter().zip(&row2.offsets).any(|(a, b)| (a - b).abs() > 1e-9));
+                    *spacing = ns1;
+                    *spacing2 = ns2;
+                    new_sp1 = ns1;
+                    new_sp2 = ns2;
+                    if !no1.is_empty() && no1.len() == *count {
+                        row.offsets = no1;
+                    }
+                    if !no2.is_empty() && no2.len() == *count2 {
+                        row2.offsets = no2;
+                    }
+                    let rescale_row =
+                        |row: &mut crate::pattern::SketchPatternRow, count: usize, sp: f64, align: crate::pattern::PatternAlignment| match row
+                            .distance
+                        {
+                            crate::pattern::PatternDistance::CountSpacing | crate::pattern::PatternDistance::CountTotal => {}
+                            crate::pattern::PatternDistance::CountExtent => {
+                                let ext = (count.saturating_sub(1) as f64) * sp.abs();
+                                row.extent = Some(format!("{ext} mm"));
+                            }
+                            crate::pattern::PatternDistance::SpacingExtent => {
+                                let span = if !row.offsets.is_empty() {
+                                    let lo = row.offsets.iter().copied().fold(f64::INFINITY, f64::min);
+                                    let hi = row.offsets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                                    (hi - lo).abs()
+                                } else {
+                                    (count.saturating_sub(1) as f64) * sp.abs()
+                                };
+                                row.extent = Some(format!("{span} mm"));
+                            }
+                            crate::pattern::PatternDistance::CountList => {
+                                let gaps: Vec<f64> = if !row.offsets.is_empty() {
+                                    if align == crate::pattern::PatternAlignment::Center {
+                                        let mut out = Vec::new();
+                                        let mut prev = 0.0;
+                                        for &off in row.offsets.iter().skip(1).step_by(2) {
+                                            let g = (off.abs() - prev).abs();
+                                            if g > 1e-12 {
+                                                out.push(g);
+                                            }
+                                            prev = off.abs();
+                                        }
+                                        out
+                                    } else {
+                                        row.offsets.windows(2).map(|w| (w[1] - w[0]).abs()).filter(|g| *g > 1e-12).collect()
+                                    }
+                                } else if sp.abs() > 1e-12 {
+                                    vec![sp.abs()]
+                                } else {
+                                    Vec::new()
+                                };
+                                if !gaps.is_empty() {
+                                    row.spacing_list = gaps.into_iter().map(|g| format!("{g} mm")).collect();
+                                }
+                            }
+                        };
+                    if scaled1 {
+                        rescale_row(row, *count, *spacing, *alignment);
+                    }
+                    if scaled2 {
+                        rescale_row(row2, *count2, *spacing2, *alignment2);
+                    }
+                }
+                updates.push(PatternSync { index, kind, scaled1, scaled2, new_spacing: new_sp1, new_spacing2: new_sp2 });
+            }
+        }
+        if updates.is_empty() {
+            return true;
+        }
+        let c_indices: HashMap<String, usize> = self.constraints.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect();
+        for u in updates {
+            let pat_id = {
+                let Some(pat) = self.patterns.get_mut(u.index) else { continue };
+                pat.kind = u.kind;
+                if u.scaled1 {
+                    pat.expressions.remove("spacing");
+                }
+                if u.scaled2 {
+                    pat.expressions.remove("spacing2");
+                }
+                pat.id.clone()
+            };
+            let Some(pat) = self.patterns.get(u.index).cloned() else { continue };
+            for inst in &pat.instances {
+                let (offset, directions) = crate::pattern::linear_displacement(self, &pat.kind, inst.index, Vec2::ZERO);
+                for cid in &inst.constraints {
+                    if let Some(&ci) = c_indices.get(cid)
+                        && let Some(c) = self.constraints.get_mut(ci)
+                        && let ConstraintKind::PatternPoint { offset: o, directions: d, .. } = &mut c.kind
+                    {
+                        *o = offset;
+                        *d = directions;
+                    }
+                }
+            }
+            for c in &mut self.constraints {
+                if c.param.is_none()
+                    && !c.driven
+                    && let ConstraintKind::PatternSpacing { pattern, second, value } = &mut c.kind
+                    && *pattern == pat_id
+                {
+                    if *second && u.scaled2 {
+                        *value = u.new_spacing2;
+                    } else if !*second && u.scaled1 {
+                        *value = u.new_spacing;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Update the closed group carrying text `link_id` after that text's outlines were rebuilt
     /// (for example when a text parameter changed its words or a path text was relayed): the group
     /// takes the link's current curves, points and radii while keeping its frame and held constraints.
@@ -528,6 +866,7 @@ impl Sketch {
         let loose = self.loose_points(&b);
         let saved_length = self.axis_length(&b).filter(|l| l.is_finite() && *l > 0.0).unwrap_or(b.length);
         let saved_held = b.held.clone();
+        let group_id = b.id.clone();
         let mut next = b.clone();
         if self.capture(&mut next, &members, &loose).is_ok() {
             next.held = saved_held.into_iter().filter(|h| self.constraints.iter().any(|c| c.id == *h)).collect();
@@ -538,8 +877,13 @@ impl Sketch {
                 self.rescale_held(index);
                 if let Some(slot) = self.groups.get_mut(index) {
                     *slot = next;
-                    return true;
+                } else {
+                    return false;
                 }
+                if !self.patterns_of_seed_group(&group_id).is_empty() && self.sync_patterned_group_copies(&group_id).is_err() {
+                    return false;
+                }
+                return true;
             }
         }
         false
@@ -612,18 +956,25 @@ impl Sketch {
         Some((free, inside))
     }
 
-    /// Per constraint: held by a group (kept, not solved). `None` when no constraint is held.
+    /// Per constraint: held by a closed group (kept, not solved). `None` when no constraint is
+    /// held.
     pub(crate) fn held_mask(&self) -> Option<Vec<bool>> {
-        if self.groups.iter().all(|b| b.held.is_empty()) {
+        if self.groups.iter().all(|b| b.is_open() || (b.held.is_empty() && b.patterns.is_empty())) {
             return None;
         }
-        let held: HashSet<&str> = self.groups.iter().flat_map(|b| b.held.iter().map(String::as_str)).collect();
+        let mut held: HashSet<&str> = HashSet::new();
+        for b in self.groups.iter().filter(|b| !b.is_open()) {
+            held.extend(self.group_held_constraint_ids(b));
+        }
+        if held.is_empty() {
+            return None;
+        }
         Some(self.constraints.iter().map(|c| held.contains(c.id.as_str())).collect())
     }
 
-    /// Is the constraint with this id held by a group?
+    /// Is the constraint with this id held by a closed group?
     pub fn is_held(&self, id: &str) -> bool {
-        self.groups.iter().any(|b| b.held.iter().any(|h| h == id))
+        self.holding_group(id).is_some()
     }
 
     /// Every group's rows, by index, leaving out what no longer resolves.
@@ -633,6 +984,15 @@ impl Sketch {
         }
         let points: HashMap<&str, usize> = self.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
         let curves: HashMap<&str, usize> = self.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+        // A copy group of an active pattern gets its axis length directly from its seed group's
+        // axis through its two `PatternPoint` constraints, so emitting `FrameLength` on the copy
+        // would add a redundant row and prevent Free-scale propagation.
+        let copy_groups: HashSet<&str> = self
+            .patterns
+            .iter()
+            .filter(|p| !self.is_closed_group_pattern(&p.id))
+            .flat_map(|p| p.instances.iter().flat_map(|i| i.groups.iter().map(|(_, copy)| copy.as_str())))
+            .collect();
         let mut out = Vec::with_capacity(self.groups.len());
         for b in self.groups.iter().filter(|b| !b.is_open()) {
             let Some(CurveKind::Line { a, b: x }) = curves.get(b.axis.as_str()).and_then(|i| self.curves.get(*i)).map(|c| &c.kind) else {
@@ -642,10 +1002,11 @@ impl Sketch {
                 continue;
             }
             let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
+            let scale = if copy_groups.contains(b.id.as_str()) { GroupScale::Free } else { b.scale };
             out.push(FrameRows {
                 o: *a,
                 x: *x,
-                scale: b.scale,
+                scale,
                 length: b.length,
                 points: b
                     .points
@@ -669,10 +1030,10 @@ impl Sketch {
     /// Make a group of the curves `ids` where they are now (nothing moves): a new construction
     /// line, the axis, starts at `origin` (a point index; default the centre of the curves'
     /// bounding box) and runs along sketch +X for half the box diagonal, rounded to a tidy length.
-    /// The constraints wholly inside the curves are held. Naming any curve of a text includes the
-    /// whole text. Refuses an empty or degenerate set, an unknown curve, a text on a path without
-    /// its path, and curves that cannot be members: in another group, projected, offset outputs
-    /// and pattern geometry.
+    /// The constraints wholly inside the curves are held. Naming any curve of a text or sketch
+    /// pattern includes the whole text or pattern. Refuses an empty or degenerate set, an unknown
+    /// curve, a text on a path without its path, and curves that cannot be members: in another
+    /// group, projected and offset outputs.
     pub fn make_group(&mut self, ids: &[String], scale: GroupScale, origin: Option<usize>, name: Option<String>) -> Result<GroupMade> {
         self.make_posed_group(ids, scale, origin.map_or(Anchor::Middle, Anchor::Point), 0.0, name)
     }
@@ -706,7 +1067,13 @@ impl Sketch {
 
     fn make_posed_group_now(&mut self, ids: &[String], scale: GroupScale, anchor: Anchor, angle: f64, name: Option<String>) -> Result<GroupMade> {
         let members = self.group_members(ids, None)?;
-        let points = self.member_points(&members);
+        let pattern_loose = self.pattern_loose_points(None, &members, None);
+        let mut points = self.member_points(&members);
+        for &p in &pattern_loose {
+            if !points.contains(&p) {
+                points.push(p);
+            }
+        }
         let (lo, hi) = self.members_box(&members).ok_or_else(|| SketchError::Invalid("the curves have no size to make a group of".into()))?;
         let diagonal = lo.dist(hi);
         if !(diagonal.is_finite() && diagonal > 1e-6) {
@@ -753,12 +1120,13 @@ impl Sketch {
             points: Vec::new(),
             radii: Vec::new(),
             texts: Vec::new(),
+            patterns: Vec::new(),
             held: Vec::new(),
             loose: Vec::new(),
             show_held: false,
             open: None,
         };
-        self.capture(&mut group, &members, &[])?;
+        self.capture(&mut group, &members, &pattern_loose)?;
         check_group(&group)?;
         let held = group.held.clone();
         self.groups.push(group);
@@ -773,6 +1141,7 @@ impl Sketch {
 
     fn make_group_on_now(&mut self, ids: &[String], axis: &str, scale: GroupScale, name: Option<String>) -> Result<GroupMade> {
         let members = self.group_members(ids, None)?;
+        let pattern_loose = self.pattern_loose_points(None, &members, None);
         let a = self.curve_index(axis).ok_or_else(|| SketchError::Unknown(axis.into()))?;
         if members.contains(&a) || self.group_of(axis).is_some() {
             return Err(SketchError::Invalid(format!("`{axis}` cannot be a group's axis and a member")));
@@ -793,12 +1162,13 @@ impl Sketch {
             points: Vec::new(),
             radii: Vec::new(),
             texts: Vec::new(),
+            patterns: Vec::new(),
             held: Vec::new(),
             loose: Vec::new(),
             show_held: false,
             open: None,
         };
-        self.capture(&mut group, &members, &[])?;
+        self.capture(&mut group, &members, &pattern_loose)?;
         check_group(&group)?;
         let held = group.held.clone();
         self.groups.push(group);
@@ -912,13 +1282,31 @@ impl Sketch {
     }
 
     /// Scale the length of each of the groups `ids` by `factor`: after a scale of a whole group
-    /// that scaled the dimensions inside it too.
+    /// that scaled the dimensions inside it too. Copy groups of patterns follow their seed group
+    /// transitively (and are not scaled on their own when their seed stayed unscaled).
     pub fn scale_group_lengths(&mut self, ids: &[String], factor: f64) -> Result<()> {
         if factor == 1.0 {
             return Ok(());
         }
+        let initial: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut effective: Vec<String> =
+            ids.iter().filter(|id| self.pattern_copy_group(id).is_none_or(|(_, seed)| initial.contains(seed))).cloned().collect();
+        let mut head = 0;
+        while head < effective.len() {
+            let cur = effective[head].clone();
+            head += 1;
+            for pat in &self.patterns {
+                for inst in &pat.instances {
+                    for (seed, copy) in &inst.groups {
+                        if *seed == cur && !effective.contains(copy) {
+                            effective.push(copy.clone());
+                        }
+                    }
+                }
+            }
+        }
         // Every new length and carried text size is checked before any group changes.
-        for b in self.groups.iter().filter(|b| ids.contains(&b.id)) {
+        for b in self.groups.iter().filter(|b| effective.contains(&b.id)) {
             let new_len = b.length * factor;
             check_length(&b.id, new_len)?;
             if b.texts.is_empty() {
@@ -937,7 +1325,7 @@ impl Sketch {
                 }
             }
         }
-        for b in self.groups.iter_mut().filter(|b| ids.contains(&b.id)) {
+        for b in self.groups.iter_mut().filter(|b| effective.contains(&b.id)) {
             b.length *= factor;
         }
         Ok(())
@@ -1064,6 +1452,7 @@ impl Sketch {
         if group.texts.iter().any(|t| !valid_text_height(t.height * l)) {
             return Err(SketchError::Invalid(format!("group `{}` text size would be out of range", group.id)));
         }
+        group.patterns = self.capture_group_patterns(&group.id, members, o, d, l);
         let inside = self.inside(&self.reach(members, &loose, Some(axis)));
         // A constraint that was inside the group and drove while it existed keeps driving.
         let driving: HashSet<&str> = match self.groups.iter().find(|b| b.id == group.id) {
@@ -1108,6 +1497,125 @@ impl Sketch {
                 letter_spacing: style.letter_spacing / l,
             });
         }
+        out
+    }
+
+    /// Capture each sketch pattern wholly owned by `members` into `group`'s frame `(o, d)` of
+    /// length `l`. Outer patterns that copy `group_id` (or any group) are never captured.
+    fn capture_group_patterns(&self, group_id: &str, members: &[usize], o: Vec2, d: Vec2, l: f64) -> Vec<GroupPattern> {
+        let Some(frame) = Rigid2::onto(Vec2::ZERO, Vec2::X, o, d) else {
+            return Vec::new();
+        };
+        let inv = frame.inverse();
+        let to_local = |v: Vec2| cad_geom::sketch::line_direction(Vec2::ZERO, inv.vector(v));
+        let line_dir = |id: &str| -> Option<Vec2> {
+            let ci = self.curve_index(id)?;
+            let (a, b) = self.curves.get(ci)?.kind.ends()?;
+            cad_geom::sketch::line_direction(self.point(a)?, self.point(b)?)
+        };
+        let member_ids: HashSet<&str> = members.iter().filter_map(|ci| self.curves.get(*ci).map(|c| c.id.as_str())).collect();
+        let mut out = Vec::new();
+        for pat in &self.patterns {
+            if pat.patterns_groups() || pat.groups.iter().any(|g| g == group_id) {
+                continue;
+            }
+            let pat_curves: Vec<&str> = pat
+                .entities
+                .iter()
+                .filter(|id| self.curve_index(id).is_some())
+                .chain(pat.instances.iter().flat_map(|i| &i.curves))
+                .map(String::as_str)
+                .collect();
+            if pat_curves.is_empty() || !pat_curves.iter().all(|id| member_ids.contains(id)) {
+                continue;
+            }
+            match &pat.kind {
+                crate::pattern::SketchPatternKind::Circular { .. } => {
+                    out.push(GroupPattern {
+                        pattern: pat.id.clone(),
+                        dir: None,
+                        dir2: None,
+                        spacing: 0.0,
+                        spacing2: 0.0,
+                        offsets: Vec::new(),
+                        offsets2: Vec::new(),
+                    });
+                }
+                crate::pattern::SketchPatternKind::Rectangular { dir, dir2, direction, direction2, spacing, spacing2, row, row2, .. } => {
+                    let eff_d1 = direction.as_deref().and_then(line_dir).unwrap_or(*dir);
+                    let eff_d2 = direction2.as_deref().and_then(line_dir).or(*dir2);
+                    out.push(GroupPattern {
+                        pattern: pat.id.clone(),
+                        dir: to_local(eff_d1),
+                        dir2: eff_d2.and_then(to_local),
+                        spacing: *spacing / l,
+                        spacing2: *spacing2 / l,
+                        offsets: row.offsets.iter().map(|v| *v / l).collect(),
+                        offsets2: row2.offsets.iter().map(|v| *v / l).collect(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Release carried sketch patterns `patterns` when a group ungroups, opens, or removes them:
+    /// a pattern whose relations no longer hold where the geometry sits now (for example a
+    /// circular pattern whose outside centre stayed behind) is retired cleanly with its relations
+    /// dropped, and a parameter-driven `PatternSpacing` that no longer matches a resized free
+    /// group's spacing is dropped while the pattern itself survives at its new spacing.
+    fn release_patterns(&mut self, patterns: &[GroupPattern]) -> Released {
+        let mut out = Released::default();
+        if patterns.is_empty() {
+            return out;
+        }
+        for gp in patterns {
+            let Some(pat) = self.patterns.iter().find(|p| p.id == gp.pattern).cloned() else { continue };
+            let rels: Vec<String> = pat.instances.iter().flat_map(|i| i.constraints.iter().cloned()).collect();
+            let broken = rels.iter().any(|cid| {
+                self.constraints
+                    .iter()
+                    .position(|c| c.id == *cid)
+                    .is_some_and(|ci| !crate::solver::constraint_residual(self, ci).is_some_and(|r| r <= crate::solver::CONSISTENT))
+            });
+            if broken {
+                let rel_set: HashSet<&str> = rels.iter().map(String::as_str).collect();
+                self.constraints.retain(|c| !rel_set.contains(c.id.as_str()));
+                out.dropped.extend(rels);
+            }
+            let spacings: Vec<(String, bool, f64, bool)> = self
+                .constraints
+                .iter()
+                .filter_map(|c| match &c.kind {
+                    ConstraintKind::PatternSpacing { pattern, second, value } if *pattern == pat.id => {
+                        Some((c.id.clone(), *second, *value, c.driven))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (cid, second, value, driven) in spacings {
+                if broken {
+                    self.constraints.retain(|c| c.id != cid);
+                    out.dropped.push(cid);
+                    continue;
+                }
+                if driven {
+                    out.restored.push(cid);
+                    continue;
+                }
+                let expected = match &pat.kind {
+                    crate::pattern::SketchPatternKind::Rectangular { spacing, spacing2, .. } => Some(if second { *spacing2 } else { *spacing }),
+                    crate::pattern::SketchPatternKind::Circular { .. } => None,
+                };
+                if expected.is_some_and(|s| (value - s).abs() <= crate::solver::CONSISTENT) {
+                    out.restored.push(cid);
+                } else {
+                    self.constraints.retain(|c| c.id != cid);
+                    out.dropped.push(cid);
+                }
+            }
+        }
+        self.prune_patterns();
         out
     }
 
@@ -1159,23 +1667,61 @@ impl Sketch {
         if group.is_open() {
             return Err(SketchError::Invalid(format!("group {} is open for editing its contents: close it first", group.label())));
         }
+        if let Some((pat, seed)) = self.pattern_copy_group(id)
+            && (scale.is_some_and(|s| s != group.scale) || !add.is_empty() || !remove.is_empty())
+        {
+            let seed_label = self.groups.iter().find(|b| b.id == seed).map(SketchGroup::label).unwrap_or(seed);
+            return Err(SketchError::Invalid(format!("group {} is a copy in pattern {}: edit group {} instead", group.label(), pat.id, seed_label)));
+        }
         for r in remove {
             if !group.curves.contains(r) {
                 return Err(SketchError::Invalid(format!("`{r}` is not a member of group {}", group.label())));
             }
         }
-        // Removing any curve of a text removes the whole text from the group.
+        // Refuse adding a plain sibling curve already owned by an outer pattern of this seed group.
+        let outer_pats: Vec<String> = self.patterns_of_seed_group(id).into_iter().map(|p| p.id.clone()).collect();
+        if !outer_pats.is_empty() {
+            for a in add {
+                if !group.curves.contains(a)
+                    && let Some(pat) = self.patterns.iter().find(|p| outer_pats.contains(&p.id) && p.owns_curve(a))
+                {
+                    return Err(SketchError::Invalid(format!("`{a}` is already part of pattern {} which copies group {}", pat.id, group.label())));
+                }
+            }
+        }
+        // Removing any curve of a text or carried pattern removes the whole text or pattern from
+        // the group (to a fixpoint in case text and patterns overlap).
         let mut remove_set: HashSet<String> = remove.iter().cloned().collect();
-        for r in remove {
-            if let Some(ci) = self.curve_index(r)
-                && self.is_text_curve(ci)
-                && let Some(link) = self.curves.get(ci).and_then(|c| c.link.as_deref())
-            {
-                for sib in self.link_curves(link) {
-                    if let Some(c) = self.curves.get(sib) {
-                        remove_set.insert(c.id.clone());
+        let carried_pats: HashSet<&str> = group.patterns.iter().map(|gp| gp.pattern.as_str()).collect();
+        loop {
+            let before = remove_set.len();
+            let snapshot: Vec<String> = remove_set.iter().cloned().collect();
+            for r in &snapshot {
+                if let Some(ci) = self.curve_index(r)
+                    && self.is_text_curve(ci)
+                    && let Some(link) = self.curves.get(ci).and_then(|c| c.link.as_deref())
+                {
+                    for sib in self.link_curves(link) {
+                        if let Some(c) = self.curves.get(sib) {
+                            remove_set.insert(c.id.clone());
+                        }
                     }
                 }
+                for pat in self.patterns.iter().filter(|p| carried_pats.contains(p.id.as_str())) {
+                    if pat.owns_curve(r) {
+                        for eid in pat.entities.iter().filter(|e| self.curve_index(e).is_some()) {
+                            remove_set.insert(eid.clone());
+                        }
+                        for inst in &pat.instances {
+                            for cid in &inst.curves {
+                                remove_set.insert(cid.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if remove_set.len() == before {
+                break;
             }
         }
         let mut ids: Vec<String> = group.curves.iter().filter(|c| !remove_set.contains(c.as_str())).cloned().collect();
@@ -1184,26 +1730,75 @@ impl Sketch {
         // only because the group existed.
         let members = self.group_members(&ids, Some(id))?;
         let name = name.map(group_name).transpose()?;
-        if !self.sync_group_texts() {
-            return Err(SketchError::Invalid("group text pose or size would be out of range".into()));
+        if !self.sync_group_sources() {
+            return Err(SketchError::Invalid("group pose or size would be out of range".into()));
         }
         self.rescale_held(index);
         let mut group = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
         let old_held = group.held.clone();
+        let old_patterns = group.patterns.clone();
         if let Some(s) = scale {
             group.scale = s;
         }
         if let Some(n) = name {
             group.name = n;
         }
-        let loose = self.loose_points(&group);
+        // Keep surviving loose points, dropping loose points exclusively owned by removed patterns
+        // and adding loose points for any newly added patterns.
+        let mut loose = self.loose_points(&group);
+        let kept_pat_loose = self.pattern_loose_points(Some(id), &members, None);
+        let removed_pat_loose: HashSet<usize> = {
+            let member_ids: HashSet<&str> = members.iter().filter_map(|ci| self.curves.get(*ci).map(|c| c.id.as_str())).collect();
+            let mut drop_pts = HashSet::new();
+            for gp in &old_patterns {
+                if let Some(pat) = self.patterns.iter().find(|p| p.id == gp.pattern) {
+                    let still_in = pat.entities.iter().filter(|e| self.curve_index(e).is_some()).all(|e| member_ids.contains(e.as_str()));
+                    if !still_in {
+                        for eid in &pat.entities {
+                            if self.curve_index(eid).is_none()
+                                && let Some(pi) = self.point_index(eid)
+                            {
+                                drop_pts.insert(pi);
+                            }
+                        }
+                        for inst in &pat.instances {
+                            for (_, q) in &inst.points {
+                                if let Some(pi) = self.point_index(q) {
+                                    drop_pts.insert(pi);
+                                }
+                            }
+                        }
+                        if let crate::pattern::SketchPatternKind::Circular { center, .. } = &pat.kind
+                            && let Some(cp) = self.resolve_point(center)
+                        {
+                            drop_pts.insert(cp);
+                        }
+                    }
+                }
+            }
+            drop_pts
+        };
+        loose.retain(|p| !removed_pat_loose.contains(p) || kept_pat_loose.contains(p));
+        for p in kept_pat_loose {
+            if !loose.contains(&p) {
+                loose.push(p);
+            }
+        }
         self.capture(&mut group, &members, &loose)?;
         check_group(&group)?;
         let gone: Vec<String> = old_held.into_iter().filter(|h| !group.held.contains(h)).collect();
+        let gone_patterns: Vec<GroupPattern> =
+            old_patterns.into_iter().filter(|gp| !group.patterns.iter().any(|now| now.pattern == gp.pattern)).collect();
         if let Some(slot) = self.groups.get_mut(index) {
             *slot = group.clone();
         }
-        let released = self.release(&gone);
+        let mut released = self.release(&gone);
+        let pat_released = self.release_patterns(&gone_patterns);
+        released.restored.extend(pat_released.restored);
+        released.dropped.extend(pat_released.dropped);
+        if !self.patterns_of_seed_group(id).is_empty() {
+            self.sync_patterned_group_copies(id)?;
+        }
         let origin = self.group_origin(&group);
         Ok((GroupMade { group: group.id, axis: group.axis, origin, held: group.held }, released))
     }
@@ -1223,12 +1818,16 @@ impl Sketch {
     /// members and what became of the held constraints.
     pub fn ungroup(&mut self, id: &str) -> Result<(Vec<String>, Released)> {
         let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
-        if !self.sync_group_texts() {
-            return Err(SketchError::Invalid("group text pose or size would be out of range".into()));
+        if !self.sync_group_sources() {
+            return Err(SketchError::Invalid("group pose or size would be out of range".into()));
         }
         self.rescale_held(index);
         let group = self.groups.remove(index);
-        let released = self.release(&group.held);
+        let mut released = self.release(&group.held);
+        let pat_released = self.release_patterns(&group.patterns);
+        released.restored.extend(pat_released.restored);
+        released.dropped.extend(pat_released.dropped);
+        self.prune_patterns();
         Ok((group.curves, released))
     }
 
@@ -1247,13 +1846,17 @@ impl Sketch {
         if b.is_open() {
             return Ok((Released::default(), None));
         }
+        if let Some((pat, seed)) = self.pattern_copy_group(id) {
+            let seed_label = self.groups.iter().find(|g| g.id == seed).map(SketchGroup::label).unwrap_or(seed);
+            return Err(SketchError::Invalid(format!("group {} is a copy in pattern {}: edit group {} instead", b.label(), pat.id, seed_label)));
+        }
         let other = self.open_group_now().map(|b| b.id.clone());
         if let Some(other) = &other {
             self.close_group(other)?;
         }
         let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
-        if !self.sync_group_texts() {
-            return Err(SketchError::Invalid("group text pose or size would be out of range".into()));
+        if !self.sync_group_sources() {
+            return Err(SketchError::Invalid("group pose or size would be out of range".into()));
         }
         self.rescale_held(index);
         let b = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
@@ -1265,9 +1868,13 @@ impl Sketch {
         let points: Vec<String> = self.points.iter().filter(|p| !own.contains(p.id.as_str())).map(|p| p.id.clone()).collect();
         let own: Vec<String> = b.points.iter().map(|(p, _)| p.clone()).collect();
         let axis = self.curve_index(&b.axis);
-        let released = self.release_onto(&b.held, axis);
+        let mut released = self.release_onto(&b.held, axis);
+        let pat_released = self.release_patterns(&b.patterns);
+        released.restored.extend(pat_released.restored);
+        released.dropped.extend(pat_released.dropped);
         if let Some(slot) = self.groups.get_mut(index) {
             slot.held.clear();
+            slot.patterns.clear();
             slot.open = Some(GroupOpen { driving, outside, points, own });
             check_group(slot)?;
         }
@@ -1367,11 +1974,54 @@ impl Sketch {
         if kept.is_empty() {
             self.groups.remove(index);
             self.remove_group_axes(vec![b.axis.clone()]);
+            self.prune_patterns();
             return Ok(GroupClosed { made: None, added, left_out });
         }
-        let mut members = self.with_guides(self.with_text_curves(kept));
-        // Another group's guide line or text stays that group's.
+        let mut members = self.expand_group_members(kept, Some(id));
+        // Another group's guide line, text, or pattern stays that group's.
         members.retain(|c| self.curves.get(*c).is_some_and(|c| !others.contains(c.id.as_str())));
+        // A pattern that spans outside the open group (or includes projected/offset/other-group
+        // curves) cannot be split: leave its newly drawn curves out instead of stealing outside
+        // geometry.
+        let outside_owned: HashSet<String> = outside.iter().map(|s| (*s).to_string()).collect();
+        let bad_patterns: HashSet<String> = self
+            .patterns
+            .iter()
+            .filter(|p| !p.patterns_groups() && !p.groups.iter().any(|g| g == id))
+            .filter(|p| {
+                let pat_curves: Vec<usize> = p
+                    .entities
+                    .iter()
+                    .filter_map(|eid| self.curve_index(eid))
+                    .chain(p.instances.iter().flat_map(|i| i.curves.iter().filter_map(|cid| self.curve_index(cid))))
+                    .collect();
+                let touches = pat_curves.iter().any(|ci| members.contains(ci));
+                touches
+                    && pat_curves.iter().any(|ci| {
+                        self.curves.get(*ci).is_none_or(|c| {
+                            (!adopt && !was.contains(c.id.as_str()))
+                                || outside_owned.contains(&c.id)
+                                || others.contains(&c.id)
+                                || check.member(self, &c.id).is_err()
+                        })
+                    })
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        if !bad_patterns.is_empty() {
+            let mut dropped_ids: HashSet<String> = HashSet::new();
+            members.retain(|ci| {
+                let drop = self.curves.get(*ci).is_some_and(|c| self.patterns.iter().any(|p| bad_patterns.contains(&p.id) && p.owns_curve(&c.id)));
+                if drop && let Some(c) = self.curves.get(*ci) {
+                    dropped_ids.insert(c.id.clone());
+                    if !outside_owned.contains(&c.id) && !left_out.contains(&c.id) {
+                        left_out.push(c.id.clone());
+                    }
+                }
+                !drop
+            });
+            added.retain(|cid| !dropped_ids.contains(cid));
+        }
         // A text on a path joins the group only when its path is in the group too.
         let member_set: HashSet<usize> = members.iter().copied().collect();
         let bad_text_links: HashSet<String> = members
@@ -1403,13 +2053,16 @@ impl Sketch {
         if members.is_empty() {
             self.groups.remove(index);
             self.remove_group_axes(vec![b.axis.clone()]);
+            self.prune_patterns();
             return Ok(GroupClosed { made: None, added, left_out });
         }
         if members.len() > MAX_GROUP_CURVES {
             return Err(SketchError::TooLarge);
         }
-        // The points on no curve: those that were members on their own, and those made since.
+        // The points on no curve: those that were members on their own, those made since, and
+        // standalone points/centres of patterns carried by the group.
         let mut loose = self.loose_points(&b);
+        let open_pts: HashSet<&str> = open.points.iter().map(String::as_str).collect();
         if adopt {
             let theirs: HashSet<&str> = open.points.iter().chain(&open.own).map(String::as_str).collect();
             let mut on_curve = vec![false; self.points.len()];
@@ -1425,6 +2078,11 @@ impl Sketch {
                     .filter(|(i, p)| !on_curve.get(*i).copied().unwrap_or(true) && !theirs.contains(p.id.as_str()))
                     .map(|(i, _)| i),
             );
+            for p in self.pattern_loose_points(Some(id), &members, Some(&open_pts)) {
+                if !loose.contains(&p) {
+                    loose.push(p);
+                }
+            }
         }
         let mut group = b.clone();
         self.capture(&mut group, &members, &loose)?;
@@ -1434,7 +2092,370 @@ impl Sketch {
         if let Some(slot) = self.groups.get_mut(index) {
             *slot = group;
         }
+        if !self.patterns_of_seed_group(id).is_empty() {
+            self.sync_patterned_group_copies(id)?;
+        }
         Ok(GroupClosed { made: Some(made), added, left_out })
+    }
+
+    /// Propagate edits of closed seed group `seed_id` (changed shape, added/removed curves,
+    /// rebuilt text outlines, scale or name) to every copy group created by patterns of `seed_id`,
+    /// preserving surviving copy curve and point ids and walking chained group patterns via BFS.
+    pub(crate) fn sync_patterned_group_copies(&mut self, seed_id: &str) -> Result<()> {
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::from([seed_id.to_string()]);
+        let mut visited: HashSet<String> = HashSet::from([seed_id.to_string()]);
+        while let Some(cur_seed) = queue.pop_front() {
+            let Some(seed_group) = self.groups.iter().find(|b| b.id == cur_seed && !b.is_open()).cloned() else {
+                continue;
+            };
+            let pat_indices: Vec<usize> = self
+                .patterns
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.groups.iter().any(|g| g == &cur_seed) || p.instances.iter().any(|i| i.groups.iter().any(|(s, _)| s == &cur_seed)))
+                .map(|(i, _)| i)
+                .collect();
+            for pat_idx in pat_indices {
+                let Some(mut pat) = self.patterns.get(pat_idx).cloned() else { continue };
+                // Reconstruct the old seed curve ids for `cur_seed` from `pat.entities` by
+                // excluding curves owned by other seed groups and plain entities outside `cur_seed`.
+                let other_seed_curves: HashSet<String> = pat
+                    .groups
+                    .iter()
+                    .filter(|g| *g != &cur_seed)
+                    .filter_map(|g| self.groups.iter().find(|b| b.id == *g))
+                    .flat_map(|b| b.curves.iter().cloned())
+                    .collect();
+                let copy_groups_in_first: HashSet<String> =
+                    pat.instances.first().into_iter().flat_map(|i| i.groups.iter().map(|(_, c)| c.clone())).collect();
+                let first_copy_of_cur = pat.instances.first().and_then(|i| i.groups.iter().find(|(s, _)| s == &cur_seed).map(|(_, c)| c.clone()));
+                // The first instance pairs `pat.entities` curves 1-to-1 with `instance.curves`,
+                // so any curve of `pat.entities` whose paired copy curve sits in `first_copy_of_cur`
+                // belonged to `cur_seed`. When `count == 1` (`instances` empty), rebuild directly
+                // from `seed_group.curves` plus any other seed groups and plain entities.
+                let old_seed_curves: Vec<String> = if let (Some(inst0), Some(copy0_id)) = (pat.instances.first(), &first_copy_of_cur)
+                    && let Some(copy0) = self.groups.iter().find(|b| b.id == *copy0_id)
+                {
+                    let copy0_set: HashSet<&str> = copy0.curves.iter().map(String::as_str).collect();
+                    let ent_curves: Vec<&String> =
+                        pat.entities.iter().filter(|e| self.curve_index(e).is_some() || !self.points.iter().any(|p| p.id == **e)).collect();
+                    let mut paired: Vec<String> = ent_curves
+                        .iter()
+                        .zip(&inst0.curves)
+                        .filter(|(_, copy_cid)| copy0_set.contains(copy_cid.as_str()))
+                        .map(|(seed_cid, _)| (*seed_cid).clone())
+                        .collect();
+                    if paired.len() != copy0.curves.len() {
+                        // Fallback: slice by copy group order if any entity id wasn't paired above.
+                        paired = ent_curves.iter().filter(|e| !other_seed_curves.contains(e.as_str())).map(|e| (*e).clone()).collect();
+                    }
+                    paired
+                } else {
+                    pat.entities.iter().filter(|e| !other_seed_curves.contains(e.as_str()) && self.point_index(e).is_none()).cloned().collect()
+                };
+                let old_seed_set: HashSet<&str> = old_seed_curves.iter().map(String::as_str).collect();
+                let mut new_entities: Vec<String> = Vec::with_capacity(pat.entities.len() + seed_group.curves.len());
+                let mut inserted = false;
+                for e in &pat.entities {
+                    if old_seed_set.contains(e.as_str()) {
+                        if !inserted {
+                            new_entities.extend(seed_group.curves.iter().cloned());
+                            inserted = true;
+                        }
+                    } else if !new_entities.contains(e) {
+                        new_entities.push(e.clone());
+                    }
+                }
+                if !inserted {
+                    new_entities.extend(seed_group.curves.iter().cloned());
+                }
+                pat.entities = new_entities;
+
+                let (seed_frame, seed_l) = self
+                    .axis_frame(&seed_group.axis)
+                    .ok_or_else(|| SketchError::Invalid(format!("group {} has no valid axis", seed_group.label())))?;
+                let seed_inv = seed_frame.inverse();
+
+                let mut seed_curve_indices: Vec<usize> = seed_group.curves.iter().filter_map(|id| self.curve_index(id)).collect();
+                let spline_ids: std::collections::BTreeSet<String> = seed_curve_indices
+                    .iter()
+                    .filter_map(|ci| self.curves.get(*ci))
+                    .filter(|c| matches!(c.kind, CurveKind::Spline { .. }))
+                    .map(|c| c.id.clone())
+                    .collect();
+                let mut seen_cs: std::collections::BTreeSet<usize> = seed_curve_indices.iter().copied().collect();
+                let seed_guides: Vec<usize> = self
+                    .curves
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ci, c)| c.spline_guide_owner().is_some_and(|p| spline_ids.contains(p)).then_some(ci))
+                    .filter(|ci| seen_cs.insert(*ci))
+                    .collect();
+                seed_curve_indices.extend(seed_guides);
+                let seed_loose_ps: Vec<usize> = seed_group.loose.iter().filter_map(|id| self.point_index(id)).collect();
+                let mut seed_pts: Vec<usize> = Vec::new();
+                for &ci in &seed_curve_indices {
+                    if let Some(c) = self.curves.get(ci) {
+                        for p in c.kind.point_ids() {
+                            if !seed_pts.contains(&p) {
+                                seed_pts.push(p);
+                            }
+                        }
+                    }
+                }
+                for p in seed_loose_ps {
+                    if !seed_pts.contains(&p) {
+                        seed_pts.push(p);
+                    }
+                }
+
+                // Collect curves and points across all instances to update cleanly.
+                let _ = &copy_groups_in_first;
+                for inst_idx in 0..pat.instances.len() {
+                    let Some(copy_id) =
+                        pat.instances.get(inst_idx).and_then(|inst| inst.groups.iter().find(|(s, _)| s == &cur_seed)).map(|(_, c)| c.clone())
+                    else {
+                        continue;
+                    };
+                    let Some(copy_group) = self.groups.iter().find(|b| b.id == copy_id).cloned() else {
+                        continue;
+                    };
+                    let (copy_frame, copy_l) = self
+                        .axis_frame(&copy_group.axis)
+                        .ok_or_else(|| SketchError::Invalid(format!("group {} has no valid axis", copy_group.label())))?;
+                    let radius_scale = copy_l / seed_l;
+                    let map_pos = |pos: Vec2| -> Vec2 { copy_frame.point(seed_inv.point(pos) * radius_scale) };
+
+                    let old_copy_curves_set: HashSet<String> = copy_group.curves.iter().cloned().collect();
+                    let old_copy_pts_set: HashSet<String> = copy_group.points.iter().map(|(id, _)| id.clone()).collect();
+                    let existing_pt_by_seed: HashMap<String, String> = pat
+                        .instances
+                        .get(inst_idx)
+                        .into_iter()
+                        .flat_map(|inst| inst.points.iter())
+                        .filter(|(_, q)| old_copy_pts_set.contains(q) && self.point_index(q).is_some())
+                        .cloned()
+                        .collect();
+                    let existing_curve_by_seed: HashMap<String, String> = if old_seed_curves.len() == copy_group.curves.len() {
+                        old_seed_curves.iter().cloned().zip(copy_group.curves.iter().cloned()).collect()
+                    } else {
+                        HashMap::new()
+                    };
+
+                    // Map every seed point (reusing surviving copy point ids where possible).
+                    let mut pt_id_map: HashMap<String, String> = HashMap::new();
+                    let mut reused_pts: HashSet<String> = HashSet::new();
+                    for &seed_pi in &seed_pts {
+                        let Some(seed_pt) = self.points.get(seed_pi).cloned() else { continue };
+                        let target = map_pos(seed_pt.pos);
+                        if !in_range(target) {
+                            return Err(SketchError::Invalid("pattern point is out of range".into()));
+                        }
+                        if let Some(copy_pid) = existing_pt_by_seed.get(&seed_pt.id)
+                            && let Some(qi) = self.point_index(copy_pid)
+                            && let Some(slot) = self.points.get_mut(qi)
+                        {
+                            slot.pos = target;
+                            pt_id_map.insert(seed_pt.id.clone(), copy_pid.clone());
+                            reused_pts.insert(copy_pid.clone());
+                        } else {
+                            let qi = self.add_point(target, None)?;
+                            let copy_pid = self.points.get(qi).map(|p| p.id.clone()).unwrap_or_default();
+                            pt_id_map.insert(seed_pt.id.clone(), copy_pid);
+                        }
+                    }
+
+                    // Resolve current point index map: seed point index -> copy point index.
+                    let pt_index_by_id: HashMap<&str, usize> = self.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
+                    let seed_to_copy_pi: HashMap<usize, usize> = seed_pts
+                        .iter()
+                        .filter_map(|&pi| {
+                            let sid = self.points.get(pi).map(|p| p.id.as_str())?;
+                            let cid = pt_id_map.get(sid)?;
+                            Some((pi, *pt_index_by_id.get(cid.as_str())?))
+                        })
+                        .collect();
+
+                    // Map every seed curve (reusing surviving copy curve ids in place).
+                    let mut curve_id_map: HashMap<String, String> = HashMap::new();
+                    let mut reused_curves: HashSet<String> = HashSet::new();
+                    let mut new_curves_to_push: Vec<crate::model::Curve> = Vec::new();
+                    let mut updates_in_place: Vec<(String, crate::model::Curve)> = Vec::new();
+                    for &seed_ci in &seed_curve_indices {
+                        let Some(sc) = self.curves.get(seed_ci).cloned() else { continue };
+                        let mut kind = sc.kind.clone();
+                        kind.map_points(&|p| seed_to_copy_pi.get(&p).copied().unwrap_or(p));
+                        match &mut kind {
+                            CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => {
+                                *r = (*r * radius_scale).abs().max(1e-9);
+                            }
+                            _ => {}
+                        }
+                        let infinite = sc.infinite && matches!(kind, CurveKind::Line { .. });
+                        if let Some(copy_cid) = existing_curve_by_seed.get(&sc.id)
+                            && self.curve_index(copy_cid).is_some()
+                        {
+                            curve_id_map.insert(sc.id.clone(), copy_cid.clone());
+                            reused_curves.insert(copy_cid.clone());
+                            updates_in_place.push((
+                                copy_cid.clone(),
+                                crate::model::Curve {
+                                    id: copy_cid.clone(),
+                                    kind,
+                                    construction: sc.construction,
+                                    reversed: sc.reversed,
+                                    link: None,
+                                    centerline: false,
+                                    fixed: false,
+                                    infinite,
+                                    spline_handle_of: sc.spline_handle_of,
+                                    spline_control_polygon_of: sc.spline_control_polygon_of,
+                                    cut_from: None,
+                                },
+                            ));
+                        } else {
+                            let prefix = if sc.spline_guide_owner().is_some() {
+                                "h"
+                            } else {
+                                match &kind {
+                                    CurveKind::Ellipse { .. } => "e",
+                                    CurveKind::Spline { .. } => "s",
+                                    CurveKind::Conic { .. } => "n",
+                                    CurveKind::Line { .. } => "l",
+                                    CurveKind::Circle { .. } => "c",
+                                    CurveKind::Arc { .. } => "a",
+                                }
+                            };
+                            let copy_cid = self.fresh(prefix)?;
+                            curve_id_map.insert(sc.id.clone(), copy_cid.clone());
+                            new_curves_to_push.push(crate::model::Curve {
+                                id: copy_cid,
+                                kind,
+                                construction: sc.construction,
+                                reversed: sc.reversed,
+                                link: None,
+                                centerline: false,
+                                fixed: false,
+                                infinite,
+                                spline_handle_of: sc.spline_handle_of,
+                                spline_control_polygon_of: sc.spline_control_polygon_of,
+                                cut_from: None,
+                            });
+                        }
+                    }
+                    if self.curves.len().saturating_add(new_curves_to_push.len()) > crate::limits::max_curves() {
+                        return Err(SketchError::TooLarge);
+                    }
+                    for (copy_cid, mut updated) in updates_in_place {
+                        for parent in [&mut updated.spline_handle_of, &mut updated.spline_control_polygon_of].into_iter().flatten() {
+                            if let Some(mapped) = curve_id_map.get(parent) {
+                                *parent = mapped.clone();
+                            }
+                        }
+                        if let Some(ci) = self.curve_index(&copy_cid)
+                            && let Some(slot) = self.curves.get_mut(ci)
+                        {
+                            *slot = updated;
+                        }
+                    }
+                    for mut fresh_curve in new_curves_to_push {
+                        for parent in [&mut fresh_curve.spline_handle_of, &mut fresh_curve.spline_control_polygon_of].into_iter().flatten() {
+                            if let Some(mapped) = curve_id_map.get(parent) {
+                                *parent = mapped.clone();
+                            }
+                        }
+                        self.curves.push(fresh_curve);
+                    }
+
+                    // Update `copy_group` BEFORE removing dropped curves so `prune_groups` doesn't
+                    // mistake temporary drops for deleting `copy_group`.
+                    let new_copy_curves: Vec<String> = seed_group.curves.iter().filter_map(|id| curve_id_map.get(id).cloned()).collect();
+                    let new_copy_points: Vec<(String, [f64; 2])> =
+                        seed_group.points.iter().filter_map(|(pid, uv)| Some((pt_id_map.get(pid)?.clone(), *uv))).collect();
+                    let new_copy_radii: Vec<(String, f64)> =
+                        seed_group.radii.iter().filter_map(|(cid, k)| Some((curve_id_map.get(cid)?.clone(), *k))).collect();
+                    let new_copy_loose: Vec<String> = seed_group.loose.iter().filter_map(|pid| pt_id_map.get(pid).cloned()).collect();
+                    if let Some(slot) = self.groups.iter_mut().find(|b| b.id == copy_id) {
+                        slot.name.clone_from(&seed_group.name);
+                        slot.curves = new_copy_curves.clone();
+                        slot.scale = seed_group.scale;
+                        slot.length = seed_group.length;
+                        slot.points = new_copy_points;
+                        slot.radii = new_copy_radii;
+                        slot.loose = new_copy_loose;
+                        slot.texts.clear();
+                        slot.patterns.clear();
+                    }
+
+                    // Update `inst.curves` (replacing the old copy group's curves with the new ones)
+                    // and `inst.points` (keeping axis pairs and other entities, replacing member pairs).
+                    if let Some(inst) = pat.instances.get_mut(inst_idx) {
+                        let mut next_inst_curves: Vec<String> = Vec::with_capacity(inst.curves.len() + new_copy_curves.len());
+                        let mut placed_curves = false;
+                        for cid in &inst.curves {
+                            if old_copy_curves_set.contains(cid) {
+                                if !placed_curves {
+                                    next_inst_curves.extend(new_copy_curves.iter().cloned());
+                                    placed_curves = true;
+                                }
+                            } else if !next_inst_curves.contains(cid) {
+                                next_inst_curves.push(cid.clone());
+                            }
+                        }
+                        if !placed_curves {
+                            next_inst_curves.extend(new_copy_curves.iter().cloned());
+                        }
+                        // Include any newly added spline guides for `copy_group`.
+                        for cid in curve_id_map.values() {
+                            if !next_inst_curves.contains(cid) {
+                                next_inst_curves.push(cid.clone());
+                            }
+                        }
+                        inst.curves = next_inst_curves;
+
+                        let mut next_inst_points: Vec<(String, String)> =
+                            inst.points.iter().filter(|(_, q)| !old_copy_pts_set.contains(q)).cloned().collect();
+                        for &seed_pi in &seed_pts {
+                            if let Some(sid) = self.points.get(seed_pi).map(|p| p.id.clone())
+                                && let Some(cid) = pt_id_map.get(&sid)
+                                && !next_inst_points.iter().any(|(_, q)| q == cid)
+                            {
+                                next_inst_points.push((sid, cid.clone()));
+                            }
+                        }
+                        inst.points = next_inst_points;
+                    }
+
+                    // Remove dropped copy curves and orphaned copy points without running
+                    // `prune_patterns` against the in-flight pattern (write `pat` first below).
+                    let drop_curves: Vec<usize> = old_copy_curves_set
+                        .iter()
+                        .filter(|cid| !reused_curves.contains(cid.as_str()))
+                        .filter_map(|cid| self.curve_index(cid))
+                        .collect();
+                    let drop_pts: Vec<String> = old_copy_pts_set.iter().filter(|pid| !reused_pts.contains(pid.as_str())).cloned().collect();
+                    if let Some(slot) = self.patterns.get_mut(pat_idx) {
+                        *slot = pat.clone();
+                    }
+                    if !drop_curves.is_empty() {
+                        self.remove_curves(&drop_curves);
+                    }
+                    let used: HashSet<usize> = self.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
+                    let orphan_pts: Vec<usize> =
+                        drop_pts.iter().filter_map(|pid| self.point_index(pid)).filter(|pi| *pi != 0 && !used.contains(pi)).collect();
+                    if !orphan_pts.is_empty() {
+                        self.remove_points(&orphan_pts);
+                    }
+                    if visited.insert(copy_id.clone()) {
+                        queue.push_back(copy_id);
+                    }
+                }
+                if let Some(slot) = self.patterns.get_mut(pat_idx) {
+                    *slot = pat;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Close every open group, taking what was made while it was open (a sketch left). A group
@@ -1487,6 +2508,29 @@ impl Sketch {
             }
         }
         let fixed = |sk: &Sketch, c: &Constraint, free: &[bool], inside: &[bool]| {
+            // A PatternSpacing dimension names no indices directly; it belongs inside the open
+            // group iff its pattern's owned entities are all inside the open group.
+            if let ConstraintKind::PatternSpacing { pattern, .. } = &c.kind {
+                return !sk.patterns.iter().find(|p| p.id == *pattern).is_some_and(|pat| {
+                    !pat.patterns_groups()
+                        && pat.entities.iter().all(|id| {
+                            sk.curve_index(id).is_some_and(|ci| inside.get(ci).copied().unwrap_or(false))
+                                || sk.point_index(id).is_some_and(|pi| free.get(pi).copied().unwrap_or(false))
+                        })
+                        && pat
+                            .instances
+                            .iter()
+                            .all(|inst| inst.curves.iter().all(|id| sk.curve_index(id).is_some_and(|ci| inside.get(ci).copied().unwrap_or(false))))
+                });
+            }
+            // A PatternPoint inside an open group may read the group's axis as a direction line or
+            // its origin as a circular centre without moving the axis itself.
+            if let ConstraintKind::PatternPoint { p, q, .. } = &c.kind
+                && free.get(*p).copied().unwrap_or(false)
+                && free.get(*q).copied().unwrap_or(false)
+            {
+                return false;
+            }
             let axis = sk.curve_index(&open.axis);
             let axis_points = axis.and_then(|a| sk.curves.get(a)).and_then(|c| c.kind.ends()).map(|(o, x)| [o, x]);
             let (ps, cs) = c.kind.indices();
@@ -1533,17 +2577,162 @@ impl Sketch {
                 members.push(check.member(self, id)?);
             }
         }
-        let members = self.with_guides(self.with_text_curves(members));
+        let members = self.expand_group_members(members, except);
         if members.len() > MAX_GROUP_CURVES {
             return Err(SketchError::TooLarge);
         }
-        // A guide line comes with its spline, and a text's outlines come together, only when no
-        // other group has them.
+        // A guide line comes with its spline, and a text's outlines or a pattern's curves come
+        // together, only when no other group has them.
         for c in members.iter().filter_map(|c| self.curves.get(*c)).filter(|c| !seen.contains(c.id.as_str())) {
             check.member(self, &c.id)?;
         }
         self.check_text_paths(&members)?;
         Ok(members)
+    }
+
+    /// Expand `members` to a fixpoint of text links, sketch patterns, and spline guides.
+    fn expand_group_members(&self, mut members: Vec<usize>, except: Option<&str>) -> Vec<usize> {
+        loop {
+            let before = members.len();
+            members = self.with_text_curves(members);
+            members = self.with_pattern_curves(members, except);
+            members = self.with_guides(members);
+            if members.len() == before {
+                return members;
+            }
+        }
+    }
+
+    /// `members` with every curve owned by any sketch pattern that any curve in `members` belongs
+    /// to. When editing/closing group `except`, outer patterns that copy `except` as a seed or
+    /// copy group are skipped so editing a patterned group never pulls in its sibling copies.
+    fn with_pattern_curves(&self, mut members: Vec<usize>, except: Option<&str>) -> Vec<usize> {
+        if self.patterns.is_empty() {
+            return members;
+        }
+        let mut named: HashSet<usize> = members.iter().copied().collect();
+        let member_ids: Vec<String> = members.iter().filter_map(|ci| self.curves.get(*ci).map(|c| c.id.clone())).collect();
+        for pat in &self.patterns {
+            if let Some(gid) = except
+                && (pat.groups.iter().any(|g| g == gid) || pat.instances.iter().any(|i| i.groups.iter().any(|(s, c)| s == gid || c == gid)))
+            {
+                continue;
+            }
+            if !member_ids.iter().any(|id| pat.owns_curve(id)) {
+                continue;
+            }
+            for eid in &pat.entities {
+                if let Some(ci) = self.curve_index(eid)
+                    && named.insert(ci)
+                {
+                    members.push(ci);
+                }
+            }
+            for inst in &pat.instances {
+                for cid in &inst.curves {
+                    if let Some(ci) = self.curve_index(cid)
+                        && named.insert(ci)
+                    {
+                        members.push(ci);
+                    }
+                }
+            }
+        }
+        members
+    }
+
+    /// Standalone points owned by sketch patterns carried inside `members`: loose seed/copy
+    /// points, plus a standalone unpinned `Circular::center` not shared with any curve, other
+    /// group, or outside pattern.
+    fn pattern_loose_points(&self, except: Option<&str>, members: &[usize], open_points: Option<&HashSet<&str>>) -> Vec<usize> {
+        if self.patterns.is_empty() {
+            return Vec::new();
+        }
+        let member_ids: HashSet<&str> = members.iter().filter_map(|ci| self.curves.get(*ci).map(|c| c.id.as_str())).collect();
+        let carried: HashSet<&str> = self
+            .patterns
+            .iter()
+            .filter(|p| !p.patterns_groups() && except.is_none_or(|gid| !p.groups.iter().any(|g| g == gid)))
+            .filter(|p| {
+                let mut any = false;
+                let all_in =
+                    p.entities.iter().filter(|e| self.curve_index(e).is_some()).chain(p.instances.iter().flat_map(|i| &i.curves)).all(|id| {
+                        any = true;
+                        member_ids.contains(id.as_str())
+                    });
+                any && all_in
+            })
+            .map(|p| p.id.as_str())
+            .collect();
+        if carried.is_empty() {
+            return Vec::new();
+        }
+        let mut on_curve: HashSet<usize> = HashSet::new();
+        for c in &self.curves {
+            on_curve.extend(c.kind.point_ids());
+        }
+        let mut pinned_pts: HashSet<usize> = HashSet::new();
+        for c in &self.constraints {
+            if !c.driven {
+                match c.kind {
+                    ConstraintKind::Fix { p } | ConstraintKind::Pierce { p, .. } => {
+                        pinned_pts.insert(p);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let other_group_pts: HashSet<&str> = self
+            .groups
+            .iter()
+            .filter(|b| Some(b.id.as_str()) != except)
+            .flat_map(|b| b.points.iter().map(|(p, _)| p.as_str()).chain(b.loose.iter().map(String::as_str)))
+            .collect();
+        let adoptable = |pi: usize| -> bool {
+            if pi == 0 || on_curve.contains(&pi) || pinned_pts.contains(&pi) {
+                return false;
+            }
+            let Some(p) = self.points.get(pi) else { return false };
+            if p.fixed || p.link.is_some() || p.exprs.is_some() || other_group_pts.contains(p.id.as_str()) {
+                return false;
+            }
+            if open_points.is_some_and(|op| op.contains(p.id.as_str())) {
+                return false;
+            }
+            true
+        };
+        let mut out: Vec<usize> = Vec::new();
+        for pat in self.patterns.iter().filter(|p| carried.contains(p.id.as_str())) {
+            for eid in &pat.entities {
+                if self.curve_index(eid).is_none()
+                    && let Some(pi) = self.point_index(eid)
+                    && adoptable(pi)
+                    && !out.contains(&pi)
+                {
+                    out.push(pi);
+                }
+            }
+            for inst in &pat.instances {
+                for (_, q) in &inst.points {
+                    if let Some(pi) = self.point_index(q)
+                        && adoptable(pi)
+                        && !out.contains(&pi)
+                    {
+                        out.push(pi);
+                    }
+                }
+            }
+            if let crate::pattern::SketchPatternKind::Circular { center, .. } = &pat.kind
+                && let Some(cp) = self.resolve_point(center)
+                && adoptable(cp)
+                && let Some(cid) = self.points.get(cp).map(|p| p.id.as_str())
+                && !self.patterns.iter().any(|other| !carried.contains(other.id.as_str()) && other.contains(cid))
+                && !out.contains(&cp)
+            {
+                out.push(cp);
+            }
+        }
+        out
     }
 
     /// `members` with every curve of every text link that any curve in `members` belongs to.
@@ -1655,9 +2844,11 @@ impl Sketch {
         let mut kept = Vec::with_capacity(self.groups.len());
         let mut shrunk = Vec::with_capacity(self.groups.len());
         let mut loose = Vec::new();
+        let mut loose_patterns = Vec::new();
         for mut b in std::mem::take(&mut self.groups) {
             if !axis_ok(&b.axis) {
                 loose.extend(b.held);
+                loose_patterns.extend(b.patterns);
                 continue;
             }
             let before = (b.curves.len(), b.points.len());
@@ -1680,6 +2871,16 @@ impl Sketch {
             b.texts.retain(|t| {
                 self.link(&t.link).is_some_and(|l| l.kind == LinkKind::Text)
                     && (open_group || b.curves.iter().any(|cid| curves.get(cid.as_str()).and_then(|c| c.link.as_deref()) == Some(t.link.as_str())))
+            });
+            b.patterns.retain(|gp| {
+                self.patterns.iter().find(|p| p.id == gp.pattern).is_some_and(|p| {
+                    open_group
+                        || p.entities
+                            .iter()
+                            .filter(|e| curves.contains_key(e.as_str()))
+                            .chain(p.instances.iter().flat_map(|i| &i.curves))
+                            .all(|cid| members.contains(cid.as_str()))
+                })
             });
             b.held.retain(|h| constraints.contains(h.as_str()));
             if let Some(open) = &mut b.open {
@@ -1719,13 +2920,18 @@ impl Sketch {
         }
         // A group whose axis went is ungrouped: what it held drives again where it holds.
         self.release(&loose);
+        self.release_patterns(&loose_patterns);
         empty
     }
 
     /// [`Sketch::prune_groups`], removing the axes of the groups it dropped for having no member.
     pub fn prune_groups_and_axes(&mut self) {
+        let before = self.groups.len();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        if self.groups.len() != before {
+            self.prune_patterns();
+        }
     }
 
     /// Remove the axis lines `axes` that [`Sketch::prune_groups`] left without a group.
@@ -1744,6 +2950,7 @@ impl Sketch {
         }
         let mut ids = HashSet::new();
         let mut claimed_texts = HashSet::new();
+        let mut claimed_patterns = HashSet::new();
         for b in &self.groups {
             if !ids.insert(b.id.as_str()) {
                 return Err(SketchError::Duplicate(b.id.clone()));
@@ -1755,6 +2962,42 @@ impl Sketch {
                 }
                 if !self.link(&gt.link).is_some_and(|l| l.kind == LinkKind::Text) {
                     return Err(SketchError::Invalid(format!("group `{}` names unknown text link `{}`", b.id, gt.link)));
+                }
+            }
+            for gp in &b.patterns {
+                if !claimed_patterns.insert(gp.pattern.as_str()) {
+                    return Err(SketchError::Invalid(format!("pattern `{}` is claimed by more than one group entry (`{}`)", gp.pattern, b.id)));
+                }
+                let Some(pat) = self.patterns.iter().find(|p| p.id == gp.pattern) else {
+                    return Err(SketchError::Invalid(format!("group `{}` names unknown sketch pattern `{}`", b.id, gp.pattern)));
+                };
+                if pat.patterns_groups() {
+                    return Err(SketchError::Invalid(format!("group `{}` cannot carry group pattern `{}`", b.id, gp.pattern)));
+                }
+            }
+        }
+        // Only a complete set of member curves can grant a closed group control of a sketch
+        // pattern. Outer patterns that copy a group are excluded from this check.
+        if !self.groups.is_empty() && !self.patterns.is_empty() {
+            let curve_ids: HashSet<&str> = self.curves.iter().map(|c| c.id.as_str()).collect();
+            for b in self.groups.iter().filter(|b| !b.is_open()) {
+                let member_curves: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
+                let owned_pats: HashSet<&str> = b.patterns.iter().map(|gp| gp.pattern.as_str()).collect();
+                for pat in self.patterns.iter().filter(|p| !p.patterns_groups()) {
+                    let pat_curves: Vec<&str> = pat
+                        .entities
+                        .iter()
+                        .filter(|e| curve_ids.contains(e.as_str()))
+                        .chain(pat.instances.iter().flat_map(|i| &i.curves))
+                        .map(String::as_str)
+                        .collect();
+                    let touches = pat_curves.iter().any(|c| member_curves.contains(c));
+                    if touches && !owned_pats.contains(pat.id.as_str()) {
+                        return Err(SketchError::Invalid(format!("group `{}` has a curve of pattern `{}` without carrying it", b.id, pat.id)));
+                    }
+                    if owned_pats.contains(pat.id.as_str()) && (pat_curves.is_empty() || !pat_curves.iter().all(|c| member_curves.contains(c))) {
+                        return Err(SketchError::Invalid(format!("group `{}` does not contain all curves of pattern `{}`", b.id, pat.id)));
+                    }
                 }
             }
         }

@@ -2638,11 +2638,18 @@ impl Sketch {
             v.extend(f.radii.iter().map(|(c, _)| n + c));
             v
         });
-        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
-            let (mut v, curves) = c.kind.indices();
-            v.extend(curves.into_iter().flat_map(curve_nodes));
-            v
-        }));
+        let held_constraints = self.held_mask();
+        let edges = own.chain(groups).chain(
+            self.constraints
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| !c.driven && !held_constraints.as_ref().is_some_and(|h| h.get(*i).copied().unwrap_or(false)))
+                .map(|(_, c)| {
+                    let (mut v, curves) = c.kind.indices();
+                    v.extend(curves.into_iter().flat_map(curve_nodes));
+                    v
+                }),
+        );
         for e in edges {
             let mut join = e.iter().copied().filter(|&v| free(v));
             let first = if e.iter().any(|v| seed.get(*v).copied().unwrap_or(false)) { Some(held) } else { join.next() };
@@ -3356,6 +3363,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Points held on one of the curves `which` exactly at one of its ends, and that end: a point
@@ -3535,6 +3543,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Resolve a point reference: a point id (`origin`, `l1.end`, `p3`) or `<curve>.start|end|center`.

@@ -1318,8 +1318,8 @@ fn pattern_forms(circular: bool) -> &'static [&'static [&'static str]] {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = circular_required)]
 pub struct CircularPatternParams {
-    /// The curves and points to copy, by id (one id is taken as a list of one). Left out only
-    /// with `pattern`.
+    /// The curves, points or closed sketch groups to copy, by id (one id is taken as a list of
+    /// one). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub entities: Option<Vec<String>>,
@@ -1402,8 +1402,8 @@ impl CircularPatternParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct RectangularPatternParams {
-    /// The curves and points to copy, by id (one id is taken as a list of one). Left out only
-    /// with `pattern`.
+    /// The curves, points or closed sketch groups to copy, by id (one id is taken as a list of
+    /// one). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub entities: Option<Vec<String>>,
@@ -1997,6 +1997,9 @@ pub struct PatternResult {
     /// A rectangular pattern's spacing dimensions, one for each direction set by count and
     /// spacing with a copy along it: `sketch.toggle_driven` lets other constraints set it.
     pub dimensions: Vec<String>,
+    /// The copy sketch groups created when patterning closed sketch groups. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.

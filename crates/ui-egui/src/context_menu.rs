@@ -2836,7 +2836,22 @@ fn sketch_group_row_items(app: &SolveApp, sketch: u64, group: &str) -> Vec<Item>
     let Ok(sk) = app.session.doc.sketch(sketch) else { return Vec::new() };
     let Some(b) = sk.groups.iter().find(|b| b.id == group) else { return Vec::new() };
     let editing = app.session.active_sketch == Some(sketch);
-    let mut v = group_items(app, sketch, group, editing);
+    let mut v = Vec::new();
+    if editing {
+        for pattern in &sk.patterns {
+            if !sk.is_closed_group_pattern(&pattern.id)
+                && (pattern.groups.iter().any(|g| g == group)
+                    || pattern.instances.iter().any(|i| i.groups.iter().any(|(s, c)| s == group || c == group)))
+            {
+                let icon = match pattern.kind {
+                    solidcraft_engine::sketch::SketchPatternKind::Rectangular { .. } => "sketch_rect_pattern",
+                    solidcraft_engine::sketch::SketchPatternKind::Circular { .. } => "sketch_circ_pattern",
+                };
+                v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", icon).with(json!({"pattern": pattern.id})));
+            }
+        }
+    }
+    v.extend(group_items(app, sketch, group, editing));
     v.push(Item::sep());
     v.push(cmd(app, "sketch.delete", "Delete Group").with(json!({"entities": b.curves})).on(editing));
     v
@@ -2846,8 +2861,10 @@ fn sketch_group_row_items(app: &SolveApp, sketch: u64, group: &str) -> Vec<Item>
 /// constraints and dimensions, and Ungroup for group `group` of `sketch`.
 fn group_items(app: &SolveApp, sketch: u64, group: &str, editing: bool) -> Vec<Item> {
     let one = json!({"sketch": sketch, "group": group});
-    let found = app.session.doc.sketch(sketch).ok().and_then(|sk| sk.groups.iter().find(|b| b.id == group));
+    let sk = app.session.doc.sketch(sketch).ok();
+    let found = sk.and_then(|sk| sk.groups.iter().find(|b| b.id == group));
     let open = found.is_some_and(|b| b.is_open());
+    let is_copy = sk.is_some_and(|sk| sk.pattern_copy_group(group).is_some());
     let shown = found.is_some_and(|b| b.show_held);
     let mut show = cmd(app, "sketch.group.properties", if shown { "Hide Constraints and Dimensions" } else { "Show Constraints and Dimensions" })
         .with(json!({"sketch": sketch, "group": group, "show_constraints": !shown}))
@@ -2856,10 +2873,10 @@ fn group_items(app: &SolveApp, sketch: u64, group: &str, editing: bool) -> Vec<I
     let contents = if open {
         act("ui.closeGroup", "Close Group", "c_group").with(one.clone()).on(editing)
     } else {
-        act("ui.editContents", "Edit Group Contents", "c_group").with(one.clone())
+        act("ui.editContents", "Edit Group Contents", "c_group").with(one.clone()).on(!is_copy)
     };
     vec![
-        act("ui.groupProperties", "Group Properties", "c_group").with(one.clone()).on(!open),
+        act("ui.groupProperties", "Group Properties", "c_group").with(one.clone()).on(!open && !is_copy),
         contents,
         act("ui.selectGroup", "Select Group", "c_group").with(one).on(editing),
         show,
@@ -3072,19 +3089,35 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     }
     let ents: Vec<String> = curves.iter().chain(points.iter()).cloned().collect();
     for pattern in &ss.sketch.patterns {
+        if ss.sketch.is_closed_group_pattern(&pattern.id) {
+            continue;
+        }
         if ents.iter().any(|id| pattern.contains(id))
             || app.session.selection.iter().filter_map(|sel| crate::sketch_modify_ui::point_id(&app.session, sel)).any(|id| pattern.contains(id))
         {
-            v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", "sketch_circ_pattern").with(json!({"pattern":pattern.id})));
+            let icon = match pattern.kind {
+                solidcraft_engine::sketch::SketchPatternKind::Rectangular { .. } => "sketch_rect_pattern",
+                solidcraft_engine::sketch::SketchPatternKind::Circular { .. } => "sketch_circ_pattern",
+            };
+            v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", icon).with(json!({"pattern":pattern.id})));
         }
     }
-    // The group of the first selected member, axis line, or selected text entity (including text points).
+    // The group of the selected members, axis line, or text entity (when all grouped curves belong
+    // to a single group, so selecting multiple patterned copy groups does not act on an arbitrary
+    // first one).
     let text_entity = crate::sketch_text::selected_entity(app);
-    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c)).or_else(|| text_entity.as_deref().and_then(|e| ss.sketch.group_of(e)));
+    let mut touched_groups = Vec::new();
+    for g in curves.iter().filter_map(|c| ss.sketch.group_of(c)).chain(text_entity.as_deref().and_then(|e| ss.sketch.group_of(e))) {
+        if !touched_groups.iter().any(|old: &&solidcraft_engine::sketch::SketchGroup| old.id == g.id) {
+            touched_groups.push(g);
+        }
+    }
+    let any_group = !touched_groups.is_empty();
+    let in_group = if touched_groups.len() == 1 { touched_groups.first().copied() } else { None };
     if let Some(group) = in_group {
         v.extend(group_items(app, sid, &group.id, true));
     }
-    if !in_group.is_some_and(|g| !g.is_open()) && text_entity.is_some() {
+    if !touched_groups.iter().any(|g| !g.is_open()) && text_entity.is_some() {
         v.push(cmd(app, "sketch.edit_text", "Edit Text"));
         v.extend(explode_text(app));
     }
@@ -3136,9 +3169,14 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
         v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
     }
-    // Curves in no group (or any curve of a text) can make one: Make Group as the ribbon starts
-    // it, with the selection.
-    if in_group.is_none() && (curves.len() >= 2 || curves.iter().any(|c| ss.sketch.curve_index(c).is_some_and(|i| ss.sketch.is_text_curve(i)))) {
+    // Curves in no group (or any curve of a text or sketch pattern) can make one: Make Group as
+    // the ribbon starts it, with the selection.
+    if !any_group
+        && (curves.len() >= 2
+            || curves
+                .iter()
+                .any(|c| ss.sketch.curve_index(c).is_some_and(|i| ss.sketch.is_text_curve(i)) || ss.sketch.patterns.iter().any(|p| p.owns_curve(c))))
+    {
         v.push(cmd(app, "sketch.group.make", "Make Group"));
     }
     // #20317: lines joined end to end on one straight line become one. The whole selection goes,
@@ -4048,7 +4086,8 @@ fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, sel: Sel) {
             .filter(|((uid, _, _), _)| *uid == app.session.uid)
             .map(|(key, path)| (key.clone(), path.clone()))
             .collect();
-        let _ = app.run("select.set", json!({ "items": [sel] }));
+        let items = crate::sketch_group_tree::whole_groups(&app.session, vec![sel]);
+        let _ = app.run("select.set", json!({ "items": items }));
         app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths });
     }
 }

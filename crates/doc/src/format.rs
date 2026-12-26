@@ -1297,6 +1297,7 @@ fn finish_decode(
         // edited) opens closed, its members as the file lists them: no sketch is edited in a
         // design just opened.
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+            && sketch.validate_patterns().is_ok()
             && sketch.validate_groups().is_ok()
         {
             sketch.close_open_groups_as_saved();

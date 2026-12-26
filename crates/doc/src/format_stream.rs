@@ -1959,10 +1959,17 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         let mut entities: Option<(bool, usize)> = None;
         let mut instances: Option<(bool, usize)> = None;
+        let mut groups_ok = true;
         while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
             match key.0.as_ref() {
                 "entities" => {
                     entities = Some(map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?);
+                }
+                "groups" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    if is_arr && len > solidcraft_sketch::CEILING_CURVES {
+                        groups_ok = false;
+                    }
                 }
                 "instances" => {
                     instances = Some(map.next_value_seed(PatternInstancesSeed {
@@ -1978,7 +1985,8 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
                 }
             }
         }
-        let ok = matches!(entities, Some((true, e)) if e <= solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS)
+        let ok = groups_ok
+            && matches!(entities, Some((true, e)) if e <= solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS)
             && matches!(instances, Some((true, i)) if i < 500);
         if !ok {
             self.mark_too_large();
@@ -2127,6 +2135,12 @@ impl<'de> Visitor<'de> for PatternInstanceItemSeed<'_, 'de> {
                     let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 8, error: self.error })?;
                     if is_arr {
                         *self.constraints = self.constraints.saturating_add(len);
+                    }
+                }
+                "groups" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 8, error: self.error })?;
+                    if is_arr && len > solidcraft_sketch::CEILING_CURVES && self.summary.size_err.is_none() {
+                        self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
                     }
                 }
                 _ => {

@@ -19,6 +19,12 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         let old_index = str_(p, "pattern").and_then(|id| sk.patterns.iter().position(|x| x.id == id));
         let edited = old_index.map(|_| sk.clone());
         let mut old = if let Some(id) = str_(p, "pattern") {
+            if let Some(group) = sk.group_carrying_pattern(id) {
+                return Err(bad(
+                    cmd,
+                    format!("`{id}` is part of group {}, which keeps its shape: open it with Edit Group Contents to change it", group.label()),
+                ));
+            }
             let i = sk.patterns.iter().position(|x| x.id == id).ok_or_else(|| bad(cmd, "unknown sketch pattern"))?;
             Some(sk.patterns.remove(i))
         } else {
@@ -130,9 +136,59 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         {
             expressions.insert("spacing2".into(), e);
         }
-        let (mut cs, mut ps) = entities(sk, &params, cmd)?;
-        if !sk.groups_touching(&cs, &ps).is_empty() {
-            return Err(bad(cmd, "not supported yet: patterns of a group's curves (ungroup the group to pattern its curves)"));
+        let (mut cs, mut ps, mut seed_groups) = pattern_entities(sk, &params, cmd)?;
+        if let Some(open) = sk.open_group_now() {
+            if let Some((free, inside)) = sk.open_contents() {
+                if let Some(id) = cs.iter().find(|&&c| !inside.get(c).copied().unwrap_or(false)).and_then(|&c| sk.curves.get(c)).map(|c| c.id.clone())
+                {
+                    return Err(bad(
+                        cmd,
+                        format!("`{id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                    ));
+                }
+                if let Some(id) = ps.iter().find(|&&q| !free.get(q).copied().unwrap_or(false)).and_then(|&q| sk.points.get(q)).map(|p| p.id.clone()) {
+                    return Err(bad(
+                        cmd,
+                        format!("`{id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                    ));
+                }
+            }
+        }
+        // Any touched closed group is patterned whole (by its curves and axis), while members of
+        // an open group are patterned individually inside that open group.
+        for gid in sk.groups_touching(&cs, &ps) {
+            if sk.groups.iter().any(|b| b.id == gid && !b.is_open()) && !seed_groups.contains(&gid) {
+                seed_groups.push(gid);
+            }
+        }
+        if !seed_groups.is_empty() {
+            let mut axes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let mut group_pts: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            for gid in &seed_groups {
+                if let Some(group) = sk.groups.iter().find(|b| b.id == *gid) {
+                    if let Some(axis) = sk.curve_index(&group.axis) {
+                        axes.insert(axis);
+                        if let Some((o, x)) = sk.curves.get(axis).and_then(|c| c.kind.ends()) {
+                            group_pts.insert(o);
+                            group_pts.insert(x);
+                        }
+                    }
+                    for cid in &group.curves {
+                        if let Some(ci) = sk.curve_index(cid)
+                            && !cs.contains(&ci)
+                        {
+                            cs.push(ci);
+                        }
+                    }
+                    for (pid, _) in &group.points {
+                        if let Some(pi) = sk.point_index(pid) {
+                            group_pts.insert(pi);
+                        }
+                    }
+                }
+            }
+            cs.retain(|c| !axes.contains(c));
+            ps.retain(|q| !group_pts.contains(q));
         }
         cs.sort_unstable();
         cs.dedup();
@@ -144,25 +200,25 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             .chain(ps.iter().filter_map(|i| sk.points.get(*i).map(|p| p.id.clone())))
             .collect();
         if let Some(old) = &mut old {
-            if entity_ids != old.entities {
+            if entity_ids != old.entities || seed_groups != old.groups {
                 // A changed seed list (#10649) rebuilds every copy: the old copies go, and the
                 // new ones get fresh ids. A copy cannot seed the pattern that makes it.
-                if old
+                let copy_axes: std::collections::HashSet<String> = old
                     .instances
                     .iter()
-                    .any(|instance| entity_ids.iter().any(|id| instance.curves.contains(id) || instance.points.iter().any(|(_, copy)| copy == id)))
-                {
+                    .flat_map(|inst| inst.groups.iter().map(|(_, c)| c))
+                    .filter_map(|cg| sk.groups.iter().find(|b| b.id == *cg).map(|b| b.axis.clone()))
+                    .collect();
+                if old.instances.iter().any(|instance| {
+                    entity_ids
+                        .iter()
+                        .any(|id| instance.curves.contains(id) || instance.points.iter().any(|(_, copy)| copy == id) || copy_axes.contains(id))
+                        || seed_groups.iter().any(|gid| instance.groups.iter().any(|(_, copy)| copy == gid))
+                }) {
                     return Err(bad(cmd, "a pattern cannot copy its own copies"));
                 }
                 for instance in std::mem::take(&mut old.instances) {
-                    sk.constraints.retain(|c| !instance.constraints.contains(&c.id));
-                    let curves: Vec<_> = instance.curves.iter().filter_map(|id| sk.curve_index(id)).collect();
-                    sk.remove_curves(&curves);
-                    // A curve drawn from a copy's point keeps it: removing the point would take the curve.
-                    let kept: Vec<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
-                    let points: Vec<_> =
-                        instance.points.iter().filter_map(|(_, id)| sk.resolve_point(id)).filter(|point| !kept.contains(point)).collect();
-                    sk.remove_points(&points);
+                    sk.retire_pattern_instance(&instance);
                 }
             }
             if old.instances.len() >= MAX_COPIES {
@@ -172,6 +228,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                 instance.curves.iter().any(|id| sk.curve_index(id).is_none())
                     || instance.points.iter().any(|(p, q)| sk.resolve_point(p).is_none() || sk.resolve_point(q).is_none())
                     || instance.constraints.iter().any(|id| !sk.constraints.iter().any(|c| c.id == *id))
+                    || instance.groups.iter().any(|(s, c)| !sk.groups.iter().any(|b| b.id == *s) || !sk.groups.iter().any(|b| b.id == *c))
             }) {
                 return Err(bad(cmd, "the pattern has deleted geometry or relations; undo the deletion before editing it"));
             }
@@ -295,6 +352,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             instances: old.map(|old| old.instances).unwrap_or_default(),
             expressions,
             count_expression,
+            groups: seed_groups,
         };
         // Only a sketch a thin extrude follows has copies for it to follow, so only then are the
         // patterns as they were kept.
@@ -317,13 +375,43 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         let pattern = sk.patterns.get(index).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
         let curves: Vec<_> = pattern.instances.iter().flat_map(|instance| instance.curves.iter().take(reported_curve_count).cloned()).collect();
         let constraints: Vec<_> = pattern.instances.iter().flat_map(|i| i.constraints.iter().cloned()).collect();
-        Ok((id, center_id, curves, constraints, dimensions))
+        let groups: Vec<_> = pattern.instances.iter().flat_map(|i| i.groups.iter().map(|(_, c)| c.clone())).collect();
+        Ok((id, center_id, curves, constraints, dimensions, groups))
     })?;
-    let (pattern, center, curves, constraints, dimensions) = out;
+    let (pattern, center, curves, constraints, dimensions, groups) = out;
     s.doc_mut().prune_model_params();
     let lost_with_copies = lost.into_iter().map(|(constraint, kind)| LostWithCopy { sketch: None, constraint, kind: kind.to_string() }).collect();
     let param_warnings = Vec::new();
-    reply(cmd, PatternResult { lost_with_copies, pattern, center, curves, constraints, dimensions, sketch: info, created: None, param_warnings })
+    reply(
+        cmd,
+        PatternResult { lost_with_copies, pattern, center, curves, constraints, dimensions, groups, sketch: info, created: None, param_warnings },
+    )
+}
+
+/// Curves, points and closed sketch group ids named in `entities` for `sketch.pattern.*`.
+fn pattern_entities(sk: &Sketch, p: &Value, cmd: &str) -> Result<(Vec<usize>, Vec<usize>, Vec<String>)> {
+    let ids = string_list(cmd, p, "entities")?;
+    if ids.is_empty() {
+        return Err(bad(cmd, "`entities` must list sketch curves or points"));
+    }
+    let (mut cs, mut ps, mut groups) = (Vec::new(), Vec::new(), Vec::new());
+    for id in &ids {
+        if let Some(c) = sk.curve_index(id) {
+            cs.push(c);
+        } else if let Some(q) = sk.resolve_point(id) {
+            ps.push(q);
+        } else if let Some(group) = sk.groups.iter().find(|b| b.id == *id) {
+            if group.is_open() {
+                return Err(bad(cmd, format!("group {} is open for editing its contents: close it first", group.label())));
+            }
+            if !groups.contains(&group.id) {
+                groups.push(group.id.clone());
+            }
+        } else {
+            return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
+        }
+    }
+    Ok((cs, ps, groups))
 }
 
 /// One spacing dimension for each direction of a rectangular pattern set by count and spacing

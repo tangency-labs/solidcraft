@@ -3473,7 +3473,7 @@ fn a_group_takes_one_size_when_free_and_none_when_rigid() {
     assert!(ids(&closed["held"]).contains(&id), "a constraint added while open is held once it closes: {closed}");
 }
 
-/// Members cannot be trimmed, filleted, offset or patterned on their own; what cannot be a
+/// Members cannot be trimmed, filleted or offset on their own; what cannot be a
 /// member is refused; bad parameters are refused, not crashed on.
 #[test]
 fn group_members_refuse_edits_that_would_change_them_alone() {
@@ -3483,10 +3483,6 @@ fn group_members_refuse_edits_that_would_change_them_alone() {
     assert!(refused(&mut s, "sketch.trim", json!({"curve": "l1", "at": [20, 5]})).contains(why));
     assert!(refused(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 2})).contains("is part of group Plate"));
     assert!(refused(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 2})).contains(why));
-    assert!(
-        refused(&mut s, "sketch.pattern.circular", json!({"entities": ["c1"], "center": [0, 0], "count": 3}))
-            .contains("patterns of a group's curves")
-    );
     run(&mut s, "sketch.line", json!({"points": [[100, 0], [120, 0]], "infer": false}));
     let lines = sketch(&s).curves.iter().filter(|c| c.link.is_none()).count();
     assert!(refused(&mut s, "sketch.group.make", json!({"curves": ["l2"]})).contains("already part of group Plate"));
@@ -4535,6 +4531,368 @@ fn text_on_a_circle_in_a_turned_group_saved_by_0_72_0_opens_as_saved_and_says_it
     assert!(said.contains("Mark came out differently") && said.contains("edited before that was known"), "{said}");
     mark_is_at(&mut s, turned, 4.0, "edited");
     crate::wait_for_kept_designs();
+}
+
+/// Sketch groups can carry sketch patterns (#38115): making a group from copy curves pulls in the
+/// whole pattern with 3 degrees of freedom and no redundancy, refuses direct edits while closed,
+/// moves, turns, scales, drags, saves/reopens and undoes/redoes cleanly, opens to edit the
+/// pattern, ungroups back to a live pattern, and captures a brand-new pattern made while open.
+#[test]
+fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 6]}));
+    let pat = run(
+        &mut s,
+        "sketch.pattern.rectangular",
+        json!({"entities": ["l1", "l2", "l3", "l4"], "count": 2, "spacing": 20, "count2": 2, "spacing2": 15}),
+    );
+    let pattern = pat["pattern"].as_str().unwrap().to_string();
+    let spacing_dim = ids(&pat["dimensions"])[0].clone();
+    assert_eq!(ids(&pat["curves"]).len(), 12, "{pat}");
+
+    // Exact #38115 repro: pass only copy curves; all 16 curves of the 2×2 pattern join the group.
+    let made = run(&mut s, "sketch.group.make", json!({"curves": ["l5", "l6", "l7", "l8"], "scale": "fixed", "name": "Grid"}));
+    let group = made["group"].as_str().unwrap().to_string();
+    assert_eq!(made["sketch"]["solved"], json!(true), "{made}");
+    assert_eq!(made["dof"], json!(3), "{made}");
+    {
+        let state = s.model.state();
+        let entry = state.sketch(s.active_sketch.unwrap()).unwrap();
+        assert!(entry.report.ok(), "{:?}", entry.report);
+        assert!(entry.report.redundant.is_empty(), "no redundant constraints: {:?}", entry.report);
+        assert_eq!(entry.sketch.groups.len(), 1);
+        assert_eq!(entry.sketch.groups[0].curves.len(), 16);
+        assert_eq!(entry.sketch.groups[0].patterns.len(), 1);
+        assert_eq!(entry.sketch.groups[0].patterns[0].pattern, pattern);
+        entry.sketch.validate_groups().unwrap();
+    }
+
+    // Held-pattern refusals while closed: editing the carried pattern, toggling its carried
+    // PatternSpacing dimension, and changing its held spacing parameter are refused.
+    let why = refused(&mut s, "sketch.pattern.rectangular", json!({"pattern": &pattern, "count": 3}));
+    assert!(why.contains("group Grid") && why.contains("Edit Group Contents"), "{why}");
+    let why = refused(&mut s, "sketch.toggle_driven", json!({"constraint": &spacing_dim, "driven": true}));
+    assert!(why.contains("held by group Grid"), "{why}");
+    let spacing_param = sketch(&s).constraints.iter().find(|c| c.id == spacing_dim).and_then(|c| c.param.clone()).unwrap();
+    let why = refused(&mut s, "parameters.change", json!({"name": &spacing_param, "expression": "25 mm"}));
+    assert!(why.contains("group Grid") && why.contains("Edit Group Contents"), "{why}");
+
+    // Parameters referenced in a carried pattern's spacing or count expression refuse
+    // `parameters.change` while the group is closed.
+    {
+        let mut ps = new_sketch();
+        run(&mut ps, "parameters.add", json!({"name": "sp", "expression": "20 mm"}));
+        run(&mut ps, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+        run(&mut ps, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 6]}));
+        run(
+            &mut ps,
+            "sketch.pattern.rectangular",
+            json!({"entities": ["l1", "l2", "l3", "l4"], "distance1": "spacing_extent", "spacing": "sp", "extent1": 50}),
+        );
+        run(&mut ps, "sketch.group.make", json!({"curves": ["l5"], "scale": "fixed", "name": "ParamSpacing"}));
+        let why_sp = refused(&mut ps, "parameters.change", json!({"name": "sp", "expression": "25 mm"}));
+        assert!(why_sp.contains("group ParamSpacing") && why_sp.contains("Edit Group Contents"), "{why_sp}");
+
+        run(&mut ps, "sketch.circle.center", json!({"center": [0, 40], "radius": 3, "id": "c_cnt"}));
+        run(&mut ps, "sketch.pattern.rectangular", json!({"entities": ["c_cnt"], "count": "n", "spacing": 15}));
+        run(&mut ps, "sketch.group.make", json!({"curves": ["c_cnt"], "scale": "fixed", "name": "ParamCount"}));
+        let why_n = refused(&mut ps, "parameters.change", json!({"name": "n", "expression": "3"}));
+        assert!(why_n.contains("group ParamCount") && why_n.contains("Edit Group Contents"), "{why_n}");
+    }
+
+    // Move and rotate as one via `sketch.transform`.
+    let before_seed = at(&s, "l1.start");
+    let before_copy = at(&s, "l5.start");
+    let moved = run(&mut s, "sketch.transform", json!({"entities": ["l5"], "translate": [25, 10], "angle": 90, "center": [0, 0]}));
+    assert_eq!(moved["sketch"]["solved"], json!(true), "{moved}");
+    assert_eq!(moved["sketch"]["dof"], json!(3), "{moved}");
+    let rot90 = |v: Vec2| Vec2::new(-v.y, v.x);
+    assert!(at(&s, "l1.start").dist(rot90(before_seed) + Vec2::new(25.0, 10.0)) < 1e-6);
+    assert!(at(&s, "l5.start").dist(rot90(before_copy) + Vec2::new(25.0, 10.0)) < 1e-6);
+
+    // Scale as one via `sketch.scale` and verify spacing scaled cleanly, plus undo/redo.
+    let before_scale_doc = s.doc.to_json();
+    let dist_before_scale = at(&s, "l1.start").dist(at(&s, "l5.start"));
+    let scaled = run(&mut s, "sketch.scale", json!({"entities": ["l5"], "base": [0, 0], "factor": 2.0}));
+    assert_eq!(scaled["sketch"]["solved"], json!(true), "{scaled}");
+    assert_eq!(scaled["sketch"]["dof"], json!(3), "{scaled}");
+    assert!((at(&s, "l1.start").dist(at(&s, "l5.start")) - dist_before_scale * 2.0).abs() < 1e-6);
+    let after_scale_doc = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before_scale_doc);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), after_scale_doc);
+
+    // Drag a copy curve inside the closed group: the whole group moves through the solver.
+    let drag_seed_before = at(&s, "l1.start");
+    let drag_copy_before = at(&s, "l5.start");
+    run(
+        &mut s,
+        "sketch.drag",
+        json!({"entity": "l5", "from": [drag_copy_before.x, drag_copy_before.y], "to": [drag_copy_before.x + 6.0, drag_copy_before.y - 4.0]}),
+    );
+    assert!(at(&s, "l1.start").dist(drag_seed_before + Vec2::new(6.0, -4.0)) < 1e-2);
+    assert!(at(&s, "l5.start").dist(drag_copy_before + Vec2::new(6.0, -4.0)) < 1e-2);
+
+    // Save & reopen round-trip via `solidcraft_doc::format::read`.
+    {
+        let saved = s.doc.to_json();
+        let mut reopened =
+            Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), active_sketch: s.active_sketch, ..Default::default() };
+        reopened.refresh();
+        let state = reopened.model.state();
+        let back = state.sketch(s.active_sketch.unwrap()).unwrap();
+        assert!(back.report.ok(), "{:?}", back.report);
+        assert!(back.report.redundant.is_empty(), "{:?}", back.report);
+        assert_eq!(back.report.dof, 3);
+        assert_eq!(back.sketch.groups, sketch(&s).groups);
+        assert_eq!(back.sketch.patterns, sketch(&s).patterns);
+        back.sketch.validate_groups().unwrap();
+    }
+
+    // Open -> edit the carried pattern (count 2 -> 3) -> close: new curves join the group.
+    run(&mut s, "sketch.group.open", json!({"group": &group}));
+    let edited = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": &pattern, "count": 3}));
+    assert_eq!(edited["sketch"]["solved"], json!(true), "{edited}");
+    assert_eq!(ids(&edited["curves"]).len(), 20, "3×2 pattern has 5 copy rectangles (20 curves): {edited}");
+    let closed = run(&mut s, "sketch.group.close", json!({}));
+    assert_eq!(closed["sketch"]["solved"], json!(true), "{closed}");
+    assert_eq!(closed["dof"], json!(3), "{closed}");
+    assert_eq!(ids(&closed["added"]).len(), 8, "two new copy rectangles (8 curves) joined: {closed}");
+    {
+        let state = s.model.state();
+        let entry = state.sketch(s.active_sketch.unwrap()).unwrap();
+        assert!(entry.report.ok(), "{:?}", entry.report);
+        assert!(entry.report.redundant.is_empty(), "{:?}", entry.report);
+        assert_eq!(entry.sketch.groups[0].curves.len(), 24);
+        assert_eq!(entry.sketch.groups[0].patterns.len(), 1);
+        entry.sketch.validate_groups().unwrap();
+    }
+
+    // Undo and redo over Close Group.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(sketch(&s).groups[0].is_open());
+    run(&mut s, "edit.redo", json!({}));
+    assert!(!sketch(&s).groups[0].is_open() && sketch(&s).groups[0].curves.len() == 24);
+
+    // Ungroup -> carried pattern is live and editable again.
+    let ungrouped = run(&mut s, "sketch.group.ungroup", json!({"group": &group}));
+    assert_eq!(ungrouped["sketch"]["solved"], json!(true), "{ungrouped}");
+    assert!(sketch(&s).groups.is_empty());
+    let live_edit = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": &pattern, "count": 2}));
+    assert_eq!(live_edit["sketch"]["solved"], json!(true), "{live_edit}");
+    assert_eq!(ids(&live_edit["curves"]).len(), 12, "{live_edit}");
+
+    // Creating a brand-new rectangular pattern INSIDE an open group passes `GroupGuard` and
+    // captures the pattern cleanly on Close Group.
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let group = made["group"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.group.open", json!({"group": &group}));
+    let inside_pat = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 3, "spacing": 8}));
+    assert_eq!(inside_pat["sketch"]["solved"], json!(true), "{inside_pat}");
+    let inside_pat_id = inside_pat["pattern"].as_str().unwrap().to_string();
+    let closed = run(&mut s, "sketch.group.close", json!({}));
+    assert_eq!(closed["sketch"]["solved"], json!(true), "{closed}");
+    assert_eq!(closed["dof"], json!(3), "{closed}");
+    assert_eq!(ids(&closed["added"]).len(), 2, "two new patterned circles joined: {closed}");
+    {
+        let state = s.model.state();
+        let entry = state.sketch(s.active_sketch.unwrap()).unwrap();
+        assert!(entry.report.ok(), "{:?}", entry.report);
+        assert!(entry.report.redundant.is_empty(), "{:?}", entry.report);
+        assert_eq!(entry.sketch.groups[0].curves.len(), 7);
+        assert_eq!(entry.sketch.groups[0].patterns.len(), 1);
+        assert_eq!(entry.sketch.groups[0].patterns[0].pattern, inside_pat_id);
+        entry.sketch.validate_groups().unwrap();
+    }
+}
+
+/// Patterning a closed sketch group (#38115) copies the whole group with zero redundancy, supports
+/// driven pattern spacing, refuses direct edits on copy groups, propagates Edit Group Contents to
+/// every copy with stable copy group ids, accepts circular patterns by group id, updates
+/// parameter-driven grouped text in both seed and copy groups, and round-trips through save/open.
+#[test]
+fn patterning_a_closed_group_keeps_shape_syncs_edits_and_round_trips() {
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let seed = made["group"].as_str().unwrap().to_string();
+
+    // Pattern a closed Fixed group rectangularly by passing a single member curve.
+    let rect = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["l1"], "count": 3, "spacing": 50}));
+    let copy_groups = ids(&rect["groups"]);
+    assert_eq!(copy_groups.len(), 2, "{rect}");
+    assert_eq!(rect["sketch"]["solved"], json!(true), "{rect}");
+    assert_eq!(rect["sketch"]["dof"], json!(3), "{rect}");
+    let spacing_dim = ids(&rect["dimensions"])[0].clone();
+    {
+        let state = s.model.state();
+        let entry = state.sketch(s.active_sketch.unwrap()).unwrap();
+        assert!(entry.report.ok(), "{:?}", entry.report);
+        assert!(entry.report.redundant.is_empty(), "{:?}", entry.report);
+        assert_eq!(entry.sketch.groups.len(), 3);
+        entry.sketch.validate_groups().unwrap();
+    }
+
+    // Driven spacing dimension works cleanly on the patterned group, and toggles back to driving.
+    let driven = run(&mut s, "sketch.toggle_driven", json!({"constraint": &spacing_dim, "driven": true}));
+    assert_eq!(driven["driven"], json!(true), "{driven}");
+    assert_eq!(driven["sketch"]["solved"], json!(true), "{driven}");
+    assert_eq!(driven["sketch"]["dof"], json!(4), "{driven}");
+    assert!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.redundant.is_empty());
+    let driving = run(&mut s, "sketch.toggle_driven", json!({"constraint": &spacing_dim, "driven": false}));
+    assert_eq!(driving["driven"], json!(false), "{driving}");
+    assert_eq!(driving["sketch"]["solved"], json!(true), "{driving}");
+    assert_eq!(driving["sketch"]["dof"], json!(3), "{driving}");
+
+    // Copy groups refuse `sketch.group.open` and structural `sketch.group.properties` edits.
+    let why_open = refused(&mut s, "sketch.group.open", json!({"group": &copy_groups[0]}));
+    assert!(why_open.contains("copy in pattern") && why_open.contains("edit group Plate instead"), "{why_open}");
+    let why_props = refused(&mut s, "sketch.group.properties", json!({"group": &copy_groups[0], "scale": "free"}));
+    assert!(why_props.contains("copy in pattern") && why_props.contains("edit group Plate instead"), "{why_props}");
+
+    // Edit seed group contents: add a circle inside, close, and verify every copy group gained a
+    // matching circle with stable copy group ids, solved == true, dof == 3, zero redundancy.
+    run(&mut s, "sketch.group.open", json!({"group": &seed}));
+    let added_circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 2}))["curves"])[0].clone();
+    let closed = run(&mut s, "sketch.group.close", json!({}));
+    assert_eq!(closed["sketch"]["solved"], json!(true), "{closed}");
+    assert_eq!(closed["dof"], json!(3), "{closed}");
+    assert!(ids(&closed["added"]).contains(&added_circle), "{closed}");
+    {
+        let state = s.model.state();
+        let entry = state.sketch(s.active_sketch.unwrap()).unwrap();
+        assert!(entry.report.ok(), "{:?}", entry.report);
+        assert!(entry.report.redundant.is_empty(), "{:?}", entry.report);
+        assert_eq!(entry.sketch.groups.len(), 3);
+        let seed_grp = entry.sketch.groups.iter().find(|b| b.id == seed).unwrap();
+        assert_eq!(seed_grp.curves.len(), 6);
+        for (i, cid) in copy_groups.iter().enumerate() {
+            let grp = entry.sketch.groups.iter().find(|b| b.id == *cid).unwrap();
+            assert_eq!(grp.curves.len(), 6, "copy group {cid} gained the new circle: {:?}", grp.curves);
+            let expected_center = Vec2::new(20.0 + 50.0 * (i + 1) as f64, 15.0);
+            let has_added = grp.curves.iter().any(|curve_id| {
+                let Some(ci) = entry.sketch.curve_index(curve_id) else { return false };
+                matches!(entry.sketch.curves[ci].kind, solidcraft_sketch::CurveKind::Circle { .. })
+                    && entry.sketch.center(ci).is_some_and(|c| c.dist(expected_center) < 1e-6)
+                    && entry.sketch.radius(ci).is_some_and(|r| (r - 2.0).abs() < 1e-6)
+            });
+            assert!(has_added, "copy group {cid} has matching circle at {expected_center:?}");
+        }
+        entry.sketch.validate_groups().unwrap();
+    }
+
+    // Save & reopen the rectangularly patterned group.
+    {
+        let saved = s.doc.to_json();
+        let mut reopened =
+            Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), active_sketch: s.active_sketch, ..Default::default() };
+        reopened.refresh();
+        let state = reopened.model.state();
+        let back = state.sketch(s.active_sketch.unwrap()).unwrap();
+        assert!(back.report.ok(), "{:?}", back.report);
+        assert!(back.report.redundant.is_empty(), "{:?}", back.report);
+        assert_eq!(back.report.dof, 3);
+        assert_eq!(back.sketch.groups, sketch(&s).groups);
+        assert_eq!(back.sketch.patterns, sketch(&s).patterns);
+        back.sketch.validate_groups().unwrap();
+    }
+
+    // Pattern a closed group by passing its group id to `sketch.pattern.circular`.
+    let mut cs = new_sketch();
+    let cmade = plate_group(&mut cs, "fixed");
+    let cseed = cmade["group"].as_str().unwrap().to_string();
+    let seed_origin = at(&cs, cmade["origin"].as_str().unwrap());
+    let circ = run(&mut cs, "sketch.pattern.circular", json!({"entities": [&cseed], "center": [0, 0], "count": 4}));
+    let circ_copies = ids(&circ["groups"]);
+    assert_eq!(circ_copies.len(), 3, "{circ}");
+    assert_eq!(circ["sketch"]["solved"], json!(true), "{circ}");
+    {
+        let state = cs.model.state();
+        let entry = state.sketch(cs.active_sketch.unwrap()).unwrap();
+        assert!(entry.report.ok(), "{:?}", entry.report);
+        assert!(entry.report.redundant.is_empty(), "{:?}", entry.report);
+        assert_eq!(entry.sketch.groups.len(), 4);
+        for (i, cid) in circ_copies.iter().enumerate() {
+            let grp = entry.sketch.groups.iter().find(|b| b.id == *cid).unwrap();
+            let axis_ci = entry.sketch.curve_index(&grp.axis).unwrap();
+            let (o_idx, _) = entry.sketch.curves[axis_ci].kind.ends().unwrap();
+            let copy_origin = entry.sketch.point(o_idx).unwrap();
+            let expected = cad_geom::rigid::Rigid2::turn(((i + 1) as f64 * 90.0).to_radians()).vector(seed_origin);
+            assert!(copy_origin.dist(expected) < 1e-6, "copy {i} origin {copy_origin:?} vs {expected:?}");
+        }
+        entry.sketch.validate_groups().unwrap();
+    }
+    {
+        let saved = cs.doc.to_json();
+        let mut reopened =
+            Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), active_sketch: cs.active_sketch, ..Default::default() };
+        reopened.refresh();
+        let state = reopened.model.state();
+        let back = state.sketch(cs.active_sketch.unwrap()).unwrap();
+        assert!(back.report.ok(), "{:?}", back.report);
+        assert!(back.report.redundant.is_empty(), "{:?}", back.report);
+        assert_eq!(back.sketch.groups, sketch(&cs).groups);
+        assert_eq!(back.sketch.patterns, sketch(&cs).patterns);
+        back.sketch.validate_groups().unwrap();
+    }
+
+    // A closed group carrying `sketch.text` with a parameter-driven height updates both seed and
+    // copy groups when the parameter changes, and round-trips through save/open.
+    let mut ts = new_sketch();
+    run(&mut ts, "parameters.add", json!({"name": "h", "expression": "8 mm"}));
+    let txt = run(&mut ts, "sketch.text", json!({"at": [0, 0], "text": "AB", "height": "h"}));
+    let text_link = txt["link"].as_str().unwrap().to_string();
+    let t_curve = ids(&txt["curves"])[0].clone();
+    let tmade = run(&mut ts, "sketch.group.make", json!({"curves": [&t_curve], "scale": "fixed", "name": "Badge"}));
+    let tseed = tmade["group"].as_str().unwrap().to_string();
+    let tpat = run(&mut ts, "sketch.pattern.rectangular", json!({"entities": [&tseed], "count": 2, "spacing": 40}));
+    let tcopy = ids(&tpat["groups"])[0].clone();
+    assert_eq!(tpat["sketch"]["solved"], json!(true), "{tpat}");
+
+    let group_y_span = |session: &Session, gid: &str| -> f64 {
+        let sk = sketch(session);
+        let grp = sk.groups.iter().find(|b| b.id == gid).unwrap();
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (pid, _) in &grp.points {
+            let p = sk.point(sk.point_index(pid).unwrap()).unwrap();
+            lo = lo.min(p.y);
+            hi = hi.max(p.y);
+        }
+        hi - lo
+    };
+    let seed_span_before = group_y_span(&ts, &tseed);
+    let copy_span_before = group_y_span(&ts, &tcopy);
+    assert!((seed_span_before - copy_span_before).abs() < 1e-6, "{seed_span_before} vs {copy_span_before}");
+
+    run(&mut ts, "parameters.change", json!({"name": "h", "expression": "12 mm"}));
+    {
+        let state = ts.model.state();
+        let entry = state.sketch(ts.active_sketch.unwrap()).unwrap();
+        assert!(entry.report.ok(), "{:?}", entry.report);
+        assert!(entry.report.redundant.is_empty(), "{:?}", entry.report);
+        let solidcraft_sketch::LinkSource::Text { height, .. } = &entry.sketch.link(&text_link).unwrap().source else {
+            panic!("expected text link");
+        };
+        assert!((*height - 12.0).abs() < 1e-6, "seed text height updated to 12: {height}");
+        entry.sketch.validate_groups().unwrap();
+    }
+    let seed_span_after = group_y_span(&ts, &tseed);
+    let copy_span_after = group_y_span(&ts, &tcopy);
+    assert!((seed_span_after - seed_span_before * 1.5).abs() < 1e-3, "seed text grew 1.5x: {seed_span_before} -> {seed_span_after}");
+    assert!((copy_span_after - copy_span_before * 1.5).abs() < 1e-3, "copy text grew 1.5x: {copy_span_before} -> {copy_span_after}");
+    assert!((seed_span_after - copy_span_after).abs() < 1e-6, "{seed_span_after} vs {copy_span_after}");
+
+    let saved = ts.doc.to_json();
+    let mut reopened = Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), active_sketch: ts.active_sketch, ..Default::default() };
+    reopened.refresh();
+    let state = reopened.model.state();
+    let back = state.sketch(ts.active_sketch.unwrap()).unwrap();
+    assert!(back.report.ok(), "{:?}", back.report);
+    assert!(back.report.redundant.is_empty(), "{:?}", back.report);
+    assert_eq!(back.sketch.groups, sketch(&ts).groups);
+    assert_eq!(back.sketch.patterns, sketch(&ts).patterns);
+    back.sketch.validate_groups().unwrap();
 }
 
 #[test]

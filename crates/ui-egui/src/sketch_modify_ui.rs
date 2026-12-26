@@ -588,6 +588,9 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
     let Some(sid) = app.session.active_sketch else { return false };
     let state = crate::open_meshing::session_world(&app.session);
     let Some(sk) = state.sketch(sid).map(|s| &s.sketch) else { return false };
+    if sk.is_closed_group_pattern(id) {
+        return false;
+    }
     let Some(pattern) = sk.patterns.iter().find(|p| p.id == id) else { return false };
     let input = |key: &str, fallback: String| pattern.expressions.get(key).cloned().unwrap_or(fallback);
     let spacing_text = |second: bool, key: &str, value: f64| {
@@ -680,9 +683,11 @@ fn group_members(app: &SolveApp, id: &str) -> Option<Vec<String>> {
 pub fn edit_group(app: &mut SolveApp, id: &str) -> bool {
     let Some(sid) = app.session.active_sketch else { return false };
     let state = crate::open_meshing::session_world(&app.session);
-    let Some(group) = state.sketch(sid).and_then(|s| s.sketch.groups.iter().find(|b| b.id == id)) else { return false };
-    // An open group is changed in place; Group Properties waits for Close Group.
-    if group.is_open() {
+    let Some(sk) = state.sketch(sid).map(|s| &s.sketch) else { return false };
+    let Some(group) = sk.groups.iter().find(|b| b.id == id) else { return false };
+    // An open group is changed in place; Group Properties waits for Close Group. A pattern copy
+    // group is driven by its original group.
+    if group.is_open() || sk.pattern_copy_group(id).is_some() {
         return true;
     }
     let kind = Mod::Group {
@@ -706,9 +711,13 @@ pub fn edit_group(app: &mut SolveApp, id: &str) -> bool {
 pub fn double_click_pattern(app: &mut SolveApp, pos: Pos2) -> bool {
     let Some(glyph) = crate::sketch_tools::glyph_at(pos) else { return false };
     let Some(sid) = app.session.active_sketch else { return false };
-    let id = crate::open_meshing::session_world(&app.session)
-        .sketch(sid)
-        .and_then(|ss| ss.sketch.patterns.iter().find(|p| p.instances.iter().any(|i| i.constraints.contains(&glyph))).map(|p| p.id.clone()));
+    let id = crate::open_meshing::session_world(&app.session).sketch(sid).and_then(|ss| {
+        ss.sketch
+            .patterns
+            .iter()
+            .find(|p| !ss.sketch.is_closed_group_pattern(&p.id) && p.instances.iter().any(|i| i.constraints.contains(&glyph)))
+            .map(|p| p.id.clone())
+    });
     id.is_some_and(|id| edit_pattern(app, &id))
 }
 
@@ -787,16 +796,22 @@ pub fn double_click_entities(app: &mut SolveApp) -> bool {
     if !entities || dialog.active != 0 {
         return false;
     }
-    let Ok(v) = app.session.execute("sketch.chain", &json!({ "curve": id })) else {
-        return false;
+    let items: Vec<Sel> = if let Ok(sk) = app.session.doc.sketch(sketch)
+        && let Some(group) = sk.closed_group_with(&id)
+    {
+        group.curves.iter().map(|cid| Sel::SketchCurve { id: cid.clone(), sketch: None }).collect()
+    } else {
+        let Ok(v) = app.session.execute("sketch.chain", &json!({ "curve": id })) else {
+            return false;
+        };
+        v["curves"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str())
+            .map(|id| Sel::SketchCurve { id: id.to_string(), sketch: None })
+            .collect()
     };
-    let items: Vec<Sel> = v["curves"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c.as_str())
-        .map(|id| Sel::SketchCurve { id: id.to_string(), sketch: None })
-        .collect();
     if items.is_empty() {
         return false;
     }
@@ -1468,23 +1483,45 @@ fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String>
     if let Some(sid) = session.active_sketch
         && let Ok(sk) = session.doc.sketch(sid)
     {
-        let mut links: Vec<String> = Vec::new();
-        for id in &out {
-            if let Some(ci) = sk.curve_index(id)
-                && sk.is_text_curve(ci)
-                && let Some(link) = sk.curves[ci].link.as_ref()
-                && !links.contains(link)
-            {
-                links.push(link.clone());
-            }
-        }
-        for link in links {
-            for ci in sk.link_curves(&link) {
-                if let Some(cid) = sk.curves.get(ci).map(|c| &c.id)
-                    && !out.contains(cid)
+        loop {
+            let before = out.len();
+            let mut links: Vec<String> = Vec::new();
+            for id in &out {
+                if let Some(ci) = sk.curve_index(id)
+                    && sk.is_text_curve(ci)
+                    && let Some(link) = sk.curves[ci].link.as_ref()
+                    && !links.contains(link)
                 {
-                    out.push(cid.clone());
+                    links.push(link.clone());
                 }
+            }
+            for link in links {
+                for ci in sk.link_curves(&link) {
+                    if let Some(cid) = sk.curves.get(ci).map(|c| &c.id)
+                        && !out.contains(cid)
+                    {
+                        out.push(cid.clone());
+                    }
+                }
+            }
+            for pat in sk.patterns.iter().filter(|p| !p.patterns_groups()) {
+                if out.iter().any(|id| pat.owns_curve(id)) {
+                    for eid in pat.entities.iter().filter(|e| sk.curve_index(e).is_some()) {
+                        if !out.contains(eid) {
+                            out.push(eid.clone());
+                        }
+                    }
+                    for inst in &pat.instances {
+                        for cid in &inst.curves {
+                            if !out.contains(cid) {
+                                out.push(cid.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if out.len() == before {
+                break;
             }
         }
     }

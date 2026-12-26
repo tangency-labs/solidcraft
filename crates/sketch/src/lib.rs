@@ -151,6 +151,7 @@ pub use group::GroupClosed;
 pub use group::GroupMade;
 pub use group::GroupMembers;
 pub use group::GroupOpen;
+pub use group::GroupPattern;
 pub use group::GroupScale;
 pub use group::GroupText;
 pub use group::MAX_GROUP_CURVES;

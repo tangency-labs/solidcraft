@@ -3512,7 +3512,15 @@ fn pattern_upkeep_does_not_search_ids_per_copy() {
         reversed: false,
     };
     let id = sk.fresh("pat").unwrap();
-    sk.patterns.push(SketchPattern { id, entities, kind: kind.clone(), count_expression: None, instances: vec![], expressions: Default::default() });
+    sk.patterns.push(SketchPattern {
+        id,
+        entities,
+        kind: kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
     sk.update_pattern(0, kind).unwrap();
     assert_eq!(sk.curves.len(), 50);
     sk.curves[arc].reversed = true;
@@ -3548,7 +3556,15 @@ fn rectangular_pattern_rows_place_copies_at_their_offsets() {
     };
     let id = sk.fresh("pat").unwrap();
     let first = kind(3, vec![0.0, 10.0, 30.0], vec![]);
-    sk.patterns.push(SketchPattern { id, entities, kind: first.clone(), count_expression: None, instances: vec![], expressions: Default::default() });
+    sk.patterns.push(SketchPattern {
+        id,
+        entities,
+        kind: first.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
     sk.update_pattern(0, first).unwrap();
     sk.validate_patterns().unwrap();
     let centres = |sk: &Sketch| -> Vec<([usize; 2], Vec2)> {
@@ -3599,8 +3615,13 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
     let relation = ConstraintKind::PatternPoint { p: 0, q: a, center: Some(0), angle: PI, offset: Vec2::ZERO, directions: [None, None] };
     sk.constraints.push(constraint("kz".into(), relation));
     let (p, c) = (format!("q{}", n - 1), format!("c{}", n - 1));
-    let instance =
-        PatternInstance { index: [1, 0], curves: vec![c.clone(); n], points: vec![(p.clone(), p); n], constraints: vec!["kz".into(); 2 * n] };
+    let instance = PatternInstance {
+        index: [1, 0],
+        curves: vec![c.clone(); n],
+        points: vec![(p.clone(), p); n],
+        constraints: vec!["kz".into(); 2 * n],
+        groups: vec![],
+    };
     let kind = SketchPatternKind::Circular { center: "origin".into(), count: 2, angle: 180.0, alignment: PatternAlignment::Right, reversed: false };
     sk.patterns.push(SketchPattern {
         id: "pat".into(),
@@ -3609,6 +3630,7 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
         count_expression: None,
         instances: vec![instance],
         expressions: Default::default(),
+        groups: vec![],
     });
     sk.patterns.extend((0..m).map(|i| {
         let kind = if i % 2 == 0 {
@@ -3638,6 +3660,7 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
             count_expression: None,
             instances: vec![],
             expressions: Default::default(),
+            groups: vec![],
         }
     }));
     sk
@@ -3780,8 +3803,9 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
             row2: Default::default(),
         },
         count_expression: None,
-        instances: vec![PatternInstance { index: [1, 0], curves: vec![], points: vec![], constraints: vec![format!("f{i}")] }],
+        instances: vec![PatternInstance { index: [1, 0], curves: vec![], points: vec![], constraints: vec![format!("f{i}")], groups: vec![] }],
         expressions: Default::default(),
+        groups: vec![],
     }));
     sk.prune_patterns();
     let kept: Vec<_> = sk.patterns.iter().map(|p| p.id.clone()).collect();
@@ -6025,6 +6049,658 @@ fn group_text_round_trips_and_refuses_bad_saved_data() {
         let mut broken = back.clone();
         bad(&mut broken.groups[0]);
         assert!(broken.validate_groups().is_err(), "invalid GroupText must be refused");
+    }
+}
+
+/// Rectangular pattern inside a sketch group (#38115): naming only a copy pulls in the seed and
+/// all copies with exact DOF, rotating turns `dir`/`dir2` and detaches an external direction line,
+/// ungrouping leaves a live pattern at the rotated pose, and Free scaling doubles the pattern's
+/// spacings while dropping mismatched parameter-driven `PatternSpacing` and keeping driven ones.
+#[test]
+fn a_group_of_a_rectangular_pattern_moves_turns_scales_and_ungroups() {
+    let build_rect_grid = |with_dir_line: bool| -> (Sketch, String, String, String, String) {
+        let mut sk = Sketch::new();
+        let dir_line_id = if with_dir_line {
+            let end = sk.add_point(v(10.0, 0.0), None).unwrap();
+            sk.points[end].fixed = true;
+            let l = sk.add_line_pts(0, end, None).unwrap();
+            sk.curves[l].construction = true;
+            Some(sk.curves[l].id.clone())
+        } else {
+            None
+        };
+        let seed = sk.add_circle(v(10.0, 10.0), 3.0, None, None).unwrap();
+        let seed_id = sk.curves[seed].id.clone();
+        let pat_id = sk.fresh("pat").unwrap();
+        let kind = SketchPatternKind::Rectangular {
+            dir: v(1.0, 0.0),
+            dir2: Some(v(0.0, 1.0)),
+            direction: dir_line_id,
+            direction2: None,
+            count: 2,
+            spacing: 20.0,
+            count2: 2,
+            spacing2: 15.0,
+            alignment: PatternAlignment::Right,
+            alignment2: PatternAlignment::Right,
+            reversed: false,
+            reversed2: false,
+            row: Default::default(),
+            row2: Default::default(),
+        };
+        sk.patterns.push(SketchPattern {
+            id: pat_id.clone(),
+            entities: vec![seed_id],
+            kind: kind.clone(),
+            count_expression: None,
+            instances: vec![],
+            expressions: Default::default(),
+            groups: vec![],
+        });
+        sk.update_pattern(0, kind).unwrap();
+        let sp1 = sk.add_constraint(ConstraintKind::PatternSpacing { pattern: pat_id.clone(), second: false, value: 20.0 }, None).unwrap();
+        let sp2 = sk.add_constraint(ConstraintKind::PatternSpacing { pattern: pat_id.clone(), second: true, value: 15.0 }, None).unwrap();
+        let copy_curve = sk.patterns[0].instances[0].curves[0].clone();
+        (sk, pat_id, copy_curve, sp1, sp2)
+    };
+
+    // Fixed group created by naming only one copy curve of a 2x2 rectangular pattern with an
+    // external direction line.
+    let (mut sk, pat_id, copy_curve, sp1, sp2) = build_rect_grid(true);
+    let made = sk.make_group(std::slice::from_ref(&copy_curve), GroupScale::Fixed, None, Some("Grid".into())).unwrap();
+    assert_eq!(sk.groups[0].curves.len(), 4, "all seed and copy curves joined");
+    assert_eq!(sk.groups[0].patterns.len(), 1);
+    assert_eq!(sk.groups[0].patterns[0].pattern, pat_id);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    let (_, rep_parity) = same_as_kept_in(&sk);
+    assert!(rep_parity.ok() && rep_parity.dof == 3 && rep_parity.redundant.is_empty(), "{rep_parity:?}");
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    // Place origin and rotate axis 90 degrees: dir/dir2 turn, external direction line detaches,
+    // and ungrouping leaves a live pattern solving cleanly at the rotated pose.
+    let origin = sk.point_index(&made.origin).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let target = sk.add_point(sk.point(origin).unwrap() + v(25.0, -10.0), None).unwrap();
+    sk.points[target].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: origin, q: target }, None).unwrap();
+    sk.add_constraint(ConstraintKind::LineAngle { l: axis, value: FRAC_PI_2 }, None).unwrap();
+    let (_, rep_placed) = same_as_kept_in(&sk);
+    assert!(rep_placed.ok() && rep_placed.dof == 0 && rep_placed.redundant.is_empty(), "{rep_placed:?}");
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 0 && rep.redundant.is_empty(), "{rep:?}");
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+    let SketchPatternKind::Rectangular { dir, dir2, direction, spacing, spacing2, .. } = &sk.patterns[0].kind else {
+        panic!("expected rectangular pattern");
+    };
+    assert!(direction.is_none(), "external direction line detaches when the group turns");
+    assert!(dir.dist(v(0.0, 1.0)) < 1e-6, "dir turned 90 deg: {dir:?}");
+    assert!(dir2.is_some_and(|d| d.dist(v(-1.0, 0.0)) < 1e-6), "dir2 turned 90 deg: {dir2:?}");
+    assert!((*spacing - 20.0).abs() < 1e-6 && (*spacing2 - 15.0).abs() < 1e-6);
+
+    let (curves_out, released) = sk.ungroup(&made.group).unwrap();
+    assert_eq!(curves_out.len(), 4);
+    assert!(sk.groups.is_empty());
+    assert_eq!(sk.patterns.len(), 1, "ungroup restores a live pattern");
+    assert!(released.dropped.is_empty() && released.restored.contains(&sp1) && released.restored.contains(&sp2), "{released:?}");
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "live rotated pattern solves cleanly: {rep:?}");
+    let seed_c = sk.point(sk.resolve_point(&format!("{}.center", sk.patterns[0].entities[0])).unwrap()).unwrap();
+    let c10_id = sk.patterns[0].instances.iter().find(|i| i.index == [1, 0]).unwrap().curves[0].clone();
+    let c01_id = sk.patterns[0].instances.iter().find(|i| i.index == [0, 1]).unwrap().curves[0].clone();
+    let c10 = sk.point(sk.resolve_point(&format!("{c10_id}.center")).unwrap()).unwrap();
+    let c01 = sk.point(sk.resolve_point(&format!("{c01_id}.center")).unwrap()).unwrap();
+    assert!((c10 - seed_c).dist(v(0.0, 20.0)) < 1e-6, "slot [1, 0] offset after ungroup: {:?}", c10 - seed_c);
+    assert!((c01 - seed_c).dist(v(-15.0, 0.0)) < 1e-6, "slot [0, 1] offset after ungroup: {:?}", c01 - seed_c);
+
+    // Free group: scaling the axis to 2x doubles pattern spacings, and ungrouping keeps 2x spacing.
+    let (mut sk, _, copy_curve, sp1, sp2) = build_rect_grid(false);
+    let made = sk.make_group(std::slice::from_ref(&copy_curve), GroupScale::Free, None, Some("FreeGrid".into())).unwrap();
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 4 && rep.redundant.is_empty(), "{rep:?}");
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let orig_len = sk.groups[0].length;
+    sk.add_constraint(ConstraintKind::Length { l: axis, value: orig_len * 2.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+    let SketchPatternKind::Rectangular { spacing, spacing2, .. } = &sk.patterns[0].kind else { panic!("rect") };
+    assert!((*spacing - 40.0).abs() < 1e-6 && (*spacing2 - 30.0).abs() < 1e-6, "spacings doubled: {spacing}, {spacing2}");
+    let (_, released) = sk.ungroup(&made.group).unwrap();
+    assert_eq!(sk.patterns.len(), 1);
+    assert!(released.dropped.is_empty() && released.restored.contains(&sp1) && released.restored.contains(&sp2), "{released:?}");
+    let SketchPatternKind::Rectangular { spacing, spacing2, .. } = &sk.patterns[0].kind else { panic!("rect") };
+    assert!((*spacing - 40.0).abs() < 1e-6 && (*spacing2 - 30.0).abs() < 1e-6);
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?}");
+
+    // Free scaling with a parameter-driven PatternSpacing (dropped on ungroup when mismatched)
+    // and a driven PatternSpacing (kept on ungroup and measuring 2x).
+    let (mut sk, _, copy_curve, sp1, sp2) = build_rect_grid(false);
+    sk.constraints.iter_mut().find(|c| c.id == sp1).unwrap().param = Some("pitch".into());
+    sk.constraints.iter_mut().find(|c| c.id == sp2).unwrap().driven = true;
+    let made = sk.make_group(std::slice::from_ref(&copy_curve), GroupScale::Free, None, None).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let orig_len = sk.groups[0].length;
+    sk.add_constraint(ConstraintKind::Length { l: axis, value: orig_len * 2.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+    let (_, released) = sk.ungroup(&made.group).unwrap();
+    assert_eq!(sk.patterns.len(), 1, "pattern survives at 2x spacing");
+    assert!(released.dropped.contains(&sp1) && !sk.constraints.iter().any(|c| c.id == sp1), "param spacing dropped: {released:?}");
+    assert!(released.restored.contains(&sp2) && sk.constraints.iter().any(|c| c.id == sp2 && c.driven), "driven spacing stays: {released:?}");
+    let SketchPatternKind::Rectangular { spacing, spacing2, .. } = &sk.patterns[0].kind else { panic!("rect") };
+    assert!((*spacing - 40.0).abs() < 1e-6 && (*spacing2 - 30.0).abs() < 1e-6);
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?}");
+    let sp2_val = sk.constraints.iter().find(|c| c.id == sp2).unwrap().kind.value().unwrap();
+    assert!((sp2_val - 30.0).abs() < 1e-6, "driven spacing measures 2x: {sp2_val}");
+}
+
+/// Circular pattern inside a sketch group (#38115): a free loose center point is adopted into
+/// `group.loose`, moves and turns with the group, and stays valid after ungroup; the sketch origin
+/// (`p0`) and fixed/pinned centers are not adopted into `group.loose`.
+#[test]
+fn a_group_of_a_circular_pattern_carries_loose_center_and_spares_origin() {
+    // Free (loose) center point: adopted into group.loose and carried along when moving/turning.
+    let mut sk = Sketch::new();
+    let center = sk.add_point(v(10.0, 5.0), None).unwrap();
+    let center_id = sk.points[center].id.clone();
+    let seed = sk.add_circle(v(25.0, 5.0), 2.0, None, None).unwrap();
+    let pat_id = sk.fresh("pat").unwrap();
+    let kind = SketchPatternKind::Circular { center: center_id.clone(), count: 3, angle: 180.0, alignment: PatternAlignment::Right, reversed: false };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: vec![sk.curves[seed].id.clone()],
+        kind: kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, kind).unwrap();
+    let copy_curve = sk.patterns[0].instances[0].curves[0].clone();
+    let made = sk.make_group(std::slice::from_ref(&copy_curve), GroupScale::Fixed, None, Some("Arc".into())).unwrap();
+    assert_eq!(sk.groups[0].curves.len(), 3);
+    assert_eq!(sk.groups[0].patterns.len(), 1);
+    assert_eq!(sk.groups[0].loose, vec![center_id.clone()]);
+    assert!(sk.groups[0].points.iter().any(|(id, _)| id == &center_id));
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    let origin = sk.point_index(&made.origin).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let o0 = sk.point(origin).unwrap();
+    let c_rel = sk.point(center).unwrap() - o0;
+    let target_pos = o0 + v(30.0, 20.0);
+    let target = sk.add_point(target_pos, None).unwrap();
+    sk.points[target].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: origin, q: target }, None).unwrap();
+    sk.add_constraint(ConstraintKind::LineAngle { l: axis, value: FRAC_PI_2 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 0 && rep.redundant.is_empty(), "{rep:?}");
+    let expected_center = target_pos + v(-c_rel.y, c_rel.x);
+    assert!(sk.point(center).unwrap().dist(expected_center) < 1e-6, "center moved with group: {:?} vs {expected_center:?}", sk.point(center));
+
+    let (_, released) = sk.ungroup(&made.group).unwrap();
+    assert!(sk.groups.is_empty());
+    assert_eq!(sk.patterns.len(), 1, "circular pattern stays valid at the new center");
+    assert!(released.dropped.is_empty(), "{released:?}");
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?}");
+    assert!(sk.point(center).unwrap().dist(expected_center) < 1e-6);
+
+    // Center == sketch origin (p0): must NOT be adopted into group.loose.
+    let mut sk = Sketch::new();
+    let seed = sk.add_circle(v(20.0, 0.0), 2.0, None, None).unwrap();
+    let seed_id = sk.curves[seed].id.clone();
+    let origin_id = sk.points[0].id.clone();
+    let pat_id = sk.fresh("pat").unwrap();
+    let kind = SketchPatternKind::Circular { center: origin_id.clone(), count: 3, angle: 360.0, alignment: PatternAlignment::Right, reversed: false };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: vec![seed_id.clone()],
+        kind: kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, kind).unwrap();
+    sk.make_group(std::slice::from_ref(&seed_id), GroupScale::Fixed, None, None).unwrap();
+    assert!(sk.groups[0].loose.is_empty(), "origin p0 must not join group.loose");
+    assert!(!sk.groups[0].points.iter().any(|(id, _)| id == &origin_id));
+    assert_eq!(sk.groups[0].patterns.len(), 1);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    // Fixed center point (both fixed flag and Fix constraint): must NOT be adopted into group.loose.
+    for use_fix_constraint in [false, true] {
+        let mut sk = Sketch::new();
+        let cp = sk.add_point(v(10.0, 10.0), None).unwrap();
+        if use_fix_constraint {
+            sk.add_constraint(ConstraintKind::Fix { p: cp }, None).unwrap();
+        } else {
+            sk.points[cp].fixed = true;
+        }
+        let cp_id = sk.points[cp].id.clone();
+        let seed = sk.add_circle(v(25.0, 10.0), 2.0, None, None).unwrap();
+        let seed_id = sk.curves[seed].id.clone();
+        let pat_id = sk.fresh("pat").unwrap();
+        let kind = SketchPatternKind::Circular { center: cp_id.clone(), count: 3, angle: 360.0, alignment: PatternAlignment::Right, reversed: false };
+        sk.patterns.push(SketchPattern {
+            id: pat_id,
+            entities: vec![seed_id.clone()],
+            kind: kind.clone(),
+            count_expression: None,
+            instances: vec![],
+            expressions: Default::default(),
+            groups: vec![],
+        });
+        sk.update_pattern(0, kind).unwrap();
+        sk.make_group(std::slice::from_ref(&seed_id), GroupScale::Fixed, None, None).unwrap();
+        assert!(sk.groups[0].loose.is_empty(), "fixed center must not join group.loose (fix={use_fix_constraint})");
+        assert!(!sk.groups[0].points.iter().any(|(id, _)| id == &cp_id));
+        assert_eq!(sk.groups[0].patterns.len(), 1);
+        assert!(sk.validate_groups().is_ok());
+        assert!(sk.validate_patterns().is_ok());
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+    }
+}
+
+/// Patterning closed sketch groups (#38115): rectangular and circular group patterns keep exact
+/// DOF and zero redundancy, propagate Free scaling to copy groups, sync open/edit/close edits on
+/// the seed group to every copy group, and compose cleanly with a pattern carried inside the group.
+#[test]
+fn a_closed_group_patterns_rectangularly_and_circularly_with_exact_dof() {
+    // 1. Closed Fixed group patterned 3x rectangularly.
+    let (mut sk, _l, c, o, axis) = profile_group(GroupScale::Fixed);
+    let seed_gid = sk.groups[0].id.clone();
+    let pat_id = sk.fresh("pat").unwrap();
+    let rect_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 60.0,
+        count2: 1,
+        spacing2: 60.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: sk.groups[0].curves.clone(),
+        kind: rect_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![seed_gid.clone()],
+    });
+    sk.update_pattern(0, rect_kind).unwrap();
+    assert_eq!(sk.groups.len(), 3);
+    assert_eq!(sk.patterns[0].instances.len(), 2);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    let mut placed = sk.clone();
+    placed.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
+    placed.add_constraint(ConstraintKind::LineAngle { l: axis, value: 30f64.to_radians() }, None).unwrap();
+    let (solved, rep) = same_as_kept_in(&placed);
+    assert!(rep.ok() && rep.dof == 0 && rep.redundant.is_empty(), "{rep:?}");
+    for (k, inst) in solved.patterns[0].instances.iter().enumerate() {
+        let shift = v(60.0 * (k + 1) as f64, 0.0);
+        for (seed_pid, copy_pid) in &inst.points {
+            let sp = solved.point(solved.point_index(seed_pid).unwrap()).unwrap();
+            let cp = solved.point(solved.point_index(copy_pid).unwrap()).unwrap();
+            assert!(cp.dist(sp + shift) < 1e-7, "copy {k} point {copy_pid}: {cp:?} vs {:?}", sp + shift);
+        }
+        let copy_grp = solved.groups.iter().find(|b| b.id == inst.groups[0].1).unwrap();
+        let copy_circle = solved.curve_index(&copy_grp.radii[0].0).unwrap();
+        assert!((solved.radius(copy_circle).unwrap() - 5.0).abs() < 1e-7);
+    }
+
+    // 2. Open the patterned seed group, delete a curve and add a line, close: copies update to match.
+    let seed_c_id = sk.curves[c].id.clone();
+    let old_copy_lines: Vec<Vec<String>> = sk.patterns[0]
+        .instances
+        .iter()
+        .map(|inst| {
+            let cg = sk.groups.iter().find(|b| b.id == inst.groups[0].1).unwrap();
+            cg.curves[..4].to_vec()
+        })
+        .collect();
+    sk.open_group(&seed_gid).unwrap();
+    let c_idx = sk.curve_index(&seed_c_id).unwrap();
+    sk.remove_curves(&[c_idx]);
+    let diag = sk.add_line(v(15.0, 10.0), v(45.0, 20.0), None, None, None).unwrap();
+    let diag_id = sk.curves[diag].id.clone();
+    let closed = sk.close_group(&seed_gid).unwrap();
+    assert!(closed.made.is_some());
+    assert!(closed.added.contains(&diag_id));
+    assert_eq!(sk.patterns.len(), 1, "pattern survives editing open seed group");
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+    let seed_grp = sk.groups.iter().find(|b| b.id == seed_gid).unwrap();
+    assert_eq!(seed_grp.curves.len(), 5);
+    assert!(seed_grp.radii.is_empty());
+    for (k, inst) in sk.patterns[0].instances.iter().enumerate() {
+        let copy_grp = sk.groups.iter().find(|b| b.id == inst.groups[0].1).unwrap();
+        assert_eq!(copy_grp.curves.len(), 5, "copy {k} curve count matches edited seed");
+        assert!(copy_grp.radii.is_empty(), "deleted circle removed from copy {k}");
+        assert_eq!(&copy_grp.curves[..4], old_copy_lines[k].as_slice(), "surviving copy curve ids preserved");
+        let copy_diag = sk.curve_index(&copy_grp.curves[4]).unwrap();
+        let (da, db) = line_pts(&sk, copy_diag);
+        let shift = v(60.0 * (k + 1) as f64, 0.0);
+        assert!(da.dist(v(15.0, 10.0) + shift) < 1e-6 && db.dist(v(45.0, 20.0) + shift) < 1e-6);
+    }
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    // 3. Closed Free group patterned 3x circularly around a free center point (4 + 2 = 6 DOF).
+    let (mut sk, l, c, _o, axis) = profile_group(GroupScale::Free);
+    let seed_gid = sk.groups[0].id.clone();
+    let center = sk.add_point(v(-20.0, 15.0), None).unwrap();
+    let center_id = sk.points[center].id.clone();
+    let pat_id = sk.fresh("pat").unwrap();
+    let circ_kind = SketchPatternKind::Circular { center: center_id, count: 3, angle: 360.0, alignment: PatternAlignment::Right, reversed: false };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: sk.groups[0].curves.clone(),
+        kind: circ_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![seed_gid],
+    });
+    sk.update_pattern(0, circ_kind).unwrap();
+    assert_eq!(sk.groups.len(), 3);
+    assert_eq!(sk.patterns[0].instances.len(), 2);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 6 && rep.redundant.is_empty(), "Free group (4) + free center (2) = 6 DOF: {rep:?}");
+
+    let orig_len = sk.groups[0].length;
+    sk.add_constraint(ConstraintKind::Length { l: axis, value: orig_len * 2.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 5 && rep.redundant.is_empty(), "{rep:?}");
+    assert!((sk.radius(c).unwrap() - 10.0).abs() < 1e-6);
+    let (sa, sb) = line_pts(&sk, l[0]);
+    assert!((sa.dist(sb) - 80.0).abs() < 1e-6);
+    let c_pos = sk.point(center).unwrap();
+    for (k, inst) in sk.patterns[0].instances.iter().enumerate() {
+        let copy_grp = sk.groups.iter().find(|b| b.id == inst.groups[0].1).unwrap();
+        let copy_axis = sk.curve_index(&copy_grp.axis).unwrap();
+        let (ao, ax) = line_pts(&sk, copy_axis);
+        assert!((ao.dist(ax) - orig_len * 2.0).abs() < 1e-6, "copy {k} axis scaled 2x: {}", ao.dist(ax));
+        let copy_circle = sk.curve_index(&copy_grp.radii[0].0).unwrap();
+        assert!((sk.radius(copy_circle).unwrap() - 10.0).abs() < 1e-6, "copy {k} circle scaled 2x");
+        let copy_side = sk.curve_index(&copy_grp.curves[0]).unwrap();
+        let (ca, cb) = line_pts(&sk, copy_side);
+        assert!((ca.dist(cb) - 80.0).abs() < 1e-6, "copy {k} side scaled 2x");
+        let ang = (120.0 * (k + 1) as f64).to_radians();
+        let (sin, cos) = ang.det_sin_cos();
+        for (seed_pid, copy_pid) in &inst.points {
+            let sp = sk.point(sk.point_index(seed_pid).unwrap()).unwrap();
+            let cp = sk.point(sk.point_index(copy_pid).unwrap()).unwrap();
+            let d = sp - c_pos;
+            let expected = c_pos + v(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
+            assert!(cp.dist(expected) < 1e-6, "copy {k} point {copy_pid}: {cp:?} vs {expected:?}");
+        }
+    }
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    // 4. Combined: a closed group carrying a 2x1 pattern, itself patterned 2x into a copy group.
+    let mut sk = Sketch::new();
+    let seed_c = sk.add_circle(v(5.0, 5.0), 2.0, None, None).unwrap();
+    let seed_c_id = sk.curves[seed_c].id.clone();
+    let inner_id = sk.fresh("pat").unwrap();
+    let inner_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 15.0,
+        count2: 1,
+        spacing2: 15.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: inner_id.clone(),
+        entities: vec![seed_c_id.clone()],
+        kind: inner_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, inner_kind).unwrap();
+    let made = sk.make_group(std::slice::from_ref(&seed_c_id), GroupScale::Fixed, None, Some("Pair".into())).unwrap();
+    assert_eq!(sk.groups[0].curves.len(), 2);
+    assert_eq!(sk.groups[0].patterns.len(), 1);
+    assert_eq!(sk.groups[0].patterns[0].pattern, inner_id);
+
+    let outer_id = sk.fresh("pat").unwrap();
+    let outer_kind = SketchPatternKind::Rectangular {
+        dir: v(0.0, 1.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 25.0,
+        count2: 1,
+        spacing2: 25.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: outer_id,
+        entities: sk.groups[0].curves.clone(),
+        kind: outer_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![made.group.clone()],
+    });
+    sk.update_pattern(1, outer_kind).unwrap();
+    assert_eq!(sk.groups.len(), 2);
+    assert_eq!(sk.patterns[1].instances.len(), 1);
+    assert_eq!(sk.patterns[1].instances[0].groups.len(), 1);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    let origin = sk.point_index(&made.origin).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: origin, q: 0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::LineAngle { l: axis, value: FRAC_PI_2 }, None).unwrap();
+    let (solved, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 0 && rep.redundant.is_empty(), "{rep:?}");
+    assert!(solved.validate_groups().is_ok());
+    assert!(solved.validate_patterns().is_ok());
+    let SketchPatternKind::Rectangular { dir: inner_dir, .. } = &solved.patterns[0].kind else { panic!("rect") };
+    assert!(inner_dir.dist(v(0.0, 1.0)) < 1e-6, "inner pattern rotated 90 deg: {inner_dir:?}");
+    for (seed_pid, copy_pid) in &solved.patterns[1].instances[0].points {
+        let sp = solved.point(solved.point_index(seed_pid).unwrap()).unwrap();
+        let cp = solved.point(solved.point_index(copy_pid).unwrap()).unwrap();
+        assert!(cp.dist(sp + v(0.0, 25.0)) < 1e-7, "copy group shifted by (0, 25): {cp:?} vs {:?}", sp + v(0.0, 25.0));
+    }
+}
+
+/// Saved `GroupPattern` entries and patterned groups (`SketchPattern::groups` /
+/// `PatternInstance::groups`) round-trip through JSON and refuse hostile or malformed saved data.
+#[test]
+fn group_patterns_and_patterned_groups_round_trip_and_reject_hostile_data() {
+    let mut sk = Sketch::new();
+    let seed_c = sk.add_circle(v(5.0, 5.0), 2.0, None, None).unwrap();
+    let seed_c_id = sk.curves[seed_c].id.clone();
+    let inner_id = sk.fresh("pat").unwrap();
+    let inner_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 15.0,
+        count2: 1,
+        spacing2: 15.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: inner_id,
+        entities: vec![seed_c_id.clone()],
+        kind: inner_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, inner_kind).unwrap();
+    let made = sk.make_group(std::slice::from_ref(&seed_c_id), GroupScale::Fixed, None, Some("Pair".into())).unwrap();
+
+    let outer_id = sk.fresh("pat").unwrap();
+    let outer_kind = SketchPatternKind::Rectangular {
+        dir: v(0.0, 1.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 25.0,
+        count2: 1,
+        spacing2: 25.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: outer_id,
+        entities: sk.groups[0].curves.clone(),
+        kind: outer_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![made.group.clone()],
+    });
+    sk.update_pattern(1, outer_kind).unwrap();
+
+    let g0 = sk.groups[0].id.clone();
+    let g1 = sk.groups[1].id.clone();
+    let g2 = sk.groups[2].id.clone();
+
+    let saved = serde_json::to_string(&sk).unwrap();
+    let back: Sketch = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back, sk);
+    assert_eq!(back.groups[0].patterns.len(), 1);
+    assert_eq!(back.patterns[1].groups, vec![g0.clone()]);
+    assert_eq!(back.patterns[1].instances[0].groups, vec![(g0.clone(), g1.clone())]);
+    assert_eq!(back.patterns[1].instances[1].groups, vec![(g0, g2)]);
+    assert!(back.validate_groups().is_ok());
+    assert!(back.validate_patterns().is_ok());
+
+    let group_cases: &[(&str, fn(&mut Sketch))] = &[
+        ("NaN dir", |s| s.groups[0].patterns[0].dir = Some(v(f64::NAN, 0.0))),
+        ("infinite dir", |s| s.groups[0].patterns[0].dir = Some(v(f64::INFINITY, 0.0))),
+        ("zero dir", |s| s.groups[0].patterns[0].dir = Some(Vec2::ZERO)),
+        ("non-unit dir", |s| s.groups[0].patterns[0].dir = Some(v(2.0, 0.0))),
+        ("NaN spacing", |s| s.groups[0].patterns[0].spacing = f64::NAN),
+        ("infinite spacing", |s| s.groups[0].patterns[0].spacing = f64::INFINITY),
+        ("NaN spacing2", |s| s.groups[0].patterns[0].spacing2 = f64::NAN),
+        ("missing pattern id", |s| s.groups[0].patterns[0].pattern = "missing_pat".into()),
+        ("empty pattern id", |s| s.groups[0].patterns[0].pattern.clear()),
+        ("open group with non-empty patterns", |s| s.groups[0].open = Some(GroupOpen::default())),
+        ("two groups claiming the same pattern", |s| {
+            let dup = s.groups[0].patterns[0].clone();
+            s.groups[1].patterns.push(dup);
+        }),
+        ("group carrying a group-pattern", |s| {
+            let outer = s.patterns[1].id.clone();
+            s.groups[0].patterns[0].pattern = outer;
+        }),
+    ];
+    for &(label, corrupt) in group_cases {
+        let mut broken = back.clone();
+        corrupt(&mut broken);
+        assert!(broken.validate_groups().is_err(), "validate_groups must refuse: {label}");
+    }
+
+    let pattern_cases: &[(&str, fn(&mut Sketch))] = &[
+        ("unknown seed group in pat.groups", |s| s.patterns[1].groups[0] = "missing_seed".into()),
+        ("duplicate seed group in pat.groups", |s| {
+            let g = s.patterns[1].groups[0].clone();
+            s.patterns[1].groups.push(g);
+        }),
+        ("unknown copy group in inst.groups", |s| s.patterns[1].instances[0].groups[0].1 = "missing_copy".into()),
+        ("unknown seed group in inst.groups", |s| s.patterns[1].instances[0].groups[0].0 = "missing_seed".into()),
+        ("open copy group in inst.groups", |s| s.groups[1].open = Some(GroupOpen::default())),
+        ("self-pair (g, g)", |s| {
+            let g = s.groups[0].id.clone();
+            s.patterns[1].instances[0].groups[0] = (g.clone(), g);
+        }),
+        ("cycle g0 -> g1 -> g0", |s| {
+            let (g0, g1) = (s.groups[0].id.clone(), s.groups[1].id.clone());
+            s.patterns[1].instances[0].groups.push((g1, g0));
+        }),
+        ("same copy group in two instances", |s| {
+            let g1 = s.groups[1].id.clone();
+            s.patterns[1].instances[1].groups[0].1 = g1;
+        }),
+        ("same copy group in two patterns", |s| {
+            let mut dup = s.patterns[1].clone();
+            dup.id = "pat_dup".into();
+            s.patterns.push(dup);
+        }),
+    ];
+    for &(label, corrupt) in pattern_cases {
+        let mut broken = back.clone();
+        corrupt(&mut broken);
+        let Err(err) = broken.validate_patterns() else {
+            panic!("validate_patterns must refuse: {label}");
+        };
+        if label.starts_with("cycle") {
+            assert!(err.to_string().contains("cyclic"), "expected cyclic error, got: {err}");
+        }
     }
 }
 

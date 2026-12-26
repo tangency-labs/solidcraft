@@ -11689,6 +11689,7 @@ impl Document {
         let counts: Vec<_> = sk
             .patterns
             .iter()
+            .filter(|p| !sk.is_closed_group_pattern(&p.id) && !p.groups.iter().any(|gid| sk.groups.iter().any(|b| b.id == *gid && b.is_open())))
             .filter_map(|p| p.count_expression.as_ref().map(|e| (p.id.clone(), e)))
             .map(|(id, e)| {
                 let n = crate::eval::val(vals, e, Kind::Unitless)?;
@@ -11707,6 +11708,9 @@ impl Document {
         self.apply_pattern_quantities(vals, sk)?;
         for index in 0..sk.patterns.len() {
             let Some(pattern) = sk.patterns.get(index) else { continue };
+            if sk.is_closed_group_pattern(&pattern.id) || pattern.groups.iter().any(|gid| sk.groups.iter().any(|b| b.id == *gid && b.is_open())) {
+                continue;
+            }
             let mut kind = pattern.kind.clone();
             for (key, expression) in &pattern.expressions {
                 let unit = match key.as_str() {
