@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/thicken-four-sheets-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: four flat sheets of different lengths on one edge, stitched and thickened by 1 mm to one side, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

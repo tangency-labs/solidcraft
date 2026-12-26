@@ -4,6 +4,7 @@
 use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
+use crate::lineage::{Lineage, Operand};
 use crate::sheet;
 use cad_geom::det::DetMath;
 use cad_geom::extrude::WallSection;
@@ -11,6 +12,7 @@ use cad_geom::plane_geom::FaceOntoPlane;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
+use solidcraft_kernel::history::FaceOrigin;
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
@@ -68,7 +70,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     _ => {
                         let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, hit.face, hit.point)?;
                         let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed)?;
-                        apply_emboss_pieces(mb.traced(), pieces, signed)?
+                        // Each piece is what the slab between the face's offsets kept of a
+                        // prism: its faces from the slab (operand 1) are its floor.
+                        let floors: Option<Vec<Vec<bool>>> = if *deboss {
+                            pieces.iter().map(|p| tool_faces(p, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }))).collect()
+                        } else {
+                            None
+                        };
+                        let (cut, floors) = apply_emboss_pieces(mb.traced(), pieces, signed, floors)?;
+                        if floors.is_some_and(|floors| floor_left(&[cut.lineage.as_ref()], &floors) == Some(false)) {
+                            append_warning(warning, deboss_through_note(&mb.name, d));
+                        }
+                        cut
                     }
                 };
                 if let Some(slot) = st.bodies.get_mut(i) {
@@ -87,6 +100,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // nothing. Join and Cut are monotone: the material added (or removed) is
             // their exact boolean difference, even when the result rebuilds the old faces.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+            let named: Vec<(String, Body)> = if *deboss { st.bodies.iter().map(|b| (b.name.clone(), b.body.clone())).collect() } else { Vec::new() };
+            // Each tool's caps: the floor at its far end, and the near one, which stays only where the
+            // sketch lies inside the material (a ceiling: the cut is closed there, not through).
+            let floors: Option<Vec<Vec<bool>>> =
+                if *deboss { tools.iter().map(|t| tool_faces(t, |o| matches!(o, FaceOrigin::Cap { .. }))).collect() } else { None };
             apply_op(doc, st, f, tools, if *deboss { Operation::Cut } else { Operation::Join }, &resolved_targets)?;
             let unchanged = st.bodies.len() == before.len()
                 && st.bodies.iter().zip(&before).all(|(b, old)| {
@@ -113,6 +131,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     warning,
                     format!("the {what} changed nothing; check where its profile lies, which side of the face the sketch is on, and the depth"),
                 );
+            } else if let Some(floors) = floors {
+                for (name, old) in &named {
+                    if st.body(name).is_some_and(|b| old.same(&b.body)) {
+                        continue;
+                    }
+                    // Every body the cut left of this one, its separate pieces among them.
+                    let left: Vec<_> = st.bodies.iter().map(|b| b.traced().lineage).filter(|l| l.as_ref().is_none_or(|l| is_of(l, name))).collect();
+                    if floor_left(&left.iter().map(Option::as_ref).collect::<Vec<_>>(), &floors) == Some(false) {
+                        append_warning(warning, deboss_through_note(name, d));
+                    }
+                }
             }
             Ok(())
         }
@@ -2368,6 +2397,8 @@ struct SheetFront<'a> {
     at: usize,
     /// The sheet the feature edits: a copy of the model's, until [`Self::build`] puts it back.
     sheet: crate::SurfaceSheet,
+    /// How many joints the sheet had before the feature.
+    joints: usize,
 }
 
 impl<'a> SheetFront<'a> {
@@ -2379,7 +2410,8 @@ impl<'a> SheetFront<'a> {
         if let Some(why) = flat.filter(|_| sheet.unfolded) {
             return Err(DocError::Invalid(why.into()));
         }
-        Ok(Self { doc, vals, feature: f.id, at, sheet })
+        let joints = sheet.sheet.joints.len();
+        Ok(Self { doc, vals, feature: f.id, at, sheet, joints })
     }
 
     /// The sheet's rule, its values at the sheet's own thickness.
@@ -2403,6 +2435,20 @@ impl<'a> SheetFront<'a> {
         let out = edit(&mut self.sheet)?;
         tag_panels(&mut self.sheet, Some(&before), from, self.feature, by);
         Ok(out)
+    }
+
+    /// Says where a hem and a flange's bend now lie side by side and the hem runs on through the bend
+    /// (#36248), one of the two made by this feature. For the steps that make either.
+    fn warn_hem_overruns(&self, warning: &mut Option<String>) {
+        for (at, distance) in self.sheet.hem_bend_overruns_since(self.joints) {
+            append_warning(
+                warning,
+                format!(
+                    "the hem on the edge at ({:.3}, {:.3}, {:.3}) runs {distance:.3} mm past where the bend beside it starts: cut a notch in the sheet there before the hem",
+                    at.x, at.y, at.z
+                ),
+            );
+        }
     }
 
     /// The sheet put back among the model's, and built again.
@@ -2960,6 +3006,7 @@ pub(super) fn sheet_eval(
                 }
                 sk.parts = prev;
             }
+            front.warn_hem_overruns(warning);
             front.build(st)?;
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
                 append_warning(warning, note);
@@ -2988,6 +3035,7 @@ pub(super) fn sheet_eval(
             let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding flanges"))?;
             let rr = front.length_or(radius.as_ref(), |rule| rule.bend_radius)?;
             front.keyed(PanelsBy::Bends(&lines, 0.0), |sk| sk.add_path_flange(edge.0, &path, rr))?;
+            front.warn_hem_overruns(warning);
             front.build(st)
         }
         FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(doc, st, body, Some(edge.0), f.component)),
@@ -3093,6 +3141,7 @@ pub(super) fn sheet_eval(
                 }
                 Ok(())
             })?;
+            front.warn_hem_overruns(warning);
             front.build(st)
         }
         FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component)),
@@ -4696,7 +4745,7 @@ enum PanelsBy<'a> {
 /// nothing says what made) are numbered in the order they stand along their bends' anchors. The
 /// keys are never names: the model names the panels' faces (see `lineage::sheet_lineage`).
 fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>, from: usize, feature: u64, by: PanelsBy<'_>) {
-    use crate::sheet_surface_convert::{PanelMade, SheetPart};
+    use crate::sheet_surface_convert::{PanelMade, RimEdge, SheetPart};
     use solidcraft_feature_sheet_metal::JointKind;
     let n = sk.sheet.panels.len();
     // The joints the feature made: those past the ones the sheet had.
@@ -4749,12 +4798,15 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
                     JointKind::Bend(bend) => 2.0 * (bend.radius + sk.thickness) + past,
                     _ => 0.0,
                 };
-                let on = before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band));
+                let (on, edge) = match before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band)) {
+                    Some(rim @ SheetPart::Rim { edge: RimEdge::Converted { .. }, .. }) => (None, Some(rim)),
+                    on => (on, None),
+                };
                 let key = match &on {
                     Some(SheetPart::Rim { panel, edge }) => format!("F{feature}/{panel}/{}", edge.role().replace(':', ".")),
                     _ => format!("F{feature}/{on_key}/?"),
                 };
-                made.push((p, PanelMade::Bend { feature, on }, key, stands));
+                made.push((p, PanelMade::Bend { feature, on, edge }, key, stands));
             }
         }
     }
@@ -4795,6 +4847,46 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
         sk.recipes.retain(|(k, _)| *k != key);
         sk.recipes.push((key, recipe));
     }
+}
+
+/// What a deboss of `depth` says when it cuts right through the body `name`.
+fn deboss_through_note(name: &str, depth: f64) -> String {
+    format!(
+        "the deboss cuts through `{name}`: no material is left under its profile past {} mm, so it makes an opening, not a recess",
+        show_mm(depth)
+    )
+}
+
+/// Which faces of `tool` came from where `from` says, by the kernel's history of it; `None` where
+/// it has none.
+fn tool_faces(tool: &Body, from: impl Fn(&FaceOrigin) -> bool) -> Option<Vec<bool>> {
+    Some(tool.history()?.faces.iter().map(|face| face.origins.iter().any(&from)).collect())
+}
+
+/// Whether `lineage` is of the body `name`, or of a piece of it, after a cut.
+fn is_of(lineage: &Lineage, name: &str) -> bool {
+    lineage.operands.first().is_some_and(|o| matches!(o.as_ref(), Operand::Body(n) if n == name))
+}
+
+/// Whether any face of the bodies a cut left (their `lineages`, each over the body cut and then
+/// each tool) came from a tool's floor, `floors[k]` marking tool `k`'s: a recess keeps the floor,
+/// a cut right through does not. `None` where the history cannot tell.
+fn floor_left(lineages: &[Option<&Lineage>], floors: &[Vec<bool>]) -> Option<bool> {
+    if lineages.is_empty() {
+        return None;
+    }
+    let mut left = false;
+    for lineage in lineages {
+        let lineage = (*lineage)?;
+        if lineage.operands.len() != floors.len() + 1 {
+            return None;
+        }
+        left |= lineage.history.faces.iter().flat_map(|f| &f.origins).any(|o| {
+            matches!(*o, FaceOrigin::Face { operand, face }
+                if operand.checked_sub(1).and_then(|k| floors.get(k)).and_then(|f| f.get(face)) == Some(&true))
+        });
+    }
+    Some(left)
 }
 
 /// Why an Emboss is refused whose raised material stands apart from the bodies it joins
@@ -4844,7 +4936,9 @@ pub fn emboss_apart(before: &ModelState, after: &ModelState) -> Option<String> {
 /// Join (`depth > 0`) or cut projected emboss pieces onto `body`, keeping kernel lineage across
 /// either the joined tool or the per-piece fallback so shallow emboss/deboss faces do not collapse
 /// onto the base face's geometric name (#26155).
-fn apply_emboss_pieces(body: Traced, pieces: Vec<Body>, depth: f64) -> Result<Traced> {
+/// With it, the floors of the tools the cut took: of the pieces as given (`floors`), or of the one
+/// tool they were joined into.
+fn apply_emboss_pieces(body: Traced, pieces: Vec<Body>, depth: f64, floors: Option<Vec<Vec<bool>>>) -> Result<(Traced, Option<Vec<Vec<bool>>>)> {
     if pieces.is_empty() {
         return Err(kernel::KernelError::Invalid("emboss: the profile does not meet the selected face".into()).into());
     }
@@ -4853,7 +4947,18 @@ fn apply_emboss_pieces(body: Traced, pieces: Vec<Body>, depth: f64) -> Result<Tr
         if let Ok(Some(tool)) = kernel::ops::join_pieces(pieces.clone())
             && let Ok(Some(result)) = kernel::boolean(&body.body, &tool, op)
         {
-            return Ok(Traced::step(result, &[&body, &Traced::unnamed(tool)]));
+            // A join moves faces about and may report no history: a face of the joined tool is a
+            // floor where it lies on the very surface of a piece's floor.
+            let joined = floors.as_ref().map(|floors| {
+                let surface = |body: &Body, face: usize| body.face_exact(face).map(|f| f.surface.clone());
+                let on: Vec<_> = pieces
+                    .iter()
+                    .zip(floors)
+                    .flat_map(|(piece, floor)| floor.iter().enumerate().filter(|(_, f)| **f).filter_map(move |(i, _)| surface(piece, i)))
+                    .collect();
+                vec![(0..tool.face_count()).map(|i| surface(&tool, i).is_some_and(|s| on.contains(&s))).collect()]
+            });
+            return Ok((Traced::step(result, &[&body, &Traced::unnamed(tool)]), joined));
         }
         let mut current = body;
         for piece in pieces {
@@ -4862,7 +4967,7 @@ fn apply_emboss_pieces(body: Traced, pieces: Vec<Body>, depth: f64) -> Result<Tr
                 .ok_or_else(|| kernel::KernelError::Invalid("emboss: a profile would leave nothing of the body".into()))?;
             current = Traced::step(next, &[&current, &Traced::unnamed(piece)]);
         }
-        Ok(current)
+        Ok((current, floors))
     })?;
     Ok(traced)
 }

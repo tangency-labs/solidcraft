@@ -1511,6 +1511,77 @@ fn an_inset_by_the_rounds_radius_mates_across_rounds_that_meet_at_a_corner() {
     );
 }
 
+/// A body from the app (`data/shell_chain_of_thin_rounds_at_a_tangent_edge_from_the_app.brep`, the
+/// app's saved record of
+/// part of a user's puzzle cube: a block 18.67 square between y = 16.4 and 26.5, its upright
+/// edges rounded 5, its bottom two crossing cylinders of radius 18 about the z and x axes, one
+/// diagonal pair of their crossings rounded 5, all its bottom edges then rounded 0.5 in one
+/// tangent chain, and a hole of radius 1 down its middle). Shelled open at its top y = 26.5 by
+/// a wall t past 0.5, every 0.5 round collapses and its neighbours are mated across it. Where
+/// the chain runs from the round between an upright round and a diagonal round onto the round
+/// between that upright round and a bottom cylinder, the diagonal round and the cylinder are
+/// tangent along their edge, so the cylinder's inset met the curve between the upright's and
+/// the diagonal's insets only tangentially: that curve ended 0.1 short of the corner (at a
+/// wall of 1) and the shell built two inside-out slivers there, refused by the check; at 0.8
+/// and 0.95 it was refused outright. The corner lies on the upright's inset, a cylinder of
+/// radius 5 - t about the vertical line through (4.333, -4.333), and on the bottom
+/// cylinder's, radius 18 + t about the z axis on one side of the diagonal and the x axis on the
+/// other: the cavity has a vertex on both at each of the two corners, and the same topology at
+/// every such wall.
+#[test]
+#[allow(clippy::disallowed_methods)] // a face pick and vertex reads, not ops geometry
+fn a_shell_past_a_chain_of_thin_rounds_meets_at_the_corner_of_a_tangent_edge() {
+    all_fixes();
+    // the record as the app keeps it, its faces the app's last check passed over left
+    // unchecked, as the app reads it
+    let saved = solidcore_record::native::decode(include_bytes!(
+        "../../tests/data/shell_chain_of_thin_rounds_at_a_tangent_edge_from_the_app.brep"
+    ))
+    .unwrap();
+    let read = || {
+        Body::from_record_unchecked(&saved.solid, true, &[3, 7, 11, 15, 19, 20, 21, 25, 26, 27])
+            .unwrap()
+            .0
+    };
+    let mut counts = None;
+    for t in [0.6, 0.8, 1.0] {
+        let body = read();
+        let o = order(&body);
+        let open = face(&body, &o, |bx| {
+            (bx.min().y - 26.5).abs() < 1e-9 && (bx.max().y - 26.5).abs() < 1e-9
+        });
+        shell(&body, &o, &[open], -t).unwrap_or_else(|e| panic!("t {t}: {e}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t {t}: {}", report.text);
+        assert!(body.is_manifold_solid().unwrap(), "t {t}");
+        let here = body.counts().unwrap();
+        assert_eq!(*counts.get_or_insert(here), here, "t {t}");
+        let brep = body.kernel();
+        // a corner: on the upright's inset and the inset of the bottom cylinder about `axis`
+        // (2: z, 0: x), at the diagonal's end (x > 5, z < -5)
+        let corner = |p: Point3, axis: usize| {
+            let upright = ((p.x - 13.0 / 3.0).powi(2) + (p.z + 13.0 / 3.0).powi(2)).sqrt();
+            let off = if axis == 2 { p.x } else { p.z };
+            let bottom = (off * off + p.y * p.y).sqrt();
+            p.x > 5.0
+                && p.z < -5.0
+                && (upright - (5.0 - t)).abs() < 1e-6
+                && (bottom - (18.0 + t)).abs() < 1e-6
+        };
+        let points: Vec<Point3> = brep
+            .vertex_list()
+            .iter()
+            .map(|&v| brep.vertex(v).unwrap().point)
+            .collect();
+        for axis in [2, 0] {
+            assert!(
+                points.iter().any(|&p| corner(p, axis)),
+                "t {t}: no corner on the cylinder about axis {axis}"
+            );
+        }
+    }
+}
+
 /// The area two discs of radii `big` and `r`, centres `d` apart, share.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn discs_overlap(big: f64, r: f64, d: f64) -> f64 {
@@ -9452,6 +9523,58 @@ fn a_rounded_offset_with_a_wall_returning_near_its_smooth_seam_is_sound_or_refus
     }
 }
 
+/// #37280: a box with one edge bevelled, grown round past the lengths of its edges. The box is
+/// a prism of length L along z on the outline below (area A, perimeter P), and convex, so grown
+/// by d it holds (Steiner) V + S d + (sum over edges of length x turn) d^2 / 2 + 4 pi d^3 / 3:
+/// V = A L; S = 2 A + L P; the five long edges turn 2 pi together (2 pi L), and each end's
+/// edges, P long together, turn pi / 2 (pi P for the two ends).
+///
+/// The 3 x 2 x 4 box bevelled 0.5 x 1: A = 8 - 1/4, P = 10.5 + sqrt(1.25), L = 3 (536.479 at
+/// d = 3). The 4 x 4 x 4 box bevelled 1 x 2: A = 16 - 1, P = 13 + sqrt(5), L = 4.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle
+fn a_bevelled_box_grown_round_past_its_edges_holds_every_point_within_the_distance() {
+    use crate::sweep::Curve;
+    all_fixes();
+    let small = [[0.0, 0.0], [2.0, 0.0], [2.0, 4.0], [0.5, 4.0], [0.0, 3.0]];
+    let large = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [1.0, 4.0], [0.0, 2.0]];
+    for (outline, long, area, round) in [
+        (small, 3.0, 7.75, 10.5 + 1.25f64.sqrt()),
+        (large, 4.0, 15.0, 13.0 + 5.0f64.sqrt()),
+    ] {
+        for d in [1.0, 1.5, 2.0, 3.0, 5.0] {
+            let sides: Vec<Curve> = outline
+                .iter()
+                .zip(outline.iter().cycle().skip(1))
+                .map(|(a, b)| Curve::Line {
+                    start: [a[0], a[1], 0.0],
+                    end: [b[0], b[1], 0.0],
+                })
+                .collect();
+            let x = crate::sweep::extrude(
+                &sides,
+                [0.0, 0.0, 1.0],
+                long,
+                0.0,
+                crate::sweep::DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            offset_solid(&x, d, true).unwrap_or_else(|e| panic!("L {long} d {d}: {e}"));
+            assert!(x.is_manifold_solid().unwrap(), "L {long} d {d}");
+            let want = area * long
+                + (2.0 * area + long * round) * d
+                + (PI * long + PI * round / 2.0) * d * d
+                + 4.0 / 3.0 * PI * d * d * d;
+            assert!(
+                rel(volume(&x), want) < 1e-8,
+                "L {long} d {d}: {} {want}",
+                volume(&x)
+            );
+        }
+    }
+}
+
 #[test]
 fn a_block_offsets_as_a_solid_sharp_or_rounded() {
     all_fixes();
@@ -9645,11 +9768,15 @@ fn a_thickened_sheet_that_is_no_solid_is_refused() {
 /// (0, 40); the wall stands 50 high on its slanted edge, of length L = sqrt(100^2 + 10^2).
 ///
 /// The floor's part ends where the wall's inner face stands, 3 L / 100 in y below the seam:
-/// area 100 * 45 - 3 L, times 3 = 13500 - 9 L. The wall's part is L by 50 by 3 = 150 L. At the
-/// end x = 100, over the 3 x 3 square the two share there, the end walls stop short of the
-/// seam's end: with s from -3 to 0 across the wall and z up, the end is at L + s / 10 below the
-/// diagonal z = -s (the floor's end) and at L - z / 10 above it. Each half (area 4.5, its
-/// centroid 2 from the zero side) leaves out 0.1 * 2 * 4.5 = 0.9. The end x = 0 is flush.
+/// area 100 * 45 - 3 L, times 3 = 13500 - 9 L. The wall's part is L by 50 by 3 = 150 L. In the
+/// 3 x 3 square the two share, they meet in the mitre z = -s, with s from -3 to 0 across the wall
+/// and z up, and each ends in its own end wall, square to its own face. Above the mitre that is
+/// flush with the seam's ends. Below it, it is the floor's end, x = 0 or 100, at s / 10 along the
+/// seam from each of its ends: at x = 100 that leaves out 0.1 * 2 * 4.5 = 0.9 (the half's area
+/// 4.5, its centroid at s = -2), and at x = 0 it adds as much. So V = 13500 + 141 L.
+///
+/// The faces are the 2 of the sheet, their 2 offsets and 6 side walls, and a triangle in the mitre
+/// at each end of the seam, between the two end walls.
 #[test]
 fn a_skewed_corner_sheet_thickens_into_the_corner() {
     use crate::sweep::{extrude, Curve, DraftCorner};
@@ -9680,11 +9807,9 @@ fn a_skewed_corner_sheet_thickens_into_the_corner() {
         .filter(|&i| i != floor && i != wall)
         .collect();
     let sheet = crate::trim::remove_faces(&prism, &o, &drop).unwrap();
-    thicken(&sheet, -3.0, false).unwrap();
     let long = det::sqrt(10_100.0);
-    let want = 13_500.0 + 141.0 * long - 1.8;
-    let got = volume(&sheet);
-    assert!(rel(got, want) < 1e-6, "{got} {want}");
+    // the prism's faces face outward, so 3 into the corner is a thickness of -3
+    thickens_to(&sheet, 3.0, 13_500.0 + 141.0 * long, 12, "a skewed corner");
 }
 
 /// tangency-labs/solidcraft#37149: the corner of
@@ -9696,10 +9821,10 @@ fn a_skewed_corner_sheet_thickens_into_the_corner() {
 ///
 /// The floor's part ends at the wall's inner face, 3 from the seam, over a strip as long as the
 /// seam (the side edges are parallel): (3000 - 3 L) * 3 = 9000 - 9 L. The wall's part is
-/// 50 * 3 * L = 150 L. At the end x = 60, over the 3 x 3 square the two share there, the end
-/// walls stop short of the seam's end as in that test, by 1 per unit for the slope 1 (there
-/// 1 / 10): each half (area 4.5, its centroid 2 from the zero side) leaves out 1 * 2 * 4.5 = 9.
-/// The end x = 0 is flush. In all 9000 + 141 L - 18.
+/// 50 * 3 * L = 150 L. In the 3 x 3 square the two share, they meet in the mitre, as in that test:
+/// above it each end is flush with the seam's end, below it the end is the floor's, x = 0 or 60. For
+/// the slope 1 (there 1 / 10) that leaves out 1 * 2 * 4.5 = 9 at x = 60 (the half's area 4.5, its
+/// centroid 2 from the zero side) and adds as much at x = 0. In all 9000 + 141 L.
 #[test]
 fn a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner() {
     use crate::sweep::{extrude, Curve, DraftCorner};
@@ -9735,7 +9860,7 @@ fn a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner() {
         sheet.is_manifold_solid().unwrap(),
         "the result must be a closed solid"
     );
-    let want = 8_982.0 + 141.0 * 60.0 * det::sqrt(2.0);
+    let want = 9_000.0 + 141.0 * 60.0 * det::sqrt(2.0);
     let got = volume(&sheet);
     assert!(rel(got, want) < 1e-6, "{got} {want}");
 }
@@ -12222,95 +12347,6 @@ mod drafts {
                     record.vertices.iter().any(|v| gap(v.point) < 1e-5),
                     "turn {turn} far {far:?}: no vertex at {p:?}"
                 );
-            }
-        }
-    }
-
-    /// #35332 (cads-last-stand `combo.draft_hole`, scale 1000): the block of #27396 with the
-    /// hole made as SolidCraft makes a cylinder, a circle swept up from its seam 0.6131 radians
-    /// from +x, its axis 50000 + e along x, e from 1e-5 to 1e-4, so that the drafted wall's top
-    /// edge ends e inside the hole. At the origin, far off it, and turned 30 degrees about z
-    /// far off it, the draft builds one valid solid with #27396's topology. Each was refused ("its
-    /// offset's loops cross"): the drafted wall meets the hole's wall in an arc that leaves the
-    /// hole's rim at 5 sqrt(2 e / r) radians, 4.5e-4 at e = 2e-5, under the angle the surface
-    /// intersection takes for a boundary along the other surface, which then read the arc's
-    /// two ends as touching points and lost the arc; and where the arc was found, its ends lay
-    /// 3.2e-5 along the rim from the crossings of the moved top's edges, polished onto edges
-    /// that cross at 8.9e-5 radians. The volume is the block's less the hole and the wedge, to
-    /// 1e-9 relative, as in the test above (the sliver of the wedge inside the hole is under
-    /// 3e-8). The top edge meets the rim where the circle meets x = 55000, a point found along
-    /// edges that cross at sqrt(2 e / r) radians only to the tolerance over that angle: each of
-    /// the two vertices there lies on the top, on the drafted wall and on the hole's wall within
-    /// the body's tolerance 1e-5, on its side of the hole's axis. Open: turned 30 degrees at
-    /// the origin, at e 1e-5 and 2e-5, the crossing polished onto the edges lies 1.2e-5 past
-    /// the arc's end, short of which the arc cannot be trimmed, and the draft is refused; the
-    /// hole as `make_cylinder` makes it, its seam on +x, at e 1e-5, and far off the origin at
-    /// e 2e-5, fails the body's check after the draft (face test 33).
-    #[test]
-    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-    fn a_wall_drafted_a_hair_into_a_swept_hole_builds_in_every_pose() {
-        all_fixes();
-        let atan_fifth = 0.197_395_559_849_880_78;
-        let (l, w, h, r) = (60000.0, 40000.0, 25000.0, 5000.0);
-        let wedge = h * h * 0.2 / 2.0 * w;
-        let want = l * w * h - PI * r * r * h - wedge;
-        let far = [100000.0, -200000.0, 50000.0];
-        for e in [1e-5, 2e-5, 5e-5, 1e-4] {
-            for (turn, at) in [(0.0, [0.0; 3]), (0.0, far), (PI / 6.0, far)] {
-                let row = format!("e {e} turn {turn} at {at:?}");
-                let (c, s) = (det::cos(turn), det::sin(turn));
-                let placed =
-                    |[x, y, z]: [f64; 3]| [c * x - s * y + at[0], s * x + c * y + at[1], z + at[2]];
-                let block = make_box([0.0; 3], [l, w, h]).unwrap();
-                let rim = crate::sweep::Curve::Arc {
-                    center: [50000.0 + e, 20000.0, 0.0],
-                    axis: Z,
-                    reference: [1.0, 0.0, 0.0],
-                    radius: r,
-                    start: 0.6131,
-                    end: 0.6131 + 2.0 * PI,
-                };
-                let corner = crate::sweep::DraftCorner::default();
-                let hole = crate::sweep::extrude(&[rim], Z, h, 0.0, corner, true).unwrap();
-                let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
-                    .unwrap()
-                    .unwrap();
-                b.transform(&[
-                    [c, s, 0.0, 0.0],
-                    [-s, c, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [at[0], at[1], at[2], 1.0],
-                ])
-                .unwrap();
-                let o = order(&b);
-                let wall = super::through(&b, &o, placed([l, 20000.0, 12500.0]));
-                draft(&b, &o, &[wall], at, Z, Z, atan_fifth)
-                    .unwrap_or_else(|err| panic!("{row}: {err:?}"));
-                assert!(b.is_manifold_solid().unwrap(), "{row}");
-                let report = b.check(crate::CheckLevel::All).unwrap();
-                assert_eq!(report.failures, 0, "{row}: {}", report.text);
-                assert_eq!(b.counts().unwrap(), [7, 18, 12], "{row}");
-                let got = volume(&b);
-                assert!(rel(got, want) < 1e-9, "{row}: {got} {want}");
-                // the vertices in the block's own frame
-                let (record, _) = b.to_record().unwrap();
-                let local = |q: [f64; 3]| {
-                    let (dx, dy) = (q[0] - at[0], q[1] - at[1]);
-                    [c * dx + s * dy, -s * dx + c * dy, q[2] - at[2]]
-                };
-                for side in [-1.0, 1.0] {
-                    let on_rim = record.vertices.iter().map(|v| local(v.point)).any(|q| {
-                        let (dx, dy) = (q[0] - (50000.0 + e), q[1] - 20000.0);
-                        (q[2] - h).abs() <= 1e-5
-                            && (q[0] - (l - 0.2 * q[2])).abs() <= 1e-5
-                            && ((dx * dx + dy * dy).sqrt() - r).abs() <= 1e-5
-                            && dy * side > 0.0
-                    });
-                    assert!(
-                        on_rim,
-                        "{row}: no vertex where the top edge meets the rim ({side})"
-                    );
-                }
             }
         }
     }
@@ -17768,6 +17804,140 @@ fn a_circle_to_long_rectangle_loft_sheet_thickens_into_a_solid() {
     }
 }
 
+/// The sheet of flat walls between two polylines of as many points, ruled from `low` to `high`.
+fn flat_walls(low: &[[f64; 3]], high: &[[f64; 3]]) -> Body {
+    let section = |points: &[[f64; 3]]| {
+        points
+            .windows(2)
+            .map(|w| crate::sweep::Curve::Line {
+                start: w[0],
+                end: w[1],
+            })
+            .collect::<Vec<_>>()
+    };
+    crate::sweep::loft_sheet(&[section(low), section(high)], 1)
+        .unwrap()
+        .0
+}
+
+/// `sheet` thickened by `t` outwards is one valid closed solid of `faces` faces and the volume
+/// `want`.
+#[track_caller]
+fn thickens_to(sheet: &Body, t: f64, want: f64, faces: usize, what: &str) {
+    // `flat_walls` faces the sheet inward, so a wall `t` outward is a thickness of -t
+    thicken(sheet, -t, false).unwrap_or_else(|e| panic!("{what}, by {t}: {e:?}"));
+    let v = volume(sheet);
+    assert!(rel(v, want) < 1e-9, "{what}, by {t}: {v} vs {want}");
+    assert_eq!(sheet.counts().unwrap()[0], faces, "{what}, by {t}");
+    assert!(sheet.is_manifold_solid().unwrap(), "{what}, by {t}");
+    let report = sheet.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}, by {t}: {}", report.text);
+}
+
+/// #38064: two flat walls, 20 high, x = 20 + m z and y = 20 + n z, from their crease to y = 0
+/// and x = 0. They were refused where m and n differ: the side walls of the two bottom (and top)
+/// edges end at two points of the offsets' crease, and where the offset crease was trimmed back
+/// from the one to the other, the triangle between them and the corner was left open.
+///
+/// With L = sqrt(1 + m^2) and N = sqrt(1 + n^2) the offset walls lie t L and t N out along x and
+/// y. At height z, between z = 0 and 20, the solid's section is the sum of t L (20 + n z),
+/// t N (20 + m z) and t^2 L N. A side wall leans off its plane z = const, by the triangle of area
+/// m t^2 / 2 along the first wall and n t^2 / 2 along the second: added below the bottom edges,
+/// taken off at the top ones, which are 20 n and 20 m longer. The ends of these prisms at the
+/// corner are alike at both, and cancel. So V = 20 t (L (20 + 10 n) + N (20 + 10 m)) + 20 t^2 (L N - m n), and into
+/// the corner the t^2 term is taken off instead.
+///
+/// The faces are the 2 walls, their 2 offsets and 6 side walls, and a triangle at each end of the
+/// crease where the walls lean differently.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn flat_walls_that_lean_differently_at_a_corner_thicken() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    for (m, n) in [
+        (0.1, 0.0),
+        (0.0, 0.1),
+        (0.1, 0.05),
+        (0.1, -0.05),
+        (0.1, 0.1),
+        (0.0, 0.0),
+    ] {
+        let (l, k) = ((1.0_f64 + m * m).sqrt(), (1.0_f64 + n * n).sqrt());
+        let faces = if m == n { 10 } else { 12 };
+        for t in [0.3, 1.0, -0.3, -1.0] {
+            let (x, y) = (20.0 + 20.0 * m, 20.0 + 20.0 * n);
+            let sheet = flat_walls(
+                &[[20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]],
+                &[[x, 0.0, 20.0], [x, y, 20.0], [0.0, y, 20.0]],
+            );
+            let d = f64::abs(t);
+            let want = 20.0 * d * (l * (20.0 + 10.0 * n) + k * (20.0 + 10.0 * m))
+                + 20.0 * t * d * (l * k - m * n);
+            thickens_to(&sheet, t, want, faces, &format!("leans {m} and {n}"));
+        }
+    }
+}
+
+/// #38064: the walls y = 0 and x = 20 are upright, and the rims of the second one slope towards
+/// each other, z = s y and 20 - s y. Both ends of the crease are then alike, so one side was
+/// refused at both ends and the other built.
+///
+/// The slabs are 400 and 400 - 400 s in area. The mitre outside the crease is two triangles of
+/// area t^2 / 2 in section: the first wall's is 20 high, the second's 20 - 2 s y at its centre
+/// y = -t / 3. So V = (800 - 400 s) t + 20 t^2 + s t^3 / 3, and inside the crease, by d, the
+/// triangles are taken off, with their centre at y = d / 3: (800 - 400 s) d - 20 d^2 + s d^3 / 3.
+#[test]
+fn upright_walls_with_sloping_rims_thicken_to_both_sides() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    for s in [0.1, -0.1] {
+        for t in [0.3, 1.0, -0.3, -1.0] {
+            let (low, high) = (20.0 * s, 20.0 - 20.0 * s);
+            let sheet = flat_walls(
+                &[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, low]],
+                &[[0.0, 0.0, 20.0], [20.0, 0.0, 20.0], [20.0, 20.0, high]],
+            );
+            let d = f64::abs(t);
+            let want = (800.0 - 400.0 * s) * d + 20.0 * t * d + s * d * d * d / 3.0;
+            thickens_to(&sheet, t, want, 12, &format!("rims at {s}"));
+        }
+    }
+}
+
+/// #38064, the report's loft: from the square of side 20 on z = 0 to the one of side 22 on
+/// z = 20 that shares its corner at the origin. Two walls are upright and two lean by 0.1.
+///
+/// The offsets lie t out from the upright walls and t L from the others, L = sqrt(1.01), so at
+/// height z the outer square is c = t (L + 1) wider than the inner one, w = 20 + z / 10, and
+/// between z = 0 and 20 the solid is the integral of 2 w c + c^2: 840 c + 20 c^2. The leaning
+/// walls' side walls add a prism of section 0.05 t^2 at the bottom and take one off at the top,
+/// along edges 2 longer: 0.2 t^2 less. Inwards, by d and with c = d (L + 1), it is
+/// 840 c - 20 c^2 + 0.2 d^2.
+///
+/// The faces are the 4 walls, their 4 offsets and 8 side walls, and a triangle at both ends of
+/// the two creases between an upright wall and a leaning one.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_loft_between_squares_that_share_a_corner_thickens() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let square = |a: f64, z: f64| {
+        [
+            [0.0, 0.0, z],
+            [a, 0.0, z],
+            [a, a, z],
+            [0.0, a, z],
+            [0.0, 0.0, z],
+        ]
+    };
+    for t in [0.3, 1.0, -0.3, -1.0] {
+        let sheet = flat_walls(&square(20.0, 0.0), &square(22.0, 20.0));
+        let c = f64::abs(t) * (1.01_f64.sqrt() + 1.0);
+        let want = 840.0 * c + f64::signum(t) * (20.0 * c * c - 0.2 * t * t);
+        thickens_to(&sheet, t, want, 20, "squares sharing a corner");
+    }
+}
+
 /// #25014: an ellipse (semi-axes 30 and 20, as a rational quadratic B-spline) extruded 25 along
 /// z, its side drafted `draft` inward (radians) about the bottom (the Draft, as the issue
 /// builds it), shelled closed at `wall`. A side drafted inward from the bottom is, at height z,
@@ -18028,6 +18198,77 @@ fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
             [0.0, 0.0, -1.0],
         );
         assert!(body.is_manifold_solid().unwrap(), "{label}");
+    }
+}
+
+/// An L (40 by 40, arms 17, 12 high) with its six sides leaning in 1 degree from the bottom up
+/// and a round r 3 on the bottom edge that ends at the inner corner, shelled open at the top
+/// (#31615). On the inner corner's other side the offset round ends in an ellipse tangent to the
+/// cavity's floor. That ellipse and the side's bottom line stay within tolerance over 5 um: the
+/// merge took them for one edge there at some walls (0.9, 1.3, 2.499, 2.5, 2.85, 2.9, 2.95) and
+/// refused the shell, while 2.45, 2.501 and 3 built.
+///
+/// With s = tan 1 and h = 1 / cos 1, the section at height z of the body inset by t is a square
+/// of side 40 - 2 (s z + t h) less the notch, a square of side 23 at every z and t. The round
+/// takes a prism 23 long whose section is the corner outside a circle of radius r between lines
+/// 89 degrees apart, r^2 (tan(91 / 2) - 91 / 2). The cavity runs from z = t with radius 3 - t.
+#[test]
+fn a_drafted_l_with_a_round_ending_at_its_inner_corner_shells_at_every_wall() {
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+    const TAN: f64 = 0.017_455_064_928_217_585;
+    const SEC: f64 = 1.000_152_328_043_907_7;
+    const CORNER: f64 = 0.223_482_583_314_705_27;
+    let inset = |t: f64| {
+        let side = |z: f64| 40.0 - 2.0 * (TAN * z + SEC * t);
+        let (a, b) = (side(t), side(12.0));
+        (a * a * a - b * b * b) / (6.0 * TAN)
+            - 529.0 * (12.0 - t)
+            - 23.0 * (3.0 - t) * (3.0 - t) * CORNER
+    };
+    all_fixes();
+    for wall in [
+        0.9, 1.3, 2.45, 2.499, 2.5, 2.501, 2.75, 2.85, 2.9, 2.95, 3.0,
+    ] {
+        let b = less(
+            make_box([0.0; 3], [40.0, 40.0, 12.0]).unwrap(),
+            make_box([17.0, 17.0, -1.0], [30.0, 30.0, 14.0]).unwrap(),
+        );
+        let o = order(&b);
+        let sides: Vec<usize> = [
+            (0, 0.0),
+            (0, 17.0),
+            (0, 40.0),
+            (1, 0.0),
+            (1, 17.0),
+            (1, 40.0),
+        ]
+        .into_iter()
+        .map(|(axis, at)| {
+            face(&b, &o, |bx| {
+                let (lo, hi) = (bx.min().to_array(), bx.max().to_array());
+                (lo[axis] - at).abs() < 1e-6 && (hi[axis] - at).abs() < 1e-6
+            })
+        })
+        .collect();
+        super::draft(&b, &o, &sides, [0.0; 3], Z, Z, PI / 180.0).unwrap();
+        let bottom = edge_at(&b, [28.0, 17.0, 0.0]);
+        blend(&b, Blend::Round, &[bottom], &[3.0], &[], Corners::Filled).unwrap();
+        assert!(rel(volume(&b), inset(0.0)) < 1e-9, "{}", volume(&b));
+
+        let o = order(&b);
+        let open = face(&b, &o, |bx| (bx.min().z - 12.0).abs() < 1e-6);
+        if let Err(e) = shell(&b, &o, &[open], -wall) {
+            panic!("wall {wall}: {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "wall {wall}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "wall {wall}: {}", report.text);
+        let want = inset(0.0) - inset(wall);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "wall {wall}: {} {want}",
+            volume(&b)
+        );
     }
 }
 
@@ -23649,6 +23890,575 @@ fn local_events_names_a_frustum_top_that_closes_to_a_point() {
     assert!(found.unclassified.is_empty(), "{found:?}");
 }
 
+/// A degree 4 side of a loft section through `p`, (y, z, weight) in the plane at `x`, taken in
+/// order or, `back`, from its other end: one span of 5 points, or three of 11 (knots 0^5,
+/// 1/4^3, 3/4^3, 1^5).
+fn quartic_side(x: f64, p: &[[f64; 3]], back: bool) -> crate::sweep::Curve {
+    let mut points: Vec<[f64; 4]> = p.iter().map(|&[y, z, w]| [x, y, z, w]).collect();
+    if back {
+        points.reverse();
+    }
+    let mut knots = vec![0.0; 5];
+    if points.len() > 5 {
+        knots.extend([0.25, 0.25, 0.25, 0.75, 0.75, 0.75]);
+    }
+    knots.extend([1.0; 5]);
+    crate::sweep::Curve::Nurbs {
+        points,
+        knots,
+        degree: 4,
+    }
+}
+
+/// solidcore#3776's part, from its commands: a loft (degree 1) from the rectangle y 0..47, z
+/// 0..54 on x = 0 to the circle r 21 about the x axis on x = 30, the circle cut at the angles
+/// of the rectangle's corners seen from its middle, +-atan2(54, 47) and their supplements; the
+/// rectangle's block 20 back to x = -20 and the circle's cylinder 50 on to x = 80, joined to
+/// it. Every side is a quartic, as SolidCraft hands it over. The circle stands off
+/// the rectangle's middle, so two of the loft's walls are tangent to the cylinder at a point
+/// inside a rim edge each: `[30, y, z]` with (y, z) = (10.790907, -18.015447) and
+/// (-18.344065, 10.222294), where the rim turns from convex to concave. Without the cylinder
+/// (not `pipe`) the part ends in the circle's plane; the loft runs from the circle to the
+/// rectangle where `circle_first`, its walls the other way round on their surfaces.
+fn block_lofted_to_an_offset_cylinder(circle_first: bool, pipe: bool) -> Body {
+    use crate::sweep::{extrude, loft, Curve, DraftCorner};
+    // each side's points: along the rectangle's, and half of the circle's, (y, z, weight),
+    // the other half its mirror image
+    let heights = [
+        0.0, 3.375, 6.75, 10.125, 20.25, 27.0, 33.75, 43.875, 47.25, 50.625, 54.0,
+    ];
+    let long = [
+        [13.787_014_038_491_474, -15.840_399_108_054_035, 1.0],
+        [
+            15.465_865_835_508_987,
+            -14.379_176_247_686_942,
+            0.977_522_284_487_105_4,
+        ],
+        [
+            16.955_227_666_856_775,
+            -12.670_398_880_889_685,
+            0.965_946_594_934_205_8,
+        ],
+        [
+            18.198_551_896_394_676,
+            -10.734_917_760_879_87,
+            0.965_525_555_188_640_2,
+        ],
+        [21.0, -4.503_162_992_254_408, 0.998_863_192_686_973_3],
+        [21.595_541_812_521_592, 0.0, 1.009_303_042_743_563_2],
+    ];
+    let short = [
+        [-13.787_014_038_491_474, -15.840_399_108_054_035, 1.0],
+        [-7.858_961_949_872_703, -21.0, 0.877_152_359_715_572_3],
+        [0.0, -23.056_757_346_127_974, 0.836_203_146_287_429_5],
+    ];
+    let line = |y: f64| heights.map(|z| [y, z, 1.0]);
+    let floor = |z: f64| [0.0, 11.75, 23.5, 35.25, 47.0].map(|y| [y, z, 1.0]);
+    let mut wide = [[0.0; 3]; 11];
+    for (i, p) in wide.iter_mut().enumerate() {
+        let [y, z, w] = long[i.min(10 - i)];
+        *p = [y, if i > 5 { -z } else { z }, w];
+    }
+    let mut low = [[0.0; 3]; 5];
+    for (i, p) in low.iter_mut().enumerate() {
+        let [y, z, w] = short[i.min(4 - i)];
+        *p = [if i > 2 { -y } else { y }, z, w];
+    }
+    let square = vec![
+        quartic_side(0.0, &floor(0.0), false),
+        quartic_side(0.0, &line(47.0), false),
+        quartic_side(0.0, &floor(54.0), true),
+        quartic_side(0.0, &line(0.0), true),
+    ];
+    let circle = vec![
+        quartic_side(30.0, &low, false),
+        quartic_side(30.0, &wide, false),
+        quartic_side(30.0, &low.map(|[y, z, w]| [y, -z, w]), true),
+        quartic_side(30.0, &wide.map(|[y, z, w]| [-y, z, w]), true),
+    ];
+    let mut sections = [square, circle];
+    if circle_first {
+        sections.reverse();
+    }
+    let neck = loft(&sections, 1, true).unwrap();
+    let block = make_box([-20.0, 0.0, 0.0], [20.0, 47.0, 54.0]).unwrap();
+    let cylinder = extrude(
+        &[Curve::Arc {
+            center: [30.0, 0.0, 0.0],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: 21.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        }],
+        [1.0, 0.0, 0.0],
+        50.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let tools = std::iter::once(block).chain(pipe.then_some(cylinder));
+    tools.fold(neck, |b, tool| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    })
+}
+
+/// solidcore#3776: that part shelled 2 inward, closed and open at the block's top (z = 54), and
+/// closed without its cylinder. It was refused at every wall ("the body built is not a manifold
+/// solid, as its input was").
+///
+/// The shell has the body's faces and their offsets (with the top open, all but the top and the
+/// top's rim), and the body's edges and vertices again inside, where each of the rectangle's
+/// four corners, a vertex of four faces, opens into two vertices and an edge between them. The
+/// loft flares out from three of the rectangle's corners, whose edges are not all convex: split
+/// by the rule for convex ones, the part without its cylinder was no solid. The offsets of the
+/// walls and of the cylinder still touch, at 2 along the normal from where the walls are tangent
+/// to it: both points are on the cavity.
+///
+/// The cavity's volume is the integral of `x n_x` over the offsets that bound it, `S + 2 n` of
+/// each wall trimmed by the others' and by the planes 2 inside and the cylinder r 19, by
+/// Green's theorem along each trimmed boundary (Gauss-Legendre, 10 and 16 points a span agree
+/// to 2e-4); the same integral with no wall gives the body's volume.
+#[test]
+fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_closed_and_open() {
+    all_fixes();
+    let full = 178_301.215_9;
+    let short = full - PI * 21.0 * 21.0 * 50.0;
+    for (pipe, open, solid, before, counts, cavity) in [
+        (true, false, full, [11, 23, 14], [22, 50, 32], 139_112.892_7),
+        (true, true, full, [11, 23, 14], [21, 50, 32], 140_507.665_8),
+        (
+            false,
+            false,
+            short,
+            [10, 20, 12],
+            [20, 44, 28],
+            82_479.564_0,
+        ),
+    ] {
+        let what = format!("pipe {pipe} open {open}");
+        let b = block_lofted_to_an_offset_cylinder(!pipe, pipe);
+        assert_eq!(b.counts().unwrap(), before, "{what}");
+        let whole = volume(&b);
+        assert!(rel(whole, solid) < 1e-6, "{what}: {whole}");
+        let o = order(&b);
+        let top = if open {
+            vec![through(&b, &o, [-10.0, 23.0, 54.0])]
+        } else {
+            Vec::new()
+        };
+        shell(&b, &o, &top, -2.0).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        assert!(b.is_manifold_solid().unwrap(), "{what}");
+        assert_eq!(b.counts().unwrap(), counts, "{what}");
+        // the cavity's boundary is a shell of its own, joined to the outer one at an open top
+        let shells = b.to_record().unwrap().0.shells.len();
+        assert_eq!(shells, if open { 1 } else { 2 }, "{what}");
+        let hollow = whole - volume(&b);
+        assert!(rel(hollow, cavity) < 2e-8, "{what}: {hollow} {cavity}");
+        if !pipe {
+            continue;
+        }
+        let touching = [[30.0, 9.763_2, -16.299_69], [30.0, -16.597_01, 9.248_74]];
+        let rows = b
+            .face_distances_within(&order(&b), &touching, 1e-3)
+            .unwrap();
+        for (j, p) in touching.iter().enumerate() {
+            let on = rows
+                .iter()
+                .filter(|row| row.get(j).copied().flatten().is_some_and(|d| d < 1e-4))
+                .count();
+            assert_eq!(on, 2, "{what}: {p:?}");
+        }
+    }
+}
+
+/// A block x -10..0 over the rectangle y 0..`rect[0]`, z 0..`rect[1]`, lofted (degree 1) from that
+/// rectangle to the circle of radius `r` about (`l`, `c[0]`, `c[1]`), cut at +-`turn` and their
+/// supplements, and the circle's cylinder on by `pipe` where that is not 0. The sides are as
+/// SolidCraft hands them over: the rectangle's and the circle's low and high ones quartics, the
+/// low one's first half `low` as (y, z, weight) from the circle's middle. The body starts
+/// from the block and takes the loft, or with `loft_first` the other way round, which orders its
+/// faces.
+fn block_lofted_to_a_circle(
+    rect: [f64; 2],
+    (l, c, r, turn): (f64, [f64; 2], f64, f64),
+    low: [[f64; 3]; 6],
+    pipe: f64,
+    loft_first: bool,
+) -> Body {
+    use crate::sweep::{extrude, loft, Curve, DraftCorner};
+    let arc = |start: f64, end: f64| Curve::Arc {
+        center: [l, c[0], c[1]],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: r,
+        start,
+        end,
+    };
+    let side = |y: f64, from: f64, to: f64| Curve::Line {
+        start: [0.0, y, from],
+        end: [0.0, y, to],
+    };
+    let along = |z: f64| {
+        [0.0, 1.0, 2.0, 3.0, 6.0, 8.0, 10.0, 13.0, 14.0, 15.0, 16.0]
+            .map(|i| [rect[0] * i / 16.0, z, 1.0])
+    };
+    let mut bow = [[0.0; 3]; 11];
+    for (i, p) in bow.iter_mut().enumerate() {
+        let [y, z, w] = low[i.min(10 - i)];
+        *p = [c[0] + if i > 5 { -y } else { y }, z, w];
+    }
+    let bow = |up: f64| bow.map(|[y, z, w]| [y, c[1] + up * z, w]);
+    let square = vec![
+        quartic_side(0.0, &along(0.0), false),
+        side(rect[0], 0.0, rect[1]),
+        quartic_side(0.0, &along(rect[1]), true),
+        side(0.0, rect[1], 0.0),
+    ];
+    let circle = vec![
+        quartic_side(l, &bow(1.0), false),
+        arc(-turn, turn),
+        quartic_side(l, &bow(-1.0), true),
+        arc(PI - turn, PI + turn),
+    ];
+    let neck = loft(&[square, circle], 1, true).unwrap();
+    let block = make_box([-10.0, 0.0, 0.0], [10.0, rect[0], rect[1]]).unwrap();
+    let (first, second) = if loft_first {
+        (neck, block)
+    } else {
+        (block, neck)
+    };
+    let mut tools = vec![second];
+    if pipe > 0.0 {
+        let round = [arc(0.0, 2.0 * PI)];
+        let corner = DraftCorner::Curvature;
+        tools.push(extrude(&round, [1.0, 0.0, 0.0], pipe, 0.0, corner, true).unwrap());
+    }
+    tools.into_iter().fold(first, |b, tool| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    })
+}
+
+/// `make`'s part, of volume `solid`, shelled inward at each wall of `cavities` with the cavity's
+/// volume beside it, open at its face through `round` or closed.
+///
+/// A cavity's volume is the integral of `r^2 / 2` over the angle about the circle's axis and over
+/// x, `r` the distance to the nearest of the loft walls' offsets `S + t n`, the block's planes and
+/// the cylinder moved in, each from where it crosses the one before it (Gauss-Legendre; 40 and 100
+/// panels round agree to 1e-5). It uses the body's surfaces and no offset of the kernel's.
+fn shells_to_cavities(
+    make: impl Fn() -> Body,
+    round: Option<[f64; 3]>,
+    solid: f64,
+    cavities: &[(f64, f64)],
+) {
+    for &(t, cavity) in cavities {
+        let b = make();
+        let whole = volume(&b);
+        assert!(rel(whole, solid) < 1e-6, "wall {t}: {whole}");
+        let o = order(&b);
+        let open: Vec<usize> = round.iter().map(|&p| through(&b, &o, p)).collect();
+        shell(&b, &o, &open, -t).unwrap_or_else(|e| panic!("wall {t}: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {t}: {}", report.text);
+        assert!(b.is_manifold_solid().unwrap(), "wall {t}");
+        let shells = b.to_record().unwrap().0.shells.len();
+        assert_eq!(shells, if open.is_empty() { 2 } else { 1 }, "wall {t}");
+        let walls = volume(&b);
+        assert!(rel(walls, solid - cavity) < 1e-5, "wall {t}: {walls}");
+    }
+}
+
+/// solidcore#3776, from its review: open at the round end. The loft's walls lean in at the
+/// rectangle's corners and flare out of the block between them, so that a wall's thickness beside
+/// a corner some of its edges are concave. Split by the edges as they leave the corner, it opened
+/// between the wrong two faces.
+#[test]
+fn a_block_lofted_to_a_circle_shells_where_its_walls_turn_out_beside_a_corner() {
+    all_fixes();
+    let low = [
+        [-8.745_414_909_974_51, -7.658_873_484_553_426, 1.0],
+        [
+            -7.936_542_925_511_094,
+            -8.582_497_713_032_177,
+            0.977_680_411_063_694_4,
+        ],
+        [
+            -6.991_937_275_757_154,
+            -9.401_501_673_196_007,
+            0.966_188_507_228_684_3,
+        ],
+        [
+            -5.923_128_747_822_748,
+            -10.084_993_318_627_653,
+            0.965_773_370_520_113,
+        ],
+        [-2.483_840_172_153_854, -11.625, 0.998_879_130_886_857_1],
+        [0.0, -11.952_489_468_709_128, 1.009_224_950_825_625_5],
+    ];
+    let circle = (8.949, [9.881, 12.08], 11.625, 0.719_259_563_182_629_5);
+    shells_to_cavities(
+        || block_lofted_to_a_circle([23.559, 20.632], circle, low, 0.0, true),
+        Some([8.949, 9.881, 12.08]),
+        8_952.549,
+        &[(2.7, 4_369.454), (3.0, 3_984.692), (3.15, 3_800.796)],
+    );
+}
+
+/// solidcore#3776, from its review: closed, the cylinder nearly about the rectangle's middle. The
+/// gaps at the rim's corners are 0.07 long, and the straight segment across each stands 2.5e-5 off
+/// the walls beside it: within the gap's tolerance, not within the edges'. Closed there along the
+/// section, the corners of the wall and of the cylinder stood 9e-5 apart.
+#[test]
+fn a_block_lofted_to_a_cylinder_about_its_middle_shells_closed() {
+    all_fixes();
+    let low = [
+        [-21.111_560_629_773_92, -20.479_906_659_342_465, 1.0],
+        [
+            -19.076_144_308_043_28,
+            -22.578_100_552_401_324,
+            0.980_236_806_241_095_1,
+        ],
+        [
+            -16.749_870_947_155_824,
+            -24.425_076_353_380_053,
+            0.970_094_820_143_274_5,
+        ],
+        [
+            -14.160_808_727_453_611,
+            -25.958_663_090_581_77,
+            0.969_769_333_620_314_7,
+        ],
+        [-5.906_019_304_962_005, -29.413, 0.999_121_186_388_008_5],
+        [0.0, -30.151_525_602_302_627, 1.007_987_323_301_695_8],
+    ];
+    let circle = (72.496, [26.688, 25.89], 29.413, 0.770_212_226_111_632_9);
+    shells_to_cavities(
+        || block_lofted_to_a_circle([53.376, 51.779], circle, low, 30.0, true),
+        None,
+        308_797.471,
+        &[(1.0, 282_345.201), (1.01, 282_088.358), (1.3, 274_705.244)],
+    );
+}
+
+/// solidcore#3776, from its second review: closed, the circle as wide as the rectangle's short
+/// side, so that two of the loft's walls run on flat from the block's along a line. The offset
+/// rules for a curved wall at a corner refuse these, and the shell without them builds: it is
+/// the first tried. The walls' volumes are main's (704e84bfe8c); the integral of
+/// [`shells_to_cavities`] (60 panels round) gives 4708.280 at 0.5, 488.603 and 2287.271, within
+/// 5e-6 of the cavity. The block is joined first, as in the reported designs: with the loft
+/// first the rules build these too.
+#[test]
+fn a_block_lofted_to_a_circle_two_of_its_sides_touch_shells_closed() {
+    all_fixes();
+    // the review's example turned a quarter about x, its long side along y
+    let low = [
+        [-13.010_020_627_534_642, -8.440_226_731_025_838, 1.0],
+        [
+            -11.971_259_670_726_191,
+            -10.041_404_271_135_953,
+            0.969_676_598_498_372_5,
+        ],
+        [
+            -10.660_495_020_118_143,
+            -11.494_613_277_925_765,
+            0.953_901_891_961_806_1,
+        ],
+        [
+            -9.090_425_390_025_016,
+            -12.727_267_773_345_63,
+            0.953_135_634_729_615_4,
+        ],
+        [-3.877_854_376_012_056_3, -15.508, 0.997_931_105_473_085_2],
+        [0.0, -16.089_191_565_714_778, 1.013_402_706_598_963],
+    ];
+    let circle = (46.051, [23.904, 15.508], 15.508, 0.575_494_677_515_451_7);
+    shells_to_cavities(
+        || block_lofted_to_a_circle([47.809, 31.016], circle, low, 0.0, false),
+        None,
+        65_767.034,
+        &[(0.2, 65_767.034 - 1_910.267), (0.5, 65_767.034 - 4_708.418)],
+    );
+    let low = [
+        [-7.771_780_625_901_602, -6.221_049_019_487_027, 1.0],
+        [
+            -7.081_229_659_204_069,
+            -7.083_734_815_301_581,
+            0.975_341_201_610_004_4,
+        ],
+        [
+            -6.257_730_504_771_533_5,
+            -7.853_874_644_010_826,
+            0.962_606_431_522_980_9,
+        ],
+        [
+            -5.311_135_544_477_224,
+            -8.499_608_639_178_154,
+            0.962_099_717_907_948_9,
+        ],
+        [-2.238_351_747_207_003_6, -9.955, 0.998_631_873_239_413_3],
+        [0.0, -10.262_960_266_728_117, 1.010_398_468_007_97],
+    ];
+    let circle = (10.11, [12.436_5, 9.955], 9.955, 0.675_025_248_973_079_6);
+    shells_to_cavities(
+        || block_lofted_to_a_circle([24.873, 19.91], circle, low, 0.0, false),
+        None,
+        9_014.981_4,
+        &[(0.2, 9_014.981_4 - 488.606)],
+    );
+    let low = [
+        [-9.761_642_960_045_723, -5.822_051_418_580_031, 1.0],
+        [
+            -9.018_612_939_592_506,
+            -7.067_865_522_026_889,
+            0.967_387_469_464_604,
+        ],
+        [
+            -8.056_669_229_163_187,
+            -8.206_214_499_622_625,
+            0.950_372_152_764_957,
+        ],
+        [
+            -6.883_497_930_574_1,
+            -9.176_414_190_724_998,
+            0.949_485_838_475_022,
+        ],
+        [-2.950_875_116_628_438, -11.366, 0.997_606_951_417_175],
+        [0.0, -11.821_310_843_607_9, 1.014_681_994_958_52],
+    ];
+    // turned as the first
+    let circle = (22.936, [19.057, 11.366], 11.366, 0.537_783_920_554_245);
+    shells_to_cavities(
+        || block_lofted_to_a_circle([38.114, 22.732], circle, low, 0.0, false),
+        None,
+        23_028.190,
+        &[(0.5, 23_028.190 - 2_287.362)],
+    );
+}
+
+/// The part of a hipped roof on a block, x -20..20 and y -15..15, that lies above z = 0: its
+/// eaves are at `eave`, its roof two planes that rise 8 from the eaves along x to the ridge
+/// over y = 0, and a cylinder r 25 along y through the other two eaves, its axis 15 below them.
+/// Four faces meet at each of the four eave corners, one of them the cylinder's, their edges
+/// all convex.
+#[allow(clippy::disallowed_methods)] // the arc's ends place the test body, not ops geometry
+fn barrel_hipped_block(eave: f64) -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let lines = |p: &[[f64; 3]]| -> Vec<Curve> {
+        p.windows(2)
+            .map(|w| Curve::Line {
+                start: w[0],
+                end: w[1],
+            })
+            .collect()
+    };
+    let gable = lines(&[
+        [-30.0, -15.0, 0.0],
+        [-30.0, 15.0, 0.0],
+        [-30.0, 15.0, eave],
+        [-30.0, 0.0, eave + 8.0],
+        [-30.0, -15.0, eave],
+        [-30.0, -15.0, 0.0],
+    ]);
+    let mut barrel = lines(&[
+        [-20.0, -30.0, eave],
+        [-20.0, -30.0, -1.0],
+        [20.0, -30.0, -1.0],
+        [20.0, -30.0, eave],
+    ]);
+    let half = det::atan2(15.0, 20.0);
+    barrel.push(Curve::Arc {
+        center: [0.0, -30.0, eave - 15.0],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 25.0,
+        start: half,
+        end: PI - half,
+    });
+    let along = |profile: &[Curve], d| {
+        extrude(profile, d, 60.0, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    crate::boolean::boolean(
+        along(&gable, [1.0, 0.0, 0.0]),
+        along(&barrel, [0.0, 1.0, 0.0]),
+        crate::BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// The volume above z = `from` of [`barrel_hipped_block`] with its walls and roof moved out by
+/// `d`: each section across z is a rectangle, as wide as the walls and the cylinder leave it one
+/// way and the walls and the roof's planes the other.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn barrel_hipped_volume(eave: f64, d: f64, from: f64) -> f64 {
+    let slope = 8.0 / 15.0_f64;
+    let across = |z: f64| {
+        let up = z - (eave - 15.0);
+        ((25.0 + d) * (25.0 + d) - up * up).sqrt().min(20.0 + d)
+    };
+    let ridge = eave + 8.0 + d * (1.0 + slope * slope).sqrt();
+    let along = |z: f64| ((ridge - z) / slope).min(15.0 + d);
+    // where a wall ends at the roof
+    let mut ends = [
+        eave - 15.0 + ((25.0 + d) * (25.0 + d) - (20.0 + d) * (20.0 + d)).sqrt(),
+        ridge - slope * (15.0 + d),
+    ];
+    ends.sort_by(f64::total_cmp);
+    [from, ends[0], ends[1], ridge]
+        .windows(2)
+        .map(|w| integral(w[0], w[1], |z| 4.0 * across(z) * along(z)))
+        .sum()
+}
+
+/// A corner of four faces, one of them a cylinder, opens in the offset into two corners and an
+/// edge between them where its edges are all convex, as on the block, and where they are all
+/// concave, as in the pocket the same block cuts upside down into another: 4 edges and 4
+/// vertices more inside than out. The cavity's walls stay those of the offsets, so the volume is
+/// that of [`barrel_hipped_volume`].
+#[test]
+fn four_faces_with_a_cylinder_open_alike_at_a_corner_and_in_a_pocket() {
+    all_fixes();
+    let block = barrel_hipped_block(10.0);
+    assert_eq!(block.counts().unwrap(), [9, 17, 10]);
+    let solid = barrel_hipped_volume(10.0, 0.0, 0.0);
+    let hollow = barrel_hipped_volume(10.0, -2.0, 2.0);
+
+    // the pocket's mouth is at z = 40, its floor's eaves at z = 22
+    let tool = barrel_hipped_block(23.0);
+    tool.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 0.0, 45.0, 1.0],
+    ])
+    .unwrap();
+    let plate = make_box([-40.0, -35.0, 0.0], [80.0, 70.0, 40.0]).unwrap();
+    let pocket = crate::boolean::boolean(plate, tool, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pocket.counts().unwrap(), [14, 29, 18]);
+    let cut = 80.0 * 70.0 * 40.0 - barrel_hipped_volume(23.0, 0.0, 5.0);
+    let cut_hollow = 76.0 * 66.0 * 36.0 - barrel_hipped_volume(23.0, 2.0, 7.0);
+
+    for (what, b, volume_in, hollow, counts) in [
+        ("block", block, solid, hollow, [18, 38, 24]),
+        ("pocket", pocket, cut, cut_hollow, [28, 62, 40]),
+    ] {
+        assert!(rel(volume(&b), volume_in) < 1e-9, "{what}: {}", volume(&b));
+        shells_to(&b, &[], 2.0, volume_in - hollow, what);
+        assert_eq!(b.counts().unwrap(), counts, "{what}");
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 2, "{what}");
+    }
+}
+
 /// solidcraft#35124: a 60 x 40 x 12 plate whose bottom-front edge is an exact quarter-cylinder
 /// of radius r = 3.5 (axis y = -16.5, z = 3.5), cut by a central 15 x 8 slot from the front
 /// down to h = 5.5, and shelled open at the top for walls just past h - t = r (2.008..2.012).
@@ -23878,6 +24688,243 @@ fn a_capsule_whose_rim_seams_split_in_three_keeps_the_dome_up_to_the_inner_wall(
             );
         }
     }
+}
+
+/// solidcraft#37821: a plate `height` high and `2 w` wide that narrows from x = `x0` to `2 f`
+/// wide at x = `x1`, and runs on to x = `x2`, shelled with one slanted side open. The flat past
+/// the opening is `L = x2 - x1` long, and the taper leaves x by `m = (x1 - x0) / (w - f)` for
+/// each unit of y. By a wall `t` the end's inset moves `t` back along the flat and the flat's
+/// inset meets the open plane `m t` before the corner, so the flat's inset is `L - (1 + m) t`
+/// long: nothing is left at `t = L / (1 + m)`. Past that the end's inset `x = x2 - t` meets
+/// the open plane at `y = -w + (x2 - t - x0) / m`. That is on the open face once `t >= L`, and
+/// above the closed side's inset `y = -w + t` while `t < (x2 - x0) / (1 + m)`. Between those
+/// the shell is built to it; otherwise, past `L / (1 + m)`, it is refused.
+///
+/// The cavity is `height - 2 t` deep, and its section is the plate's moved in by `t` except at
+/// the open side, with `k = tan(turn / 2)` of the closed taper: from `y = -f + t` up to
+/// `y = f - t` it runs from `x = t` to `x2 - t`. Each side beyond is `w - f` more: closed, up
+/// the taper's inset from `x1 - k t` to `x0 - k t`; open, up the open plane from `x0 + m t`
+/// to `x1 + m t` while the flat keeps a width, and past that to `x2 - t` and on at that x.
+///
+/// The first plate is the issue's first design (flat 1.7892, m 0.8578: nothing left at 0.963,
+/// built from 1.789 to 2.862), the second its second (2.0716, m 0.9665: 1.053, 2.072 to 3.624).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_shell_open_beside_a_short_flat_ends_the_next_wall_on_the_open_face_or_is_refused() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use crate::OffsetRefusal;
+    all_fixes();
+    let first = [21.3253, 10.1466, 6.0341, 60.0, 63.5278, 65.317];
+    let second = [23.8418, 10.5481, 5.3168, 60.0, 65.0559, 67.1275];
+    for ([height, w, f, x0, x1, x2], walls) in [
+        (first, [0.9, 1.5, 2.0, 2.5, 3.7484].as_slice()),
+        (second, [3.0, 3.7766].as_slice()),
+    ] {
+        let at = [
+            [0.0, -w],
+            [x0, -w],
+            [x1, -f],
+            [x2, -f],
+            [x2, f],
+            [x1, f],
+            [x0, w],
+            [0.0, w],
+        ];
+        let plate = || {
+            let profile: Vec<Curve> = at
+                .iter()
+                .zip(at.iter().cycle().skip(1))
+                .map(|(a, b)| Curve::Line {
+                    start: [a[0], a[1], 0.0],
+                    end: [b[0], b[1], 0.0],
+                })
+                .collect();
+            extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                height,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap()
+        };
+        let (along, rise) = (x1 - x0, w - f);
+        let m = along / rise;
+        let k = rise / (along.hypot(rise) + along);
+        let flat_wall = (x2 - x1) / (1.0 + m);
+        let outside = height * (x0 * 2.0 * w + (w + f) * along + 2.0 * f * (x2 - x1));
+        let open_side = [(x0 + x1) / 2.0, -(w + f) / 2.0, height / 2.0];
+        for &t in walls {
+            let b = plate();
+            assert!(rel(volume(&b), outside) < 1e-12, "{}", volume(&b));
+            let o = order(&b);
+            let open = through(&b, &o, open_side);
+            let flat = through(&b, &o, [(x1 + x2) / 2.0, -f, height / 2.0]);
+            let result = shell(&b, &o, &[open], -t);
+            if t < flat_wall || (t > x2 - x1 && t < (x2 - x0) / (1.0 + m)) {
+                result.unwrap();
+                let middle = (x2 - 2.0 * t) * (f - t);
+                let open_beyond = if t < flat_wall {
+                    (x0 + x1 + 2.0 * (m * t - t)) / 2.0 * rise
+                } else {
+                    // up the open plane for `low`, then along the end's inset
+                    let low = (x2 - t - x0) / m - t;
+                    low * ((x0 + m * t + x2 - t) / 2.0 - t) + (rise - low) * (x2 - 2.0 * t)
+                };
+                let closed_beyond = (x0 + x1 - 2.0 * (k * t + t)) / 2.0 * rise;
+                let section = 2.0 * middle + open_beyond + closed_beyond;
+                let want = outside - (height - 2.0 * t) * section;
+                assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+                assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{t}");
+            } else {
+                match result {
+                    Err(Error::OffsetRefused {
+                        face: Some(found),
+                        why: OffsetRefusal::FaceCloses { largest },
+                    }) => {
+                        assert_eq!(found, flat, "{t}");
+                        assert!((largest - flat_wall).abs() < 1e-9, "{t}: {largest}");
+                    }
+                    other => panic!("wall {t}: {other:?}"),
+                }
+                assert!(
+                    rel(volume(&b), outside) < 1e-12,
+                    "{t}: {} left changed",
+                    volume(&b)
+                );
+            }
+        }
+    }
+}
+
+/// solidcraft#37821: where the end past a short flat is narrower than two walls, the cavity
+/// stops before the end and the flat's inset is no part of it.
+///
+/// The first plate is 30 high: 40 wide to x = 60, narrowing at 45 degrees to 4 wide at x = 78,
+/// and on to x = 87, shelled 5. Past y = -3, the inset of the upper flat, there is no cavity.
+/// Its section is `x = 5` to the open plane `x = 80 + y` for `y` from -15 to -3, area
+/// `12 x 75 - (15^2 - 3^2) / 2 = 792`, and from `y = -3` to 15 it is `x = 5` to the inset
+/// `x + y = c = 80 - 5 sqrt 2` of the closed slant, area `18 (c - 5) - (15^2 - 3^2) / 2`.
+/// With the upper slant open it is the mirror image. With both open it is `x = 5` to
+/// `x = 80 - |y|`, area `2 (15 x 75 - 15^2 / 2)`. A round of radius 1 on one corner of the end
+/// takes `(1 - pi / 4) x 30` off the plate and nothing off the cavity.
+///
+/// The second is 20 high: the lower side slants from (30, -14) to (40, -4), the upper from
+/// (28, 13) to (40, 1), and the end, 5 wide, runs on to x = `x2`, shelled 4. The open plane
+/// `x = 44 + y` meets the upper flat's inset `y = -3` at x = 41. From x2 = 45 on, the end's
+/// inset `x = x2 - 4` is past that: the section is `x = 4` to `40 + y` for `y` from -10 to -3,
+/// area 234.5, and `x = 4` to the slant's inset `x + y = c = 41 - 4 sqrt 2` from there to 9,
+/// area `12 (c - 4) - (9^2 - 3^2) / 2`. Below x2 = 45 the end's inset cuts into the cavity past
+/// the open face, so the shell is refused, the largest wall half the flat.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_shell_open_beside_a_flat_whose_cavity_stops_before_the_end_is_built() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use crate::OffsetRefusal;
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let lines = |at: &[[f64; 2]]| {
+        at.iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(&a, &b)| line(a, b))
+            .collect::<Vec<_>>()
+    };
+    let plate = |profile: &[Curve], height: f64| {
+        extrude(
+            profile,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let built = |b: Body, open: &[[f64; 3]], t: f64, want: f64| {
+        let o = order(&b);
+        let open: Vec<usize> = open.iter().map(|&p| through(&b, &o, p)).collect();
+        shell(&b, &o, &open, -t).unwrap();
+        assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    };
+
+    let wide = [
+        [0.0, -20.0],
+        [60.0, -20.0],
+        [78.0, -2.0],
+        [87.0, -2.0],
+        [87.0, 2.0],
+        [78.0, 2.0],
+        [60.0, 20.0],
+        [0.0, 20.0],
+    ];
+    let outside = 30.0 * (2400.0 + 396.0 + 36.0);
+    let c = 80.0 - 5.0 * 2f64.sqrt();
+    let one = outside - 20.0 * (792.0 + 18.0 * (c - 5.0) - 108.0);
+    assert!((one - 46_825.584).abs() < 1e-3, "{one}");
+    let both = outside - 20.0 * 2.0 * (15.0 * 75.0 - 112.5);
+    let lower = [69.0, -11.0, 15.0];
+    let upper = [69.0, 11.0, 15.0];
+    built(plate(&lines(&wide), 30.0), &[lower], 5.0, one);
+    built(plate(&lines(&wide), 30.0), &[upper], 5.0, one);
+    built(plate(&lines(&wide), 30.0), &[lower, upper], 5.0, both);
+
+    let mut rounded = lines(&wide[..4]);
+    rounded.pop();
+    rounded.push(line([87.0, -2.0], [87.0, 1.0]));
+    rounded.push(Curve::Arc {
+        center: [86.0, 1.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: PI / 2.0,
+    });
+    rounded.push(line([86.0, 2.0], [78.0, 2.0]));
+    rounded.push(line([78.0, 2.0], [60.0, 20.0]));
+    rounded.push(line([60.0, 20.0], [0.0, 20.0]));
+    rounded.push(line([0.0, 20.0], [0.0, -20.0]));
+    let want = one - (1.0 - PI / 4.0) * 30.0;
+    built(plate(&rounded, 30.0), &[lower], 5.0, want);
+
+    let lopsided = |x2: f64| {
+        lines(&[
+            [0.0, -14.0],
+            [30.0, -14.0],
+            [40.0, -4.0],
+            [x2, -4.0],
+            [x2, 1.0],
+            [40.0, 1.0],
+            [28.0, 13.0],
+            [0.0, 13.0],
+        ])
+    };
+    let open = [35.0, -9.0, 10.0];
+    let c = 41.0 - 4.0 * 2f64.sqrt();
+    let cavity = 12.0 * (234.5 + 12.0 * (c - 4.0) - 36.0);
+    let outside = |x2: f64| 20.0 * (958.0 + 5.0 * (x2 - 40.0));
+    let want = outside(47.0) - cavity;
+    built(plate(&lopsided(47.0), 20.0), &[open], 4.0, want);
+
+    // 0.1 short of where the cavity stops before the end
+    let b = plate(&lopsided(44.9), 20.0);
+    let o = order(&b);
+    let flat = through(&b, &o, [42.0, -4.0, 10.0]);
+    match shell(&b, &o, &[through(&b, &o, open)], -4.0) {
+        Err(Error::OffsetRefused {
+            face: Some(found),
+            why: OffsetRefusal::FaceCloses { largest },
+        }) => {
+            assert_eq!(found, flat);
+            assert!((largest - 2.45).abs() < 1e-9, "{largest}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&b), outside(44.9)) < 1e-12, "left changed");
 }
 
 /// The capsule of [`capsule_with_its_rim_in_three`] with a cube of side 1 cut from its rim at

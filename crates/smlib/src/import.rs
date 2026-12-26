@@ -751,6 +751,7 @@ fn curve(a: &mut Arrays, c: &b::Curve) -> R<()> {
             a.r3(flat::EDGE_CIRCLE_CENTER, frame.origin);
             a.r3(flat::EDGE_CIRCLE_AXIS, z_axis(frame));
             a.r3(flat::EDGE_CIRCLE_REF_DIRECTION, frame.x_axis);
+            a.r3(flat::EDGE_CIRCLE_Y_AXIS, frame.y_axis);
             a.r(flat::EDGE_CIRCLE_RADIUS).push(*radius);
         }
         b::Curve::Ellipse { frame, radii } => {
@@ -758,6 +759,7 @@ fn curve(a: &mut Arrays, c: &b::Curve) -> R<()> {
             a.r3(flat::EDGE_ELLIPSE_CENTER, frame.origin);
             a.r3(flat::EDGE_ELLIPSE_AXIS, z_axis(frame));
             a.r3(flat::EDGE_ELLIPSE_REF_DIRECTION, frame.x_axis);
+            a.r3(flat::EDGE_ELLIPSE_Y_AXIS, frame.y_axis);
             a.r(flat::EDGE_ELLIPSE_X_RADIUS).push(radii[0]);
             a.r(flat::EDGE_ELLIPSE_Y_RADIUS).push(radii[1]);
         }

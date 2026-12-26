@@ -90,6 +90,46 @@ impl LeanWall {
         }
     }
 
+    /// Contact of a straight, non-penetrating segment, as fractions of its length.
+    /// A straight line can lie on a cylinder only parallel to its axis. Otherwise
+    /// it touches at the foot in cross section, which need not be a mesh node.
+    pub fn touch_interval(&self, from: Vec3, to: Vec3, tol: f64) -> Option<(f64, f64)> {
+        let gap = self.segment_clearance(from, to);
+        if !gap.is_finite() || !tol.is_finite() || gap.abs() > tol {
+            return None;
+        }
+        let t = match *self {
+            Self::Plane { .. } => {
+                let a = self.clearance(from);
+                let b = self.clearance(to);
+                if a.max(b) <= tol {
+                    return Some((0.0, 1.0));
+                }
+                if a < b { 0.0 } else { 1.0 }
+            }
+            Self::Cylinder { origin, axis, .. } => {
+                let a = radial_offset(origin, axis, from);
+                let b = radial_offset(origin, axis, to);
+                let step = b - a;
+                let length = step.len();
+                if length <= tol && self.clearance(from).max(self.clearance(to)) <= tol {
+                    return Some((0.0, 1.0));
+                }
+                // A foot at an eye can round into the open segment. Compare
+                // the station in mm, not its fraction of a possibly long span.
+                let station = -a.dot(step);
+                if station <= tol * length {
+                    0.0
+                } else if b.dot(step) <= tol * length {
+                    1.0
+                } else {
+                    (station / step.len2()).clamp(0.0, 1.0)
+                }
+            }
+        };
+        t.is_finite().then_some((t, t))
+    }
+
     /// Signed turn in radians about the cylinder's axis, including complete revolutions.
     /// The polyline chooses the winding, not the clearance: even a chord through the wall
     /// has a turn, unless it crosses the axis. `None` there, for a plane or for no segments.
@@ -120,14 +160,20 @@ impl LeanWall {
     /// Shortest exterior path in mm between the ends with the polyline's winding.
     /// `None` for an end inside the cylinder or where [`Self::wrap_angle`] is undefined.
     pub fn wrap_length(&self, points: &[Vec3]) -> Option<f64> {
-        self.length_at_turn(*points.first()?, *points.last()?, self.wrap_angle(points)?)
+        self.path_at_turn(
+            *points.first()?,
+            *points.last()?,
+            self.wrap_angle(points)?,
+            0.0,
+        )
+        .map(|(length, _)| length)
     }
 
     /// In cross section, the tangents from a point at distance d reach through an angle
     /// atan2(sqrt(d² − r²), r) on either side. If the two angular intervals overlap the
     /// chord clears. Otherwise the shortest path takes both tangents and the intervening
     /// arc. A constant axial slope along that path attains the 3D length lower bound.
-    fn length_at_turn(&self, a: Vec3, b: Vec3, turn: f64) -> Option<f64> {
+    fn path_at_turn(&self, a: Vec3, b: Vec3, turn: f64, tol: f64) -> Option<(f64, f64)> {
         let LeanWall::Cylinder {
             origin,
             axis,
@@ -139,18 +185,25 @@ impl LeanWall {
         if !(radius.is_finite() && radius > 0.0 && turn.is_finite()) {
             return None;
         }
-        let tangent = |p| {
-            let d = radial_offset(origin, axis, p).len();
-            (d >= radius && d.is_finite()).then(|| ((d - radius) * (d + radius)).sqrt())
-        };
-        let (u, v) = (tangent(a)?, tangent(b)?);
+        let da = radial_offset(origin, axis, a).len();
+        let db = radial_offset(origin, axis, b).len();
+        // At a rounded touch an end can be just inside by rounding. The
+        // inscribed cylinder through that end still gives a lower bound.
+        if !(da - radius >= -tol && db - radius >= -tol && da > 0.0 && db > 0.0) {
+            return None;
+        }
+        let radius = radius.min(da).min(db);
+        let tangent = |d: f64| ((d - radius) * (d + radius)).sqrt();
+        let (u, v) = (tangent(da), tangent(db));
         let arc = turn.abs() - (u.det_atan2(radius) + v.det_atan2(radius));
-        let length = if arc <= 0.0 {
-            a.dist(b)
+        let (length, difference) = if arc <= 0.0 {
+            (a.dist(b), u - v)
         } else {
-            (u + v + radius * arc).det_hypot((b - a).dot(axis))
+            let s = u + v + radius * arc;
+            let length = s.det_hypot((b - a).dot(axis));
+            (length, (u - v) / s * length)
         };
-        length.is_finite().then_some(length)
+        (length.is_finite() && difference.is_finite()).then_some((length, difference))
     }
 
     /// The wall's unit normal at the point on its surface nearest `p`, naming the cable's own
@@ -244,6 +297,45 @@ impl GuideProfile {
         }
     }
 
+    /// A guide over an edge, from the pick a client makes: `point` on the edge the corner
+    /// rounds (the support face's own edge, sharp or virtual), `along` the way the cable
+    /// runs over it (the support behind, the far side ahead), `normal` the support face's
+    /// outward one, `corner_radius` the rounding, `cable_radius` the cable's own half. The
+    /// profile the solve leans on is the centreline's: the corner's arc grown by the
+    /// cable's radius, the support plane lifted by it, both about the material's own
+    /// corner centre.
+    pub fn over_edge(
+        point: Vec3,
+        along: Vec3,
+        normal: Vec3,
+        corner_radius: f64,
+        cable_radius: f64,
+    ) -> Option<Self> {
+        let along = along.normalized().filter(|v| v.is_finite())?;
+        let normal = normal.normalized().filter(|v| v.is_finite())?;
+        // Travel *across* the edge runs in the support face. The edge itself
+        // runs along the cross product of that direction and the normal.
+        if along.dot(normal).abs() > 1e-9 {
+            return None;
+        }
+        if !point.is_finite()
+            || !corner_radius.is_finite()
+            || corner_radius <= 0.0
+            || corner_radius > 1e6
+            || !cable_radius.is_finite()
+            || cable_radius < 0.0
+        {
+            return None;
+        }
+        let normal = shadow_dir(normal, along)?;
+        Some(GuideProfile {
+            join: point + normal * cable_radius - along * corner_radius,
+            centre: point - along * corner_radius - normal * corner_radius,
+            along,
+            radius: corner_radius + cable_radius,
+        })
+    }
+
     /// The profile's parameter at a point: the support's own distance before the join, the
     /// corner's own unwound arc, the far edge's own distance past the quarter.
     pub fn param(&self, p: Vec3) -> f64 {
@@ -284,28 +376,46 @@ impl GuideProfile {
         }
     }
 
+    /// The join defines a radius normal to the unit direction of travel.
+    /// Use the same check for the solve and its length bound: subtracting
+    /// world points to recover that radius can lose precision far from zero.
+    pub fn is_valid(&self) -> bool {
+        let r = self.join - self.centre;
+        self.radius > 0.0
+            && self.radius.is_finite()
+            && self.join.is_finite()
+            && self.centre.is_finite()
+            && self.along.is_finite()
+            && (self.along.len2() - 1.0).abs() <= 1e-9
+            && (r.len() - self.radius).abs() <= 1e-9 * self.radius
+            && r.dot(self.along).abs() <= 1e-9 * self.radius
+    }
+
     /// Shortest path in mm outside this prism, or `None` for an unusable profile or
     /// an end inside. Every exterior point sees a supporting tangent to the quarter
     /// circle. If those visible intervals are disjoint, the gap is on the quarter
     /// itself. Measure the angle from the join without reducing the difference modulo
     /// a turn: the other way around the circle would pass through the solid guide.
     pub fn shortest_length(&self, a: Vec3, b: Vec3) -> Option<f64> {
-        if !(self.radius > 0.0 && self.radius.is_finite()) {
-            return None;
-        }
-        let frame = cad_values::Plane {
-            origin: self.centre,
-            x: self.along,
-            y: (self.join - self.centre) / self.radius,
-        };
-        if !(crate::plate_layout::plane_is_orthonormal(&frame)
-            && self.clearance(a) >= 0.0
-            && self.clearance(b) >= 0.0)
+        self.shortest_path(a, b, 0.0).map(|(length, _)| length)
+    }
+
+    /// Minimum length and difference of the tangent legs (a's minus b's), in mm.
+    /// Allow the same endpoint rounding `tol` as the clearance check. The legs
+    /// take the same axial slope as the wrap. A clear chord has no wrap: use
+    /// the tangent difference in cross section only as a guess for where a bow
+    /// might rest, not as a contact.
+    pub fn shortest_path(&self, a: Vec3, b: Vec3, tol: f64) -> Option<(f64, f64)> {
+        if !(self.is_valid()
+            && tol.is_finite()
+            && tol >= 0.0
+            && self.clearance(a) >= -tol
+            && self.clearance(b) >= -tol)
         {
             return None;
         }
         let angle = |p| angle_on(self.radial(), self.along, self.centre, p);
-        self.corner().length_at_turn(a, b, angle(b) - angle(a))
+        self.corner().path_at_turn(a, b, angle(b) - angle(a), tol)
     }
 
     /// The quarter circle extends along the prism, so its wall is cylindrical.
@@ -323,49 +433,70 @@ impl GuideProfile {
     /// its centre. (Sampling misses a grazing cut's narrow window; the exact minimum does
     /// not.)
     pub fn segment_clears(&self, from: Vec3, to: Vec3, tol: f64) -> bool {
+        from.is_finite()
+            && to.is_finite()
+            && self.pieces(from, to, 0.0).all(|(wall, u, v)| {
+                let clear = wall.segment_clearance(from.lerp(to, u), from.lerp(to, v));
+                clear.is_finite() && clear >= tol
+            })
+    }
+
+    /// Contact of a straight, non-penetrating segment with the prism, as fractions
+    /// of its length. The straight runs stop at the joins, not at the end of the
+    /// segment. A tangent to the corner can touch between the segment ends.
+    pub fn touch_interval(&self, from: Vec3, to: Vec3, tol: f64) -> Option<(f64, f64)> {
+        let mut touch = None;
+        for (wall, u, v) in self.pieces(from, to, tol) {
+            if let Some((s, t)) = wall.touch_interval(from.lerp(to, u), from.lerp(to, v), tol) {
+                let a = u + s * (v - u);
+                let b = u + t * (v - u);
+                // A straight landing can only lie along one face or along
+                // the axis. Never join two near touches into a false stretch.
+                if a < b {
+                    return Some((a, b));
+                }
+                if touch.is_none_or(|old| {
+                    self.clearance(from.lerp(to, a)) < self.clearance(from.lerp(to, old))
+                }) {
+                    touch = Some(a);
+                }
+            }
+        }
+        touch.map(|t| (t, t))
+    }
+
+    /// Split at the two joins, in segment order. At most three pieces.
+    fn pieces(&self, from: Vec3, to: Vec3, tol: f64) -> impl Iterator<Item = (LeanWall, f64, f64)> {
         let d = to - from;
         // Where the segment crosses each branch boundary: the support's start (through the
         // centre, along the support) and the far edge's start (through the centre, along
         // the radial).
-        let cross = |base: Vec3, dir: Vec3| -> Option<f64> {
-            let den = d.dot(dir);
-            if den.abs() < 1e-12 {
-                return None;
+        let cross = |dir: Vec3| {
+            // For contact, do not split an axial run lying on the join into
+            // two shorter landings by rounding. Clearance still checks every cut.
+            let a = (self.centre - from).dot(dir);
+            let b = (self.centre - to).dot(dir);
+            if (a > tol && b < -tol) || (a < -tol && b > tol) {
+                a / (a - b)
+            } else {
+                0.0
             }
-            let u = (base - from).dot(dir) / den;
-            (0.0..=1.0).contains(&u).then_some(u)
         };
-        let support_side = cross(self.centre, self.along);
-        let edge_side = cross(self.centre, self.radial());
-        // Every stretch of the segment inside one branch, its clearance minimum taken at the
-        // stretch's own ends (the linear pieces) or as the closest approach to the corner's
-        // centre (the arc).
-        let mut us = vec![0.0_f64, 1.0];
-        us.extend(support_side);
-        us.extend(edge_side);
-        us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        us.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-        for w in us.windows(2) {
-            let [u0, u1] = *w else { continue };
-            if u1 - u0 < 1e-12 {
-                continue;
-            }
-            let mid = (u0 + u1) / 2.0;
-            let wall = self.wall_at(from + d * mid);
-            let p0 = from + d * u0;
-            let p1 = from + d * u1;
-            let clear = wall.segment_clearance(p0, p1);
-            if !clear.is_finite() || clear < tol {
-                return false;
-            }
-        }
-        true
+        let mut cuts = [cross(self.along), cross(self.radial())];
+        cuts.sort_by(f64::total_cmp);
+        let [s, t] = cuts;
+        [(0.0, s), (s, t), (t, 1.0)]
+            .into_iter()
+            .filter(|&(u, v)| u < v)
+            .map(move |(u, v)| (self.wall_at(from + d * ((u + v) / 2.0)), u, v))
     }
 
     /// The unit radial at the join: from the corner's centre to the join, the line's
     /// support's own normal to the cable's side.
     fn radial(&self) -> Vec3 {
-        (self.join - self.centre).normalized().unwrap_or(self.along)
+        (radial_offset(self.centre, self.along, self.join) / self.radius)
+            .normalized()
+            .unwrap_or(self.along)
     }
 }
 
@@ -433,6 +564,48 @@ mod guide_tests {
     }
 
     #[test]
+    fn a_guide_over_an_edge_derives_its_own_profile() {
+        // The fixed-cut reference's own numbers: the edge at the origin, the support face's
+        // normal up, the cable's way +x, the corner R8, the cable OD 4 (its radius 2). The
+        // centreline's profile: the tangency 2 above the face and 8 back along it, the arc
+        // about the material's own corner centre, the radius grown by the cable's own.
+        let profile = GuideProfile::over_edge(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            8.0,
+            2.0,
+        )
+        .unwrap();
+        assert_eq!(profile.join, Vec3::new(-8.0, 2.0, 0.0));
+        assert_eq!(profile.centre, Vec3::new(-8.0, -8.0, 0.0));
+        assert_eq!(profile.along, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(profile.radius, 10.0);
+        // An `along` that leaves the face is no edge: refused.
+        assert!(
+            GuideProfile::over_edge(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                8.0,
+                2.0
+            )
+            .is_none()
+        );
+        // A corner of no radius is no corner: refused.
+        assert!(
+            GuideProfile::over_edge(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                0.0,
+                2.0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn the_shortest_path_uses_the_exposed_quarter_even_past_half_a_turn() {
         let guide = GuideProfile {
             join: Vec3::Y,
@@ -476,6 +649,91 @@ mod guide_tests {
         let expected = 47.5 + 2.5 * (std::f64::consts::FRAC_PI_2 - phi) + t;
         assert!((expected - 104.96510).abs() < 5e-6);
         assert!((guide.shortest_length(a, b).unwrap() - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_corner_bound_is_the_same_far_from_the_world_origin() {
+        // Ends 10 either side of the centre and 5 above it. On R10 each
+        // tangent is 5 long and the two contact radii are (+/-6, 8).
+        let expected = 10.0 + 20.0 * 6.0_f64.det_atan2(8.0);
+        for x in [0.0, 1_000_000.0] {
+            let guide =
+                GuideProfile::over_edge(v(x, 0.0), v(1.0, 1.0), v(-1.0, 1.0), 8.0, 2.0).unwrap();
+            let y = 5.0 - 8.0 * 2.0_f64.sqrt();
+            let d = guide
+                .shortest_length(v(x - 10.0, y), v(x + 10.0, y))
+                .unwrap();
+            assert!((d - expected).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn the_leg_difference_follows_the_wrap_not_the_picked_cross_section() {
+        // In section: 30 along the face, a quarter of R10, 20 down the edge.
+        // Climb one mm axially per mm in section, so *both* legs grow by sqrt(2).
+        let planar = 50.0 + 5.0 * std::f64::consts::PI;
+        let a = v(-38.0, 2.0);
+        let b = Vec3::new(2.0, -28.0, planar);
+        for z in [0.0, 200.0, -50.0] {
+            let g = GuideProfile::over_edge(Vec3::Z * z, Vec3::X, Vec3::Y, 8.0, 2.0).unwrap();
+            for (p, q, sign) in [(a, b, 1.0), (b, a, -1.0)] {
+                let (length, legs) = g.shortest_path(p, q, 0.0).unwrap();
+                assert!((length - planar * 2.0_f64.sqrt()).abs() < 1e-12);
+                assert!((legs - sign * 10.0 * 2.0_f64.sqrt()).abs() < 1e-12);
+            }
+            // The same endpoint test for a plane and for the quarter circle:
+            // allow rounding at the end, never an anchor inside the material.
+            for p in [a, g.join] {
+                let rounded = p - Vec3::Y * 1e-14;
+                assert!(g.shortest_path(rounded, b, 1e-9).is_some());
+                assert_eq!(g.shortest_path(p - Vec3::Y * 1e-5, b, 1e-9), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_straight_landing_ends_at_the_join_or_touches_between_stations() {
+        let g = GuideProfile::over_edge(Vec3::ZERO, Vec3::X, Vec3::Y, 8.0, 2.0).unwrap();
+        // Contact from the start to x=-8, and from y=-8 to the end.
+        let tol = 1e-9;
+        let a = v(-40.0, 2.0);
+        let b = v(20.0, 2.0);
+        assert_eq!(g.touch_interval(a, b, tol), Some((0.0, 32.0 / 60.0)));
+        assert_eq!(g.touch_interval(b, a, tol), Some((28.0 / 60.0, 1.0)));
+        assert_eq!(
+            g.touch_interval(v(2.0, 10.0), v(2.0, -30.0), tol),
+            Some((18.0 / 40.0, 1.0))
+        );
+        // (-2,0) - C = (6,8), perpendicular to the projected line (4,-3).
+        // The axial rise is 21 so the touch is at z=10.
+        let p = v(-42.0, 30.0);
+        let q = Vec3::new(42.0, -33.0, 21.0);
+        let (s, t) = g.touch_interval(p, q, tol).unwrap();
+        assert_eq!(s, t);
+        assert!((p.lerp(q, t) - Vec3::new(-2.0, 0.0, 10.0)).len() < 1e-12);
+        let d = Vec3::Y * 0.001;
+        assert_eq!(g.touch_interval(p + d, q + d, tol), None);
+        assert!(!g.segment_clears(p - d, q - d, -tol));
+        let axial = v(-2.0, 0.0);
+        assert_eq!(
+            g.touch_interval(axial, axial + Vec3::Z, tol),
+            Some((0.0, 1.0))
+        );
+    }
+
+    #[test]
+    fn a_rotated_join_is_not_an_extra_lift_off() {
+        // Both the axial line and the departure tangent meet at the join.
+        // Rounding the two ends onto different branches must not shorten an
+        // axial landing or put the tangent's endpoint in the open segment.
+        let t = std::f64::consts::PI / 36.0;
+        let x = Vec3::new(t.det_cos(), 0.0, t.det_sin());
+        let g = GuideProfile::over_edge(Vec3::ZERO, x, Vec3::Y, 8.0, 2.0).unwrap();
+        let axis = x.cross(Vec3::Y);
+        let a = g.join - axis * 25.0;
+        let b = g.join + axis * 75.0;
+        assert_eq!(g.touch_interval(a, b, 1e-9), Some((0.0, 1.0)));
+        assert_eq!(g.touch_interval(a, a + x * 100.0, 1e-9), Some((0.0, 0.0)));
     }
 
     #[test]
