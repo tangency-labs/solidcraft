@@ -3172,6 +3172,17 @@ impl FilletSolverOps for ConstantDistanceFs {
 
 // ---- surface generators -------------------------------------------------------------------------
 
+/// The section a law of one radius is tried with a second time, about its ball's centre line,
+/// where `gn` along the edge's curve is not certified (#32976): the ball's circle again. `None`
+/// for a section of a higher order, whose refusal stands: a circle in its place would be tangent
+/// only, and nothing would say so.
+fn second_try(
+    gn: &crate::blend::fillet_section::section::GnSectionFsg,
+) -> Option<crate::blend::fillet_section::section::GnSectionFsg> {
+    use crate::blend::fillet_section::section::GnSectionFsg;
+    (gn.order == 1).then(|| GnSectionFsg::circle(gn.arcs))
+}
+
 impl CircularCrossSectionFsg {
     /// `SmCircularCrossSectionFSG::CreateSurface(rFilletSolver, pCenterLine,
     /// pRail1Curve, pRail2Curve, crFilletPoints, pSurf1, pUV1, pSurf2, pUV2,
@@ -3942,7 +3953,7 @@ impl CircularCrossSectionFsg {
         use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
         use crate::blend::fillet_section::definition_box::definition_enclosable;
         use crate::blend::fillet_section::interval::Ivl;
-        use crate::blend::fillet_section::section::{rolled_on, GnLawRound, GnSectionFsg};
+        use crate::blend::fillet_section::section::{rolled_on, GnLawRound};
         use crate::blend::fillet_section::shared_profile::SharedProfile;
         use crate::blend::fillet_standard_solver::touch_circle::round_corners;
         use crate::surface::surface::SurfaceKind;
@@ -4298,9 +4309,11 @@ impl CircularCrossSectionFsg {
         }
         match first {
             Err(ref e) if matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })) => {
-                if let (Some(r0), Some(b)) = (constant_law_radius, ball.law.as_ref()) {
+                if let (Some(again), Some(r0), Some(b)) =
+                    (second_try(gn), constant_law_radius, ball.law.as_ref())
+                {
                     let left = b.law.proof_pieces_left();
-                    let mut gn_const = GnSectionFsg::circle(gn.arcs).proving_shortly(left);
+                    let mut gn_const = again.proving_shortly(left);
                     let second = gn_const.build_given_ball(
                         k,
                         center_line,
@@ -6055,6 +6068,28 @@ mod tests {
         let c = std::f64::consts::FRAC_1_SQRT_2;
         let off_pt = pipe.evaluate_point(&k, g).unwrap();
         assert!((off_pt - p(-7.0 - 10.0 * c, 0.0, 10.0 + 10.0 * c)).length() < 1e-12);
+    }
+
+    /// A round of one radius whose proof fails is tried once more as the ball's circle, its arcs
+    /// built the same way. A round of G2 to G4 is not: the circle is tangent only, so in its place
+    /// the round would lose the continuity asked for.
+    #[test]
+    fn only_a_circle_is_tried_a_second_time() {
+        use crate::blend::fillet_section::section::{
+            ArcSection, GnSectionFsg, GN_DEFAULT_THUMBWEIGHT, GN_MAX_ORDER,
+        };
+        let arcs = ArcSection {
+            approximate_arcs: false,
+            ..ArcSection::default()
+        };
+        assert_eq!(
+            second_try(&GnSectionFsg::circle(arcs)),
+            Some(GnSectionFsg::circle(arcs))
+        );
+        for order in 2..=GN_MAX_ORDER {
+            let smooth = GnSectionFsg::new(order, GN_DEFAULT_THUMBWEIGHT);
+            assert_eq!(second_try(&smooth), None, "G{order}");
+        }
     }
 
     /// A plane has no edge support guess: the guess is only for a rail rolled onto an edge.
