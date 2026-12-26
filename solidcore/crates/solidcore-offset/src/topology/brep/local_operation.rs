@@ -2453,6 +2453,9 @@ fn local_operation_on(
     if how.turned_over {
         executive.set_turned_over();
     }
+    if how.rigid {
+        executive.set_moved_whole();
+    }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
     if read_tori {

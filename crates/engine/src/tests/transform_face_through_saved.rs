@@ -185,12 +185,20 @@ fn a_round_top_wider_than_its_wall_keeps_its_bulge_when_moved_down() {
 
 /// The part of the review of #39008's fix: a shallow ball top on a block about 18 x 18 x 27, tilted
 /// about its apex. 0.73.0 builds it; with the ball moved by the shift of its centre alone, 16.7
-/// sideways at 20 degrees, its pole left the top and the move was refused. The volumes are the
-/// ball's height integrated over the block's outline.
+/// sideways at 20 degrees, its pole left the top and the move was refused; at 11 to 15 degrees, the
+/// pole just outside, with an error that first ended the search for another way. The volumes are
+/// the ball's height integrated over the block's outline.
 #[test]
 fn a_ball_top_is_tilted_about_its_apex() {
     let top = 27.010_771_659_387_69;
-    for (angle, want) in [(5, 8_509.356_549_756), (10, 8_505.057_439_201), (20, 8_486.049_058_259), (45, 8_289.196_939_080)] {
+    for (angle, want) in [
+        (5, 8_509.356_549_756),
+        (10, 8_505.057_439_201),
+        (12, 8_502.456_136_779),
+        (14, 8_499.303_264_501),
+        (20, 8_486.049_058_259),
+        (45, 8_289.196_939_080),
+    ] {
         let mut s = Session::default();
         run(
             &mut s,
@@ -209,6 +217,29 @@ fn a_ball_top_is_tilted_about_its_apex() {
         );
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{angle}: {:?}", s.model.results);
         assert!(rel(volume(&mut s), want) < 1e-9, "{angle}: {} not {want}", volume(&mut s));
+    }
+}
+
+/// The same with a pin of radius 9 under a ball of radius 48, its top and a hollow end.
+#[test]
+fn a_pins_ball_end_is_tilted_about_its_apex() {
+    let cases = [
+        ("intersect", 27.0, -48.0, 27, [(10, 6_759.225_666_136), (15, 6_754.660_834_767), (20, 6_747.741_545_290)]),
+        ("cut", 20.0, 48.0, 22, [(10, 5_200.817_566_080), (15, 5_205.382_397_450), (20, 5_212.301_686_926)]),
+    ];
+    for (operation, apex, centre, height, tilts) in cases {
+        for (angle, want) in tilts {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": 9, "height": height, "body_name": "B"}));
+            run(&mut s, "solid.sphere", json!({"center": [0, 0, apex + centre], "radius": 48, "operation": operation, "targets": ["B"]}));
+            run(
+                &mut s,
+                "solid.transform_face",
+                json!({"body": "B", "face": [0, 0, apex], "translate": [0, 0, 0], "origin": [0, 0, apex], "axis": [1, 0, 0], "angle": format!("{angle} deg")}),
+            );
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{operation} {angle}: {:?}", s.model.results);
+            assert!(rel(volume(&mut s), want) < 1e-9, "{operation} {angle}: {} not {want}", volume(&mut s));
+        }
     }
 }
 

@@ -3340,8 +3340,9 @@ impl OffsetExecutive {
     /// and the corner bound the same triangle, which is filled the same way
     /// (`runs_along_another_face`).
     ///
-    /// In a local operation a polygon at a corner of three faces that all cross there at an angle
-    /// is left open too (solidcraft#39008): their surfaces meet in one point, so a gap says that one of
+    /// Where a face's own surface was moved as a whole ([`Self::set_moved_whole`]), a polygon at a
+    /// corner of three faces that all cross there at an angle is left open too
+    /// (solidcraft#39008): their surfaces meet in one point, so a gap says that one of
     /// them ended before it. A cylinder ends at its own seam, and moved until its seam lies across
     /// the corner of a round top, it left the corner to a flat of its own, without a message. The
     /// body is then refused as open.
@@ -3496,7 +3497,7 @@ impl OffsetExecutive {
             }
         }
         for polygon in polygons {
-            if self.operation() == OffsetOperation::LocalOperation {
+            if self.moved_whole {
                 let sine = det::sin(self.tangency_tol_degrees().to_radians());
                 if let Some(v) = polygon.vertex {
                     if three_faces_cross(kernel, original, v, sine)? {

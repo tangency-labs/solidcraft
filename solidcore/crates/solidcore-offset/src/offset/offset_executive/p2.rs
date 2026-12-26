@@ -5980,6 +5980,11 @@ pub fn local_operation_simple(
 /// points with the poles and the seam elsewhere. Each is built by the same rules and held to the
 /// same checks, and what the first builds stays as it is.
 ///
+/// Only a cancellation ends it at the first. Any other error is that placement's alone, also one
+/// no fallback may hide ([`SolidError::is_unported_or_cancelled`]: a pole just outside the top
+/// leaves trims that can't be read): the second hides nothing, it is the move asked for, proved
+/// from the start.
+///
 /// # Errors
 ///
 /// Those of [`local_operation_simple`]: the first's, where both are refused.
@@ -6003,14 +6008,14 @@ pub fn local_operation_moved(
         local_operation_simple_for_thread(kernel, b, &[face], vec![surface], how).map(drop)
     };
     let refused = match onto(surface, turned_over) {
-        Err(e) if !e.is_unported_or_cancelled() => e,
+        Err(e) if !e.is_cancelled() => e,
         done => return done,
     };
     let Some(asked) = as_asked else {
         return Err(refused);
     };
     match onto(asked, false) {
-        Err(e) if !e.is_unported_or_cancelled() => Err(refused),
+        Err(e) if !e.is_cancelled() => Err(refused),
         done => done,
     }
 }
