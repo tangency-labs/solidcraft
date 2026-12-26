@@ -101,7 +101,11 @@ impl Reader {
         let mut placed = 0;
         let mut places: HashSet<(u64, usize, [u64; 16])> = HashSet::new();
         for Found { index, part: id, place, mut holes } in found {
-            let (Some(body), Some((_, m)), Some(part)) = (self.bodies.get(index), self.instances.get(index), parts.get(&id)) else { continue };
+            let (Some(body), Some((_, m)), Some(at), Some(part)) =
+                (self.bodies.get(index), self.instances.get(index), self.places.get(place), parts.get(&id))
+            else {
+                continue;
+            };
             let mut key = [0u64; 16];
             for (k, x) in key.iter_mut().zip(m.iter().flatten()) {
                 *k = x.to_bits();
@@ -118,7 +122,7 @@ impl Reader {
                 out.not_read.push(format!("the holes of body {} and the ones after it: the import has over {MAX_PLACED_HOLES} holes", index + 1));
                 break;
             }
-            let holes = holes.iter().filter_map(|i| part.holes.get(*i)).map(|hole| hole_at(hole, m)).collect();
+            let holes = holes.iter().filter_map(|i| part.holes.get(*i)).map(|hole| hole_at(hole, at, m)).collect();
             out.bodies.push(BodyHoles { index, item: body.source_item, holes });
         }
         if !selected {
@@ -133,14 +137,19 @@ impl Reader {
     }
 }
 
-/// `hole` where the file puts its part.
-fn hole_at(hole: &StatedHole, m: &M4) -> StatedHole {
+/// `hole` where the file puts its part, `at`, on a body whose solid is placed by `body`: a part's
+/// shape may map a solid elsewhere, and the hole is stated in the part's coordinates.
+fn hole_at(hole: &StatedHole, at: &M4, body: &M4) -> StatedHole {
     let mut hole = hole.clone();
-    let carried = |p: HolePlacement| cad_geom::affine::carried_axis(m, p.point, p.axis);
+    let carried = |p: HolePlacement| cad_geom::affine::carried_axis(at, p.point, p.axis);
     hole.placement = hole.placement.and_then(carried).map(|(point, axis)| HolePlacement { point, axis });
-    if check_class(m).is_some() {
+    if check_class(at).is_some() {
         let detail = "the file places the part scaled, mirrored or sheared, and the stated sizes are the part's before that";
         hole.findings.push(HoleFinding { kind: HoleFindingKind::ScaledPart, detail: detail.into() });
+    } else if check_class(body).is_some() {
+        // The part maps the solid scaled: its cylinder was measured before that, and is no more
+        // as wide on the part. Whoever has the body compares the one it has.
+        hole.findings.retain(|f| f.kind != HoleFindingKind::DiameterDiffers);
     }
     hole
 }

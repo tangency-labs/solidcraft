@@ -9130,6 +9130,70 @@ fn a_hole_belongs_to_the_body_that_has_its_face() {
     assert_eq!(imp.report.holes.not_read, vec!["1 hole is on part \"Empty\", of which no body was imported".to_string()]);
 }
 
+/// `two_instance_assembly`, its part mapping the 1 cm cube, which is no part's own there, to the
+/// `places` (x in cm), and its holes: 900 from the middle of the face x = 31 cm inwards, 920 from
+/// the top without a face.
+fn part_mapping_its_cube(places: &[&str]) -> String {
+    let own = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n";
+    let assembly = two_instance_assembly();
+    assert!(assembly.contains(own));
+    let items: String = (0..places.len()).map(|i| format!("#{},", 160 + i)).collect();
+    let mut maps = format!(
+        "#60=SHAPE_REPRESENTATION('',({items}#65),#20);\n#170=REPRESENTATION_MAP(#65,#171);\n\
+         #171=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n"
+    );
+    for (i, x) in places.iter().enumerate() {
+        let (item, axes, point) = (160 + i, 180 + i, 190 + i);
+        maps += &format!(
+            "#{item}=MAPPED_ITEM('',#170,#{axes});\n#{axes}=AXIS2_PLACEMENT_3D('',#{point},$,$);\n\
+             #{point}=CARTESIAN_POINT('',({x},0.,0.));\n"
+        );
+    }
+    let side = round_hole(900, 54, (22, 20), (0.4, Some(1.0)), "31.,0.5,0.5", "-1.,0.,0.", Some((471, 171)));
+    let top = round_hole(920, 54, (22, 20), (0.3, Some(1.0)), "30.5,0.5,1.", "0.,0.,-1.", None);
+    stating(&assembly.replace(own, &maps), &(side + &top))
+}
+
+/// Where the bodies of `imp` are along x, in whole millimetres.
+fn middles(imp: &StepImport) -> Vec<f64> {
+    imp.bodies.iter().map(|b| measure(&b.body).unwrap().centroid.x.round()).collect()
+}
+
+/// The holes of a part whose shape maps a solid from somewhere else are where the part has them:
+/// the mapping moves the solid, not what the file states of the part.
+#[test]
+fn a_hole_of_a_part_that_maps_its_solid_is_where_the_part_has_it() {
+    let imp = step_import(&part_mapping_its_cube(&["30."])).unwrap();
+    assert_eq!(middles(&imp), vec![305.0, 95.0], "{:?}", imp.warnings);
+    // The second place turns (x, y) to (100 - y, x), in millimetres.
+    let no_face = vec![HoleFindingKind::NoFace];
+    assert_eq!(
+        placed_holes(&imp),
+        vec![
+            (
+                0,
+                vec![
+                    (901, Some(([310.0, 5.0, 5.0], [-1.0, 0.0, 0.0])), vec![]),
+                    (921, Some(([305.0, 5.0, 10.0], [0.0, 0.0, -1.0])), no_face.clone()),
+                ]
+            ),
+            (1, vec![(901, Some(([95.0, 310.0, 5.0], [0.0, -1.0, 0.0])), vec![]), (921, Some(([95.0, 305.0, 10.0], [0.0, 0.0, -1.0])), no_face),]),
+        ]
+    );
+    // The washer mapped twice as large: its hole is 20 mm wide, as the file states of the part.
+    let shape = "#101=SHAPE_DEFINITION_REPRESENTATION(#13,#100);";
+    assert!(WASHER.contains(shape));
+    let doubled = WASHER.replace(
+        shape,
+        "#101=SHAPE_DEFINITION_REPRESENTATION(#13,#300);\n#300=SHAPE_REPRESENTATION('',(#301,#17),#5);\n#301=MAPPED_ITEM('',#302,#303);\n\
+         #302=REPRESENTATION_MAP(#17,#100);\n#303=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,#14,2.,$);",
+    );
+    let hole = round_hole(200, 13, (1, 5), (20.0, None), "0.,0.,6.", "0.,0.,-1.", Some((97, 100)));
+    let imp = step_import(&stating(&doubled, &hole)).unwrap();
+    assert!((measure(&imp.bodies[0].body).unwrap().bbox.max.x - 40.0).abs() < 1e-6);
+    assert_eq!(placed_holes(&imp), vec![(0, vec![(201, Some(([0.0, 0.0, 6.0], [0.0, 0.0, -1.0])), vec![])])]);
+}
+
 /// A part the file places scaled keeps the sizes the file states, and says that they are not the
 /// body's.
 #[test]
