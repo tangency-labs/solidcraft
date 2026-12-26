@@ -993,6 +993,11 @@ impl ToolSide {
         }
     }
 
+    /// How far `p` lies from the tool's nearest patch (infinite where it can't be told).
+    pub(crate) fn gap(&self, p: Vec3) -> f64 {
+        self.0.iter().filter_map(|m| m.near(p)).map(|(d, _)| d).fold(f64::INFINITY, f64::min)
+    }
+
     /// The side of `p`: its sign says which, zero on the tool (NaN where it can't be told): the
     /// offset from the nearest patch along its side.
     pub(crate) fn at(&self, p: Vec3) -> f64 {

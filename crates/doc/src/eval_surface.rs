@@ -679,7 +679,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         }
                         (out, Vec::new())
                     } else {
-                        (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?, Vec::new())
+                        let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?;
+                        for said in notes.iter().filter_map(|n| ends_past_body(n, name)) {
+                            append_warning(warning, said);
+                        }
+                        (out, notes)
                     }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
@@ -3474,6 +3478,22 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
     }
 }
 
+/// What a Surface Extend up to the whole body `target` says where it ends past that body
+/// ([`kernel::ExtendNote::EndsPastBody`]): a point of the end that stays free and how far from the
+/// body it runs, to a thousandth of a mm (never told as none); nothing of another note.
+fn ends_past_body(n: &kernel::ExtendNote, target: &str) -> Option<String> {
+    let kernel::ExtendNote::EndsPastBody { at, farthest, edges } = n else { return None };
+    let far = super::show_mm((farthest * 1000.0).round().max(1.0) / 1000.0);
+    let place = match edges {
+        0 | 1 => format!("near {} mm", seam_point(*at)),
+        n => format!("at {n} edges, the first near {} mm", seam_point(*at)),
+    };
+    Some(format!(
+        "Surface Extend: the extension ends past `{target}` {place}: it stops on the surface of `{target}`, extended, up to {far} mm from the \
+         body, and its edge stays open there"
+    ))
+}
+
 /// What Surface Extend says about an edge whose distance `d` is met at the middle of its side
 /// only ([`kernel::ExtendNote::MiddleOnly`]), naming the edge by the point picked on it to a
 /// thousandth of a mm; nothing for a note it does not know.
@@ -3555,6 +3575,24 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// An extension that ends past the body it extends up to is said with the target's name, a point
+    /// of its free end and how far from the body that end runs; with several free ends their number.
+    /// Another note says nothing of it.
+    #[test]
+    fn an_extension_that_ends_past_its_target_says_where() {
+        let note = |edges| kernel::ExtendNote::EndsPastBody { at: Vec3::new(45.0, 17.5, -0.0001), farthest: 5.0004, edges };
+        let end = "it stops on the surface of `F`, extended, up to 5 mm from the body, and its edge stays open there";
+        assert_eq!(ends_past_body(&note(1), "F"), Some(format!("Surface Extend: the extension ends past `F` near [45, 17.5, 0] mm: {end}")));
+        assert_eq!(
+            ends_past_body(&note(2), "F"),
+            Some(format!("Surface Extend: the extension ends past `F` at 2 edges, the first near [45, 17.5, 0] mm: {end}"))
+        );
+        let near = kernel::ExtendNote::EndsPastBody { at: Vec3::ZERO, farthest: 0.0002, edges: 1 };
+        assert!(ends_past_body(&near, "F").is_some_and(|w| w.contains("up to 0.001 mm")));
+        assert_eq!(ends_past_body(&kernel::ExtendNote::TangentFollowsSurface, "F"), None);
+        assert_eq!(tangent_bends(&note(1)), None);
     }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far
