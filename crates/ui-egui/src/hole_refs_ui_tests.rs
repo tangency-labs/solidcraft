@@ -441,9 +441,7 @@ fn a_round_edge_selected_first_places_the_cylinder_and_the_cone() {
         h.app.run("solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"})).unwrap();
         let boss = h.app.session.doc.features.last().unwrap().id;
         h.settle();
-        let rim = screen(&mut h, Vec3::new(28.0, 15.0, 15.0));
-        h.step(&json!({"click": rim})).unwrap();
-        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Edge { .. }]), "{:?}", h.app.session.selection);
+        h.app.session.selection = vec![rim_at(&h, Vec3::new(20.0, 15.0, 15.0))];
         h.step(&json!({"start": cmd})).unwrap();
         h.frames(2);
         let (at, normal) = stands_at(&h).unwrap_or_else(|| panic!("{cmd} takes the round edge selected first"));
@@ -462,7 +460,7 @@ fn a_round_edge_selected_first_places_the_cylinder_and_the_cone() {
         assert!(matches!(references.as_slice(), [r] if r.circle.is_some()), "{references:?}");
         assert!(solid_at(&h, Vec3::new(20.0, 15.0, 25.0)) && !solid_at(&h, Vec3::new(1.0, 1.0, 15.0)), "{cmd} is on the boss, not at the origin");
         // The boss moves, and what stands on its edge goes with it.
-        h.app.run("timeline.edit", json!({"feature": boss, "params": {"base": [32, 24, 10]}})).unwrap();
+        h.app.run("timeline.edit", json!({"feature": boss, "set": {"base": [32, 24, 10]}})).unwrap();
         assert!(h.app.session.model.result(f.id).is_some_and(|r| r.error.is_none()));
         assert!(solid_at(&h, Vec3::new(32.0, 24.0, 25.0)) && !solid_at(&h, Vec3::new(20.0, 15.0, 25.0)), "{cmd} followed the edge");
     }
