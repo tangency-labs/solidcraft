@@ -996,10 +996,10 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
                 // a blend on a face is certified within its bound (docs/definitions-and-certificates.md
                 // §7 inv. 1), and its record rebuilds bit for bit (inv. 9): the proof a reader of this
                 // record would run again on this kernel is kept as finished
-                // (one built with "Certify geometry" off is not: its reader proves it)
-                if let Some(key) =
-                    proof_key(k, PROOF_PROCEDURAL, &rec).filter(|_| !pb.is_uncertified())
-                {
+                // (one built with "Certify geometry" off is not, nor one built over a crossed knot
+                // line, which the reader's proof may refuse: the reader proves it)
+                let proved = !pb.is_uncertified() && !pb.def.reader_proves;
+                if let Some(key) = procedural_key(k, &rec).filter(|_| proved) {
                     remember_proof(k, key, pb.def.bound);
                 }
                 Ok(Some(FaceDefinition::Procedural(Box::new(rec.definition))))
@@ -1225,6 +1225,7 @@ fn definition_surface_proved(
 /// least what the proof gives; the reader asks only whether the net is certified within it.
 /// (Until solidcore#3551 this was a memo of its own, keyed by the records' text: an offset sheet
 /// of a lofted face is megabytes of it, and a shell of 64 such faces emptied it again and again.)
+/// A procedural blend's record is keyed through [`procedural_key`].
 fn proof_key(k: &Kernel, kind: Proof, record: &dyn std::fmt::Debug) -> Option<ContentId> {
     certificates::key_of_record(k, kind, record)
 }
@@ -1251,9 +1252,9 @@ fn remember_proof(k: &Kernel, key: ContentId, bound: f64) {
     certificates::keep(k, Some(key), bound);
 }
 
-/// What [`proved_remembered`] proves for a procedural blend's record.
+/// What [`recertify_remembered`] proves for a procedural blend's record.
 const PROOF_PROCEDURAL: Proof = Proof::ProceduralBlend;
-/// What it proves for an exact round's record.
+/// What [`proved_remembered`] proves for an exact round's record.
 const PROOF_EXACT: Proof = Proof::ExactRound;
 
 /// `pb`'s [`ProceduralBlend::recertify`], from the kernel's certificates
@@ -1265,7 +1266,7 @@ fn recertify_remembered(
     pb: &ProceduralBlend,
     record: &ProceduralBlendRecord,
 ) -> Result<f64> {
-    let key = proof_key(k, PROOF_PROCEDURAL, record);
+    let key = procedural_key(k, record);
     let rigor = certificates::Rigor::of(k);
     // (a kernel with "Certify geometry" off proves nothing, so it neither refuses nor asks)
     let refusal = key.filter(|_| rigor == certificates::Rigor::Proved);
@@ -1283,6 +1284,22 @@ fn recertify_remembered(
         }
         proved
     })
+}
+
+/// The [`proof_key`] of a procedural blend's record, a net whose weights are all exactly 1 keyed
+/// as the polynomial net without them. It is the same surface (`1 * p` is `p` bit for bit, and the
+/// proof reads a missing weight as 1), so one proof, or one refusal, serves both: a writer leaves
+/// the weights out, and a body imported from the record carries them as 1. Any other weights,
+/// equal ones too, are keyed as they are.
+fn procedural_key(k: &Kernel, record: &ProceduralBlendRecord) -> Option<ContentId> {
+    match &record.net.weights {
+        Some(weights) if weights.iter().all(|&w| w == 1.0) => {
+            let mut plain = record.clone();
+            plain.net.weights = None;
+            proof_key(k, PROOF_PROCEDURAL, &plain)
+        }
+        _ => proof_key(k, PROOF_PROCEDURAL, record),
+    }
 }
 
 /// The distance an offset sheet's net (`sheet`, its stored numbers `net`) is proved within of its
@@ -2343,6 +2360,21 @@ pub fn foot_blend_rebuild(k: &Kernel, rec: &FootBlendRecord) -> Result<Surface> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The construction's proof stands for the reader's ([`face_definition`]), but not over a
+    /// span a knot line crosses: the reader proves that record itself.
+    #[test]
+    fn a_blend_over_a_crossed_knot_line_leaves_its_proof_to_the_reader() {
+        for crossed in [false, true] {
+            let (mut k, mut pb) = crate::surface::extend::test_support::round_blend(2, true);
+            k.memoize_curve_caches = true;
+            pb.def.reader_proves = crossed;
+            let record = to_record(&k, &pb).unwrap();
+            face_definition(&k, &Surface::from(pb.clone())).unwrap();
+            recertify_remembered(&k, &pb, &record).unwrap();
+            assert_eq!(k.work_counters.blends_recertified(), u64::from(crossed));
+        }
+    }
 
     /// A one-degree cone reads back as the axis, radius and semi-angle it was built with.
     /// A placement the patch does not lie on contributes no surface.
