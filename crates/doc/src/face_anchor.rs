@@ -165,6 +165,15 @@ pub(crate) fn split_piece_of(name: &str, of: &str) -> bool {
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether `body` is a piece a join split off the body `of`: by its name ([`split_piece_of`]), or, once
+/// either has another name, by what `state` records of the join (#40814). A piece counts as made by
+/// the feature that made the whole.
+fn is_split_piece(state: &ModelState, body: &ModelBody, of: &str) -> bool {
+    let name = body.definition_name();
+    let same_maker = || state.body(of).is_some_and(|whole| whole.feature == body.feature);
+    name != of && (split_piece_of(name, of) || state.was_split_off(name) && (body.split_from.as_deref() == Some(of) || same_maker()))
+}
+
 fn has_face_reference(plane: &PlaneRef) -> bool {
     match plane {
         PlaneRef::Face { .. } => true,
@@ -1180,7 +1189,7 @@ impl Document {
     /// On a piece a join split off the attached body ([`Document::anchored_body`]), only the exact
     /// face counts.
     pub fn anchored_face_indices(&self, state: &ModelState, body: &ModelBody, target: &ConfigFaceTarget) -> Result<(Vec<usize>, Option<String>)> {
-        if body.definition_name() != target.body && split_piece_of(body.definition_name(), &target.body) {
+        if is_split_piece(state, body, &target.body) {
             return self.split_face_indices(body, target).map(|indices| (indices, None));
         }
         let error = match self.configuration_face_indices(body, target) {
@@ -1252,11 +1261,8 @@ impl Document {
         if own.is_some_and(|body| self.anchored_face_indices(state, body, target).is_ok()) {
             return own;
         }
-        let mut pieces = state.bodies.iter().filter(|body| {
-            body.definition_name() != target.body
-                && split_piece_of(body.definition_name(), &target.body)
-                && self.split_face_indices(body, target).is_ok()
-        });
+        let mut pieces =
+            state.bodies.iter().filter(|body| is_split_piece(state, body, &target.body) && self.split_face_indices(body, target).is_ok());
         match (pieces.next(), pieces.next()) {
             (Some(piece), None) => Some(piece),
             _ => own,
@@ -1264,12 +1270,8 @@ impl Document {
     }
 
     /// [`Document::configuration_face_indices`] on a piece a join split off `target`'s body
-    /// (`Body1 (2)`, [`split_piece_of`]): the same exact certificate, on the piece that took the
-    /// face with it.
+    /// ([`is_split_piece`]): the same exact certificate, on the piece that took the face with it.
     pub(crate) fn split_face_indices(&self, body: &ModelBody, target: &ConfigFaceTarget) -> Result<Vec<usize>> {
-        if !split_piece_of(body.definition_name(), &target.body) {
-            return Err(DocError::Invalid("configured face definition does not match".into()));
-        }
         let mut on_piece = target.clone();
         on_piece.body = body.definition_name().to_string();
         self.configuration_face_indices(body, &on_piece)
