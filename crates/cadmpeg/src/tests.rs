@@ -963,10 +963,11 @@ fn kernel_cases_read_into_records_build_their_expected_bodies() {
 
 /// What the STEP route does with what the records leave out, each with the reason. A body placed
 /// by a mirror: cadmpeg 0.7.1's STEP writer writes the reflected placement, so that route places
-/// it, while the records leave it out. An elliptical cone: the writer writes a circular cone, its
-/// ratio dropped, so the body comes in as if the cone were round.
+/// it, while the records leave it out. An elliptical cone: cadmpeg 0.7.12's STEP writer writes it
+/// exactly, as a rational B-spline surface (0.7.3's wrote a circular cone, its ratio dropped),
+/// while the records leave out its face.
 #[test]
-fn what_the_records_leave_out_the_step_route_imported_wrongly() {
+fn what_the_records_leave_out_by_the_step_route() {
     // The 10 × 20 × 30 mm block, mirrored in x and moved 100 mm along it: it belongs at x 90..100.
     let mut ir = neutral(BLOCK_FCSTD, "block.FCStd");
     for b in &mut ir.geometry.bodies {
@@ -1001,7 +1002,10 @@ fn what_the_records_leave_out_the_step_route_imported_wrongly() {
     assert!(halve_ratio(&mut json) > 0, "a cone in the model");
     let ir: cadmpeg_ir::document::CadIr = serde_json::from_value(json).unwrap();
     let (old, _) = by_step_text(&ir);
-    assert!(same_bodies(&built(&old.unwrap()), &round), "the STEP route imported the elliptical cone as the round one");
+    // Its edges are still the round cone's circles, which the elliptical cone does not hold: the
+    // body is not whole. Read as the round knob, as before cadmpeg 0.7.12, it was.
+    let old = built(&old.unwrap());
+    assert!(round.iter().all(|b| b.0) && old.iter().all(|b| !b.0), "the elliptical cone is not read as the round one: {old:?} vs {round:?}");
     let (_, warnings) = by_records(&ir);
     assert!(warnings.iter().any(|w| w.contains("an elliptical cone")), "{warnings:?}");
 }
