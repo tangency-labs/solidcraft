@@ -298,6 +298,24 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         by_leg(s, &mut settings)
             .map_err(|why| bad(CMD, format!("the design's weld standard {AWS} sizes a fillet by its leg, and {why}: give its leg z")))?;
     }
+    // nor a weld its standard has no callout for, as weld.standard refuses to switch to it (#37634).
+    // Lengths laid in a row are left out of the question: AWS has no callout with their number
+    // here, and such a weld is taken all the same.
+    if let Some(name) = s.doc.weld_standard.as_deref()
+        && let Some(why) = symbol.clone().or_else(|| settings.symbol().ok()).and_then(|mut symbol| {
+            for side in [&mut symbol.arrow_side, &mut symbol.other_side].into_iter().flatten() {
+                side.intermittent = None;
+            }
+            no_callout(&symbol, name)
+        })
+    {
+        return Err(bad(
+            CMD,
+            format!(
+                "the design's weld standard {name} has no symbol for this weld ({why}): give it a size, or a symbol with a shorter tail, that the standard can draw"
+            ),
+        ));
+    }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
         let weld = &mut s.doc_mut().welds[at];
@@ -977,20 +995,27 @@ fn leg_expression(
 /// The first weld of `welds` whose symbol has no callout under the standard `name`, in words:
 /// its number and the drawing's reason. `None` when every weld can be drawn under it.
 fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Option<String> {
+    welds.iter().find_map(|w| {
+        let symbol = w.symbol.clone().or_else(|| w.settings.symbol().ok())?;
+        no_callout(&symbol, name).map(|why| {
+            let label = w.label.clone().unwrap_or_else(|| format!("W{}", w.number));
+            format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch")
+        })
+    })
+}
+/// Why the standard `name` has no callout for `symbol`, in the drawing's words; `None` when it can
+/// be drawn.
+fn no_callout(symbol: &Symbol, name: &str) -> Option<String> {
     use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Style};
     let convention = match name {
         "aws_a2_4_2020" => Convention::AwsA2_4_2020,
         "iso2553_2019_b" => Convention::Iso2553_2019B,
         _ => Convention::Iso2553_2019A { identification: IdentificationLine::Above },
     };
-    welds.iter().find_map(|w| {
-        let symbol = w.symbol.clone().or_else(|| w.settings.symbol().ok())?;
-        let drawn = symbol.draw(convention, Style::default(), |v| Ok((format!("{v}"), v)), |text, h| text.chars().count() as f64 * h * 0.6);
-        drawn.err().map(|why| {
-            let label = w.label.clone().unwrap_or_else(|| format!("W{}", w.number));
-            format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch")
-        })
-    })
+    symbol
+        .draw(convention, Style::default(), |v| Ok((format!("{v}"), v)), |text, h| text.chars().count() as f64 * h * 0.6)
+        .err()
+        .map(|why| why.to_string())
 }
 /// The design's weld sequence (#24180 W55): set, cleared or read. Setting the order it already has
 /// changes nothing (no undo step).
