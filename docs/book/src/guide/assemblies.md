@@ -432,8 +432,7 @@ and with closed loops kept closed, and a four-bar's rocker stops at the end of i
 whole drag is one undo step, and Escape puts the part back. A grounded part, or one its joints
 hold fixed, is not moved; a drag on it draws a selection box. While you drag, the part is only
 shown moving (the design, and what depends on where parts are, follow when you let go). With
-contact sets on, each step of the drag changes the design instead, so that the drag stops where
-two parts of a set touch, and Escape leaves the part where it is. A part that a shown exploded
+contact sets on, the drag stops where two parts of a set touch. A part that a shown exploded
 view moves does not drag: turn the view off first. The
 release runs `joint.reach` once, which scripts and agents use directly to put a part's point somewhere: `joint.reach {occurrence, point}` moves the joints on
 its chain from where they are to the nearest pose (the arm keeps its elbow up or down, and a
@@ -605,6 +604,12 @@ its bearing, stands as it started: it is not measured, and the pair is listed in
 bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
 the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
+
+**Assemble > Joints > Joint Limits** opens **Edit Joint** at **Limits** for the non-rigid joint
+selected in the browser or history, also a suppressed one. With nothing selected, the only joint
+that can move opens directly. If you select a rigid joint alone, or several non-rigid ones, choose
+from the list. **Reach Point** explains how to drag a part in the view.
+Finish the current edit first and make sure **Drag** on the navigation bar is not set to **Nothing**.
 
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
 value's Minimum and Maximum from where the parts the joint moves first touch another part,

@@ -445,7 +445,9 @@ pub fn round_reported(v: f64) -> f64 {
     }
     // `:.11e` keeps 12 significant digits; parsing back gives the f64 nearest that decimal,
     // which serializes as the shortest form that reads back to it.
-    format!("{v:.11e}").parse().unwrap_or(v)
+    // `+ 0.0` turns a negative zero (`-0`, `0 * -3`, the negative of a zero parameter) into a plain zero, which a
+    // reply would otherwise print as `-0.0`.
+    format!("{v:.11e}").parse().unwrap_or(v) + 0.0
 }
 
 fn unit(name: &str) -> Option<Value> {
@@ -1028,6 +1030,14 @@ pub fn is_bare_number(s: &str) -> bool {
 
 /// The millimetres a bare length is in each unit a design can be in (`document.units`).
 const DESIGN_UNIT_SCALES: [f64; 5] = [1.0, 10.0, 1000.0, INCH_MM, FOOT_MM];
+
+/// Whether the value of `e` depends on which of the units a design can be in reads its bare
+/// numbers (`w / max(h, 1)` with lengths `w` and `h`), or has no value in one of them.
+pub fn differs_between_design_units(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).ok().map(|v| v.v);
+    let first = at(1.0);
+    first.is_none() || DESIGN_UNIT_SCALES.iter().any(|len| at(*len) != first)
+}
 
 /// `s` with `unit` written after each bare number that is added to or taken from something
 /// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
@@ -3163,6 +3173,8 @@ mod tests {
         assert_eq!(round_reported(1.0000000000001), 1.0);
         // Zero and non-finite values pass through.
         assert_eq!(round_reported(0.0), 0.0);
+        // A negative zero is reported as a plain zero.
+        assert!(round_reported(-0.0).is_sign_positive());
         assert!(round_reported(f64::INFINITY).is_infinite());
         assert!(round_reported(f64::NAN).is_nan());
     }
