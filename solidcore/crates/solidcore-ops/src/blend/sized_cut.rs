@@ -85,6 +85,7 @@ pub(super) fn at_the_size_asked<T>(
         return executives(asked.body, asked.order);
     };
     let (seen, together) = (planned.seen, asked.edges.len() > 1);
+    let equal = matches!(asked.size, ChamferSize::Distances([a, b]) if a == b);
     let held = planned.cuts.iter().all(|cut| cut.held);
     if !held {
         if let Some((out, faces)) = cut_to_size(&planned, asked.contract)? {
@@ -111,7 +112,7 @@ pub(super) fn at_the_size_asked<T>(
             let out = if or_none(read)?.is_some() {
                 let out = cut()?;
                 if out.is_none() {
-                    if let Some(why) = or_none(not_as_asked(&made, &planned, together))? {
+                    if let Some(why) = or_none(not_as_asked(&made, &planned, together, equal))? {
                         return Err(why);
                     }
                 }
@@ -275,8 +276,14 @@ fn has_its_face(made: &Body, before: &Body, chamfer: &AcrossChamfer) -> Result<b
 /// Why `made` is refused, where a chamfer of it is not the one asked: its edge is still there, or
 /// neither a point of that one's face nor any new face on its plane is. A chamfer that is cut short by
 /// another face, or has a hole through it, keeps a face on its plane. Asked larger than a face beside
-/// its edge where an end of it lies past that face.
-fn not_as_asked(made: &Body, planned: &Planned, together: bool) -> Result<Option<Error>> {
+/// its edge where an end of it lies past that face; which of the two is said only where the sizes are
+/// not `equal`.
+fn not_as_asked(
+    made: &Body,
+    planned: &Planned,
+    together: bool,
+    equal: bool,
+) -> Result<Option<Error>> {
     let mut why = None;
     for chamfer in &planned.across {
         let Some(chamfer) = chamfer else {
@@ -296,10 +303,14 @@ fn not_as_asked(made: &Body, planned: &Planned, together: bool) -> Result<Option
                 let at = chamfer.edge;
                 return Ok(Some(Error::TooLarge {
                     size: 0.0,
-                    kind: FitKind::Scale,
+                    kind: if equal {
+                        FitKind::Distance
+                    } else {
+                        FitKind::Scale
+                    },
                     at: Some([at.x, at.y, at.z]),
                     face: None,
-                    why: Some(past),
+                    why: Some(if equal { RoomReason::PastFace } else { past }),
                     builds: false,
                     below: None,
                 }));

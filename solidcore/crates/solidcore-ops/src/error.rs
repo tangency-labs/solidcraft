@@ -2091,6 +2091,8 @@ pub enum RoomReason {
     /// A chamfer of two sizes ends past the other face, the one its first size does not run along
     /// (solidcraft#41301).
     PastSecondFace,
+    /// A chamfer of two equal sizes ends past a face beside its edge (solidcraft#41488).
+    PastFace,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -2155,6 +2157,7 @@ impl RoomReason {
             RoomReason::PastSecondFace => {
                 "it reaches past the end of the other face, the one its first distance does not run along"
             }
+            RoomReason::PastFace => "it reaches past the end of a face beside its edge",
         }
     }
 
