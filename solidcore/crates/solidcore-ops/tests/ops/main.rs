@@ -175,6 +175,8 @@ mod round_end_across_a_smooth_run;
 mod round_ending_at_a_slight_bend;
 #[path = "../round_on_noisy_cylinders.rs"]
 mod round_on_noisy_cylinders;
+#[path = "../round_over_a_cliff_beside_a_mitred_end.rs"]
+mod round_over_a_cliff_beside_a_mitred_end;
 #[path = "../round_runs_out_past_its_side_edge.rs"]
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]

@@ -101,10 +101,21 @@ fn chamfer_the_top_lip_at_a_tangent_wall_junction() {
     assert!((volume_about(Vec3::ZERO) - volume_about(Vec3::new(-100.0, 50.0, 30.0))).abs() < 0.01);
 }
 
+/// The top is 10 mm deep at the lip, so a chamfer of 30 takes all of it and ends on the bar's round
+/// wall. Its ends are on two faces each, the straight and the round wall: refused until such an
+/// end could run on past a face used up (tangency-labs/solidcore#3497).
 #[test]
-fn a_chamfer_that_uses_up_the_holder_top_is_refused() {
+fn a_chamfer_wider_than_the_holder_top_takes_all_of_it() {
     let body = holder();
-    assert!(chamfer(&body, &[Vec3::new(10.0, 10.0, 60.0)], 30.0).is_err());
+    let made = chamfer(&body, &[Vec3::new(10.0, 10.0, 60.0)], 30.0).unwrap();
+    assert!(made.validity().is_empty(), "{:?}", made.validity());
+    assert_eq!(made.crossed_face_loops().unwrap(), 0);
+    assert_eq!(made.face_count(), body.face_count(), "the bevel takes the top's place");
+    assert_eq!(made.material_region_count(), body.material_region_count());
+    // At chord 0.0003 the meshes' volumes are within 0.25 of exact here.
+    let volume = |b: &Body| b.mesh(&solidcraft_kernel::MeshTolerance::chord(0.0003)).unwrap().measure().volume;
+    let (removed, expected) = (volume(&body) - volume(&made), expected_removed(30.0));
+    assert!((removed - expected).abs() < 0.3, "removed {removed}, expected {expected}");
 }
 
 /// A plate of side `plate` with a 50 x 10 mm stadium boss, 10 mm tall, joined on top.

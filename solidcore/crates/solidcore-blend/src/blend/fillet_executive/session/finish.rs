@@ -1552,6 +1552,16 @@ impl FilletSession<'_> {
                 // not the fork's (#27668): an overflow into the material at an end of mixed
                 // convexity that does not trim names the size that stays on its face
                 let result = session.refuse_end_overflow_not_trimmed(k, result);
+                // not the fork's (solidcore#3497): nor is an overflow beside an End on more
+                // than one end face left without the size that stays on its faces
+                let result = match result {
+                    Err(failed) => session.executive.refuse_merged_ends_overflow_not_built(
+                        k,
+                        &mut session.objects,
+                        failed,
+                    ),
+                    trimmed => trimmed,
+                };
                 session.objects.target.set_editing_enabled(editing);
                 if let Some(output) = error_out {
                     output.assign(&session.executive.error);

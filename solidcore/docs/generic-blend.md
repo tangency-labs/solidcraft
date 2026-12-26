@@ -1182,6 +1182,10 @@ A variable round whose radius law has corners (§3.2) is built from its exact si
 crossing at a peak and the ball's zone at a dip, before it is trimmed: a crease may cross a corner.
 Test: `blend.rs` `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`.
 
+An overflowing blend can end on more than one face, where two chamfers meet in a mitre: there the End
+has no end rib. The blend then runs on past that End, its rails not trimmed there, and the same crease
+trim cuts it on each end face it meets. Tests: `round_over_a_cliff_beside_a_mitred_end.rs`.
+
 Where the round reaches over a boss that stands on the end face across the wall's edge, the boss's
 opening splits that edge in two and the rail ends in the gap: the strip of the boss's top laid bare
 is closed along the edge's line to the piece whose loop lies in the material (#36045). A round past

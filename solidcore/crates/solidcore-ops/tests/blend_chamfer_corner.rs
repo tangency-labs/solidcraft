@@ -2353,7 +2353,10 @@ fn long_edge_chamfered(b: &Body) -> [(Body, Result<(), Error>); 2] {
 /// It takes the same of a part that is not convex where the chamfer does not reach: a U, whose
 /// other arm has an edge on the same line past a gap 5 deep, which stays as it is, a block with a
 /// wall standing on it 5 back from the edge, and one with a round post touching the chamfer's far
-/// line from outside. Where the executives refuse the chamfer, the half-space cut takes the same
+/// line from outside. Nor does it take more where the edge ends at a step down, or at a groove,
+/// lower or deeper than the chamfer reaches or not: it ends on the step's wall carried on down, as
+/// it does with no earlier chamfers at its other end, and the edge past the step or the groove
+/// stays. Where the executives refuse the chamfer, the half-space cut takes the same
 /// ([`a_chamfer_cut_as_its_half_space_leaves_what_it_does_not_reach`]).
 #[test]
 fn a_chamfer_running_into_two_earlier_ones_takes_what_lies_beyond_it() {
@@ -2362,12 +2365,23 @@ fn a_chamfer_running_into_two_earlier_ones_takes_what_lies_beyond_it() {
     let gap = make_box([20.0, -1.0, 5.0], [3.0, 12.0, 6.0]).unwrap();
     let wall = make_box([5.0, 5.0, 10.0], [15.0, 5.0, 10.0]).unwrap();
     let post = solidcore_ops::make_cylinder([10.0, 2.2, 9.0], 0.2, 6.0).unwrap();
+    let groove = |depth: f64| make_box([20.0, -1.0, 10.0 - depth], [3.0, 12.0, 2.0]).unwrap();
+    let step = make_box([20.0, -1.0, 9.5], [11.0, 12.0, 2.0]).unwrap();
     let want = 40.0 - 4.0 * (0.64 - 0.576 + 0.512 / 3.0);
     for (what, b) in [
         ("block", block_with(20.0, None)),
         ("U", block_with(30.0, Some((gap, BooleanOp::Subtract)))),
         ("wall", block_with(20.0, Some((wall, BooleanOp::Union)))),
         ("post", block_with(20.0, Some((post, BooleanOp::Union)))),
+        ("step", block_with(30.0, Some((step, BooleanOp::Subtract)))),
+        (
+            "groove 0.5",
+            block_with(30.0, Some((groove(0.5), BooleanOp::Subtract))),
+        ),
+        (
+            "groove 1.5",
+            block_with(30.0, Some((groove(1.5), BooleanOp::Subtract))),
+        ),
     ] {
         let before = b.volume(1e-12).unwrap();
         let shells = b.to_record().unwrap().0.shells.len();
@@ -2394,19 +2408,15 @@ fn a_chamfer_running_into_two_earlier_ones_takes_what_lies_beyond_it() {
 /// The half-space cut takes only what the picked edge's chamfer takes, so it is not made where the
 /// part is not convex all along the edge's line, and the executives' refusal stands, the body as it
 /// was: under a post on the chamfer's band, square or round, which the cut left floating as a piece
-/// of its own, a round one also half on the band, which the cut left overhanging; across a groove past the edge's end, shallower than the chamfer, where the cut
-/// ran on under the groove and took the edge beyond it, which nobody picked; and past a step down at
-/// the edge's end, lower than the chamfer reaches, where it took the lower block's edge.
+/// of its own, a round one also half on the band, which the cut left overhanging: refused naming
+/// the size that stays clear of that post, which stands 1.8 from the edge.
 #[test]
-fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_step() {
+fn a_chamfer_is_not_cut_as_its_half_space_under_a_post() {
     use solidcore_ops::BooleanOp;
     all_fixes();
     let square = make_box([10.0, 0.4, 9.0], [0.3, 0.3, 6.0]).unwrap();
     let pin = |y: f64| solidcore_ops::make_cylinder([10.0, y, 9.0], 0.2, 6.0).unwrap();
-    let groove = |depth: f64| make_box([20.0, -1.0, 10.0 - depth], [3.0, 12.0, 2.0]).unwrap();
-    let step = make_box([20.0, -1.0, 9.5], [11.0, 12.0, 2.0]).unwrap();
     for (what, b) in [
-        ("step", block_with(30.0, Some((step, BooleanOp::Subtract)))),
         (
             "square post",
             block_with(20.0, Some((square, BooleanOp::Union))),
@@ -2418,14 +2428,6 @@ fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_ste
         (
             "round post across the chamfer's far line",
             block_with(20.0, Some((pin(2.0), BooleanOp::Union))),
-        ),
-        (
-            "groove 0.5",
-            block_with(30.0, Some((groove(0.5), BooleanOp::Subtract))),
-        ),
-        (
-            "groove 1.5",
-            block_with(30.0, Some((groove(1.5), BooleanOp::Subtract))),
         ),
     ] {
         let (before, _) = b.copy().unwrap().to_record().unwrap();
@@ -2439,6 +2441,11 @@ fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_ste
                 made.to_record().unwrap().0.shells.len(),
                 made.volume(1e-12).unwrap()
             );
+            if let Err(Error::TooLarge { size, .. }) = r {
+                assert!((1.78..1.8).contains(&size), "{what} {i}: {size}");
+            } else {
+                assert!(!what.contains("across"), "{what} {i}: {r:?} names no size");
+            }
             assert!(made.to_record().unwrap().0 == before, "{what} {i}: changed");
         }
     }

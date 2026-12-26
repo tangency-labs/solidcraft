@@ -815,6 +815,7 @@ fn state() -> FilletExecutive<Handle> {
         mark_corner_patches: false,
         cliff_overflow: false,
         end_runs: Vec::new(),
+        merged_ends_overflow: Vec::new(),
         continued_cliffs: BTreeMap::new(),
         open_ends: Vec::new(),
         overflow_first: false,

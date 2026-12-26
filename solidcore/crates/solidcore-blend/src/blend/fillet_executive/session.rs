@@ -5982,6 +5982,41 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         )
     }
 
+    fn creation_merged_ends_run_on(
+        &self,
+        executive: &FilletExecutive<FilletObject>,
+    ) -> Result<bool> {
+        let mut found = false;
+        for &corner in &executive.corners {
+            let FilletObject::Corner(id) = corner else {
+                return Err(invalid("object is not a corner"));
+            };
+            let corner = self
+                .corners
+                .get(id.0 as usize)
+                .ok_or_else(|| invalid("corner is not live"))?;
+            // a corner with edges of its own needs no merge
+            let (true, &[start, end]) = (corner.edges.is_empty(), corner.vertices.as_slice())
+            else {
+                continue;
+            };
+            // the rail ends of a planned end are placed by its plan, not where the rails end
+            let mut planned = false;
+            for fv in [start, end] {
+                planned |= self.pseudo.fillet_vertex(fv)?.fillet_vertex_type()
+                    == FilletVertexType::Precomputed;
+            }
+            let on_end_face = corner
+                .blend
+                .is_some_and(|b| b.end == crate::blend::blend_corner::BlendEnd::OnEndFace);
+            if planned || !on_end_face {
+                return Ok(false);
+            }
+            found = true;
+        }
+        Ok(found)
+    }
+
     fn creation_solver_fit(
         &self,
         solver: FilletObject,
