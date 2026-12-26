@@ -5735,6 +5735,9 @@ fn folder_rows_at(
                     icon: "folder",
                     label: folder_label(folder),
                     dim: folder_faded || searching,
+                    // As on a group's row: how many items it holds, the ones in its groups included,
+                    // so an extra body shows without opening the folder (#39669).
+                    count: &data.count.to_string(),
                     mark: if acts.lit.any() { acts.lit.branch(app, data.entries()) } else { Mark::None },
                     ..Default::default()
                 },
