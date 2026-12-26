@@ -590,7 +590,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         if !scale_list.is_empty() {
             let typed = edit.scale.trim().parse::<Scale>().ok();
             let current = typed.and_then(|typed| scale_list.iter().position(|(scale, _)| same_scale(*scale, typed))).map_or(0, |at| at + 1);
-            let labels: Vec<&str> = std::iter::once(tr!("ui.drawing_panel.scale_typed"))
+            let labels: Vec<&str> = std::iter::once(tr!("ui.drawing_panel.scale_as_typed"))
                 .chain(scale_list.iter().map(|(_, label)| label.as_str()))
                 .chain([more_scales_label(edit.all_scales)])
                 .collect();

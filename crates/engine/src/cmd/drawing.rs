@@ -29,8 +29,9 @@ use super::CommandSpec;
 use super::design_link::{absolute, link_presence, same_file, stored};
 use crate::params::{bad, str_};
 use crate::schema::drawing::{
-    DrawingCreateParams, DrawingOpenParams, DrawingReplyKind, DrawingSetParams, DrawingSheetShortReply, DrawingShortReply, OwnScaleParam, SheetTemplateChange,
-    TemplateApplyParams, TemplateApplyResult, TemplateEntry, TemplateListParams, TemplateListResult, TemplateSaveParams, TemplateSaveResult,
+    DrawingCreateParams, DrawingOpenParams, DrawingReplyKind, DrawingSetParams, DrawingSheetShortReply, DrawingShortReply, OwnScaleParam,
+    SheetTemplateChange, TemplateApplyParams, TemplateApplyResult, TemplateEntry, TemplateListParams, TemplateListResult, TemplateSaveParams,
+    TemplateSaveResult,
 };
 use crate::schema::drawing_view::{EndStyleParam, LineGroupParam, TangentEdgesParam};
 use crate::schema::{TypedContract, output_schema_for};

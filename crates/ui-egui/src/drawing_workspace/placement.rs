@@ -285,8 +285,7 @@ impl Placement {
             scales.insert(0, (self.scale, self.scale.to_string()));
         }
         let (more, other) = (super::panels::more_scales_label(self.all_scales), tr!("ui.drawing_panel.scale_other"));
-        let labels: Vec<&str> =
-            as_sheet.as_deref().into_iter().chain(scales.iter().map(|(_, label)| label.as_str())).chain([more, other]).collect();
+        let labels: Vec<&str> = as_sheet.as_deref().into_iter().chain(scales.iter().map(|(_, label)| label.as_str())).chain([more, other]).collect();
         let listed = scales.iter().position(|(scale, _)| same_scale(*scale, self.scale)).unwrap_or_default();
         let current = if first == 1 && self.as_sheet {
             0
