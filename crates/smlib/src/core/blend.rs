@@ -802,6 +802,50 @@ fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], de
     Ok(w)
 }
 
+/// Several tangent chains, each the edges nearest one of `chains`, rounded in one blend, each with
+/// the radius law of `degree`, `knots` and `radii` along it as [`fillet_variable_chain`]'s
+/// ([`solidcore_ops::fillet_variable_chains_from`], on a copy of the body).
+pub(crate) fn fillet_variable_chains(
+    body: &Body,
+    chains: &[Vec<[f64; 3]>],
+    tolerance: f64,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    let chains: Vec<_> = chains.iter().map(|points| Edges::Nearest { points, tolerance }).collect();
+    fillet_variable_chains_with(body, chains, start, degree, knots, radii)
+}
+
+/// [`fillet_variable_chains`] taking SMLib edge indices directly instead of picking by 3D points.
+pub(crate) fn fillet_variable_chains_edges(
+    body: &Body,
+    chains: &[Vec<usize>],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    let chains: Vec<_> = chains.iter().map(|edges| Edges::Native(edges)).collect();
+    fillet_variable_chains_with(body, chains, start, degree, knots, radii)
+}
+
+fn fillet_variable_chains_with(body: &Body, chains: Vec<Edges<'_>>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+    let ok = !chains.is_empty() && chains.iter().all(|edges| edges.is_ok());
+    if !ok || chains.len() > MAX_POINTS || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
+        return Err(Error::Argument);
+    }
+    if law_pinches(degree, knots, radii) {
+        return Err(Error::Unsupported);
+    }
+    const CALL: &str = "smlib_fillet_variable_chains";
+    let w = copy(CALL, body)?;
+    let picked = chains.into_iter().map(|edges| Ok(resolve_edges(CALL, &w, edges)?.entities)).collect::<Result<Vec<_>>>()?;
+    ops(CALL, &w, || solidcore_ops::fillet_variable_chains_from(&w, &picked, start, degree, knots, radii))?;
+    Ok(w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

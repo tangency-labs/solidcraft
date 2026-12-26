@@ -3417,7 +3417,7 @@ fn surface_loft_along_centerline(
 
 /// Whether `e` is work that was stopped (a cancel, out of fuel) rather than an answer about the
 /// input: it is passed on, never tried another way.
-fn stopped(e: &DocError) -> bool {
+pub(super) fn stopped(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()
@@ -4048,5 +4048,41 @@ mod tests {
         assert!(err.to_string().contains("the seam through [15, 0, 10] mm does not fit"), "{err}");
         assert_eq!(super::super::feature_failure_code(&err), None, "{err}");
         kernel::failure::clear();
+    }
+
+    /// A variable round of two edges that neither one blend after the other nor one blend of both
+    /// builds (#29650): the failure is the first blend's, in its words and with its code, though
+    /// the blend of both fails in the kernel after it.
+    #[test]
+    fn a_variable_round_of_two_edges_keeps_the_first_blends_failure() {
+        kernel::failure::clear();
+        let (body, picks) = thin_wall();
+        let start = Vec3::new(0.0, 0.0, 10.0);
+        let law = kernel::RadiusSpline::of_points(&[(0.0, 2.5), (1.0, 3.0)], false).unwrap();
+        let input = Traced::unnamed(body.clone());
+        let first = law_in_turns(input.clone(), &picks, start, &law, false, &mut None).expect_err("wider than the wall");
+        let code = super::super::feature_failure_code(&first);
+        assert!(code.is_some(), "{first}");
+        kernel::failure::clear();
+        assert!(law_in_one_blend(&body, &picks, start, &law, false).is_err(), "wider than the wall");
+        kernel::failure::clear();
+        let err = law_by_law(input, &picks, start, &law, false, &mut None).expect_err("wider than the wall");
+        assert_eq!(err.to_string(), first.to_string());
+        assert_eq!(super::super::feature_failure_code(&err), code, "{err}");
+        kernel::failure::clear();
+    }
+
+    /// Where both build, two edges that don't meet come to the same body in one blend as one after
+    /// the other (#29650): the same volume and faces, each edge with its own whole law.
+    #[test]
+    fn a_variable_round_of_two_edges_in_one_blend_is_the_one_in_turns() {
+        let (body, picks) = thin_wall();
+        let start = Vec3::new(0.0, 0.0, 10.0);
+        let law = kernel::RadiusSpline::of_points(&[(0.0, 0.3), (1.0, 0.6)], false).unwrap();
+        let (turns, _) = law_in_turns(Traced::unnamed(body.clone()), &picks, start, &law, false, &mut None).unwrap();
+        let one = law_in_one_blend(&body, &picks, start, &law, false).unwrap().expect("two chains");
+        let volume = |b: &kernel::Body| kernel::measure(b).unwrap().volume;
+        assert!((volume(&one) - volume(&turns)).abs() < 1e-9, "{} against {}", volume(&one), volume(&turns));
+        assert_eq!(one.face_count(), turns.face_count());
     }
 }

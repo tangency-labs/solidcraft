@@ -345,6 +345,7 @@ pub use blend_variable::fillet_variable;
 pub use blend_variable::fillet_variable_points;
 pub use blend_variable::fillet_variable_spline;
 pub use blend_variable::fillet_variable_spline_chain;
+pub use blend_variable::fillet_variable_spline_chains;
 pub use blend_variable::taper;
 pub use body::Body;
 pub use body::COLOUR_NAME_MAX;

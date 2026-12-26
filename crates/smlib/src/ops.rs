@@ -775,6 +775,38 @@ impl Brep {
         r
     }
 
+    /// Several tangent chains, each the edges nearest one of `chains` (each point within
+    /// `tolerance`), rounded in one blend, each with the whole radius law along it as
+    /// [`Brep::fillet_variable_chain`] runs it along one: chains that meet at a corner have their
+    /// rounds joined there, which one blend after another cannot always do.
+    pub fn fillet_variable_chains(
+        &self,
+        chains: &[Vec<[f64; 3]>],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chains(self.core(), chains, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        trace::made("fillet_variable_chains", &[self], &r, || {
+            let chains: Vec<_> = chains.iter().map(|edges| trace::picks(self, PickKind::Edge, edges, tolerance)).collect();
+            json!({"chains": chains, "start": start, "degree": degree, "knots": knots, "radii": radii})
+        });
+        r
+    }
+
+    /// [`Brep::fillet_variable_chains`] taking edge indices directly in SMLib's edge order instead
+    /// of picking by 3D proximity.
+    pub fn fillet_variable_chains_edges(&self, chains: &[Vec<usize>], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chains_edges(self.core(), chains, start, degree, knots, radii).map(Brep::made_core);
+        trace::made("fillet_variable_chains", &[self], &r, || {
+            let chains: Vec<_> = chains.iter().map(|edges| traced_edge_indices(edges)).collect();
+            json!({"chains": chains, "start": start, "degree": degree, "knots": knots, "radii": radii})
+        });
+        r
+    }
+
     /// The edges nearest to `edges` (each within `tolerance`), exactly those, cut by
     /// a chamfer `distance` back along the face whose outward normal leans most along `first`,
     /// and by `second` on the other, with bevelled corners (setbacks measured at each edge's

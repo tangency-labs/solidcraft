@@ -86,6 +86,7 @@ use solidcore::blend::fillet_law::{ProofWork, RunOn};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::blend::fillet_standard_solver::p2::curve_other_run_ons;
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
 };
@@ -13711,23 +13712,135 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    let once = || fillet_variable_chain_once(body, edges, start, degree, knots, radii, section);
-    let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
-    or_with_corners_after_the_trim(body, run, once)
+    let chains = [edges];
+    fillet_variable_chains_impl(body, &chains, start, degree, knots, radii, section)
 }
 
-/// [`fillet_variable_chain_from_section`]'s one attempt.
-fn fillet_variable_chain_once(
+/// Several open tangent chains rounded in one pass, each with the whole law along it as
+/// [`fillet_variable_chain_from`] runs it along one: the law of [`fillet_variable`] from the
+/// chain's end nearest `start` to its other end. Where two chains meet, at the corners a notch
+/// makes in a rim, their rounds are joined as a constant round of the same edges joins them,
+/// which a pass a chain cannot always do: the second would end on the first one's round.
+///
+/// # Errors
+/// As [`fillet_variable_chain_from`], for each of `chains`; [`Error::Argument`] for none, and
+/// for an edge in two of them.
+pub fn fillet_variable_chains_from(
     body: &Body,
-    edges: &[usize],
+    chains: &[Vec<usize>],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<()> {
+    let chains: Vec<&[usize]> = chains.iter().map(Vec::as_slice).collect();
+    let section = RoundSection::RollingBall;
+    fillet_variable_chains_impl(body, &chains, start, degree, knots, radii, section)
+}
+
+/// The other ways to run a variable round of the edges of `body` that `edges` gives on past their
+/// ends: those of the edge with the most of them ([`curve_other_run_ons`]). None where that can't
+/// be read: the round itself then says why.
+fn other_run_ons(
+    body: &Body,
+    edges: impl FnOnce(&Kernel, &Brep) -> solidcore::Result<Vec<EdgeId>>,
+) -> &'static [RunOn] {
+    let read = read_body("fillet_variable", body, |k, b| {
+        let mut most: &[RunOn] = &[];
+        for e in edges(k, b)? {
+            if let Some(curve) = &b.edge(e)?.curve {
+                let ways = curve_other_run_ons(k, curve, edge::tolerance(b, e)?)?;
+                if ways.len() > most.len() {
+                    most = ways;
+                }
+            }
+        }
+        Ok(Some(most))
+    });
+    read.ok().flatten().unwrap_or_default()
+}
+
+/// Runs `f`, a variable round, in each of `ways` past its edges' ends, each on the untouched body,
+/// until one builds. Where all are refused the first refusal is the answer, with what it noted.
+///
+/// # Errors
+/// Those of `f`; one that no run-on changes ([`stands_for_every_run_on`]) at once.
+fn first_run_on_that_builds(
+    ways: impl Iterator<Item = RunOn>,
+    f: impl Fn(RunOn) -> Result<()>,
+) -> Result<()> {
+    let mut refused = None;
+    for way in ways {
+        match f(way) {
+            Err(e) if !stands_for_every_run_on(&e) => {
+                refused = refused.or_else(|| {
+                    let failed = crate::session::failed_so_far();
+                    Some((e, crate::session::note(), failed))
+                });
+            }
+            done => return done,
+        }
+    }
+    let Some((e, note, failed)) = refused else {
+        return Err(Error::Argument);
+    };
+    crate::session::note_back(note);
+    crate::session::failure_back(failed);
+    Err(e)
+}
+
+/// [`RunOn::Held`] (and there [`held_run_on_first`]), then the ways that `others` gives
+/// ([`other_run_ons`], #29650), asked for only when the first is refused.
+fn held_then(others: impl FnOnce() -> &'static [RunOn]) -> impl Iterator<Item = RunOn> {
+    let others = std::iter::once_with(others).flatten().copied();
+    std::iter::once(RunOn::Held).chain(others)
+}
+
+/// [`fillet_variable_chain_from_section`] of each of `chains`, in one pass.
+fn fillet_variable_chains_impl(
+    body: &Body,
+    chains: &[&[usize]],
     start: [f64; 3],
     degree: usize,
     knots: &[f64],
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
+    let others = || {
+        other_run_ons(body, |_, b| {
+            let list = b.edge_list();
+            let picked = chains.iter().flat_map(|chain| chain.iter());
+            Ok(picked.filter_map(|&i| list.get(i).copied()).collect())
+        })
+    };
+    let run = |run_on| {
+        variable_round_tries(body, || {
+            fillet_variable_chains_once(body, chains, start, degree, knots, radii, section, run_on)
+        })
+    };
+    if chains.len() == 1 {
+        return first_run_on_that_builds(held_then(others), run);
+    }
+    // no round was built so before: the ways that stay clear of the edge's other end go
+    // first, as the held one can come out a little off the constant round there
+    let ways = others().iter().copied().chain([RunOn::Held]);
+    first_run_on_that_builds(ways, run)
+}
+
+/// [`fillet_variable_chains_impl`]'s one attempt, past its edges' ends as `run_on` says.
+#[allow(clippy::too_many_arguments)] // the plain call's, the section and the run-on
+fn fillet_variable_chains_once(
+    body: &Body,
+    chains: &[&[usize]],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
+    run_on: RunOn,
+) -> Result<()> {
     let contract = Contract::Closed;
-    if !law_ok(degree, knots, radii) || edges.is_empty() {
+    if !law_ok(degree, knots, radii) || chains.is_empty() || chains.iter().any(|c| c.is_empty()) {
         return Err(Error::Argument);
     }
     // the first and last radius below are the law's own at its ends
@@ -13740,45 +13853,41 @@ fn fillet_variable_chain_once(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
-    held_run_on_first(|run_on, curved, work| {
+    held_run_on_first(run_on, |run_on, curved, work| {
         or_without_rim_reach(|reach| {
             ConcaveTrim::run_or_retry(|trim| {
                 with_body("fillet_variable_chain", body, |k, b| {
                     let list = b.edge_list();
                     let mut ids = Vec::new();
-                    for &i in edges {
-                        let Some(&e) = list.get(i) else {
-                            return Ok(Err(Error::Argument));
-                        };
-                        if ids.contains(&e) {
-                            return Ok(Err(Error::Argument));
-                        }
-                        ids.push(e);
-                    }
-                    curved.set(beside_a_curved_face(b, &ids)?);
+                    let mut laws = Vec::new();
                     let [x, y, z] = start;
-                    let Some(laws) = FilletLaw::chain_of_radii(
-                        k,
-                        b,
-                        &ids,
-                        Vec3::new(x, y, z),
-                        degree,
-                        knots,
-                        radii,
-                    )?
-                    else {
-                        return Ok(Err(Error::Unsupported(
-                            "a radius law along edges that are not one open tangent chain",
-                        )));
-                    };
-                    let laws = laws
-                        .into_iter()
-                        .map(|law| {
+                    let start = Vec3::new(x, y, z);
+                    for &edges in chains {
+                        let first = ids.len();
+                        for &i in edges {
+                            let Some(&e) = list.get(i) else {
+                                return Ok(Err(Error::Argument));
+                            };
+                            if ids.contains(&e) {
+                                return Ok(Err(Error::Argument));
+                            }
+                            ids.push(e);
+                        }
+                        let chain = ids.get(first..).unwrap_or_default();
+                        let Some(along) =
+                            FilletLaw::chain_of_radii(k, b, chain, start, degree, knots, radii)?
+                        else {
+                            return Ok(Err(Error::Unsupported(
+                                "a radius law along edges that are not one open tangent chain",
+                            )));
+                        };
+                        laws.extend(along.into_iter().map(|law| {
                             law.with_section(section)
                                 .with_run_on(run_on)
                                 .with_proof_work(work)
-                        })
-                        .collect();
+                        }));
+                    }
+                    curved.set(beside_a_curved_face(b, &ids)?);
                     let expect = blend_expect(k, b, contract)?;
                     let (r0, r1) = (
                         radii.first().copied().unwrap_or(0.0),
@@ -13792,7 +13901,7 @@ fn fillet_variable_chain_once(
                         earlier: &[],
                         patches: false,
                         overflow: None,
-                        // one chain: its rounds run on into each other, none turns at a side edge
+                        // a chain's rounds run on into each other; two chains' meet as a constant round's
                         turn: Turn::Mitre,
                         edge_turns: &[],
                         chamfer_corner: ChamferCorner::Mitre,
@@ -13819,26 +13928,21 @@ fn fillet_variable_chain_once(
 ///
 /// The held round goes first, so a round it builds stays the one it was: neither run-on builds
 /// every round the other does. Where both are refused the first refusal is the answer, unless it
-/// names no reason of its own.
+/// names no reason of its own. Any other `run_on` than [`RunOn::Held`] is run alone.
 ///
 /// # Errors
 /// Those of `f`; a cancellation, a stop for fuel or a body changed meanwhile at once.
 fn held_run_on_first<T>(
+    run_on: RunOn,
     f: impl Fn(RunOn, &std::cell::Cell<bool>, &ProofWork) -> Result<T>,
 ) -> Result<T> {
     let curved = std::cell::Cell::new(false);
     let work = ProofWork::default();
+    if run_on != RunOn::Held {
+        return f(run_on, &curved, &work);
+    }
     let held = match f(RunOn::Held, &curved, &work) {
-        Err(
-            e @ (Error::Cancelled
-            | Error::OutOfFuel { .. }
-            | Error::ChangedMeanwhile
-            | Error::Invariant { .. }
-            | Error::Internal(_)
-            | Error::Argument
-            // the face beside the edge narrows to a point: no run-on changes that
-            | Error::FaceClosesToPoint { .. }),
-        ) => return Err(e),
+        Err(e) if stands_for_every_run_on(&e) => return Err(e),
         Err(e) if curved.get() => e,
         other => return other,
     };
@@ -13854,6 +13958,21 @@ fn held_run_on_first<T>(
         Err(_) => Err(held),
         made => made,
     }
+}
+
+/// Whether `e` ends a variable round whatever other run-ons there are to try.
+const fn stands_for_every_run_on(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::Invariant { .. }
+            | Error::Internal(_)
+            | Error::Argument
+            // the face beside the edge narrows to a point: no run-on changes that
+            | Error::FaceClosesToPoint { .. }
+    )
 }
 
 /// Whether a face beside one of `edges` of `b` is not on a plane.
@@ -13891,13 +14010,32 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    let once = || {
-        fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section,
-        )
+    let others = || {
+        other_run_ons(body, |k, b| {
+            let mut chain = asked_edges_on(b, order, &[edge]).unwrap_or_default();
+            let on = runs_on_across_seams(k, &mut b.clone_standing_for_self()?, &chain, 10.0)?;
+            chain.extend(on.into_iter().map(|piece| piece.edge));
+            Ok(chain)
+        })
     };
-    let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
-    or_with_corners_after_the_trim(body, run, once)
+    first_run_on_that_builds(held_then(others), |run_on| {
+        variable_round_tries(body, || {
+            fillet_variable_once(
+                body, order, edge, start, degree, knots, radii, contract, section, run_on,
+            )
+        })
+    })
+}
+
+/// `once`, one attempt at a variable round of edges of `body`, with all the tries a refused one
+/// gets: [`law_corners_or_as_before`], [`or_with_trace_ends_closed`] and
+/// [`or_with_corners_after_the_trim`].
+///
+/// # Errors
+/// Those of `once`.
+fn variable_round_tries(body: &Body, once: impl Fn() -> Result<()>) -> Result<()> {
+    let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, &once));
+    or_with_corners_after_the_trim(body, run, &once)
 }
 
 /// COMPROMISE (tangency-labs/solidcraft#41070): `run`, a variable round with all it tries, and,
@@ -13985,6 +14123,7 @@ fn fillet_variable_once(
     radii: &[f64],
     contract: Contract,
     section: RoundSection,
+    run_on: RunOn,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -13999,7 +14138,7 @@ fn fillet_variable_once(
     if matches!(start, VariableStart::Point(p) if p.iter().any(|x| !x.is_finite())) {
         return Err(Error::Argument);
     }
-    held_run_on_first(|run_on, curved, work| {
+    held_run_on_first(run_on, |run_on, curved, work| {
         or_without_rim_reach(|reach| {
             ConcaveTrim::run_or_retry(|trim| {
                 with_body("fillet_variable", body, |k, b| {

@@ -85,7 +85,22 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     let checked = || crate::checks::fillet_variable_chain(edges, start, spline);
     body.require_brep("fillet")?;
     checked()?;
-    let made = crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?;
+    checked_round(crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?)
+}
+
+/// Fillet several tangent chains in one blend, each of `chains` with the whole radius `spline`
+/// along it as [`fillet_variable_spline_chain`] runs it along one. Chains that meet at a corner
+/// (a rim and the notch cut through it) have their rounds joined there as a constant round's are.
+pub fn fillet_variable_spline_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "fillet_variable_spline_chains");
+    let checked = || crate::checks::fillet_variable_chains(chains, start, spline);
+    body.require_brep("fillet")?;
+    checked()?;
+    checked_round(crate::blend_smlib::fillet_variable_chains(body, chains, start, spline)?)
+}
+
+/// `made`, a round along tangent chains, where SMLib's check passes it.
+fn checked_round(made: Body) -> Result<Body> {
     // SMLib can build a law that varies along a chain through a curved edge with its round's
     // edges off its surfaces; refused here, so a caller can round the picked edge alone instead
     // GATE: kept only on a check that ran; one SMLib's check does not run on is refused (gate)

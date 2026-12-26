@@ -1076,6 +1076,18 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Several tangent chains of `body` rounded together, each of `chains` as
+    /// [`HeldKernel::fillet_variable_chain`] rounds one. `None`: the router runs solidcore's.
+    fn fillet_variable_chains(
+        &self,
+        _body: &dyn HeldBody,
+        _chains: &[Vec<crate::Vec3>],
+        _start: crate::Vec3,
+        _law: &crate::op_values::RadiusSpline,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A constant round of the edges of `body` nearest `edges` at `radius`; where that is too
     /// large, each edge it does not fit on alone tapered to the room along it. The result held by
     /// this kernel, with its history over `[body]`, and the taper of each edge in `edges`' order

@@ -333,6 +333,16 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::fillet_variable_spline_chain(Self::own(body)?, edges, start, law))
     }
 
+    fn fillet_variable_chains(
+        &self,
+        body: &dyn HeldBody,
+        chains: &[Vec<solidcore_record::Vec3>],
+        start: solidcore_record::Vec3,
+        law: &solidcraft_kernel_api::op_values::RadiusSpline,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_variable_spline_chains(Self::own(body)?, chains, start, law))
+    }
+
     fn fillet_tapered(
         &self,
         body: &dyn HeldBody,

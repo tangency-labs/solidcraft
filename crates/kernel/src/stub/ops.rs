@@ -2116,6 +2116,15 @@ pub fn fillet_variable_spline_chain(_body: &Body, _edges: &[Vec3], _start: Vec3,
     refused("fillet variable spline chain")
 }
 
+/// Fillet several chains of edges in one blend, each of `chains` with the radius `spline` along the
+/// whole of it from its end nearest `start`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_variable_spline_chains(_body: &Body, _chains: &[Vec<Vec3>], _start: Vec3, _spline: &RadiusSpline) -> Result<Body> {
+    refused("fillet variable spline chains")
+}
+
 /// A two-sided patch: one face that meets boundary `i` at the continuity its `order` asks for (G0 up
 /// to G3), with `samples` stations every boundary must carry and `crown` shaping the middle of the
 /// patch without touching any boundary condition (0 the plain blend, up to 3 fuller, down to -0.9

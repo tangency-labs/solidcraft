@@ -88,6 +88,21 @@ pub enum RunOn {
     /// end's, or where the trace turns back (#32976): it reaches further at the end where
     /// the radius grows. Builds rounds the held run-on is too short for, and the reverse.
     PerEnd,
+    /// As [`Self::Held`], but on an edge that nearly closes on itself (a rim with a notch,
+    /// #29650) the trace and the edge's extension stop half of the way to where its two ends
+    /// meet.
+    ShortOfOtherEnd,
+    /// As [`Self::ShortOfOtherEnd`], and a point whose foot is on the edge's extension past one
+    /// end, but which lies nearer the edge's other end, takes its station past that one.
+    NearerEnd,
+}
+
+impl RunOn {
+    /// Whether the edge's own run-on stops short of its other end.
+    #[must_use]
+    pub const fn stops_short(self) -> bool {
+        matches!(self, Self::ShortOfOtherEnd | Self::NearerEnd)
+    }
 }
 
 /// The pieces the short proofs of one fillet have enclosed (not upstream, #32976), counted across
@@ -171,11 +186,11 @@ impl FilletLaw {
 
     /// Whether the round's surface is proved with coarser pieces and a limit on the work
     /// ([`crate::blend::fillet_section::section::GnSectionFsg::proving_shortly`], #32976): a
-    /// round that runs on per end, or along a chain that was refused before. A round tried
-    /// before is proved as it was.
+    /// round that runs on in another way than [`RunOn::Held`], or along a chain that was refused
+    /// before. A round tried before is proved as it was.
     #[must_use]
     pub fn proves_shortly(&self) -> bool {
-        self.short_proof || self.run_on == RunOn::PerEnd
+        self.short_proof || self.run_on != RunOn::Held
     }
 
     /// This law counting its short proofs in `work`, the whole fillet's.
