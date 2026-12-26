@@ -7,6 +7,7 @@ use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::mesh_distance::box_gap;
+use solidcraft_geom::prelude::*;
 
 use super::nearest_lists;
 use crate::Session;
