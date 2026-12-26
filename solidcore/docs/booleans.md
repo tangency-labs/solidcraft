@@ -1250,8 +1250,10 @@ What the port does today:
   arc over it, at most the sagitta R − √(R² − c²/4) = δ apart. The circles must be the same and
   on both surfaces to half of δ (two rims a hair apart are not). Within twice the intersection
   tolerance each band takes the class of the point a hundred intersection tolerances off its
-  middle, away from the other band. There is no lower bound: the circles are imprinted below the
-  contact tolerance too.
+  middle, away from the other band: the region the other band's face bounds on that side, read
+  from the face itself. (A ray cast from that point can pass a thin band within its edges'
+  tolerance and meet nothing, and took a point inside a ring for one outside.) There is no lower
+  bound: the circles are imprinted below the contact tolerance too.
   The same proof holds for any two coaxial surfaces whose meridians are a line and a circle or
   two circles (#34750): a torus about the axis of a cylinder, a cone, a plane square to it or a
   ball centred on it, and two tori. Each circle meridian passes through both of the circles'

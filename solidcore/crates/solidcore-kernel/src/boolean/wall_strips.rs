@@ -76,7 +76,8 @@
 //! surfaces, to half of that: a sphere's rim beside a bore's, 1.5e-5 from it, with the circle the
 //! two cross in 2e-5 above, bounds two such bands that share one circle and do not bulge past
 //! each other. The witness lies off the middle of `f`'s arc on the bisector, on the side away
-//! from `g`'s arc.
+//! from `g`'s arc. Its region is the one `g` bounds on that side, read from `g`'s own two sides
+//! ([`region_beside`]).
 //!
 //! A torus's own seam circle, its outer equator, splits a band there into two faces ([`bands`]).
 //! Two faces of one torus or sphere that share a circle are together such a band where the
@@ -161,10 +162,14 @@ use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
+use crate::nurbs::knots::Side;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
+use crate::topology::face::p2::face_side_regions;
 use crate::topology::face::{self, p4 as face4};
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, RegionId, VertexId};
 
 const OP_CROSSED_CYLINDER: &str = "boolean::wall_strips::crossed_cylinder_lens_witness";
 
@@ -225,6 +230,24 @@ fn has_solid_region(b: &Brep) -> Result<bool> {
     Ok(false)
 }
 
+/// What tells the class of a strip or band ([`strip_witness`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Witness {
+    /// The point whose class it takes.
+    pub(crate) point: Point3,
+    /// The region of the other operand that point is in, where that operand's own wall tells it.
+    pub(crate) region: Option<RegionId>,
+}
+
+impl From<Point3> for Witness {
+    fn from(point: Point3) -> Self {
+        Self {
+            point,
+            region: None,
+        }
+    }
+}
+
 /// Where face `f` of `source` is a strip of a wall of `opposite` (the module's proof): the
 /// point whose class it takes, a hundred intersection tolerances inside that wall from the
 /// strip's middle; `None` where it is not proved to be one or `opposite` is not a solid.
@@ -237,7 +260,7 @@ pub(crate) fn strip_witness(
     source: &Brep,
     f: FaceId,
     opposite: &Brep,
-) -> Result<Option<Point3>> {
+) -> Result<Option<Witness>> {
     if !has_solid_region(opposite)? {
         return Ok(None);
     }
@@ -245,7 +268,7 @@ pub(crate) fn strip_witness(
         return Ok(Some(witness));
     }
     if let Some(witness) = plane_strip_witness(k, source, f, opposite)? {
-        return Ok(Some(witness));
+        return Ok(Some(witness.into()));
     }
     let Some(own) = cylinder(source, f)? else {
         return Ok(None);
@@ -271,10 +294,10 @@ pub(crate) fn strip_witness(
         }
     }
     if walls.is_empty() {
-        return crossed_cylinder_lens_witness(k, source, f, &own, opposite);
+        return Ok(crossed_cylinder_lens_witness(k, source, f, &own, opposite)?.map(Witness::from));
     }
     let Some(boundary) = boundary(k, source, f, &own)? else {
-        return crossed_cylinder_lens_witness(k, source, f, &own, opposite);
+        return Ok(crossed_cylinder_lens_witness(k, source, f, &own, opposite)?.map(Witness::from));
     };
     for (g, wall, distance, overlap) in walls {
         let size = boundary
@@ -341,9 +364,9 @@ pub(crate) fn strip_witness(
         }
         let step = (WITNESS_STEP * reach).min(0.5 * wall.radius);
         let middle = own.origin + (0.5 * (lo + hi)) * own.axis;
-        return Ok(Some(middle + (own.radius + step) * towards));
+        return Ok(Some((middle + (own.radius + step) * towards).into()));
     }
-    crossed_cylinder_lens_witness(k, source, f, &own, opposite)
+    Ok(crossed_cylinder_lens_witness(k, source, f, &own, opposite)?.map(Witness::from))
 }
 
 /// Whether face `f` of `source` is a cylinder's wall ([`outside_sliver`]).
@@ -956,13 +979,14 @@ fn meridian(
 
 /// Where face `f` of `source` and a face of `opposite` are the two bands between the circles
 /// two coaxial surfaces of revolution cross in (the module's proof): the point whose class `f`
-/// takes, a hundred intersection tolerances off its middle, away from the other band; `None`
-/// where they are not proved to be.
+/// takes, a hundred intersection tolerances off its middle, away from the other band, with the
+/// region the other band's face bounds on that side ([`region_beside`]); `None` where they are
+/// not proved to be.
 ///
 /// # Errors
 ///
 /// Those of the queries of the faces, edges, vertices and curves.
-fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result<Option<Point3>> {
+fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result<Option<Witness>> {
     let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
     let contact = contact_tol_3d(k);
     let own_axis = meridian(source, f, None, reach)?;
@@ -1037,10 +1061,59 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
             if witness.0 <= 0.0 {
                 continue;
             }
-            return Ok(Some(at(witness)));
+            let along = step * (normal.0 * out + normal.1 * axis);
+            let beside = theirs
+                .faces
+                .iter()
+                .find_map(|(face, rings)| Some((*face, other.arc_middle(rings)?)));
+            let region = match beside {
+                Some((face, foot)) => region_beside(k, opposite, face, at(foot), along)?,
+                None => None,
+            };
+            return Ok(Some(Witness {
+                point: at(witness),
+                region,
+            }));
         }
     }
     Ok(None)
+}
+
+/// The region face `g` of `b` bounds on the side `along` points to, at `foot`, a point of its
+/// surface; `None` where the kernel gives no normal there. Read from the face's own two sides:
+/// a ray cast from a point a hair off a thin band can pass the band's edges within their
+/// tolerance and meet nothing, and took a point inside a ring for one outside it (#29892).
+///
+/// # Errors
+///
+/// Those of the queries of the face, its surface and its two sides.
+fn region_beside(
+    k: &Kernel,
+    b: &Brep,
+    g: FaceId,
+    foot: Point3,
+    along: Vec3,
+) -> Result<Option<RegionId>> {
+    let Some(surface) = b.face(g)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let normal = surface
+        .drop_point::<NoObject>(k, foot, &domain, &DropPointOptions::default())
+        .and_then(|at| surface.evaluate_normal(k, at.result_uv, Side::Left, Side::Left));
+    let towards = match normal {
+        Ok(normal) => normal.dot(along),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let [above, below] = face_side_regions(b, g)?;
+    Ok(if towards > 0.0 {
+        above
+    } else if towards < 0.0 {
+        below
+    } else {
+        None
+    })
 }
 
 /// Where `mine`, on the meridian `own`, and `theirs`, on `other`, are the two bands between one

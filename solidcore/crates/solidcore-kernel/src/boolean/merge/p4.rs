@@ -3270,7 +3270,8 @@ fn witness(
 /// Not upstream (#18235): where face `f` of `source` is a strip of a wall of `opposite` that
 /// it crosses by a hair past the contact tolerance, its distance from that wall proved within
 /// the tolerance ([`strip_witness`], docs/booleans.md §6), the region of `opposite` it lies in:
-/// the region of the point just inside that wall, classified with the boundary solve. `None`
+/// the region of the point just inside that wall, read from the wall's face where the proof names
+/// it, else classified with the boundary solve. `None`
 /// where `f` is no such strip, or the point finds no region. A band between the two circles two
 /// coaxial surfaces of revolution cross in is read the same way (#29896, #34750).
 ///
@@ -3287,12 +3288,15 @@ fn strip_region(
     let Some(witness) = strip_witness(source_k, source, f, opposite)? else {
         return Ok(None);
     };
+    if witness.region.is_some() {
+        return Ok(witness.region);
+    }
     let query = BrepQuery::of_brep(opposite);
     let located = ignored(p1::classify_point_editing_disabled(
         opposite_k,
         &query,
         opposite,
-        witness,
+        witness.point,
         crate::math::EFF_ZERO,
         true,
     ))?;
