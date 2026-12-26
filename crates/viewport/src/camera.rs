@@ -38,6 +38,21 @@ impl Mat4 {
     }
 }
 
+/// The step a depth is rounded by where the backend rewrites it as `2z - w` (wgpu on OpenGL and
+/// WebGL, without clip control): 2⁻²⁴ of `w`, so reversed depth keeps none of its fine steps
+/// near 0 and resolves `2⁻²⁴ · depth² / near` at `depth` from the eye.
+const ROUNDED_DEPTH: f64 = 1.0 / 16_777_216.0;
+
+/// The depth step such a rounded buffer is to resolve at the target, as a share of the orbit
+/// distance: 2⁻¹⁴ (0.02 mm at 300 mm).
+const TARGET_STEP: f64 = 1.0 / 16_384.0;
+
+/// The nearest near plane at which a rounded depth ([`ROUNDED_DEPTH`]) still resolves `step` at
+/// `depth` from the eye.
+fn near_for_depth_step(depth: f64, step: f64) -> f64 {
+    ROUNDED_DEPTH * depth * depth / step
+}
+
 /// Named view orientations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -709,6 +724,18 @@ impl Camera {
         // so a close view (see `hold_min_distance`) still sees what is in front of the eye (#16628).
         (near.min((depth * 0.5).max((self.distance * 1e-3).clamp(1e-6, 1e-3))), far)
     }
+    /// [`Camera::clip_bounds`] for a depth buffer that loses the floats' fine steps near 0
+    /// (OpenGL): in perspective the near plane stays far enough out, 1/1024 of the orbit
+    /// distance, for the faces at the target to keep their order. What is nearer the eye than
+    /// that is clipped. With the near plane at 1 µm, a face 300 mm away was resolved to 5 mm
+    /// and hidden faces showed through (#36345).
+    pub fn clip_bounds_rounded(&self, bounds: &Bounds) -> (f64, f64) {
+        let (near, far) = self.clip_bounds(bounds);
+        if self.fov <= 0.0 {
+            return (near, far);
+        }
+        (near.max(near_for_depth_step(self.distance, self.distance * TARGET_STEP)), far)
+    }
     /// Projection to clip space (OpenGL/wgpu style, depth 0..1).
     pub fn proj(&self, aspect: f64, near: f64, far: f64) -> Mat4 {
         let aspect = if aspect.is_finite() && aspect > 1e-6 { aspect } else { 1.0 };
@@ -729,6 +756,11 @@ impl Camera {
     /// View-projection using the current scene bounds to admit nearby components.
     pub fn view_proj_bounds(&self, aspect: f64, bounds: &Bounds) -> Mat4 {
         let (n, f) = self.clip_bounds(bounds);
+        self.proj(aspect, n, f).mul(&self.view())
+    }
+    /// [`Camera::view_proj_bounds`] with the planes of [`Camera::clip_bounds_rounded`].
+    pub fn view_proj_bounds_rounded(&self, aspect: f64, bounds: &Bounds) -> Mat4 {
+        let (n, f) = self.clip_bounds_rounded(bounds);
         self.proj(aspect, n, f).mul(&self.view())
     }
     /// World point → pixel coordinates (x right, y down) and depth (0 near … 1 far).
@@ -1398,6 +1430,23 @@ mod tests {
             depth(near, late) <= depth(far, late) || depth(near, late) <= 0.0,
             "the f32 turn is exact here; this test no longer covers the fault"
         );
+    }
+
+    /// A depth rewritten as `2z - w` is rounded by 2⁻²⁴, so it resolves `2⁻²⁴ · z² / near` at
+    /// `z`. For a step of z / 2¹⁴ the near plane is z / 2¹⁰: 300 / 1024 = 0.29296875 at 300.
+    #[test]
+    fn a_rounded_depth_keeps_the_near_plane_out() {
+        assert_eq!(near_for_depth_step(300.0, 300.0 / 16_384.0), 0.292_968_75);
+        let around = Bounds { min: Vec3::new(-1000.0, -1000.0, -1000.0), max: Vec3::new(1000.0, 1000.0, 1000.0) };
+        let cam = Camera { distance: 300.0, fov: 0.6, ..Default::default() };
+        // The eye is inside the box: the usual near plane is 1 µm.
+        assert_eq!(cam.clip_bounds(&around).0, 1e-3);
+        assert_eq!(cam.clip_bounds_rounded(&around), (0.292_968_75, cam.clip_bounds(&around).1));
+        // A close view's near plane (distance / 1000) is already further out than distance / 1024.
+        let close = Camera { distance: 0.5, ..cam };
+        assert_eq!(close.clip_bounds_rounded(&around), close.clip_bounds(&around));
+        let flat = Camera { fov: 0.0, ..cam };
+        assert_eq!(flat.clip_bounds_rounded(&around), flat.clip_bounds(&around));
     }
 
     /// Orbiting about a point keeps it on its pixel, with and without perspective and roll.
