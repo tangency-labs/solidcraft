@@ -661,7 +661,7 @@ fn a_long_list_of_checks_keeps_what_needs_attention() {
             .chain(std::iter::repeat_n(row(StatedStatus::NotChecked, Some(StatedReason::MeshBody)), unchecked))
             .chain(std::iter::repeat_n(row(StatedStatus::Differs, None), differing))
             .collect();
-        let checks = FileChecks::new(&StatedChecks { rows, not_stated: 5 });
+        let checks = FileChecks::new(&StatedChecks { rows, not_stated: 5, ..StatedChecks::default() });
         assert_eq!((checks.matches, checks.differs, checks.not_checked, checks.not_stated), (matching, differing, unchecked, 5));
         let listed = |status| checks.rows.iter().filter(|r| r.status == status).count();
         assert!(

@@ -231,6 +231,7 @@ const FILE_EXTENSIONS: &[&str] = &[
 const FILE_PATH_COMMANDS: &[&str] = &[
     "assembly.bom",
     "assembly.propagate",
+    "file.check_step",
     "inspect.where_used",
     "motion.study",
     "inspect.compare_picture",
@@ -256,6 +257,7 @@ fn reads_only(id: &str) -> bool {
                 | "render.status"
                 | "render.backends"
                 | "render.settings.get"
+                | "file.check_step"
                 | "file.slicers"
                 | "file.apps"
                 | "engine.describe"

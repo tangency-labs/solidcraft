@@ -49,7 +49,13 @@ const SOLID_ITEMS: [&str; 4] = ["MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "FACET
 /// How far a volume, an area or a centre may be from the file's figure, as a fraction of it (of
 /// the part's size, for a centre): validation properties are written to a few significant
 /// figures, and the bodies are measured far finer than that.
-const RELATIVE: f64 = 1e-3;
+pub const RELATIVE: f64 = 1e-3;
+
+/// Whether the file lists the item `e` as a solid ([`SOLID_ITEMS`]), any of its partial records
+/// counting: its part's volume, area and centre are the solids'.
+pub fn is_solid(e: &Entity) -> bool {
+    e.records.iter().any(|r| SOLID_ITEMS.contains(&r.name.as_str()))
+}
 
 /// What a property states, in millimetres, in the part's coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -503,7 +509,7 @@ fn totals(ex: &Exchange, part: &Part, sheets: bool, measured: &BTreeMap<usize, M
     for i in &part.items {
         let Some(k) = i.body else { return Totals::Not(Reason::NotImported) };
         let e = ex.get(i.item);
-        let solid = e.is_some_and(|e| e.records.iter().any(|r| SOLID_ITEMS.contains(&r.name.as_str())));
+        let solid = e.is_some_and(is_solid);
         if solid != sheets && e.is_some_and(tessellated::is_item) {
             mesh = true;
             continue;

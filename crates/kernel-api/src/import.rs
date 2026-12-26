@@ -276,6 +276,31 @@ pub struct StatedChecks {
     pub rows: Vec<StatedCheck>,
     /// The parts and assemblies the file states no value for: nothing about them was checked.
     pub not_stated: usize,
+    /// How far a value may be from what came in and still match, as a fraction of the file's value,
+    /// or of the part's size for a centre (0: a report saved before it was kept).
+    #[serde(default)]
+    pub limit: f64,
+    /// How many parts the file has, and how many it states a volume, an area or a centre for.
+    #[serde(default)]
+    pub parts: StatedParts,
+}
+
+/// The parts of a file, and how many of them it states each value for, whatever came of it. A part
+/// is a product with solids or surfaces of its own, counted once however often the file places it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatedParts {
+    /// Every part.
+    pub all: usize,
+    /// Those with a solid: the parts that can have a volume.
+    pub with_solids: usize,
+    /// The parts with a solid that have a value for their volume.
+    pub volume: usize,
+    /// The parts that have a value for their area, the solids' or the surface bodies'.
+    pub area: usize,
+    /// The parts that have a value for their centre, the solids' or the surface bodies'.
+    pub centre: usize,
+    /// Bodies the file lists outside every product: it can state no value for them.
+    pub loose_bodies: usize,
 }
 
 impl StatedChecks {

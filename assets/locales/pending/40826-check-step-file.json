@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.file.check_step": "Check STEP File"
+  },
+  "ar": {
+    "cmd.file.check_step": "التحقق من ملف STEP"
+  },
+  "de": {
+    "cmd.file.check_step": "STEP-Datei prüfen"
+  },
+  "he": {
+    "cmd.file.check_step": "בדיקת קובץ STEP"
+  },
+  "ja": {
+    "cmd.file.check_step": "STEP ファイルを確認"
+  },
+  "ko": {
+    "cmd.file.check_step": "STEP 파일 확인"
+  },
+  "vi": {
+    "cmd.file.check_step": "Kiểm tra tệp STEP"
+  },
+  "zh": {
+    "cmd.file.check_step": "检查 STEP 文件"
+  }
+}

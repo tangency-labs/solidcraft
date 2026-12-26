@@ -470,6 +470,9 @@ struct Reader {
     /// its definition, whether it places products of its own, its world placement and its solids
     /// (planned-solid indices).
     read_parts: Vec<(u64, bool, M4, Vec<usize>)>,
+    /// The parts the file's values are counted against: each product the walk read with bodies of
+    /// its own, and whether one of them is a solid.
+    shaped: HashMap<u64, bool>,
     /// The walk stopped at [`MAX_BODIES`]: some solids were left out without a trace in the tree.
     bodies_cut: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities as closed surface bodies (`true`)
@@ -533,6 +536,7 @@ impl Reader {
             stated: None,
             places: HashMap::new(),
             read_parts: Vec::new(),
+            shaped: HashMap::new(),
             bodies_cut: false,
             closed_surface_models: true,
         }
@@ -1930,6 +1934,11 @@ impl Reader {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
         self.walk_owner = None;
+        if self.stated.is_some() && !bodies.is_empty() && !self.shaped.contains_key(&pd) {
+            let solid = |i: &usize| self.plan.get(*i).and_then(|p| self.ex.get(p.item)).is_some_and(solidcore_step::validation::is_solid);
+            let solid = bodies.iter().any(solid);
+            self.shaped.insert(pd, solid);
+        }
         let children = self.children.get(&pd).cloned().unwrap_or_default();
         if self.stated.as_ref().is_some_and(|values| !values.stated.is_empty()) {
             self.read_parts.push((pd, !children.is_empty(), world, bodies.clone()));

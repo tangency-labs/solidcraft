@@ -377,7 +377,7 @@ pub fn read(bytes: &[u8]) -> Option<(StampedKind, Option<ExportStamp>)> {
         let packet = find(bytes, b"<?xpacket begin").and_then(|start| find(&bytes[start..], b"<?xpacket end").map(|end| &bytes[start..start + end]));
         return Some((StampedKind::Pdf, packet.and_then(|packet| from_elements(&String::from_utf8_lossy(packet)))));
     }
-    if bytes.starts_with(b"ISO-10303-21;") {
+    if crate::is_step(bytes) {
         let header = &bytes[..bytes.len().min(STEP_HEADER_BYTES)];
         let text = String::from_utf8_lossy(header);
         let found =

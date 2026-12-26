@@ -4,10 +4,14 @@
 //! not checked. solidcore reads and compares them ([`solidcore_step::validation`]); here they get
 //! the names of the parts and their words.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use solidcore_step::validation::{Compared, Kind, Measured, Outcome, Part, PartItem, Quantity, Reason, Row, Stated, Subject, check, covered};
-use solidcraft_kernel_api::import::{IssueKind, StatedCheck, StatedChecks, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue};
+use solidcore_step::validation::{
+    Compared, Kind, Measured, Outcome, Part, PartItem, Quantity, RELATIVE, Reason, Row, Stated, Subject, check, covered,
+};
+use solidcraft_kernel_api::import::{
+    IssueKind, StatedCheck, StatedChecks, StatedParts, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue,
+};
 
 use super::p21::Param;
 use super::{IDENTITY, M4, Reader, placement_inverse};
@@ -53,8 +57,34 @@ impl Reader {
         };
         self.note_stated(&values.unchecked);
         rows.extend(values.unchecked);
+        let parts = self.stated_parts(&rows);
         let mut room = MAX_PATHS;
-        Some(StatedChecks { rows: rows.iter().map(|r| self.stated_check(r, &mut room)).collect(), not_stated })
+        Some(StatedChecks { rows: rows.iter().map(|r| self.stated_check(r, &mut room)).collect(), not_stated, limit: RELATIVE, parts })
+    }
+
+    /// The parts the walk read and how many of them have a value of each kind among `rows`. A value
+    /// for an assembly is a total over the parts it places, so it is none for the bodies the
+    /// assembly has itself.
+    fn stated_parts(&self, rows: &[Row]) -> StatedParts {
+        let (mut volume, mut area, mut centre) = (HashSet::new(), HashSet::new(), HashSet::new());
+        for row in rows {
+            let Subject::Product(pd) = row.subject else { continue };
+            let Some(solid) = self.shaped.get(&pd).filter(|_| !self.places_parts(pd)) else { continue };
+            match row.kind {
+                Kind::Volume if *solid => volume.insert(pd),
+                Kind::Area | Kind::WettedArea | Kind::SheetArea => area.insert(pd),
+                Kind::Centre | Kind::SheetCentre => centre.insert(pd),
+                _ => false,
+            };
+        }
+        StatedParts {
+            all: self.shaped.len(),
+            with_solids: self.shaped.values().filter(|solid| **solid).count(),
+            volume: volume.len(),
+            area: area.len(),
+            centre: centre.len(),
+            loose_bodies: self.plan.iter().filter(|p| self.batches.get(p.batch).is_some_and(|b| b.owner.is_none())).count(),
+        }
     }
 
     /// What came of the figures `stated`. Only the bodies they cover are measured, each taken back

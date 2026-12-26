@@ -745,7 +745,7 @@ fn check_step_body_index(path: &str, options: &StepOptions, cmd: &str) -> Result
 
 /// The warning, logged, for a STEP file that may need more memory than the machine can spare,
 /// before it is read (#15588). The file is opened all the same: a valid file is never refused.
-fn memory_warning(path: &str) -> Option<String> {
+pub(super) fn memory_warning(path: &str) -> Option<String> {
     let size = solidcraft_io::vfs::len(path).ok()?;
     solidcraft_io::limits::memory_warning(path, size)
 }

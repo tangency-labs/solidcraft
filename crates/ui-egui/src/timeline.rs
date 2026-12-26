@@ -2622,6 +2622,7 @@ mod tests {
                     row(StatedStatus::NotChecked, 1),
                 ],
                 not_stated: 4,
+                ..StatedChecks::default()
             }),
             ..Default::default()
         };

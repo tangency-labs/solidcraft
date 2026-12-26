@@ -2,7 +2,7 @@ use crate::services::tess::EvaluateMesh as _;
 use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::import::{StatedCheck, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue};
+use solidcraft_kernel_api::import::{StatedCheck, StatedParts, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue};
 
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, measure, revolve, sphere, step_export, torus};
@@ -12469,6 +12469,32 @@ fn values_of_assemblies_placements_and_faces_are_not_checked() {
     );
     // A file that states nothing has no rows and no warning, and says how much that is.
     assert_eq!(stated_rows(&two_instance_assembly()), (Vec::new(), 2));
+}
+
+/// The report counts the parts a file has and those it states each value for (#40826): a part placed
+/// twice is one part, two volumes for it are one part's, a value of the assembly is none of its
+/// parts', a part of surfaces can't have a volume, and a solid outside every product is no part.
+#[test]
+fn the_report_counts_the_parts_a_file_states_each_value_for() {
+    let parts = |text: &str| step_import(text).unwrap().report.stated.expect("a whole file read by our reader").parts;
+    let one_solid = StatedParts { all: 1, with_solids: 1, ..StatedParts::default() };
+    let assembly = two_instance_assembly();
+    assert_eq!(parts(&assembly), one_solid, "the assembly has no bodies of its own");
+
+    let items = "#920=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.),$);\n\
+                 #921=MEASURE_REPRESENTATION_ITEM('independent surface area measure',AREA_MEASURE(1.),$);\n\
+                 #922=CARTESIAN_POINT('centre point',(1.,2.,3.));\n";
+    let of = |target: u64| stating(&assembly, &(stated_property(900, "geometric validation property", target, 20, "#920,#920,#921,#922") + items));
+    assert_eq!(parts(&of(54)), StatedParts { volume: 1, area: 1, centre: 1, ..one_solid }, "of the block, read or not");
+    assert_eq!(parts(&of(74)), one_solid, "of the assembly");
+
+    let sheets = of(54).replace("MANIFOLD_SOLID_BREP('Cube',#100)", "SHELL_BASED_SURFACE_MODEL('Cube',(#100))").replace("CLOSED_SHELL", "OPEN_SHELL");
+    assert!(sheets.contains("SHELL_BASED_SURFACE_MODEL('Cube'"));
+    assert_eq!(parts(&sheets), StatedParts { all: 1, area: 1, centre: 1, ..StatedParts::default() });
+
+    let bare =
+        format!("{HEAD}{}{}#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n{TAIL}", block_entities((1, 2, 3)), context(20, MILLIMETRES));
+    assert_eq!(parts(&bare), StatedParts { loose_bodies: 1, ..StatedParts::default() });
 }
 
 /// An import kept for the next time has its rows, and a report saved before there were any reads as
