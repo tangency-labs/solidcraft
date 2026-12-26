@@ -5504,8 +5504,15 @@ fn editing_stages(
     } else {
         open_loop.map(|conflict| (conflict, None))
     };
-    // (#38141) an operand left whole against a point is refused too, closed loop or not
-    let refuted = refuted.or(contradicted.map(|p| (p.conflict, closed.then_some(p.at))));
+    // (#38141) an operand left whole against a point is refused too; with the loop closed, only
+    // where the finished result is wrong there
+    let refuted = match (refuted, contradicted) {
+        (None, Some(p)) if closed => {
+            wrong_in_result(kernels.primary, primary, &[p])?.map(|p| (p.conflict, Some(p.at)))
+        }
+        (None, Some(p)) => Some((p.conflict, None)),
+        (refuted, _) => refuted,
+    };
     if let Some((conflict, misplaced)) = refuted {
         if let Some(crossing) = crossing {
             return Err(SolidError::boolean(OP, crossing));
