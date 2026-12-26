@@ -2988,7 +2988,19 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
             d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
         }
         d.extra.insert("feature_edit_name".into(), json!("  Mine "));
-        h.frames(2);
+        if command == "solid.mirror" {
+            // The box touches YZ. An early OK would show Join and keep the window open (#34433).
+            h.frames_after_preview(6);
+            let preview = &h.app.preview;
+            assert!(!preview.busy, "Mirror preview still running");
+            assert!(preview.error.is_none(), "Mirror preview: {:?}", preview.error);
+            let (key, meets) = preview.mirror_meets.expect("Mirror preview checked contact");
+            assert!(meets, "the copy touches the box");
+            assert_eq!(preview.mirror_decided, Some(key));
+            assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("combine"), Some(&json!(true)), "Mirror shows Join");
+        } else {
+            h.frames(2);
+        }
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(
             h.app.dialog.is_none(),

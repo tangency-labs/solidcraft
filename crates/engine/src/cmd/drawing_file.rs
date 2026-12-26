@@ -243,37 +243,99 @@ fn file_bytes(drawing: &Drawing) -> std::result::Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// What each drawing file held before a save wrote to it (`None`: there was no file), with the
+/// drawing it keeps and the stamp the session had of it, to put back when the save goes no
+/// further: a drawing file already written names the design where it was being saved, which may
+/// not be there.
+pub(crate) struct Written(Vec<(u64, String, Option<Vec<u8>>, Option<FileStamp>)>);
+
+impl Written {
+    /// Put the files back as they were, and their stamps: one that something else changed before
+    /// the save still counts as changed. Returns what to add to the save's error: the files that
+    /// could not be put back.
+    pub(crate) fn put_back(self, s: &mut Session) -> String {
+        let mut left = String::new();
+        // Also after a cancelled save, whose watch would stop these writes too.
+        solidcraft_kernel::watch::scoped(None, || {
+            for (id, file, before, disk) in self.0 {
+                match restore(&file, before) {
+                    Ok(()) => _ = keep(s, id, &file, disk),
+                    Err(e) => left.push_str(&format!("; {file} was written and could not be put back: {e}")),
+                }
+            }
+        });
+        left
+    }
+}
+
+/// `file` as it was before the save: its earlier bytes, or nothing there. A file the save did not
+/// get to change is left alone.
+fn restore(file: &str, before: Option<Vec<u8>>) -> std::io::Result<()> {
+    let Some(before) = before else {
+        // The file the write made: where a link at `file` leads, not the link. When the link
+        // can't be followed, the write could not follow it either.
+        let Ok(made) = solidcraft_io::safe_write::atomic_write_path(Path::new(file)) else { return Ok(()) };
+        return match solidcraft_io::vfs::remove(&made.to_string_lossy()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    if solidcraft_io::vfs::read(file, solidcraft_io::MAX_DESIGN_BYTES).is_ok_and(|now| now == before) {
+        return Ok(());
+    }
+    solidcraft_io::write_atomic(Path::new(file), &before, false)
+}
+
 /// Write each of the design's drawings kept in a file of its own ([`Session::drawing_files`]) to
 /// that file, for the design saved at `design`: before the design's own file, which leaves them
 /// out ([`Session::design_saved`]). A drawing deleted since is not written, nor one its file
 /// holds as it is, and none is when `design` is another file than the one they draw
-/// ([`Session::writes_drawing_files`]). A file that is replaced is kept as `.bak`, as the design's is.
-pub(crate) fn write_all(s: &mut Session, design: &str) -> Result<()> {
+/// ([`Session::writes_drawing_files`]). A file that is replaced is kept as `.bak`, as the design's
+/// is. When one can't be written, those written before it are put back.
+pub(crate) fn write_all(s: &mut Session, design: &str) -> Result<Written> {
+    let mut written = Written(Vec::new());
     if !s.writes_drawing_files(design) {
-        return Ok(());
+        return Ok(written);
     }
     let kept: Vec<(u64, String)> =
         s.drawing_files.iter().filter(|(id, _)| s.doc.drawing(**id).is_some()).map(|(id, file)| (*id, file.clone())).collect();
     for (id, file) in kept {
-        solidcraft_io::vfs::check(&file).map_err(|e| EngineError::Other(e.to_string()))?;
-        let drawing = file_drawing(s, id, design, &file).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
-        if let Ok((held, disk)) = solidcraft_io::read_drawing_file_stamped(&file)
-            && held == drawing
-        {
-            keep(s, id, &file, disk);
-            continue;
+        match write_one(s, id, design, file, &mut written) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => return Err(EngineError::Other(format!("{e}{}", written.put_back(s)))),
         }
-        let bytes = file_bytes(&drawing).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
-        let disk =
-            solidcraft_io::safe_write::write_design_atomic(Path::new(&file), &bytes).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
-        keep(s, id, &file, disk);
         // This drawing is complete. A portal replacement cannot be interrupted, but
         // the next drawing and the design's own file can still be stopped.
         if let Some(progress) = solidcraft_doc::progress::current() {
             progress.next_save();
         }
     }
-    Ok(())
+    Ok(written)
+}
+
+/// Write the drawing `id` to its drawing file `file`. `false`: the file holds it as it is.
+fn write_one(s: &mut Session, id: u64, design: &str, file: String, written: &mut Written) -> std::result::Result<bool, String> {
+    solidcraft_io::vfs::check(&file).map_err(|e| e.to_string())?;
+    let drawing = file_drawing(s, id, design, &file).map_err(|e| format!("{file}: {e}"))?;
+    if let Ok((held, disk)) = solidcraft_io::read_drawing_file_stamped(&file)
+        && held == drawing
+    {
+        keep(s, id, &file, disk);
+        return Ok(false);
+    }
+    let bytes = file_bytes(&drawing).map_err(|e| format!("{file}: {e}"))?;
+    let before = match solidcraft_io::vfs::read(&file, solidcraft_io::MAX_DESIGN_BYTES) {
+        Ok(before) => Some(before),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // A file that can't be read could not be put back, so it is not written over.
+        Err(e) => return Err(format!("{file}: {e}")),
+    };
+    // Kept before the write: one made in place (a document portal) can fail part way.
+    written.0.push((id, file.clone(), before, s.drawing_disks.get(&id).copied()));
+    let disk = solidcraft_io::safe_write::write_design_atomic(Path::new(&file), &bytes).map_err(|e| format!("{file}: {e}"))?;
+    keep(s, id, &file, disk);
+    Ok(true)
 }
 
 impl Session {
