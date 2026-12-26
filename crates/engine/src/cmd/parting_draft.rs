@@ -42,6 +42,8 @@ pub static COMMANDS: &[CommandSpec] =
             "Pieces of walls the plane cuts are named `<face>#[F<n>:split:pos]` and `…:split:neg`; with split, each side's ",
             "parting face is `F<n>:parting`. ",
             "exclude?: [face picks] (Keep undrafted: faces left exactly as drawn, such as a cored bore; a kept face tangent to a drafted wall is refused). ",
+            "A feature left as drawn or kept undrafted that is flush with a drafted wall (a column whose side is tangent to a pad's flats) builds with ",
+            "the ledge the draft leaves under it, and `warning` names the feature, the walls and where the ledge is (filling it is later work). ",
             "Replies with `faces`: the faces of the body before it by name, as `kept`, `drafted`, `followed`, `kept_taper`, ",
             "`natural_draft` and `left_alone`."
         ))];

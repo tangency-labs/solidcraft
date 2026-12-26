@@ -1199,6 +1199,58 @@ pub struct PartingDraftReport {
     /// cuts through their axis (a bore, a groove inside one, a ball socket): left as drawn, among
     /// `natural_draft`, they may need a core ([`core_note`]).
     pub may_need_core: Vec<String>,
+    /// The ledges the draft leaves where a feature left as drawn or kept undrafted is flush with a
+    /// wall it drafts ([`Ledge`]): built for now, and said ([`ledge_warning`]; Bill's Q2, 12-26).
+    pub ledges: Vec<Ledge>,
+}
+
+/// A feature left as drawn (natural draft, or a plane across the pull) or kept undrafted, flush
+/// with walls Parting Draft drafts, so the draft leaves a ledge under it: a face of a drafted
+/// wall's piece that now leans back toward the parting plane (a column on a pad, its side tangent
+/// to the pad's flats, stands out past the flats as they tilt away under it). Filling the ledge
+/// is later work (Bill's Q2, 12-26: fill the sliver and warn); for now the draft builds with it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Ledge {
+    /// The feature that made the face left as it is (the column).
+    pub feature: String,
+    /// Whether that face is kept undrafted (Keep undrafted), else left as drawn.
+    pub kept: bool,
+    /// The drafted walls it is flush with, by face name.
+    pub walls: Vec<String>,
+    /// How many ledge faces the draft leaves under it.
+    pub count: usize,
+    /// The largest one's area, mm².
+    pub largest_area: f64,
+    /// A point of the largest one (its centre of area), mm.
+    pub at: [f64; 3],
+}
+
+/// What the reply and the feature's History row warn of the ledges the draft leaves
+/// ([`PartingDraftReport::ledges`]): "Cylinder1 is left as drawn and flush with F2:side:l1 and
+/// F2:side:l2, which are drafted: the draft leaves 4 ledges under it, the largest 1.4e-4 mm² at
+/// [0.111, 6.349, 9.523]". `None` when there are none.
+pub fn ledge_warning(r: &PartingDraftReport) -> Option<String> {
+    let area = |a: f64| if a >= 0.01 { format!("{a:.3}") } else { format!("{a:.1e}") };
+    let said: Vec<String> = r
+        .ledges
+        .iter()
+        .map(|l| {
+            let how = if l.kept { "kept undrafted" } else { "left as drawn" };
+            let which = if l.walls.len() == 1 { "which is drafted" } else { "which are drafted" };
+            let ledges = if l.count == 1 { "a ledge".to_string() } else { format!("{} ledges", l.count) };
+            let largest = if l.count == 1 { "" } else { ", the largest" };
+            format!(
+                "{} is {how} and flush with {}, {which}: the draft leaves {ledges} under it{largest} {} mm² at [{:.3}, {:.3}, {:.3}]",
+                l.feature,
+                and_list(&l.walls),
+                area(l.largest_area),
+                l.at[0],
+                l.at[1],
+                l.at[2]
+            )
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// What the reply and the feature's History row say of the holes and inside rounds Parting Draft
@@ -1387,6 +1439,104 @@ struct Side {
     drafted: Traced,
     /// Whether `drafted` is a draft of `cut` (false: it had no walls, and is `cut` itself).
     did_draft: bool,
+    /// The ledges `drafted` has ([`ledges_on`]), as faces of the body before the feature.
+    ledges: Vec<SideLedge>,
+}
+
+/// A ledge face of one side's draft ([`ledges_on`]): the face left as it is that stands over it,
+/// the drafted walls beside it, its area and its centre of area.
+#[derive(Clone, Debug)]
+struct SideLedge {
+    undrafted: usize,
+    walls: BTreeSet<usize>,
+    area: f64,
+    at: Vec3,
+}
+
+/// The ledges of `drafted`, a side's draft whose faces came from faces of the cut treated as
+/// `done`, pulled along `pull`: each face that came from a face this side drafted yet leans back
+/// toward the parting plane past [`UNDERCUT_SLACK`] (by the kernel's proved range of its normals),
+/// with a face beside it that this side left as it is (kept undrafted, natural draft, a taper
+/// kept, or a plane across the pull, in that order of preference) and the other drafted walls
+/// beside it (else the wall it came from). A drafted wall leans away by the angle, so a piece of
+/// one that leans back is a sliver the draft left under a face it didn't move. As faces of the
+/// cut.
+fn ledges_on(drafted: &kernel::Body, done: &[Done], pull: &Pull) -> std::result::Result<Vec<SideLedge>, kernel::KernelError> {
+    use std::f64::consts::FRAC_PI_2;
+    let facts = kernel::pull_side_facts(drafted, pull)?;
+    let done_of = |k: usize| from_face(drafted.history(), k, 0).and_then(|c| done.get(c).map(|&d| (c, d)));
+    let rank = |d: Done| match d {
+        Done::Kept => Some(0),
+        Done::NaturalDraft => Some(1),
+        Done::KeptTaper => Some(2),
+        Done::LeftAlone => Some(3),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for (k, f) in facts.iter().enumerate() {
+        let Some((wall, Done::Drafted)) = done_of(k) else { continue };
+        if !f.normals.is_some_and(|[_, hi]| hi > FRAC_PI_2 + UNDERCUT_SLACK) {
+            continue;
+        }
+        let mut undrafted: Option<(u8, usize)> = None;
+        let mut walls = BTreeSet::new();
+        for j in kernel::face_neighbours(drafted, k) {
+            let Some((c, d)) = done_of(j) else { continue };
+            if d == Done::Drafted {
+                if c != wall {
+                    walls.insert(c);
+                }
+            } else if let Some(r) = rank(d)
+                && undrafted.is_none_or(|(best, _)| r < best)
+            {
+                undrafted = Some((r, c));
+            }
+        }
+        let Some((_, undrafted)) = undrafted else { continue };
+        if walls.is_empty() {
+            walls.insert(wall);
+        }
+        let Ok(Some((area, at))) = drafted.face_centroid(k) else { continue };
+        out.push(SideLedge { undrafted, walls, area, at });
+    }
+    Ok(out)
+}
+
+/// `ledges` (faces of the body before the feature, `mb`, treated as `done`) as the report names
+/// them, one per feature left as it is, in name order.
+fn named_ledges(doc: &Document, mb: &ModelBody, ledges: &[SideLedge], done: &BTreeMap<usize, Done>) -> Vec<Ledge> {
+    let names = crate::naming::face_names(mb);
+    let name = |k: usize| names.get(k).cloned().unwrap_or_else(|| format!("face {k}"));
+    let mut by: BTreeMap<String, Ledge> = BTreeMap::new();
+    for l in ledges {
+        let face = name(l.undrafted);
+        let feature = feature_id(&face).and_then(|id| doc.features.iter().find(|f| f.id == id)).map_or_else(|| face.clone(), |f| f.name.clone());
+        let at = [l.at.x, l.at.y, l.at.z];
+        let e = by.entry(feature.clone()).or_insert_with(|| Ledge {
+            feature,
+            kept: done.get(&l.undrafted) == Some(&Done::Kept),
+            walls: Vec::new(),
+            count: 0,
+            largest_area: l.area,
+            at,
+        });
+        e.count += 1;
+        for &w in &l.walls {
+            let n = name(w);
+            if !e.walls.contains(&n) {
+                e.walls.push(n);
+            }
+        }
+        if l.area > e.largest_area {
+            e.largest_area = l.area;
+            e.at = at;
+        }
+    }
+    let mut out: Vec<Ledge> = by.into_values().collect();
+    for l in &mut out {
+        l.walls.sort();
+    }
+    out
 }
 
 impl Side {
@@ -1658,7 +1808,7 @@ pub(crate) fn evaluate(
     let draft_side = |cut: Traced, whole: bool, side: f64, which: &str, kept: &str, done: &[Done]| -> Result<Side> {
         let walls: Vec<usize> = done.iter().enumerate().filter(|(_, d)| **d == Done::Drafted).map(|(k, _)| k).collect();
         if walls.is_empty() {
-            return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
+            return Ok(Side { drafted: cut.clone(), cut, did_draft: false, ledges: Vec::new() });
         }
         let a = angle_on(side);
         let (drafted, followed) = kernel::draft_faces_reporting(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| {
@@ -1719,7 +1869,20 @@ pub(crate) fn evaluate(
         if !not_carried.is_empty() {
             return Err(side_refused(side, whole, &not_carried));
         }
-        Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true })
+        // The ledges the draft left under faces it left as they are (Bill's Q2, 12-26): built,
+        // and said. Best effort: a stop is passed on, any other failure to read them says none.
+        let to_input = |k: usize| if whole { Some(k) } else { from_face(cut.body.history(), k, 0) };
+        let ledges = match ledges_on(&drafted, done, &pull(side)) {
+            Ok(ledges) => ledges,
+            Err(e) if passed_on(&e) => return Err(e.into()),
+            Err(_) => Vec::new(),
+        }
+        .into_iter()
+        .filter_map(|l| {
+            Some(SideLedge { undrafted: to_input(l.undrafted)?, walls: l.walls.iter().filter_map(|&w| to_input(w)).collect(), area: l.area, at: l.at })
+        })
+        .collect();
+        Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true, ledges })
     };
     let input = mb.traced();
 
@@ -1763,6 +1926,8 @@ pub(crate) fn evaluate(
         // Nothing is cut, so every wall keeps its name.
         let kept = kept_names(doc, &mb, &done);
         let made = draft_side(input, true, side, "the walls", &kept, &sorted.done)?;
+        let mut faces = faces;
+        faces.ledges = named_ledges(doc, &mb, &made.ledges, &done);
         st.parting_drafts.insert(f.id, faces);
         if let Some(slot) = st.bodies.get_mut(i) {
             *slot = mb.remade(made.drafted);
@@ -1848,6 +2013,10 @@ pub(crate) fn evaluate(
     };
     let pos = next_side()?;
     let neg = next_side()?;
+    let ledges: Vec<SideLedge> = pos.ledges.iter().chain(&neg.ledges).cloned().collect();
+    if let Some(r) = st.parting_drafts.get_mut(&f.id) {
+        r.ledges = named_ledges(doc, &mb, &ledges, &done);
+    }
     // The faces the plane cuts: those with a piece on each side. Only their pieces get side tags
     // (`#[F<n>:split:pos]`); a wall on one side is only tilted and keeps its name.
     let crossing: BTreeSet<usize> = pos.input_faces().intersection(&neg.input_faces()).copied().collect();

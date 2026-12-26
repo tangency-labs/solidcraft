@@ -1396,6 +1396,58 @@ fn a_full_round_one_side_can_t_carry_is_listed_at_that_side_s_angle() {
     assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
 }
 
+/// QA's slot pad with a column on it (s04 "mini_tan", Bill's Q2 of 12-26): a slot 44.45 long
+/// and 12.7 wide along X, 9.525 high, and a column R6.35 on its top at the origin, 20 high, its
+/// side tangent to the pad's flats (y = ±6.35) at x 0.
+fn pad_with_a_flush_column() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.slot.overall", json!({"p0": [-22.225, 0], "p1": [22.225, 0], "width": 12.7}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 9.525, "operation": "new", "body_name": "Casting"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6.35, "height": 20, "base": [0, 0, 9.525], "axis": "Z", "operation": "join", "targets": ["Casting"]}));
+    s
+}
+
+/// Bill's Q2 (12-26), for now: a column left as drawn, or kept undrafted, whose side is flush with
+/// a wall the draft tilts builds, and its warning says so. Parting Draft YZ with Shrink tilts the
+/// pad's flats about x 0, while the column across the pull stays, so just off x 0 it stands out
+/// past the drafted flat by up to r tan² / 2: a ledge under it, a face of the pad's top that now
+/// faces down. The volume is the draft with that ledge left (QA's closed form, oracle-1226
+/// `mini_tan_pd`, as built unfilled: 7,269.411448 at 1°, 6,674.497490 at 3°); filling it is the
+/// P2 work Bill asked for. The same pad without the column builds with no warning.
+#[test]
+fn a_column_flush_with_a_drafted_flat_builds_and_warns_of_the_ledge_it_leaves() {
+    for (angle, want) in [("1 deg", 7_269.411_448), ("3 deg", 6_674.497_490)] {
+        let mut s = pad_with_a_flush_column();
+        let r = run(&mut s, "solid.parting_draft", json!({"body": "Casting", "plane": "YZ", "angle": angle, "method": "shrink"}));
+        let got = measure(&mut s).0;
+        assert!((got - want).abs() < 1e-5, "{angle}: {got} against {want}");
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert!(
+            warning.contains("Cylinder1 is left as drawn and flush with") && warning.contains("which are drafted") && warning.contains("ledge"),
+            "{angle}: {r}"
+        );
+    }
+    // the column's side picked in Keep undrafted: said as kept undrafted
+    let mut s = pad_with_a_flush_column();
+    let r = run(
+        &mut s,
+        "solid.parting_draft",
+        json!({"body": "Casting", "plane": "YZ", "angle": "1 deg", "method": "shrink", "exclude": [[0, 6.35, 19.525], [0, -6.35, 19.525]]}),
+    );
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("Cylinder1 is kept undrafted and flush with") && warning.contains("ledge"), "{r}");
+    // no column: nothing flush, no warning
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.slot.overall", json!({"p0": [-22.225, 0], "p1": [22.225, 0], "width": 12.7}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": 9.525, "operation": "new", "body_name": "Casting"}));
+    let r = run(&mut s, "solid.parting_draft", json!({"body": "Casting", "plane": "YZ", "angle": "1 deg", "method": "shrink"}));
+    assert!(r["warning"].is_null(), "{r}");
+}
+
 /// A plate drawn as one sketch, `outline` (closed line points, with an arc from `arc[0]` to
 /// `arc[1]` about `arc[2]` counter-clockwise after the first lines), extruded 10 from XY.
 fn plate_with_arc(lines_before: Value, arc: [[f64; 2]; 3], lines_after: Value) -> Session {
