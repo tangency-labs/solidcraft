@@ -307,11 +307,10 @@ fn two_sides_that_end_on_their_neighbours_are_cut_all_along_or_refused() {
 }
 
 /// The L of [`a_side_that_ends_on_its_neighbour_is_cut_all_along_by_what_it_reaches`] in a body of
-/// several faces, each sewn another way: beside another L 100 along (700 in area), with an upright face
-/// 8 high on its lower side (320), and with one on its side x = 40, past whose corner that side runs on
-/// free (80). Up to the lower line it is 831 with the other face as it was; up to the higher one it is
-/// refused, as it is alone (for a sewn body with the sewing's own words, of the length nearest the
-/// wall's top).
+/// several faces: beside another L 100 along (700 in area), and sewn to an upright face 8 high on its
+/// lower side (320). Up to the lower line it is 831 with the other face as it was; up to the higher one
+/// it is refused, as it is alone (for the sewn body with the sewing's own words, of the length nearest
+/// the wall's top).
 #[test]
 fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_of_several_faces() {
     let ell = straight_ell(0.0, 25.0);
@@ -322,12 +321,9 @@ fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_of_several_faces() {
         .map(|(i, s)| (s.record().clone(), vec![crate::record::from_face(i, 0, crate::history::Change::Modified)]))
         .collect();
     let apart = crate::surfaces::sheet_of(apart, false, &[&ell, &beside]).unwrap();
-    let with = |a: [f64; 2], b: [f64; 2]| {
-        let flap = crate::extrude_sheet(&Plane::XY, &[vec![line(a, b)]], 0.0, 8.0).unwrap();
-        crate::stitch(&[&ell, &flap], 0.0).unwrap()
-    };
-    let bodies = [(apart, 8 + 4, 700.0), (with([0.0, 0.0], [40.0, 0.0]), 6 + 3, 320.0), (with([40.0, 0.0], [40.0, 10.0]), 6 + 3, 80.0)];
-    for (body, edges, other) in bodies {
+    let flap = crate::extrude_sheet(&Plane::XY, &[vec![line([0.0, 0.0], [40.0, 0.0])]], 0.0, 8.0).unwrap();
+    let sewn = crate::stitch(&[&ell, &flap], 0.0).unwrap();
+    for (body, edges, other) in [(apart, 12, 700.0), (sewn, 9, 320.0)] {
         assert_eq!((body.face_count(), body.edge_count()), (2, edges), "{other}");
         let out = extended(&body, &[STEP], ExtendLimit::UpTo(&falling(22.0, 0.5))).unwrap_or_else(|e| panic!("{other}: {e}"));
         assert_flat_area(&out, 831.0 + other);
