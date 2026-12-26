@@ -306,6 +306,26 @@ pub(crate) fn close_open_groups(doc: &mut solidcraft_doc::Document) {
     }
 }
 
+/// Close the open group of the sketch being edited, as leaving the sketch does. When the open
+/// group is a seed of a sketch pattern, propagate any close/copy-sync error so Finish Sketch
+/// leaves the sketch open for retry instead of silently dropping the seed group.
+pub(crate) fn close_on_leaving_checked(s: &mut Session, cmd: &str) -> Result<()> {
+    let Some(id) = super::sketch_store::active(s) else { return Ok(()) };
+    let Ok(current) = super::sketch_store::read(&s.doc, id) else { return Ok(()) };
+    let Some(open) = current.open_group_now() else { return Ok(()) };
+    if !current.patterns_of_seed_group(&open.id).is_empty() {
+        let gid = open.id.clone();
+        let mut sk = current.clone();
+        sk.close_group(&gid).map_err(|e| bad(cmd, format!("cannot close group {}: {e}", open.label())))?;
+        let mut doc = (*s.doc).clone();
+        super::sketch_store::write(&mut doc, id, sk)?;
+        s.set_doc(doc);
+        return Ok(());
+    }
+    close_on_leaving(s);
+    Ok(())
+}
+
 /// Close the open group of the sketch being edited, as leaving the sketch does.
 pub(crate) fn close_on_leaving(s: &mut Session) {
     let Some(id) = super::sketch_store::active(s) else { return };
@@ -471,6 +491,33 @@ pub(crate) fn refuse_held_parameters(doc: &solidcraft_doc::Document, names: &[&s
                         Some(b) => held = held.or_else(|| Some((pat.id.clone(), b.label().to_string()))),
                         None => free = true,
                     }
+                }
+            }
+            // Active, unheld sketch point expressions, live text expressions, and equation curves
+            // also read parameters directly (outside `doc.all_param_exprs()`).
+            if !free {
+                let held_pts: std::collections::HashSet<&str> =
+                    sk.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.points.iter().map(|(pid, _)| pid.as_str())).collect();
+                let held_texts: std::collections::HashSet<&str> =
+                    sk.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.texts.iter().map(|t| t.link.as_str())).collect();
+                let free_point = sk.points.iter().any(|p| {
+                    !held_pts.contains(p.id.as_str())
+                        && p.exprs.as_deref().is_some_and(|e| e.x.as_deref().is_some_and(names_param) || e.y.as_deref().is_some_and(names_param))
+                });
+                let free_text = sk.links.iter().any(|l| {
+                    let solidcraft_sketch::LinkSource::Text { exprs, .. } = &l.source else { return false };
+                    let live_words =
+                        exprs.text.as_deref().is_some_and(|t| names_param(t) || solidcraft_doc::text_params::references(t).iter().any(|r| r == name));
+                    let live_pose = !held_texts.contains(l.id.as_str())
+                        && [&exprs.x, &exprs.y, &exprs.height, &exprs.angle, &exprs.letter_spacing, &exprs.line_spacing]
+                            .into_iter()
+                            .flatten()
+                            .any(|e| names_param(e));
+                    live_words || live_pose
+                });
+                let free_eq = sk.equations.iter().any(|eq| eq.list().into_iter().any(|(_, e)| names_param(e)));
+                if free_point || free_text || free_eq {
+                    free = true;
                 }
             }
         }

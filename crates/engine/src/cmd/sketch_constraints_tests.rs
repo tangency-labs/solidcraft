@@ -4598,6 +4598,14 @@ fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
         run(&mut ps, "sketch.group.make", json!({"curves": ["c_cnt"], "scale": "fixed", "name": "ParamCount"}));
         let why_n = refused(&mut ps, "parameters.change", json!({"name": "n", "expression": "3"}));
         assert!(why_n.contains("group ParamCount") && why_n.contains("Edit Group Contents"), "{why_n}");
+
+        // Sharing `n` with an active, ungrouped sketch point expression (`n * 10 mm`) gives `n`
+        // a free consumer: both single and batch `parameters.change` must succeed.
+        run(&mut ps, "sketch.point", json!({"point": ["n * 10 mm", "0"], "id": "live_pt"}));
+        run(&mut ps, "parameters.change", json!({"name": "n", "expression": "3"}));
+        run(&mut ps, "parameters.change", json!({"changes": {"n": "4"}}));
+        let pt_pos = at(&ps, "live_pt");
+        assert!((pt_pos.x - 40.0).abs() < 1e-6 && pt_pos.y.abs() < 1e-6, "live point followed shared param n: {pt_pos:?}");
     }
 
     // Move and rotate as one via `sketch.transform`.
@@ -4606,9 +4614,9 @@ fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
     let moved = run(&mut s, "sketch.transform", json!({"entities": ["l5"], "translate": [25, 10], "angle": 90, "center": [0, 0]}));
     assert_eq!(moved["sketch"]["solved"], json!(true), "{moved}");
     assert_eq!(moved["sketch"]["dof"], json!(3), "{moved}");
-    let rot90 = |v: Vec2| Vec2::new(-v.y, v.x);
-    assert!(at(&s, "l1.start").dist(rot90(before_seed) + Vec2::new(25.0, 10.0)) < 1e-6);
-    assert!(at(&s, "l5.start").dist(rot90(before_copy) + Vec2::new(25.0, 10.0)) < 1e-6);
+    let rot90 = cad_geom::rigid::Rigid2::turn(std::f64::consts::FRAC_PI_2);
+    assert!(at(&s, "l1.start").dist(rot90.vector(before_seed) + Vec2::new(25.0, 10.0)) < 1e-6);
+    assert!(at(&s, "l5.start").dist(rot90.vector(before_copy) + Vec2::new(25.0, 10.0)) < 1e-6);
 
     // Scale as one via `sketch.scale` and verify spacing scaled cleanly (and unparameterized
     // carried `PatternSpacing` was not scaled twice!), plus undo/redo.
@@ -4618,8 +4626,24 @@ fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
     assert_eq!(scaled["sketch"]["solved"], json!(true), "{scaled}");
     assert_eq!(scaled["sketch"]["dof"], json!(3), "{scaled}");
     assert!((at(&s, "l1.start").dist(at(&s, "l5.start")) - dist_before_scale * 2.0).abs() < 1e-6);
+    // Dedicated unparameterized `PatternSpacing` fixture: clear `.param` on both carried spacing
+    // dimensions before scaling 2x and verify both are visited and scaled exactly once (40 & 30).
     {
-        let sk = sketch(&s);
+        let mut unparam =
+            Session { doc: solidcraft_doc::format::read(&before_scale_doc).unwrap().into(), active_sketch: s.active_sketch, ..Default::default() };
+        unparam.refresh();
+        let sid = unparam.active_sketch.unwrap();
+        let mut cleared = 0usize;
+        for c in &mut unparam.doc_mut().sketch_mut(sid).unwrap().constraints {
+            if matches!(&c.kind, ConstraintKind::PatternSpacing { pattern: pid, .. } if pid == &pattern) {
+                c.param = None;
+                cleared += 1;
+            }
+        }
+        assert_eq!(cleared, 2, "expected both carried PatternSpacing dimensions before scaling");
+        run(&mut unparam, "sketch.scale", json!({"entities": ["l5"], "base": [0, 0], "factor": 2.0}));
+        let sk = sketch(&unparam);
+        let mut visited = 0usize;
         for c in &sk.constraints {
             if let ConstraintKind::PatternSpacing { pattern: pid, second, value } = &c.kind
                 && pid == &pattern
@@ -4627,8 +4651,10 @@ fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
             {
                 let expected = if *second { 30.0 } else { 40.0 };
                 assert!((*value - expected).abs() < 1e-6, "carried PatternSpacing must scale once to {expected}, not double: {value}");
+                visited += 1;
             }
         }
+        assert_eq!(visited, 2, "must verify both unparameterized PatternSpacing dimensions");
     }
     let after_scale_doc = s.doc.to_json();
     run(&mut s, "edit.undo", json!({}));

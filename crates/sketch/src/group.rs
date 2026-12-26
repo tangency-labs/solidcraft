@@ -754,6 +754,7 @@ impl Sketch {
             scaled2: bool,
             new_spacing: f64,
             new_spacing2: f64,
+            displacements: Vec<(Vec<String>, Vec2, [Option<(usize, Vec2)>; 2])>,
         }
         let mut updates: Vec<PatternSync> = Vec::new();
         for b in self.groups.iter().filter(|b| !b.is_open() && !b.patterns.is_empty()) {
@@ -924,7 +925,23 @@ impl Sketch {
                         return false;
                     }
                 }
-                updates.push(PatternSync { index, kind, scaled1, scaled2, new_spacing: new_sp1, new_spacing2: new_sp2 });
+                let mut displacements = Vec::with_capacity(pat.instances.len());
+                for inst in &pat.instances {
+                    let (offset, directions) = crate::pattern::linear_displacement(self, &kind, inst.index, Vec2::ZERO);
+                    if !offset.x.is_finite()
+                        || !offset.y.is_finite()
+                        || offset.x.abs() > crate::MAX_COORD
+                        || offset.y.abs() > crate::MAX_COORD
+                        || directions
+                            .into_iter()
+                            .flatten()
+                            .any(|(_, d)| !d.x.is_finite() || !d.y.is_finite() || d.x.abs() > crate::MAX_COORD || d.y.abs() > crate::MAX_COORD)
+                    {
+                        return false;
+                    }
+                    displacements.push((inst.constraints.clone(), offset, directions));
+                }
+                updates.push(PatternSync { index, kind, scaled1, scaled2, new_spacing: new_sp1, new_spacing2: new_sp2, displacements });
             }
         }
         if updates.is_empty() {
@@ -943,10 +960,8 @@ impl Sketch {
                 }
                 pat.id.clone()
             };
-            let Some(pat) = self.patterns.get(u.index).cloned() else { continue };
-            for inst in &pat.instances {
-                let (offset, directions) = crate::pattern::linear_displacement(self, &pat.kind, inst.index, Vec2::ZERO);
-                for cid in &inst.constraints {
+            for (cids, offset, directions) in u.displacements {
+                for cid in &cids {
                     if let Some(&ci) = c_indices.get(cid)
                         && let Some(c) = self.constraints.get_mut(ci)
                         && let ConstraintKind::PatternPoint { offset: o, directions: d, .. } = &mut c.kind
@@ -2890,10 +2905,15 @@ impl Sketch {
 
     fn close_every_open(&mut self, adopt: bool) {
         let open: Vec<String> = self.groups.iter().filter(|b| b.is_open()).map(|b| b.id.clone()).collect();
+        let mut dropped = false;
         for id in open {
             if self.close_group_taking(&id, adopt).is_err() {
                 self.groups.retain(|b| b.id != id);
+                dropped = true;
             }
+        }
+        if dropped {
+            self.prune_patterns();
         }
     }
 
@@ -3398,23 +3418,39 @@ impl Sketch {
         // pattern. Outer patterns that copy a group are excluded from this check.
         if !self.groups.is_empty() && !self.patterns.is_empty() {
             let curve_ids: HashSet<&str> = self.curves.iter().map(|c| c.id.as_str()).collect();
+            let mut pat_curves_by_id: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut curve_to_pats: HashMap<&str, Vec<&str>> = HashMap::new();
+            for pat in self.patterns.iter().filter(|p| !p.patterns_groups()) {
+                let pat_curves: Vec<&str> = pat
+                    .entities
+                    .iter()
+                    .filter(|e| curve_ids.contains(e.as_str()))
+                    .chain(pat.instances.iter().flat_map(|i| &i.curves))
+                    .map(String::as_str)
+                    .collect();
+                for &cid in &pat_curves {
+                    curve_to_pats.entry(cid).or_default().push(pat.id.as_str());
+                }
+                pat_curves_by_id.insert(pat.id.as_str(), pat_curves);
+            }
             for b in self.groups.iter().filter(|b| !b.is_open()) {
                 let member_curves: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
                 let owned_pats: HashSet<&str> = b.patterns.iter().map(|gp| gp.pattern.as_str()).collect();
-                for pat in self.patterns.iter().filter(|p| !p.patterns_groups()) {
-                    let pat_curves: Vec<&str> = pat
-                        .entities
-                        .iter()
-                        .filter(|e| curve_ids.contains(e.as_str()))
-                        .chain(pat.instances.iter().flat_map(|i| &i.curves))
-                        .map(String::as_str)
-                        .collect();
-                    let touches = pat_curves.iter().any(|c| member_curves.contains(c));
-                    if touches && !owned_pats.contains(pat.id.as_str()) {
-                        return Err(SketchError::Invalid(format!("group `{}` has a curve of pattern `{}` without carrying it", b.id, pat.id)));
+                for cid in &b.curves {
+                    if let Some(pids) = curve_to_pats.get(cid.as_str()) {
+                        for &pid in pids {
+                            if !owned_pats.contains(pid) {
+                                return Err(SketchError::Invalid(format!("group `{}` has a curve of pattern `{}` without carrying it", b.id, pid)));
+                            }
+                        }
                     }
-                    if owned_pats.contains(pat.id.as_str()) && (pat_curves.is_empty() || !pat_curves.iter().all(|c| member_curves.contains(c))) {
-                        return Err(SketchError::Invalid(format!("group `{}` does not contain all curves of pattern `{}`", b.id, pat.id)));
+                }
+                for gp in &b.patterns {
+                    let Some(pat_curves) = pat_curves_by_id.get(gp.pattern.as_str()) else {
+                        return Err(SketchError::Invalid(format!("group `{}` does not contain all curves of pattern `{}`", b.id, gp.pattern)));
+                    };
+                    if pat_curves.is_empty() || !pat_curves.iter().all(|c| member_curves.contains(c)) {
+                        return Err(SketchError::Invalid(format!("group `{}` does not contain all curves of pattern `{}`", b.id, gp.pattern)));
                     }
                 }
             }

@@ -1610,10 +1610,9 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     let copy_circles: Vec<String> =
         copy_curves.iter().filter(|id| matches!(sk.curves[sk.curve_index(id.as_str()).unwrap()].kind, CurveKind::Circle { .. })).cloned().collect();
     assert_eq!(copy_circles.len(), 2, "expected 2 copy circles in {out}");
-    for (cid, angle_deg) in copy_circles.iter().zip([120.0_f64, 240.0]) {
-        let (sin, cos) = angle_deg.to_radians().det_sin_cos();
-        let expected = Vec2::new(35.0 * cos, 35.0 * sin);
-        assert!(point(&sk, &format!("{cid}.center")).dist(expected) < 1e-6, "{cid} at {angle_deg}");
+    for (cid, expected) in copy_circles.iter().zip([Vec2::new(-17.5, 30.31088913245535), Vec2::new(-17.5, -30.31088913245535)]) {
+        let pos = point(&sk, &format!("{cid}.center"));
+        assert!((pos.x - expected.x).abs() < 1e-6 && (pos.y - expected.y).abs() < 1e-6, "{cid}: {pos:?} vs {expected:?}");
     }
     assert_eq!(sk.groups.len(), 3);
     assert_eq!(sk.patterns.len(), 1);
@@ -1783,4 +1782,35 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
         after_pt.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PatternPoint { p, q, .. } if p == sp_idx && q == qp_idx)),
         "explicit standalone point must regain its PatternPoint relation"
     );
+
+    // Finish Sketch while an open patterned seed group is edited closes the seed group and syncs
+    // the edit to its copies cleanly.
+    run(&mut pt_pat, "sketch.group.open", json!({"group": &pg}));
+    run(&mut pt_pat, "sketch.circle.center", json!({"center": [5, 5], "radius": 2, "id": "pin_on_finish"}));
+    run(&mut pt_pat, "sketch.finish", json!({}));
+    let finished_sk = pt_pat.doc.sketch(1).unwrap();
+    assert!(finished_sk.open_group_now().is_none(), "Finish Sketch must close the open patterned seed group");
+    assert_eq!(finished_sk.groups.len(), 2);
+    assert_eq!(finished_sk.groups[0].curves.len(), 2);
+    assert_eq!(finished_sk.groups[1].curves.len(), 2, "Finish Sketch must propagate new seed curves to copy groups");
+
+    // Older-build recovery: if an older build ungrouped a copy group while preserving the opaque
+    // `patterns[*].groups` / `instances[*].groups` fields on save, reopening retires the stale
+    // pattern with a load warning while keeping surviving groups and geometry valid.
+    let mut downgraded: Value = serde_json::from_str(&pt_pat.doc.to_json()).unwrap();
+    downgraded["features"][0]["sketch"]["groups"].as_array_mut().unwrap().remove(1);
+    let reopened = solidcraft_doc::format::read(&downgraded.to_string()).expect("older-build ungrouped copy must recover cleanly");
+    assert!(
+        reopened.load_warnings.iter().any(|w| w.contains("retired sketch pattern")),
+        "expected load warning for retired stale pattern: {:?}",
+        reopened.load_warnings
+    );
+    let mut rec_sk = reopened.sketch(1).unwrap().clone();
+    assert!(rec_sk.patterns.is_empty(), "stale pattern association must be retired");
+    assert_eq!(rec_sk.groups.len(), 1, "surviving seed group must stay intact");
+    rec_sk.validate_groups().unwrap();
+    rec_sk.validate_patterns().unwrap();
+    let rep = solidcraft_sketch::solve(&mut rec_sk);
+    assert_eq!(rep.status, solidcraft_sketch::SolveStatus::Solved, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "recovered sketch must solve with zero redundancy: {rep:?}");
 }

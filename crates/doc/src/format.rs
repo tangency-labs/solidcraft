@@ -861,6 +861,110 @@ pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) {
     }
 }
 
+/// Recover a sketch pattern whose preserved `groups` / `instances[*].groups` metadata names a
+/// group removed while the design was edited in an older build (which preserves unknown pattern
+/// fields via `newer_file` without knowing to retire the pattern on Ungroup). Hostile/malformed
+/// group metadata (empty/overlong ids, duplicates, self-pairs, incomplete mappings) is left
+/// untouched so `validate_patterns` still refuses it.
+pub(crate) fn repair_stale_pattern_groups(sketch: &mut solidcraft_sketch::Sketch) -> Vec<String> {
+    if sketch.patterns.is_empty() {
+        return Vec::new();
+    }
+    let group_ids: std::collections::HashSet<String> = sketch.groups.iter().map(|g| g.id.clone()).collect();
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= 512;
+    let mut stale_ids: Vec<String> = Vec::new();
+    for pat in &sketch.patterns {
+        if !pat.patterns_groups() {
+            continue;
+        }
+        let mut declared: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut shape_ok = pat.groups.iter().all(|g| valid_id(g) && declared.insert(g.as_str()));
+        let mut missing_group = pat.groups.iter().any(|g| !group_ids.contains(g));
+        let mut claimed_copies: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        if shape_ok {
+            for inst in &pat.instances {
+                let mut mapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for (s, c) in &inst.groups {
+                    if !valid_id(s)
+                        || !valid_id(c)
+                        || s == c
+                        || !declared.contains(s.as_str())
+                        || !mapped.insert(s.as_str())
+                        || !claimed_copies.insert(c.as_str())
+                    {
+                        shape_ok = false;
+                        break;
+                    }
+                    if !group_ids.contains(s) || !group_ids.contains(c) {
+                        missing_group = true;
+                    }
+                }
+                if !shape_ok || mapped.len() != declared.len() {
+                    shape_ok = false;
+                    break;
+                }
+            }
+        }
+        if shape_ok && missing_group {
+            stale_ids.push(pat.id.clone());
+        }
+    }
+    let mut notes: Vec<String> = Vec::new();
+    if !stale_ids.is_empty() {
+        let stale_set: std::collections::HashSet<String> = stale_ids.iter().cloned().collect();
+        let mut drop_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for pat in &sketch.patterns {
+            if stale_set.contains(&pat.id) {
+                for inst in &pat.instances {
+                    drop_cids.extend(inst.constraints.iter().cloned());
+                }
+            }
+        }
+        sketch.constraints.retain(|c| {
+            if drop_cids.contains(&c.id) {
+                return false;
+            }
+            !matches!(&c.kind, solidcraft_sketch::ConstraintKind::PatternSpacing { pattern, .. } if stale_set.contains(pattern))
+        });
+        sketch.patterns.retain(|p| !stale_set.contains(&p.id));
+        notes.extend(
+            stale_ids.into_iter().map(|pid| format!("retired sketch pattern `{pid}` because a group it copied was removed in an older version")),
+        );
+    }
+    // Also drop stale carried-pattern references from closed groups when an older build deleted
+    // the referenced pattern while preserving `SketchGroup::patterns` as an opaque field.
+    let pat_ids: std::collections::HashSet<String> = sketch.patterns.iter().map(|p| p.id.clone()).collect();
+    let mut seen_carried: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut duplicate_carried = false;
+    for b in &sketch.groups {
+        for gp in &b.patterns {
+            if !valid_id(&gp.pattern) || !seen_carried.insert(gp.pattern.clone()) {
+                duplicate_carried = true;
+            }
+        }
+    }
+    if !duplicate_carried {
+        for b in &mut sketch.groups {
+            if b.is_open() || b.patterns.is_empty() {
+                continue;
+            }
+            let mut removed = Vec::new();
+            b.patterns.retain(|gp| {
+                if pat_ids.contains(&gp.pattern) {
+                    true
+                } else {
+                    removed.push(gp.pattern.clone());
+                    false
+                }
+            });
+            for pid in removed {
+                notes.push(format!("cleared stale carried pattern `{pid}` from group `{}` after an older version removed it", b.id));
+            }
+        }
+    }
+    notes
+}
+
 /// Restore display guides without changing tangent points. A failed candidate loses only
 /// its tangent data; the normal validators still check the remaining sketch strictly.
 pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> Result<Vec<String>> {
@@ -1288,6 +1392,11 @@ fn finish_decode(
     // A 3D constraint that no longer checks out (it names a fit point its curve no longer has)
     // is dropped rather than refusing the design (#10608); damaged ids still refuse it.
     for feature in &mut d.features {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            for note in repair_stale_pattern_groups(sketch) {
+                d.load_warnings.push(format!("{}: {note}", feature.name));
+            }
+        }
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
             && sketch.validate_wires().is_ok()
         {
@@ -1405,8 +1514,16 @@ fn finish_decode(
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
     // A drawing's sketch with a group saved open opens with it closed, as the design's do.
     for drawing in &mut d.drawings {
-        if drawing.sketches.iter().any(|r| r.sketch.open_group_now().is_some()) {
+        let needs_repair = drawing.sketches.iter().any(|r| r.sketch.patterns.iter().any(|p| p.patterns_groups()));
+        let needs_close = drawing.sketches.iter().any(|r| r.sketch.open_group_now().is_some());
+        if needs_repair || needs_close {
+            let drawing_name = drawing.name.clone();
             for r in &mut std::sync::Arc::make_mut(drawing).sketches {
+                if r.sketch.patterns.iter().any(|p| p.patterns_groups()) {
+                    for note in repair_stale_pattern_groups(&mut std::sync::Arc::make_mut(r).sketch) {
+                        d.load_warnings.push(format!("{drawing_name}: {note}"));
+                    }
+                }
                 if r.sketch.open_group_now().is_some() {
                     std::sync::Arc::make_mut(r).sketch.close_open_groups_as_saved();
                 }

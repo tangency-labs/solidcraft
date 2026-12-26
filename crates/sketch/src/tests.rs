@@ -6301,6 +6301,51 @@ fn a_group_of_a_rectangular_pattern_moves_turns_scales_and_ungroups() {
     assert_eq!(se_row.extent.as_deref(), Some("75 mm"), "scale_group_lengths + sync_group_sources must scale captured extent");
     let SketchPatternKind::Rectangular { row: cl_row, .. } = &scaled_sk.patterns[1].kind else { panic!("rect") };
     assert_eq!(cl_row.spacing_list, vec!["30 mm", "60 mm"], "scale_group_lengths + sync_group_sources must scale full spacing list");
+
+    // Composed displacement validation: scaling a Free group carrying a 10-copy pattern so
+    // `spacing <= MAX_COORD` yet `(count - 1) * spacing > MAX_COORD` must fail `sync_group_sources`
+    // atomically without writing out-of-range offsets into `PatternPoint` constraints.
+    let mut overflow = Sketch::new();
+    let oc = overflow.add_circle(v(0.0, 0.0), 1.0, None, None).unwrap();
+    let oc_id = overflow.curves[oc].id.clone();
+    let op_id = overflow.fresh("pat").unwrap();
+    let op_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 10,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    overflow.patterns.push(SketchPattern {
+        id: op_id,
+        entities: vec![oc_id.clone()],
+        kind: op_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    overflow.update_pattern(0, op_kind).unwrap();
+    let omade = overflow.make_group(&[oc_id], GroupScale::Free, None, None).unwrap();
+    let oaxis = overflow.curve_index(&omade.axis).unwrap();
+    let (oo, ox) = overflow.curves[oaxis].kind.ends().unwrap();
+    let base_vec = overflow.points[ox].pos - overflow.points[oo].pos;
+    // Scale so spacing becomes ~200_000 (<= MAX_COORD = 1e6) while 9 * spacing = 1.8e6 (> MAX_COORD).
+    overflow.points[ox].pos = overflow.points[oo].pos + base_vec * 20_000.0;
+    let pats_before = overflow.patterns.clone();
+    let cons_before = overflow.constraints.clone();
+    assert!(!overflow.sync_group_sources(), "composed pattern displacement past MAX_COORD must reject");
+    assert_eq!(overflow.patterns, pats_before, "rejected sync_group_sources must leave patterns untouched");
+    assert_eq!(overflow.constraints, cons_before, "rejected sync_group_sources must leave constraints untouched");
 }
 
 /// Circular pattern inside a sketch group (#38115): a free loose center point is adopted into
