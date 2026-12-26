@@ -5271,6 +5271,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
+    /// A window's cut that the check refuses is tried again beside the window, not by the frame
+    /// that settles the check: that frame evaluates nothing, and a later one takes what was made.
+    #[test]
+    fn a_windows_refused_cut_is_tried_again_beside_the_session() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-retry-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.step");
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            assert!(!s.doc.certify_geometry);
+            let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+            let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
+            s.model.result(id).and_then(|f| f.import_report.clone()).expect("the import's check").settled().expect("the check ends");
+            s.set_background_checks(true);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [15, 25, 5], "operation": "cut", "targets": ["Bloco"]}),
+            );
+            if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
+                return; // One core: the checks run in line.
+            }
+            assert!(s.model.checking_features(), "the cut's check runs beside the window");
+            assert!(s.model.settle_feature_checks(true), "it refuses the cut");
+            let before = s.evaluations;
+            assert!(!s.settle_feature_checks(false), "this frame only starts the second try");
+            let began = std::time::Instant::now();
+            loop {
+                assert!(s.evaluations == before && s.model.checking_features(), "nothing is evaluated here while it runs");
+                if s.settle_feature_checks(false) {
+                    break;
+                }
+                assert!(began.elapsed().as_secs() < 300);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!s.model.checking_features() && !s.settle_feature_checks(false), "it is not tried without end");
+            let error = s.model.results.last().and_then(|r| r.error.clone()).expect("the certified try is refused too");
+            assert!(error.contains("SMLib's check refuses the result"), "{error}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn repair_part_patches_a_missing_face_as_one_undoable_feature() {
         let mut s = Session::default();
