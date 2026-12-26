@@ -1474,15 +1474,15 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
 /// A disc r 50 and 40 high about +Z, its seam at 35.13 degrees from +X, with both rims rounded 6,
 /// and a pipe r 12 joined that runs 90 along +Y from (35, 0, 20): the pipe's foot crosses the
 /// disc's seam, and the rounds of the rims have their seams on the same meridian. The pipe's own
-/// seam lies as far round from -X, on its upper side.
-fn pipe_on_a_rounded_disc() -> Body {
+/// seam lies at `seam` degrees round its axis from +X, towards the disc's bottom.
+fn pipe_on_a_rounded_disc(seam: f64) -> Body {
     let disc = seam_at(make_cylinder([0.0; 3], 50.0, 40.0).unwrap(), 35.13);
     let rims = [
         edge_near(&disc, [0.0, 50.0, 0.0]),
         edge_near(&disc, [0.0, 50.0, 40.0]),
     ];
     blend(&disc, Blend::Round, &rims, &[6.0], &[], Corners::Filled).unwrap();
-    let pipe = seam_at(make_cylinder([0.0; 3], 12.0, 90.0).unwrap(), -144.87);
+    let pipe = seam_at(make_cylinder([0.0; 3], 12.0, 90.0).unwrap(), seam);
     let lay = rotation([0.0; 3], [1.0, 0.0, 0.0], -std::f64::consts::FRAC_PI_2).unwrap();
     let onto = translation([35.0, 0.0, 20.0]).unwrap();
     pipe.transform(&then(&lay, &onto).unwrap()).unwrap();
@@ -1493,15 +1493,19 @@ fn pipe_on_a_rounded_disc() -> Body {
 /// rounds, and from 5.4 to 6.3 its contact there crosses the rounds' own seams; it was refused as
 /// leaving its face. Expected: the volume between the ball rolled round the pipe and the two
 /// bodies, integrated along the ball's path (Gauss points, 1e-8 mm3). 5.0 stays off the seams.
+/// The pipe's own seam, where the ball has rolled off the disc's side (-54.87) or just beside
+/// that (15.13), changes nothing: the round was refused at every size there.
 #[test]
 fn a_round_that_rolls_over_a_rim_past_the_rims_seam_builds() {
     all_fixes();
-    for (r, added) in [
-        (5.0, 503.240_741_1),
-        (5.5, 595.299_096_6),
-        (6.3, 753.052_240_4),
+    for (r, seam, added) in [
+        (5.0, -144.87, 503.240_741_1),
+        (5.5, -144.87, 595.299_096_6),
+        (6.3, -144.87, 753.052_240_4),
+        (5.5, -54.87, 595.299_096_6),
+        (6.0, 15.13, 692.470_586_2),
     ] {
-        let b = pipe_on_a_rounded_disc();
+        let b = pipe_on_a_rounded_disc(seam);
         let whole = volume(&b);
         let mut foot = Vec::new();
         for i in 0..12 {
@@ -1516,12 +1520,12 @@ fn a_round_that_rolls_over_a_rim_past_the_rims_seam_builds() {
         certifying(false, || {
             blend(&b, Blend::Round, &foot, &[r], &[], Corners::Filled)
         })
-        .unwrap_or_else(|e| panic!("{r}: {e:?}"));
+        .unwrap_or_else(|e| panic!("{r} at {seam}: {e:?}"));
         b.check_solid().unwrap();
         let made = volume(&b) - whole;
         assert!(
             (made - added).abs() < 1e-3,
-            "{r}: {made} added, expected {added}"
+            "{r} at {seam}: {made} added, expected {added}"
         );
     }
 }

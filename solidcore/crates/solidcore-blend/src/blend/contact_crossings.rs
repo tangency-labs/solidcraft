@@ -255,7 +255,17 @@ pub struct SeamSplit {
     pub rolled_creases: Vec<(EdgeId, f64)>,
 }
 
-/// A face beyond an edge's own that a round's contacts lie on.
+/// Where a round's ball leaves the faces of its edges ([`rolled_faces`]).
+#[derive(Default)]
+pub struct Rolled {
+    /// The faces beyond the edges' own that its contacts lie on.
+    pub onto: Vec<RolledFace>,
+    /// The edges' own faces meanwhile: the contacts on the one still rolled on, and the edges'
+    /// own points for the one rolled off.
+    pub beside: Vec<RolledFace>,
+}
+
+/// A face that a round's contacts lie on, and where.
 pub struct RolledFace {
     /// The face.
     pub face: FaceId,
@@ -429,6 +439,12 @@ impl Walk {
     fn ball(&self, k: &Kernel, b: &mut Brep, t: f64) -> Result<Option<[Contact; 2]>> {
         ball_at(k, b, &self.curve, t, self.radius, self.convex, &self.sides)
     }
+
+    /// The edge's point at parameter `t`.
+    fn edge_point(&self, k: &Kernel, t: f64) -> Result<Option<Point3>> {
+        let at = self.curve.evaluate(k, t, 0, true, false)?;
+        Ok(at.first().copied())
+    }
 }
 
 /// What [`rolling`] finds of an edge.
@@ -497,51 +513,74 @@ fn rolling(
 }
 
 /// The faces beyond the own ones of the edges `edges` that the contacts of a ball rolled along
-/// each, at the edge's radius of `radii`, lie on, at the stations where the ball is found.
+/// each, at the edge's radius of `radii`, lie on, at the stations where the ball is found, and
+/// where the edges' own faces lie there.
 ///
 /// # Errors
 /// As [`contact_crossings`].
-pub fn rolled_faces(
-    k: &Kernel,
-    b: &mut Brep,
-    edges: &[EdgeId],
-    radii: &[f64],
-) -> Result<Vec<RolledFace>> {
+pub fn rolled_faces(k: &Kernel, b: &mut Brep, edges: &[EdgeId], radii: &[f64]) -> Result<Rolled> {
     let mut neighbours = Neighbours::default();
-    let mut rolled: Vec<RolledFace> = Vec::new();
+    let mut rolled = Rolled::default();
     for (&e, &radius) in edges.iter().zip(radii) {
         let Rolling::Along(walk) = rolling(k, b, e, radius, &mut neighbours)? else {
             continue;
         };
-        let mut previous: Option<[Contact; 2]> = None;
+        // where the ball touched at the last station, and its points on the edge's own faces if
+        // it was off one of them
+        let mut previous: Option<([Contact; 2], Option<[Point3; 2]>)> = None;
         for i in 0..=STATIONS {
             let t = walk.ivl.evaluate(f64::from(i) / f64::from(STATIONS));
-            let contacts = walk.ball(k, b, t)?;
-            for (rail, contact) in contacts.iter().flatten().enumerate() {
-                if walk.faces.contains(&contact.face) {
+            let Some(contacts) = walk.ball(k, b, t)? else {
+                previous = None;
+                continue;
+            };
+            let off = contacts.iter().any(|c| !walk.faces.contains(&c.face));
+            let edge = if off { walk.edge_point(k, t)? } else { None };
+            let mut own = None;
+            if let Some(edge) = edge {
+                let [c0, c1] = &contacts;
+                let [f0, f1] = walk.faces;
+                let on = |c: &Contact, f: FaceId| if c.face == f { c.point } else { edge };
+                let points = [on(c0, f0), on(c1, f1)];
+                let before = previous
+                    .as_ref()
+                    .and_then(|(_, own)| *own)
+                    .unwrap_or(points);
+                for (face, (was, now)) in walk.faces.into_iter().zip(before.into_iter().zip(points))
+                {
+                    note_rolled(&mut rolled.beside, face, radius, [was, now]);
+                }
+                own = Some(points);
+            }
+            for (rail, c) in contacts.iter().enumerate() {
+                if walk.faces.contains(&c.face) {
                     continue;
                 }
                 let was = previous
                     .as_ref()
-                    .and_then(|before| before.get(rail))
-                    .filter(|c| c.face == contact.face)
-                    .map_or(contact.point, |c| c.point);
-                let on = [was, contact.point];
-                if let Some(known) = rolled.iter_mut().find(|r| r.face == contact.face) {
-                    known.reach = known.reach.max(radius);
-                    known.contacts.push(on);
-                } else {
-                    rolled.push(RolledFace {
-                        face: contact.face,
-                        reach: radius,
-                        contacts: vec![on],
-                    });
-                }
+                    .and_then(|(before, _)| before.get(rail))
+                    .filter(|was| was.face == c.face)
+                    .map_or(c.point, |was| was.point);
+                note_rolled(&mut rolled.onto, c.face, radius, [was, c.point]);
             }
-            previous = contacts;
+            previous = Some((contacts, own));
         }
     }
     Ok(rolled)
+}
+
+/// Adds the contacts `on` of a ball of radius `radius` on `face` to `rolled`.
+fn note_rolled(rolled: &mut Vec<RolledFace>, face: FaceId, radius: f64, on: [Point3; 2]) {
+    if let Some(known) = rolled.iter_mut().find(|r| r.face == face) {
+        known.reach = known.reach.max(radius);
+        known.contacts.push(on);
+    } else {
+        rolled.push(RolledFace {
+            face,
+            reach: radius,
+            contacts: vec![on],
+        });
+    }
 }
 
 /// How far, in gaps, a piece's rail must come clear of the face it ends on before the rest of it
