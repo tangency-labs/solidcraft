@@ -4269,9 +4269,11 @@ impl Assembly<'_> {
                     (false, true) => true,
                     _ => off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?),
                 };
-                if onto_b {
+                // Where each ends one already, on a ball or a ring, both stay: either move would leave one of those seams.
+                let both_held = !matches!(ax.kind, Kind::Ruled) && self.seam_ends.contains(&va) && self.seam_ends.contains(&vb);
+                if onto_b && !both_held {
                     self.seat_on_ruling(vb, va, d, eval)?;
-                } else {
+                } else if !both_held {
                     self.seat_on_ruling(va, vb, d, eval)?;
                 }
             }
