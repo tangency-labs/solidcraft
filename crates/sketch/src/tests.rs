@@ -1564,6 +1564,45 @@ fn a_touch_that_would_lose_a_region_leaves_the_other_touch_its_disc() {
     }
 }
 
+/// #40652: a disc between two plates, turned, with an arc drawn over its circle that starts
+/// 0.0003 mm before the touch. Joining the side and the arc there would run the left plate and the
+/// disc with the right plate into one region, so the two stay apart. By hand: a plate is
+/// (r + 15.52) x 2w less half the disc.
+#[test]
+fn a_touch_that_would_run_two_regions_into_one_stays_apart() {
+    let (r, w) = (6.103, 8.428243);
+    let circle = [v(5.485597679445724, -2.6748508555169375), v(3.638077629966587, 4.900102055910335)];
+    let outlines: [&[Vec2]; 4] = [
+        &[v(0.13647342868417844, -13.646040451473944), v(5.486149112880374, -2.673719864017525)],
+        &[
+            v(-3.6936484506919633, -7.575766706396777),
+            v(15.742288967393574, -17.051971942685327),
+            v(23.1295858687775, -1.9004385298917725),
+            v(3.6936484506919633, 7.575766706396777),
+        ],
+        &[v(-0.13647342868417844, 13.646040451473944), v(-5.486149112880374, 2.673719864017525)],
+        &[
+            v(-3.6936484506919633, -7.575766706396777),
+            v(-23.1295858687775, 1.9004385298917725),
+            v(-15.742288967393574, 17.051971942685327),
+            v(3.6936484506919633, 7.575766706396777),
+        ],
+    ];
+    let mut sk = Sketch::new();
+    sk.add_circle(Vec2::ZERO, r, None, None).unwrap();
+    sk.add_arc(Vec2::ZERO, circle[0], circle[1], [None; 3], None).unwrap();
+    for ends in outlines.iter().flat_map(|outline| outline.windows(2)) {
+        sk.add_line(ends[0], ends[1], None, None, None).unwrap();
+    }
+    let disc = std::f64::consts::PI * r * r;
+    let plate = (r + 15.52) * 2.0 * w - disc / 2.0;
+    let ps = find_profiles(&sk);
+    let mut areas: Vec<f64> = ps.iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - plate).abs() < 1e-3 && (areas[1] - plate - disc).abs() < 1e-3, "{areas:?} not {plate}, {}", plate + disc);
+}
+
 /// An arc over its chord bounds a region with it, also where it rises only 8 millionths of a
 /// millimetre: it leaves the line at one end and comes back at the other. Over a chord 100 mm long
 /// it leaves the line by less than the angle that counts as one direction, at both ends alike.
@@ -6959,4 +6998,51 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     ID_SEARCHES.with(|c| c.set(0));
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
+}
+
+/// #40652: a side 0.00001 mm inside the circle it touches. The plate is bounded by the circle's
+/// arc there and the disc by the side, so the two leave a lens 0.00001 mm thin between them. The
+/// outline of the two together has neither: every corner is met once.
+#[test]
+fn a_disc_and_the_plate_it_touches_merge_without_a_lens() {
+    let (r, w, side) = (4.788, 4.132044, 4.78799);
+    let mut sk = Sketch::new();
+    sk.add_circle(Vec2::ZERO, r, None, None).unwrap();
+    sk.add_arc(Vec2::ZERO, v(4.787999998815034, -0.00010652337817033886), v(-r, 0.0), [None; 3], None).unwrap();
+    sk.add_line(v(side, -9.576), v(side, 0.0), None, None, None).unwrap();
+    for (a, b) in [(v(0.0, -w), v(17.581, -w)), (v(17.581, -w), v(17.581, w)), (v(17.581, w), v(0.0, w))] {
+        sk.add_line(a, b, None, None, None).unwrap();
+    }
+    // The disc and the plate, without the corner under the disc that the side cuts off.
+    let picked: Vec<_> = find_profiles(&sk).into_iter().filter(|p| p.area > 10.0).map(|p| p.region).collect();
+    assert_eq!(picked.len(), 2);
+    let merged = crate::merge_regions(&picked);
+    assert_eq!(merged.len(), 1);
+    assert!(merged[0].holes.is_empty(), "{:?}", merged[0].holes);
+    let segs = &merged[0].outer.segs;
+    for (i, a) in segs.iter().enumerate() {
+        for b in &segs[i + 1..] {
+            assert!(a.start().dist(b.start()) > 1e-3, "met twice: {:?}", a.start());
+        }
+    }
+    let areas: f64 = picked.iter().map(|region| region.area()).sum();
+    assert!((merged[0].area() - areas).abs() < 1e-6, "{} not {areas}", merged[0].area());
+}
+
+/// Two regions beside a touch that share no other boundary stay two: a rectangle whose left side is
+/// 0.0000001 mm inside a circle, and one 0.00003 mm inside a circle that a line cuts in half.
+#[test]
+fn regions_that_only_touch_stay_apart() {
+    let mut whole = Sketch::new();
+    whole.add_circle(Vec2::ZERO, 3.0, None, None).unwrap();
+    rect(&mut whole, [v(2.9999999, -4.5), v(8.9999999, -4.5), v(8.9999999, 4.5), v(2.9999999, 4.5)]);
+    let mut halved = Sketch::new();
+    halved.add_circle(v(30.88, -1.914), 10.867, None, None).unwrap();
+    rect(&mut halved, [v(41.74697, -23.648), v(59.892, -23.648), v(59.892, 19.82), v(41.74697, 19.82)]);
+    halved.add_line(v(20.013, -1.914), v(41.747, -1.914), None, None, None).unwrap();
+    for (sk, at) in [(whole, [v(-0.9, 0.3), v(6.0, 0.6)]), (halved, [v(36.3135, 1.3461), v(54.4485, -3.0007)])] {
+        let ps = find_profiles(&sk);
+        let picked = at.map(|p| ps[crate::profile_at_point(&ps, p).unwrap()].region.clone());
+        assert_eq!(crate::merge_regions(&picked).len(), 2, "{at:?}");
+    }
 }

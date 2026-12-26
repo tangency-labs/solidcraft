@@ -816,6 +816,36 @@ fn loop_is_gone(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bool {
     !curves.is_empty() && curves.iter().all(|id| !sketch.curves.iter().any(|curve| curve.id == *id && !curve.construction && !curve.centerline))
 }
 
+/// The pieces the saved loop `curves` was split into where a line touches an arc (#40159). One of
+/// the pieces, picked today, can be saved as the same list of curves (#40652). The sides saved
+/// with the loop then tell which was picked: a disc and the plate beside it lie inside the
+/// circle, the plate alone outside. Without sides, a list a region has today is that region.
+fn split_at_a_touch(ss: &SolvedSketch, curves: &[String], sided: Option<&[SidedCurve]>) -> Option<Vec<usize>> {
+    let split = solidcraft_sketch::split_profile_by_curves(&ss.profiles, curves)?;
+    if !is_analytic_loop(&ss.sketch, curves) {
+        return None;
+    }
+    let Some(sided) = sided else {
+        return (!ss.profiles.iter().any(|profile| profile.outer_curves == curves)).then_some(split.pieces);
+    };
+    let straight = |id: &str| ss.sketch.curves.iter().any(|curve| curve.id == id && matches!(curve.kind, solidcraft_sketch::CurveKind::Line { .. }));
+    let mut sides = std::collections::BTreeMap::new();
+    for (id, within) in curves.iter().zip(&split.within) {
+        let side = match (straight(id), within) {
+            (true, true) => CurveSide::Left,
+            (true, false) => CurveSide::Right,
+            (false, true) => CurveSide::Inside,
+            (false, false) => CurveSide::Outside,
+        };
+        let found = sides.entry(id.as_str()).or_insert(side);
+        if *found != side {
+            *found = CurveSide::Both;
+        }
+    }
+    let saved: std::collections::BTreeMap<&str, CurveSide> = sided.iter().map(|one| (one.curve.as_str(), one.side)).collect();
+    (sides == saved).then_some(split.pieces)
+}
+
 fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
     // When evaluating, a curve loop whose curves are all gone is left out with a note; if every
     // loop of the selection is gone, the error for the first one stands.
@@ -884,11 +914,8 @@ fn selection_indices_in(
                     }
                     // A saved walk can name both pieces at a touch even when its set of
                     // curves names just one (#40159). Check it before discarding repeats.
-                    let repeated = curves.iter().collect::<BTreeSet<_>>().len() != curves.len();
-                    if repeated
-                        && notes.is_some()
-                        && let Some(pieces) = solidcraft_sketch::split_profile_by_curves(&ss.profiles, curves)
-                        && is_analytic_loop(&ss.sketch, curves)
+                    if notes.is_some()
+                        && let Some(pieces) = split_at_a_touch(ss, curves, saved_sides(loops, sides, k))
                     {
                         for index in pieces {
                             if !indices.contains(&index) {
@@ -897,6 +924,7 @@ fn selection_indices_in(
                         }
                         continue;
                     }
+                    let repeated = curves.iter().collect::<BTreeSet<_>>().len() != curves.len();
                     // Repeated saved IDs of free curves identify exact graph spans. Their
                     // multiplicity must not silently turn into a whole-source certificate on
                     // resize. Lines, arcs and circles are exempt: how many pieces such a curve is
@@ -1201,11 +1229,11 @@ const SIDE_TOL: f64 = 1e-9;
 
 /// The side of each curve of `profile`'s outer loop that the profile lies on. The outer loop
 /// runs counter-clockwise, with the region on its left; each piece is matched to the one curve of
-/// the loop whose line or circle it lies on, and the kernel says which side of that curve the
-/// region is on (`planar::left_side_along_line`, `left_side_inside_circle`). A curve the
-/// region lies on both sides of (a line that cuts a ring open runs through its outline twice, once
-/// each way) is [`CurveSide::Both`]. `None` when a curve is not a line, an arc or a circle, or
-/// a piece lies on no curve of the loop or on several.
+/// the loop whose line or circle it lies on (of several, the one the profile names there), and the
+/// kernel says which side of that curve the region is on (`planar::left_side_along_line`,
+/// `left_side_inside_circle`). A curve the region lies on both sides of (a line that cuts a ring
+/// open runs through its outline twice, once each way) is [`CurveSide::Both`]. `None` when a curve is not a line, an arc or a circle, or
+/// a piece lies on no curve of the loop, or on several and none of them is named for it.
 fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile) -> Option<std::collections::BTreeMap<String, CurveSide>> {
     use cad_values::Seg2;
     use solidcraft_kernel::planar;
@@ -1239,8 +1267,11 @@ fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::
         })
         .collect::<Option<Vec<_>>>()?;
     let mut sides = std::collections::BTreeMap::new();
-    for seg in &profile.region.outer.segs {
-        let mut on = carriers.iter().filter_map(|(id, carrier)| {
+    let segs = &profile.region.outer.segs;
+    // Two lines drawn along one another both carry the piece: the profile names the one it is of.
+    let named = |k: usize| profile.outer_curves.get(k).filter(|_| profile.outer_curves.len() == segs.len());
+    for (k, seg) in segs.iter().enumerate() {
+        let on = carriers.iter().filter_map(|(id, carrier)| {
             let side = match (seg, carrier) {
                 (Seg2::Line { a, b }, Carrier::Line(p, q)) => {
                     if planar::left_side_along_line((*a).into(), (*b).into(), *p, *q, SIDE_TOL)? {
@@ -1260,10 +1291,11 @@ fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::
             };
             Some((*id, side))
         });
-        let (id, side) = on.next()?;
-        if on.next().is_some() {
-            return None;
-        }
+        let on: Vec<_> = on.collect();
+        let (id, side) = match on.as_slice() {
+            [one] => *one,
+            several => several.iter().copied().find(|(id, _)| named(k) == Some(*id))?,
+        };
         let found = sides.entry(id.clone()).or_insert(side);
         if *found != side {
             *found = CurveSide::Both;
@@ -1293,8 +1325,7 @@ fn sided_capture(ss: &SolvedSketch, picked: &[usize]) -> Option<ProfileSel> {
 /// The side of each curve every picked profile lies on, one loop per profile, for a pick saved by
 /// its curves ([`ProfileSel::Curves`]'s `sides`, #23291), whose loop `k` is `loops[k]`. A loop is
 /// left empty when `skip` says so (its curves are offset roles, which their offset renames), when
-/// its profile has a free curve, when a piece of its outline lies on two curves, or when its
-/// profile's outline is named by other curves than the loop (a drawn side lying on a projected
+/// its profile has a free curve, or when its profile's outline is named by other curves than the loop (a drawn side lying on a projected
 /// edge is named after the projected curve, #27962): sides that don't name exactly the loop's
 /// curves are never read ([`saved_sides`]) and a design saving them would not open again. That
 /// loop is then saved by its curves alone. Empty when no loop has sides.

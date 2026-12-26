@@ -1109,6 +1109,117 @@ fn a_new_pick_at_a_touch_keeps_just_the_piece_picked() {
     assert_eq!(profile_selection_indices_lenient(ss, &pick).unwrap().0, [plate]);
 }
 
+/// One extrude, 1 mm high, of `profiles` on sketch `sk`.
+fn extruded_pick(sk: &Sketch, profiles: &ProfileSel) -> Document {
+    let mut doc = Document::new("Pick at a touch");
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk.clone() }, None).unwrap();
+    add_in(
+        &mut doc,
+        0,
+        "Extrude1",
+        serde_json::json!({"type": "extrude", "sketch": id, "profiles": profiles,
+            "extent": {"convention": "total_distance", "direction": "positive", "distance": "1"}, "operation": "new_body"}),
+    );
+    Document::from_json(&doc.to_json()).unwrap()
+}
+
+/// The volume of [`extruded_pick`], which builds without a warning.
+fn pick_volume(sk: &Sketch, profiles: &ProfileSel) -> f64 {
+    let mut model = Model::new();
+    model.evaluate(&extruded_pick(sk, profiles));
+    no_errors(&model);
+    let state = model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let (_, notes) = profile_selection_indices_lenient(&state.sketches[0], profiles).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    measure(&state.bodies[0].body).unwrap().volume
+}
+
+/// The pick a click at `point` saves.
+fn new_pick(sk: &Sketch, point: Vec2) -> ProfileSel {
+    let mut model = Model::new();
+    model.evaluate(&extruded_pick(sk, &ProfileSel::Points { points: vec![point] }));
+    let ss = &model.state().sketches[0];
+    let index = solidcraft_sketch::profile_at_point(&ss.profiles, point).unwrap();
+    capture_profile_selection(ss, &[index]).unwrap()
+}
+
+/// A disc between two plates. `second` draws an arc over the upper half of its circle that starts
+/// 0.0023 mm below the touch.
+fn disc_between_plates(second: bool) -> Sketch {
+    let mut sk = Sketch::new();
+    let center = Vec2::new(53.476, -15.47);
+    sk.add_circle(center, 3.561, None, Some("c1")).unwrap();
+    if second {
+        sk.add_arc(center, Vec2::new(57.0369992360213, -15.472332607061535), Vec2::new(49.915, -15.47), [None; 3], Some("a1")).unwrap();
+    }
+    let mut id = 0;
+    for outline in [
+        &[(57.037, -22.592), (57.037, -15.47)][..],
+        &[(53.476, -19.504613), (63.614999999999995, -19.504613), (63.614999999999995, -11.435387), (53.476, -11.435387)],
+        &[(49.915, -8.348), (49.915, -15.47)],
+        &[(53.476, -19.504613), (43.337, -19.504613), (43.337, -11.435387), (53.476, -11.435387)],
+    ] {
+        let points: Vec<usize> = outline.iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        for ends in points.windows(2) {
+            id += 1;
+            sk.add_line_pts(ends[0], ends[1], Some(&format!("l{id}"))).unwrap();
+        }
+    }
+    sk
+}
+
+/// #40652: 0.72.0 saved the disc and the plate beside it with each curve once.
+#[test]
+fn a_saved_pick_naming_each_curve_once_keeps_the_disc_at_a_touch() {
+    let disc = std::f64::consts::PI * 3.561 * 3.561;
+    let plate = (63.615 - 53.476) * 2. * 4.034613 - disc / 2.;
+    let saved = ["c1", "l1", "l2", "l3", "l4", "l8", "l5"].map(String::from).to_vec();
+    let volume = pick_volume(&disc_between_plates(true), &ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() });
+    assert!((volume - plate - disc).abs() < 1e-3, "{volume} not {}", plate + disc);
+
+    // The plate picked alone stays alone, also when the arc is drawn after the pick.
+    let beside = Vec2::new(62., -15.);
+    for second in [false, true] {
+        let volume = pick_volume(&disc_between_plates(true), &new_pick(&disc_between_plates(second), beside));
+        assert!((volume - plate).abs() < 1e-3, "arc there at the pick: {second}: {volume} not {plate}");
+    }
+}
+
+/// #40652: a side that crosses the circle by 0.00001 mm. The disc with the plate, saved by 0.72.0,
+/// and the plate alone, picked today, are the same list of curves; the circle's side differs.
+#[test]
+fn the_saved_side_of_the_circle_tells_the_disc_and_plate_from_the_plate() {
+    let (r, w) = (2.309_f64, 1.923397_f64);
+    let mut sk = Sketch::new();
+    sk.add_circle(Vec2::new(44.188, 19.767), r, None, Some("c1")).unwrap();
+    sk.add_line(Vec2::new(46.496990000000004, 15.149), Vec2::new(46.496990000000004, 19.767001), None, None, Some("l1")).unwrap();
+    let corners = [(44.188, 17.843603), (50.186, 17.843603), (50.186, 21.690397), (44.188, 21.690397)];
+    let points = corners.map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+    for (k, ends) in points.windows(2).enumerate() {
+        sk.add_line_pts(ends[0], ends[1], Some(&format!("l{}", k + 2))).unwrap();
+    }
+    // The right half of the disc between the plate's long sides, and the corner under it that the
+    // line cuts off.
+    let half = w * (r * r - w * w).sqrt() + r * r * (w / r).det_asin();
+    let corner = r * w - half / 2.;
+    let plate = (50.186 - 44.188) * 2. * w - half - corner;
+    let disc = std::f64::consts::PI * r * r;
+
+    let pick = |circle: &str| -> ProfileSel {
+        serde_json::from_value(serde_json::json!({"type": "curves", "loops": [["c1", "c1", "l1", "l2", "l3", "l4"]], "sides": [[
+            {"curve": "c1", "side": circle}, {"curve": "l1", "side": "right"}, {"curve": "l2", "side": "left"},
+            {"curve": "l3", "side": "left"}, {"curve": "l4", "side": "left"}]]}))
+        .unwrap()
+    };
+    let today = new_pick(&sk, Vec2::new(49., 19.767));
+    assert_eq!(today, pick("outside"));
+    for (name, pick, want) in [("saved", pick("inside"), plate + disc), ("today", today, plate)] {
+        let volume = pick_volume(&sk, &pick);
+        assert!((volume - want).abs() < 1e-3, "{name}: {volume} not {want}");
+    }
+}
+
 #[test]
 fn a_saved_coil_pick_split_at_a_touch_merges_the_disc_and_plate() {
     let mut doc = Document::new("Coil disc and plate");

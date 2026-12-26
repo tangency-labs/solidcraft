@@ -24633,7 +24633,10 @@ fn feature_tools_with_constructor(
                     SLIVERS.with(|s| s.taken.set(true));
                     solidcraft_sketch::merge_regions(&with)
                 }
-                None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
+                None => {
+                    let all = || ss.profiles.iter().map(|p| p.region.clone()).collect();
+                    solidcraft_sketch::merged_with_slivers_at_a_lens(all, &select_profiles(&ss, profiles)?)
+                }
             };
             // A thin wall's sides are named by the curves they run beside.
             let thin_roles = match thin {

@@ -1985,7 +1985,7 @@ crates/sketch/src/profiles.rs:curvature cross=1
 crates/sketch/src/profiles.rs:ends_on_each_other distance=2
 crates/sketch/src/profiles.rs:islands components=4
 crates/sketch/src/profiles.rs:local_param dot=2
-crates/sketch/src/profiles.rs:merge_regions dot=1,normalized=2
+crates/sketch/src/profiles.rs:merged_regions dot=1,normalized=2
 crates/sketch/src/profiles.rs:overlapping cross=1,normalized=1
 crates/sketch/src/profiles.rs:refine_crossing cross=3
 crates/sketch/src/profiles.rs:same_seg cross=1
