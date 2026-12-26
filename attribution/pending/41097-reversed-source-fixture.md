@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/reversed-source-refined-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a spline projected into another sketch, then reversed, given a point more and moved, saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |

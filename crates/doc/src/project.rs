@@ -2092,15 +2092,20 @@ pub fn keep_offset_side(old: &LinkSource, src: &mut LinkSource) {
     }
 }
 
-/// Curve `curve` of sketch `sketch` now runs the other way along the same path: the offset curves
-/// taken from it keep their place. The side they keep is left or right along the curve, so it is
-/// swapped. A curve that follows this one (projected, included or offset from it) turns round with
-/// it, and so do the ones that follow that.
-pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
+/// Curve `curve` of sketch `sketch` now runs the other way along the same path: what other sketches
+/// take from it keeps its place. A curve that follows this one (projected, included or offset from
+/// it) turns round with it, and so do the ones that follow that:
+/// - the copy that a sketch stores of a curve projected from it is turned, with all that is held on
+///   it ([`solidcraft_sketch::Sketch::turn_link_curves`]). A frozen link keeps its copy as it is,
+///   and so does what is projected from that;
+/// - an offset curve on a face keeps to a side, left or right along the curve, so that is swapped.
+pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
     let mut turned = std::collections::BTreeSet::from([(sketch, curve.to_string())]);
-    let mut pending = vec![(sketch, curve.to_string())];
+    // With each curve, whether its copy turns: not one behind a frozen link.
+    let mut pending = vec![((sketch, curve.to_string()), true)];
     let mut swapped = Vec::new();
-    while let Some(source) = pending.pop() {
+    let mut copies = Vec::new();
+    while let Some((source, live)) = pending.pop() {
         let is_source = |sketch: u64, curve: &str| sketch == source.0 && curve == source.1;
         for feature in &doc.features {
             let crate::FeatureKind::Sketch { sketch: reader, .. } = &feature.kind else { continue };
@@ -2119,15 +2124,24 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
                 if !follows {
                     continue;
                 }
+                let live = live && !link.frozen;
+                if live && matches!(link.source, LinkSource::SketchCurve { .. }) {
+                    copies.push((feature.id, link.id.clone()));
+                }
                 let curves = reader.link_curves(&link.id).into_iter().filter_map(|c| reader.curves.get(c)).map(|c| &c.id);
                 let wires = reader.link_wires(&link.id).into_iter().filter_map(|w| reader.wires.get(w)).map(|w| &w.id);
                 for id in curves.chain(wires) {
                     let made = (feature.id, id.clone());
                     if turned.insert(made.clone()) {
-                        pending.push(made);
+                        pending.push((made, live));
                     }
                 }
             }
+        }
+    }
+    for (id, link) in copies {
+        if let Ok(reader) = doc.sketch_mut(id) {
+            reader.turn_link_curves(&link);
         }
     }
     for (id, link) in swapped {

@@ -11011,3 +11011,186 @@ fn a_label_or_a_new_fit_point_does_not_change_a_refined_projection_on_reopening(
     has_areas(&opened, &areas, "computed again");
     assert!(opened.model.state().sketch(lower).unwrap().sketch.curve_index("s1").is_some());
 }
+
+/// Edits spline `s1` of the sketch `name` with one command.
+fn edit_spline(s: &mut Session, name: &str, command: &str, mut params: Value) {
+    run(s, "sketch.edit", json!({"sketch": name}));
+    let key = if command == "sketch.move" { "entities" } else { "curve" };
+    params[key] = if command == "sketch.move" { json!(["s1"]) } else { json!("s1") };
+    run(s, command, params);
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The points of sketch `name` as evaluated, by id.
+fn points_of(s: &Session, name: &str) -> std::collections::BTreeMap<String, cad_values::Vec2> {
+    let sketch = s.model.state().sketches.iter().find(|k| k.name == name).unwrap();
+    sketch.sketch.points.iter().map(|p| (p.id.clone(), p.pos)).collect()
+}
+
+/// The end of the line `hang` of sketch `name` that is on the projection, as evaluated.
+fn hangs_at(s: &Session, name: &str) -> cad_values::Vec2 {
+    let sketch = &s.model.state().sketches.iter().find(|k| k.name == name).unwrap().sketch;
+    let (on, _) = sketch.curves[sketch.curve_index("hang").unwrap()].kind.ends().unwrap();
+    sketch.points[on].pos
+}
+
+/// A line hangs on a point of a projected spline: on its start, or on the second point of a closed
+/// one, whose start is the same both ways. Reversing the source moves nothing, and each edit after
+/// it takes the line along: a move by (1, 0), with a save and an open before it or not, one fit
+/// point more (of a spline by fit points), Undo and Redo. Before, the line jumped to the other end
+/// as soon as the source was reversed. Splines by fit points and by control points, open and closed,
+/// and one with handles, which is projected as a chain of cubics; a second projection, of the
+/// first, does the same.
+#[test]
+fn what_hangs_on_a_projection_stays_when_its_source_is_reversed_and_then_moved() {
+    let fit = "sketch.spline.fit_point";
+    let control = "sketch.spline.control_point";
+    let hill = json!({"points": [[-30, 0], [-20, 16], [30, 0]]});
+    let cases = [
+        ("open", fit, hill.clone(), false, "p1", [-30.0, 0.0], Some([0, 14])),
+        ("closed", fit, json!({"points": [[20, 0], [5, 12], [-20, 0], [0, -10]], "periodic": true}), false, "p2", [5.0, 12.0], Some([-14, -7])),
+        ("control points", control, json!({"points": [[-30, 0], [-25, 20], [0, 12], [10, 20], [30, 0]]}), false, "p1", [-30.0, 0.0], None),
+        (
+            "closed control points",
+            control,
+            json!({"points": [[20, 0], [12, 18], [-10, 9], [-20, -4], [3, -12]], "periodic": true}),
+            false,
+            "p1",
+            [20.0, 0.0],
+            None,
+        ),
+        ("handles", fit, hill, true, "p1", [-30.0, 0.0], None),
+    ];
+    for (what, command, params, handles, on, at, inside) in cases {
+        let at = cad_values::Vec2::new(at[0], at[1]);
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Station"}));
+        run(&mut s, command, params);
+        if handles {
+            run(&mut s, "sketch.spline.handles", json!({"curve": "s1"}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let names = ["Lower", "Upper"];
+        for (from, name) in ["Station", "Lower"].into_iter().zip(names) {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            // The chain that a spline with handles gives is one curve each to project again.
+            let refs = if handles && name == "Upper" {
+                json!([{"sketch": from, "curve": "s1"}, {"sketch": from, "curve": "s2"}])
+            } else {
+                json!([{"sketch": from, "curve": "s1"}])
+            };
+            run(&mut s, "sketch.project", json!({"refs": refs}));
+            run(&mut s, "sketch.line", json!({"points": [on, [-40, -30]], "ids": ["hang"], "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let here = |s: &Session, by: f64, step: &str| {
+            assert_eq!(said(s), Vec::<String>::new(), "{what}, {step}");
+            for name in names {
+                let is = hangs_at(s, name);
+                assert!(is.dist(at + cad_values::Vec2::new(by, 0.0)) < 1e-9, "{what}, {step}: in {name} at {is:?}");
+            }
+        };
+        here(&s, 0.0, "drawn");
+        let drawn = names.map(|name| points_of(&s, name));
+        edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
+        here(&s, 0.0, "reversed");
+        for (name, drawn) in names.iter().zip(&drawn) {
+            let now = points_of(&s, name);
+            let stay = now.len() == drawn.len() && now.iter().zip(drawn).all(|((id, p), (was, q))| id == was && p.dist(*q) < 1e-9);
+            assert!(stay, "{what}: in {name} {drawn:?} went to {now:?}");
+        }
+        let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        here(&opened, 0.0, "reversed, saved and opened");
+        for s in [&mut s, &mut opened] {
+            edit_spline(s, "Station", "sketch.move", json!({"translate": [1, 0]}));
+            here(s, 1.0, "reversed, then moved");
+            if let Some(inside) = inside {
+                edit_spline(s, "Station", "sketch.spline.insert_point", json!({"at": inside}));
+                here(s, 1.0, "reversed, moved, then refined");
+                run(s, "edit.undo", json!({}));
+            }
+            run(s, "edit.undo", json!({}));
+            here(s, 0.0, "the move undone");
+            run(s, "edit.redo", json!({}));
+            here(s, 1.0, "the move redone");
+            run(s, "edit.undo", json!({}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        here(&s, 0.0, "the reversal undone");
+        edit_spline(&mut s, "Station", "sketch.move", json!({"translate": [1, 0]}));
+        here(&s, 1.0, "the reversal undone, then moved");
+    }
+}
+
+/// Reversed twice, with a point more in between, and moved after each: the line stays on the end it
+/// was drawn on, also where the dependent sketch is edited in between, which saves the projection as
+/// it is then.
+#[test]
+fn a_projection_follows_a_source_reversed_and_refined_over_several_edits() {
+    for edited in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Station"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [-20, 16], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+        run(&mut s, "sketch.line", json!({"points": ["p1", [-40, -30]], "ids": ["hang"], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let steps = [
+            ("sketch.spline.reverse", json!({}), 0.0),
+            ("sketch.spline.insert_point", json!({"at": [0, 14]}), 0.0),
+            ("sketch.move", json!({"translate": [40, 0]}), 40.0),
+            ("sketch.spline.reverse", json!({}), 40.0),
+            ("sketch.move", json!({"translate": [-60, 0]}), -20.0),
+        ];
+        for (k, (command, params, by)) in steps.into_iter().enumerate() {
+            edit_spline(&mut s, "Station", command, params);
+            if edited {
+                run(&mut s, "sketch.edit", json!({"sketch": "Lower"}));
+                run(&mut s, "sketch.point", json!({"point": [k, -40]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            let is = hangs_at(&s, "Lower");
+            assert!(is.dist(cad_values::Vec2::new(by - 30.0, 0.0)) < 1e-9, "edited: {edited}, step {k}, {command}: at {is:?}");
+            assert_eq!(said(&s), Vec::<String>::new(), "edited: {edited}, step {k}, {command}");
+        }
+    }
+}
+
+/// A frozen projection keeps its geometry and the way it runs when its source is reversed.
+#[test]
+fn a_frozen_projection_is_not_turned_with_its_source() {
+    let mut s = Session::default();
+    station(&mut s);
+    let lower = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+    run(&mut s, "sketch.freeze_link", json!({"links": ["j1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.sketch(lower).unwrap().clone();
+    edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
+    assert_eq!(s.doc.sketch(lower).unwrap(), &before);
+}
+
+/// `reversed-source-refined-0.73.0.sc`, saved by the 0.73.0 release: a spline from (-30, 0) over
+/// (-20, 16) to (30, 0) projected into `Lower`, where a line hangs on its left end. The source was
+/// then reversed, given a point more and moved by (1, 0), and `Lower` still has the projection as it
+/// was drawn. 0.73.0 finds the left end by its place, at (-29, 0), and so it stays, also when the
+/// source is reversed once more and moved on.
+#[test]
+fn a_projection_of_a_reversed_and_refined_source_saved_by_0_73_0_keeps_its_ends() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reversed-source-refined-0.73.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+    let at = |s: &Session, x: f64, what: &str| {
+        let is = hangs_at(s, "Lower");
+        assert!(is.dist(cad_values::Vec2::new(x, 0.0)) < 1e-9, "{what}: at {is:?}");
+    };
+    at(&s, -29.0, "opened");
+    run(&mut s, "timeline.compute_all", json!({}));
+    at(&s, -29.0, "computed again");
+    edit_spline(&mut s, "Station", "sketch.move", json!({"translate": [2, 0]}));
+    at(&s, -27.0, "moved");
+    edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
+    at(&s, -27.0, "reversed again");
+}

@@ -1502,9 +1502,9 @@ fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
         super::sketch_modify::refuse_cut_spline(sk, c, cmd, None)?;
         sk.reverse_spline(c).map_err(|e| bad(cmd, e.to_string()))?;
-        // An offset curve on a face keeps to a side along this spline: it stays where it is.
+        // What other sketches take from this spline stays where it is.
         if let Some(sketch) = design_sketch {
-            solidcraft_doc::project::turn_offset_sides(doc, sketch, &id);
+            solidcraft_doc::project::turn_followers(doc, sketch, &id);
         }
         Ok(())
     })?;
