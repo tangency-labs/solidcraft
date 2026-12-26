@@ -23,8 +23,8 @@
 //! the build's own joining makes them, with each line's ends, and the ones it does not make, with
 //! why. Every decision is made on
 //! the exact faces: the overlap is an exact region boolean, "is anything in between?" an exact
-//! ray, a rim's width the exact points of its edges against the wall (solidcore's
-//! `mid_sheet::wall_holds`). The geometry itself (facing faces, joints and the curves they lie on,
+//! ray. A rim is checked against its walls at edge points and, on a flat face, an interior point
+//! (solidcore's `mid_sheet::wall_holds`). The geometry itself (facing faces, joints and the curves they lie on,
 //! areas, projections) is
 //! solidcore's (through `solidcraft_kernel::midsurface`); this module chooses and
 //! sequences.
@@ -374,7 +374,7 @@ pub struct Leftover {
     pub face: usize,
     /// Why it is in no pair.
     pub reason: Reason,
-    /// For a rim: for the points of its edges, the sets of pairs (indices into
+    /// For a rim: for the points checked on it, the sets of pairs (indices into
     /// [`Analysis::pairs`]) whose walls hold them, each set once. The rim is covered when every
     /// set has a built pair: a rim two walls share is not covered by one of them alone.
     held_by: Vec<Vec<usize>>,
@@ -1842,7 +1842,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     for face in (0..n).filter(|f| !in_pair(*f)) {
         let flat = flats.get(face).and_then(Option::as_ref);
         let round = rounds.faces.get(face).and_then(Option::as_ref);
-        let (rim, held_by) = rim_of(body, &q, face, &pairs, tol)?;
+        let (rim, held_by) = rim_of(body, &q, face, flat, &pairs, tol)?;
         let near = nearest.get(face).copied().unwrap_or_default();
         let read = near != Nearest::default() || unchecked.get(face).is_some_and(Option::is_some);
         let reason = if !rim.is_empty() {
@@ -2178,9 +2178,9 @@ fn rivalries(pairs: &mut [Pair], tol: f64, share: f64) -> Result<Vec<(usize, Vec
 }
 
 /// The pairs (indices) whose walls hold face `face`, when it borders them and every point of its
-/// edges lies in one of them: the face is no wider than those walls, their rim. With them, the
+/// edges we check, plus an interior point on a flat face, lies in one of them. With them, the
 /// distinct sets of those pairs that hold each point (see [`Leftover`]). Empty otherwise.
-fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
+fn rim_of(body: &Body, q: &Query, face: usize, flat: Option<&Flat>, pairs: &[Pair], tol: f64) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
     let none = || (Vec::new(), Vec::new());
     let edges = face_edges(q, face);
     let mut near: Vec<usize> = Vec::new();
@@ -2197,10 +2197,14 @@ fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Resu
         return Ok(none());
     }
     // The edges' exact points: their ends and seven between (an arc's bulge shows).
-    let Some(points) = edge_points(q, face) else { return Ok(none()) };
+    let Some(mut points) = edge_points(q, face) else { return Ok(none()) };
     if points.is_empty() {
         return Ok(none());
     }
+    // A tray's walls hold every edge of its floor, but leave the middle uncovered.
+    // Use an interior point verified on the exact trimmed face so a polyline scan
+    // cannot miss a thin curved rim (like a narrow tube end) and drop it.
+    points.extend(inside_point(body, q, face, flat, None, tol).filter(|&p| q.face_contains(face, vec3(p), tol)));
     let slack = tol * 100.0;
     // A freeform wall's material is read on its two faces by the kernel, all the points at once
     // first: a wall that holds them all is asked no more. A point it cannot read is not held;
@@ -5321,7 +5325,7 @@ impl Completeness {
 /// Where each face of the analysed body went when `built` (pairs of `analysis`) are built.
 pub fn completeness(analysis: &Analysis, built: &[Pair]) -> Completeness {
     let built_index = |i: &usize| analysis.pairs.get(*i).is_some_and(|p| built.iter().any(|b| b.faces == p.faces));
-    // A rim is covered when every point of its edges lies in a built wall: a rim two walls share
+    // A rim is covered when every point checked lies in a built wall: a rim two walls share
     // (an L bracket's end) is not covered by one of them alone.
     let rim_covered = |l: &Leftover| !l.held_by.is_empty() && l.held_by.iter().all(|set| set.iter().any(built_index));
     let mut c = Completeness { faces: analysis.faces, ..Completeness::default() };
@@ -5347,7 +5351,11 @@ pub fn completeness(analysis: &Analysis, built: &[Pair]) -> Completeness {
             }
             Some(Reason::Rim { .. }) => c.reported.push((f, "the rim of a wall that was not built".to_string())),
             Some(Reason::NotPlanar) => c.reported.push((f, "curved, neither a plane nor a cylinder: not covered".to_string())),
-            Some(Reason::OutOfRange { gap }) => c.reported.push((f, format!("its facing face is past the thickness limit ({gap:.3} mm away)"))),
+            Some(Reason::OutOfRange { gap }) => {
+                let at_least = (gap * 1000.0 - 1e-6).ceil().max(0.0) / 1000.0;
+                c.reported
+                    .push((f, format!("its facing face is past the thickness limit. To check it, set max_thickness to at least {at_least:.3} mm")));
+            }
             Some(Reason::TooThin { gap }) => {
                 c.reported.push((f, format!("its facing face is nearer than the thinnest wall asked for ({gap:.3} mm away)")));
             }
@@ -8045,6 +8053,39 @@ mod tests {
         let cross = made_between(&listed, [0.0, 0.0, 2.0], [0.0, 0.0, 24.0]);
         assert_eq!(cross, (WallsMeet::Cross, sorted([along_x, along_y].concat())));
         assert!(report(&a, &sheets(&part, &a.pairs).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_trays_floor_past_the_thickness_limit_is_not_a_rim() {
+        let part = cut(&cuboid([0.0; 3], [102.0, 82.0, 22.5]), &cuboid([2.0, 2.0, 2.5], [100.0, 80.0, 23.5]));
+        let limit = suggested_max_thickness(&part, 0.0).unwrap().unwrap();
+        assert!((limit - 2.25).abs() < 1e-6);
+        let a = analyze(&part, &opts(limit)).unwrap();
+        let chosen = confident(&a);
+        let built = sheets(&part, &chosen).unwrap();
+        let c = completeness(&a, &chosen);
+        assert_eq!((c.paired.len(), c.rims.len(), c.reported.len()), (8, 1, 2), "{c:?}");
+        assert_eq!(a.leftovers.iter().filter(|l| matches!(l.reason, Reason::OutOfRange { gap } if (gap - 2.5).abs() < 1e-6)).count(), 2);
+        let notes = report_chosen(&a, &chosen, &built);
+        assert!(notes.iter().any(|n| n.contains("max_thickness to at least 2.500 mm")), "{notes:?}");
+        // Floor 100 x 80, wall perimeter 360 and height 20 plus half the floor thickness.
+        let full = analyze(&part, &opts(3.0)).unwrap();
+        let all = sheets(&part, &confident(&full)).unwrap();
+        assert!((sheet_area(&all) - 15650.0).abs() < 1e-6);
+        assert!(report(&full, &all).is_empty());
+
+        // A very thin annular end rim (0.199 / 0.200 mm tube, 0.2 mm long) must stay a covered
+        // rim even when a coarse 2D polyline interior scan lands in the bore.
+        let tube = cut(
+            &solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 0.200, 0.2).unwrap(),
+            &solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -0.1), Vec3::Z, 0.199, 0.4).unwrap(),
+        );
+        let ta = analyze(&tube, &opts(0.01)).unwrap();
+        let tchosen = confident(&ta);
+        let tbuilt = sheets(&tube, &tchosen).unwrap();
+        let tc = completeness(&ta, &tchosen);
+        assert_eq!((tc.paired.len(), tc.rims.len(), tc.reported.len()), (2, 2, 0), "{tc:?}");
+        assert!(report_chosen(&ta, &tchosen, &tbuilt).is_empty());
     }
 
     #[test]

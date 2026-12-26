@@ -1,1 +1,0 @@
-offset: a closed surface with nothing inside is thickened into a hollow solid where it was refused (#34050)
