@@ -3808,6 +3808,25 @@ fn a_damaged_library_receipt_reads_as_damaged_and_is_not_saved() {
     assert!(read.user_materials[0].origin.as_ref().is_some_and(|o| !o.is_damaged()), "the well-formed receipt reads");
 }
 
+/// The options only an Angle extension has (#34043, #35407) stay on one as it is read, and are
+/// dropped from an extension in any other mode, where an older release left them.
+#[test]
+fn reading_an_extension_keeps_only_its_own_modes_options() {
+    let options = serde_json::json!({"face": [5.0, 5.0, 0.0], "corners": "round", "direction": [0.0, 0.0, 1.0]});
+    for (mode, kept) in [("law", true), ("natural", false), ("tangent", false), ("curvature", false)] {
+        let mut kind = serde_json::json!({"type": "surface_extend", "body": "Sheet", "edges": [[10.0, 5.0, 0.0]], "distance": "5", "mode": mode});
+        for (key, value) in options.as_object().unwrap() {
+            kind[key] = value.clone();
+        }
+        let mut doc = Document::new("extension");
+        doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+        let read: serde_json::Value = serde_json::from_str(&Document::from_json(&doc.to_json()).unwrap().to_json()).unwrap();
+        for (key, value) in options.as_object().unwrap() {
+            assert_eq!(read["features"][0].get(key), kept.then_some(value), "{mode}: {key}");
+        }
+    }
+}
+
 #[test]
 fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     use crate::appearance::Look;

@@ -10274,6 +10274,34 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// A 10 mm square with a 5 mm Angle strip along (0.6, 0, 0.8), measured from a picked face, as
+    /// this build writes it (#34043, #35407), then changed to Natural and saved by the 0.73.0
+    /// release, which kept the `direction` and the `face` it could not read. It reopens as the
+    /// natural extension that release showed (10 x 15 = 150 mm², flat, to x = 15), rebuilds as that,
+    /// and holds neither option any more.
+    #[test]
+    fn an_angle_extension_made_natural_by_0_73_0_rebuilds() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-angle-direction-made-natural-0.73.0.sc");
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        let check = |s: &Session, when: &str| {
+            let (a, b) = own_area_and_box(s, "Sheet");
+            assert!((a - 150.0).abs() < 1e-9 && (b.max.x - 15.0).abs() < 1e-9 && b.max.z.abs() < 1e-9, "{when}: {a} {b:?}");
+        };
+        check(&s, "as saved");
+        s.settle_recheck(true);
+        check(&s, "rechecked");
+        match s.doc.features.last().map(|f| &f.kind) {
+            Some(FeatureKind::SurfaceExtend { mode: ExtendMode::Natural, face: None, direction: None, .. }) => {}
+            k => panic!("{k:?}"),
+        }
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "rebuilt");
+        run(&mut s, "timeline.edit", json!({"feature": "Strip", "set": {"distance": "6"}}));
+        let (a, _) = own_area_and_box(&s, "Sheet");
+        assert!((a - 160.0).abs() < 1e-9, "edited: {a}");
+    }
+
+    #[cfg(feature = "solidcore")]
     /// The half disc of radius 10 on a 3D sketch's arc and line is a patch with two edges (#36941).
     /// Its straight side 3 out adds a 20 x 3 strip, the arc carried straight on at both ends:
     /// 50 pi + 60 = 217.080. Its arc 3 out, the straight side lengthened: the half disc of radius

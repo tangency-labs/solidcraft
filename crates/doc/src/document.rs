@@ -10723,6 +10723,15 @@ impl Document {
                 crate::frame_corners::read_coped(corner, corners, coped);
             }
         }
+        // An Angle extension's own options, left on it by a release that changed it to another mode
+        // and kept them as keys it could not read (#34043): the other modes have none of them.
+        for f in &mut d.features {
+            if let FeatureKind::SurfaceExtend { mode, face, corners, direction, .. } = &mut f.kind
+                && *mode != ExtendMode::Law
+            {
+                (*face, *corners, *direction) = (None, RuledCorners::Mitre, None);
+            }
+        }
         // A design from elsewhere may nest groups too deep, loop, or name things that are gone.
         if let Some((groups, order)) = d.browser_pruned() {
             (d.browser_groups, d.browser_order) = (groups, order);
