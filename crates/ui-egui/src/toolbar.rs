@@ -700,10 +700,10 @@ impl FileAction {
             // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
             Self::Undo => {
                 if !crate::tools::undo_spline_point(app) {
-                    drop(app.run("edit.undo", json!({})));
+                    app.undo_or_redo("edit.undo");
                 }
             }
-            Self::Redo => drop(app.run("edit.redo", json!({}))),
+            Self::Redo => app.undo_or_redo("edit.redo"),
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
             Self::VerifySignature => {
@@ -1123,7 +1123,7 @@ pub fn save(app: &mut SolveApp) {
         }
         return;
     }
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::SAVE.into());
         return;
     }
@@ -1217,7 +1217,7 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
     }
     // The Capture Position question first, as Save asks it: the file can't hold a move not
     // captured yet (#9736).
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::save_as_question(name, extension));
         return;
     }
@@ -1250,7 +1250,7 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
     }
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::DOWNLOAD.into());
         return;
     }
@@ -3821,7 +3821,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             let key = crate::keymap::key_name(press.key, press.raw);
             let commands = crate::keymap::commands_for(app, &key);
             if let Some(id) = ["edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
-                drop(app.run(id, json!({})));
+                app.undo_or_redo(id);
                 handled.push((press.key, press.raw));
             }
         }
@@ -4052,7 +4052,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         continue;
                     }
                     match crate::keymap::command_for(app, &key) {
-                        Some(id @ ("edit.undo" | "edit.redo")) => drop(app.run(id, json!({}))),
+                        Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
                         _ => crate::keymap::press(app, &key, repeat),
                     }
                 }
@@ -6511,12 +6511,17 @@ mod header_report_tests {
         quits_in_time(&mut h);
         assert!(first.exists() && second.exists(), "both are on disk before the app may close");
 
+        // The same quit again (the app that is closing takes no new export).
+        h.app.quit_requested = false;
         let (started_tx, started) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         h.app.file_load.worker_gate = Some((started_tx, release_rx));
         export(&mut h.app, "step");
         held_export(&mut h, &started);
-        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.quit_requested && !h.app.ready_to_quit(), "the export is still to be written");
         h.app.file_load.cancel();
         quits_in_time(&mut h);
         drop(release);
