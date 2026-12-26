@@ -17,9 +17,10 @@ use crate::kernel::{CancelToken, Kernel};
 
 const OP: &str = "offset::offset_executive::second_try";
 
-/// The most checks of the kernel a second try runs for. Of 104 blocks with slots that one built,
-/// the largest, with 40 cuts, took 999,120, and the 99 with two or three slots up to 206,421.
-pub(super) const SECOND_TRY_POLLS: u64 = 1_100_000;
+/// The most checks of the kernel a second try runs for: twice what the largest of 104 blocks with
+/// slots that one built took, 999,120 with 40 cuts. The 99 with two or three slots took up to
+/// 206,421.
+pub(super) const SECOND_TRY_POLLS: u64 = 2_000_000;
 
 /// `run`'s result, a second try at a shell that was refused, within [`SECOND_TRY_POLLS`] checks;
 /// `None` where it fails or its work is spent, and then the caller's first refusal stands.
@@ -82,7 +83,21 @@ mod tests {
             assert_eq!(checks, SECOND_TRY_POLLS);
             assert!(k.cancel_token().is_none());
         }
-        assert!(matches!(within_its_work(&mut k, |_| Ok(7)), Ok(Some(7))));
+    }
+
+    /// A try that takes just the limit is made; with one check more the first refusal stands.
+    #[test]
+    fn a_second_try_is_made_up_to_its_limit() {
+        let mut k = Kernel::default();
+        for (checks, made) in [(SECOND_TRY_POLLS, true), (SECOND_TRY_POLLS + 1, false)] {
+            let got = within_its_work(&mut k, |k| {
+                for _ in 0..checks {
+                    k.check_cancelled(OP)?;
+                }
+                Ok(())
+            });
+            assert_eq!(got.unwrap().is_some(), made, "{checks}");
+        }
     }
 
     /// A cancellation of the caller's ends it at once and is the answer, also where the try's
