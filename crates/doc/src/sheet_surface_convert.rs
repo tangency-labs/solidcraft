@@ -3190,6 +3190,7 @@ fn read_surfaces(
         let off = !roles.iter().any(|&(e, x, y, role)| role == Role::Seam && crossed.contains(&e) && tight(e, x, y))
             && places.iter().zip(&onto).any(|(was, is)| is.farthest_off(was, reach) > fold_tol(reach));
         if (hair.is_some() || off) && moved <= most + fold_tol(reach) {
+            let moved = panels.iter().zip(places.iter().zip(&onto)).map(|(panel, (was, is))| moved_at_most(panel, was, is)).fold(0.0, f64::max);
             joined_note = hair.filter(|_| moved > tol * 10.0).and_then(|(e, a)| {
                 let (p, by) = (at(middle_of(*e)?), a.to_degrees());
                 Some(format!(
@@ -3571,6 +3572,42 @@ fn panel_reach(panel: &Panel, t: f64) -> f64 {
         Surface::Cylinder { radius, material_inward } => size.x.det_hypot(size.y * (radius + if material_inward { -t } else { t } / 2.0)),
         Surface::Cone { .. } => 0.0,
     }
+}
+
+/// How far, at most, any point of `panel` lies from where `was` puts it once `is` does. A flat
+/// panel's own, but for an arc of its outline or any other curve, read by the box or the control
+/// points that hold it; a roll's by the boxes that hold its outline in space.
+fn moved_at_most(panel: &Panel, was: &Rigid3, is: &Rigid3) -> f64 {
+    use cad_geom::sheet_round::farthest_apart;
+    let far = |s: &Seg2| {
+        let (lo, hi) = crate::sheet_surface_cuts::seg_box(s);
+        // The box of the arc of `radius` round the axis over the segment's angles.
+        let round = |radius: f64, inward: bool| {
+            let (start, end) = (turned(lo.y, inward), turned(hi.y, inward));
+            crate::sheet_surface_cuts::seg_box(&Seg2::Arc { center: Vec2::ZERO, radius, start, sweep: end - start })
+        };
+        match panel.surface {
+            Surface::Plane if matches!(s, Seg2::Arc { .. }) => farthest_apart(was, is, lo.extend(0.0), hi.extend(0.0)),
+            Surface::Plane => {
+                let points = crate::sheet_surface_cuts::extremes(s, &[]);
+                points.into_iter().map(|p| farthest_apart(was, is, p.extend(0.0), p.extend(0.0))).fold(0.0, f64::max)
+            }
+            Surface::Cylinder { radius, material_inward } => {
+                let (min, max) = round(radius, material_inward);
+                farthest_apart(was, is, min.extend(lo.x), max.extend(hi.x))
+            }
+            // On straight lines from the arc nearest the apex to the farthest one.
+            Surface::Cone { half_angle, material_inward } => [lo.x, hi.x]
+                .into_iter()
+                .map(|along| {
+                    let (min, max) = round(along * half_angle.det_sin(), material_inward);
+                    let up = along * half_angle.det_cos();
+                    farthest_apart(was, is, min.extend(up), max.extend(up))
+                })
+                .fold(0.0, f64::max),
+        }
+    };
+    panel.region.outer.segs.iter().map(far).fold(0.0, f64::max)
 }
 
 /// The panels' `places`, each moved so that the sheet runs on smoothly across every seam: from the
@@ -6993,6 +7030,41 @@ mod tests {
         let out = 0.1 / 2f64.sqrt();
         let said = read((38.546 + out, 3.954 - out), (37.485 + out, 5.015 - out)).err().unwrap();
         assert!(said.contains("the bend's round meets the face beside it at (") && said.contains("not smoothly"), "{said}");
+    }
+
+    /// #40049 (review of #40300): how far the note says a panel moved holds for all of its outline, not
+    /// only its segments' ends. Turned by `a` about a line, a point `d` from it moves 2 d sin(a/2). A
+    /// half disc of radius 30, its straight side on the line: 30 at the middle of its arc, where both
+    /// ends lie on the line. Half a round of radius 10 from z = 0 to 5, turned about the line through
+    /// both its ends at z = 0: 10 to the side and 5 up at its middle, √125, where its ends are 5 off.
+    #[test]
+    fn a_panels_move_is_bounded_past_its_segments_ends() {
+        use super::{Panel, Rigid3, Surface, moved_at_most};
+
+        let a = 0.001_f64;
+        let (sin, cos) = (a.det_sin(), a.det_cos());
+        let by = |d: f64| 2.0 * d * (a / 2.0).det_sin();
+        let panel = |surface: Surface, segs: Vec<Seg2>| {
+            let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+            Panel { name: "P".into(), surface, region }
+        };
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 30.0, start: -PI / 2.0, sweep: PI };
+        let disc = panel(Surface::Plane, vec![arc, line((0.0, 30.0), (0.0, -30.0))]);
+        let about_y = Rigid3::frame(Vec3::ZERO, Vec3::new(cos, 0.0, -sin), Vec3::Y).unwrap();
+        let far = moved_at_most(&disc, &Rigid3::IDENTITY, &about_y);
+        assert!((far - by(30.0)).abs() < 1e-12, "{far} vs {}", by(30.0));
+
+        let sides = [line((0.0, 0.0), (5.0, 0.0)), line((5.0, 0.0), (5.0, PI)), line((5.0, PI), (0.0, PI)), line((0.0, PI), (0.0, 0.0))];
+        let about_x = Rigid3::frame(Vec3::ZERO, Vec3::X, Vec3::new(0.0, cos, sin)).unwrap();
+        for material_inward in [true, false] {
+            let round = panel(Surface::Cylinder { radius: 10.0, material_inward }, sides.to_vec());
+            let far = moved_at_most(&round, &Rigid3::IDENTITY, &about_x);
+            assert!((far - by(125f64.sqrt())).abs() < 1e-12, "{far} vs {}", by(125f64.sqrt()));
+            assert_eq!(moved_at_most(&round, &about_x, &about_x), 0.0);
+        }
+        assert_eq!(moved_at_most(&disc, &about_y, &about_y), 0.0);
     }
 
     /// #40049: an S 1.5 thick, walls 30 and 40, two wide rounds of 50° running straight into each

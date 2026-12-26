@@ -4,6 +4,7 @@
 
 use cad_values::{Vec2, Vec3};
 
+use crate::rigid::Rigid3;
 use crate::vec_geom::Vec3Geom;
 
 /// Whether the edge from `start` to `end` runs along the unit direction `axis`, either way: the
@@ -49,10 +50,21 @@ impl AngleSpread {
     }
 }
 
+/// The farthest that the motions `was` and `is` put a point of the box from `lo` to `hi` apart. How
+/// far apart they put a point is a convex function of it, so it is greatest at a corner.
+#[must_use]
+pub fn farthest_apart(was: &Rigid3, is: &Rigid3, lo: Vec3, hi: Vec3) -> f64 {
+    [lo.x, hi.x]
+        .into_iter()
+        .flat_map(|x| [lo.y, hi.y].map(|y| (x, y)))
+        .flat_map(|(x, y)| [lo.z, hi.z].map(|z| Vec3::new(x, y, z)))
+        .map(|p| was.point(p).dist(is.point(p)))
+        .fold(0.0, f64::max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rigid::Rigid3;
 
     #[test]
     fn an_edge_runs_along_an_axis_either_way() {
@@ -88,6 +100,16 @@ mod tests {
         assert_eq!(frame.shift, Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(Rigid3::on_surface(Vec3::ZERO, Vec3::ZERO, Vec3::Z), None);
         assert_eq!(Rigid3::on_surface(Vec3::ZERO, Vec3::Z, Vec3::Z), None);
+    }
+
+    #[test]
+    fn a_box_is_moved_farthest_at_a_corner() {
+        // A quarter turn about Z takes a point its distance from Z times the root of 2.
+        let turned = Rigid3::frame(Vec3::ZERO, Vec3::Y, -Vec3::X).unwrap();
+        let (lo, hi) = (Vec3::new(-1.0, 0.0, 5.0), Vec3::new(3.0, 4.0, 9.0));
+        let far = farthest_apart(&Rigid3::IDENTITY, &turned, lo, hi);
+        assert!((far - 5.0 * 2f64.sqrt()).abs() < 1e-12, "{far}");
+        assert_eq!(farthest_apart(&turned, &turned, lo, hi), 0.0);
     }
 
     #[test]
