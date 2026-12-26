@@ -218,6 +218,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // A body kept as it was saved comes back in the next feature, and its sheet stays for it.
             let saved = rebuilt_of_saved_body(doc, f);
             st.surface_sheets.retain(|s| saved == Some(s.body.as_str()) || !resolved_bodies.iter().any(|t| *t == s.body));
+            // It is the sheet of the body this version builds, not of the one that comes back: built
+            // from it, a later feature would drop the saved shape without a word (#41034).
+            if let Some(i) = st.surface_sheets.iter().position(|s| saved == Some(s.body.as_str()))
+                && let Some(base) = doc.feature_index(f.id).and_then(|i| doc.features.get(i + 1))
+                && let Some(sk) = st.surface_sheets.get_mut(i)
+            {
+                sk.altered_by = Some(base.name.clone());
+                sk.kept_as_saved.clone_from(&sk.altered_by);
+            }
             Ok(())
         }
         _ => Err(DocError::Invalid(format!("{} is not evaluated here", f.name))),
@@ -2185,6 +2194,13 @@ fn no_free_edge(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>,
             if let Some(why) = st.surface_sheets.iter().filter(ours).find_map(|sheet| in_a_corner(sheet, p)) {
                 return why;
             }
+            // An edge of a body kept as it was saved may be none of the sheet's.
+            let on = |sheet: &&crate::SurfaceSheet| {
+                st.body(&sheet.body).is_some_and(|mb| mb.body.classify_point(p).is_ok_and(|class| class != kernel::PointClass::Outside))
+            };
+            if let Some(kept) = st.surface_sheets.iter().filter(ours).filter(on).find(|s| s.kept_as_saved.is_some()) {
+                return DocError::Invalid(kept.kept_refusal());
+            }
             // A generic join can leave a separate solid in the sheet's body. Its edges are
             // real body edges, but are not edges of any sheet panel.
             let disconnected = st.surface_sheets.iter().any(|sheet| {
@@ -2697,10 +2713,17 @@ pub(super) fn sheet_eval(
                 None => st.body(&sheet.body).is_some_and(|built| corner.joint_pair(|source| sheet.bend_joint_for_edge_name(source, built)).is_ok()),
             });
             let Some((i, before)) = candidates.next() else {
+                // The corners of a body kept as it was saved are not known by the sheet's bends.
+                if let (None, Some(kept)) = (body, st.surface_sheets.iter().find(|s| s.kept_as_saved.is_some())) {
+                    return Err(DocError::Invalid(kept.kept_refusal()));
+                }
                 return Err(DocError::reselect(body.as_ref().map(|name| name.to_string()).unwrap_or_else(|| corner.covering.to_string())));
             };
             if candidates.next().is_some() {
                 return Err(DocError::Invalid("select a sheet body; these corner sources match more than one sheet".into()));
+            }
+            if before.kept_as_saved.is_some() {
+                return Err(DocError::Invalid(before.kept_refusal()));
             }
             let mut next = before.clone();
             let built = st.body(&before.body).ok_or_else(|| DocError::reselect(&before.body))?;
@@ -3103,7 +3126,7 @@ pub(super) fn sheet_eval(
         }
         FeatureKind::SheetFlange { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component)),
         FeatureKind::SheetPath { edge, sketch, curves, radius, body }
-            if surface_sheet_at(doc, st, body, None, Some(edge.0), f.component).is_some() =>
+            if surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), Some(edge.0), f.component).is_some() =>
         {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
             if curves.is_empty() || curves.len() > sheet::MAX_PATH_LINES {
@@ -3119,10 +3142,22 @@ pub(super) fn sheet_eval(
             let path: Vec<Vec3> = chain_points(&ss, &order)?.into_iter().map(|p| ss.plane.to_world(p)).collect();
             // The path's lines, in its order: each panel past the first is keyed by its own.
             let lines = drawn_lines(&ss, &order);
-            let i = surface_sheet_at(doc, st, body, None, Some(edge.0), f.component).ok_or_else(|| DocError::Invalid("sheet".into()))?;
+            let i = surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), Some(edge.0), f.component)
+                .ok_or_else(|| DocError::Invalid("sheet".into()))?;
             let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding flanges"))?;
             let rr = front.length_or(radius.as_ref(), |rule| rule.bend_radius)?;
-            front.keyed(PanelsBy::Bends(&lines, 0.0), |sk| sk.add_path_flange(edge.0, &path, rr))?;
+            // The edge picked, by its name, wherever an upstream edit has moved it. Where the name
+            // finds none (the edge cut into pieces by a notch, say), and for a design saved without
+            // one, the point finds it, as before.
+            let named = match f.edge_names.first().filter(|n| !n.is_empty()) {
+                Some(name) => match named_free_edge(st, &front.sheet, name, edge.0) {
+                    Some(found) => Some(found),
+                    None if front.sheet.free_edge_at(edge.0)?.is_some() => None,
+                    None => return Err(DocError::reselect(name.as_str())),
+                },
+                None => None,
+            };
+            front.keyed(PanelsBy::Bends(&lines, 0.0), |sk| sk.add_path_flange(edge.0, named, &path, rr))?;
             front.warn_hem_overruns(warning);
             front.build(st)
         }
@@ -3592,9 +3627,11 @@ struct ExtrudeCut {
 
 /// The sketch plane, regions and text of `f`'s extrude; None for any other feature, a tapered
 /// extrude or a missing sketch.
-fn extrude_cut(st: &ModelState, f: &Feature) -> Result<Option<ExtrudeCut>> {
+fn extrude_cut(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<ExtrudeCut>> {
     let FeatureKind::Extrude { sketch, profiles, operation, extent, .. } = &f.kind else { return Ok(None) };
-    if extent.taper.is_some() || extent.taper2.is_some() {
+    if extent.taper.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.is_some_and(|t| t != 0.0)
+        || extent.taper2.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.is_some_and(|t| t != 0.0)
+    {
         return Ok(None);
     }
     let Some(ss) = st.sketch(sketch.0) else { return Ok(None) };
@@ -3608,6 +3645,15 @@ fn extrude_cut(st: &ModelState, f: &Feature) -> Result<Option<ExtrudeCut>> {
         .flat_map(|ci| ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
         .collect();
     Ok(Some(ExtrudeCut { plane: ss.plane, regions, text, operation: *operation }))
+}
+
+/// The sketch of `f`, an extrude cut, with its plane and the regions it cuts along (see
+/// [`extrude_cut`]): what names the walls a cut across a bend leaves (see
+/// `sheet_surface_cuts::CutSketch`). None for any other feature.
+pub(super) fn cut_sketch(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Option<crate::sheet_surface_cuts::CutSketch> {
+    let FeatureKind::Extrude { sketch, .. } = &f.kind else { return None };
+    let cut = extrude_cut(vals, st, f).ok().flatten().filter(|c| c.operation == Operation::Cut)?;
+    Some(crate::sheet_surface_cuts::CutSketch { feature: f.id, sketch: st.sketch(sketch.0)?.clone(), plane: cut.plane, regions: cut.regions })
 }
 
 /// Whether body `b` takes part in feature `f`, as `apply_traced_with` picks the bodies a boolean
@@ -3632,12 +3678,13 @@ fn takes_part(f: &Feature, targets: &[String], b: &ModelBody) -> bool {
 /// takes.
 pub(super) fn surface_prism_cut(
     f: &Feature,
+    vals: &BTreeMap<String, Value>,
     st: &mut ModelState,
     tools: &[Body],
     targets: &[String],
     constructor: Option<&ExtrudeConstructor>,
 ) -> Result<Vec<String>> {
-    let Some(cut) = extrude_cut(st, f)? else { return Ok(Vec::new()) };
+    let Some(cut) = extrude_cut(vals, st, f)? else { return Ok(Vec::new()) };
     if cut.operation != Operation::Cut || tools.is_empty() || tools.len() > 10_000 {
         return Ok(Vec::new());
     }
@@ -3687,7 +3734,8 @@ pub(super) fn surface_prism_cut(
     let mut plans: Vec<(usize, crate::SurfaceSheet)> = Vec::new();
     for (i, sk) in st.surface_sheets.iter().enumerate() {
         let Some(mb) = st.body(&sk.body) else { continue };
-        if !takes_part(f, targets, mb) {
+        // A body kept as it was saved is cut itself.
+        if sk.kept_as_saved.is_some() || !takes_part(f, targets, mb) {
             continue;
         }
         let body_box = exact_box(&mb.body);
@@ -3816,7 +3864,7 @@ pub(super) fn surface_prism_cut(
         crate::sheet_surface_cuts::keep_overhangs(sk, &mut out).map_err(|e| DocError::Invalid(e.to_string()))?;
         plans.push((i, out));
     }
-    let letters = cut_letters(st, f);
+    let letters = cut_letters(vals, st, f);
     let mut handled = Vec::with_capacity(plans.len());
     for (i, mut sk) in plans {
         if let Some(flat) = letters.as_ref().and_then(|(plane, regions)| sk.flat_of(plane, regions)) {
@@ -3907,7 +3955,8 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
     for (i, sk) in st.surface_sheets.iter().enumerate() {
         let Some(mb) = st.body(&sk.body) else { continue };
         // A hole has no targets of its own: its participants, else its component's bodies.
-        if !takes_part(f, &[], mb) {
+        // A body kept as it was saved is drilled itself.
+        if sk.kept_as_saved.is_some() || !takes_part(f, &[], mb) {
             continue;
         }
         let body_box = exact_box(&mb.body);
@@ -4020,6 +4069,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                         feature: f.id,
                         segs: circle.outer.segs.iter().map(|seg| (*seg, String::new(), Some(*seg))).collect(),
                         drill_role: Some(format!("{role}:side:0")),
+                        unnamed_before: false,
                     });
                 }
                 if sheet::FlatWork::new().charge_history(
@@ -4079,7 +4129,7 @@ pub(super) fn surface_sheet_join(
     let n = plane.normal();
     let (lo, hi) = (c.interval.0.min(c.interval.1), c.interval.0.max(c.interval.1));
     for (i, sk) in st.surface_sheets.iter().enumerate() {
-        if !st.body(&sk.body).is_some_and(|mb| takes_part(f, targets, mb)) {
+        if sk.kept_as_saved.is_some() || !st.body(&sk.body).is_some_and(|mb| takes_part(f, targets, mb)) {
             continue;
         }
         let Some((panels, _)) = sk.pieces_in_space() else { continue };
@@ -4176,8 +4226,8 @@ pub(super) fn surface_sheet_join(
 
 /// The letters `f` cut, where it is an extrude cut from a sketch with text: the sketch's plane
 /// and the regions of the cut that are letters, with their counters.
-pub(super) fn cut_letters(st: &ModelState, f: &Feature) -> Option<(Plane, Vec<Region2>)> {
-    let cut = extrude_cut(st, f).ok().flatten()?;
+pub(super) fn cut_letters(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Option<(Plane, Vec<Region2>)> {
+    let cut = extrude_cut(vals, st, f).ok().flatten()?;
     if cut.operation != Operation::Cut || cut.text.is_empty() || cut.text.len() > MAX_TEXT_CURVES {
         return None;
     }

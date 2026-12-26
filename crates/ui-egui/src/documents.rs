@@ -333,6 +333,8 @@ pub struct Documents {
     busy_close_confirmed: Option<u64>,
     /// File > Revert to Saved is asking whether to drop the active design's unsaved changes.
     pub reverting: bool,
+    /// The tab [`Self::reverting`] asks about.
+    reverting_tab: u64,
     /// Quitting: the tabs answered so far with Don't Save (`None`: not quitting).
     pub quitting: Option<Vec<usize>>,
     /// The person (or `app.quit`) chose to quit. A close the host forces (a system shutdown, a
@@ -1250,6 +1252,7 @@ struct ViewMotion {
     nav_toggle: Option<crate::viewport::NavMode>,
     nav_toggle_at: Option<egui::Pos2>,
     button_nav: Option<crate::viewport::ButtonNav>,
+    catia_entered: bool,
     chord_latched: bool,
     chord_press: bool,
     chord_origin: Option<egui::Pos2>,
@@ -1293,6 +1296,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.nav_toggle, &mut app.viewport.nav_toggle);
         std::mem::swap(&mut self.nav_toggle_at, &mut app.viewport.nav_toggle_at);
         std::mem::swap(&mut self.button_nav, &mut app.viewport.button_nav);
+        std::mem::swap(&mut self.catia_entered, &mut app.viewport.catia_entered);
         std::mem::swap(&mut self.chord_latched, &mut app.viewport.chord_latched);
         std::mem::swap(&mut self.chord_press, &mut app.viewport.chord_press);
         std::mem::swap(&mut self.chord_origin, &mut app.viewport.chord_origin);
@@ -5130,6 +5134,7 @@ pub fn revert(app: &mut SolveApp) {
     }
     if app.session.is_dirty() {
         app.docs.reverting = true;
+        app.docs.reverting_tab = app.docs.active_tab();
     } else {
         revert_now(app);
     }
@@ -5164,6 +5169,12 @@ fn revert_now(app: &mut SolveApp) {
 /// The question File > Revert to Saved asks when the design has unsaved changes.
 fn revert_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.docs.reverting {
+        return;
+    }
+    // Another design came up (a file opened from Finder or by a second launch): the card asked
+    // about the one before, so it goes, and "Revert" cannot drop the newcomer's changes.
+    if app.docs.active_tab() != app.docs.reverting_tab {
+        app.docs.reverting = false;
         return;
     }
     let name = tabs_info(app).get(app.docs.active).map(|x| x.0.clone()).unwrap_or_default();
@@ -6936,6 +6947,28 @@ mod tests {
         assert_eq!(h.app.docs.count(), 1, "the tab was replaced, not joined by a second one");
         assert_eq!(h.app.session.path.as_deref().map(std::path::Path::new), Some(file.as_path()));
         assert_eq!(std::fs::read(&file).unwrap(), saved, "reverting never writes the file");
+    }
+
+    /// A file opened from Finder or a second launch while "Revert?" is up brings its design forward.
+    /// The card asked about the one before, so it goes: "Revert" must not drop the other's changes.
+    #[test]
+    fn the_revert_question_goes_when_an_opened_file_shows_another_design() {
+        let mut h = crate::scenario::Harness::new();
+        let other = h.dir.join("other.sc");
+        h.app.run("solid.sphere", json!({"diameter":2})).unwrap();
+        h.app.run("file.save_as", json!({"path":other.to_string_lossy()})).unwrap();
+        h.app.run("solid.sphere", json!({"diameter":3})).unwrap();
+        new_tab(&mut h.app);
+        saved_then_changed(&mut h);
+        crate::toolbar::FileAction::Revert.run(&mut h.app);
+        h.frames(2);
+        assert!(h.app.docs.reverting, "asked about the design shown");
+        h.app.open_chosen_file(&other.to_string_lossy());
+        h.settle();
+        h.frames(2);
+        assert_eq!(h.app.session.path.as_deref().map(std::path::Path::new), Some(other.as_path()), "the file's design is shown");
+        assert!(!h.app.docs.reverting, "the card about the design before it is gone");
+        assert!(h.app.session.is_dirty() && h.app.session.doc.features.len() == 2, "its changes are kept");
     }
 
     #[test]
