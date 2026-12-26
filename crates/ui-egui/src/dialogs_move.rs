@@ -149,6 +149,169 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     }
 }
 
+/// Directional destinations also accept planes and still snap to all placement points.
+pub(crate) fn placement_input(accept: crate::selection::Accept) -> bool {
+    accept & !crate::selection::PLANES == PLACEMENT_POINTS
+}
+
+const PICK_DIRECTION: usize = 4;
+
+pub(crate) fn travel_mode(d: &Dialog) -> usize {
+    if !matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }) {
+        return 0;
+    }
+    d.extra.get("travel").and_then(Value::as_u64).unwrap_or(0) as usize
+}
+
+fn to_index(d: &Dialog) -> usize {
+    if travel_mode(d) == PICK_DIRECTION { 3 } else { 2 }
+}
+
+/// Insert the optional direction between From and To, keeping the existing list of places.
+fn set_travel(d: &mut Dialog, mode: usize) {
+    if d.inputs.len() < 3 {
+        return;
+    }
+    let Some(mut to) = d.inputs.pop() else { return };
+    d.inputs.truncate(2);
+    if mode == PICK_DIRECTION {
+        d.inputs.push(SelInput::new("Axis", EDGES | crate::selection::AXES, false).tip("move.along_axis"));
+    }
+    if mode == 0 {
+        d.extra.remove("travel");
+        d.extra.remove("travel_preview");
+        to.accept = PLACEMENT_POINTS;
+        to.items.retain(|s| !matches!(s, Sel::Plane { .. }));
+        to.tip = None;
+    } else {
+        d.extra.insert("travel".into(), json!(mode));
+        to.accept = PLACEMENT_POINTS | crate::selection::PLANES;
+        to.tip = Some("move.along_to");
+    }
+    d.inputs.push(to);
+    if d.active >= 2 || !items(d, 1).is_empty() {
+        d.active = 2;
+        d.awaiting_pick = true;
+        d.pick_refused = None;
+    }
+}
+
+fn travel_axis(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
+    match travel_mode(d) {
+        1 => Some(Vec3::X),
+        2 => Some(Vec3::Y),
+        3 => Some(Vec3::Z),
+        PICK_DIRECTION => match items(d, 2).first()? {
+            sel @ Sel::Axis { .. } => Some(crate::dialogs::picked_axis(app, sel)?.1),
+            sel @ Sel::Edge { body, index, .. } => {
+                let state = crate::open_meshing::session_world(&app.session);
+                let dir = state.body(body)?.body.edge_line(*index)?.direction;
+                Some(carried_direction(app, d, sel, dir))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn carried_direction(app: &SolveApp, d: &Dialog, sel: &Sel, dir: Vec3) -> Vec3 {
+    match chain(d) {
+        Some(c) if on_moved(&bodies_of(app, d), sel) => apply_vector(&c, dir),
+        _ => dir,
+    }
+}
+
+fn travel_point(app: &SolveApp, d: &Dialog, pick: Option<&Sel>) -> Option<Vec3> {
+    let Some(sel @ Sel::Edge { body, index, point }) = pick else { return sel_point(app, d, pick) };
+    let state = crate::open_meshing::session_world(&app.session);
+    let b = state.body(body)?;
+    if let Some(circle) = solidcraft_engine::kernel::edge_circle(&b.body, *index) {
+        return Some(carried(d, on_moved(&bodies_of(app, d), sel), circle.center));
+    }
+    b.body.edge_line(*index).map(|_| *point)
+}
+
+fn travel_target(app: &SolveApp, d: &Dialog, from: Vec3, to: &Sel) -> Result<(Vec3, f64), &'static str> {
+    let dir = travel_axis(app, d).ok_or("move.along_axis")?;
+    let (point, normal) = match to {
+        Sel::Face { body, index, .. } => {
+            let state = crate::open_meshing::session_world(&app.session);
+            let plane = state.body(body).and_then(|b| b.body.planar_face(*index)).ok_or("move.along_face")?;
+            let origin = carried(d, on_moved(&bodies_of(app, d), to), plane.origin);
+            (origin, Some(carried_direction(app, d, to, plane.normal())))
+        }
+        Sel::Plane { name, feature } => {
+            let plane = crate::dialogs::plane_of_pick(&app.session, name, *feature).ok_or("move.along_face")?;
+            (plane.origin, Some(plane.normal()))
+        }
+        _ => (travel_point(app, d, Some(to)).ok_or("move.along_to")?, None),
+    };
+    cad_geom::axis_geom::travel_along(from, dir, point, normal).ok_or(if normal.is_some() { "move.along_parallel" } else { "move.along_to" })
+}
+
+fn travel_results(app: &SolveApp, d: &Dialog) -> Result<Vec<(Vec3, f64)>, &'static str> {
+    let from = travel_point(app, d, items(d, 1).first()).ok_or("move.along_from")?;
+    let targets = items(d, to_index(d));
+    if targets.is_empty() {
+        return Err(if travel_axis(app, d).is_none() { "move.along_axis" } else { "move.along_to" });
+    }
+    targets.iter().map(|to| travel_target(app, d, from, to)).collect()
+}
+
+fn travel_scope(app: &SolveApp, d: &Dialog) -> Value {
+    json!([app.session.model_revision(), items(d, 0), items(d, 1), d.extra.get("chain")])
+}
+
+/// A refused destination leaves the last valid preview visible. Only drawing and picking
+/// use these positions. OK always resolves the actual picks again.
+pub(crate) fn held_travel(app: &SolveApp, d: &Dialog) -> Option<Dialog> {
+    let saved = d.extra.get("travel_preview")?;
+    if travel_mode(d) == 0 || items(d, to_index(d)).is_empty() || travel_results(app, d).is_ok() || saved["scope"] != travel_scope(app, d) {
+        return None;
+    }
+    let mut held = d.clone();
+    set_travel(&mut held, 0);
+    held.inputs.get_mut(2)?.items = serde_json::from_value(saved["points"].clone()).ok()?;
+    held.extra.insert("copy".into(), saved["copy"].clone());
+    Some(held)
+}
+
+pub(crate) fn travel_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    if !matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }) {
+        return;
+    }
+    let mut mode = travel_mode(d);
+    let choices = ["move.along_free", "X", "Y", "Z", "move.along_pick"];
+    render(host, [Field::choice("travel", "Direction", &mut mode, &choices).with_help(solidcraft_ui_text::tr_by_id("move.along_help"))]);
+    if mode != travel_mode(d) {
+        set_travel(d, mode);
+    }
+    if mode == 0 {
+        return;
+    }
+    match travel_results(app, d) {
+        Err(id) => {
+            host.show([Field::hint("travel_hint", solidcraft_ui_text::tr_by_id(id))]);
+        }
+        Ok(results) => {
+            let points: Vec<_> = results.iter().map(|&(point, _)| Sel::Vertex { body: String::new(), point }).collect();
+            let saved = json!({"scope": travel_scope(app, d), "points": points, "copy": copies(d) || several_destinations(d)});
+            d.extra.insert("travel_preview".into(), saved);
+            let show = |v| crate::length_input::shown(&app.session.doc, v);
+            let lines: Vec<_> = results
+                .into_iter()
+                .map(|(p, distance)| {
+                    solidcraft_ui_text::format(
+                        "move.along_result",
+                        &[("x", &show(p.x)), ("y", &show(p.y)), ("z", &show(p.z)), ("distance", &show(distance))],
+                    )
+                })
+                .collect();
+            host.show([Field::hint("travel_result", &lines.join("\n")).target("dialog:travel_result")]);
+        }
+    }
+}
+
 /// Change the Move Type to `m`, keeping the move made so far.
 fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // Free Move without a turn is a translation, as Translate is: its X, Y and Z go on as typed,
@@ -179,6 +342,8 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.insert("chain".into(), json!(total));
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    d.extra.remove("travel");
+    d.extra.remove("travel_preview");
     d.kind = kind(m, &app.session.doc);
     if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
         (*x, *y, *z) = (cx, cy, cz);
@@ -392,7 +557,8 @@ pub(crate) fn dragging(app: &SolveApp) -> bool {
 
 /// The current type's own move, when its picks and values make one.
 fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
-    match step(app, d) {
+    let held = held_travel(app, d);
+    match step(app, held.as_ref().unwrap_or(d)) {
         Ok(Step::Made(p)) => transform(app, &p).ok(),
         _ => None,
     }
@@ -535,7 +701,7 @@ pub(crate) fn add_body_click(app: &mut SolveApp, hits: &[crate::viewport::Hit], 
 /// Point to Point with more than one To point, which copies the selection to each (#22900). An
 /// edited Move feature is one move, and a pasted design is moved, not copied.
 pub(crate) fn several_destinations(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }) && d.editing.is_none() && !pasted(d) && items(d, 2).len() > 1
+    matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }) && d.editing.is_none() && !pasted(d) && items(d, to_index(d)).len() > 1
 }
 
 fn captures(d: &Dialog) -> bool {
@@ -906,10 +1072,10 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
     if several_destinations(d) {
         // One copy at each To point, each moved from From to it; the original stays (#22900).
         let mut out = Vec::new();
-        for to in items(d, 2) {
+        for to in items(d, to_index(d)) {
             let mut one = d.clone();
             one.extra.insert("copy".into(), json!(true));
-            if let Some(input) = one.inputs.get_mut(2) {
+            if let Some(input) = one.inputs.get_mut(to_index(d)) {
                 input.items = vec![to.clone()];
             }
             out.extend(commands(app, &one)?);
@@ -1980,9 +2146,17 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
             }
         }
         POINT_TO_POINT => {
-            let (from, to) = match (need_point(1, "the point to move from"), need_point(2, "the point to move to")) {
-                (Ok(from), Ok(to)) => (from, to),
-                (Err(e), _) | (_, Err(e)) => return Ok(Step::Needs(e)),
+            let (from, to) = if travel_mode(d) == 0 {
+                match (need_point(1, "the point to move from"), need_point(2, "the point to move to")) {
+                    (Ok(from), Ok(to)) => (from, to),
+                    (Err(e), _) | (_, Err(e)) => return Ok(Step::Needs(e)),
+                }
+            } else {
+                // Step::Needs would allow an earlier move to be applied on its own.
+                let message = |id: &str| solidcraft_ui_text::tr_by_id(id).to_owned();
+                let from = travel_point(app, d, items(d, 1).first()).ok_or_else(|| message("move.along_from"))?;
+                let pick = items(d, to_index(d)).first().ok_or_else(|| message("move.along_to"))?;
+                (from, travel_target(app, d, from, pick).map_err(message)?.0)
             };
             p["translate"] = point_delta(to - from);
         }

@@ -13,6 +13,26 @@ use cad_values::{Plane, Vec2, Vec3};
 use crate::det::DetMath;
 use crate::vec_geom::{Vec2Geom, Vec3Geom, span_along};
 
+/// Project a point onto an oriented line, or intersect it with the plane through the
+/// point with the given normal. Return the destination and signed distance from the start.
+/// A parallel line has no unique intersection, even if it lies in the plane.
+#[must_use]
+pub fn travel_along(
+    start: Vec3,
+    direction: Vec3,
+    point: Vec3,
+    normal: Option<Vec3>,
+) -> Option<(Vec3, f64)> {
+    use crate::plane_geom::PlaneGeom;
+    let axis = direction.normalized()?;
+    let target = match normal {
+        Some(n) => Plane::from_normal(point, n)?.intersect_ray(start, axis)?,
+        None => start + axis * (point - start).dot(axis),
+    };
+    let distance = (target - start).dot(axis);
+    (target.is_finite() && distance.is_finite()).then_some((target, distance))
+}
+
 /// Whether directions `a` and `b` are square to each other: their dot product is within `slack`
 /// of zero. For unit directions the dot product is the cosine of the angle between them, so
 /// `slack` is about how far from square, in radians, they may be.
@@ -113,6 +133,21 @@ mod tests {
     use super::*;
 
     use crate::plane_geom::PlaneGeom;
+
+    #[test]
+    fn travel_can_reach_a_plane_behind_the_start_but_not_one_parallel_to_the_axis() {
+        let start = Vec3::new(4.0, 3.0, 2.0);
+        let hit = Vec3::new(0.0, 3.0, 2.0);
+        assert_eq!(
+            travel_along(start, Vec3::X, Vec3::ZERO, Some(Vec3::X)),
+            Some((hit, -4.0))
+        );
+        assert_eq!(
+            travel_along(start, Vec3::X, Vec3::ZERO, Some(Vec3::Z)),
+            None
+        );
+        assert_eq!(travel_along(start, Vec3::ZERO, hit, None), None);
+    }
 
     /// Directions within the slack of square are square; (1, 0, 0) and (1, 1e-6, 0)/|..| are not.
     #[test]
