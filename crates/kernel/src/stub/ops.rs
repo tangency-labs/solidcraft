@@ -2122,6 +2122,14 @@ pub fn fillet_variable_spline(_body: &Body, _edge_at: Vec3, _start: Vec3, _splin
     refused("fillet variable spline")
 }
 
+/// Round a chain of edges with the rolling ball whose contact with one face follows `hold`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_hold_line(_body: &Body, _edges: &[Vec3], _hold: &[Vec3], _first: usize, _at: Vec3) -> Result<Body> {
+    refused("fillet hold line")
+}
+
 /// Fillet a chain of edges joined end to end with one radius `spline` along the whole chain from
 /// its end nearest `start`.
 ///

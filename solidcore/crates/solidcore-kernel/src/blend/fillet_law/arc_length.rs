@@ -634,6 +634,7 @@ impl FilletLaw {
             extended: self.extended.clone(),
             section: self.section,
             split_stations: self.split_stations,
+            measured: self.measured,
             run_on: self.run_on,
             keeps_parameter: false,
             short_proof: self.short_proof,
