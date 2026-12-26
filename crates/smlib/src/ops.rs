@@ -762,12 +762,59 @@ impl Brep {
         r
     }
 
+    /// The points of the rolling-ball law along the edges nearest `edges` (each within
+    /// `tolerance`, one open chain between the same two faces), 0 at the chain's end nearest
+    /// `start`, whose round touches the one of the two faces nearer `on` along the hold line
+    /// `hold`, each `[position, radius, reach]` (the line's distance from the chain): the law [`Brep::fillet_variable_chain`] takes. A hold line no law follows is
+    /// [`Error::Unported`], naming why.
+    pub fn hold_line_radii(&self, edges: &[[f64; 3]], tolerance: f64, start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+        core::blend::hold_line_radii_near(self.core(), edges, tolerance, start, hold, on)
+    }
+
+    /// [`Brep::hold_line_radii`] taking edge indices directly in SMLib's edge order.
+    pub fn hold_line_radii_edges(&self, edges: &[usize], start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+        core::blend::hold_line_radii_edges(self.core(), edges, start, hold, on)
+    }
+
     /// [`Brep::fillet_variable_chain`] taking edge indices directly in SMLib's edge order instead
     /// of picking by 3D proximity.
     pub fn fillet_variable_chain_edges(&self, edges: &[usize], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
         let r = core::blend::fillet_variable_chain_edges(self.core(), edges, start, degree, knots, radii).map(Brep::made_core);
         trace::made(
             "fillet_variable_chain",
+            &[self],
+            &r,
+            || json!({"edges": traced_edge_indices(edges), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
+    /// [`Brep::fillet_variable_chain`] with a law through the points of [`Brep::hold_line_radii`]:
+    /// each radius belongs to the edges' own parameter.
+    pub fn fillet_measured_chain(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_measured_chain(self.core(), edges, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_measured_chain",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
+    /// [`Brep::fillet_measured_chain`] taking edge indices directly in SMLib's edge order.
+    pub fn fillet_measured_chain_edges(&self, edges: &[usize], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
+        let r = core::blend::fillet_measured_chain_edges(self.core(), edges, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_measured_chain",
             &[self],
             &r,
             || json!({"edges": traced_edge_indices(edges), "start": start, "degree": degree, "knots": knots, "radii": radii}),

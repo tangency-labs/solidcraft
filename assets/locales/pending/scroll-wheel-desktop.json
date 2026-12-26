@@ -1,0 +1,26 @@
+{
+  "en": {
+    "prefs.browser_scroll_wheel.help_desktop": "Automatic pans with two-finger scrolling, as trackpads expect, and zooms with notched mouse wheels. Always zoom makes vertical scrolling zoom, including smooth-scrolling mouse wheels; hold Shift or the navigation modifiers to pan."
+  },
+  "ar": {
+    "prefs.browser_scroll_wheel.help_desktop": "يقوم الوضع التلقائي بالتحريك عند التمرير بإصبعين كما تتوقع لوحات اللمس، والتكبير بعجلات الماوس المسننة. يجعل «التكبير دائمًا» التمرير الرأسي للتكبير بما في ذلك عجلات الماوس السلسة؛ اضغط على Shift أو مفاتيح التنقل للتحريك."
+  },
+  "de": {
+    "prefs.browser_scroll_wheel.help_desktop": "Automatisch schwenkt beim Scrollen mit zwei Fingern (wie bei Trackpads üblich) und zoomt mit gerasterten Mausrädern. Immer zoomen zoomt bei vertikalem Scrollen, auch mit sanft scrollenden Mausrädern; halte Umschalt oder die Navigationsmodifikatoren gedrückt, um zu schwenken."
+  },
+  "he": {
+    "prefs.browser_scroll_wheel.help_desktop": "מצב אוטומטי מזיז את התצוגה בגלילה בשתי אצבעות כמצופה במשטחי מגע, ומגדיל/מקטין עם גלגלות עכבר מדורגות. הגדלה תמיד גורמת לגלילה אנכית לזום, כולל גלגלות עכבר חלקות; החזיקו Shift או מקשי הניווט כדי להזיז."
+  },
+  "ja": {
+    "prefs.browser_scroll_wheel.help_desktop": "「自動」はトラックパッドで期待されるとおり2本指スクロールでパンし、ノッチ付きマウスホイールでズームします。「常にズーム」はスムーズスクロールのマウスホイールを含め、縦スクロールでズームします。パンするにはShiftまたはナビゲーション修飾キーを押したままにします。"
+  },
+  "ko": {
+    "prefs.browser_scroll_wheel.help_desktop": "자동은 트랙패드에서 기대하는 대로 두 손가락 스크롤 시 이동하고 노치가 있는 마우스 휠로 확대/축소합니다. 항상 확대/축소는 부드러운 스크롤 마우스 휠을 포함해 세로 스크롤로 확대/축소합니다. 이동하려면 Shift 또는 탐색 보조 키를 누르세요."
+  },
+  "vi": {
+    "prefs.browser_scroll_wheel.help_desktop": "Tự động sẽ kéo góc nhìn khi cuộn bằng hai ngón tay như bàn di chuột và thu phóng với con lăn có nấc. Luôn thu phóng sẽ thu phóng khi cuộn dọc, kể cả con lăn cuộn mượt; giữ Shift hoặc phím bổ trợ điều hướng để kéo."
+  },
+  "zh": {
+    "prefs.browser_scroll_wheel.help_desktop": "“自动”会按触控板习惯使用双指滚动平移，并使用带刻度滚轮缩放。“始终缩放”会使垂直滚动（包括平滑滚动鼠标滚轮）执行缩放；按住 Shift 或导航修饰键即可平移。"
+  }
+}

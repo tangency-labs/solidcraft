@@ -2517,9 +2517,10 @@ EOF
     #[test]
     fn a_drawing_only_readable_thinned_is_read_thinned() {
         let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ctrl: Vec<(f64, f64)> = (0..1200).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
+        // A long spline in few copies: past the reader's limit whole, and little to draw once thinned.
+        let ctrl: Vec<(f64, f64)> = (0..12_000).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
         let dxf = format!(
-            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n2000\n71\n1\n44\n0\n45\n0\n0\nENDSEC\n0\nEOF\n",
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n200\n71\n1\n44\n0\n45\n0\n0\nENDSEC\n0\nEOF\n",
             spline_dxf(8, 3, &ctrl, &[], &[])
         );
         assert!(solidcraft_io::read_dxf(&dxf).is_err() && solidcraft_io::read_dxf_thinned(&dxf).is_ok(), "the case this test is about");
