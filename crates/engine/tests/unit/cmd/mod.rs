@@ -98,6 +98,7 @@ pub(crate) mod fastener_rationalize {
 }
 #[path = "."]
 pub(crate) mod features {
+    mod ball_on_tilted_tube_tests;
     mod chamfered_notch_round_tests;
     mod finger_joint_tests;
     mod lineage_face_tests;
