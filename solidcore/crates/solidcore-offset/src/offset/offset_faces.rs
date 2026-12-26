@@ -2422,6 +2422,44 @@ fn planar_face_beyond_plane(
     Ok(true)
 }
 
+/// Whether face `f`, a cone or cylinder about the axis of `surface`, also one, lies wholly past
+/// it on `outward`'s side (tangency-labs/solidcraft#40939; [`reach::coaxial_face_beyond`]): the
+/// chamfer at the mouth of a hole drafted wider than the chamfer. `false` where an edge of `f`
+/// has no certain hull.
+///
+/// [`reach::coaxial_face_beyond`]: crate::offset::offset_executive::reach::coaxial_face_beyond
+fn round_face_beyond_round(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    at: crate::math::Vec3,
+    outward: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    use crate::offset::offset_executive::reach;
+    let Some(own) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    if matches!(own.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    let mut boundary = Vec::new();
+    let mut tolerance = tol;
+    for e in face_edges(b, f)? {
+        let hull = edge::curve(b, e)?.and_then(|c| match edge::interval(b, e) {
+            Ok(iv) => c.piece_hull_points(&iv),
+            Err(_) => None,
+        });
+        let Some(hull) = hull else {
+            return Ok(false);
+        };
+        boundary.extend(hull);
+        tolerance = tolerance.max(edge::tolerance(b, e)?);
+    }
+    reach::coaxial_face_beyond(k, surface, at, outward, own, &boundary, tolerance)
+}
+
 /// Whether `s` is proved to coincide with `target` (e.g., an extension of `target` built by
 /// `Surface::extended_sides` during a local operation, which preserves `target`'s exact
 /// parameterisation over `target`'s natural domain while extending past its ends) everywhere
@@ -2861,6 +2899,7 @@ fn passed_features(
             let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
             if reach::beyond_surface(k, surface, at, outward, &extent, tol)?
                 || planar_face_beyond_plane(k, b, f, surface, at, outward, tol)?
+                || round_face_beyond_round(k, b, f, surface, at, outward, tol)?
             {
                 beyond.push(f);
                 beyond_set.insert(f);
@@ -6574,7 +6613,20 @@ impl OffsetFacesExecutive {
             // clamp the lifted loop back to the pre-defeature boundary (#33411).
             let surface = match surface.procedural_blend() {
                 Some(crate::surface::procedural_blend::BlendRef::Draft { draft, .. }) => {
-                    match crate::offset::draft::draft_surface(k, b, f, draft.draft())? {
+                    // (tangency-labs/solidcraft#40939) The take-off runs a wall's surface on far
+                    // past the face it leaves, and a round wall drafted over all of that closes
+                    // to a point that the face never reaches: over the face alone, then.
+                    let mut drafted = crate::offset::draft::draft_surface(k, b, f, draft.draft())?;
+                    if matches!(drafted, Err(crate::offset::draft::DraftRefusal::ConeCloses)) {
+                        let naming = b.naming();
+                        let recorded = b.geometry_owner_keys().clone();
+                        let keys = |e: EntityRef| {
+                            crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e)
+                        };
+                        crate::topology::face::p1::shrink_geometry_exactly(k, b, f, &keys)?;
+                        drafted = crate::offset::draft::draft_surface(k, b, f, draft.draft())?;
+                    }
+                    match drafted {
                         Ok(redrafted) => redrafted,
                         Err(why) => {
                             FollowedBlendMark::remove_from_topology(b)?;

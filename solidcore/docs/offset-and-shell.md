@@ -897,6 +897,17 @@ and a kept plane misses a kept cone or cylinder that crossed the old plane there
 proved apart from it near the vertex (`quadric::plane_apart_near`, `reach.rs`
 `corner_passes_wall`). Building these bodies is open.
 
+**A chamfer the drafted wall passes** (solidcraft#40939). A hole r 5 with a chamfer of 2 at its
+mouth, its wall drafted to a radius over 7 there, leaves nothing of the chamfer. `passed_features`
+takes such a face off first and drafts the wall after, but only where the face is proved wholly
+past the new wall. `reach::beyond_surface` reads the face's box, whose corners lie outside a round
+face (at 9.9 from the axis for a rim of radius 7), so it took a chamfer only once the hole was
+wider than that box. `reach::coaxial_face_beyond` compares the two radii instead: on a common axis
+both are linear along it, so the face is past the wall when it is at both ends of its height. Axes
+that differ add their distance over the face to the margin. Taking the face off runs the wall's
+surface on well past the wall, and a peg drafted narrower would close to a point out there; the
+surface is then cut back to the face before the draft.
+
 **A recess the moved face leaves behind** (`a_cones_top_rises_past_its_rim_notch` in
 `solidcore-ops`' `offset/tests.rs`). A round notch down through the rim
 between a cone's end and its side, the end raised: the side draws in, and past the height where

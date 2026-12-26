@@ -15017,6 +15017,103 @@ mod drafts {
         }
     }
 
+    /// tangency-labs/solidcraft#40939: a hole r 5 through a 40 x 30 x 20 block, its top edge
+    /// chamfered, its wall drafted about the bottom so that it widens going up. Past
+    /// atan(chamfer / 20) the hole's mouth is wider than the chamfer, which is gone: the block
+    /// less the frustum of radii 5 and 5 + 20 tan. And the peg r 5 x 20 with its top edge
+    /// chamfered, drafted narrower than the chamfer's small end: the frustum of radii 5 and
+    /// 5 - 20 tan. Each as drawn, and moved, turned and scaled.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's input angle, not ops computing geometry
+    fn a_hole_and_a_peg_drafted_past_the_chamfer_on_their_rim_lose_it() {
+        use crate::offset::tests::edge_at;
+        use crate::{blend, Blend, Corners};
+        all_fixes();
+        let frustum = |a: f64, b: f64| PI * 20.0 / 3.0 * (a * a + a * b + b * b);
+        let mut wrong = Vec::new();
+        // turned about the x axis by the angle of cosine 0.6 (row vectors)
+        let turn = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.6, 0.8, 0.0],
+            [0.0, -0.8, 0.6, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (scale, at, turned) in [
+            (1.0, [0.0; 3], false),
+            (1.0, [0.0; 3], true),
+            (1.0, [1500.0, -2300.0, 900.0], false),
+            (40.0, [0.0; 3], false),
+            (0.1, [0.0; 3], false),
+        ] {
+            let pull = if turned { [0.0, -0.8, 0.6] } else { Z };
+            let on = |p: [f64; 3]| [0, 1, 2].map(|i| at[i] + scale * p[i]);
+            let drawn = scale == 1.0 && at == [0.0; 3] && !turned;
+            let sizes: &[(f64, &[f64])] = if drawn {
+                &[(2.0, &[0.1001, 0.176, 0.24]), (1.0, &[0.0501, 0.12])]
+            } else {
+                &[(2.0, &[0.1001])]
+            };
+            for &(size, tans) in sizes {
+                for &tan in tans {
+                    for hole in [true, false] {
+                        let round = make_cylinder(on([20.0, 15.0, 0.0]), 5.0 * scale, 20.0 * scale)
+                            .unwrap();
+                        let b = if hole {
+                            let block =
+                                make_box(on([0.0; 3]), [40.0, 30.0, 20.0].map(|s| s * scale))
+                                    .unwrap();
+                            crate::boolean::boolean(block, round, crate::BooleanOp::Subtract)
+                                .unwrap()
+                                .unwrap()
+                        } else {
+                            round
+                        };
+                        let rim = edge_at(&b, on([15.0, 15.0, 20.0]));
+                        let cut = [size * scale];
+                        blend(&b, Blend::Chamfer, &[rim], &cut, &[], Corners::Filled).unwrap();
+                        let o = order(&b);
+                        let wall = face(&b, &o, |bx| {
+                            let (lo, hi) = (bx.min(), bx.max());
+                            (hi.x - lo.x - 10.0 * scale).abs() < 1e-6 * scale
+                                && hi.z - lo.z > 17.0 * scale
+                        });
+                        if turned {
+                            b.transform(&turn).unwrap();
+                        }
+                        let row = format!(
+                            "{scale} {at:?} turned {turned} chamfer {size} tan {tan} hole {hole}"
+                        );
+                        let angle = det::atan(tan);
+                        if let Err(e) = draft(&b, &o, &[wall], at, pull, pull, angle) {
+                            wrong.push(format!("{row}: {e}"));
+                            continue;
+                        }
+                        let want = if hole {
+                            24000.0 - frustum(5.0, 5.0 + 20.0 * tan)
+                        } else {
+                            frustum(5.0, 5.0 - 20.0 * tan)
+                        } * scale
+                            * scale
+                            * scale;
+                        let report = b.check(crate::CheckLevel::All).unwrap();
+                        let faces = b.counts().unwrap()[0];
+                        if !report.is_valid()
+                            || rel(volume(&b), want) > 1e-8
+                            || faces != if hole { 7 } else { 3 }
+                        {
+                            wrong.push(format!(
+                                "{row}: {} want {want}, {faces} faces {}",
+                                volume(&b),
+                                report.text
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// #18252: the report's other two parts, a Ø20 x 50 cylinder and a 20 x 20 x 50 block about
     /// the Z axis, each with the notch r 1.2 about (0, 10) from z = 40 up through its rim (on
     /// the block, through its +Y top edge: half the disc), and the frustum above, drafted
