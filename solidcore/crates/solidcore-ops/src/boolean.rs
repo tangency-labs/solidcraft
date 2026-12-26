@@ -262,6 +262,52 @@ pub fn refuting_point(
     Ok(None)
 }
 
+/// [`refuting_point`] of `result`, the union of all of `bodies`: the first of `points` on the
+/// boundary of one of them that is not in the result where another holds it, or not on its boundary
+/// where all others leave it. A point on the boundary of two shows nothing.
+///
+/// # Errors
+/// Those of [`Body::locate_points`].
+pub fn refuting_point_of_union(
+    bodies: &[&Body],
+    result: &Body,
+    points: &[[f64; 3]],
+) -> Result<Option<[f64; 3]>> {
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let located = bodies
+        .iter()
+        .map(|b| b.locate_points(points))
+        .collect::<Result<Vec<_>>>()?;
+    let in_result = result.locate_points(points)?;
+    for (i, point) in points.iter().enumerate() {
+        let (mut on, mut inside, mut known) = (0_usize, false, true);
+        for of in &located {
+            match of.get(i) {
+                Some(Ok(PointLocation::OnBoundary)) => on += 1,
+                Some(Ok(PointLocation::Inside)) => inside = true,
+                Some(Ok(PointLocation::Outside)) => {}
+                _ => known = false,
+            }
+        }
+        if !known || on != 1 {
+            continue;
+        }
+        let right = if inside {
+            PointLocation::Inside
+        } else {
+            PointLocation::OnBoundary
+        };
+        match in_result.get(i) {
+            Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => {}
+            Some(Ok(found)) if *found == right => {}
+            Some(Ok(_)) => return Ok(Some(*point)),
+        }
+    }
+    Ok(None)
+}
+
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
     match d {
         Done::Body(b, outward) => Ok(Some(Body::held(*b, outward))),
@@ -1808,6 +1854,27 @@ mod tests {
             refuted(BooleanOp::Intersect, None, &[[0.7, 0.5, 0.5], [3.0; 3]]),
             None
         );
+    }
+
+    /// #37415: the same of a union of many: two cubes that overlap and one clear of both. The right
+    /// union passes at a point of each boundary; one that lost a part, or a whole cube, is shown
+    /// wrong, and a point on two boundaries, or on none, shows nothing.
+    #[test]
+    fn a_point_on_one_boundary_shows_a_union_of_many_that_lost_its_part() {
+        all_fixes();
+        let bodies = [cube([0.0; 3]), cube([0.5, 0.0, 0.0]), cube([3.0, 0.0, 0.0])];
+        let copies = |of: &[usize]| of.iter().map(|&i| bodies[i].copy().unwrap()).collect();
+        let (inside, clear, far) = ([1.0, 0.5, 0.5], [0.0, 0.5, 0.5], [4.0, 0.5, 0.5]);
+        let refuted = |result: &Body, points: &[[f64; 3]]| {
+            refuting_point_of_union(&bodies.each_ref(), result, points).unwrap()
+        };
+        let right = union_all(copies(&[0, 1, 2])).unwrap();
+        assert_eq!(refuted(&right, &[inside, clear, far]), None);
+        let no_far = union_all(copies(&[0, 1])).unwrap();
+        assert_eq!(refuted(&no_far, &[inside, clear, far]), Some(far));
+        let no_second = union_all(copies(&[0, 2])).unwrap();
+        assert_eq!(refuted(&no_second, &[clear, far, inside]), Some(inside));
+        assert_eq!(refuted(&no_far, &[[0.7, 0.5, 0.0], [9.0; 3]]), None);
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each

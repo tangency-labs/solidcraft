@@ -312,6 +312,13 @@ impl Brep {
         core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
     }
 
+    /// The first of `points` that shows `self` is not the union of `bodies`, as
+    /// [`solidcore_ops::boolean::refuting_point_of_union`] finds it.
+    pub fn refuting_point_of_union(&self, bodies: &[&Brep], points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
+        let bodies: Vec<_> = bodies.iter().map(|b| b.core()).collect();
+        core::boolean::refuting_point_of_union(&bodies, self.core(), points)
+    }
+
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
     /// who never reads it again (`Err`): a handed-over operand is tagged itself rather than a copy
     /// of it, so the boolean skips that copy, and its result is the one [`Brep::boolean_tagged`]

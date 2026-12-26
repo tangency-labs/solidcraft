@@ -102,7 +102,7 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::curve_class::CurveClassification;
 use crate::intersect::point_class::{ClassGeometry, ClassObject, ClassObjectKind, PointClassType};
-use crate::kernel::Kernel;
+use crate::kernel::{Dip, Kernel};
 use crate::math::det;
 use crate::math::{EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -120,6 +120,9 @@ use crate::surface::surface::p2::{
     base_global_surface_intersect_in, SurfaceIntersection, TsectCurveType, CONE_TYPE,
 };
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::plane_crossings::{
+    crossings_left_out, dips_through, on_plane_within, Crossing,
+};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::volume::Volume;
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
@@ -633,6 +636,159 @@ impl SurfOfExtrusion {
         )
     }
 
+    /// `dips` of this extrusion's generator, each at [`HELD_ALONG`] of the sweep. The sweep's length
+    /// is read from the analytic domain: a wall read back from a record has no net yet, and no
+    /// natural domain. None for an infinite sweep.
+    fn between_ends(&self, dips: &[Dip]) -> Vec<Dip> {
+        let sweep = self.anal_uv_domain.v_interval();
+        if !(sweep.min().is_finite() && sweep.max().is_finite()) {
+            return Vec::new();
+        }
+        let lifted = |d: &Dip, part: f64| {
+            let up = self.extrusion_vec * sweep.evaluate(part);
+            Dip {
+                at: [d.at[0] + up.x, d.at[1] + up.y, d.at[2] + up.z],
+                ..*d
+            }
+        };
+        dips.iter()
+            .flat_map(|d| HELD_ALONG.map(|part| lifted(d, part)))
+            .collect()
+    }
+
+    /// Notes the points where `gen`, this extrusion's generator, dips through `plane`, a plane
+    /// along the extrusion ([`dips_through`]), for the body made to be held
+    /// against ([`Self::between_ends`]). None where the operation takes no further crossings.
+    ///
+    /// # Errors
+    ///
+    /// Those of the generator's evaluation.
+    fn note_dips_through(&self, k: &Kernel, gen: &Curve, plane: &Plane, tol: f64) -> Result<()> {
+        let readings = k.contact_readings();
+        let nurb = match gen.kind() {
+            CurveKind::BSpline(b) if readings.adds_further() => b.gw_nurb(),
+            _ => None,
+        };
+        let Some(nurb) = nurb else {
+            return Ok(());
+        };
+        let position = plane.position();
+        let at = (position.origin(), position.z_axis());
+        let dips = dips_through(k, gen, nurb, at, tol)?;
+        readings.crossings().note_dips(&self.between_ends(&dips));
+        Ok(())
+    }
+
+    /// Cuts each of `ranges`, over which `gen` was found to coincide with `plane`, down to the
+    /// stretches of it that lie on the plane, and gives the places where the rest touches it (not
+    /// upstream, [`on_plane_within`]). As they are where the operation takes no crossings that
+    /// were left out ([`crate::kernel::AddedCrossings`]): the lines this leads to are such
+    /// crossings, and noted as they are.
+    ///
+    /// # Errors
+    ///
+    /// Those of the generator's evaluation.
+    fn ranges_on_plane(
+        k: &Kernel,
+        gen: &Curve,
+        plane: &Plane,
+        tol: f64,
+        ranges: &mut Vec<(f64, f64)>,
+    ) -> Result<Vec<f64>> {
+        let readings = k.contact_readings();
+        let nurb = match gen.kind() {
+            CurveKind::BSpline(b) if readings.adds_further() => b.gw_nurb(),
+            _ => None,
+        };
+        let Some(nurb) = nurb else {
+            return Ok(Vec::new());
+        };
+        let position = plane.position();
+        let at = (position.origin(), position.z_axis());
+        let (mut kept, mut contacts, mut cut) = (Vec::new(), Vec::new(), false);
+        for &range in ranges.iter() {
+            match on_plane_within(k, gen, nurb, range, at, tol)? {
+                None => kept.push(range),
+                Some(on) => {
+                    kept.extend(on.stretches);
+                    contacts.extend(on.ends);
+                    cut = true;
+                }
+            }
+        }
+        if cut {
+            readings.crossings().note_further();
+            *ranges = kept;
+        }
+        Ok(contacts)
+    }
+
+    /// The parameters at which `gen`, this extrusion's generator, goes through `plane`, a plane
+    /// parallel to the extrusion, that are not among the analysis' answers: the point solutions
+    /// `points` and the `ranges` (not upstream, `surface::surface::plane_crossings`). None where
+    /// the operation takes no such crossings ([`crate::kernel::AddedCrossings`]), where the
+    /// generator's line lies off the plane's domain `domain`, and for a generator that is no
+    /// B-spline.
+    ///
+    /// # Errors
+    ///
+    /// Those of the generator's evaluation.
+    #[allow(clippy::too_many_arguments)] // the plane intersection's own values
+    fn crossings_left_out(
+        &self,
+        k: &Kernel,
+        gen: &Curve,
+        plane: &Plane,
+        domain: &Extent2d,
+        tol: f64,
+        points: &[(f64, f64)],
+        ranges: &[(f64, f64)],
+    ) -> Result<Vec<f64>> {
+        let readings = k.contact_readings();
+        let nurb = match gen.kind() {
+            CurveKind::BSpline(b) if readings.adds_further() => b.gw_nurb(),
+            _ => None,
+        };
+        let Some(nurb) = nurb else {
+            return Ok(Vec::new());
+        };
+        let known = |crossing: &Crossing| {
+            let near = 0.5 * crossing.alone;
+            let at =
+                |a: f64, b: f64| crossing.t >= a.min(b) - near && crossing.t <= a.max(b) + near;
+            points.iter().any(|&(t, _)| at(t, t)) || ranges.iter().any(|&(a, b)| at(a, b))
+        };
+        let on_face = |p: Point3| {
+            self.create_directrix_from_point(k, p, EFF_ZERO_SQRT)
+                .ok()
+                .and_then(|mut line| {
+                    let nurb = line.get_or_create_gw_nurb().ok()?;
+                    let (a, b) = (
+                        to_euclid(*nurb.cpts().first()?),
+                        to_euclid(*nurb.cpts().get(1)?),
+                    );
+                    plane.trim_plane_line_to_plane_domain(domain, a, b, tol)
+                })
+                .is_some()
+        };
+        let position = plane.position();
+        let (left_out, dips) = crossings_left_out(
+            k,
+            gen,
+            nurb,
+            &gen.natural_interval(),
+            (position.origin(), position.z_axis()),
+            tol,
+            on_face,
+            known,
+        )?;
+        if !left_out.is_empty() {
+            readings.crossings().note_further();
+            readings.crossings().note_dips(&self.between_ends(&dips));
+        }
+        Ok(left_out.into_iter().map(|crossing| crossing.t).collect())
+    }
+
     /// [`Self::intersect_with_plane`] of the surface `this` holding this extrusion (the
     /// classification's surface), with the owner of `plane` (its face's zone tolerance
     /// expands the plane's boxes, as `GetFace()->GetTolerance()` upstream).
@@ -1099,7 +1255,7 @@ impl SurfOfExtrusion {
             // whose answer depends on its tolerance): the coincident patch's boundary,
             // when certified in the plane (else the general intersection as upstream).
             let first_param = |p: &[f64]| p.first().copied().unwrap_or(f64::NAN);
-            let ranges: Vec<(f64, f64)> = sols
+            let mut ranges: Vec<(f64, f64)> = sols
                 .iter()
                 .filter(|s| s.solution_type == SolutionType::RangeOfValues)
                 .map(|s| {
@@ -1109,6 +1265,11 @@ impl SurfOfExtrusion {
                     )
                 })
                 .collect();
+            self.note_dips_through(k, gen, plane, tol)?;
+            // Not upstream (#37415): a range the profile leaves is cut down to what lies on the
+            // plane. It proves no patch, and the general intersection it was left to lost the
+            // crossings the analysis had found.
+            let contacts = Self::ranges_on_plane(k, gen, plane, tol, &mut ranges)?;
             // the point solutions outside the ranges (all of them without a range)
             let in_range = |t: f64| {
                 ranges
@@ -1126,6 +1287,7 @@ impl SurfOfExtrusion {
             let points: Vec<f64> = sols
                 .iter()
                 .map(|s| first_param(&s.start.parameters))
+                .chain(contacts.iter().copied())
                 .collect();
             let mut patch = None;
             if !ranges.is_empty() {
@@ -1160,15 +1322,38 @@ impl SurfOfExtrusion {
             }
             // arrive here for the PointSolutions
 
+            // each point solution's parameter and residual, in parameter order
+            let mut sols: Vec<(f64, f64)> = sols
+                .iter()
+                .map(|s| (first_param(&s.start.parameters), s.start.solution_value))
+                .collect();
+            // Not upstream (#37415): the crossings of the plane the analysis left out beside a
+            // contact in the same span. The end faces' edges are given theirs by the solve of an
+            // edge with a face (#36862, `plane_crossings`); without a line here at the same place
+            // the side was not split, and its part before the crossing went with the part after.
+            let left_out = self.crossings_left_out(
+                k,
+                gen,
+                plane,
+                other_uv_domain,
+                approx_tol_3d.map_or(tol, |t| approx_tol3d(k, t)),
+                &sols,
+                &ranges,
+            )?;
+            if !(left_out.is_empty() && contacts.is_empty()) {
+                sols.extend(contacts.into_iter().chain(left_out).map(|t| (t, 0.0)));
+                sols.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+
             // for every SweptCurve/Plane point intersection - build, trim and if
             // nonNULL, output a line
             let mut last_tangent = false;
             let mut last_crv_pt = Vec3::UNDEF;
             let mut first_crv_pt: Option<Point3> = None;
-            for (ii, sol) in sols.iter().enumerate() {
+            for (ii, &(param, value)) in sols.iter().enumerate() {
                 // create line segment intersection curve (Evaluate's status ignored
                 // upstream, which then reads the points)
-                let crv_pt = gen.evaluate(k, sol.start.parameters[0], 1, true, true)?;
+                let crv_pt = gen.evaluate(k, param, 1, true, true)?;
                 let (Some(&pt0), Some(&pt1)) = (crv_pt.first(), crv_pt.get(1)) else {
                     return Err(SolidError::surface(
                         OP_PLANE,
@@ -1238,10 +1423,9 @@ impl SurfOfExtrusion {
                 // boundaries; the solutions are sorted by param value - so just save
                 // the best one.
                 if ii > 0 {
-                    let value = sol.start.solution_value;
                     // remove multiple solutions due to tangent points
                     if tangent && last_tangent && last_crv_pt.distance(pt0) < tol {
-                        let prev = sols.get(ii - 1).map_or(0.0, |s| s.start.solution_value);
+                        let prev = sols.get(ii - 1).map_or(0.0, |s| s.1);
                         if value < prev {
                             // replace the last saved solution with this solution
                             out.curves_3d.pop();
@@ -1254,7 +1438,7 @@ impl SurfOfExtrusion {
                     // remove multiple solutions due to close curve start/end hits
                     // (the other end of the seam)
                     else if is_closed && first_crv_pt.is_some_and(|f| f.distance(pt0) < tol) {
-                        let first = sols.first().map_or(0.0, |s| s.start.solution_value);
+                        let first = sols.first().map_or(0.0, |s| s.1);
                         if value < first {
                             // replace the first saved solution with this solution
                             if !out.curves_3d.is_empty() {
@@ -1923,6 +2107,114 @@ pub(crate) fn tangent_ruling(
     Ok(Some(out))
 }
 
+/// The intersection of `wall`, a B-spline surface that is an extrusion, with `flat`, a plane
+/// along its sweep, where `found`, the general intersection of the two, misses a line at which the
+/// wall's profile goes through the plane (not upstream, #37415). A body read back from its record
+/// holds its swept walls this way. `None` where nothing is missing, for any other pair, and where
+/// the operation takes no such crossings ([`crate::kernel::AddedCrossings::further`]).
+///
+/// The general intersection takes one answer where the profile starts flush with the plane and
+/// goes through it further on in the same span: a dip or rise of hundredths of a millimetre was
+/// lost, and the wall never split.
+///
+/// # Errors
+///
+/// That of a cancelled operation; any other failure is `None`.
+pub(crate) fn missed_wall_lines(
+    k: &Kernel,
+    (wall, flat): (&Surface, &Surface),
+    flat_domain: &Extent2d,
+    approx_tol_3d: Option<f64>,
+    found: &SurfaceIntersection,
+) -> Result<Option<ExtrusionIntersection>> {
+    match wall_lines(k, wall, flat, flat_domain, approx_tol_3d, found) {
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        Ok(lines) => Ok(lines),
+    }
+}
+
+/// Where along a sweep a body is held against the dips of its profile, as parts of the sweep
+/// ([`SurfOfExtrusion::between_ends`]). Never at an end: a point in the plane of the wall's end
+/// faces can be put on the wrong side of a right body, as its test ray runs along them. And at no
+/// simple fraction, where a face of the other body is likelier to lie.
+const HELD_ALONG: [f64; 2] = [0.33, 0.62];
+
+/// The body of [`missed_wall_lines`], with every failure.
+fn wall_lines(
+    k: &Kernel,
+    wall: &Surface,
+    flat: &Surface,
+    flat_domain: &Extent2d,
+    approx_tol_3d: Option<f64>,
+    found: &SurfaceIntersection,
+) -> Result<Option<ExtrusionIntersection>> {
+    let readings = k.contact_readings();
+    let (true, SurfaceKind::BSpline(net), SurfaceKind::Plane(plane)) =
+        (readings.adds_further(), wall.kind(), flat.kind())
+    else {
+        return Ok(None);
+    };
+    let Some(swept) = SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, net, 1.0)? else {
+        return Ok(None);
+    };
+    let normal = plane.position().z_axis();
+    if !swept
+        .extrusion_vec
+        .is_perpendicular_to(normal, EFF_ZERO_SQRT)
+    {
+        return Ok(None);
+    }
+    let domain = swept.base.natural_uv_domain();
+    let this = Surface::from(swept.clone());
+    let owner = PlaneOwner::of(flat)?;
+    let lines = swept.intersect_with_plane_on(
+        k,
+        &this,
+        &domain,
+        plane,
+        owner,
+        flat_domain,
+        approx_tol_3d,
+    )?;
+    if lines.needs_more_intersections {
+        return Ok(None);
+    }
+    let near = 10.0 * approx_tol_3d.map_or(EFF_ZERO_SQRT, |t| approx_tol3d(k, t));
+    let along = swept.extrusion_vec.unitize()?;
+    // the points of a curve that say whether it is a line along the sweep, and where
+    let points = |curve: &Curve| -> Result<[Point3; 3]> {
+        let ivl = curve.natural_interval();
+        Ok([
+            curve.evaluate_point(k, ivl.min())?,
+            curve.evaluate_point(k, ivl.mid())?,
+            curve.evaluate_point(k, ivl.max())?,
+        ])
+    };
+    let known = found
+        .curves_3d
+        .iter()
+        .map(points)
+        .collect::<Result<Vec<_>>>()?;
+    let mut missed = false;
+    for (line, kind) in lines.curves_3d.iter().zip(&lines.curve_types) {
+        if *kind != TsectCurveType::Crossing {
+            continue;
+        }
+        let [_, at, _] = points(line)?;
+        let beside = |p: &Point3| {
+            let off = *p - at;
+            (off - along * off.dot(along)).length() <= near
+        };
+        missed |= !known.iter().any(|curve| curve.iter().all(beside));
+    }
+    if !missed {
+        return Ok(None);
+    }
+    readings.crossings().note_further();
+    Ok(Some(lines))
+}
+
 /// The `SmCurveOrientType` of a stored code.
 fn orientation_from_code(code: u64) -> Result<CurveOrientType> {
     Ok(match code {
@@ -1951,6 +2243,35 @@ mod tests {
 
     fn k() -> Kernel {
         Kernel::default()
+    }
+
+    /// The dips of a side are held against between its ends, also on a wall just recognised from a
+    /// B-spline surface, whose own net is not made yet (#37415).
+    #[test]
+    fn dips_are_held_against_between_the_ends_of_a_recognised_wall() {
+        let k = k();
+        let mut wall = SurfOfExtrusion::new(
+            &k,
+            arc_gen(),
+            Point3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Extent2d::from_bounds(0.0, 0.0, 1.0, 2.0),
+            false,
+        )
+        .unwrap();
+        wall.make_nurb(&k).unwrap();
+        let found = SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(&k, &wall.base, 1.0)
+            .unwrap()
+            .unwrap();
+        let dip = Dip {
+            at: [1.0, 0.0, 0.0],
+            tolerances: 7.0,
+        };
+        let held: Vec<f64> = found.between_ends(&[dip]).iter().map(|d| d.at[2]).collect();
+        assert!(
+            matches!(held[..], [a, b] if (a - 0.66).abs() < 1e-12 && (b - 1.24).abs() < 1e-12),
+            "{held:?}"
+        );
     }
 
     /// A quarter-circle-like quadratic B-spline in the XY plane.

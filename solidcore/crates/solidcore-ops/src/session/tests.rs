@@ -1287,6 +1287,44 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     assert_eq!(run(50.0, &[1, 2]), 1);
 }
 
+/// tangency-labs/solidcraft#37415: an answer made with further crossings is held against every dip,
+/// and where it is wrong the operation is made again as without them. An answer no crossing was
+/// added to is refused where it is wrong at a dip far from thin, and not made again.
+#[test]
+fn an_answer_with_further_crossings_is_held_against_every_dip() {
+    use solidcore::kernel::Dip;
+    let run = |further: bool, tolerances: f64, wrong: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    if ran == 1 {
+                        if further {
+                            c.crossings().note_further();
+                        }
+                        c.crossings().note_dips(&[Dip {
+                            at: [0.0; 3],
+                            tolerances,
+                        }]);
+                    }
+                });
+                ran
+            },
+            |_| true,
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(true, 5.0, &[]), 1);
+    assert_eq!(run(true, 5.0, &[1]), 2);
+    assert_eq!(run(true, 500.0, &[1, 2]), 2);
+    assert_eq!(run(true, 5000.0, &[1, 2]), 102);
+    assert_eq!(run(false, 5000.0, &[]), 1);
+    assert_eq!(run(false, 5000.0, &[1]), 101);
+    assert_eq!(run(false, 500.0, &[1]), 1);
+}
+
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
 /// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
 /// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut

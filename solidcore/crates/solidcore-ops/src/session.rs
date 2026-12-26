@@ -254,6 +254,10 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// such crossings, and what it answers then is returned, a refusal too: the answer there was before
 /// crossings were added, which a caller may act on.
 ///
+/// The places where a side's profile dips through a flat face are added first
+/// ([`AddedCrossings::further`], tangency-labs/solidcraft#37415). Where some were and no answer
+/// stands, all of the above is done as without them.
+///
 /// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
 /// to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
@@ -264,6 +268,10 @@ pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> b
 /// it added to be held against it. No crossing is added between two shallower ones.
 const HELD: f64 = 100.0;
 
+/// How deep it is for an answer with [`AddedCrossings::further`] ones: every dip that is noted, as the
+/// answer made without them is there to fall back to.
+const HELD_FURTHER: f64 = 0.0;
+
 /// How deep it is for the answer without such crossings, the one there was before they were added:
 /// that one leaves out thin gaps, and only a dip far from thin shows that it is wrong.
 const HELD_WITHOUT: f64 = 1000.0;
@@ -273,29 +281,43 @@ const HELD_WITHOUT: f64 = 1000.0;
 /// `refuted` gives the refusal of an answer that is wrong at one of those points, and `None` for any
 /// other. A piece of a side that dips through a face and then runs flush with it can be taken for
 /// flush all along: the answer lost the dip, and was a valid body. Such an answer does not stand, and
-/// the one made without the crossings is refused too where it is wrong there.
+/// the ones made without those crossings are refused too where they are wrong there.
 pub fn settling_contacts_held<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
-    let crossings = AddedCrossings::default();
-    let (first, stood) = settled(&crossings, &mut attempt, &stands);
-    if !crossings.any() {
-        return first;
-    }
-    let dips = crossings.dips();
-    let deeper = |than: f64| -> Vec<[f64; 3]> {
+    let deeper = |dips: &[Dip], than: f64| -> Vec<[f64; 3]> {
         let deep = |d: &&Dip| d.tolerances > than;
         dips.iter().filter(deep).map(|d| d.at).collect()
     };
-    if stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none() {
-        return first;
+    // the dips the answers so far were made with
+    let mut dips: Vec<Dip> = Vec::new();
+    for crossings in [AddedCrossings::further(), AddedCrossings::default()] {
+        let (answer, stood) = settled(&crossings, &mut attempt, &stands);
+        let own = crossings.dips();
+        let held = if crossings.any_further() {
+            HELD_FURTHER
+        } else {
+            HELD
+        };
+        let right = refuted(&answer, &deeper(&own, held)).is_none();
+        dips.extend(own);
+        let wrong = refuted(&answer, &deeper(&dips, HELD_WITHOUT));
+        if !crossings.any() {
+            return wrong.unwrap_or(answer);
+        }
+        if right && wrong.is_none() && stood.unwrap_or_else(|| stands(&answer)) {
+            return answer;
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
+        if !crossings.any_further() {
+            break;
+        }
     }
-    // (its failure's words and code are not the next answer's)
-    let _ = (take_failure_detail(), take_failure_code());
     let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
-    refuted(&without, &deeper(HELD_WITHOUT)).unwrap_or(without)
+    refuted(&without, &deeper(&dips, HELD_WITHOUT)).unwrap_or(without)
 }
 
 /// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the
@@ -407,6 +429,9 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
         return first;
     }
     // (an attempt this one is part of adds them too)
+    if crossings.any_further() {
+        own.crossings().note_further();
+    }
     own.crossings().note();
     if matches!(
         first,
@@ -416,6 +441,19 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
+    if crossings.any_further() {
+        let default = AddedCrossings::default();
+        let second = reading_contacts(own.clone().with_crossings(&default), &mut attempt);
+        if !default.any()
+            || matches!(
+                second,
+                Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })
+            )
+        {
+            return second;
+        }
+        let _ = (take_failure_detail(), take_failure_code());
+    }
     let without = own.with_crossings(&AddedCrossings::left_out());
     reading_contacts(without, &mut attempt)
 }

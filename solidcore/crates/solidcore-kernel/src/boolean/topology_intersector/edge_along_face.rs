@@ -84,6 +84,15 @@
 //! stays a factor of two under it, so the vertices it cascades to and the gap the merge
 //! measures along the raised edge stay under it too.
 //!
+//! **One dip.** Not upstream (tangency-labs/solidcraft#37415): a plate's spline side that leaves
+//! the other body's flat face flush, dips 0.0026 through it and crosses it further on has one such
+//! interval on each of its two edges. There the edge is where it was drawn, and the rule lost the
+//! dip: the cut gave the whole plate back, a valid body. A fitted edge crosses the face again and
+//! again. One interval alone can be either. So where only one leaves E and returns to it, an
+//! operation that can be done again draws it as it is, and falls back to this rule where the
+//! result does not stand or is wrong at the dip ([`crate::kernel::AddedCrossings::further`]). Any
+//! other operation follows the rule.
+//!
 //! What is ARGUED, not proven: that the intervals classified as on E cover E's stretches
 //! once each (they are the curves of G with E's two faces, which meet E where E crosses G;
 //! between two crossings E is on one side of G and only one of its faces is cut), and that
@@ -136,7 +145,7 @@ use crate::error::Result;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
-use crate::kernel::Kernel;
+use crate::kernel::{Dip, Kernel};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face;
 use crate::topology::{edge, Brep, EdgeId, VertexId};
@@ -291,7 +300,7 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
             }
         };
         // The rule needs a piece of an exact face that leaves the edge and returns to it
-        // (`any_returns` below). Where no interval has both its ends on the edge, the edge
+        // (`returning` below). Where no interval has both its ends on the edge, the edge
         // is left as it is whatever the distances are, so none is measured: reading the
         // ends' classes costs nothing, a certified distance costs drops onto the edge.
         let mut may_return = false;
@@ -319,7 +328,7 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         // ends are the chain along it; another one that grazes the edge stops the rule
         let mut runs: Vec<Run> = Vec::new();
         let mut gap = 0.0_f64;
-        let mut any_returns = false;
+        let mut returning = 0_usize;
         let mut all_near = true;
         'pairs: for &(pi, exact) in &pairs {
             let Some(pair) = intersections.get(pi) else {
@@ -345,7 +354,7 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                     let grazes = (touches[0] && tangent[0]) || (touches[1] && tangent[1]);
                     // written so that a NaN bound is not near
                     if exact && g < limit && tangent == [true, true] {
-                        any_returns |= touches == [true, true];
+                        returning += usize::from(touches == [true, true]);
                         gap = gap.max(g);
                         runs.push((pi, kk, ll, params));
                     } else if grazes || (g < limit && tangent == [true, true]) {
@@ -357,7 +366,16 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                 }
             }
         }
-        if !all_near || !any_returns {
+        if !all_near || returning == 0 {
+            continue;
+        }
+        // (#37415) one dip of an edge drawn that way is no weaving (module docs, "One dip")
+        let readings = k.contact_readings();
+        if returning == 1 && readings.adds_further() {
+            readings.crossings().note_further();
+            if let Some(dip) = deepest(k, &*brep, e, &runs, gap / body_tol)? {
+                readings.crossings().note_dips(&[dip]);
+            }
             continue;
         }
 
@@ -378,6 +396,35 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         }
     }
     Ok(merged)
+}
+
+/// The point of the edge `e` at the middle of the longest of `runs`, the curves beside it, which
+/// lie up to `tolerances` tolerances from it (module docs, "One dip"): where the edge, drawn as a
+/// dip, lies through the other operand's face.
+///
+/// # Errors
+///
+/// Those of the edge's evaluation.
+fn deepest<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    e: O,
+    runs: &[Run],
+    tolerances: f64,
+) -> Result<Option<Dip>> {
+    let length = |r: &Run| (r.3[1] - r.3[0]).abs();
+    let longest = runs.iter().max_by(|a, b| length(a).total_cmp(&length(b)));
+    let (Some(&(_, _, _, [a, b])), Some((eb, id))) = (longest, edge_of(g, e)) else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(eb, id)? else {
+        return Ok(None);
+    };
+    let p = curve.evaluate_point(k, 0.5 * (a + b))?;
+    Ok(Some(Dip {
+        at: [p.x, p.y, p.z],
+        tolerances,
+    }))
 }
 
 /// An edge's ends, with its B-rep and the edge.

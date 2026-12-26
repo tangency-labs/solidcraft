@@ -2537,6 +2537,7 @@ mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_reduce_failed;
 mod fillet_thin_round_end_saved;
 mod flush_join_loft;
+mod flush_side_shallow_dip_saved;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
 mod flush_slot_cut_saved;
