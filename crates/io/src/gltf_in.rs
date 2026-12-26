@@ -572,35 +572,6 @@ fn det3(m: &Mat) -> f64 {
         + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0))
 }
 
-/// Inverse-transpose of the upper-left 3x3 of `m` (up to positive scale), using per-column
-/// normalization and `cad_geom` free functions so extreme aspect ratios and tiny mirrored scales
-/// never overflow or underflow.
-fn normal_matrix(m: &Mat) -> cad_geom::affine::Matrix {
-    let zero = [[0.0; 4]; 4];
-    let col = |j: usize| [m[j][0], m[j][1], m[j][2]];
-    let (c0, c1, c2) = (col(0), col(1), col(2));
-    if !c0.iter().chain(&c1).chain(&c2).all(|v| v.is_finite()) {
-        return zero;
-    }
-    let (s0, s1, s2) = (cad_geom::vector::max_dimension(c0), cad_geom::vector::max_dimension(c1), cad_geom::vector::max_dimension(c2));
-    if s0 == 0.0 || s1 == 0.0 || s2 == 0.0 {
-        return zero;
-    }
-    let c0 = c0.map(|v| v / s0);
-    let c1 = c1.map(|v| v / s1);
-    let c2 = c2.map(|v| v / s2);
-    let tp = cad_geom::vector::triple_product(c0, c1, c2);
-    if !tp.is_finite() || tp == 0.0 {
-        return zero;
-    }
-    let s = tp.signum();
-    let s_min = s0.min(s1).min(s2);
-    let r0 = cad_geom::vector::scaled(cad_geom::vector::cross(c1, c2), s * (s_min / s0));
-    let r1 = cad_geom::vector::scaled(cad_geom::vector::cross(c2, c0), s * (s_min / s1));
-    let r2 = cad_geom::vector::scaled(cad_geom::vector::cross(c0, c1), s * (s_min / s2));
-    [[r0[0], r0[1], r0[2], 0.0], [r1[0], r1[1], r1[2], 0.0], [r2[0], r2[1], r2[2], 0.0], [0.0, 0.0, 0.0, 1.0]]
-}
-
 fn transform_normal(nm: &cad_geom::affine::Matrix, n: Vec3) -> Option<Vec3> {
     let raw = cad_geom::affine::apply_point(nm, [n.x, n.y, n.z]);
     let (_, unit) = cad_geom::vector::length_and_unit(raw)?;
@@ -816,7 +787,11 @@ impl<'d> Reader<'d, '_, '_> {
             return Ok(());
         }
         let flip = det3(bake) < 0.0;
-        let nm = normal_matrix(bake);
+        let nm = cad_geom::affine::normal_matrix([
+            [bake[0][0], bake[0][1], bake[0][2]],
+            [bake[1][0], bake[1][1], bake[1][2]],
+            [bake[2][0], bake[2][1], bake[2][2]],
+        ]);
         // Primitives by material, in the order they first appear.
         let mut groups: Vec<MaterialGroup> = Vec::new();
         for (k, prim) in mesh.primitives().enumerate() {
@@ -904,13 +879,18 @@ impl<'d> Reader<'d, '_, '_> {
         let raw = self.accessor(&acc, Dimensions::Vec3)?;
         let positions: Vec<Vec3> = raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect();
         let n = positions.len();
+        if n > MAX_VERTICES {
+            return Err(format!("more than {MAX_VERTICES} vertices in a primitive"));
+        }
         let normals: Option<Vec<Vec3>> = match prim.get(&gltf::Semantic::Normals) {
             Some(nacc) => {
                 if nacc.count() != n {
                     return Err("NORMAL accessor count does not match POSITION".into());
                 }
-                let raw = self.accessor(&nacc, Dimensions::Vec3)?;
-                Some(raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect())
+                match self.accessor(&nacc, Dimensions::Vec3) {
+                    Ok(raw) => Some(raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect()),
+                    Err(_) => None,
+                }
             }
             None => None,
         };

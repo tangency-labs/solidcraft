@@ -742,6 +742,8 @@ fn authored_normals_flip_corners_and_orientation_under_mirror() {
 
 #[test]
 fn normal_matrix_handles_extreme_scales_and_invalid_inputs() {
+    let normal_matrix =
+        |m: &Mat| cad_geom::affine::normal_matrix([[m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]]);
     let diag = |sx: f64, sy: f64, sz: f64| [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, sz, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
     // Extreme aspect ratio: per-column scaling avoids underflow on the large-scale axis.
@@ -847,12 +849,33 @@ fn invalid_and_mismatched_normals_are_rejected_without_panicking() {
     let err = read(&huge_glb).err().unwrap().to_string();
     assert!(err.contains("NORMAL accessor count does not match POSITION"), "{err}");
 
-    // Non-finite NORMAL value (NaN): rejected cleanly without panicking.
+    // Non-finite NORMAL value (NaN): falls back to face normals cleanly without dropping the mesh.
     let mut f_nan = Fixture::default();
     let nan_normals = [[f32::NAN, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
     let m = f_nan.mesh_with_normals("NanNormals", &[(&positions, Some(&nan_normals), &[0, 1, 2], None)]);
     f_nan.roots = vec![f_nan.node(json!({"mesh": m}))];
     let nan_glb = f_nan.glb();
     assert_no_panic(&nan_glb, "NaN NORMAL");
-    assert!(read(&nan_glb).is_err());
+    let mut g_nan = read(&nan_glb).unwrap();
+    g_nan.flatten();
+    assert_eq!(meshes(&g_nan).len(), 1);
+    assert!(meshes(&g_nan)[0].corner_normals.is_empty());
+
+    // Unreadable NORMAL accessor (e.g. sparse): falls back to face normals instead of dropping geometry.
+    let mut f_sparse = Fixture::default();
+    let valid_normals = [[0.0, 0.0, 1.0]; 3];
+    let m = f_sparse.mesh_with_normals("SparseNormals", &[(&positions, Some(&valid_normals), &[0, 1, 2], None)]);
+    f_sparse.roots = vec![f_sparse.node(json!({"mesh": m}))];
+    let mut j_sparse = f_sparse.json(None);
+    j_sparse["accessors"][1]["sparse"] = json!({
+        "count": 1,
+        "indices": { "bufferView": 0, "componentType": 5123 },
+        "values": { "bufferView": 1 }
+    });
+    let sparse_glb = glb_container(j_sparse.to_string().as_bytes(), &f_sparse.bin);
+    assert_no_panic(&sparse_glb, "sparse NORMAL fallback");
+    let mut g_sparse = read(&sparse_glb).unwrap();
+    g_sparse.flatten();
+    assert_eq!(meshes(&g_sparse).len(), 1);
+    assert!(meshes(&g_sparse)[0].corner_normals.is_empty());
 }
