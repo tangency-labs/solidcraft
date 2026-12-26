@@ -1,0 +1,1 @@
+blend: vertex gluing collapses closed pinch edges without merging faces and delete_edge keeps shared UV domains (#37090)

@@ -526,15 +526,14 @@ fn still_named(doc: &Document, id: u64) -> bool {
 /// `opened`. A rebuilt body of the same shape as the saved one is used, and what was put on the saved
 /// one since moves to it. Where the shapes differ, or later work would fail on the rebuilt one or lose
 /// what it is on (a drawing's dimension, a configuration that suppresses the copy), the saved body
-/// stays and hides it, as for any body that came out differently. Undo gives both back. Returns what
-/// to say.
+/// stays and hides it, as for any body that came out differently. It is part of opening the design:
+/// no undo step. Returns what to say: nothing when there is no such pair.
 pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedModel, opened: &Document) -> Vec<String> {
     let again = built_again(&s.doc, &s.model, saved);
     if again.is_empty() {
         return Vec::new();
     }
     let clean = !s.document_differs();
-    let before = crate::Snapshot::of(s, "Leave Out Doubled Bodies");
     // What each is called before the features that kept it go.
     let named: Vec<(KeptBody, String, String)> = again
         .into_iter()
@@ -592,8 +591,6 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
         s.saved = s.doc.clone();
         s.forget_dirty_answer();
     }
-    s.undo.push(before);
-    s.trim_undo_history();
     said
 }
 
