@@ -946,23 +946,35 @@ fn a_bar_with_tiny_rounds_saved_open_by_0_70_0_becomes_a_solid() {
 
 /// `text` with a box of 12 triangles, between the corners `min` and `max`, as a shape `LOD_1` of
 /// the part whose exact shape it holds; with `named`, the file names it an alternative of that shape.
-fn with_box_mesh(text: &str, [x, y, z]: [f64; 3], [u, v, w]: [f64; 3], named: bool) -> String {
+fn with_box_mesh(text: &str, min: [f64; 3], max: [f64; 3], named: bool) -> String {
+    with_part_mesh(text, 0, min, max, named)
+}
+
+/// [`with_box_mesh`] for the part whose exact shape is number `part` in the file, from 0: the
+/// mesh is #9002 for the first, #9102 for the second and so on.
+fn with_part_mesh(text: &str, part: usize, [x, y, z]: [f64; 3], [u, v, w]: [f64; 3], named: bool) -> String {
     let ids = |line: &str| -> Vec<u64> {
         line.split('#').skip(1).map(|t| t.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()).collect()
     };
     let all = |start: &str| -> Vec<Vec<u64>> { text.lines().filter(|l| l.contains(start)).map(ids).collect() };
-    let exact = all("=ADVANCED_BREP_SHAPE_REPRESENTATION(").remove(0);
+    let exact = all("=ADVANCED_BREP_SHAPE_REPRESENTATION(").remove(part);
     // The part's representation, which the exact one is linked to, and the shape it is given.
-    let part = all("=SHAPE_REPRESENTATION_RELATIONSHIP(").iter().find(|link| link[2] == exact[0]).unwrap()[1];
-    let shape = all("=SHAPE_DEFINITION_REPRESENTATION(").iter().find(|given| given[2] == part).unwrap()[1];
+    let given_shape = all("=SHAPE_REPRESENTATION_RELATIONSHIP(").iter().find(|link| link[2] == exact[0]).unwrap()[1];
+    let shape = all("=SHAPE_DEFINITION_REPRESENTATION(").iter().find(|given| given[2] == given_shape).unwrap()[1];
     let context = exact.last().unwrap();
     let corners = [[x, y, z], [u, y, z], [u, v, z], [x, v, z], [x, y, w], [u, y, w], [u, v, w], [x, v, w]];
     let points = corners.map(|[a, b, c]| format!("({a:?},{b:?},{c:?})")).join(",");
     let triangles = "(1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)";
-    let name = if named { "#9005=NAME_ATTRIBUTE('alternative shape representation',#9004);\n" } else { "" };
+    let id = |n: usize| 9000 + 100 * part + n;
+    let name = if named { format!("#{}=NAME_ATTRIBUTE('alternative shape representation',#{});\n", id(5), id(4)) } else { String::new() };
     let mesh = format!(
-        "#9000=COORDINATES_LIST('',8,({points}));\n#9001=TRIANGULATED_FACE('',#9000,8,(),$,(),({triangles}));\n#9002=TESSELLATED_SOLID('',(#9001),$);\n\
-         #9003=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#9002),#{context});\n#9004=SHAPE_DEFINITION_REPRESENTATION(#{shape},#9003);\n{name}"
+        "#{0}=COORDINATES_LIST('',8,({points}));\n#{1}=TRIANGULATED_FACE('',#{0},8,(),$,(),({triangles}));\n#{2}=TESSELLATED_SOLID('',(#{1}),$);\n\
+         #{3}=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#{2}),#{context});\n#{4}=SHAPE_DEFINITION_REPRESENTATION(#{shape},#{3});\n{name}",
+        id(0),
+        id(1),
+        id(2),
+        id(3),
+        id(4)
     );
     let end = text.rfind("ENDSEC;").unwrap();
     format!("{}{mesh}{}", &text[..end], &text[end..])
@@ -1156,4 +1168,69 @@ fn a_design_keeps_the_shape_it_holds_of_a_part() {
         assert_eq!((once_names, once_mesh, twice_names, twice_mesh), (names.clone(), mesh[1], names, mesh[2]));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #36644: where a mesh stands in for an exact shape that cannot be read, it takes the number and the
+/// name of the stored body it is the shape of, and of no other. Two parts can share an exact solid
+/// and have meshes of their own. Of several bodies of one part nothing says which mesh shows which,
+/// so none takes a name: the names stay with the bodies they are of, for when these are read again.
+#[test]
+fn a_mesh_takes_the_name_of_the_body_it_stands_in_for_only() {
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let body = |name: &str| ExportBody { name: name.into(), body: &cube, color: None };
+    let product =
+        |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+    let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+    let solids =
+        |text: &str| -> Vec<String> { text.lines().filter_map(|l| l.split_once("=MANIFOLD_SOLID_BREP(")).map(|(id, _)| id.to_string()).collect() };
+    let export = |products: &[ExportProduct]| step_export_products(products, 0, &StepHeader::default()).unwrap();
+    let ends = ([0.0; 3], [10.0; 3]);
+    // Two parts, the second one's exact shape made of the first one's solid.
+    let pair = export(&[
+        product("Pair", Vec::new(), vec![(1, at(0.0), "Block-1".into()), (2, at(50.0), "Cover-1".into())]),
+        product("Block", vec![body("Block")], Vec::new()),
+        product("Cover", vec![body("Cover")], Vec::new()),
+    ]);
+    let [block, cover] = solids(&pair).try_into().unwrap();
+    let own = pair.lines().find(|l| l.contains("=ADVANCED_BREP_SHAPE_REPRESENTATION(") && l.contains(&format!("{cover},"))).unwrap();
+    let pair = pair.replace(own, &own.replace(&format!("{cover},"), &format!("{block},")));
+    let pair = with_part_mesh(&with_part_mesh(&pair, 0, ends.0, ends.1, true), 1, ends.0, ends.1, true);
+    // One part of two solids, and its mesh of two, the other way round.
+    let halves = export(&[product("Halves", vec![body("Left"), body("Right")], Vec::new())]);
+    let halves = with_part_mesh(&halves, 0, ends.0, ends.1, true);
+    let halves = halves.replace("'LOD_1',(#9002)", "'LOD_1',(#9010,#9002)");
+    let halves = halves.replace("#9002=", "#9010=TESSELLATED_SOLID('',(#9001),$);\n#9002=");
+    for (text, meshes, realigned) in [(pair, vec![9002, 9102], vec!["First", "Second"]), (halves, vec![9010, 9002], vec!["", "", "First", "Second"])]
+    {
+        let mut unread = text.clone();
+        for solid in solids(&text) {
+            let line = text.lines().find(|l| l.starts_with(&format!("{solid}="))).unwrap();
+            unread = unread.replace(line, &format!("{solid}=MANIFOLD_SOLID_BREP('',#9999);"));
+        }
+        let end = unread.rfind("ENDSEC;").unwrap();
+        unread.insert_str(end, "#9999=CLOSED_SHELL('',());\n");
+        let path = std::env::temp_dir().join(format!("solidcraft-step-stand-in-{}.step", std::process::id()));
+        std::fs::write(&path, &text).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        std::fs::remove_file(&path).unwrap();
+        let mut read = |text: &str, names: Option<[&str; 2]>| -> (Vec<String>, Vec<u64>) {
+            let feature = s.doc.features[0].id;
+            let f = s.doc_mut().feature_mut(feature).unwrap();
+            if let Some(names) = names {
+                f.body_names = names.map(String::from).to_vec();
+            }
+            let solidcraft_doc::FeatureKind::Import { step, .. } = &mut f.kind else { panic!("an import") };
+            *step = text.into();
+            let imp = crate::cmd::realign_imports(s.doc_mut()).remove(0);
+            (s.doc.features[0].body_names.clone(), imp.bodies.iter().map(|b| b.source_item).collect())
+        };
+        let exact = read(&text, Some(["First", "Second"]));
+        assert_eq!((exact.0.as_slice(), exact.1.len()), (&["First", "Second"].map(String::from)[..], 2));
+        let stood_in = (realigned.into_iter().map(String::from).collect(), meshes);
+        for _ in 0..2 {
+            assert_eq!(read(&unread, None), stood_in);
+        }
+        assert_eq!(read(&text, None), exact, "the exact bodies alone, with their names");
+    }
 }

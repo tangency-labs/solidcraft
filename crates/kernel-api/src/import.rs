@@ -32,6 +32,8 @@ pub struct StepNode {
     pub bodies: Vec<usize>,
     /// The STEP item (solid entity id) each of `bodies` was read from: which solid of the file
     /// a body is, whatever number a reader gives it. Empty in designs saved before it was kept.
+    /// A design's tree has `u64::MAX` for a body of another shape that stands in for one of several
+    /// of its part, with nothing to say for which.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<u64>,
     /// This product's solids that were not imported (the reader could not read them), each at

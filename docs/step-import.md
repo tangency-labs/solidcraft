@@ -47,6 +47,7 @@ A STEP file can give one part several shapes: the exact solid and one or more me
 - `body_index` still counts the bodies of every shape, so a number a design or a script holds means the same body as before.
 - A closed mesh and an exact solid of one part that the file neither names as alternatives nor links to each other both come in, because a part may be made of both. A warning names the part and says that both count towards its mass; delete one if they show the same shape.
 - A design keeps the shapes it holds when it is opened. One saved before this keeps a body for each shape; insert the file again to get one. One that holds a mesh because the exact shape could not be read keeps the mesh, even if a later version can read the exact shape.
+- Where another shape stands in for the one a design holds, its body has the name of the one it stands in for. Of several bodies of a part nothing says which is which, so their names are kept for them and come back with them.
 - A linked file that changed is the exception: Update Links reads it as a new import does, so a part with alternative shapes then has one body.
 
 The Browser reuses body, sketch and construction-plane membership, child lists and resolved placements while the
