@@ -2751,19 +2751,7 @@ fn straight_narrow_side(
     reach: f64,
     tolerance: f64,
 ) -> Result<Option<NarrowSide>> {
-    let mut narrow = None;
-    for (i, (&face, &into)) in w.faces.iter().zip(&w.into).enumerate() {
-        let Some((ow, width)) = far_side(k, b, w, face, into, tolerance)? else {
-            continue;
-        };
-        if width < reach - tolerance {
-            if narrow.is_some() {
-                return Ok(None);
-            }
-            narrow = Some((i, ow, width));
-        }
-    }
-    let Some((n, far, width)) = narrow else {
+    let NarrowSides::One(n, far, width) = narrow_sides(k, b, w, reach, tolerance)? else {
         return Ok(None);
     };
     if !far.concave {
@@ -3035,6 +3023,61 @@ pub(crate) fn round_past_side(
     ))
 }
 
+/// The faces beside a blend's edge that are narrower than the blend: those whose far side
+/// ([`far_side`]) is nearer the edge than its band reaches. A face exactly that wide holds it.
+enum NarrowSides {
+    /// Neither face: the blend fits.
+    Fits,
+    /// One: face `n` of the wedge, its far side and its width.
+    One(usize, Box<StraightWedge>, f64),
+    /// Both.
+    Both,
+}
+
+/// The [`NarrowSides`] of `w` blended `reach` in along its faces.
+fn narrow_sides(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<NarrowSides> {
+    let mut narrow = NarrowSides::Fits;
+    for (i, (&face, &into)) in w.faces.iter().zip(&w.into).enumerate() {
+        let Some((ow, width)) = far_side(k, b, w, face, into, tolerance)? else {
+            continue;
+        };
+        if width < reach - tolerance {
+            narrow = match narrow {
+                NarrowSides::Fits => NarrowSides::One(i, Box::new(ow), width),
+                _ => NarrowSides::Both,
+            };
+        }
+    }
+    Ok(narrow)
+}
+
+/// Whether the equal chamfer `d` of `e`, a straight convex edge between flat faces, is wider
+/// than a face beside it: asked to keep the far edge, it then either ends on that edge
+/// ([`plan_past_narrow_side`]) or cuts past it. `false` for a chamfer that fits its faces, and
+/// for any other edge.
+///
+/// # Errors
+/// The kernel's errors from the wedge, the topology walks and the bounding box.
+pub fn chamfer_wider_than_a_face(k: &Kernel, b: &mut Brep, e: EdgeId, d: f64) -> Result<bool> {
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(false);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+        return Ok(false);
+    };
+    Ok(!w.concave && !matches!(narrow_sides(k, b, &w, d, tolerance)?, NarrowSides::Fits))
+}
+
 /// [`plan_past_narrow_side`] for one edge `w` chamfered `d` keeping the far edge (`plain` its
 /// plain run-out, for the frame and the prism's extent): the chamfer runs from `d` in along the
 /// edge's wider face to the narrow face's far edge, the triangle of the edge, that contact and
@@ -3160,8 +3203,16 @@ fn reversed(section: RunOutSection) -> RunOutSection {
 /// prism trims the further face along the plane, the chamfer the faces' planes and its distance
 /// define, which the executives refuse where the rail leaves its face and the blend ends on more
 /// than one face. A plan is made only where each edge's band lies on its own two faces along
-/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and no two edges' sections
-/// come near each other (as [`plan`]).
+/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and two edges' sections
+/// come near each other (as [`plan`]) only where the edges meet at a vertex and `meeting` allows
+/// it.
+///
+/// Chamfers that meet at a vertex are cut together ([`RunOut::cut_together`]): each one's piece is
+/// found in the part as it was, and the part is left with what is within every chamfer's plane.
+/// That is what the executives make of them at a smaller distance, the planes meeting in the
+/// corner's mitres. They refuse it where a rail between two of the chamfers has no length: three
+/// edges at a corner of a plate chamfered by the plate's thickness, whose side faces the chamfers
+/// of its top edges take whole.
 ///
 /// The prism runs the part's whole length, so the part must be convex along all of it, not only at
 /// the edge's ends: no concave edge and no curved face touches it ([`convex_within`]). Then the
@@ -3181,6 +3232,7 @@ pub fn plan_chamfer_cut(
     b: &mut Brep,
     edges: &[EdgeId],
     each: &[f64],
+    meeting: bool,
 ) -> Result<Option<Vec<RunOut>>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
@@ -3219,8 +3271,24 @@ pub fn plan_chamfer_cut(
         wedges.push(w);
         plans.push(p);
     }
-    if !clear_of_each_other(&wedges, &plans, each, tolerance) {
-        return Ok(None);
+    let mut together = Vec::new();
+    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
+        for (j, ((c, pc), &dc)) in wedges.iter().zip(&plans).zip(each).enumerate().skip(i + 1) {
+            let apart = line_distance(a.start, a.along, c.start, c.along);
+            if apart <= pa.reach + pc.reach + tolerance
+                && !one_prism([a, c], [da, dc], apart, tolerance)
+            {
+                if !meeting || !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+                    return Ok(None);
+                }
+                together.extend([i, j]);
+            }
+        }
+    }
+    for i in together {
+        if let Some(p) = plans.get_mut(i) {
+            p.cut_together = true;
+        }
     }
     Ok(Some(plans))
 }

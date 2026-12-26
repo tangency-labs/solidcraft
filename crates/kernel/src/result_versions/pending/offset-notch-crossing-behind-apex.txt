@@ -1,1 +1,0 @@
-offset: the put-back of chamfers and rounds that meet in a notch reaches their crossing behind its apex on walls that are not planes, where the reblend failed; as rounds there now meet in one crease and not in a small ball face, some faces beside them move where that was refused (#28112)

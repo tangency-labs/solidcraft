@@ -1,1 +1,0 @@
-blend: a round whose trim would take every face of a surface body is refused, not built without them (#37602)

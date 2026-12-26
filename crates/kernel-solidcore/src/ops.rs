@@ -39,6 +39,17 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     })
 }
 
+/// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
+/// (`None`). Each cut is made by `cut`, which is [`boolean`] or a call that ends in it, and the
+/// answers are those of calling it for one tool at a time; the checks between the cuts of a part
+/// with a ball face run beside each other.
+///
+/// # Errors
+/// The first cut that fails.
+pub fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
+    crate::smlib_boolean::cut_in_turn(body, tools, cut)
+}
+
 /// A boolean's result with each edge cut where its crease turns over
 /// ([`crate::blend::split_crease_flips`]: two tubes mitred, tangent at two points of the mitre),
 /// its history over `[a, b]`; the result as it is where no edge turns over or the cut fails
@@ -525,6 +536,16 @@ fn joined(bodies: &[Body]) -> Result<(Body, History)> {
 /// planes, a circle becomes an ellipse); any other matrix or body goes through SMLib's transform.
 /// Either way the result's faces and edges are the body's, in its history.
 pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
+    let moved = transformed_by(body, m)?;
+    // A sweep that may fold back through itself says so wherever it is used (#38767).
+    Ok(match crate::validation::Unchecked::moved(body) {
+        Some(swept) => Body { unchecked: Some(std::sync::Arc::new(swept)), ..moved },
+        None => moved,
+    })
+}
+
+/// [`transform_matrix`], what `body`'s own steps left for its check not carried over.
+fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "transform_matrix");
     if m.iter().flatten().any(|x| !x.is_finite()) {
         return Err(KernelError::Invalid("non-finite transform".into()));
