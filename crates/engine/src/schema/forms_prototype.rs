@@ -891,6 +891,10 @@ pub struct Reply {
     /// normal} in mm in the editor's frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry_plane: Option<serde_json::Value>,
+    /// true when this Weld or Unweld, or its preview, turned symmetry off because the result can't
+    /// keep it; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry_off: Option<bool>,
     /// Frozen points: logical point IDs that edits leave where they are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Vec<usize>>,
