@@ -228,10 +228,11 @@ impl Form {
         mut evaluate: impl FnMut(&crate::doc::forms::Definition) -> Result<DimensionShape>,
     ) -> Result<()> {
         if let Some(pipe) = &self.pipe {
-            let settings = if pipe.generator.is_some() {
-                "use Extrude settings to regenerate from its source profile"
-            } else {
-                "use Pipe settings to regenerate its source path"
+            let settings = match pipe.generator {
+                Some(crate::doc::forms::Generator::Extrude(_)) => "use Extrude settings to regenerate from its source profile",
+                Some(crate::doc::forms::Generator::Revolve(_)) => "use Revolve settings to regenerate from its source profile",
+                Some(crate::doc::forms::Generator::Loft(_)) => "use Loft settings to regenerate from its source sections",
+                None => "use Pipe settings to regenerate its source path",
             };
             return Err(error(settings));
         }

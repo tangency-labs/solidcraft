@@ -137,7 +137,7 @@ crates/doc/src/eval.rs:path_station normalized=1
 crates/doc/src/eval.rs:pick_lies_on_a_round_axis dot=1,normalized=1
 crates/doc/src/eval.rs:replay_planned normalized=2
 crates/doc/src/eval.rs:resolve_edges cross=1
-crates/doc/src/eval.rs:revolve_axis dot=3
+crates/doc/src/eval.rs:revolve_axis dot=2
 crates/doc/src/eval.rs:revolve_extent_for_handle cross=2,dot=10,normalized=2
 crates/doc/src/eval.rs:rotate_vec components=1,cross=1,dot=1
 crates/doc/src/eval.rs:rotation components=21,normalized=1

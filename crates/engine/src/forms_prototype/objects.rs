@@ -49,8 +49,9 @@ impl Form {
         if self.repair.is_some() || definition.pipe.is_none() || !self.parts.is_empty() || !self.consumed.is_empty() {
             return Err(error("finish staged Forms before adopting a pipe source"));
         }
-        // A pipe on another path replaces the Form; regenerating one keeps its frozen points or is refused.
-        let check = self.pipe.as_ref().zip(definition.pipe.as_ref()).is_some_and(|(a, b)| a.source.same(&b.source));
+        // A pipe on another path replaces the Form; regenerating one keeps its frozen points or is
+        // refused. A loft keeps its path only with every section.
+        let check = self.pipe.as_ref().zip(definition.pipe.as_ref()).is_some_and(|(a, b)| a.same_sources(b));
         // Freeze stops a pipe from following its path, also one regenerated in place.
         if check
             && !self.frozen.is_empty()

@@ -27,7 +27,7 @@ pub use association::{MatchRequest, Matching, NamedEdge, SupportRef, match_openi
 pub(crate) use capping::cap;
 pub use collapse::{PreparedBoundaryCollapse, author_boundary_collapse, prepare_boundary_collapse};
 pub use edge_curve::{EdgeCurve, edge_curves};
-pub use pipe::{Generator, Pipe, PipeSource};
+pub use pipe::{Generator, Loft, Pipe, PipeSource, Revolve, SourceModel};
 pub use placement::Placement;
 pub(crate) use planar_wall::build as build_planar_wall;
 pub use planar_wall::can_build_planar_wall;
@@ -523,9 +523,19 @@ fn filter_evaluator_patches(
     Ok(())
 }
 impl crate::walk::Walk for Definition {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::ExprItem<'a>)) {
+        if let Some(pipe) = &self.pipe {
+            crate::walk::Walk::walk_exprs(pipe.as_ref(), f);
+        }
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::ExprItemMut<'a>)) {
+        if let Some(pipe) = &mut self.pipe {
+            crate::walk::Walk::walk_exprs_mut(pipe.as_mut(), f);
+        }
+    }
     fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::RefItem<'a>)) {
         if let Some(pipe) = &self.pipe {
-            crate::walk::Walk::walk_refs(&pipe.source, f);
+            crate::walk::Walk::walk_refs(pipe.as_ref(), f);
         }
         if let Some(profile) = &self.profile {
             crate::walk::Walk::walk_refs(profile.as_ref(), f);
@@ -536,7 +546,7 @@ impl crate::walk::Walk for Definition {
     }
     fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::RefItemMut<'a>)) {
         if let Some(pipe) = &mut self.pipe {
-            crate::walk::Walk::walk_refs_mut(&mut pipe.source, f);
+            crate::walk::Walk::walk_refs_mut(pipe.as_mut(), f);
         }
         if let Some(profile) = &mut self.profile {
             crate::walk::Walk::walk_refs_mut(profile.as_mut(), f);
@@ -547,7 +557,7 @@ impl crate::walk::Walk for Definition {
     }
     fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(crate::walk::GeoItem<'a>)) {
         if let Some(pipe) = &self.pipe {
-            crate::walk::Walk::walk_geometry(&pipe.source, f);
+            crate::walk::Walk::walk_geometry(pipe.as_ref(), f);
         }
         if let Some(profile) = &self.profile {
             crate::walk::Walk::walk_geometry(profile.as_ref(), f);
@@ -562,7 +572,7 @@ impl crate::walk::Walk for Definition {
     }
     fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::GeoItemMut<'a>)) {
         if let Some(pipe) = &mut self.pipe {
-            crate::walk::Walk::walk_geometry_mut(&mut pipe.source, f);
+            crate::walk::Walk::walk_geometry_mut(pipe.as_mut(), f);
         }
         if let Some(profile) = &mut self.profile {
             crate::walk::Walk::walk_geometry_mut(profile.as_mut(), f);
@@ -868,10 +878,11 @@ mod tests {
             follow_path: true,
             generator: None,
         };
-        let original = pipe.rebuild(&state).unwrap();
+        let doc = crate::Document::default();
+        let original = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         let keys: Vec<_> = original.segments.iter().map(|s| s.key.clone()).collect();
         state.bodies[0] = crate::ModelBody::new("Support".into(), crate::kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 20.0)).unwrap(), 1);
-        let updated = pipe.rebuild(&state).unwrap();
+        let updated = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         assert_eq!(updated.segments.iter().map(|s| s.key.clone()).collect::<Vec<_>>(), keys);
         assert!(updated.cage.points.iter().any(|p| p.x > 29.9));
         assert!(!original.cage.points.iter().any(|p| p.x > 21.0));
@@ -879,8 +890,9 @@ mod tests {
         assert_eq!(restored, pipe);
         let mut frozen = pipe.clone();
         frozen.follow_path = false;
-        assert_eq!(frozen.recompute(&original.cage, &crate::ModelState::default()).unwrap(), original.cage);
-        assert!(pipe.rebuild(&crate::ModelState::default()).is_err());
+        let empty = crate::ModelState::default();
+        assert_eq!(frozen.recompute(&original.cage, &SourceModel::new(&doc, 0, &empty, &empty)).unwrap(), original.cage);
+        assert!(pipe.rebuild(&SourceModel::new(&doc, 0, &empty, &empty)).is_err());
         let mut sketch = solidcraft_sketch::Sketch::new();
         for (id, end) in [("a", Vec2::new(20.0, 0.0)), ("b", Vec2::new(-20.0, 0.0)), ("c", Vec2::new(0.0, 20.0))] {
             sketch.add_line(Vec2::ZERO, end, None, None, Some(id)).unwrap();
@@ -903,12 +915,12 @@ mod tests {
             generator: None,
         };
         state.sketches.push(std::sync::Arc::new(solved));
-        let first = pipe.rebuild(&state).unwrap();
+        let first = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         assert_eq!(first.segments.len(), 3);
         let solved = std::sync::Arc::make_mut(&mut state.sketches[0]);
         let solidcraft_sketch::CurveKind::Line { b, .. } = solved.sketch.curves[0].kind else { panic!("line") };
         solved.sketch.points[b].pos.x = 35.0;
-        let second = pipe.recompute(&first.cage, &state).unwrap();
+        let second = pipe.recompute(&first.cage, &SourceModel::new(&doc, 0, &state, &state)).unwrap();
         assert!(second.points.iter().any(|p| p.x > 34.9));
     }
     #[test]
@@ -938,7 +950,8 @@ mod tests {
         };
         let mut state = crate::ModelState::default();
         state.sketches.push(std::sync::Arc::new(solved));
-        let built = pipe.rebuild(&state).unwrap();
+        let doc = crate::Document::default();
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         // Three rings of 16 and two caps of 4 by 4 quads with 3 by 3 controls inside; a
         // generator has no pipe segments.
         assert_eq!((built.cage.points.len(), built.cage.faces.len()), (3 * 16 + 2 * 9, 2 * 16 + 2 * 16));
@@ -955,12 +968,12 @@ mod tests {
         let solved = std::sync::Arc::make_mut(&mut state.sketches[0]);
         let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
         *r = 20.0;
-        let wider = pipe.recompute(&built.cage, &state).unwrap();
+        let wider = pipe.recompute(&built.cage, &SourceModel::new(&doc, 0, &state, &state)).unwrap();
         let [low, high] = reach(&wider, |p| p.x);
         assert!((low + 15.52).abs() < 0.01 && (high - 25.52).abs() < 0.01, "{low} {high}");
         let mut frozen = pipe.clone();
         frozen.follow_path = false;
-        assert_eq!(frozen.recompute(&built.cage, &state).unwrap(), built.cage);
+        assert_eq!(frozen.recompute(&built.cage, &SourceModel::new(&doc, 0, &state, &state)).unwrap(), built.cage);
         // A triangle drawn clockwise about the sketch plane's normal still goes along that normal.
         let mut sketch = solidcraft_sketch::Sketch::new();
         for (id, [from, to]) in [("a", [[0.0, 0.0], [0.0, 40.0]]), ("b", [[0.0, 40.0], [30.0, 0.0]]), ("c", [[30.0, 0.0], [0.0, 0.0]])] {
@@ -983,7 +996,7 @@ mod tests {
             ..pipe.clone()
         };
         state.sketches.push(std::sync::Arc::new(solved));
-        assert_eq!(reach(&triangle.rebuild(&state).unwrap().cage, |p| p.z), [0.0, 5.0]);
+        assert_eq!(reach(&triangle.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap().cage, |p| p.z), [0.0, 5.0]);
         // The generator is saved beside the source, without the pipe settings it does not read.
         let saved = serde_json::to_value(&pipe).unwrap();
         let expected = json!({
@@ -1015,8 +1028,413 @@ mod tests {
         // Settings out of range are refused before anything is built, and an unknown generator is not read.
         let wrong = Pipe { generator: Some(Generator::Extrude(ExtrudeSettings { segments: 2, ..settings })), ..pipe.clone() };
         assert!(wrong.validate().unwrap_err().to_string().contains("3 to 256 segments"));
-        let unknown = json!({"source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]}, "follow_path": true, "generator": {"revolve": {}}});
+        let unknown = json!({"source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]}, "follow_path": true, "generator": {"sweep": {}}});
         assert!(serde_json::from_value::<Pipe>(unknown).is_err());
+    }
+    #[test]
+    fn a_revolve_generator_follows_its_profile_and_the_sketch_of_its_axis() {
+        use crate::walk::{Geo, Ref, Walk};
+        use crate::{AxisRef, Dir};
+        use serde_json::json;
+        use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_revolution::RevolveSettings};
+        use solidcraft_kernel::api::{Plane, Vec2, Vec3};
+        let solved = |feature: u64, name: &str, lines: &[(&str, [[f64; 2]; 2])]| {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            for (id, [from, to]) in lines {
+                sketch.add_line(Vec2::new(from[0], from[1]), Vec2::new(to[0], to[1]), None, None, Some(id)).unwrap();
+            }
+            let report = solidcraft_sketch::solve(&mut sketch);
+            crate::SolvedSketch {
+                feature,
+                name: name.into(),
+                plane: Plane::XY,
+                sketch,
+                report,
+                profiles: Vec::new(),
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            }
+        };
+        // A rectangle from 10 to 20 mm beside the Y axis and 20 mm along it, and in a second
+        // sketch a line along the Y axis.
+        let corners = [[10.0, 0.0], [20.0, 0.0], [20.0, 20.0], [10.0, 20.0]];
+        let sides =
+            [("a", [corners[0], corners[1]]), ("b", [corners[1], corners[2]]), ("c", [corners[2], corners[3]]), ("d", [corners[3], corners[0]])];
+        let profile = solved(7, "Profile", &sides);
+        let axis = solved(8, "Axis", &[("axis", [[0.0, 0.0], [0.0, 30.0]])]);
+        let settings = RevolveSettings { segments: 12, ..Default::default() };
+        let source = PipeSource::from_sketch(&profile, &[]).unwrap();
+        let turned = |axis: AxisRef, settings: &RevolveSettings| Pipe {
+            source: source.clone(),
+            settings: PipeSettings::default(),
+            follow_path: true,
+            generator: Some(Generator::Revolve(Revolve { axis, settings: settings.clone() })),
+        };
+        let about = |axis: AxisRef| turned(axis, &settings);
+        // The axis is a solid Revolve's: here the line of the second sketch.
+        let pipe = about(AxisRef::SketchLine { curve: "axis".into(), sketch: Some(8) });
+        let doc = crate::Document::default();
+        let mut state = crate::ModelState::default();
+        state.sketches.push(std::sync::Arc::new(profile));
+        state.sketches.push(std::sync::Arc::new(axis));
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
+        // Sixteen rings of twelve controls and as many quads; a generator has no pipe segments.
+        assert_eq!((built.cage.points.len(), built.cage.faces.len()), (16 * 12, 16 * 12));
+        assert!(built.segments.is_empty());
+        let reach = |cage: &Cage, of: fn(&Vec3) -> f64| {
+            cage.points.iter().map(of).fold([f64::MAX, f64::MIN], |[low, high], value| [low.min(value), high.max(value)])
+        };
+        // The rings' controls lie outside the circles they round off to, 3 / (2 + cos 22.5 degrees)
+        // = 1.026034 of their radius: the widest 20.52 mm from the Y axis. Along the axis the
+        // rectangle's sharp corners keep their place.
+        let [low, high] = reach(&built.cage, |p| p.x);
+        assert!((low + 20.5207).abs() < 1e-3 && (high - 20.5207).abs() < 1e-3, "{low} {high}");
+        let [low, high] = reach(&built.cage, |p| p.y);
+        assert!(low.abs() < 1e-9 && (high - 20.0).abs() < 1e-9, "{low} {high}");
+        // The cage follows the sketch of its axis: about a line 5 mm beside the Y axis the widest
+        // circle is 15 mm, so the controls reach from 5 - 15.39 to 5 + 15.39 mm.
+        let moved = std::sync::Arc::make_mut(&mut state.sketches[1]);
+        let solidcraft_sketch::CurveKind::Line { a, b } = moved.sketch.curves[0].kind else { panic!("line") };
+        moved.sketch.points[a].pos.x = 5.0;
+        moved.sketch.points[b].pos.x = 5.0;
+        let model = SourceModel::new(&doc, 0, &state, &state);
+        let beside = pipe.recompute(&built.cage, &model).unwrap();
+        let [low, high] = reach(&beside, |p| p.x);
+        assert!((low + 10.3905).abs() < 1e-3 && (high - 20.3905).abs() < 1e-3, "{low} {high}");
+        let mut frozen = pipe.clone();
+        frozen.follow_path = false;
+        assert_eq!(frozen.recompute(&built.cage, &model).unwrap(), built.cage);
+        // Without the sketch of its axis there is no turn, and the refusal names that sketch.
+        let mut alone = state.clone();
+        alone.sketches.truncate(1);
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone, &alone)).err().unwrap().to_string();
+        assert!(error.contains("unknown sketch 8 (it must come earlier in the timeline)"), "{error}");
+        // The Form names the sketch of its profile. Its axis names what a solid Revolve's names:
+        // a construction axis by its feature, and no sketch for a line of one.
+        let definition = Definition {
+            imported: None,
+            pipe: Some(Box::new(pipe.clone())),
+            profile: None,
+            matching: None,
+            placement: Default::default(),
+            cage: built.cage.clone(),
+            parameters: Parameters::default(),
+            symmetry: None,
+            hierarchy: None,
+            frozen: Default::default(),
+            result: None,
+        };
+        let names = |definition: &Definition| {
+            let mut named = Vec::new();
+            definition.walk_refs(&mut |item| match item {
+                Ref::Sketch(sketch) => named.push(("sketch", sketch.0)),
+                Ref::Feature(feature) => named.push(("feature", feature.0)),
+                _ => {}
+            });
+            named
+        };
+        assert_eq!(names(&definition), [("sketch", 7)]);
+        let built_on = about(AxisRef::Construction { feature: 9.into() });
+        assert_eq!(names(&Definition { pipe: Some(Box::new(built_on)), ..definition.clone() }), [("sketch", 7), ("feature", 9)]);
+        // The generator is saved beside the source, without the pipe settings it does not read,
+        // and its axis as a solid Revolve saves its own.
+        let saved = serde_json::to_value(&pipe).unwrap();
+        let expected = json!({
+            "source": {"kind": "sketch", "sketch": 7, "curves": ["a", "b", "c", "d"]},
+            "follow_path": true,
+            "generator": {"revolve": {
+                "axis": {"type": "sketch_line", "curve": "axis", "sketch": 8},
+                "settings": {"angle": 360.0, "symmetric": false, "segments": 12, "around": 16, "corner_angle": 30.0, "caps": true}
+            }}
+        });
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), pipe);
+        let near = |a: &Cage, b: &Cage| a.points.len() == b.points.len() && a.points.iter().zip(&b.points).all(|(a, b)| a.dist(*b) < 1e-9);
+        // A stated axis is saved as a line. About the line through (5, 0, 0) along Y the turn is
+        // the one about the moved sketch line.
+        let line = AxisRef::Line { origin: crate::point_expr(Vec3::new(5.0, 0.0, 0.0)), dir: Dir(Vec3::new(0.0, 2.0, 0.0)) };
+        let stated = about(line.clone());
+        assert!(near(&stated.rebuild(&model).unwrap().cage, &beside));
+        let saved = serde_json::to_value(&stated).unwrap();
+        assert_eq!(saved["generator"]["revolve"]["axis"], json!({"type": "line", "origin": [5.0, 0.0, 0.0], "dir": [0.0, 2.0, 0.0]}));
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), stated);
+        // Its origin follows a parameter, read with the values of the evaluation. The design
+        // itself has no such parameter.
+        let follows = about(AxisRef::Line { origin: ["w".into(), "0".into(), "0".into()], dir: Dir(Vec3::Y) });
+        let mut names_w = Vec::new();
+        follows.walk_exprs(&mut |(_, expression, ..)| names_w.push(expression.to_string()));
+        assert_eq!(names_w, ["w", "0", "0"]);
+        let values = std::collections::BTreeMap::from([("w".to_string(), crate::expr::Value::length(5.0))]);
+        assert!(near(&follows.rebuild(&SourceModel { values: Some(&values), ..model }).unwrap().cage, &beside));
+        let error = follows.rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("unknown parameter `w`"), "{error}");
+        // The origin and the direction are the record's geometry beside the picks of edges, in
+        // the frame of the Form's component. A placement that turns X to Y and moves 10 mm along
+        // Z carries both, and the pick of an edge the profile turns about.
+        let mut walked = Vec::new();
+        stated.walk_geometry(&mut |item| match item {
+            Geo::Placement(point) => walked.push(format!("origin {point:?}")),
+            Geo::Dir(direction) => walked.push(format!("direction {direction:?}")),
+            _ => {}
+        });
+        assert_eq!(walked.len(), 2, "{walked:?}");
+        let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 10.0, 1.0]];
+        let mut moved = line.clone();
+        moved.transform_geometry(&quarter);
+        assert_eq!(moved, AxisRef::Line { origin: crate::point_expr(Vec3::new(0.0, 5.0, 10.0)), dir: Dir(Vec3::new(-2.0, 0.0, 0.0)) });
+        // The picks of an edit session are the world's: an edge's goes there and back, and an
+        // axis that is no pick stays in the Form's component.
+        let edge = |at: Vec3| AxisRef::Model { geo: crate::construct::GeoRef::Edge { at, name: None } };
+        let mut picked = about(edge(Vec3::new(5.0, 0.0, 0.0)));
+        picked.transform_picks(&quarter);
+        assert_eq!(picked.axis(), Some(&edge(Vec3::new(0.0, 5.0, 10.0))));
+        let mut placed = stated.clone();
+        placed.transform_picks(&quarter);
+        assert_eq!(placed, stated);
+        // The sketch's own Y axis and the component's are the same line here, and each turns as
+        // the sketch line along it does. The component's Z axis is not in the sketch plane, and
+        // neither is a line 5 mm above it.
+        let whole = about(AxisRef::SketchLine { curve: "axis".into(), sketch: Some(8) });
+        let straight = std::sync::Arc::make_mut(&mut state.sketches[1]);
+        let solidcraft_sketch::CurveKind::Line { a, b } = straight.sketch.curves[0].kind else { panic!("line") };
+        straight.sketch.points[a].pos.x = 0.0;
+        straight.sketch.points[b].pos.x = 0.0;
+        let model = SourceModel::new(&doc, 0, &state, &state);
+        let about_line = whole.rebuild(&model).unwrap().cage;
+        assert_eq!(about_line, built.cage);
+        for axis in [AxisRef::SketchAxis { axis: "y".into() }, AxisRef::World { axis: "Y".into() }] {
+            assert!(near(&about(axis.clone()).rebuild(&model).unwrap().cage, &about_line), "{axis:?}");
+        }
+        let error = about(AxisRef::World { axis: "Z".into() }).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("the Z axis does not lie in the sketch plane"), "{error}");
+        let above = AxisRef::Line { origin: crate::point_expr(Vec3::new(0.0, 0.0, 5.0)), dir: Dir(Vec3::Y) };
+        let error = about(above).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("the revolve axis does not lie in the sketch plane"), "{error}");
+        // A positive angle turns the profile to the side the sketch plane's normal points to,
+        // as a solid Revolve does, whichever way the axis points: a quarter turn of the rectangle
+        // beside the Y axis of the XY plane goes from z = 0 up to the plane through the axis where
+        // its far side stands at z = 20, and a negative one down to z = -20.
+        let quarter_turn = |angle: f64, y: f64| {
+            let axis = AxisRef::Line { origin: crate::point_expr(Vec3::ZERO), dir: Dir(Vec3::new(0.0, y, 0.0)) };
+            let cage = turned(axis, &RevolveSettings { angle, ..settings.clone() }).rebuild(&model).unwrap().cage;
+            reach(&cage, |p| p.z)
+        };
+        for y in [1.0, -1.0] {
+            let [low, high] = quarter_turn(90.0, y);
+            assert!(low.abs() < 1e-9 && (high - 20.0).abs() < 0.7, "{y}: {low} {high}");
+            let [low, high] = quarter_turn(-90.0, y);
+            assert!(high.abs() < 1e-9 && (low + 20.0).abs() < 0.7, "{y}: {low} {high}");
+        }
+        // A side of the rectangle may be its axis and is then no part of the profile: the other
+        // three sides turn into a cylinder. Of their 13 stations two at each end make a pole's
+        // grid of nine controls, which leaves nine rings of sixteen.
+        let own = about(AxisRef::SketchLine { curve: "c".into(), sketch: None });
+        let cylinder = own.rebuild(&model).unwrap().cage;
+        assert_eq!((cylinder.points.len(), cylinder.faces.len()), (9 * 16 + 2 * 9, 8 * 16 + 2 * 16));
+        // A line through the rectangle is no axis for it, and a curve that is no line none at all.
+        let through = about(AxisRef::Line { origin: crate::point_expr(Vec3::new(15.0, 0.0, 0.0)), dir: Dir(Vec3::Y) });
+        let error = through.rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("one half-plane beside the axis"), "{error}");
+        let error = about(AxisRef::SketchLine { curve: "gone".into(), sketch: None }).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("unknown sketch line `gone`"), "{error}");
+        let error = about(AxisRef::Line { origin: crate::point_expr(Vec3::ZERO), dir: Dir(Vec3::ZERO) }).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("revolve axis has no direction"), "{error}");
+        // Settings out of range are refused before anything is built; a revolve without its axis
+        // or its settings, with a key of its own it does not know, and an unknown generator are not read.
+        let wrong = turned(line, &RevolveSettings { around: 2, ..settings.clone() });
+        assert!(wrong.validate().unwrap_err().to_string().contains("1 to 256 around the axis (at least 3 for a full turn)"));
+        let source = json!({"kind": "sketch", "sketch": 7, "curves": ["a"]});
+        let record =
+            |generator: serde_json::Value| serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true, "generator": generator}));
+        let axis = json!({"type": "line", "origin": [0, 0, 0], "dir": [0, 1, 0]});
+        assert!(record(json!({"revolve": {"axis": axis, "settings": {}}})).is_ok());
+        assert!(record(json!({"revolve": {}})).unwrap_err().to_string().contains("missing field `axis`"));
+        assert!(record(json!({"revolve": {"axis": axis}})).unwrap_err().to_string().contains("missing field `settings`"));
+        assert!(
+            record(json!({"revolve": {"axis": axis, "settings": {}, "circular": true}}))
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `circular`")
+        );
+        assert!(
+            record(json!({"revolve": {"axis": axis, "settings": {"circular": true}}})).unwrap_err().to_string().contains("unknown field `circular`")
+        );
+        assert!(record(json!({"revolve": {"axis": {"point": [0, 0, 0]}, "settings": {}}})).is_err());
+        assert!(record(json!({"sweep": {}})).is_err());
+    }
+    #[test]
+    fn a_loft_generator_follows_every_section_and_saves_them_beside_the_source() {
+        use crate::walk::{Geo, Ref, Walk};
+        use serde_json::json;
+        use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_loft::LoftSettings};
+        use solidcraft_kernel::api::{Plane, Vec2, Vec3};
+        // A circle of radius 10 about the Z axis in sketch 7 on XY and in sketch 8 on the plane
+        // 30 mm above it.
+        let circle = |feature: u64, z: f64| {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            sketch.add_circle(Vec2::new(0.0, 0.0), 10.0, None, Some("rim")).unwrap();
+            let report = solidcraft_sketch::solve(&mut sketch);
+            crate::SolvedSketch {
+                feature,
+                name: format!("Section {feature}"),
+                plane: Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY },
+                sketch,
+                report,
+                profiles: Vec::new(),
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            }
+        };
+        let (low, high) = (circle(7, 0.0), circle(8, 30.0));
+        let pipe = Pipe {
+            source: PipeSource::from_sketch(&low, &[]).unwrap(),
+            settings: PipeSettings::default(),
+            follow_path: true,
+            generator: Some(Generator::Loft(Loft {
+                sections: vec![PipeSource::from_sketch(&high, &[]).unwrap()],
+                settings: LoftSettings::default(),
+            })),
+        };
+        let doc = crate::Document::default();
+        let mut state = crate::ModelState::default();
+        state.sketches.push(std::sync::Arc::new(low));
+        state.sketches.push(std::sync::Arc::new(high));
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
+        // Seventeen rings of 16 and two caps of 4 by 4 quads with 3 by 3 controls inside; a
+        // generator has no pipe segments.
+        assert_eq!((built.cage.points.len(), built.cage.faces.len()), (17 * 16 + 2 * 9, 16 * 16 + 2 * 16));
+        assert!(built.segments.is_empty());
+        let reach = |cage: &Cage, of: fn(&Vec3) -> f64| {
+            cage.points.iter().map(of).fold([f64::MAX, f64::MIN], |[low, high], value| [low.min(value), high.max(value)])
+        };
+        let [bottom, top] = reach(&built.cage, |p| p.z);
+        assert!(bottom.abs() < 1e-9 && (top - 30.0).abs() < 1e-9, "{bottom} {top}");
+        // A ring's controls lie outside the circle they round off to, 3 / (2 + cos 22.5 degrees)
+        // = 1.026034 of its radius.
+        let [low_x, high_x] = reach(&built.cage, |p| p.x);
+        assert!((low_x + 10.2603).abs() < 1e-3 && (high_x - 10.2603).abs() < 1e-3, "{low_x} {high_x}");
+        // The cage follows the second sketch: at radius 20 the top ring reaches 20.52 mm out.
+        let solved = std::sync::Arc::make_mut(&mut state.sketches[1]);
+        let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
+        *r = 20.0;
+        let model = SourceModel::new(&doc, 0, &state, &state);
+        let wider = pipe.recompute(&built.cage, &model).unwrap();
+        let [_, high_x] = reach(&wider, |p| p.x);
+        assert!((high_x - 20.5207).abs() < 1e-3, "{high_x}");
+        let mut frozen = pipe.clone();
+        frozen.follow_path = false;
+        assert_eq!(frozen.recompute(&built.cage, &model).unwrap(), built.cage);
+        // Without the second sketch there is no loft, and the refusal names the section.
+        let mut alone = state.clone();
+        alone.sketches.truncate(1);
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone, &alone)).err().unwrap().to_string();
+        assert!(error.contains("section 2: the section's sketch is missing"), "{error}");
+        // The same sources are every section in order, whatever the settings.
+        fn loft_of(pipe: &mut Pipe) -> &mut Loft {
+            let Some(Generator::Loft(loft)) = &mut pipe.generator else { panic!("a loft") };
+            loft
+        }
+        let mut other = pipe.clone();
+        loft_of(&mut other).settings.segments = 8;
+        assert!(pipe.same_sources(&other));
+        loft_of(&mut other).sections[0] = PipeSource::Sketch { sketch: crate::SketchId(9), curves: vec!["rim".into()] };
+        assert!(!pipe.same_sources(&other));
+        loft_of(&mut other).sections.clear();
+        assert!(!pipe.same_sources(&other) && !other.same_sources(&pipe));
+        // The Form names both sketches, and a rename reaches both.
+        let mut definition = Definition {
+            imported: None,
+            pipe: Some(Box::new(pipe.clone())),
+            profile: None,
+            matching: None,
+            placement: Default::default(),
+            cage: built.cage.clone(),
+            parameters: Parameters::default(),
+            symmetry: None,
+            hierarchy: None,
+            frozen: Default::default(),
+            result: None,
+        };
+        let names = |definition: &Definition| {
+            let mut named = Vec::new();
+            definition.walk_refs(&mut |item| {
+                if let Ref::Sketch(sketch) = item {
+                    named.push(sketch.0);
+                }
+            });
+            named
+        };
+        assert_eq!(names(&definition), [7, 8]);
+        definition.walk_refs_mut(&mut |item| {
+            if let Ref::Sketch(sketch) = item {
+                sketch.0 += 100;
+            }
+        });
+        assert_eq!(names(&definition), [107, 108]);
+        // A section of CAD edges has its picks walked and carried as the source's are.
+        let edges = PipeSource::Edges { body: "Body 1".into(), edges: vec![NamedEdge { name: "f3:e1".into(), pick: Vec3::new(1.0, 2.0, 3.0) }] };
+        let mut on_body =
+            Pipe { generator: Some(Generator::Loft(Loft { sections: vec![edges], settings: LoftSettings::default() })), ..pipe.clone() };
+        let mut picks = Vec::new();
+        on_body.walk_geometry(&mut |item| {
+            if let Geo::Pos(pick) = item {
+                picks.push(*pick);
+            }
+        });
+        assert_eq!(picks, [Vec3::new(1.0, 2.0, 3.0)]);
+        let shifted = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.5, 0.0, 0.0, 1.0]];
+        on_body.transform_picks(&shifted);
+        let moved = on_body.sources().find_map(|source| match source {
+            PipeSource::Edges { edges, .. } => edges.first().map(|edge| edge.pick),
+            PipeSource::Sketch { .. } => None,
+        });
+        assert_eq!(moved, Some(Vec3::new(1.5, 2.0, 3.0)));
+        on_body.walk_geometry_mut(&mut |item| {
+            if let Geo::Pos(pick) = item {
+                pick.z = 9.0;
+            }
+        });
+        let Some(Generator::Loft(loft)) = &on_body.generator else { panic!("a loft") };
+        let PipeSource::Edges { edges, .. } = &loft.sections[0] else { panic!("edges") };
+        assert_eq!(edges[0].pick, Vec3::new(1.5, 2.0, 9.0));
+        // The generator is saved beside the source, without the pipe settings it does not read.
+        let saved = serde_json::to_value(&pipe).unwrap();
+        let expected = json!({
+            "source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]},
+            "follow_path": true,
+            "generator": {"loft": {
+                "sections": [{"kind": "sketch", "sketch": 8, "curves": ["rim"]}],
+                "settings": {"segments": 16, "layers": 16, "corner_angle": 30.0, "caps": true}
+            }}
+        });
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), pipe);
+        // A loft joins 2 to 32 sections, with settings in range; a record without its sections,
+        // or with a key it does not know, is not read.
+        let section = PipeSource::Sketch { sketch: crate::SketchId(8), curves: vec!["rim".into()] };
+        let lofted = |sections: usize, settings: LoftSettings| Pipe {
+            generator: Some(Generator::Loft(Loft { sections: vec![section.clone(); sections], settings })),
+            ..pipe.clone()
+        };
+        assert!(lofted(31, LoftSettings::default()).validate().is_ok());
+        for sections in [0, 32] {
+            let error = lofted(sections, LoftSettings::default()).validate().unwrap_err().to_string();
+            assert!(error.contains(&format!("joins 2 to 32 sections, and {} were given", sections + 1)), "{error}");
+        }
+        let error = lofted(1, LoftSettings { segments: 2, ..LoftSettings::default() }).validate().unwrap_err().to_string();
+        assert!(error.contains("3 to 256 segments around the sections"), "{error}");
+        // A further section is checked as the source is: one that names no curve is refused.
+        let mut empty = lofted(1, LoftSettings::default());
+        let Some(Generator::Loft(loft)) = &mut empty.generator else { panic!("a loft") };
+        loft.sections[0] = PipeSource::Sketch { sketch: crate::SketchId(8), curves: Vec::new() };
+        let error = empty.validate().unwrap_err().to_string();
+        assert!(error.contains("1..128 distinct bounded curve identities"), "{error}");
+        let source = json!({"kind": "sketch", "sketch": 7, "curves": ["rim"]});
+        let record =
+            |generator: serde_json::Value| serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true, "generator": generator}));
+        assert!(record(json!({"loft": {"sections": [source], "settings": {}}})).is_ok());
+        assert!(record(json!({"loft": {"settings": {}}})).unwrap_err().to_string().contains("missing field `sections`"));
+        assert!(record(json!({"loft": {"sections": [], "settings": {}, "rails": []}})).unwrap_err().to_string().contains("unknown field `rails`"));
     }
     #[test]
     fn network_pipe_build_covers_the_prepared_chains_once_in_requested_order() {

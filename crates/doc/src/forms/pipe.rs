@@ -1,13 +1,16 @@
-//! Persistent curve references for a generated Form: a parametric pipe along them, or their
-//! closed profile extruded. The sculpted cage remains editable.
+//! Persistent curve references for a generated Form: a parametric pipe along them, their
+//! profile extruded or revolved, or several profiles lofted. The sculpted cage remains editable.
 use super::{NamedEdge, SupportRef, pipe_network::Network};
-use crate::{BodyName, DocError, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
+use crate::{AxisRef, BodyName, DocError, Document, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
 use cad_geom::cage_profile::{MAX_SOURCE_POINTS, Piece, Sampled, ends_meeting, out_of_reach};
+use kernel::api::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{
     Cage,
     pipe_network::{BuiltPipe, PathEdge, PipeSettings},
     profile_extrusion::ExtrudeSettings,
+    profile_loft::{self, LoftSettings},
+    profile_revolution::{RevolveSettings, TurnAxis},
 };
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,13 +33,74 @@ pub enum PipeSource {
     Edges { body: BodyName, edges: Vec<NamedEdge> },
 }
 /// What a Form's source curves make when they are not the path of a round pipe. The source is
-/// then one closed profile.
+/// then one profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Generator {
-    /// The profile extruded along the normal of its plane (Form Extrude).
+    /// The closed profile extruded along the normal of its plane (Form Extrude).
     Extrude(ExtrudeSettings),
+    /// The open or closed profile turned about an axis in its plane (Form Revolve).
+    Revolve(Revolve),
+    /// The closed profile lofted through further closed sections (Form Loft).
+    Loft(Loft),
 }
+/// The sections a loft goes through after the Form's own source, and how.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Loft {
+    /// The second to the last section in loft order; the first is the Form's source. Each is
+    /// one closed flat loop, referenced and followed as the source is.
+    pub sections: Vec<PipeSource>,
+    pub settings: LoftSettings,
+}
+/// A turn of the profile and the axis it turns about.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revolve {
+    /// The axis as a solid Revolve has its own, in the frame of the Form author's component and
+    /// found again on each evaluation. A profile drawn in a sketch plane takes an axis in that
+    /// plane, and a positive angle turns it to the side the plane's normal points to, whichever
+    /// way the axis points. A profile of CAD edges or 3D sketch curves has no such plane: it
+    /// takes any axis but a line or an axis of its own sketch, and turns right-handed about it.
+    pub axis: AxisRef,
+    pub settings: RevolveSettings,
+}
+/// The model a generated Form reads its source in.
+#[derive(Clone, Copy)]
+pub struct SourceModel<'a> {
+    /// The design, which a revolve's axis is found in.
+    pub doc: &'a Document,
+    /// The component the Form is authored in.
+    pub component: u64,
+    /// The model before the Form, in that component's frame.
+    pub state: &'a ModelState,
+    /// The values the features are evaluated with, which the origin of a stated axis is read
+    /// with: the design's own when none are given.
+    pub values: Option<&'a BTreeMap<String, crate::expr::Value>>,
+    /// The same model before it was moved into that frame, each body in its own component's
+    /// frame, where an edge of one placement of a component (`GeoRef::PlacedEdge`) is found and
+    /// then placed by that placement: in `state` the body stands there already. `state` itself
+    /// when it was not moved.
+    pub unframed: &'a ModelState,
+}
+impl<'a> SourceModel<'a> {
+    /// `state`, in the frame of `component`, moved there from `unframed`, read with the values
+    /// of `doc`.
+    pub fn new(doc: &'a Document, component: u64, state: &'a ModelState, unframed: &'a ModelState) -> Self {
+        Self { doc, component, state, values: None, unframed }
+    }
+}
+/// The words a tool has for the profile it reads.
+struct ProfileWords {
+    tool: &'static str,
+    /// What it calls a profile.
+    part: &'static str,
+    /// What its profile is.
+    one: &'static str,
+}
+const EXTRUDED: ProfileWords = ProfileWords { tool: "Form Extrude", part: "profile", one: "one closed loop" };
+const REVOLVED: ProfileWords = ProfileWords { tool: "Form Revolve", part: "profile", one: "one chain of curves" };
+const LOFTED: ProfileWords = ProfileWords { tool: "Form Loft", part: "section", one: "one closed loop" };
 /// The source of a Form generated from sketch curves or CAD edges. Saved by hand (its
 /// `Serialize`): a Form with a generator saves no pipe settings. Read through `PipeRecord`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -98,29 +162,152 @@ impl Pipe {
         self.source.validate()?;
         match &self.generator {
             Some(Generator::Extrude(settings)) => settings.validate().map_err(|e| invalid(e.to_string())),
+            Some(Generator::Revolve(revolve)) => revolve.settings.validate().map_err(|e| invalid(e.to_string())),
+            Some(Generator::Loft(loft)) => {
+                profile_loft::check_sections(loft.sections.len() + 1).map_err(|e| invalid(e.to_string()))?;
+                for section in &loft.sections {
+                    section.validate()?;
+                }
+                loft.settings.validate().map_err(|e| invalid(e.to_string()))
+            }
             None => self.settings.validate().map_err(|e| invalid(e.to_string())),
         }
     }
-    pub fn rebuild(&self, state: &ModelState) -> Result<BuiltPipe> {
+    /// The curves the Form is made from: its source and, for a loft, the further sections in
+    /// loft order.
+    pub fn sources(&self) -> impl Iterator<Item = &PipeSource> {
+        let sections = match &self.generator {
+            Some(Generator::Loft(loft)) => loft.sections.as_slice(),
+            _ => &[],
+        };
+        std::iter::once(&self.source).chain(sections)
+    }
+    /// Whether both are made from the same sources in the same order ([`PipeSource::same`]):
+    /// for a loft, every section.
+    pub fn same_sources(&self, other: &Self) -> bool {
+        self.sources().count() == other.sources().count() && self.sources().zip(other.sources()).all(|(a, b)| a.same(b))
+    }
+    /// [`Self::sources`], to change.
+    pub fn sources_mut(&mut self) -> impl Iterator<Item = &mut PipeSource> {
+        let sections = match &mut self.generator {
+            Some(Generator::Loft(loft)) => loft.sections.as_mut_slice(),
+            _ => &mut [],
+        };
+        std::iter::once(&mut self.source).chain(sections)
+    }
+    pub fn rebuild(&self, model: &SourceModel<'_>) -> Result<BuiltPipe> {
+        Ok(self.rebuild_about(model)?.0)
+    }
+    /// [`Self::rebuild`], and the line a revolve turned its profile about: a point of it and its
+    /// direction in the frame of `model`.
+    pub fn rebuild_about(&self, model: &SourceModel<'_>) -> Result<(BuiltPipe, Option<(Vec3, Vec3)>)> {
         self.validate()?;
+        let state = model.state;
         match &self.generator {
             Some(Generator::Extrude(settings)) => {
                 let (network, pieces, tolerance) = self.source.profile(state)?;
                 let toward = self.source.plane_normal(state);
                 let cage = settings.build(network.edges(), network.chains(), &pieces, tolerance, toward).map_err(|e| invalid(e.to_string()))?;
-                Ok(BuiltPipe { cage, segments: Vec::new() })
+                Ok((BuiltPipe { cage, segments: Vec::new() }, None))
             }
-            None => self.source.network(state)?.build(&self.settings).map_err(|e| invalid(e.to_string())),
+            Some(Generator::Revolve(Revolve { axis, settings })) => {
+                let (network, pieces, tolerance) = self.source.profile_as(state, &REVOLVED)?;
+                let drawn = self.source.drawn_in(state);
+                let (origin, direction) = crate::eval::form_revolve_axis(model, drawn, axis)?;
+                let about = TurnAxis { origin, direction, toward: drawn.map(|sketch| sketch.plane.normal()) };
+                let cage = settings.build(network.edges(), network.chains(), &pieces, tolerance, &about).map_err(|e| invalid(e.to_string()))?;
+                Ok((BuiltPipe { cage, segments: Vec::new() }, Some((origin, direction))))
+            }
+            Some(Generator::Loft(loft)) => {
+                // Each section is read as an extrusion reads its profile; the loft, not a sketch
+                // plane, says which way round each one runs.
+                let mut read = Vec::new();
+                for (index, source) in self.sources().enumerate() {
+                    let section = source.profile_as(state, &LOFTED).map_err(|e| invalid(format!("section {}: {e}", index + 1)))?;
+                    read.push(section);
+                }
+                let sections: Vec<profile_loft::Section<'_>> = read
+                    .iter()
+                    .map(|(network, pieces, tolerance)| profile_loft::Section {
+                        edges: network.edges(),
+                        chains: network.chains(),
+                        pieces,
+                        tolerance: *tolerance,
+                    })
+                    .collect();
+                let cage = loft.settings.build(&sections).map_err(|e| invalid(e.to_string()))?;
+                Ok((BuiltPipe { cage, segments: Vec::new() }, None))
+            }
+            None => Ok((self.source.network(state)?.build(&self.settings).map_err(|e| invalid(e.to_string()))?, None)),
         }
     }
-    pub fn recompute(&self, cage: &Cage, state: &ModelState) -> Result<Cage> {
+    /// The axis a revolve turns the profile about.
+    pub fn axis(&self) -> Option<&AxisRef> {
+        match &self.generator {
+            Some(Generator::Revolve(revolve)) => Some(&revolve.axis),
+            _ => None,
+        }
+    }
+    /// [`Self::axis`], to change.
+    pub fn axis_mut(&mut self) -> Option<&mut AxisRef> {
+        match &mut self.generator {
+            Some(Generator::Revolve(revolve)) => Some(&mut revolve.axis),
+            _ => None,
+        }
+    }
+    /// Carries the picks the record has through `matrix`: those of its sources' edges, and of an
+    /// edge or face a revolve turns about. Any other axis is given in the Form author's
+    /// component, where it stays.
+    pub fn transform_picks(&mut self, matrix: &crate::Mat) {
+        for source in self.sources_mut() {
+            source.transform_picks(matrix);
+        }
+        if let Some(axis @ AxisRef::Model { .. }) = self.axis_mut() {
+            axis.transform_geometry(matrix);
+        }
+    }
+    /// Whether a paste that copies the features `ids` (by their ids) and the bodies `bodies` (by
+    /// the names the model shows) copies everything the record is rebuilt from: its sources
+    /// ([`Self::sources`], every section of a loft), and the sketch, construction axis or body a
+    /// revolve's axis is on. A line stated in numbers, X, Y or Z and a line or axis of the
+    /// profile's own sketch belong to the Form's component. An edge or face picked without a
+    /// name is not known to be on a copy.
+    pub fn inputs_copied(&self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> bool {
+        let sources = self.sources().all(|source| match source {
+            PipeSource::Sketch { sketch, .. } => ids.contains_key(&sketch.0),
+            PipeSource::Edges { body, .. } => bodies.contains_key(body.as_ref()),
+        });
+        let axis = match self.axis() {
+            Some(AxisRef::SketchLine { sketch: Some(owner), .. }) => ids.contains_key(owner),
+            Some(AxisRef::Construction { feature }) => ids.contains_key(&feature.0),
+            Some(AxisRef::Model { geo }) => model_axis_copied(geo, ids, bodies),
+            Some(AxisRef::SketchLine { sketch: None, .. } | AxisRef::SketchAxis { .. } | AxisRef::World { .. } | AxisRef::Line { .. }) | None => true,
+        };
+        sources && axis
+    }
+    pub fn recompute(&self, cage: &Cage, model: &SourceModel<'_>) -> Result<Cage> {
         self.validate()?;
         if self.follow_path {
-            Ok(self.rebuild(state)?.cage)
+            Ok(self.rebuild(model)?.cage)
         } else {
             cage.validate().map_err(|e| invalid(e.to_string()))?;
             Ok(cage.clone())
         }
+    }
+}
+/// Whether the edge, face, line or axis `geo` that a revolve turns about is on what a paste
+/// copies, as [`Pipe::inputs_copied`] asks: an edge or face whose name the paste remaps, a body
+/// or feature it copies. An origin datum, X, Y and Z belong to the Form's component; anything
+/// else, and an edge or face picked without a name, is not known to be on a copy.
+fn model_axis_copied(geo: &crate::construct::GeoRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> bool {
+    use crate::construct::GeoRef;
+    match geo {
+        GeoRef::Edge { name: Some(name), .. } | GeoRef::Face { name: Some(name), .. } => crate::remap_topology(name, ids, bodies) != *name,
+        GeoRef::PlacedEdge { body, .. } => bodies.contains_key(body.as_ref()),
+        GeoRef::Axis { feature } => ids.contains_key(&feature.0),
+        GeoRef::SketchCurve { sketch, .. } => ids.contains_key(sketch),
+        GeoRef::Datum { .. } | GeoRef::Origin | GeoRef::World { .. } => true,
+        _ => false,
     }
 }
 impl PipeSource {
@@ -197,6 +384,13 @@ impl PipeSource {
             Self::Edges { .. } => None,
         }
     }
+    /// The sketch in `state` whose plane every curve of the source is drawn in. CAD edges and
+    /// the 3D curves of a sketch have no such plane.
+    fn drawn_in<'a>(&self, state: &'a ModelState) -> Option<&'a SolvedSketch> {
+        let Self::Sketch { sketch, curves } = self else { return None };
+        let solved = state.sketch(sketch.0)?;
+        curves.iter().all(|id| solved.sketch.curve_index(id).is_some()).then_some(solved)
+    }
     /// `state` is already in the Form author's component frame. WireSpace and
     /// sketch plane placement are resolved by the standard state-frame adapter.
     pub fn network(&self, state: &ModelState) -> Result<Network> {
@@ -252,18 +446,23 @@ impl PipeSource {
     /// meet. A curve without an exact form here is refused by name. `state` is in the Form
     /// author's component frame.
     pub fn profile(&self, state: &ModelState) -> Result<(Network, BTreeMap<String, Vec<Piece>>, f64)> {
+        self.profile_as(state, &EXTRUDED)
+    }
+    /// [`Self::profile`] in the words of the tool that reads it.
+    fn profile_as(&self, state: &ModelState, words: &ProfileWords) -> Result<(Network, BTreeMap<String, Vec<Piece>>, f64)> {
+        let ProfileWords { tool, part, one } = *words;
         self.validate()?;
         let mut read = Vec::<(String, Sampled)>::new();
         // The points the curves read so far leave of the most a source has.
         let mut room = MAX_SOURCE_POINTS;
         // Takes the curve `name` under its key, unless it is out of reach or has no length.
         let mut take = |room: &mut usize, key: String, name: &str, sampled: Option<Sampled>| {
-            let sampled = sampled.filter(|sampled| sampled.points.len() <= *room).ok_or_else(too_fine)?;
+            let sampled = sampled.filter(|sampled| sampled.points.len() <= *room).ok_or_else(|| too_fine(part))?;
             if out_of_reach(sampled.points.iter().copied()) {
-                return Err(too_far(name));
+                return Err(too_far(name, words));
             }
             if sampled.is_short() {
-                return Err(invalid(format!("the profile's curve `{name}` has no length")));
+                return Err(invalid(format!("the {part}'s curve `{name}` has no length")));
             }
             *room -= sampled.points.len();
             read.push((key, sampled));
@@ -271,7 +470,8 @@ impl PipeSource {
         };
         match self {
             Self::Sketch { sketch, curves } => {
-                let solved = state.sketches.iter().find(|s| s.feature == sketch.0).ok_or_else(|| invalid("the profile's sketch is missing"))?;
+                let solved =
+                    state.sketches.iter().find(|s| s.feature == sketch.0).ok_or_else(|| invalid(format!("the {part}'s sketch is missing")))?;
                 for id in curves {
                     let key = format!("s{}:{id}", sketch.0);
                     let sampled = if let Some(ci) = solved.sketch.curve_index(id) {
@@ -279,53 +479,53 @@ impl PipeSource {
                         let segs = if freeform { solved.sketch.exact_segs(ci) } else { Some(solved.sketch.segs(ci)) };
                         let segs = segs.ok_or_else(|| {
                             invalid(format!(
-                                "Form Extrude has no exact form of the profile's curve `{id}` to follow: \
+                                "{tool} has no exact form of the {part}'s curve `{id}` to follow: \
                                  draw it as a spline through points, or as a control point spline of at most degree 9 without weights"
                             ))
                         })?;
                         if out_of_reach(segs.iter().flat_map(|seg| [seg.point_at(0.0), seg.point_at(1.0)]).map(|point| solved.plane.to_world(point)))
                         {
-                            return Err(too_far(id));
+                            return Err(too_far(id, words));
                         }
                         Sampled::on_plane(&segs, &solved.plane, SAMPLE_TOLERANCE, room)
                     } else if let Some(wire) = solved.sketch.wire_index(id).and_then(|wi| solved.sketch.wires.get(wi)) {
                         match crate::eval::wire_path(wire)? {
-                            Some(spans) => along(id, &spans, room)?,
+                            Some(spans) => along(id, &spans, room, words)?,
                             // Two points are the line between them.
                             None if wire.pts.len() <= 2 => Some(Sampled { points: wire.pts.clone(), ..Sampled::default() }),
                             None => {
                                 return Err(invalid(format!(
-                                    "Form Extrude has no exact form of the 3D sketch curve `{id}`, which is known only as its points: \
-                                     draw the profile, or select the edges of a body"
+                                    "{tool} has no exact form of the 3D sketch curve `{id}`, which is known only as its points: \
+                                     draw the {part}, or select the edges of a body"
                                 )));
                             }
                         }
                     } else {
-                        return Err(invalid(format!("the profile's curve `{id}` is missing from its sketch")));
+                        return Err(invalid(format!("the {part}'s curve `{id}` is missing from its sketch")));
                     };
                     take(&mut room, key, id, sampled)?;
                 }
             }
             Self::Edges { body, edges } => {
-                let body = state.body(body).ok_or_else(|| invalid("the body of the profile's edges is missing"))?;
+                let body = state.body(body).ok_or_else(|| invalid(format!("the body of the {part}'s edges is missing")))?;
                 let mut used = BTreeSet::new();
                 for named in edges {
                     let hit = crate::naming::locate_edge(body, &named.name, named.pick).map_err(invalid)?;
                     if !used.insert(hit.edge) {
-                        return Err(invalid("two of the profile's edges resolve to the same edge of the body"));
+                        return Err(invalid(format!("two of the {part}'s edges resolve to the same edge of the body")));
                     }
                     let spans = kernel::edge_path(&body.body, hit.edge)
-                        .map_err(|e| invalid(format!("Form Extrude has no exact curve of an edge of the profile to follow: {e}")))?;
-                    let sampled = along(&named.name, &spans, room)?;
+                        .map_err(|e| invalid(format!("{tool} has no exact curve of an edge of the {part} to follow: {e}")))?;
+                    let sampled = along(&named.name, &spans, room, words)?;
                     take(&mut room, named.name.clone(), &named.name, sampled)?;
                 }
             }
         }
-        // A profile is one loop: two ends of its curves meet in a point, and no more.
+        // A profile is one loop, or one chain: two ends of its curves meet in a point, and no more.
         let meeting = ends_meeting(read.iter().map(|(_, sampled)| sampled));
         if meeting > 2 {
             return Err(invalid(format!(
-                "a Form Extrude profile is one closed loop, and {meeting} ends of these curves meet in one point: select the curves of one outline"
+                "a {tool} {part} is {one}, and {meeting} ends of these curves meet in one point: select the curves of one outline"
             )));
         }
         let tolerance = read.iter().map(|(_, sampled)| sampled.tolerance).fold(0.0, f64::max);
@@ -335,7 +535,7 @@ impl PipeSource {
             pieces.insert(key.clone(), sampled.pieces);
             source.push(PathEdge { key, points: sampled.points });
         }
-        let network = Network::new(source).map_err(|e| invalid(format!("the profile's curves do not join into a path: {e}")))?;
+        let network = Network::new(source).map_err(|e| invalid(format!("the {part}'s curves do not join into a path: {e}")))?;
         Ok((network, pieces, tolerance))
     }
     pub(crate) fn remap_names(&mut self, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) {
@@ -347,18 +547,20 @@ impl PipeSource {
     }
 }
 /// The curve `name` of `spans` sampled into at most `room` points, when its spans end in reach.
-fn along(name: &str, spans: &[kernel::PathSeg], room: usize) -> Result<Option<Sampled>> {
+/// The tool of `words` reads it.
+fn along(name: &str, spans: &[kernel::PathSeg], room: usize, words: &ProfileWords) -> Result<Option<Sampled>> {
     if out_of_reach(spans.iter().flat_map(|span| [span.start(), span.end()])) {
-        return Err(too_far(name));
+        return Err(too_far(name, words));
     }
     Ok(Sampled::along(spans, SAMPLE_TOLERANCE, room))
 }
-fn too_far(name: &str) -> DocError {
-    invalid(format!("the profile's curve `{name}` lies further than 100000 mm from the origin, and Form Extrude takes curves within that"))
+fn too_far(name: &str, words: &ProfileWords) -> DocError {
+    let ProfileWords { tool, part, .. } = *words;
+    invalid(format!("the {part}'s curve `{name}` lies further than 100000 mm from the origin, and {tool} takes curves within that"))
 }
 /// A profile that takes more points than a source has to stay within the tolerance.
-fn too_fine() -> DocError {
-    invalid("the profile takes more than 32768 points to follow within 0.001 mm: use fewer or smaller curves")
+fn too_fine(part: &str) -> DocError {
+    invalid(format!("the {part} takes more than 32768 points to follow within 0.001 mm: use fewer or smaller curves"))
 }
 impl crate::walk::Walk for PipeSource {
     fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::RefItem<'a>)) {
@@ -385,6 +587,52 @@ impl crate::walk::Walk for PipeSource {
             for edge in edges {
                 f(crate::walk::Geo::Pos(&mut edge.pick));
             }
+        }
+    }
+}
+/// A pipe record has what its sources have, and what the axis of a revolve has as a solid
+/// Revolve's axis has it: the expressions of a stated origin, what it names and its geometry.
+impl crate::walk::Walk for Pipe {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::ExprItem<'a>)) {
+        if let Some(axis) = self.axis() {
+            axis.walk_exprs(f);
+        }
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::ExprItemMut<'a>)) {
+        if let Some(axis) = self.axis_mut() {
+            axis.walk_exprs_mut(f);
+        }
+    }
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::RefItem<'a>)) {
+        for source in self.sources() {
+            source.walk_refs(f);
+        }
+        if let Some(axis) = self.axis() {
+            axis.walk_refs(f);
+        }
+    }
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::RefItemMut<'a>)) {
+        self.source.walk_refs_mut(f);
+        match &mut self.generator {
+            Some(Generator::Revolve(revolve)) => revolve.axis.walk_refs_mut(f),
+            Some(Generator::Loft(loft)) => loft.sections.iter_mut().for_each(|section| section.walk_refs_mut(f)),
+            Some(Generator::Extrude(_)) | None => {}
+        }
+    }
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(crate::walk::GeoItem<'a>)) {
+        for source in self.sources() {
+            source.walk_geometry(f);
+        }
+        if let Some(axis) = self.axis() {
+            axis.walk_geometry(f);
+        }
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::GeoItemMut<'a>)) {
+        self.source.walk_geometry_mut(f);
+        match &mut self.generator {
+            Some(Generator::Revolve(revolve)) => revolve.axis.walk_geometry_mut(f),
+            Some(Generator::Loft(loft)) => loft.sections.iter_mut().for_each(|section| section.walk_geometry_mut(f)),
+            Some(Generator::Extrude(_)) | None => {}
         }
     }
 }
