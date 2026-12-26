@@ -241,11 +241,14 @@ impl Cage {
         out.finish_edit()
     }
     /// `edges`, and the edges whose two ends are both in `points`: the edges that Delete Points takes out.
-    pub fn with_edges_between(&self, edges: &[[usize; 2]], points: &[usize]) -> Result<Vec<[usize; 2]>> {
+    /// On a refined Form's logical cage these are its visible edges.
+    pub fn with_edges_between(&self, edges: &[[usize; 2]], points: &[usize]) -> Vec<[usize; 2]> {
         let points: BTreeSet<_> = points.iter().collect();
         let picked: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect();
-        let between = self.edges()?.into_iter().filter(|e| e.iter().all(|v| points.contains(v)) && !picked.contains(&key(e[0], e[1])));
-        Ok(edges.iter().copied().chain(between).collect())
+        let mut seen = picked;
+        let sides = self.faces.iter().flat_map(|f| f.iter().zip(f.iter().cycle().skip(1)).map(|(&a, &b)| key(a, b)));
+        let between = sides.filter(|&(a, b)| points.contains(&a) && points.contains(&b) && seen.insert((a, b))).map(|(a, b)| [a, b]);
+        edges.iter().copied().chain(between).collect()
     }
     /// Delete edges, merging the faces on both sides. A point left with two edges goes, and its two edges
     /// become one with the larger crease of the two. Each of `points` must be left with no edge or two, and
@@ -271,7 +274,7 @@ impl Cage {
         for v in t.edges.iter().filter(|e| !deleted.contains(&(e.a, e.b))).flat_map(|e| [e.a, e.b]) {
             *kept.entry(v).or_default() += 1;
         }
-        self.without_edges(&t, edges, &deleted, &selected, &kept).map_err(|error| {
+        self.without_edges(edges, &deleted, &selected, &kept).map_err(|error| {
             // Points on every corner of a face take all its edges, also those between two neighbouring loops.
             let enclosed = self.faces.iter().find(|f| {
                 f.iter().all(|v| selected.contains(v))
@@ -289,7 +292,6 @@ impl Cage {
     /// The checks and the result of `delete_edges`, with the edges each point keeps counted in `kept`.
     fn without_edges(
         &self,
-        t: &super::Topology,
         edges: &[[usize; 2]],
         deleted: &BTreeSet<(usize, usize)>,
         selected: &BTreeSet<usize>,
@@ -303,15 +305,8 @@ impl Cage {
         })?;
         let owner: BTreeMap<usize, usize> =
             merge.groups.iter().flat_map(|group| group.iter().map(|&f| (f, group.first().copied().unwrap_or(f)))).collect();
-        if let Some(e) = t
-            .edges
-            .iter()
-            .find(|e| !deleted.contains(&(e.a, e.b)) && matches!(e.faces.as_slice(), [f, g] if owner.get(f).is_some_and(|o| owner.get(g) == Some(o))))
-        {
-            return Err(super::SubdivisionError(format!(
-                "edge {}-{} would be left inside the merged face; delete it as well, or fewer edges",
-                e.a, e.b
-            )));
+        if let Some((a, b)) = merge.left_inside(deleted) {
+            return Err(super::SubdivisionError(format!("edge {a}-{b} would be left inside the merged face; delete it as well, or fewer edges")));
         }
         let mut merged = BTreeMap::new();
         for group in &merge.groups {
@@ -1996,7 +1991,7 @@ mod tests {
     }
     /// Delete Points as the command runs it, with `edges` picked as well.
     fn delete_points(cage: &Cage, edges: &[[usize; 2]], points: &[usize]) -> Result<Cage> {
-        cage.delete_edges(&cage.with_edges_between(edges, points)?, points)
+        cage.delete_edges(&cage.with_edges_between(edges, points), points)
     }
 
     #[test]
@@ -2014,7 +2009,7 @@ mod tests {
         let one = Parameters { segments: [1, 1, 1], ..Default::default() }.build().unwrap();
         assert_eq!(face_cycles(&result), face_cycles(&one), "the same faces, with the same winding");
         let points: Vec<_> = (0..source.points.len()).filter(|&v| source.points[v].x == 0.0).collect();
-        assert_eq!(source.with_edges_between(&[], &points).unwrap(), middle);
+        assert_eq!(source.with_edges_between(&[], &points), middle);
         assert_eq!(delete_points(&source, &[], &points).unwrap(), result);
         assert_eq!(delete_points(&source, &middle, &points).unwrap(), result, "each edge goes once");
         // One end by its four points and the four edges that lead away from them: the box becomes shorter.

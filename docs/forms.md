@@ -138,6 +138,15 @@ and segments, or **CAD diagnostics** to run a CAD check.
    ring keeps at least three loops; otherwise the tool says why and changes nothing.
    With symmetry on, the mirrored edges and points go too. The surface changes where points are
    removed; Dissolve edge only hides a seam and keeps every point.
+   On a refined Form without dissolved seams, Delete edges and Delete points take out seams that
+   Refine Selected Faces or Insert Edge added inside a face: the faces beside them merge back into
+   one face, which must be a rectangle. A point that no face keeps as a corner goes, and a selected
+   point must go. Unlike Dissolve edge, this gives back an ordinary face, which can be refined, cut
+   with Insert Edge and extruded again. The surface keeps its exact shape: a point that was moved
+   stays moved, and a crease on a deleted seam stays, but neither can be picked any more; refining
+   the face the same way again gives them back. The Form still counts as refined afterwards; only
+   Undo gives back the unrefined cage. Edges of the base cage, edges between extruded faces, edges
+   beside a cap and Forms with an extruded trim wall are refused with the reason.
    With Insert Edge active, **Whole edge loop** previews a midpoint cut on the
    hovered face. Press **M** to switch between the face's U and V axes. On refined
    forms the loop can continue through aligned T-junctions and existing fine
