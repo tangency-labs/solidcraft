@@ -137,7 +137,7 @@ fn tiny_tube_and_box([outside, bore, height, chamfer]: [f64; 4], corner: [f64; 3
 
 /// What the first of those tubes, turned, and its box share has all its area: the bore pokes through the
 /// box's side by 0.00003 mm and leaves a strip 0.0055 mm wide open in that wall. A look at the answer left
-/// the wall in two halves with half that strip, 0.3 percent of the area, on neither; 0.73.0 has it whole.
+/// the wall in two halves with half that strip, 0.3 percent of the area, on neither; without the look it is whole.
 #[test]
 fn a_wall_a_bore_just_opens_keeps_its_area_in_an_intersect() {
     let [outside, bore, height, chamfer] = [0.21601988115589227, 0.1316647713617975, 0.24811493722245348, 0.011988015631998616];
