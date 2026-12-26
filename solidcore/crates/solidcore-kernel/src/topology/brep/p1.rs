@@ -112,7 +112,7 @@
 //!   `SmShell` objects); `SetRegionIsVoidFlagsForNestedSolids` bounds its shell queue at
 //!   `4 * shells + 16` passes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
@@ -348,12 +348,31 @@ impl Brep {
             .copied()
             .filter(|&r| on(r))
             .collect();
-        for (id, r) in self.regions.iter() {
-            if r.in_brep && !order.contains(&id) {
-                order.push(id);
-            }
-        }
+        // the arena gives each id once, so only the recorded order can hold one already
+        let recorded: BTreeSet<RegionId> = order.iter().copied().collect();
+        order.extend(
+            self.regions
+                .iter()
+                .filter(|(id, r)| r.in_brep && !recorded.contains(id))
+                .map(|(id, _)| id),
+        );
         order
+    }
+
+    /// Whether `test` holds for a region on the B-rep's list, without setting the list up
+    /// ([`regions`] copies it): stops at the first one, in arena order.
+    ///
+    /// # Errors
+    ///
+    /// As [`regions`]: [`SolidError::NotFound`] when the list head is a dangling id.
+    pub(crate) fn any_region(
+        &self,
+        mut test: impl FnMut(RegionId, &crate::topology::Region) -> bool,
+    ) -> Result<bool> {
+        if let Some(head) = self.region_list_head() {
+            self.region(head)?;
+        }
+        Ok(self.regions.iter().any(|(id, r)| r.in_brep && test(id, r)))
     }
 
     /// Records the current link order (rotated to the head) as `Brep::region_order`.
@@ -4018,6 +4037,39 @@ mod tests {
     use crate::geom::a_object;
     use crate::math::det;
     use crate::topology::Region;
+
+    /// The region list's link order is the recorded order, then the regions appended since in
+    /// arena order, each once, whatever was moved, taken off or put back in between.
+    #[test]
+    fn region_links_hold_the_recorded_order_then_the_appended_regions() {
+        let mut b = Brep::new();
+        let add = |b: &mut Brep| {
+            b.add_region_record(Region {
+                in_brep: true,
+                ..Region::default()
+            })
+            .unwrap()
+        };
+        let first: Vec<RegionId> = (0..5).map(|_| add(&mut b)).collect();
+        assert_eq!(b.region_links(), first);
+        let [r0, r1, r2, r3, r4] = first[..] else {
+            panic!("five regions");
+        };
+        b.set_region_list_head(Some(r2));
+        assert_eq!(b.region_links(), [r2, r3, r4, r0, r1]);
+        let (r5, r6) = (add(&mut b), add(&mut b));
+        assert_eq!(b.region_links(), [r2, r3, r4, r0, r1, r5, r6]);
+        b.region_mut(r3).unwrap().in_brep = false;
+        assert_eq!(b.region_links(), [r2, r4, r0, r1, r5, r6]);
+        assert_eq!(regions(&b, None).unwrap(), b.region_links());
+
+        // the same regions are found one by one, and none that is off the list
+        for r in b.region_links() {
+            assert!(b.any_region(|id, _| id == r).unwrap());
+        }
+        assert!(!b.any_region(|id, _| id == r3).unwrap());
+        assert!(!b.any_region(|_, region| !region.in_brep).unwrap());
+    }
 
     fn cross_body_face(k: &mut Kernel, surface: Surface) -> Brep {
         use crate::geom::tol;
