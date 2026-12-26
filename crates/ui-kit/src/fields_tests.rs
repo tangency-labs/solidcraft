@@ -179,6 +179,8 @@ fn cell_editor_error_text_reads_over_the_background_its_fill_is_painted_on() {
     for (wide, ground, ink, contrast) in [(false, t.dialog_body, t.form_error, 7.70), (true, t.control_fill, Color32::from_rgb(182, 108, 108), 4.69)]
     {
         let ctx = context();
+        // The popup is measured fully shown, not while it fades in.
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
         let id = egui::Id::unique("error_ink");
         let mut value = "a long expression that wraps over the neighbouring cells".to_owned();
         ctx.memory_mut(|m| m.request_focus(id));
@@ -195,8 +197,14 @@ fn cell_editor_error_text_reads_over_the_background_its_fill_is_painted_on() {
                 });
             });
         }
-        let inks: Vec<_> =
-            text_shapes(&last).filter(|text| text.galley.job.text == value).map(|text| text.galley.job.sections[0].format.color).collect();
+        // A value is laid out without an ink of its own and painted in the field's.
+        let inks: Vec<_> = text_shapes(&last)
+            .filter(|text| text.galley.job.text == value)
+            .map(|text| match text.galley.job.sections[0].format.color {
+                Color32::PLACEHOLDER => text.fallback_color,
+                ink => ink,
+            })
+            .collect();
         assert_eq!(inks, [ink], "wide {wide}");
         assert!((ratio(ink, ground) - contrast).abs() < 0.01, "wide {wide}: {:.2}", ratio(ink, ground));
     }

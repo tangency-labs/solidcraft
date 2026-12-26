@@ -783,7 +783,11 @@ fn a_translucent_control_fill_keeps_the_larger_cell_editors_error_text_readable(
             let inks: Vec<_> = shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(shown) if shown.galley.job.text == text => Some(shown.galley.job.sections[0].format.color),
+                    // A value is laid out without an ink of its own and painted in the field's.
+                    egui::Shape::Text(shown) if shown.galley.job.text == text => Some(match shown.galley.job.sections[0].format.color {
+                        Color32::PLACEHOLDER => shown.fallback_color,
+                        ink => ink,
+                    }),
                     _ => None,
                 })
                 .collect();
