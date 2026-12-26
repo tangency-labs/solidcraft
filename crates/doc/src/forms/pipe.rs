@@ -1,8 +1,10 @@
 //! Persistent curve references for a generated Form: a parametric pipe along them, or their
 //! closed profile extruded. The sculpted cage remains editable.
 use super::{NamedEdge, SupportRef, pipe_network::Network};
+use crate::sketch::WireEnd;
 use crate::{BodyName, DocError, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
 use cad_geom::cage_profile::{MAX_SOURCE_POINTS, Piece, Sampled, ends_meeting, out_of_reach};
+use cad_geom::sketch::seg_has_tangents;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{
     Cage,
@@ -207,14 +209,27 @@ impl PipeSource {
             Self::Sketch { sketch, curves } => {
                 let solved = state.sketches.iter().find(|s| s.feature == sketch.0).ok_or_else(|| invalid("the pipe source sketch is missing"))?;
                 for id in curves {
-                    let points = if let Some(ci) = solved.sketch.curve_index(id) {
-                        solved.sketch.polyline(ci).into_iter().map(|p| solved.plane.to_world(p)).collect::<Vec<_>>()
+                    let (points, tangents) = if let Some(ci) = solved.sketch.curve_index(id) {
+                        // Where the curve's first exact piece starts and its last one ends. A spline
+                        // end with three control points in one place reads as the sketch's x, which
+                        // is no direction of the curve.
+                        let pieces = solved.sketch.exact_pieces(ci);
+                        let ends_of = |piece| {
+                            let (start, end) = kernel::PathSeg::of_sketch(&solved.plane, piece).tangents()?;
+                            let [at_start, at_end] = seg_has_tangents(piece);
+                            Some((at_start.then_some(start), at_end.then_some(end)))
+                        };
+                        (
+                            solved.sketch.polyline(ci).into_iter().map(|p| solved.plane.to_world(p)).collect::<Vec<_>>(),
+                            [pieces.first().and_then(ends_of).and_then(|ends| ends.0), pieces.last().and_then(ends_of).and_then(|ends| ends.1)],
+                        )
                     } else if let Some(wi) = solved.sketch.wire_index(id) {
                         let wire = solved.sketch.wires.get(wi).ok_or_else(|| invalid("the pipe source wire is missing"))?;
                         if wire.pts.len() > 32_768 - points_used {
                             return Err(invalid("pipe path sampling budget exceeded"));
                         }
-                        wire.pts.clone()
+                        let leaving = |end| wire.end_leaving(end).map(|(_, direction)| direction);
+                        (wire.pts.clone(), [WireEnd::Start, WireEnd::End].map(leaving))
                     } else {
                         return Err(invalid(format!("pipe source curve `{id}` is missing")));
                     };
@@ -222,7 +237,7 @@ impl PipeSource {
                     if points_used > 32_768 {
                         return Err(invalid("pipe path sampling budget exceeded"));
                     }
-                    source.push(PathEdge { key: format!("s{}:{id}", sketch.0), points });
+                    source.push(PathEdge { key: format!("s{}:{id}", sketch.0), points, tangents });
                 }
             }
             Self::Edges { body, edges } => {
@@ -239,7 +254,8 @@ impl PipeSource {
                         .ok_or_else(|| invalid("the pipe edge has no exact curve"))?;
                     let points = curve.path_samples(0.001, 32_768 - points_used)?;
                     points_used += points.len();
-                    source.push(PathEdge { key: named.name.clone(), points });
+                    let tangents = [0.0, 1.0].map(|at| curve.at(at).map(|(_, direction)| direction));
+                    source.push(PathEdge { key: named.name.clone(), points, tangents });
                 }
             }
         }
@@ -333,7 +349,7 @@ impl PipeSource {
         let mut pieces = BTreeMap::new();
         for (key, sampled) in read {
             pieces.insert(key.clone(), sampled.pieces);
-            source.push(PathEdge { key, points: sampled.points });
+            source.push(PathEdge { key, points: sampled.points, tangents: [None; 2] });
         }
         let network = Network::new(source).map_err(|e| invalid(format!("the profile's curves do not join into a path: {e}")))?;
         Ok((network, pieces, tolerance))

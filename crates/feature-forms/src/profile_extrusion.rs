@@ -8,8 +8,8 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// The sharpness that keeps an edge sharp at every level.
-const SHARP: f64 = 10.0;
+/// The sharpness that keeps an edge sharp at every level. A pipe's flat ends take it too.
+pub(crate) const SHARP: f64 = 10.0;
 /// The most faces of an extrusion's cage: a new Form is shown at level 2, 16 quads to a face of
 /// its cage, within the mesh budget.
 pub const MAX_CAGE_FACES: usize = crate::MAX_FACES / 16;
@@ -129,7 +129,7 @@ mod tests {
     use super::*;
 
     fn edge(key: &str, points: &[[f64; 2]]) -> PathEdge {
-        PathEdge { key: key.into(), points: points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect() }
+        PathEdge { key: key.into(), points: points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect(), tangents: [None; 2] }
     }
 
     /// No edge has pieces: each is a polyline.

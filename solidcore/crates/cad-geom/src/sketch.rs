@@ -250,6 +250,24 @@ pub fn seg_end_tangent(s: &Seg2) -> Vec2 {
     }
 }
 
+/// Whether [`seg_start_tangent`] and [`seg_end_tangent`] find a direction at the segment's start
+/// and end. Where not, they give x: at an end with no control point they look at further than
+/// [`DIRECTION_EPS`] from it. At a cubic's end they look at the next two.
+#[must_use]
+pub fn seg_has_tangents(s: &Seg2) -> [bool; 2] {
+    let leaves = |end: Vec2, others: &[Vec2]| others.iter().any(|q| unit2(*q - end).is_some());
+    match *s {
+        Seg2::Line { a, b } => [leaves(a, &[b]); 2],
+        Seg2::Arc { .. } => [true; 2],
+        Seg2::Cubic { p0, p1, p2, p3 } => [leaves(p0, &[p1, p2]), leaves(p3, &[p2, p1])],
+        Seg2::Conic { a, apex, b, .. } => [leaves(a, &[apex, b]), leaves(b, &[apex, a])],
+        Seg2::Bezier { n, ref p } => {
+            let c = bezier_controls(n, p);
+            [c.first(), c.last()].map(|end| end.is_some_and(|end| leaves(*end, c)))
+        }
+    }
+}
+
 /// How far a closed outline turns at each segment's start, and along each segment (radians),
 /// positive towards its inside: at a convex corner or along a boss's arc, whichever way round the
 /// outline runs. An arc turns by its sweep; any other curve by the angle between its end
@@ -1373,6 +1391,53 @@ mod tests {
         assert!((turns_in_within(&path, 2.0) - 1.2).abs() < 1e-12);
         assert!((turns_in_within(&path, 0.5) - 1.0).abs() < 1e-12);
         assert!(turns_in_within(&[], 2.0).abs() < 1e-12);
+    }
+
+    /// A cubic from the origin to (30, 40): its tangents are known unless both control points they
+    /// look at lie within 1e-9 of that end, and x where not known. 1e-9 off is within, 2e-9 not.
+    #[test]
+    fn a_segment_has_a_tangent_where_a_control_point_lies_off_its_end() {
+        let (o, far, mid) = (Vec2::ZERO, Vec2::new(30.0, 40.0), Vec2::new(0.0, 20.0));
+        let off = |x: f64| Vec2::new(0.0, x);
+        for (p1, p2, known) in [
+            (mid, far, [true, true]),
+            (o, mid, [true, true]),
+            (mid, mid, [true, true]),
+            (o, o, [false, true]),
+            (off(1e-9), off(-1e-9), [false, true]),
+            (off(2e-9), o, [true, true]),
+            (o, off(2e-9), [true, true]),
+            (far, far, [true, false]),
+        ] {
+            let cubic = Seg2::Cubic {
+                p0: o,
+                p1,
+                p2,
+                p3: far,
+            };
+            assert_eq!(seg_has_tangents(&cubic), known, "{p1:?} {p2:?}");
+            let given = [seg_start_tangent(&cubic), seg_end_tangent(&cubic)];
+            assert_eq!(given.map(|t| t != Vec2::X), known, "{p1:?} {p2:?}");
+        }
+        // The other kinds have none only as a single point.
+        let bezier = |p: [Vec2; 5]| crate::profile::bezier(&p).unwrap();
+        let conic = |apex, b| Seg2::Conic {
+            a: o,
+            apex,
+            b,
+            w: 1.0,
+        };
+        for (seg, known) in [
+            (Seg2::Line { a: o, b: far }, true),
+            (Seg2::Line { a: o, b: o }, false),
+            (conic(o, far), true),
+            (conic(far, far), true),
+            (conic(o, o), false),
+            (bezier([o, o, o, o, far]), true),
+            (bezier([o; 5]), false),
+        ] {
+            assert_eq!(seg_has_tangents(&seg), [known; 2], "{seg:?}");
+        }
     }
 
     /// The XY plane's frame planes as seen from a direction: square on from +Z, +X or -Y gives

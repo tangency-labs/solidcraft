@@ -1,10 +1,11 @@
 //! Build editable subdivision cages from a prepared graph of pipe source edges.
 //! Source identities are carried unchanged. Geometry and chain orientation come
 //! exclusively from the prepared source, including when a caller reorders branches.
-use super::PathEdge;
-use crate::{Cage, MAX_FACES, MAX_POINTS, SubdivisionError};
+use super::{EndShape, PathEdge};
+use crate::profile_extrusion::SHARP;
+use crate::{Cage, EdgeCrease, MAX_FACES, MAX_POINTS, SubdivisionError, VertexCrease};
 use cad_values::Vec3;
-use solidcraft_kernel_api::pipe::{JunctionPort, PipeGeometry, PreparedPaths};
+use solidcraft_kernel_api::pipe::{JunctionPort, PipeEnd, PipeGeometry, PreparedPaths};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -95,6 +96,13 @@ impl Network {
         let minimum = if chain.nodes[0] == chain.nodes[1] { 3 } else { 1 };
         geometry.sample(&paths, samples, minimum).map_err(|error| bad(&error.to_string()))
     }
+
+    /// The source curve's own direction where `chain` starts, or stops when `last`.
+    fn direction(&self, chain: &SourceChain, last: bool) -> Option<Vec3> {
+        let &(edge, forward) = if last { chain.edges.last()? } else { chain.edges.first()? };
+        // A chain that runs its curve forwards starts where the curve starts.
+        self.edges.get(edge)?.tangents[usize::from(last == forward)]
+    }
 }
 
 fn trace(
@@ -156,6 +164,8 @@ struct Branch {
     closed: bool,
     diameter: f64,
     path: Vec<Vec3>,
+    /// The source curve's direction at each end of the chain ([`Network::direction`]).
+    directions: [Option<Vec3>; 2],
 }
 
 pub struct BranchGeometry {
@@ -171,8 +181,12 @@ pub struct BuiltNetwork {
 
 impl Network {
     /// Build every prepared chain exactly once, in the supplied order. Paths
-    /// and endpoint incidence always come from the same immutable graph.
-    pub fn build(&self, geometry: &dyn PipeGeometry, settings: &[BranchSettings], density: usize) -> Result<BuiltNetwork> {
+    /// and endpoint incidence always come from the same immutable graph. The
+    /// free ends are finished as `ends` says: `ends[0]` where a chain starts,
+    /// `ends[1]` where it ends. A free end is one that no other chain meets; a
+    /// closed chain has none. Only a flat end gets its source curve's direction
+    /// ([`PathEdge::tangents`]).
+    pub fn build(&self, geometry: &dyn PipeGeometry, settings: &[BranchSettings], density: usize, ends: [EndShape; 2]) -> Result<BuiltNetwork> {
         let chains = order_chains(&self.chains, settings)?;
         let mut branches = Vec::with_capacity(settings.len());
         for (setting, chain) in settings.iter().zip(chains) {
@@ -181,6 +195,7 @@ impl Network {
                 closed: chain.closed,
                 diameter: setting.diameter,
                 path: self.sample(geometry, setting.chain, setting.samples)?,
+                directions: [false, true].map(|last| self.direction(chain, last)),
             });
         }
         let nodes = &self.nodes;
@@ -205,6 +220,8 @@ impl Network {
         let mut cage = Cage::default();
         let mut ports = BTreeMap::<usize, Vec<JunctionPort>>::new();
         let mut segments = Vec::with_capacity(branches.len());
+        // The free ends left open, each an opening of the finished cage.
+        let mut openings = 0;
         for chain in branches {
             let diameter = chain.diameter;
             let radius = diameter * 0.5;
@@ -213,12 +230,21 @@ impl Network {
             } else {
                 geometry.trim(&chain.path, clearance[chain.nodes[0]], clearance[chain.nodes[1]]).map_err(|error| bad(&error.to_string()))?
             };
-            let caps = chain.nodes.map(|node| degree[node] == 1);
-            let sweep = tube(geometry, &path, radius, density, chain.closed, caps)?;
+            let shapes = [0, 1].map(|end| if degree[chain.nodes[end]] == 1 { ends[end] } else { EndShape::Open });
+            if !chain.closed {
+                openings += shapes.iter().zip(chain.nodes).filter(|&(shape, node)| *shape == EndShape::Open && degree[node] == 1).count();
+            }
+            // Round and pointed ends stay on the sampled piece: turned to the curve they can miss
+            // Finish's fit on the largest pipes.
+            let directions = [0, 1].map(|end| chain.directions[end].filter(|_| shapes[end] == EndShape::Flat));
+            let sweep = tube(geometry, &path, radius, density, chain.closed, shapes.map(EndShape::kernel), directions)?;
             let offset = cage.points.len();
             let first_face = cage.faces.len();
             cage.points.extend(sweep.cage.points);
             cage.faces.extend(sweep.cage.faces.into_iter().map(|face| face.into_iter().map(|v| v + offset).collect()));
+            cage.edge_creases
+                .extend(sweep.cage.edge_creases.into_iter().map(|crease| EdgeCrease { edge: crease.edge.map(|v| v + offset), ..crease }));
+            cage.vertex_creases.extend(sweep.cage.vertex_creases.into_iter().map(|crease| VertexCrease { vertex: crease.vertex + offset, ..crease }));
             budget(&cage)?;
             if !chain.closed {
                 for end in 0..2 {
@@ -243,7 +269,7 @@ impl Network {
             budget(&cage)?;
         }
         cage.validate()?;
-        if !cage.boundary_loops()?.is_empty() {
+        if cage.boundary_loops()?.len() != openings {
             return Err(bad("pipe network did not close every branch"));
         }
         Ok(BuiltNetwork { cage, segments })
@@ -264,14 +290,42 @@ struct Sweep {
 }
 
 /// Sweep a sampled path. A closed path has no terminal caps; an open path may
-/// leave either terminal ring open for a network junction to attach to it.
+/// leave either terminal ring open for a network junction to attach to it, and
+/// closes the others with soft ends.
 pub fn swept_path(geometry: &dyn PipeGeometry, points: &[Vec3], radius: f64, density: usize, closed: bool, caps: [bool; 2]) -> Result<Cage> {
-    Ok(tube(geometry, points, radius, density, closed, caps)?.cage)
+    let ends = caps.map(|cap| if cap { PipeEnd::Soft } else { PipeEnd::Open });
+    Ok(tube(geometry, points, radius, density, closed, ends, [None; 2])?.cage)
 }
 
-fn tube(geometry: &dyn PipeGeometry, points: &[Vec3], radius: f64, density: usize, closed: bool, caps: [bool; 2]) -> Result<Sweep> {
-    let sweep = geometry.sweep(points, radius, density, closed, caps).map_err(|error| bad(&error.to_string()))?;
-    let cage = Cage { points: sweep.cage.points, faces: sweep.cage.faces, ..Default::default() };
+/// How sharp a pointed end's tip stays: sharp for three subdivision levels, then smooth.
+///
+/// A tip sharp at every level is a true cone point, which Finish's tiled CAD fit only
+/// approaches linearly, so its deviation grows with the pipe: at the default 0.05 mm a 40 mm
+/// rod of diameter 10 finished at 0.0429 mm, diameter 20 failed at best 0.0789 mm and 40 at
+/// 0.158 mm. With 3 the same rods (4 diameters long) finished at 0.0089, 0.0178 and 0.0355 mm,
+/// and the surface reaches 0.845 of a radius past the end at one section segment (0.923 at
+/// two) instead of the whole radius. 4 reached 0.899 but needed 0.0443 mm at diameter 40;
+/// 2 reached 0.764.
+const TIP: f64 = 3.0;
+
+/// The swept cage with the kernel's sharp rims as creases that stay sharp at every level and
+/// its tips as [`TIP`] creases.
+fn tube(
+    geometry: &dyn PipeGeometry,
+    points: &[Vec3],
+    radius: f64,
+    density: usize,
+    closed: bool,
+    ends: [PipeEnd; 2],
+    directions: [Option<Vec3>; 2],
+) -> Result<Sweep> {
+    let sweep = geometry.sweep(points, radius, density, closed, ends, directions).map_err(|error| bad(&error.to_string()))?;
+    let cage = Cage {
+        points: sweep.cage.points,
+        faces: sweep.cage.faces,
+        edge_creases: sweep.sharp_edges.into_iter().map(|edge| EdgeCrease { edge, sharpness: SHARP }).collect(),
+        vertex_creases: sweep.sharp_points.into_iter().map(|vertex| VertexCrease { vertex, sharpness: TIP }).collect(),
+    };
     cage.validate()?;
     Ok(Sweep { cage, ends: sweep.ends, tangents: sweep.tangents })
 }
