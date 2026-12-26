@@ -539,6 +539,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 rule: usize,
                 /// The name of a new rule made from the body (empty: the rule chosen).
                 new_rule: String,
+                /// Each bend modelled with its radius keeps it, in place of the rule's.
+                keep_radii: bool,
                 /// The body last measured with the Surface Face and Skip Faces picks it was read
                 /// with, and what was read of it or why it is no sheet.
                 measured: Option<((String, Option<Vec3>, Vec<Vec3>), Result<String, String>)>,
@@ -702,7 +704,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
         "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
         "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None, keep_body: false }, convert_inputs()),
-        "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), measured: None }, recognize_inputs()),
+        "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), keep_radii: false, measured: None }, recognize_inputs()),
         "sheet.manage_rules" => {
             let active = app.session.doc.sheet.active.clone();
             let rules = rule_list(app);
@@ -1666,7 +1668,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 render(host, [Field::hint("sm_convert_thin_hint", &hint)]);
             }
         }
-        Sm::Recognize { rule, new_rule, measured } => {
+        Sm::Recognize { rule, new_rule, keep_radii, measured } => {
             // Read again when the body, the Surface Face or the Skip Faces change.
             let key = picked_body(inputs).map(|name| (name, items(inputs, 1).face_points().first().copied(), items(inputs, 2).face_points()));
             if let Some(key) = key
@@ -1684,6 +1686,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 }
                 None => {}
             }
+            // Under the modeled radii it keeps, so it stays in view in a low window.
+            render(
+                host,
+                [Field::toggle("sm_rec_keep_radii", "sheet.recognize.keep_radii", keep_radii).with_help(tr!("sheet.recognize.keep_radii_hint"))],
+            );
             rule_combo(app, host, "sm_rec_rule", rule);
             enter |= render(host, [Field::expr("sm_rec_new_rule", "New Rule", new_rule, solidcraft_ui_text::tr_label("none: the rule above"))]);
         }
@@ -2136,8 +2143,8 @@ fn flange_edges_segmented(inputs: &[SelInput], own: &[(Vec3, String, String)], s
             let mut segs = Vec::with_capacity(list.len());
             for (m, row) in list.iter().enumerate() {
                 let fraction = |k: &str, text: &str| -> Result<f64, String> {
-                    let x =
-                        text.trim().parse::<f64>().map_err(|_| format!("edge {} segment {}: {k} must be a fraction of the edge", n + 1, m + 1))?;
+                    let x = crate::ui_kit::parse_number(text)
+                        .ok_or_else(|| format!("edge {} segment {}: {k} must be a fraction of the edge", n + 1, m + 1))?;
                     if !(0.0..=1.0).contains(&x) {
                         return Err(format!("edge {} segment {}: {k} must be a fraction from 0 to 1", n + 1, m + 1));
                     }
@@ -2224,7 +2231,7 @@ fn add_segment(list: &mut Vec<SegmentRow>) {
         return;
     }
     let i = list.len() - 1;
-    let (Some(from), Some(to)) = (list[i - 1].from.trim().parse::<f64>().ok(), list[i - 1].to.trim().parse::<f64>().ok()) else {
+    let (Some(from), Some(to)) = (crate::ui_kit::parse_number(&list[i - 1].from), crate::ui_kit::parse_number(&list[i - 1].to)) else {
         return;
     };
     let mid = from + (to - from) / 2.0;
@@ -2253,7 +2260,7 @@ fn remove_segment(list: &mut Vec<SegmentRow>, m: usize) {
         list.clear();
         return;
     }
-    let fraction = |text: &str| text.trim().parse::<f64>().ok().filter(|x| x.is_finite() && (0.0..=1.0).contains(x));
+    let fraction = |text: &str| crate::ui_kit::parse_number(text).filter(|x| (0.0..=1.0).contains(x));
     // The relief of the row removed describes the junction at its own end; the row before it takes
     // that end, so it takes the relief too, as it is: `None` clears the stale one it carried.
     // Removing the first stretch leaves no row that ends where it did, so its relief goes.
@@ -2685,7 +2692,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             (if *refold { "sheet.refold" } else { "sheet.unfold" }, p)
         }
-        Sm::Recognize { rule, new_rule, .. } => {
+        Sm::Recognize { rule, new_rule, keep_radii, .. } => {
             let Some(body) = picked_body(inputs) else {
                 return Err("select the body to recognize first".into());
             };
@@ -2708,6 +2715,9 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                     }
                 }
                 name => p["new_rule"] = json!(name),
+            }
+            if *keep_radii {
+                p["keep_radii"] = json!(true);
             }
             ("sheet.recognize", p)
         }
@@ -3129,7 +3139,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             let k = Sm::Convert { rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
             return Some((Kind::Sheet(k), ins, extra));
         }
-        FeatureKind::SheetRecognize { body, face, skip, bends, rule } => {
+        FeatureKind::SheetRecognize { body, face, skip, bends, rule, keep_radii } => {
             let mut ins = recognize_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];
@@ -3143,7 +3153,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             if let Some(i) = ins.get_mut(3) {
                 i.items = bends.iter().filter_map(|p| edge_sel(s, p.0)).collect();
             }
-            let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), measured: None };
+            let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), keep_radii: *keep_radii, measured: None };
             return Some((Kind::Sheet(k), ins, extra));
         }
         FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
