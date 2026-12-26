@@ -6,7 +6,6 @@
 # call the query and delete the site (and its line), or refresh the reason. Seeded 2026-12-18 with the
 # 44 EXACT entries of audit c13 area 4. Sorted.
 crates/doc/src/drawing/dimension.rs:Picker::placed solidcraft_kernel::hlr::hidden_lines_within, Body::edge_curve | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
-crates/doc/src/eval.rs:face_plane Body::closest_to_point (scx_bodyq::closest_to_point) | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
 crates/doc/src/eval.rs:face_samples scx_brep::Face::inner_point | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
 crates/doc/src/eval.rs:off_the_ends solidcraft_kernel::curvature_comb::edge_middle, route::points::edge_end | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
 crates/doc/src/eval.rs:tangent_face_chain solidcraft_kernel::tangent_face_chain_of_faces | kept: conversion owed, seeded 2026-12-18 from audit c13 area 4
