@@ -23,10 +23,6 @@ fn descendants(p: &Value, cmd: &str) -> Result<bool> {
     }
 }
 
-/// Principal moments this close (a share of the largest) count as equal: a round mesh body's
-/// triangles tell its two equal moments apart by about 1e-4, which turns their axes at random.
-const EQUAL_MOMENTS: f64 = 1e-3;
-
 /// The point `about` asks for the inertia tensor about, if any.
 fn about(p: &Value, cmd: &str) -> Result<Option<Vec3>> {
     match p.get("about") {
@@ -796,7 +792,7 @@ fn measure_together(
         }
         (any && sum.iter().flatten().all(|x| x.is_finite())).then_some(sum)
     });
-    let principal = at_centre.and_then(|i| inertia::principal(&i, EQUAL_MOMENTS));
+    let principal = at_centre.and_then(|i| inertia::principal(&i, solidcraft_doc::weigh::EQUAL_MOMENTS));
     let bbox = (!bodies.is_empty()).then_some(BoundingBox { min: bounds.min, max: bounds.max });
     let inertia_about = about.map(|point| {
         let shifted =

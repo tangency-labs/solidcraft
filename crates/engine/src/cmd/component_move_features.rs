@@ -66,8 +66,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     if moved_bodies.iter().any(|b| s.doc.body_components.contains_key(b) || s.doc.body_offsets.contains_key(b)) {
         return Err(bad(cmd, "a body that was transferred between components can't be moved with its features"));
     }
-    // A join or boolean whose inputs would end up in two components.
-    for f in &s.doc.features {
+    // A join or boolean whose inputs would end up in two components. A center of mass only weighs
+    // its bodies, wherever they are placed.
+    for f in s.doc.features.iter().filter(|f| f.kind.weighed_bodies().is_empty()) {
         let mut inputs: BTreeSet<String> = f.kind.input_bodies().into_iter().collect();
         inputs.extend(f.participants.iter().cloned());
         let (inside, outside) =
@@ -355,6 +356,16 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     for sketch in sketches {
         solidcraft_doc::project::capture_missing_sketch_references(doc, sketch, None)?;
     }
+    // A moved body is named after the target's placement now, in each placement of the subassembly
+    // that holds both components.
+    let st = s.model.state();
+    crate::cmd::sketch_project::follow_placements(scratch.doc_mut(), &st, (&s.doc, &st), |_, own, component, path| {
+        if moved_bodies.contains(own) {
+            Some((own.to_string(), dest, carried_path(&s.doc, path, component, dest)?))
+        } else {
+            Some((own.to_string(), component, path.to_vec()))
+        }
+    });
     scratch.refresh();
     keep_axes_with_profiles(&mut scratch, &turned);
     // Any feature that gains an error, moved or left behind, stops the move.

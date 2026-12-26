@@ -4210,7 +4210,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     };
     let previous = s.doc.clone();
     let st = s.model.state();
-    let placed = s.doc.body_frames_with_source(&st);
+    let placed = super::sketch_project::placed_bodies(&s.doc, &st);
     let maker = st.body(&old).ok_or_else(|| bad(cmd, format!("no body `{old}`")))?.feature;
     // A piece a join split off is still its first piece's feature's body, but its name is kept on
     // the join (#30840).
@@ -4219,7 +4219,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     let renames = BTreeMap::from([(old.clone(), name.to_string())]);
     apply_feature_body_renames(s, cmd, fid, &pairs, &renames, &st)?;
     // A sketch projecting the body in another placement of its component keeps it.
-    super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&old, name)));
+    super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&previous, &old, name)));
     s.remember_body_rename(&previous, &old, name);
     if moved {
         // The command changed two names, so the refresh after it can't follow this rename on its
@@ -4398,7 +4398,7 @@ pub(super) fn rename_import_bodies_batch(
     let numbered_note = |old: &str, name: &str, target: &str, why: &str| format!("body {old} is called {name} instead of {target}: {why}");
 
     let before_doc = s.doc.clone();
-    let placed = s.doc.body_frames_with_source(&st);
+    let placed = super::sketch_project::placed_bodies(&s.doc, &st);
     let pairs: Vec<(String, String)> = planned.iter().map(|(old, name, ..)| (old.clone(), name.clone())).collect();
     let renames_btree: BTreeMap<String, String> = pairs.iter().cloned().collect();
 
@@ -4437,7 +4437,7 @@ pub(super) fn rename_import_bodies_batch(
     // freed by an earlier rename in this batch does not collide under WorldNames.
     if !placed.is_empty() {
         let post_st = s.model.state();
-        if super::sketch_project::follow_placed_renames_batch_session(s, &post_st, &placed, &renames_btree) {
+        if super::sketch_project::follow_placed_renames_batch_session(s, &post_st, &before_doc, &placed, &renames_btree) {
             s.refresh();
         }
     }

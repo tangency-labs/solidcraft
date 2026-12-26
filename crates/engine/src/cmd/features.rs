@@ -5022,6 +5022,26 @@ fn combine_placements(s: &Session) -> Vec<(u64, Vec<u64>, solidcraft_doc::Mat)> 
     s.doc.placements()
 }
 
+/// The placement `occurrence` of the design `was` is the independent copy placed by `copy` now:
+/// what names a body there by its placement ([`super::sketch_project::follow_placements`]) names
+/// that body's copy. A step before the copy in the timeline then fails, and says that the body is
+/// made later, instead of taking the body of another placement.
+fn follow_separated(s: &mut Session, was: (&solidcraft_doc::Document, &solidcraft_doc::ModelState), occurrence: u64, copy: Option<u64>) {
+    let through = |frames: Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)>, at: Option<u64>| {
+        let keys = frames.into_iter().map(|(_, own, component, path, _)| (own, component, path));
+        keys.filter(|(.., path)| at.is_some() && path.first().copied() == at).collect::<Vec<_>>()
+    };
+    let st = s.model.state();
+    // The copy holds what the placement holds, in the same order.
+    let old = through(was.0.body_frames_with_source(was.1), Some(occurrence));
+    let new = through(s.doc.body_frames_with_source(&st), copy);
+    let copies: std::collections::HashMap<_, _> = if old.len() == new.len() { old.into_iter().zip(new).collect() } else { Default::default() };
+    super::sketch_project::follow_placements(s.doc_mut(), &st, was, |_, own, component, path| {
+        let here = (own.to_string(), component, path.to_vec());
+        if path.first() == Some(&occurrence) { copies.get(&here).cloned() } else { Some(here) }
+    });
+}
+
 /// The bodies a combine changes or consumes, as one placement of a part: a body of a part that is
 /// placed more than once is copied at its placement into a component of its own (no link), and its
 /// placement is removed from the part, so the other placements keep their link and place.
@@ -5100,6 +5120,7 @@ fn separate_placements(
         // The bodies of the placement, to find each one's copy in the independent one.
         let bodies: Vec<String> = frames.iter().filter(|f| f.2 == comp && f.3 == path).map(|f| f.1.clone()).collect();
         let index = bodies.iter().position(|b| *b == source);
+        let was = (s.doc.clone(), s.model.state());
         let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
         let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
         let copy_occurrence = made["occurrence"].as_u64();
@@ -5108,6 +5129,7 @@ fn separate_placements(
         let placement = std::collections::BTreeSet::from([occurrence]);
         s.doc_mut().remove_pattern_seeds(&placement)?;
         s.doc_mut().remove_occurrences(&placement);
+        follow_separated(s, (&was.0, &was.1), occurrence, copy_occurrence);
         s.refresh();
         frames = combine_frames(s);
         placements = None;

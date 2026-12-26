@@ -4803,6 +4803,47 @@ fn placement_frame_matches_the_occurrence_walk() {
     assert!(doc.placement_frame(&[999_999, child]).is_err());
 }
 
+/// #36623: a placed body has the name the world gives it now and the ones it had before. Each of
+/// them is found, however many are asked for at once, unless another body has that name now or it
+/// fits more than one placement.
+#[test]
+fn placed_bodies_are_found_by_every_name_they_are_asked_for() {
+    let mut doc = Document::new("placed names");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let id = doc.add_feature(FeatureKind::ConstructionPoint { def: crate::construct::PointDef::MassCenter { bodies: Vec::new() } }, None).unwrap();
+    let f = doc.feature_mut(id).unwrap();
+    (f.component, f.body_names) = (part, vec!["Block".into()]);
+    let first = doc.occurrences[0].id;
+    let second = doc.add_occurrence(part, 0, translation(Vec3::new(50.0, 0.0, 0.0))).unwrap();
+    let found = |doc: &Document, wanted: &[&str]| {
+        let placed = doc.placed_bodies_named(&wanted.iter().copied().collect());
+        assert!(placed.iter().all(|(_, own, component, ..)| own == "Block" && *component == part));
+        let mut placed: Vec<_> = placed.into_iter().map(|(name, _, _, path, _)| (name, path)).collect();
+        placed.sort();
+        placed
+    };
+    let key = |id: u64| format!("\"Block\"@occ[{id}]");
+    let (key1, key2) = (key(first), key(second));
+    let of = |names: &[(&str, u64)]| {
+        let mut names: Vec<_> = names.iter().map(|(name, id)| (name.to_string(), vec![*id])).collect();
+        names.sort();
+        names
+    };
+    // The one it has now with an older one, and two older ones.
+    let second_by = [("Block (Part:2)", second), (key2.as_str(), second)];
+    assert_eq!(found(&doc, &second_by.map(|n| n.0)), of(&second_by));
+    let first_by = [("Block", first), ("Block (Part:1)", first), (key1.as_str(), first)];
+    assert_eq!(found(&doc, &first_by.map(|n| n.0)), of(&first_by));
+    assert_eq!(found(&doc, &["Block (Part:1)", &key1]), of(&first_by[1..]));
+    // A name with a slash makes the key the name it has now.
+    let other = doc.add_component(Some("Nut 1/2"), 0).unwrap();
+    assert_eq!(found(&doc, &second_by.map(|n| n.0)), of(&second_by));
+    // A label that fits both placements is neither's; the keys still are each one's.
+    doc.occurrences.iter_mut().find(|o| o.id == second).unwrap().name = "Part:1".into();
+    assert_eq!(found(&doc, &["Block (Part:1)", &key1, &key2]), of(&[(&key1, first), (&key2, second)]));
+    assert_ne!(other, part);
+}
+
 /// A datum resolves through its placement's frame at evaluation time: two parents of one child
 /// give two distinct world planes, and moving the child moves both of them with it.
 #[test]
