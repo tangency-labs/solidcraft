@@ -320,6 +320,42 @@ pub(crate) struct TraceEnds {
     /// Such a trace is closed onto its end point; else it is left as it is, and noted.
     pub(crate) closed: bool,
     left_short: Arc<AtomicBool>,
+    /// What a trace does that starts along a side of a surface, or touches one.
+    pub(crate) at_sides: SideTraces,
+}
+
+/// What a round's traces do at a side of a surface they start along or only touch (not upstream,
+/// tangency-labs/solidcraft#36044, tangency-labs/solidcraft#38770). A clone notes into the same
+/// record, as [`TraceEnds`]' do.
+#[derive(Clone, Debug)]
+pub(crate) enum SideTraces {
+    /// They stop there, as upstream.
+    Stop,
+    /// They stop there, and it is noted that they could be followed.
+    Note(Arc<AtomicBool>),
+    /// They are followed on into the surface.
+    Follow,
+}
+
+impl Default for SideTraces {
+    fn default() -> Self {
+        Self::Note(Arc::default())
+    }
+}
+
+impl SideTraces {
+    /// Whether a trace that comes to such a place is looked at.
+    pub(crate) const fn looks(&self) -> bool {
+        !matches!(self, Self::Stop)
+    }
+
+    /// Whether the trace that came to such a place is followed; noted where it is not.
+    pub(crate) fn follows(&self) -> bool {
+        if let Self::Note(met) = self {
+            met.store(true, Ordering::Relaxed);
+        }
+        matches!(self, Self::Follow)
+    }
 }
 
 impl TraceEnds {
@@ -4134,12 +4170,34 @@ impl Kernel {
         let ends = TraceEnds {
             closed,
             left_short: Arc::default(),
+            at_sides: self.caches.trace_ends.at_sides.clone(),
         };
         let left_short = Arc::clone(&ends.left_short);
         let held = std::mem::replace(&mut self.caches.trace_ends, ends);
         let out = f(self);
         self.caches.trace_ends = held;
         (out, left_short.load(Ordering::Relaxed))
+    }
+
+    /// Runs `f` with every trace of a round that starts along a side of a surface, or touches one,
+    /// followed on into the surface (`follow`) or stopped there as upstream, and gives with its
+    /// result whether one was stopped so; then restores the previous mode
+    /// (tangency-labs/solidcraft#36044, tangency-labs/solidcraft#38770).
+    pub fn with_side_traces_followed<T>(
+        &mut self,
+        follow: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let met = Arc::<AtomicBool>::default();
+        let mode = if follow {
+            SideTraces::Follow
+        } else {
+            SideTraces::Note(Arc::clone(&met))
+        };
+        let held = std::mem::replace(&mut self.caches.trace_ends.at_sides, mode);
+        let out = f(self);
+        self.caches.trace_ends.at_sides = held;
+        (out, met.load(Ordering::Relaxed))
     }
 
     /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).

@@ -1,0 +1,1 @@
+offset: a round refused as in 0.73.0 is tried once more with the curves that touch the side of a surface followed on; every other result stays (#36044, #38770)
