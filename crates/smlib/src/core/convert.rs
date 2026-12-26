@@ -2501,14 +2501,24 @@ fn ieee_remainder(x: f64, y: f64) -> f64 {
     x - n * y
 }
 
+/// The faces [`flat_to_brep_data`] has a second reading of.
+#[derive(Default)]
+struct Offered {
+    /// Their places in the arrays.
+    faces: Vec<usize>,
+    /// Whether one of them is on the cylinder written, with the one found in its form second.
+    found: bool,
+}
+
 /// `FlatToBrepData`: the validated arrays as `SmBrepData`. Edges are `[face edges, wire edges]`,
 /// vertices `[point-shell vertices, vertices]`, edgeuses `[wire edgeuses, face edgeuses]`.
 /// A cylinder face with two readings is on its second where `second` names the face, and else on
 /// its first: its NURBS form, then the cylinder [`checked_cylinder_on_written_form`] gives; or the
 /// written cylinder, then the found one ([`written_cylinder_unless_found_is_it`]). The second value
-/// names the faces that have two.
-fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, second: &[usize]) -> Result<(BrepData, Vec<usize>)> {
-    let mut offered = Vec::new();
+/// names the faces that have two. With `cylinders_as_found` in the arrays ([`Arrays`]) the found
+/// cylinder is the only reading.
+fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, second: &[usize]) -> Result<(BrepData, Offered)> {
+    let mut offered = Offered::default();
     let xsect = get(f.r(TOLERANCE), 0)?;
     let zone = xsect / 2.0;
     let mut d = BrepData::new(UNSURE, DataSourceType::default());
@@ -2668,14 +2678,15 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, second: &[usize]) -> Res
                 let (first, other) = match found {
                     None => (None, checked_cylinder_on_written_form(k, f, j_cyl, &nurbs)?),
                     // a cylinder the test found off its written one by rounding: the written one (#29904)
-                    Some(cylinder) if !f.0.preserve_thread_cylinders => {
+                    Some(cylinder) if !f.0.preserve_thread_cylinders && !f.0.cylinders_as_found => {
                         let (first, other) = written_cylinder_unless_found_is_it(k, f, j_cyl, &nurbs, cylinder)?;
+                        offered.found |= other.is_some();
                         (Some(first), other)
                     }
                     found => (found, None),
                 };
                 if other.is_some() {
-                    offered.push(i);
+                    offered.faces.push(i);
                 }
                 if second.contains(&i) { other.or(first) } else { first }
             } else {
@@ -2952,29 +2963,40 @@ fn extent2d(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<Extent2d> {
 /// trims or analytic conversion made; it heals unless `SOURCE` says SMLib wrote the arrays.
 #[cfg(test)]
 pub(crate) fn from_arrays(a: &Arrays) -> Result<Body> {
-    from_arrays_with_shell_order(a, false).map(|(body, _)| body)
+    from_arrays_with_shell_order(a, false).map(|made| made.body)
+}
+
+/// A body read from arrays.
+pub(crate) struct FromArrays {
+    pub(crate) body: Body,
+    /// Every region lists its enclosing shell first by proof.
+    pub(crate) shell_order_proven: bool,
+    /// A cylinder face has another reading, the cylinder found in its form
+    /// ([`written_cylinder_unless_found_is_it`]).
+    pub(crate) found_cylinders: bool,
 }
 
 /// Reuse an enclosing shell order only for trusted arrays exported from a checked body.
-pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> Result<(Body, bool)> {
+pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> Result<FromArrays> {
     let f = In(a);
     let s = validate(&f).ok_or(Error::Record(crate::import::Unsupported::Invalid("flat arrays")))?;
-    let (b, proven) = run("BrepFromFlat", |k| Ok(brep_from_flat(k, &f, &s, shell_order_proven)))??;
-    Ok((Body::from_kernel(b), proven))
+    let (b, shell_order_proven, found_cylinders) = run("BrepFromFlat", |k| Ok(brep_from_flat(k, &f, &s, shell_order_proven)))??;
+    Ok(FromArrays { body: Body::from_kernel(b), shell_order_proven, found_cylinders })
 }
 
-fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: bool) -> Result<(Brep, bool)> {
+/// The B-rep, whether its shell order is proven, and [`FromArrays::found_cylinders`].
+fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: bool) -> Result<(Brep, bool, bool)> {
     let (mut data, offered) = flat_to_brep_data(k, f, s, &[])?;
     let mut b = brep_from_data(k, f, &mut data)?;
     // The tests leave UV curves, caches, and raised tolerances on the B-rep they run on, so they
     // run on a copy: where no face fails them, the B-rep returned is the one built from the first
     // readings, untouched. With the tests run on that B-rep itself, the check refused very thin
     // holes far from the origin that build without them (#32254).
-    let failing = if offered.is_empty() {
+    let failing = if offered.faces.is_empty() {
         Vec::new()
     } else {
         let mut probe = b.clone_for_trial().map_err(sc("SmBrep::Copy"))?;
-        faces_failing_seam_tests(k, &mut probe, &offered)?
+        faces_failing_seam_tests(k, &mut probe, &offered.faces)?
     };
     if !failing.is_empty() {
         let (mut data, _) = flat_to_brep_data(k, f, s, &failing)?;
@@ -2989,7 +3011,7 @@ fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: boo
     // order). Other data can go through the healer before the order is checked.
     let trusted = f.i(SOURCE).first() == Some(&1);
     let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b)?;
-    Ok((b, proven))
+    Ok((b, proven, offered.found))
 }
 
 /// Which of the `faces` (by their place in the arrays, which is their id in the new B-rep) the

@@ -59,6 +59,9 @@ pub struct Arrays {
     /// Preserve certified cylindrical labels on plain or rounded shafts and retained screw
     /// walls so later cuts and offsets use their written axes and radii.
     pub(crate) preserve_thread_cylinders: bool,
+    /// Read each cylinder face as the cylinder found in its NURBS form, not as the one written
+    /// ([`crate::Brep::from_record_cylinders_as_found`]).
+    pub(crate) cylinders_as_found: bool,
 }
 
 impl Arrays {
@@ -862,15 +865,14 @@ impl crate::Brep {
     }
 
     fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> crate::Result<crate::Brep> {
-        let (body, proven) = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
-        Ok(Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) })
+        let made = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
+        Ok(Self { enclosing_shell_order_proven: made.shell_order_proven, found_cylinders: made.found_cylinders, ..Self::made_core(made.body) })
     }
 
     /// Rebuild only the canonical record of a body whose enclosing shells were checked.
     pub(crate) fn from_proven_shell_order(record: &b::Brep) -> crate::Result<Self> {
         let arrays = arrays(record, true).map_err(crate::Error::Record)?;
-        let (body, proven) = crate::core::from_arrays_with_shell_order(&arrays, true)?;
-        let rebuilt = Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) }.adopt(record).and_then(|b| b.sided(&arrays));
+        let rebuilt = Self::from_arrays_with_shell_order(&arrays, true).and_then(|b| b.adopt(record)).and_then(|b| b.sided(&arrays));
         crate::trace::imported(&rebuilt, record, true, false);
         rebuilt
     }
@@ -889,6 +891,27 @@ impl crate::Brep {
             .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)));
         crate::trace::imported(&r, brep, trusted, false);
         r
+    }
+
+    /// [`crate::Brep::from_record_unchecked`] with each cylinder face read as the cylinder found in
+    /// its NURBS form. Far from the origin that one and the one written part by the rounding of the
+    /// coordinates, and an operation near a touching contact can build with one and be refused with
+    /// the other. For a body whose ordinary import has such a face
+    /// ([`crate::Brep::has_found_cylinders`]).
+    pub fn from_record_cylinders_as_found(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::Result<crate::Brep> {
+        let r = arrays(brep, trusted).map_err(crate::Error::Record).and_then(|mut a| {
+            a.cylinders_as_found = true;
+            Self::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a))
+        });
+        crate::trace::imported(&r, brep, trusted, false);
+        r
+    }
+
+    /// Whether a cylinder face of this body, imported from its record, is on the cylinder written
+    /// where the one found in its form is another
+    /// ([`crate::Brep::from_record_cylinders_as_found`]).
+    pub fn has_found_cylinders(&self) -> bool {
+        self.found_cylinders
     }
 
     /// Import round shaft stock with its written cylinder labels, where SMLib

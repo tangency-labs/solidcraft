@@ -12,12 +12,15 @@ pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all
 pub(crate) use smlib::{refuse_ahead, tries};
 
 mod smlib {
+    use std::cell::Cell;
+
     use solidcraft_smlib::{BooleanOp, CheckLevel};
 
     use crate::body::Body;
     use crate::history::History;
     use crate::native::{
-        body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand, smlib_shared_operand_ordered,
+        body_from_smlib_ordered, smlib_operand_cylinders_as_found, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand,
+        smlib_shared_operand_ordered,
     };
     use crate::ops::BoolOp;
     use crate::validation::Step;
@@ -160,13 +163,22 @@ mod smlib {
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
     /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
+    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]). Where all
+    /// of that fails and an operand has a cylinder face read as written though its form gives
+    /// another (far from the origin the two part by the coordinates' rounding), it is all done once
+    /// more with the ones found in the forms, and that answer is taken where it passes: a pin that
+    /// touches a ball from inside, 50 m out, builds with one and is refused with the other (#38873).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
-        let contacts = || {
+        let sound = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
+        let other = Cell::new(false);
+        let contacts = |cylinders: Cylinders| {
             solidcore_ops::session::settling_splits_held(
-                || boolean_as_read(a, b, op),
+                || match cylinders {
+                    Cylinders::Written => boolean_as_read(a, b, op, &other),
+                    Cylinders::Found => combine(a, b, smlib_operand_cylinders_as_found(a)?, smlib_operand_cylinders_as_found(b)?, op),
+                },
                 |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
                 |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
@@ -175,7 +187,7 @@ mod smlib {
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the second way now
-            let made = contacts();
+            let made = contacts(Cylinders::Written);
             match &made {
                 Ok(Some(body)) => {
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
@@ -191,8 +203,23 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
+        let attempt = |cylinders: Cylinders| settled(&[a, b], || contacts(cylinders), sound);
+        let mut made = attempt(Cylinders::Written);
+        if other.get() && !sound(&made) {
+            let again = attempt(Cylinders::Found);
+            if again.as_ref().is_err_and(stopped) || sound(&again) {
+                made = again;
+            }
+        }
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
+    }
+
+    /// How a boolean's operands have their cylinder faces: as the cylinders written, or as those
+    /// found in the faces' forms ([`solidcraft_smlib::Brep::from_record_cylinders_as_found`]).
+    #[derive(Clone, Copy)]
+    enum Cylinders {
+        Written,
+        Found,
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -332,8 +359,9 @@ mod smlib {
         matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
     }
 
-    /// [`boolean`] with the contacts read as this thread's calls read them.
-    fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    /// [`boolean`] with the contacts read as this thread's calls read them. `other` is set where an
+    /// operand has a cylinder face whose form gives another cylinder than the one it is on.
+    fn boolean_as_read(a: &Body, b: &Body, op: BoolOp, other: &Cell<bool>) -> Result<Option<Body>> {
         #[cfg(test)]
         TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;
@@ -366,7 +394,9 @@ mod smlib {
             Some(sa) => sa,
             None => smlib_operand_to_consume(a)?,
         };
-        combine(a, b, sa, smlib_operand_to_consume(b)?, op)
+        let sb = smlib_operand_to_consume(b)?;
+        other.set(other.get() || sa.0.has_found_cylinders() || sb.0.has_found_cylinders());
+        combine(a, b, sa, sb, op)
     }
 
     /// [`boolean`] of `a` and `b` as SMLib's `sa` and `sb`, each with its numbering.

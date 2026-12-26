@@ -133,6 +133,15 @@ impl crate::Body {
         solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
     }
 
+    /// [`Body::smlib_import`] with each cylinder face on the cylinder found in its form
+    /// ([`solidcraft_smlib::Brep::from_record_cylinders_as_found`]): disposable, for one operation.
+    pub(crate) fn smlib_import_cylinders_as_found(&self) -> solidcraft_smlib::Result<solidcraft_smlib::Brep> {
+        let own = self.own().unwrap_or(self);
+        let fast = own.unchecked_faces();
+        carries(&fast);
+        solidcraft_smlib::Brep::from_record_cylinders_as_found(own.record(), true, &fast)
+    }
+
     /// Disposable SMLib round shaft stock, preserving its certified cylinders.
     pub(crate) fn smlib_import_round_shaft(&self) -> solidcraft_smlib::Result<Option<solidcraft_smlib::Brep>> {
         let own = self.own().unwrap_or(self);
