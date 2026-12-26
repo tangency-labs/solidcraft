@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use solidcraft_engine::io::vfs::PathScope;
@@ -29,10 +29,35 @@ pub struct SessionConfig {
     pub open: Option<std::path::PathBuf>,
 }
 
-/// The live sessions, by id.
+/// The sessions that have a thread, by id; `None`: ended, but its thread is still at work.
+type Table = Arc<Mutex<HashMap<String, Option<Sender<Job>>>>>;
+
+/// How long a new session waits for one that just ended to give up its place.
+const ENDING_WAIT: Duration = Duration::from_secs(1);
+
+/// The MCP sessions of this server.
 pub struct Sessions {
     config: SessionConfig,
-    live: Arc<Mutex<HashMap<String, Sender<Job>>>>,
+    live: Table,
+}
+
+/// A session's place among `--max-sessions`, given up when its thread is done, however it ends.
+struct Place {
+    live: Table,
+    id: String,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Ok(mut l) = self.live.lock() {
+            l.remove(&self.id);
+        }
+    }
+}
+
+/// End the session `id`: it takes no more requests, and keeps its place while it works.
+fn end(live: &Table, id: &str) -> bool {
+    live.lock().ok().and_then(|mut l| l.get_mut(id)?.take()).is_some()
 }
 
 impl Sessions {
@@ -56,7 +81,7 @@ impl Sessions {
         let line = msg.to_string();
         let (reply_tx, reply_rx) = mpsc::channel();
         if tx.send((line, reply_tx)).is_err() {
-            self.end(&id);
+            end(&self.live, &id);
             return Err(HttpError::new(404, "the session ended; initialize again"));
         }
         let reply = reply_rx.recv().map_err(|_| HttpError::new(500, "the session stopped while answering"))?;
@@ -67,35 +92,46 @@ impl Sessions {
         Ok(response.with("Mcp-Session-Id", id))
     }
 
-    /// `DELETE /mcp`: end the session now.
+    /// `DELETE /mcp`: end the session. A call it is working on still finishes.
     pub fn delete(&self, id: Option<&str>) -> Result<Response, HttpError> {
         let id = id.ok_or_else(|| HttpError::new(400, "send the Mcp-Session-Id header of the session to end"))?;
-        if self.end(id) { Ok(Response::empty(204)) } else { Err(HttpError::new(404, "no such session")) }
+        if end(&self.live, id) { Ok(Response::empty(204)) } else { Err(HttpError::new(404, "no such session")) }
     }
 
     fn lookup(&self, id: &str) -> Option<Sender<Job>> {
-        self.live.lock().ok()?.get(id).cloned()
+        self.live.lock().ok()?.get(id).cloned().flatten()
     }
 
-    fn end(&self, id: &str) -> bool {
-        self.live.lock().ok().and_then(|mut l| l.remove(id)).is_some()
+    /// A place for the session `id`, or why there is none.
+    fn claim(&self, id: &str, tx: Sender<Job>) -> Result<Place, HttpError> {
+        let until = Instant::now() + ENDING_WAIT;
+        loop {
+            let mut live = self.live.lock().map_err(|_| HttpError::new(500, "the session table is broken"))?;
+            if live.len() < self.config.max_sessions {
+                live.insert(id.to_string(), Some(tx));
+                return Ok(Place { live: Arc::clone(&self.live), id: id.to_string() });
+            }
+            // One that ended with nothing left to do is gone in a moment.
+            if live.values().all(Option::is_some) || Instant::now() >= until {
+                return Err(HttpError::new(
+                    503,
+                    format!("{} MCP sessions are open or finishing a call, the most this server takes; end one first", live.len()),
+                ));
+            }
+            drop(live);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// A new session on a thread of its own.
     fn start(&self) -> Result<(String, Sender<Job>), HttpError> {
         let id = solidcraft_control::server::new_token().ok_or_else(|| HttpError::new(500, "no random numbers for a session id"))?;
         let (tx, rx) = mpsc::channel::<Job>();
-        {
-            let mut live = self.live.lock().map_err(|_| HttpError::new(500, "the session table is broken"))?;
-            if live.len() >= self.config.max_sessions {
-                return Err(HttpError::new(503, format!("{} MCP sessions are open, the most this server takes; end one first", live.len())));
-            }
-            live.insert(id.clone(), tx.clone());
-        }
+        let place = self.claim(&id, tx.clone())?;
         let config = self.config.clone();
-        let live = Arc::clone(&self.live);
-        let thread_id = id.clone();
         let spawned = std::thread::Builder::new().name("mcp-session".into()).spawn(move || {
+            // Dropped last, once the session and its design are gone.
+            let held = place;
             let start = config.open.as_ref().map(|p| {
                 solidcraft_engine::io::vfs::scoped(Some(config.scope.clone()), || crate::load_checked(&p.to_string_lossy(), config.param_check))
             });
@@ -116,9 +152,7 @@ impl Sessions {
                         let _ = reply.send(server.handle_line(&line));
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        if let Ok(mut l) = live.lock() {
-                            l.remove(&thread_id);
-                        }
+                        end(&held.live, &held.id);
                         solidcraft_engine::note!(
                             "solidcraft serve: an MCP session ended after {} minutes without a request",
                             config.idle.as_secs() / 60
@@ -130,7 +164,6 @@ impl Sessions {
             }
         });
         if let Err(e) = spawned {
-            self.end(&id);
             return Err(HttpError::new(503, format!("could not start a session: {e}")));
         }
         Ok((id, tx))
@@ -219,17 +252,40 @@ pub fn info(config: &SessionConfig) -> Value {
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_idle_session_ends_and_frees_its_place() {
-        let sessions = Sessions::new(SessionConfig {
+    fn one_session(idle: Duration) -> Sessions {
+        Sessions::new(SessionConfig {
             scope: PathScope::new([std::env::temp_dir()]),
             options: solidcraft_mcp::Options::default(),
             param_check: ParamCheck::Off,
             plugins: false,
-            idle: Duration::from_millis(20),
+            idle,
             max_sessions: 1,
             open: None,
-        });
+        })
+    }
+
+    #[test]
+    fn a_deleted_session_keeps_its_place_until_its_thread_is_done() {
+        let sessions = one_session(Duration::from_secs(60));
+        // Deleted between two calls, it makes room at once.
+        for _ in 0..20 {
+            let (id, _) = sessions.start().map_err(|e| e.message).unwrap();
+            assert!(sessions.delete(Some(&id)).is_ok());
+            assert!(sessions.lookup(&id).is_none(), "it takes no more requests");
+        }
+        // `at_work` is what a thread holds that is still working when its session is deleted.
+        let (tx, _rx) = mpsc::channel();
+        let at_work = sessions.claim("at work", tx).map_err(|e| e.message).unwrap();
+        assert!(sessions.delete(Some("at work")).is_ok());
+        assert_eq!(sessions.delete(Some("at work")).err().map(|e| e.status), Some(404));
+        assert_eq!(sessions.start().err().map(|e| e.status), Some(503), "it still counts");
+        drop(at_work);
+        assert!(sessions.start().is_ok(), "its place is free");
+    }
+
+    #[test]
+    fn an_idle_session_ends_and_frees_its_place() {
+        let sessions = one_session(Duration::from_millis(20));
         let (id, _tx) = sessions.start().map_err(|e| e.status).unwrap();
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while sessions.lookup(&id).is_some() {

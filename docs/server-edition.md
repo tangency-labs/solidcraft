@@ -145,7 +145,7 @@ solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen ADDR:PORT] [--web DIR] [--
 | `--web DIR` | none | The browser app's files (the release's `solidcraft-web-<version>.zip`, unzipped, or `dist/web`). Without it, `/` answers 404 and only the API and MCP are served. These files need no token, so this folder and the one served may not be the same or lie inside each other: the server won't start. |
 | `SOLIDCRAFT_SERVE_TOKEN` / `--token-file FILE` | required | The access token (see below). There is no `--token`: arguments are visible to every user in the process list. |
 | `--no-token` | off | No token, for use on this computer only (see the quick start). |
-| `--max-sessions N` | 4 | MCP sessions at once. Each has its own design in memory. |
+| `--max-sessions N` | 4 | MCP sessions at once. Each has its own design in memory. A session that was ended while it worked on a call counts until that call is done. |
 | `--session-idle MINUTES` | 30 | An MCP session with no request for this long ends, and its unsaved design with it. |
 | `--max-upload SIZE` | 256MB | The largest file the HTTP API takes in one request. |
 | `--allow-origin ORIGIN` | none | Another origin allowed to call the API from a browser (see the threat model). Behind a reverse proxy that rewrites `Host`, give each public origin here, such as `--allow-origin https://cad.example.com`; a proxy that passes `Host` on needs none. |
@@ -249,7 +249,9 @@ storage, exactly as now.
 - `initialize` starts a session. Its reply carries `Mcp-Session-Id`, and every later request must
   send it back. A request without it (other than `initialize`) gets `400`; an ended or unknown
   session gets `404`, which tells the client to initialize again.
-- `DELETE /mcp` with `Mcp-Session-Id` ends that session at once.
+- `DELETE /mcp` with `Mcp-Session-Id` ends that session: it takes no more requests. A call it is
+  already working on still finishes, a save included, and the session counts towards
+  `--max-sessions` until then.
 - `GET /mcp` answers `405`: there is no server-to-client stream.
 
 The tools, their arguments and their results are those of docs/mcp.md, headless. What differs:
@@ -420,7 +422,7 @@ temporary folder and checks, over real HTTP:
 - a file marked read-only on disk is not replaced or deleted, by the API or by an MCP `save`, and a
   folder that is read-only or gone gives an error that says so.
 
-`--session-idle` is a unit test in `apps/solidcraft-cli/src/serve/mcp.rs`.
+`--session-idle`, and the place an ended session keeps while it works, are unit tests in `apps/solidcraft-cli/src/serve/mcp.rs`.
 
 The Docker image gets `packaging/docker/smoke-test-server.sh`: it runs read-only, the app and its
 caching headers are served, `health` answers, the API and MCP refuse a request without the token,
