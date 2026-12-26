@@ -633,6 +633,7 @@ impl Builder {
                 extend_to_face: false,
                 to_snapped_face: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation,
             targets,

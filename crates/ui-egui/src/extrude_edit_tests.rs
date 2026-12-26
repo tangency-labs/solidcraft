@@ -1922,6 +1922,61 @@ fn taper_angle_2_starts_from_the_first_sides_taper() {
     assert_eq!(extent(&h).taper2.as_deref(), Some("5 deg"));
 }
 
+/// Profile Offset (#36512) is typed in the Extrude window, moves every wall of the part by it, and
+/// is there again when the part is edited: kept by an OK that changes nothing else, and as drawn
+/// again once cleared. A thin wall shows no such field and is sent none, whatever was typed.
+#[test]
+fn profile_offset_is_typed_kept_and_cleared_in_the_window() {
+    let mut h = make(json!({}));
+    let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+    let field = "dialog:ui.profile_offset";
+    let set = |h: &mut Harness, text: &str| {
+        h.step(&json!({"click":{"handle":field}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"key":"Backspace"})).unwrap();
+        if !text.is_empty() {
+            h.step(&json!({"text":text})).unwrap();
+        }
+    };
+    let ok = |h: &mut Harness| {
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    };
+    let grown = |h: &Harness, d: f64| {
+        let b = bounds(h);
+        for (got, want) in [(b.min.x, -d), (b.min.y, -d), (b.max.x, 10.0 + d), (b.max.y, 10.0 + d), (b.min.z, 0.0), (b.max.z, 10.0)] {
+            assert!((got - want).abs() < 1e-6, "moved by {d}: {b:?}");
+        }
+    };
+    assert_eq!(extent(&h).profile_offset, None);
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    set(&mut h, "0.2 mm");
+    ok(&mut h);
+    assert_eq!(extent(&h).profile_offset.as_deref(), Some("0.2 mm"));
+    grown(&h, 0.2);
+    // A saved offset opens Advanced, and an OK that changes nothing keeps it.
+    open(&mut h);
+    assert!(crate::scenario::handle_at(field).is_some(), "shown at once");
+    ok(&mut h);
+    assert_eq!(extent(&h).profile_offset.as_deref(), Some("0.2 mm"));
+    grown(&h, 0.2);
+    // Thin Extrude hides the field and leaves its text out.
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Thin Extrude"}})).unwrap();
+    h.frames(4);
+    assert!(crate::scenario::handle_at(field).is_none(), "not offered for a thin wall");
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["thin"], json!(true), "{:?}", commands[0]);
+    assert!(commands[0].1["params"].get("profile_offset").is_none(), "{:?}", commands[0]);
+    h.step(&json!({"click":{"handle":"dialog:Thin Extrude"}})).unwrap();
+    h.frames(4);
+    set(&mut h, "");
+    ok(&mut h);
+    assert_eq!(extent(&h).profile_offset, None);
+    grown(&h, 0.0);
+}
+
 /// Surface Extrude's Extent Type takes To Object (#16537): the window adds Extrude's To Object
 /// input, OK makes the surface end at the face picked there, and editing it again shows the
 /// same extent and pick.

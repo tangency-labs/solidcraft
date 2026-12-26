@@ -1966,14 +1966,14 @@ mod tests {
         let regions = crate::select_profiles(solved, &crate::ProfileSel::All).unwrap();
         let raw = solidcraft_kernel::extrude(&solved.plane, &regions, 0., 10.).unwrap();
         assert!(
-            crate::config::extrude_cap_bindings(solved, &raw, 0).is_none(),
+            crate::config::extrude_cap_bindings(solved, &raw, 0, None).is_none(),
             "exhausted certification work must leave the complete producer uncertified"
         );
-        let bindings = crate::config::extrude_cap_bindings(solved, &raw, 10_000_000).unwrap();
+        let bindings = crate::config::extrude_cap_bindings(solved, &raw, 10_000_000, None).unwrap();
         assert_eq!(bindings.iter().flatten().flatten().count(), 4, "two profiles each retain both exact caps within budget");
         let mut duplicate = raw.clone();
         duplicate.extend(raw);
-        let ambiguous = crate::config::extrude_cap_bindings(solved, &duplicate, 10_000_000).unwrap();
+        let ambiguous = crate::config::extrude_cap_bindings(solved, &duplicate, 10_000_000, None).unwrap();
         assert!(ambiguous.iter().flatten().all(Option::is_none), "duplicated profile identities cannot stamp ambiguous caps");
         let body = &state.bodies[0];
         let index = body
@@ -1996,6 +1996,59 @@ mod tests {
         if doc.resolve_face_anchor(&anchor, 0, &changed).is_ok() {
             let current = changed.body(&anchor.target.body).unwrap().mesh().bounds();
             assert!((current.min.x - bounds.min.x).abs() < 1e-9, "a same-role cap of the other profile must never replace the source");
+        }
+    }
+    /// A Profile Offset (#36512) changes no certificate: the caps and sides of the moved profile
+    /// stand for the curves they were drawn as, so a face a configuration colours, or a sketch on
+    /// a cap is attached to, is found again when an offset is added or changed.
+    #[test]
+    fn a_moved_profile_keeps_the_certificates_of_the_curves_it_was_drawn_as() {
+        use cad_values::Vec2;
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        for square in [[0., 0., 30., 0., 30., 20., 0., 20.], [10., 5., 10., 12., 20., 12., 20., 5.]] {
+            let points: Vec<_> = square.chunks(2).map(|p| sketch.add_point(Vec2::new(p[0], p[1]), None).unwrap()).collect();
+            for edge in 0..4 {
+                sketch.add_line_pts(points[edge], points[(edge + 1) % 4], None).unwrap();
+            }
+        }
+        let certificates = |offset: Option<&str>| {
+            let mut doc = Document::default();
+            let source =
+                doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sketch.clone() }, None).unwrap();
+            let mut extent: crate::Extent = serde_json::from_value(serde_json::json!({"distance":"10"})).unwrap();
+            extent.profile_offset = offset.map(Into::into);
+            let kind = FeatureKind::Extrude {
+                thin: None,
+                sketch: crate::SketchId(source),
+                profiles: crate::ProfileSel::Indices { indices: vec![0] },
+                extent,
+                operation: crate::Operation::NewBody,
+                targets: vec![],
+                target_features: Vec::new(),
+            };
+            doc.add_feature(kind, None).unwrap();
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            let state = model.state();
+            let sources = state.bodies[0].body.face_sources().unwrap();
+            // Without the planes, which the offset moves the sides' of.
+            let mut found: Vec<String> = sources
+                .iter()
+                .filter_map(|s| match s {
+                    Some(solidcraft_kernel::FaceSource::CertifiedExtrudeCap { sketch, high, outer, holes, .. }) => {
+                        Some(format!("cap {sketch} {high} {outer:?} {holes:?}"))
+                    }
+                    Some(solidcraft_kernel::FaceSource::CertifiedExtrudeSide { sketch, curve, .. }) => Some(format!("side {sketch} {curve}")),
+                    _ => None,
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let drawn = certificates(None);
+        assert_eq!(drawn.len(), 10, "eight sides and two caps: {drawn:?}");
+        for offset in ["0.4 mm", "-1 mm"] {
+            assert_eq!(certificates(Some(offset)), drawn, "{offset}");
         }
     }
     #[test]

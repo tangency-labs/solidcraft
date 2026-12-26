@@ -876,6 +876,15 @@ pub struct Extent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "To offset 2")]
     pub to_offset2: Option<Expr>,
+    /// Profile Offset (#36512): every side of the profile moved by this before it is extruded,
+    /// outwards when positive (its islands shrink) and into the material when negative, so a part
+    /// and the pocket it goes into are drawn once and the play is kept in one of them (expression;
+    /// [`solidcraft_sketch::offset_regions`]). Each side keeps the name of the curve it was drawn
+    /// as. Not for a thin wall or a surface extrude. Declared after the other inputs: a build
+    /// without it pairs the saved input names by their order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Profile offset")]
+    pub profile_offset: Option<Expr>,
     /// From Object on a face at a slant to the extrusion starts on a plane parallel to the
     /// sketch, at the level where the face meets the middle of the profiles, instead of on the
     /// face. Designs saved before From Object followed a slanted face open with it set, so they

@@ -1113,6 +1113,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if extent.taper2.is_some() {
                 return Err(DocError::Invalid("not supported yet: a second taper (`taper2`) on a surface extrude".into()));
             }
+            if extent.profile_offset.is_some() {
+                return Err(DocError::Invalid("not supported yet: a profile offset on a surface extrude; offset the curves in the sketch".into()));
+            }
             if *to_next && extent.to.is_some() {
                 return Err(DocError::Invalid("a surface extrude goes To Next or To Object, not both".into()));
             }

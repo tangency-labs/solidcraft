@@ -709,14 +709,30 @@ impl SurfaceSheet {
         drawn: &[Region2],
         chart: &dyn Fn(Vec2) -> Vec2,
     ) {
+        let sides = drawn.iter().flat_map(|r| r.loops()).flat_map(|l| &l.segs).map(|s| (*s, *s));
+        self.name_hole_sides(panel, hole, feature, ss, sides, chart);
+    }
+
+    /// [`Self::name_hole`] for a profile whose sides may lie off their curves: each of `sides` is a
+    /// side where the cut has it, which says where the wall is, and as it was drawn, which says
+    /// what curve names it (a Profile Offset moves the first off the second).
+    pub(crate) fn name_hole_sides(
+        &mut self,
+        panel: &str,
+        hole: &Loop2,
+        feature: u64,
+        ss: &crate::SolvedSketch,
+        sides: impl Iterator<Item = (Seg2, Seg2)>,
+        chart: &dyn Fn(Vec2) -> Vec2,
+    ) {
         let small = (self.thickness * 1e-3).max(1e-6);
         let curves = crate::config::ExactSketchCurves::new(ss);
         // A sketch above the naming limit has no candidates. Keep the unnamed walls without
         // mapping and comparing the entire sketch again for each hole.
-        let mapped: Vec<(&Seg2, Seg2)> = if curves.has_analytic_candidates() {
+        let mapped: Vec<(Seg2, Seg2)> = if curves.has_analytic_candidates() {
             // Preserve the drawn segment's direction in a mirrored chart for ordering the walls.
             let in_chart = crate::sheet_surface_convert::rigid_seg(chart);
-            drawn.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|d| (d, in_chart(d))).collect()
+            sides.map(|(side, drawn)| (drawn, in_chart(&side))).collect()
         } else {
             Vec::new()
         };

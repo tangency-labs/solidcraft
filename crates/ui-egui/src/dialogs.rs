@@ -384,6 +384,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 taper_present: bool,
                 /// The second side's taper angle (two sides; empty: the same as `taper`).
                 taper2: String,
+                /// How far every side of the profile is moved first (empty: as drawn).
+                profile_offset: String,
                 /// Optional distance beyond the selected end object.
                 to_offset: String,
                 /// Offset from the selected start (empty: no offset).
@@ -1769,6 +1771,7 @@ impl Dialog {
                     taper: "0°".into(),
                     taper_present: false,
                     taper2: String::new(),
+                    profile_offset: String::new(),
                     to_offset: String::new(),
                     start: String::new(),
                     offset_start: false,
@@ -12132,6 +12135,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             taper,
             taper_present,
             taper2,
+            profile_offset,
             to_offset,
             start,
             offset_start,
@@ -12175,6 +12179,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             }
             put(&mut common, &[("start_offset", start)]);
+            // Hidden for a thin wall, whose thickness says where its sides lie.
+            if !*thin {
+                put(&mut common, &[("profile_offset", profile_offset)]);
+            }
             if *direction == 2 && *offset_start && *symmetric_offset {
                 common["symmetric_offset"] = json!(true);
             }
@@ -15777,6 +15785,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0°".into()),
                 taper_present: extent.taper.is_some(),
                 taper2: extent.taper2.as_deref().map(str::to_string).unwrap_or_default(),
+                profile_offset: extent.profile_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 start: extent.start_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 offset_start: extent.start_offset.is_some(),

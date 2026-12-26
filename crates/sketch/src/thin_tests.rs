@@ -3,7 +3,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
@@ -608,6 +608,24 @@ fn a_circle_makes_an_exact_ring() {
     // A clockwise circle still has its inside inside.
     let cw: Vec<Seg2> = circle.iter().rev().map(Seg2::reversed).collect();
     close(area(&[cw], 3.0, 0.0), PI * (100.0 - 49.0));
+}
+
+/// A wall that reaches the centre of a circle fills it, wherever the circle starts: the point its area is told by is
+/// the centre itself, which lies in no direction from it (#36512).
+#[test]
+fn a_wall_thicker_than_a_circle_fills_it() {
+    for (center, r, start) in
+        [(Vec2::ZERO, 1.0, 0.0), (Vec2::new(3.0, 5.0), 0.15, 0.0), (Vec2::new(-7.25, 5.0), 2.5, 1.0), (Vec2::new(0.0, 4.0), 0.4, -2.0)]
+    {
+        for sweep in [TAU, -TAU] {
+            let circle = [vec![Seg2::Arc { center, radius: r, start, sweep }]];
+            for inside in [1.05 * r, 1.5 * r, 4.0 * r] {
+                let regions = thin_wall_regions(&circle, inside, 0.0).unwrap_or_else(|e| panic!("{center:?} {r} {start} {sweep} {inside}: {e}"));
+                assert_eq!((regions.len(), regions[0].holes.len()), (1, 0));
+                close(area(&circle, inside, 0.0), PI * r * r);
+            }
+        }
+    }
 }
 
 #[test]

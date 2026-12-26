@@ -941,19 +941,21 @@ pub fn loop_lies_on(lp: &Loop2, curves: &[Seg2]) -> bool {
 /// holds it: a cut of many holes beside a long text tests each hole against the few curves near
 /// it, not against every curve of the text.
 pub fn letters_among(regions: &[Region2], curves: &[Seg2], max: usize) -> Vec<Region2> {
+    let outlines: Vec<&Loop2> = regions.iter().map(|r| &r.outer).collect();
+    loops_of_text(&outlines, curves).take(max).filter_map(|i| regions.get(i).cloned()).collect()
+}
+
+/// The places in `outlines` of those made of the text `curves`, as [`letters_among`] tells them.
+pub(crate) fn loops_of_text<'a, L: std::borrow::Borrow<Loop2>>(outlines: &'a [L], curves: &'a [Seg2]) -> impl Iterator<Item = usize> + 'a {
     // A curve's box is its own, to round-off: grown well past that and the loop's own
     // tolerance, no curve a point of the region lies on is left out.
     let boxes: Vec<Aabb2> = curves.iter().map(|c| c.bounds().inflated(0.01)).collect();
-    regions
-        .iter()
-        .filter(|r| {
-            let b = r.outer.polyline(1e-3).bounds();
-            let near: Vec<Seg2> = curves.iter().zip(&boxes).filter(|(_, cb)| cb.meets(&b)).map(|(c, _)| *c).collect();
-            loop_lies_on(&r.outer, &near)
-        })
-        .take(max)
-        .cloned()
-        .collect()
+    outlines.iter().enumerate().filter_map(move |(i, outline)| {
+        let outline = outline.borrow();
+        let b = outline.polyline(1e-3).bounds();
+        let near: Vec<Seg2> = curves.iter().zip(&boxes).filter(|(_, cb)| cb.meets(&b)).map(|(c, _)| *c).collect();
+        loop_lies_on(outline, &near).then_some(i)
+    })
 }
 
 /// Tells which loops of a sheet's flat pattern are letters: the text it carries (a sheet's

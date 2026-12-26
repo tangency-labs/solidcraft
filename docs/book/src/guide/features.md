@@ -274,6 +274,17 @@ second, which takes the taper when `taper2` is left out. A taper of 6 deg with `
 makes one slope through the profile. A thin wall on two sides or symmetric, and a symmetric
 extrude with Symmetric Offset, are not tapered yet and say so.
 
+**Profile Offset** (`profile_offset` on `solid.extrude`, under Advanced in the Extrude dialog)
+moves every side of the profile by a distance before it is extruded: outward when positive, into
+the material when negative, and the holes of the profile the other way. The sketch, the start and
+the depth stay as they are, so one sketch makes a part and the pocket it goes into: draw a Ø10 mm
+circle, extrude it as the pin, and cut with a Profile Offset of `0.2` for a Ø10.4 mm hole. The
+distance is per side; for a clearance given on the diameter, type `fitGap / 2`. Corners stay sharp
+(a very acute one is cut off square). A hole that closes is filled, and the feature says so. An
+offset that leaves nothing of a profile is refused with the most it can shrink by, and so is one
+larger than the radius a spline of the profile bends with on the side it moves to. It is not for a
+thin wall, whose thickness and side already say where its faces lie, or for a surface extrude.
+
 **Thin Extrude** (`thin: true` on `solid.extrude`, the Thin Extrude box in its dialog) builds a
 wall of constant thickness along sketch curves instead of filling profiles: open chains (a single
 wall) and closed loops (a ring), lines, arcs, circles, ellipses and splines. In the dialog, a
@@ -963,7 +974,7 @@ still be added through `set`. The fields of the common features:
 
 | Feature | Fields |
 |---|---|
-| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
+| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `profile_offset`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
 | Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |

@@ -2003,7 +2003,7 @@ pub(crate) fn absorb(
         let mapped = named
             .map(|named| {
                 let sketch = crate::eval::sketch_in_feature_frame(doc, &named.sketch, now.component)?;
-                Ok::<_, crate::DocError>(CutSketch { feature: named.feature, plane: sketch.plane, sketch, regions: named.regions.clone() })
+                Ok::<_, crate::DocError>(CutSketch { feature: named.feature, plane: sketch.plane, sketch, sides: named.sides.clone() })
             })
             .transpose()?;
         match cut(sk, &was.body, &now.body, weigh, drawn, mapped.as_ref()) {
@@ -2105,12 +2105,13 @@ pub(crate) fn cut(
 }
 
 /// The sketch of the extrude (the feature's id) that made a cut, for naming the walls the cut leaves: the sketch, its
-/// plane, and the regions the extrude cut along, in the sketch's coordinates.
+/// plane, and the sides the extrude cut along, in the sketch's coordinates: each where the cut has
+/// it and as it was drawn, which a Profile Offset moves it off.
 pub(crate) struct CutSketch {
     pub feature: u64,
     pub sketch: crate::SolvedSketch,
     pub plane: Plane,
-    pub regions: Vec<Region2>,
+    pub sides: Vec<(Seg2, Seg2)>,
 }
 
 /// Keeps what names the walls of each cut of the sheet `out` that its reading of the cut added to
@@ -2140,7 +2141,7 @@ fn name_cuts(sk: &SurfaceSheet, out: &mut SurfaceSheet, named: &CutSketch) -> st
         };
         let kept = out.holes.len();
         for l in std::iter::once(&cut.region.outer).chain(&cut.region.holes) {
-            out.name_hole(&key, l, named.feature, &named.sketch, &named.regions, &chart);
+            out.name_hole_sides(&key, l, named.feature, &named.sketch, named.sides.iter().copied(), &chart);
         }
         out.holes.iter_mut().skip(kept).for_each(|h| h.unnamed_before = true);
     }

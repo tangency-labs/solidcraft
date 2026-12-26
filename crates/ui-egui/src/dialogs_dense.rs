@@ -1292,6 +1292,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 taper,
                 taper_present,
                 taper2,
+                profile_offset,
                 all2,
                 start,
                 offset_start,
@@ -1351,7 +1352,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
-            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
+            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty() || !profile_offset.trim().is_empty();
             let mut fields =
                 vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
             if old_start != 0 {
@@ -1369,6 +1370,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
                     fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
                 }
+            }
+            if !*thin {
+                fields.push(Field::expr("profile_offset", "ui.profile_offset", profile_offset, "0").with_help(tr!("ui.profile_offset_tip")));
             }
             enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
             if *taper != first {

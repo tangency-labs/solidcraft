@@ -1,4 +1,5 @@
 //! Certificates are producer identities, never a nearest-surface selection.
+use crate::lineage::ThinWallRoles;
 use crate::{DocError, Document, FeatureKind, ModelBody, Result, SolvedSketch};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -69,12 +70,23 @@ pub(crate) fn cap_key(outer: &[String], holes: &[Vec<String>]) -> String {
     }
     format!("{:x}", hash.finalize())
 }
-fn exact_region_signature(curves: &ExactSketchCurves, region: &cad_values::Region2) -> Option<solidcraft_kernel::CapSignature> {
+fn exact_region_signature(
+    curves: &ExactSketchCurves,
+    region: &cad_values::Region2,
+    roles: Option<&ThinWallRoles>,
+) -> Option<solidcraft_kernel::CapSignature> {
     if region.outer.segs.len() + region.holes.iter().map(|hole| hole.segs.len()).sum::<usize>() > 4096 || region.holes.len() > 128 {
         return None;
     }
     let signature = |outline: &cad_values::Loop2| {
-        let mut ids = outline.segs.iter().map(|segment| curves.find(segment)).collect::<Option<Vec<_>>>()?;
+        let mut ids = Vec::with_capacity(outline.segs.len());
+        for segment in &outline.segs {
+            let drawn = ThinWallRoles::drawn_of(roles, segment);
+            if drawn.is_empty() {
+                return None;
+            }
+            ids.extend(drawn.iter().map(|piece| curves.find(piece)).collect::<Option<Vec<_>>>()?);
+        }
         ids.sort();
         ids.dedup();
         Some(ids)
@@ -86,8 +98,15 @@ fn exact_region_signature(curves: &ExactSketchCurves, region: &cad_values::Regio
 }
 
 /// Charge all source-curve comparisons before matching; over-budget tools stay usable but uncertified.
+/// The sides of a profile moved by a Profile Offset (`roles`) stand for the curves they were drawn as,
+/// so a cap keeps its signature when an offset is added, changed or taken away.
 type CapBindings = Vec<Vec<Option<solidcraft_kernel::CapSignature>>>;
-pub(crate) fn extrude_cap_bindings(sketch: &SolvedSketch, bodies: &[solidcraft_kernel::Body], budget: usize) -> Option<CapBindings> {
+pub(crate) fn extrude_cap_bindings(
+    sketch: &SolvedSketch,
+    bodies: &[solidcraft_kernel::Body],
+    budget: usize,
+    roles: Option<&ThinWallRoles>,
+) -> Option<CapBindings> {
     use solidcraft_kernel::FaceSource;
     if sketch.sketch.curves.len() > 2000 {
         return None;
@@ -123,7 +142,7 @@ pub(crate) fn extrude_cap_bindings(sketch: &SolvedSketch, bodies: &[solidcraft_k
             let signature = if let Some(FaceSource::ExtrudeCap { region, high, .. }) = source {
                 let signature = match &cached {
                     Some((previous, signature)) if *previous == region => signature.clone(),
-                    _ => exact_region_signature(&curves, region),
+                    _ => exact_region_signature(&curves, region, roles),
                 };
                 cached = Some((region, signature.clone()));
                 if let Some((outer, holes)) = &signature {
