@@ -489,7 +489,7 @@ fn with_fronts_together(cut: &Body, motion: &Motion) -> Result<Body> {
     }
     // a slide folds no wall, so none lies on a sphere
     let bodies = parts_from_cut(cut, &sorted, motion, &groups, false)?;
-    joined(bodies, cut, motion)
+    joined(&bodies, cut, motion)
 }
 
 /// The front faces of `s` in groups that each sweep one prism: under a slide, the faces on one
@@ -678,7 +678,7 @@ fn swept_from_cut(body: &Body, cut: &Body, motion: &Motion, spheres: bool) -> Re
     }
     // otherwise the solid united with the prism of each front face
     let bodies = parts_from_cut(cut, &sorted, motion, &one_each(&sorted), spheres)?;
-    joined(bodies, cut, motion)
+    joined(&bodies, cut, motion)
 }
 
 /// The front faces of `s`, each a group of its own.
@@ -687,12 +687,30 @@ fn one_each(s: &Sorted) -> Vec<Vec<usize>> {
     front.map(|(f, _)| vec![f]).collect()
 }
 
-/// `bodies`, the parts `cut` sweeps under `motion`, united and checked.
-fn joined(bodies: Vec<Body>, cut: &Body, motion: &Motion) -> Result<Body> {
+/// `bodies`, the parts `cut` sweeps under `motion`, united and checked ([`united_parts`]).
+fn joined(bodies: &[Body], cut: &Body, motion: &Motion) -> Result<Body> {
+    // near a corner of a part the union may build by one reading of a curve's end and not by the
+    // other (#38274)
+    crate::session::settling_corners(
+        || united_parts(bodies, cut, motion),
+        |swept| swept.as_ref().err().is_none_or(stops),
+    )
+}
+
+/// The union of `bodies`, [`parts_from_cut`]'s of `cut`, in their order or else backwards: the
+/// first that bounds what `cut` sweeps and that the kernel can read back.
+///
+/// # Errors
+/// [`Error::Unsupported`] ([`NOT_JOINED`]); those of [`crate::boolean::union_all`] and of the
+/// tests of its result.
+fn united_parts(bodies: &[Body], cut: &Body, motion: &Motion) -> Result<Body> {
     // a union can lose a piece that lies along another within its tolerance and say nothing
     let mut why = Error::Unsupported(NOT_JOINED);
-    let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
-    for order in [bodies, backwards] {
+    for backwards in [false, true] {
+        let mut order = bodies.iter().map(Body::copy).collect::<Result<Vec<_>>>()?;
+        if backwards {
+            order.reverse();
+        }
         match crate::boolean::union_all(order).and_then(|swept| {
             let whole = bounds_the_sweep(&swept, cut, motion)? && reads_back(&swept)?;
             Ok(whole.then_some(swept))
