@@ -566,6 +566,11 @@ pub struct PanelInstance {
     pub kind: PanelKind,
     pub requested_open: bool,
     pub memory: PlacementMemory,
+    /// The side height this panel claimed as its registered default, not one a user set. While its
+    /// group's stored `preferred_extent` still equals it, a different registered default may replace
+    /// it; any other stored height is the user's. Absent in older records: their heights are the user's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_extent: Option<f32>,
 }
 
 pub const MAX_EXTENT_PRIORITY_RECORDS: usize = 4 * (MAX_INSTANCES + MAX_SECTIONS);
@@ -1232,6 +1237,7 @@ pub fn validate(layout: &Layout, registry: &PanelRegistry) -> PanelResult<()> {
         p.memory.location.validate()?;
         p.memory.size.validate()?;
         validate_extent_priority(p.memory.preferred_extent, p.memory.extent_priority)?;
+        validate_preferred_extent(p.default_extent)?;
         validate_column_memory(p.memory.location.zone(), &p.memory.column, p.memory.column_index, p.memory.column_width, p.memory.weight)?;
         if p.memory.tab_index >= MAX_TABS || p.memory.section_index > MAX_SECTIONS {
             return Err(error(Rule::Bounds, "invalid placement memory"));

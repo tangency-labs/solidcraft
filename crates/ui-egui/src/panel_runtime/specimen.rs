@@ -306,6 +306,7 @@ fn specimen_layout(name: &str) -> PanelResult<(Layout, PanelRegistry)> {
                 preferred_extent: None,
                 extent_priority: 0,
             },
+            default_extent: None,
         });
     }
     // Columns own contiguous section runs even when fixture creation interleaves

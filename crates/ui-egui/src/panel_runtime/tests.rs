@@ -15033,6 +15033,126 @@ fn plugin_panels_docked_beside_a_sized_side_section_get_a_usable_height() {
 }
 
 #[test]
+fn plugin_panels_replace_an_untouched_opening_height_when_the_manifest_changes() {
+    use solidcraft_engine::plugin::ui::DockZone;
+
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+    h.frames(2);
+    let mut panel = plugin_table_snapshot();
+    panel.panel.zones = vec![DockZone::Right];
+    panel.panel.default_height = None;
+    let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(3);
+
+    let layout = h.app.panel_runtime().unwrap().layout().layout();
+    let section = layout.containing(&instance).unwrap();
+    assert_eq!(section.preferred_extent, Some(320.0));
+    assert_eq!(layout.instance(&instance).unwrap().default_extent, Some(320.0));
+
+    let package = h.app.session.plugin_state.panels.get_mut("machining").unwrap();
+    package.declarations.panels[0].default_height = Some(640.0);
+    h.frames(3);
+
+    let layout = h.app.panel_runtime().unwrap().layout().layout();
+    let section = layout.containing(&instance).unwrap();
+    assert_eq!(section.preferred_extent, Some(640.0));
+    assert_eq!(layout.instance(&instance).unwrap().default_extent, Some(640.0));
+}
+
+#[test]
+fn plugin_panels_keep_a_user_resized_height_after_restart_and_reopen() {
+    use solidcraft_engine::plugin::ui::DockZone;
+
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+    h.frames(2);
+    let mut panel = plugin_table_snapshot();
+    panel.panel.zones = vec![DockZone::Right];
+    panel.panel.default_height = Some(640.0);
+    let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, panel.clone());
+    h.frames(3);
+
+    let section = h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().clone();
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::SetSize {
+            section: section.id.clone(),
+            size: Size { width: section.size.width, height: 460.0 },
+        }]))
+        .unwrap();
+    assert_eq!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().default_extent, None);
+
+    let runtime = h.app.panel_runtime().unwrap();
+    let saved = encode(&LayoutEnvelope::new(runtime.layout().layout().clone()), runtime.layout().registry()).unwrap();
+    let mut restarted = plugin_panel_harness();
+    restarted.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+    restarted.frames(2);
+    install_plugin_panel(&mut restarted.app, panel);
+    restarted.frames(2);
+    let registry = restarted.app.panel_runtime().unwrap().layout().registry().clone();
+    let restored = decode_retained_record(&saved, &registry).unwrap().layout;
+    restarted.app.dispatch_panel_layout(LayoutAction::Replace { expected_revision: None, layout: restored }).unwrap();
+    restarted.frames(4);
+    let section = restarted.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap();
+    assert_eq!(section.preferred_extent, Some(460.0), "the saved user height wins over the manifest");
+    assert_eq!(restarted.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().default_extent, None);
+
+    let package = restarted.app.session.plugin_state.panels.get_mut("machining").unwrap();
+    package.visible.insert("tools".into(), false);
+    package.visibility_revision.insert("tools".into(), 1);
+    restarted.frames(2);
+    assert!(!restarted.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open);
+    let package = restarted.app.session.plugin_state.panels.get_mut("machining").unwrap();
+    package.visible.insert("tools".into(), true);
+    package.visibility_revision.insert("tools".into(), 2);
+    restarted.frames(3);
+
+    let layout = restarted.app.panel_runtime().unwrap().layout().layout();
+    assert_eq!(layout.containing(&instance).unwrap().preferred_extent, Some(460.0), "reopening keeps the height the user chose");
+    assert_eq!(layout.instance(&instance).unwrap().default_extent, None);
+}
+
+#[test]
+fn plugin_panels_treat_a_saved_height_without_a_default_marker_as_user_chosen() {
+    use solidcraft_engine::plugin::ui::DockZone;
+
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+    h.frames(2);
+    let mut panel = plugin_table_snapshot();
+    panel.panel.zones = vec![DockZone::Right];
+    panel.panel.default_height = None;
+    let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, panel.clone());
+    h.frames(3);
+    assert_eq!(h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().preferred_extent, Some(320.0));
+
+    let runtime = h.app.panel_runtime().unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&encode(&LayoutEnvelope::new(runtime.layout().layout().clone()), runtime.layout().registry()).unwrap()).unwrap();
+    let instances = saved["layout"]["instances"].as_array_mut().unwrap();
+    assert!(instances.iter_mut().any(|instance| instance.as_object_mut().unwrap().remove("default_extent").is_some()));
+    let saved = serde_json::to_vec(&saved).unwrap();
+
+    let mut restarted = plugin_panel_harness();
+    restarted.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+    restarted.frames(2);
+    panel.panel.default_height = Some(640.0);
+    install_plugin_panel(&mut restarted.app, panel);
+    restarted.frames(2);
+    let registry = restarted.app.panel_runtime().unwrap().layout().registry().clone();
+    let restored = decode_retained_record(&saved, &registry).unwrap().layout;
+    restarted.app.dispatch_panel_layout(LayoutAction::Replace { expected_revision: None, layout: restored }).unwrap();
+    restarted.frames(4);
+
+    let layout = restarted.app.panel_runtime().unwrap().layout().layout();
+    assert_eq!(layout.containing(&instance).unwrap().preferred_extent, Some(320.0));
+    assert_eq!(layout.instance(&instance).unwrap().default_extent, None);
+}
+
+#[test]
 fn plugin_panels_open_in_the_bottom_dock_at_their_declared_height_until_the_user_resizes() {
     // #27008: a bottom panel with a button row over a one-row table opened 320 points tall.
     let min = solidcraft_theme::Tokens::get().control_height;
