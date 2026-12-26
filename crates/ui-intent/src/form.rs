@@ -1,6 +1,7 @@
 //! Semantic tool forms. Hosts read stable field identities and edit only their bound draft
 //! values. A button records an intent. The tool controller handles that intent after rendering.
 //! Sections contain ordinary fields, including when a host elects to collapse the section.
+pub mod registration;
 pub mod weld;
 
 use std::ops::RangeInclusive;
@@ -403,6 +404,15 @@ pub struct PickOutcome {
     /// A row's own turn set, in degrees.
     pub turned: Option<(usize, f64)>,
 }
+/// Which typeface-preview set a searchable font dropdown renders for its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontPreview {
+    /// Sketch text and plugin font fields (`Liberation Sans` built-in + installed families).
+    Sketch,
+    /// Weld symbol look (`Default`, `Proportional`, `Monospace` + installed families).
+    Weld,
+}
+
 pub enum Accessory<'a> {
     TextAction {
         label: &'a str,
@@ -433,6 +443,7 @@ pub enum Accessory<'a> {
         placeholder: &'a str,
         options: Vec<(&'a str, &'a str)>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
     },
     Scroll {
         visible_rows: usize,
@@ -845,6 +856,7 @@ pub enum Control<'a> {
         options: Vec<(&'a str, &'a str, Option<&'a str>)>,
         custom: Option<&'a str>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
         chosen: &'a mut Option<String>,
     },
     Emphasis {

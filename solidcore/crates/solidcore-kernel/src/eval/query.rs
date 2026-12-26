@@ -270,10 +270,32 @@ impl Query {
     #[must_use]
     pub fn edge_closest_point(&self, e: usize, p: Vec3, sag: f64) -> Option<(f64, Vec3)> {
         let points = self.edge_points(e, sag)?;
+        self.edge_closest_point_from(e, points, p)
+    }
+
+    /// As [`Query::edge_distance`], from `points`, the edge's own [`Query::edge_points`] taken
+    /// once by a caller measuring many points from one edge: the same answer, bit for bit.
+    #[must_use]
+    pub fn edge_distance_from(
+        &self,
+        e: usize,
+        points: impl IntoIterator<Item = (f64, Vec3)>,
+        p: Vec3,
+    ) -> Option<f64> {
+        self.edge_closest_point_from(e, points, p).map(|(d, _)| d)
+    }
+
+    #[must_use]
+    fn edge_closest_point_from(
+        &self,
+        e: usize,
+        points: impl IntoIterator<Item = (f64, Vec3)>,
+        p: Vec3,
+    ) -> Option<(f64, Vec3)> {
         let [t0, t1] = self.edge_interval(e)?;
         let (mut t, mut best, mut best_q) = points
-            .iter()
-            .map(|(t, q)| (*t, q.dist(p), *q))
+            .into_iter()
+            .map(|(t, q)| (t, q.dist(p), q))
             .min_by(|x, y| x.1.total_cmp(&y.1))?;
         for _ in 0..MAX_NEWTON {
             let Some((q, d)) = self.edge_at(e, t) else {

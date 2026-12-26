@@ -693,7 +693,7 @@ fn drawn(body: &ModelBody, found: &Finding) -> (Vec<Vec3>, Vec<Vec<Vec3>>) {
     let face = found.face.filter(|_| found.kind != FindingKind::LooseEdge).and_then(|face| u32::try_from(face).ok());
     let mut triangles = Vec::new();
     if let Some(face) = face {
-        crate::viewport::mesh_faces(&mesh, |index| index == face, |corner, _| triangles.push(Vec3::from(corner.map(f64::from))));
+        crate::viewport::mesh_faces(&mesh, |index| index == face, |_, corner, _| triangles.push(Vec3::from(corner.map(f64::from))));
     }
     let around = face.map(|face| mesh.face_edges(face)).unwrap_or_default();
     let lines = found.edge.into_iter().chain(around).filter_map(|edge| mesh.edges.get(edge).cloned()).collect();

@@ -20,16 +20,18 @@ use super::net_edits::{RebuildFace, rebuild_faces};
 use super::types::{FeatureCommon, PointExpr3, feature_common};
 use crate::doc::Expr;
 use crate::forms_prototype::NetPick;
-use crate::kernel::nets::{FieldLock, FieldLocks};
+use crate::kernel::nets::{Falloff, FalloffShape, FieldLock, FieldLocks};
 use crate::params;
 
 /// The most moves one Edit Face is given, each a point, a line or a region of points.
 pub const MAX_MOVES: usize = 4096;
+/// The most steps a falloff reaches: across the largest net.
+pub(crate) const MAX_FALLOFF: u32 = 4096;
 /// The most points those moves name, a point counted in each move that names it.
 pub(crate) const MAX_MOVED_POINTS: usize = 1 << 20;
 
 pub(crate) const FACE: &str = "`face` must be a point [x,y,z] on the face or {\"name\": its name}";
-pub(crate) const MOVES: &str = "`moves` must list 1 to 4096 moves, each {\"at\": [i, j] (the point's u and v index in the face's net) or \"row\": i, \"column\": j or \"region\": [[i, j], [i, j]] (every point between two corners), \"by\": [x, y, z] (each a number in mm or a length expression, in the body's frame)}";
+pub(crate) const MOVES: &str = "`moves` must list 1 to 4096 moves, each {\"at\": [i, j] (the point's u and v index in the face's net) or \"row\": i, \"column\": j or \"region\": [[i, j], [i, j]] (every point between two corners), \"by\": [x, y, z] (each a number in mm or a length expression, in the body's frame), \"falloff\"?: {\"radius\": 0 to 4096 steps on the net, \"shape\"?: \"smooth\" or \"linear\"}}";
 pub(crate) const LOCKS: &str = "`locks` must be {\"u_min\"?, \"u_max\"?, \"v_min\"?, \"v_max\"?}, each \"free\", \"g0\", \"g1\" or \"g2\"";
 pub(crate) const BODY: &str = super::net_edits::BODY;
 
@@ -45,6 +47,8 @@ pub struct EditMove {
     /// The points of the face's net that move.
     pub pick: NetPick,
     pub by: MoveBy,
+    /// The points around them that move less and less.
+    pub falloff: Option<Falloff>,
 }
 
 /// How far a control point moves.
@@ -101,16 +105,42 @@ impl JsonSchema for MoveBy {
     }
 }
 
-/// `v` as one move: the points (`at`, `row`, `column` or `region`) and `by`.
+/// `v` as a move's falloff: `{"radius": steps, "shape"?: "smooth" | "linear"}`.
+fn move_falloff(v: &Value) -> Option<Falloff> {
+    let o = v.as_object()?;
+    if o.keys().any(|k| !["radius", "shape"].contains(&k.as_str())) {
+        return None;
+    }
+    let radius = o.get("radius")?.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n <= MAX_FALLOFF)?;
+    let shape = match o.get("shape") {
+        None | Some(Value::Null) => FalloffShape::default(),
+        Some(v) => match v.as_str()? {
+            "smooth" => FalloffShape::Smooth,
+            "linear" => FalloffShape::Linear,
+            _ => return None,
+        },
+    };
+    Some(Falloff { radius, shape })
+}
+
+/// `v` as one move: the points (`at`, `row`, `column` or `region`), `by` and maybe a `falloff`.
 fn point_move(v: &Value) -> Option<EditMove> {
-    let o = v.as_object().filter(|o| o.len() == 2)?;
+    let o = v.as_object()?;
+    let falloff = match o.get("falloff") {
+        None => None,
+        Some(Value::Null) => None,
+        Some(v) => Some(move_falloff(v)?),
+    };
+    if o.keys().filter(|key| key.as_str() != "falloff").count() != 2 {
+        return None;
+    }
     let by = move_by(o.get("by")?)?;
     let index = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
     let point = |v: &Value| match v.as_array()?.as_slice() {
         [i, j] => Some([index(i)?, index(j)?]),
         _ => None,
     };
-    let (key, picked) = o.iter().find(|(key, _)| key.as_str() != "by")?;
+    let (key, picked) = o.iter().find(|(key, _)| !["by", "falloff"].contains(&key.as_str()))?;
     let pick = match key.as_str() {
         "at" => NetPick::Point(point(picked)?),
         "row" => NetPick::Row(index(picked)?),
@@ -121,7 +151,7 @@ fn point_move(v: &Value) -> Option<EditMove> {
         },
         _ => return None,
     };
-    Some(EditMove { pick, by })
+    Some(EditMove { pick, by, falloff })
 }
 
 /// `v` as the moves: 1 to [`MAX_MOVES`] of them.
@@ -207,11 +237,21 @@ impl JsonSchema for EditMoves {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let by = generator.subschema_for::<PointExpr3>();
         let index_pair = json!({"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2});
+        let falloff = json!({
+            "type": ["object", "null"],
+            "description": "The points around the picked ones move too, less at each step on the net, to none past `radius` steps. A side held by a lock stays.",
+            "properties": {
+                "radius": {"type": "integer", "minimum": 0, "maximum": MAX_FALLOFF, "description": "The most steps from a picked point."},
+                "shape": {"enum": ["smooth", "linear", null], "description": "smooth (default) is flat at the picked points and at the end, linear goes straight down."}
+            },
+            "required": ["radius"],
+            "additionalProperties": false
+        });
         let one = |key: &str, pick: Value, what: &str| {
             json!({
                 "type": "object",
                 "description": what,
-                "properties": {key: pick, "by": &by},
+                "properties": {key: pick, "by": &by, "falloff": &falloff},
                 "required": [key, "by"],
                 "additionalProperties": false
             })
