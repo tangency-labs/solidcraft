@@ -401,15 +401,35 @@ pub struct ContactReadings {
 pub struct TiltedTubes {
     by_circles: bool,
     met: Arc<AtomicBool>,
+    beside: Arc<Mutex<Vec<BallBeside>>>,
+}
+
+/// A ball that stands out beside a tilted tube of its own radius ([`TiltedTubes`]): a sliver on
+/// either side, thickest where the tube's section square to its axis is narrowest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallBeside {
+    /// The ball's centre.
+    pub center: [f64; 3],
+    /// Its radius, and the tube's.
+    pub radius: f64,
+    /// From the centre to the middle of one sliver, halfway from the tube's side to the ball's
+    /// where that is most. The other sliver's middle is as far the other way.
+    pub out: [f64; 3],
 }
 
 impl TiltedTubes {
     /// Such pairs are cut along the two circles.
     #[must_use]
     pub fn by_circles() -> Self {
+        Self::default().along_circles()
+    }
+
+    /// As these, noting into the same record, with such pairs cut along the two circles.
+    #[must_use]
+    pub fn along_circles(&self) -> Self {
         Self {
             by_circles: true,
-            ..Self::default()
+            ..self.clone()
         }
     }
 
@@ -419,15 +439,28 @@ impl TiltedTubes {
         self.by_circles
     }
 
-    /// Notes that an operation met such a pair.
-    pub fn note(&self) {
+    /// Notes that an operation met such a pair, with its ball.
+    pub fn note(&self, ball: BallBeside) {
         self.met.store(true, Ordering::Relaxed);
+        let mut beside = self.beside.lock().unwrap_or_else(PoisonError::into_inner);
+        if !beside.contains(&ball) {
+            beside.push(ball);
+        }
     }
 
     /// Whether an operation met such a pair.
     #[must_use]
     pub fn met(&self) -> bool {
         self.met.load(Ordering::Relaxed)
+    }
+
+    /// The balls of the pairs an operation met.
+    #[must_use]
+    pub fn beside(&self) -> Vec<BallBeside> {
+        self.beside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 

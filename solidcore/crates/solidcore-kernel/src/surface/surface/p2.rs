@@ -5117,9 +5117,9 @@ impl Surface {
                 }
                 _ => Ok(None),
             };
-            if let Some(circles) = native_failure(circles)?.flatten() {
+            if let Some((circles, beside)) = native_failure(circles)?.flatten() {
                 let tubes = k.contact_readings().tilted_tubes();
-                tubes.note();
+                tubes.note(beside);
                 if tubes.takes_circles() {
                     *out = circles;
                     return Ok(());

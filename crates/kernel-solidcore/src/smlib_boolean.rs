@@ -12,9 +12,10 @@ pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all
 pub(crate) use smlib::{boolean_as_read, possible, refuse_ahead, tries};
 
 mod smlib {
+    use solidcore_ops::session::BallBeside;
     use solidcraft_smlib::{BooleanOp, CheckLevel};
 
-    use crate::body::Body;
+    use crate::body::{Body, PointClass};
     use crate::history::History;
     use crate::native::{
         body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand, smlib_shared_operand_ordered,
@@ -22,6 +23,7 @@ mod smlib {
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
+    use solidcore_record::Vec3;
 
     #[cfg(test)]
     thread_local! {
@@ -185,17 +187,18 @@ mod smlib {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the second way now, and so is one that may be wrong however it is judged, for two
             // crossings kept apart, or that met a tube and a ball nearly tangent all round and
-            // measures what no cut can ([`settled_on_tilted_tubes`])
-            let met = std::cell::Cell::new(false);
+            // measures what no cut can or lacks a sliver of one ([`settled_on_tilted_tubes`])
+            let met = std::cell::RefCell::new(Vec::new());
             let (made, apart) = solidcore_ops::session::noting_grazes(|| {
-                solidcore_ops::session::settling_tilted_tubes(attempt, attempt, |_| {
-                    met.set(true);
+                solidcore_ops::session::settling_tilted_tubes(attempt, attempt, |_, beside| {
+                    met.replace(beside.to_vec());
                     true
                 })
             });
+            let met = met.into_inner();
             match &made {
                 Ok(_) if apart => {}
-                Ok(left) if met.get() && !possible(op, left.as_ref(), &[a, b]) => {}
+                Ok(left) if !met.is_empty() && !(possible(op, left.as_ref(), &[a, b]) && keeps_slivers(op, left.as_ref(), &[a, b], &met)) => {}
                 Ok(Some(body)) => {
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
                     AHEAD.with(|h| {
@@ -229,8 +232,8 @@ mod smlib {
         !body.is_mesh() && body.kernel_record().faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Sphere { .. }))
     }
 
-    /// `attempt`, or where its answer fails `passes` or measures what no `op` of `operands` can,
-    /// `again`, along the exact circles of a ball and an obliquely swept circle of its own radius
+    /// `attempt`, or where its answer fails `passes`, measures what no `op` of `operands` can or
+    /// is wrong about a sliver of a ball beside its tube ([`keeps_slivers`]), `again`, along the exact circles of a ball and an obliquely swept circle of its own radius
     /// ([`solidcore_ops::session::settling_tilted_tubes`], #35904). Refused where neither gives a
     /// possible answer: a tube and a ball that are nearly tangent all round can come out as one of
     /// them alone, a valid body, or as nothing. Along the circles an answer that is only a sliver
@@ -245,19 +248,22 @@ mod smlib {
         if !operands.iter().any(|b| has_ball_face(b)) {
             return attempt();
         }
-        let met = std::cell::Cell::new(false);
-        let possible = |r: &Result<Option<Body>>| r.as_ref().map_or(true, |made| possible(op, made.as_ref(), operands));
+        let met = std::cell::RefCell::new(Vec::new());
+        let possible = |r: &Result<Option<Body>>, beside: &[BallBeside]| {
+            r.as_ref().map_or(true, |made| possible(op, made.as_ref(), operands) && keeps_slivers(op, made.as_ref(), operands, beside))
+        };
         let unread = |r: &Result<Option<Body>>, look: &dyn Fn() -> bool| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), look);
         let slivers = |r: &Result<Option<Body>>| r.as_ref().is_ok_and(|made| only_slivers(made.as_ref(), operands));
         let along_circles = || match again() {
             r if unread(&r, &|| slivers(&r)) => Err(KernelError::Failed("SMLib boolean: only slivers would be left, too thin to be sure of".into())),
             r => r,
         };
-        let made = solidcore_ops::session::settling_tilted_tubes(attempt, along_circles, |r| {
-            met.set(true);
-            unread(r, &|| passes(r) && possible(r))
+        let made = solidcore_ops::session::settling_tilted_tubes(attempt, along_circles, |r, beside| {
+            met.replace(beside.to_vec());
+            unread(r, &|| passes(r) && possible(r, beside))
         });
-        if met.get() && !unread(&made, &|| possible(&made)) {
+        let met = met.into_inner();
+        if !met.is_empty() && !unread(&made, &|| possible(&made, &met)) {
             return Err(KernelError::Failed(
                 "SMLib boolean: the result holds more or less than the bodies it was made from allow, so an intersection was missed. Move or turn one of them a little and try again".into(),
             ));
@@ -287,6 +293,58 @@ mod smlib {
         // (the volumes of the large bodies are only integrated to a share of theirs)
         let slack = LOST * smallest + MEASURED * all;
         volume >= least - slack && volume <= most + slack
+    }
+
+    /// Whether `made` (`None`: nothing is left) is right about the slivers in which balls stand out
+    /// beside tilted tubes (`beside`), at the middle of each: too small for [`possible`] to miss.
+    /// Every ball of `operands` of a met one's radius is asked about as that one is, as a tube can
+    /// have been joined to one before; where a point lies against each of `operands` says what is to
+    /// be there. `true` where a point cannot be placed, or lies within the tolerance of a face.
+    fn keeps_slivers(op: BoolOp, made: Option<&Body>, operands: &[&Body], beside: &[BallBeside]) -> bool {
+        let balls = operands.iter().flat_map(|b| b.kernel_record().faces.iter()).filter_map(|f| match &f.surface {
+            solidcore_record::brep::Surface::Sphere { frame, radius, .. } => Some((Vec3::from(frame.origin), *radius)),
+            _ => None,
+        });
+        let balls: Vec<_> = balls.collect();
+        let mut points: Vec<Vec3> = Vec::new();
+        for met in beside {
+            let out = Vec3::from(met.out);
+            let alike = balls.iter().filter(|(_, radius)| (radius - met.radius).abs() <= MEASURED * met.radius).map(|(center, _)| *center);
+            for center in std::iter::once(Vec3::from(met.center)).chain(alike) {
+                for point in [center + out, center - out] {
+                    if !points.contains(&point) {
+                        points.push(point);
+                    }
+                }
+            }
+        }
+        let material = |body: &Body| -> Option<Vec<Option<bool>>> {
+            let classes = body.classify_points(&points).ok()?;
+            Some(
+                classes
+                    .into_iter()
+                    .map(|class| match class {
+                        PointClass::Inside => Some(true),
+                        PointClass::Outside => Some(false),
+                        PointClass::OnBoundary => None,
+                    })
+                    .collect(),
+            )
+        };
+        let Some(found) = made.map_or_else(|| Some(vec![Some(false); points.len()]), &material) else { return true };
+        let Some(of_operands) = operands.iter().map(|b| material(b)).collect::<Option<Vec<_>>>() else { return true };
+        found.into_iter().enumerate().all(|(i, found)| {
+            let of_each: Option<Vec<bool>> = of_operands.iter().map(|of| of.get(i).copied().flatten()).collect();
+            let (Some(found), Some(of_each)) = (found, of_each) else { return true };
+            let mut rest = of_each.iter().skip(1);
+            let first = of_each.first().is_some_and(|inside| *inside);
+            found
+                == match op {
+                    BoolOp::Union => first || rest.any(|inside| *inside),
+                    BoolOp::Cut => first && !rest.any(|inside| *inside),
+                    BoolOp::Intersect => first && rest.all(|inside| *inside),
+                }
+        })
     }
 
     /// Whether `made` (`None`: nothing) measures less than [`SLIVER`] of the smallest of `operands`,

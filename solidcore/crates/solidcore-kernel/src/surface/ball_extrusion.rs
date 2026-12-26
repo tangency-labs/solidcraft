@@ -28,7 +28,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{BallBeside, Kernel};
 use crate::math::{det, max2, min2, PI};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
@@ -235,7 +235,8 @@ fn half_arcs(base: f64, low: f64, high: f64) -> Vec<[f64; 2]> {
 /// The two circles in which the ball and the extruded circle meet, each split where they
 /// cross and cut to the extrusion's length; `None` for any other pair of surfaces or
 /// domains, which the general intersection takes. No UV curves, as for the sphere's other
-/// exact circles.
+/// exact circles. With them, where the ball stands out beside the tube: square to the axis the
+/// tube's section is an ellipse, `r` along `e1` and `r (m . d)` along `e1 x d`.
 ///
 /// # Errors
 ///
@@ -247,7 +248,7 @@ pub(crate) fn intersect(
     ball: &Sphere,
     ball_surface: (&Surface, &Extent2d),
     tolerance: f64,
-) -> Result<Option<SurfaceIntersection>> {
+) -> Result<Option<(SurfaceIntersection, BallBeside)>> {
     let Some(tube) = extrusion_of(spline, domain) else {
         return Ok(None);
     };
@@ -333,7 +334,13 @@ pub(crate) fn intersect(
             }
         }
     }
-    Ok((!out.curves_3d.is_empty()).then_some(out))
+    let aside = e1.cross(d) * (0.5 * radius * (1.0 + normal.dot(d).abs()));
+    let beside = BallBeside {
+        center: [c.x, c.y, c.z],
+        radius,
+        out: [aside.x, aside.y, aside.z],
+    };
+    Ok((!out.curves_3d.is_empty()).then_some((out, beside)))
 }
 
 #[cfg(test)]

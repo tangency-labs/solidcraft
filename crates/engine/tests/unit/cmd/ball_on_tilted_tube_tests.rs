@@ -233,3 +233,23 @@ fn a_ball_joined_near_the_end_of_a_tilted_tube_keeps_both_slivers() {
         assert!((got - 2_535.648_076_6).abs() < 0.000_05, "{got}");
     });
 }
+
+/// A ball joined to each end of the tube: at these lengths the second join left out one sliver, up
+/// to 0.2 mm thick, without a word. The volume is the tube, the two balls and what each shares
+/// with the tube taken off.
+#[test]
+fn a_ball_joined_to_each_end_of_a_tilted_tube_keeps_every_sliver() {
+    as_the_app(|| {
+        for (degrees, radius, length) in [(5.0, 5.588, 39.041), (6.0, 9.19, 36.527), (8.0, 5.588, 41.504), (12.0, 9.281, 55.365)] {
+            let part = Part { radius, degrees, length, ball: length, turned: 0.0 };
+            let [tube, ball, shared] = part.volumes();
+            let [_, _, more] = Part { ball: 0.0, ..part }.volumes();
+            let want = tube + 2.0 * ball - shared - more;
+            let mut s = part.bodies();
+            run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Ball"], "operation": "join"}));
+            run(&mut s, "solid.sphere", json!({"radius": radius, "center": [0, 0, 0], "operation": "join", "targets": ["Tube"]}));
+            let got = volume(&mut s, "Tube");
+            assert!((got - want).abs() < 1e-6 * want, "{degrees}°: {got}, want {want}");
+        }
+    });
+}

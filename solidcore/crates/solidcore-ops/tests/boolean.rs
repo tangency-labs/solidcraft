@@ -6163,7 +6163,7 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_unions_and_intersects() {
             let r = session::settling_tilted_tubes(
                 made,
                 made,
-                |r| matches!(r, Ok(Some(b)) if possible(volume(b))),
+                |r, _| matches!(r, Ok(Some(b)) if possible(volume(b))),
             );
             let r = match r {
                 Ok(Some(r)) => r,

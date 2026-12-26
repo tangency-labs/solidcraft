@@ -48,6 +48,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
+pub use solidcore::kernel::BallBeside;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, Grazes,
     HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, TiltedTubes,
@@ -698,12 +699,14 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
 /// otherwise, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// `stands` is asked only where such a pair was met, so it can look closer. It is to be `true` for
+/// `stands` is asked only where such a pair was met, so it can look closer, and is told where the
+/// balls met stand out beside their tubes: an answer can lack one of those slivers and be a valid
+/// body of nearly the right volume. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
 pub fn settling_tilted_tubes<T>(
     attempt: impl FnOnce() -> T,
     again: impl FnOnce() -> T,
-    stands: impl Fn(&T) -> bool,
+    stands: impl Fn(&T, &[BallBeside]) -> bool,
 ) -> T {
     let own = CONTACTS.with(|c| c.borrow().clone());
     if own.tilted_tubes().takes_circles() {
@@ -714,15 +717,17 @@ pub fn settling_tilted_tubes<T>(
     if !tubes.met() {
         return first;
     }
-    // (an attempt this one is part of met it too)
-    own.tilted_tubes().note();
+    // (an attempt this one is part of met them too)
+    for ball in tubes.beside() {
+        own.tilted_tubes().note(ball);
+    }
     settling_by(
         first,
         || {
-            let circles = own.with_tilted_tubes(TiltedTubes::by_circles());
+            let circles = own.with_tilted_tubes(tubes.along_circles());
             trying_again(|| with_readings(circles, again))
         },
-        stands,
+        |r| stands(r, &tubes.beside()),
     )
 }
 
