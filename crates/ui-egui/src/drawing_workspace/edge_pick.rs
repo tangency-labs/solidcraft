@@ -341,6 +341,27 @@ pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: 
     if let Some(hit) = pick_line(app, sheet, point, band, draw, prefer_hidden)? {
         return Ok(Some(hit));
     }
+    flat_place_at(app, sheet, point, band, draw)
+}
+
+/// [`pick_want`], and on a flat pattern view a place of its body's flat, as [`pick_with_flat`]: what
+/// Center Mark picks.
+pub(super) fn pick_want_with_flat(
+    app: &mut SolveApp,
+    sheet: u64,
+    point: Vec2,
+    band: f64,
+    draw: bool,
+    want: Want,
+) -> Result<Option<(u64, Picked)>, String> {
+    if let Some(hit) = pick_want(app, sheet, point, band, draw, want)? {
+        return Ok(Some(hit));
+    }
+    flat_place_at(app, sheet, point, band, draw)
+}
+
+/// The place of a flat pattern view's flat under `point`.
+fn flat_place_at(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
     let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
     Ok(flat.map(|hit| {
         let picked = Picked {
@@ -413,6 +434,19 @@ pub(super) fn hovered_with_flat(app: &mut SolveApp, at: OnScreen, sheet: u64, po
     hovered_in(app, at, sheet, point, band, more, Want::Nearest, true)
 }
 
+/// [`hovered_want`], with a flat pattern view's places too ([`pick_want_with_flat`]): Center Mark's.
+pub(super) fn hovered_want_with_flat(
+    app: &mut SolveApp,
+    at: OnScreen,
+    sheet: u64,
+    point: Vec2,
+    band: f64,
+    more: bool,
+    want: Want,
+) -> Option<(u64, Picked)> {
+    hovered_in(app, at, sheet, point, band, more, want, true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, want: Want, flat: bool) -> Option<(u64, Picked)> {
     if !more {
@@ -439,8 +473,11 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
                 && h.hit.is_some()
                 && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
-    let looked_up =
-        |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick_want(app, sheet, point, band, false, want) };
+    let looked_up = |app: &mut SolveApp| match (flat, want) {
+        (true, Want::Nearest) => pick_with_flat(app, sheet, point, band, false),
+        (true, want) => pick_want_with_flat(app, sheet, point, band, false, want),
+        (false, want) => pick_want(app, sheet, point, band, false, want),
+    };
     let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, want, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);
