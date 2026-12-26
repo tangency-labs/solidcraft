@@ -1,1 +1,0 @@
-blend: a round at a boss's foot a little wider than its ledge gets its full radius, where it was refused or reduced (#22150)

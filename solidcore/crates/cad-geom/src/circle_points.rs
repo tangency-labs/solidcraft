@@ -68,6 +68,15 @@ pub fn off_line(a: Vec2, along: Vec2, p: Vec2) -> f64 {
     along.cross(p - a)
 }
 
+/// Whether every one of `points` stands within `tol` of the line through `a` and `b`. False where
+/// those two coincide or a point is not finite.
+#[must_use]
+pub fn on_line(a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> bool {
+    (b - a)
+        .normalized()
+        .is_some_and(|along| points.iter().all(|&p| off_line(a, along, p).abs() <= tol))
+}
+
 /// Three of `points` spread as far apart as they go, as indices: the first, the one farthest from
 /// it, and the one farthest from the line through those two (of points as far, the last listed).
 /// A circle through them is the best placed of the circles through three of the points. `None` when there are no points, when the
