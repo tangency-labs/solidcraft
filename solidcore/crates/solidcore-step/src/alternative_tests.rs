@@ -25,13 +25,18 @@ fn shapes(part: &Part) -> Vec<(&str, bool, bool)> {
     part.shapes.iter().map(|s| (s.name.as_str(), s.tessellated, s.used)).collect()
 }
 
+/// The items left out of a part with the shapes that are not used.
+fn left_out(part: &Part) -> Vec<u64> {
+    part.left_out(|i| part.shapes[i].used)
+}
+
 const MESH_IS_ALTERNATIVE: &str = "#42=NAME_ATTRIBUTE('alternative shape representation',#41);\n";
 
 #[test]
 fn a_named_alternative_is_left_out() {
     let parts = part(MESH_IS_ALTERNATIVE);
     assert_eq!(parts.len(), 1);
-    assert_eq!((parts[0].definition, parts[0].left_out.as_slice()), (12, &[25][..]));
+    assert_eq!((parts[0].definition, left_out(&parts[0]).as_slice()), (12, &[25][..]));
     assert_eq!(shapes(&parts[0]), [("", false, true), ("LOD_1", true, false)]);
 }
 
@@ -39,7 +44,7 @@ fn a_named_alternative_is_left_out() {
 #[test]
 fn exact_geometry_stands_before_a_mesh_that_is_the_main_shape() {
     let parts = part("#42=NAME_ATTRIBUTE('Alternative Shape Representation ',#31);\n");
-    assert_eq!(parts[0].left_out, [25]);
+    assert_eq!(left_out(&parts[0]), [25]);
     assert_eq!(shapes(&parts[0]), [("", false, true), ("LOD_1", true, false)]);
     assert!(parts[0].shapes[0].alternative && !parts[0].shapes[1].alternative);
 }
@@ -56,7 +61,7 @@ fn of_several_meshes_the_main_one_is_used() {
          #66=NAME_ATTRIBUTE('alternative shape representation',#64);\n",
     );
     assert_eq!(parts.len(), 1, "the part with no named alternative is not listed");
-    assert_eq!((parts[0].definition, parts[0].left_out.as_slice()), (52, &[60][..]));
+    assert_eq!((parts[0].definition, left_out(&parts[0]).as_slice()), (52, &[60][..]));
     assert_eq!(shapes(&parts[0]), [("LOD_0", true, true), ("LOD_2", true, false)]);
 }
 
@@ -74,7 +79,7 @@ fn a_shape_is_followed_through_plain_links_and_mapped_items() {
     );
     // #40 has no name attribute here, so it stays a main shape beside the exact one.
     assert_eq!(shapes(&parts[0]), [("", false, true), ("LOD_1", true, true), ("LOD_2", true, false)]);
-    let mut left_out = parts[0].left_out.clone();
+    let mut left_out = left_out(&parts[0]);
     left_out.sort();
     assert_eq!(left_out, [70, 84]);
 }
@@ -115,14 +120,14 @@ fn a_shape_is_no_alternative_of_itself() {
     let same = "#64=ADVANCED_BREP_SHAPE_REPRESENTATION('again',(#60),#5);\n#65=SHAPE_DEFINITION_REPRESENTATION(#53,#64);\n\
          #66=NAME_ATTRIBUTE('alternative shape representation',#65);\n";
     let parts = part(&format!("{own}{same}"));
-    assert_eq!((parts.len(), parts[0].left_out.len()), (1, 0));
+    assert_eq!((parts.len(), left_out(&parts[0]).len()), (1, 0));
 }
 
 /// Every shape named as an alternative, so none is the main one: one still stands for the part.
 #[test]
 fn one_shape_is_used_where_all_are_alternatives() {
     let parts = part(&format!("{MESH_IS_ALTERNATIVE}#43=NAME_ATTRIBUTE('alternative shape representation',#31);\n"));
-    assert_eq!((shapes(&parts[0]), parts[0].left_out.as_slice()), (vec![("", false, true), ("LOD_1", true, false)], &[25][..]));
+    assert_eq!((shapes(&parts[0]), left_out(&parts[0]).as_slice()), (vec![("", false, true), ("LOD_1", true, false)], &[25][..]));
 }
 
 /// A part with more shapes than any writer gives is read as if none were an alternative.
@@ -173,7 +178,7 @@ fn a_shape_of_too_many_representations_names_no_alternatives() {
     // The shape's own representation, and the one that maps the first of the others, are more.
     for (whole, cut) in [(linked(1023), linked(1024)), (mapped(1022), mapped(1023))] {
         let parts = part(&(whole.clone() + MESH_IS_ALTERNATIVE));
-        assert_eq!(parts[0].left_out.len(), 1 + whole.matches("=TESSELLATED_SOLID(").count());
+        assert_eq!(left_out(&parts[0]).len(), 1 + whole.matches("=TESSELLATED_SOLID(").count());
         assert_eq!(part(&(cut + MESH_IS_ALTERNATIVE)), []);
     }
 }
@@ -186,6 +191,6 @@ fn an_item_another_part_uses_is_left_out_of_this_one() {
         "{MESH_IS_ALTERNATIVE}#52=PRODUCT_DEFINITION('design','',#11,$);\n#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
          #60=TESSELLATED_SHAPE_REPRESENTATION('',(#25),#5);\n#61=SHAPE_DEFINITION_REPRESENTATION(#53,#60);\n"
     ));
-    assert_eq!((parts.len(), parts[0].left_out.as_slice()), (1, &[25][..]));
+    assert_eq!((parts.len(), left_out(&parts[0]).as_slice()), (1, &[25][..]));
     assert_eq!(shapes(&parts[0]), [("", false, true), ("LOD_1", true, false)]);
 }
