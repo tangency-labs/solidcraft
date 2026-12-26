@@ -8,9 +8,10 @@
 //! their angle to its axis (a plane ring, or the ruled NURBS of a cylinder or a cone, exactly).
 //! Rulings that turn any other way along the edge (a normal turning along a free-form face, a
 //! tangent continuing a face round a free-form curve) end on an offset curve, which has no exact
-//! NURBS form in general; such a strip's far edge is a curve of its own instead ([`far_curves`]:
-//! fair, near the rulings' ends, its handles movable), and the strip is exactly the ruled surface
-//! between the edge and it. Strips share their side edges
+//! NURBS form in general; such a strip's far edge is a curve of its own instead ([`followed`]: it
+//! passes the rulings' ends as closely as asked, its handles movable; [`far_curves`]: smoother, and
+//! off them, where a strip that follows them would fold), and the strip is exactly the ruled
+//! surface between the edge and it. Strips share their side edges
 //! where their rulings agree; at a sharp corner of the chain they are mitred (each extended along
 //! its far edge until the two meet, or cut back where they overlap) or rounded (a planar or
 //! conical sector SMLib revolves from one ruling to the other; an inside corner is always cut
@@ -44,19 +45,25 @@ pub use solidcraft_kernel_api::op_values::{Ruled, RuledCorners, RuledMode, Ruled
 /// A ruled surface hanging off the chain of `body`'s edges picked by the points `at` (open or
 /// closed), as one surface body. The history is over `[body]`: each strip is made in place of
 /// the edge it stands on, a corner face in place of the two edges meeting there. A strip whose
-/// rulings turn freely along its edge gets the default far curve (see the notes at
-/// [`far_curves`]).
+/// rulings turn freely along its edge gets the default far curve ([`planned`]).
 pub fn ruled_surface(body: &Body, at: &[Vec3], r: &Ruled) -> Result<Body> {
     ruled_surface_with(body, at, r, &[])
 }
 
 /// The interior control points of each strip's far curve, in chain order: `None` for a strip that
-/// is exact (its far edge is its edge's image), else the default curve's (see [`far_curves`]):
-/// the handles a caller may move and give back to [`ruled_surface_with`].
+/// is exact (its far edge is its edge's image), else the default curve's, of the strips
+/// [`ruled_surface`] builds: the handles a caller may move and give back to
+/// [`ruled_surface_with`], which makes the same surface of them unmoved.
 pub fn ruled_far_handles(body: &Body, at: &[Vec3], r: &Ruled) -> Result<Vec<Option<Vec<Vec3>>>> {
-    let plan = planned(body, at, r, &[], None)?;
-    Ok(plan
-        .strips
+    Ok(chosen(body, at, r, &[])?.handles)
+}
+
+/// A list of far-curve handles per chain edge, as [`ruled_far_handles`] lists them.
+type Handles = Vec<Option<Vec<Vec3>>>;
+
+/// The interior control points of `plan`'s free strips' far curves.
+fn handles_of(plan: &Plan) -> Handles {
+    plan.strips
         .iter()
         .zip(&plan.free)
         .map(|(s, free)| {
@@ -64,7 +71,18 @@ pub fn ruled_far_handles(body: &Body, at: &[Vec3], r: &Ruled) -> Result<Vec<Opti
                 s.top.ctrl.iter().skip(1).take(s.top.ctrl.len().saturating_sub(2)).map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect()
             })
         })
-        .collect())
+        .collect()
+}
+
+/// How the free strips without handles run to their rulings' ends ([`planned`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Follow {
+    /// As closely as they can ([`followed`]); one that would fold is on a smoother far curve.
+    OrSmoother,
+    /// Within this tolerance; one that can't, or would fold, is refused.
+    Within(f64),
+    /// Each has the smoother far curve of [`far_curves`].
+    Smoother,
 }
 
 /// The strips and chain of a ruled surface, before its joints.
@@ -76,37 +94,74 @@ struct Plan {
     strips: Vec<Strip>,
     /// Whether each strip's far edge is a curve of our own (its rulings turn freely).
     free: Vec<bool>,
-    /// The strips that fold or run into themselves ([`Rulings::note`]).
+    /// Whether a default far curve follows its rulings' ends ([`followed`]).
+    follows: bool,
+    /// The strips that fold or run into themselves ([`Rulings::note`]), of those that don't
+    /// follow their rulings' ends.
     notes: Vec<RuledNote>,
 }
 
 /// [`ruled_surface`] with the interior control points of free strips' far curves given (in chain
 /// order, as [`ruled_far_handles`] lists them; `None` or missing: the default curve). A handle
 /// list of the wrong length, or one for an exact strip, is refused.
+///
+/// Which far curves the other strips get is [`chosen`]'s.
 pub fn ruled_surface_with(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
     ruled_surface_noted(body, at, r, handles).map(|(out, _)| out)
 }
 
 /// [`ruled_surface_with`], with what the caller may want to say about the strips: each one that
 /// can't be `r`'s distance out from its edge all along, because the edge bends tighter than that
-/// or the strip runs into itself ([`RuledNote`]). It is built all the same, with the far curve
-/// [`far_curves`] gives it. A strip whose handles are given is as its caller shaped it, and is
-/// not noted.
+/// or the strip runs into itself ([`RuledNote`]). It is built all the same, on the smoother far
+/// curve [`chosen`] gives it. A strip that follows its rulings' ends is as wide as asked, and one
+/// whose handles are given is as its caller shaped it: neither is noted.
 pub fn ruled_surface_noted(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Body, Vec<RuledNote>)> {
-    let mut plan = planned(body, at, r, handles, None)?;
-    let notes = std::mem::take(&mut plan.notes);
-    Ok((built(body, r, plan)?, notes))
+    let Chosen { surface, notes, .. } = chosen(body, at, r, handles)?;
+    Ok((surface?, notes))
 }
 
-/// [`ruled_surface`] whose free strips' far curves pass within `tol` of their rulings' ends:
-/// each such strip's edge is taken with its spans halved (exact knot insertion, the same curve)
-/// until its far curve, solved as [`far_curves`] solves it, comes that close as the kernel
-/// measures it ([`solidcore_ops::ruled_strip::strays`]), for at most
-/// [`solidcore_ops::ruled_strip::MAX_HALVINGS`] rounds (what is left is refused). Strips that
-/// fold over themselves are refused ([`planned`]). The law extension's strip (Surface › Extend);
-/// Ruled Surface keeps its own far curves (and its saved handles).
+/// What [`chosen`] settles on.
+struct Chosen {
+    /// The handles of the strips built ([`handles_of`]).
+    handles: Handles,
+    /// The surface made of them, or why none is.
+    surface: Result<Body>,
+    /// What to say of them ([`Plan::notes`]).
+    notes: Vec<RuledNote>,
+}
+
+/// The strips built and the surface made of them, or why none is.
+///
+/// Strips that follow their rulings' ends may still make no valid surface: a flat strip whose far
+/// edge crosses itself, where its edge bends round towards itself (which the kernel's check lets
+/// pass), or corners that cut a strip away. The surface is then the one on the smoother far curves
+/// of [`far_curves`], where that one is valid. Either way a strip that runs into itself is noted.
+fn chosen(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Chosen> {
+    let made = |follow: Follow| -> Result<(bool, Chosen)> {
+        let mut plan = planned(body, at, r, handles, follow)?;
+        let (follows, notes, handles) = (plan.follows, std::mem::take(&mut plan.notes), handles_of(&plan));
+        Ok((follows, Chosen { handles, surface: built(body, r, plan), notes }))
+    };
+    let valid = |made: &Result<Body>| made.as_ref().is_ok_and(|b| b.crossed_face_loops().is_ok_and(|n| n == 0));
+    let (follows, mut first) = made(Follow::OrSmoother)?;
+    if follows
+        && !valid(&first.surface)
+        && let Ok((_, smoother)) = made(Follow::Smoother)
+    {
+        if valid(&smoother.surface) {
+            return Ok(smoother);
+        }
+        first.notes = smoother.notes;
+    }
+    Ok(first)
+}
+
+/// [`ruled_surface`] whose free strips' far curves pass within `tol` of their rulings' ends
+/// ([`followed`]): a strip that can't be made to, or that folds over itself, is refused
+/// ([`planned`]) where Ruled Surface falls back on a smoother far curve. The law extension's strip
+/// (Surface › Extend).
 pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64) -> Result<Body> {
-    built(body, r, planned(body, at, r, &[], Some(tol))?)
+    built(body, r, planned(body, at, r, &[], Follow::Within(tol))?)
 }
 
 /// The ruled surface of `plan` (strips, joints and corner faces) as one surface body.
@@ -168,10 +223,13 @@ fn built(body: &Body, r: &Ruled, plan: Plan) -> Result<Body> {
 }
 
 /// The chain picked by `at`, each edge's rulings read, and its strips with their far edges (the
-/// free ones solved with `handles` given; see [`ruled_surface_with`]). With `refine` (a
-/// tolerance) the free strips' far curves are solved as [`ruled_surface_close`] solves them, and
-/// a strip that folds is refused.
-fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], refine: Option<f64>) -> Result<Plan> {
+/// free ones on the `handles` given; see [`ruled_surface_with`]).
+///
+/// A free strip with no handles follows its rulings' ends ([`followed`]), as wide as asked all
+/// along its edge: within [`solidcore_ops::ruled_strip::far_tolerance`], or as `follow` says. Where
+/// it would fold over itself, `follow` says whether it is refused or its far curve is the smoother
+/// one of [`far_curves`], solved together with the others of its kind.
+fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], follow: Follow) -> Result<Plan> {
     body.require_brep("ruled surface")?;
     let d = r.distance;
     if !(d.is_finite() && d > 0.0 && d < 1e6) {
@@ -295,7 +353,8 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
     // does at every section). A far curve on those knots is free to turn a corner there, which its
     // edge does not, and a strip with a corner inside it is no valid face. So a free strip's edge
     // is taken on the knots it needs ([`without_smooth_joints`]): the same curve, and a far curve
-    // as smooth as it. Handles given for the edge's own knots (a design saved before) keep them.
+    // as smooth as it. Handles given for the edge's own knots (a design saved before) keep them,
+    // and handles given for its spans halved (as a followed strip's are listed) get those.
     let mut bases: Vec<CurveN<4>> = bases
         .into_iter()
         .zip(&sampled)
@@ -306,7 +365,11 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
             }
             let c = cubic_if_straight(c);
             let given = handles.get(k).and_then(Option::as_ref).map(Vec::len);
-            if given.is_some_and(|g| g + 2 == c.ctrl.len()) { c } else { without_smooth_joints(c, eps) }
+            if given.is_some_and(|g| g + 2 == c.ctrl.len()) {
+                return c;
+            }
+            let c = without_smooth_joints(c, eps);
+            given.and_then(|g| halved_to(&c, g + 2)).unwrap_or(c)
         })
         .collect();
     // Smooth shared joints: the chain runs on (its tangents agree) and the rulings agree.
@@ -320,78 +383,69 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
                     .is_some_and(|(a, b)| a.last.1.dot(b.first.1) > (1e-3f64).det_cos() && (a.last.3 - b.first.3).len() <= SAME_RULING)
         })
         .collect();
-    let corner = |r: &Reading| r.0 + r.3 * d;
-    let mut round = 0;
-    let (exact, tops) = loop {
-        let rulings = rulings_on(&bases, &sides, &field);
-        // Exact strips' far edges are their edges' images; the rest are solved together.
-        let exact: Vec<Option<CurveN<4>>> =
-            sampled.iter().zip(&bases).map(|(s, base)| s.affine.as_ref().map(|m| mapped(base, |p| m.apply(p)))).collect();
-        let mut index = 0;
-        let mut fars = Vec::with_capacity(n);
-        for (k, (ru, s)) in rulings.into_iter().zip(&sampled).enumerate() {
-            let given = handles.get(k).cloned().flatten();
-            if s.affine.is_some() {
-                if given.is_some() {
-                    return Err(KernelError::Invalid(format!("edge {} of the chain has an exact strip: it takes no far-curve handles", k + 1)));
-                }
-                fars.push(None);
-                continue;
-            }
-            let count = ru.base.ctrl.len();
-            if given.as_ref().is_some_and(|g| g.len() + 2 != count) {
-                return Err(KernelError::Invalid(format!("edge {} of the chain takes {} far-curve handles", k + 1, count.saturating_sub(2))));
-            }
-            let start = index;
-            if given.is_none() {
-                index += count.saturating_sub(2);
-            }
-            fars.push(Some(Far { rulings: ru, a: corner(&s.first), b: corner(&s.last), given, index: start }));
+    // Exact strips' far edges are their edges' images.
+    let mut known: Vec<Option<CurveN<4>>> =
+        sampled.iter().zip(&bases).map(|(s, base)| s.affine.as_ref().map(|m| mapped(base, |p| m.apply(p)))).collect();
+    // The free strips that follow their rulings' ends, each on its own.
+    let tol = if let Follow::Within(tol) = follow { tol } else { solidcore_ops::ruled_strip::far_tolerance(body.size(), d) };
+    let mut follows = false;
+    for (k, (s, side)) in sampled.iter().zip(&sides).enumerate() {
+        if follow == Follow::Smoother || s.affine.is_some() || handles.get(k).is_some_and(Option::is_some) {
+            continue;
         }
-        let tops = far_curves(&fars, &exact, &smooth, refine.is_some())?;
-        let Some(tol) = refine else {
-            break (exact, tops);
+        let (Some(base), Some(top)) = (bases.get_mut(k), known.get_mut(k)) else { continue };
+        let strip = match (followed(base, *side, &field, s, tol), follow) {
+            (Ok((_, _, false)), Follow::Within(_)) => {
+                return Err(KernelError::Invalid(format!(
+                    "the strip's far edge can't be made to follow its rulings within {tol} mm: try a shorter distance or a smaller angle"
+                )));
+            }
+            (Err(e), Follow::Within(_)) => return Err(e),
+            (Ok((base, top, _)), Follow::Within(_)) => Some((base, top)),
+            (strip, _) => strip.ok().map(|(base, top, _)| (base, top)).filter(|(base, top)| folds(base, top) == Some(false)),
         };
-        // The free strips whose far curves stray more than `tol` from their rulings' ends, as the
-        // kernel measures them ([`solidcore_ops::ruled_strip::strays`]).
-        let mut far_off = Vec::new();
-        for (k, (far, top)) in fars.iter().zip(&tops).enumerate() {
-            let (Some(far), Some(top)) = (far, top) else { continue };
-            let ends = |f: f64| Some((a3(point(top, f)?), a3(far.rulings.end_at(f).ok()?)));
-            if solidcore_ops::ruled_strip::strays(tol, ends).ok_or_else(|| KernelError::Failed("ruled surface: a far curve".into()))? {
-                far_off.push(k);
-            }
+        if let Some((halved, curve)) = strip {
+            (*base, *top, follows) = (halved, Some(curve), true);
         }
-        if far_off.is_empty() {
-            break (exact, tops);
+    }
+    // The rest, on handles or smoother, are solved together along the chain.
+    let mut index = 0;
+    let mut fars = Vec::with_capacity(n);
+    for (k, (ru, s)) in rulings_on(&bases, &sides, &field).into_iter().zip(&sampled).enumerate() {
+        let given = handles.get(k).cloned().flatten();
+        if s.affine.is_some() && given.is_some() {
+            return Err(KernelError::Invalid(format!("edge {} of the chain has an exact strip: it takes no far-curve handles", k + 1)));
         }
-        let free_points: usize = bases.iter().zip(&sampled).filter(|(_, s)| s.affine.is_none()).map(|(b, _)| b.ctrl.len()).sum();
-        if round >= solidcore_ops::ruled_strip::MAX_HALVINGS || 2 * free_points > MAX_FREE {
-            return Err(KernelError::Invalid(format!(
-                "the strip's far edge can't be made to follow its rulings within {tol} mm: try a shorter distance or a smaller angle"
-            )));
+        if known.get(k).is_some_and(Option::is_some) {
+            fars.push(None);
+            continue;
         }
-        drop(fars);
-        for k in far_off {
-            if let Some(b) = bases.get_mut(k) {
-                *b = halved(b)?;
-            }
+        let count = ru.base.ctrl.len();
+        if given.as_ref().is_some_and(|g| g.len() + 2 != count) {
+            return Err(KernelError::Invalid(format!("edge {} of the chain takes {} far-curve handles", k + 1, count.saturating_sub(2))));
         }
-        round += 1;
-    };
-    // A close strip that folds is refused below, so only the others are noted.
-    let notes = if refine.is_some() {
+        let (start, [a, b]) = (index, s.corners(d));
+        if given.is_none() {
+            index += count.saturating_sub(2);
+        }
+        fars.push(Some(Far { rulings: ru, a, b, given, index: start }));
+    }
+    let tops = far_curves(&fars, &known, &smooth, false)?;
+    // A close strip that folds is refused, one on handles is its caller's, and one that follows
+    // its rulings' ends is as wide as asked: the others are noted.
+    let notes = if matches!(follow, Follow::Within(_)) {
         Vec::new()
     } else {
-        let given = |k: usize| handles.get(k).is_some_and(Option::is_some);
+        let shaped = |k: usize| handles.get(k).is_some_and(Option::is_some) || known.get(k).is_some_and(Option::is_some);
         let rulings = rulings_on(&bases, &sides, &field);
-        rulings.iter().zip(&sampled).enumerate().filter(|(k, _)| !given(*k)).filter_map(|(_, (ru, s))| ru.note(s, eps)).collect()
+        let left = rulings.iter().zip(&sampled).enumerate().filter(|(k, (_, s))| s.affine.is_some() || !shaped(*k));
+        left.filter_map(|(_, (ru, s))| ru.note(s, eps)).collect()
     };
     let mut strips = Vec::with_capacity(n);
     let mut free = Vec::with_capacity(n);
     for (k, s) in sampled.iter().enumerate() {
         let base = bases.get(k).cloned().ok_or_else(|| KernelError::Failed("ruled surface: an edge".into()))?;
-        let top = exact
+        let top = known
             .get(k)
             .cloned()
             .flatten()
@@ -402,9 +456,8 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
         // strip overlaps itself there (an arc's rulings leaning in past its axis, a curve's past
         // its centre of curvature). Far edge and edge share their parameter, so the kernel
         // compares their tangents at the same parameters ([`solidcore_ops::ruled_strip::strip_folds`]).
-        if refine.is_some() {
-            let tangents = |f: f64| Some((a3(point_tangent(&base, f)?.1), a3(point_tangent(&top, f)?.1)));
-            match solidcore_ops::ruled_strip::strip_folds(tangents) {
+        if let Follow::Within(_) = follow {
+            match folds(&base, &top) {
                 None => return Err(KernelError::Invalid("a strip's edge can't be evaluated".into())),
                 Some(true) => {
                     return Err(KernelError::Invalid(
@@ -417,7 +470,44 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
         free.push(s.affine.is_none());
         strips.push(Strip::new(base, top, s, d));
     }
-    Ok(Plan { chain, closed, mode, eps, strips, free, notes })
+    Ok(Plan { chain, closed, mode, eps, strips, free, follows, notes })
+}
+
+/// Whether the strip between `base` and its far edge `top` folds over itself
+/// ([`solidcore_ops::ruled_strip::strip_folds`]); `None` where one of them can't be evaluated.
+fn folds(base: &CurveN<4>, top: &CurveN<4>) -> Option<bool> {
+    solidcore_ops::ruled_strip::strip_folds(|f| Some((a3(point_tangent(base, f)?.1), a3(point_tangent(top, f)?.1))))
+}
+
+/// The free strip on `base` (beside `side`'s face, its rulings read as `s`) that follows its
+/// rulings' ends: `base` with its spans halved (exact knot insertion, the same curve) until the far
+/// curve fitted to those ends on its knots ([`far_curves`], close) passes within `tol` of them as
+/// the kernel measures it ([`solidcore_ops::ruled_strip::strays`]); that far curve; and whether it
+/// does. Not where [`solidcore_ops::ruled_strip::MAX_HALVINGS`] rounds, or [`MAX_FREE`] control
+/// points, are too few, as beside a joint where the edge's curvature jumps: the far curve is then
+/// the closest of the rounds, a small part of the strip's width off.
+fn followed(
+    base: &CurveN<4>,
+    (face, forward, face_left): (&ExactSurface, bool, bool),
+    field: &Field,
+    s: &Sampled,
+    tol: f64,
+) -> Result<(CurveN<4>, CurveN<4>, bool)> {
+    let fail = || KernelError::Failed("ruled surface: a far curve".into());
+    let [a, b] = s.corners(field.distance);
+    let mut base = base.clone();
+    let mut round = 0;
+    loop {
+        let far = [Some(Far { rulings: Rulings { base: &base, face, forward, face_left, field }, a, b, given: None, index: 0 })];
+        let top = far_curves(&far, &[None], &[false], true)?.pop().flatten().ok_or_else(fail)?;
+        let ends = |f: f64| Some((a3(point(&top, f)?), a3(far.iter().flatten().next()?.rulings.end_at(f).ok()?)));
+        let near = !solidcore_ops::ruled_strip::strays(tol, ends).ok_or_else(fail)?;
+        if near || round >= solidcore_ops::ruled_strip::MAX_HALVINGS || 2 * base.ctrl.len() > MAX_FREE {
+            return Ok((base, top, near));
+        }
+        base = halved(&base)?;
+        round += 1;
+    }
 }
 
 /// The unit normal of a face (its surface, used along its natural normal when `forward`) at its
@@ -514,6 +604,19 @@ fn halved(c: &CurveN<4>) -> Result<CurveN<4>> {
         b::Curve::RationalSpline { knots, homogeneous } => Ok(CurveN { degree: c.degree, knots, ctrl: homogeneous }),
         _ => Err(refining(&"not a spline")),
     }
+}
+
+/// `c` with its spans halved as often as makes it `count` control points; `None` where no number of
+/// halvings [`followed`] takes does.
+fn halved_to(c: &CurveN<4>, count: usize) -> Option<CurveN<4>> {
+    let mut c = c.clone();
+    for _ in 0..solidcore_ops::ruled_strip::MAX_HALVINGS {
+        if c.ctrl.len() >= count {
+            break;
+        }
+        c = halved(&c).ok()?;
+    }
+    (c.ctrl.len() == count).then_some(c)
 }
 
 fn degree(knots: &[f64], n: usize) -> Result<usize> {
@@ -692,6 +795,11 @@ impl Sampled {
             plane_normal.is_some_and(|nn| samples.iter().map(|s| s.0).chain(tops.iter().copied()).all(|q| (q - first.0).dot(nn).abs() <= eps));
         Ok(Sampled { first, last, planar, affine: affine(&samples, d, eps) })
     }
+
+    /// Where the first and the last ruling end, `d` long: the far corners of the strip.
+    fn corners(&self, d: f64) -> [Vec3; 2] {
+        [self.first, self.last].map(|(p, _, _, r)| p + r * d)
+    }
 }
 
 // ---- The far curve of a strip whose rulings turn freely ----------------------------------------
@@ -702,8 +810,15 @@ impl Sampled {
 // (less the joints the edge does not need, [`without_smooth_joints`]; a straight edge's taken as
 // its cubic, `cubic_if_straight`; only its control points are free), from the strip's start corner to its end corner (where the
 // rulings at the edge's ends reach). Its interior control points are given (the doc's handles)
-// or, by default, the least-squares solution of these weighted terms, the construction's
-// parameters:
+// or, by default, fitted to the rulings' ends alone, on the edge's spans halved until the curve
+// passes within a tolerance of them ([`followed`]).
+//
+// A strip that would fold over itself that way (its rulings cross before they end: the edge bends
+// tighter than the strip is wide) gets a smoother curve, which keeps clear of the fold and in
+// return strays from the rulings' ends: the least-squares solution of these weighted terms, the
+// construction's parameters. The fairness and end tangents pull the far curve itself straight, by
+// as much however narrow the strip is, so a strip that can follow its rulings is never given them
+// (#40675: a strip 0.001 wide off a wavy edge came out 2.9 mm off).
 // - closeness [`W_CLOSE`]: at each Greville abscissa of the edge, the curve on the ruling's end;
 // - fairness [`W_FAIR`]: the integral of the squared second derivative by the edge's arc length,
 //   made dimensionless by the edge's length;
@@ -882,15 +997,15 @@ impl Normal {
 /// The far curves of the chain's free strips (`None` for an exact strip, whose far edge is its
 /// edge's image), solved together along the chain (see the notes above): `fars[k]` the free
 /// strip on chain edge k; `smooth[k]` whether the chain runs on smoothly with shared sides from
-/// edge k to the next (round a closed chain, the last to the first); `exact[k]` an exact strip's
-/// far edge, matched by its free neighbours.
+/// edge k to the next (round a closed chain, the last to the first); `exact[k]` the far edge of a
+/// strip solved already (an exact one, or one that follows its rulings), matched by its free
+/// neighbours.
 ///
-/// With `close` (the law extension's strips, [`ruled_surface_close`]) each far curve instead
+/// With `close` ([`followed`]) each far curve instead
 /// follows its rulings' ends as closely as its edge's spline space allows: from corner to corner,
 /// its interior control points the least-squares fit of the rulings' ends at the Greville
 /// abscissae and at [`CLOSE_PER_SPAN`] parameters in each span, with no bending, end-tangent or
-/// joint terms. With spans enough ([`ruled_surface_close`] halves them) it runs as near the ends
-/// as asked.
+/// joint terms. With spans enough ([`followed`] halves them) it runs as near the ends as asked.
 fn far_curves(fars: &[Option<Far>], exact: &[Option<CurveN<4>>], smooth: &[bool], close: bool) -> Result<Vec<Option<CurveN<4>>>> {
     let m = fars.iter().flatten().filter(|f| f.given.is_none()).map(|f| f.count().saturating_sub(2)).sum::<usize>();
     if m > MAX_FREE {
@@ -1743,7 +1858,10 @@ mod tests {
         let lifted: Vec<Vec3> = h.iter().map(|p| *p + Vec3::new(0.0, 0.0, 1.0)).collect();
         let moved = ruled_surface_with(&cover, &edge, &r, &[Some(lifted.clone())]).unwrap();
         // The plan takes the handles as they are, and keeps the corners.
-        let (plain, given) = (planned(&cover, &edge, &r, &[], None).unwrap(), planned(&cover, &edge, &r, &[Some(lifted.clone())], None).unwrap());
+        let (plain, given) = (
+            planned(&cover, &edge, &r, &[], Follow::OrSmoother).unwrap(),
+            planned(&cover, &edge, &r, &[Some(lifted.clone())], Follow::OrSmoother).unwrap(),
+        );
         let (far, far_moved) = (&plain.strips[0].top, &given.strips[0].top);
         let ctrl = |c: &CurveN<4>| c.ctrl.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect::<Vec<_>>();
         let (before, after) = (ctrl(far), ctrl(far_moved));
@@ -1817,12 +1935,15 @@ mod tests {
             assert_eq!(joints(&own), [0.5], "to {reach}: the edge's knots {:?}", own.knots);
             for mode in [RuledMode::Normal, RuledMode::Tangent] {
                 let r = ruled(mode, 20.0, on_skin);
-                let plan = planned(&skin, &edge, &r, &[], None).unwrap();
+                let plan = planned(&skin, &edge, &r, &[], Follow::OrSmoother).unwrap();
                 let [strip] = plan.strips.as_slice() else { panic!("one strip: {}", plan.strips.len()) };
                 assert_eq!(plan.free, [true], "{mode:?} to {reach}: the rulings turn along the edge");
                 assert!(joints(&strip.base).is_empty(), "{mode:?} to {reach}: the strip's edge keeps a joint: {:?}", strip.base.knots);
-                // One copy of the knot is gone, so one control point: the rest of the far curve's freedom stays.
-                assert_eq!(strip.base.ctrl.len() + 1, own.ctrl.len(), "{mode:?} to {reach}: {:?}", strip.base.knots);
+                // One copy of the knot is gone, so one control point, and the two spans are halved a
+                // number of times, one point more for each span that adds.
+                let halvings = 0..=solidcore_ops::ruled_strip::MAX_HALVINGS;
+                let counts: Vec<usize> = halvings.map(|h| own.ctrl.len() - 1 + 2 * ((1 << h) - 1)).collect();
+                assert!(counts.contains(&strip.base.ctrl.len()), "{mode:?} to {reach}: {:?}, one of {counts:?}", strip.base.knots);
                 assert_eq!(strip.top.knots, strip.base.knots);
                 let there = point(&strip.base, 0.5).unwrap();
                 assert!(there.dist(middle) < 1e-9, "{mode:?} to {reach}: the edge at 1/2 is {there:?}, the section's station {middle:?}");
@@ -1837,7 +1958,7 @@ mod tests {
                 assert!(s.is_surface() && s.face_count() == 1, "{mode:?} to {reach}");
                 // Handles for the edge's own knots: taken as they are, on those knots.
                 let old: Vec<Vec3> = (1..own.ctrl.len() - 1).map(|i| Vec3::new(f64::from(i as u32), 0.0, 0.0)).collect();
-                let kept = planned(&skin, &edge, &r, &[Some(old.clone())], None).unwrap();
+                let kept = planned(&skin, &edge, &r, &[Some(old.clone())], Follow::OrSmoother).unwrap();
                 assert_eq!(kept.strips[0].top.knots, own.knots, "{mode:?} to {reach}");
                 let ctrl: Vec<Vec3> = kept.strips[0].top.ctrl.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect();
                 assert!(ctrl[1..ctrl.len() - 1].iter().zip(&old).all(|(a, b)| a.dist(*b) < 1e-12), "{mode:?} to {reach}: {ctrl:?}");
@@ -1845,9 +1966,274 @@ mod tests {
         }
     }
 
+    /// A wall 20 tall over plane cubics, each starting where the one before ends: one face when
+    /// they are pieces of `one` curve, else a face each.
+    fn wall(spans: &[[(f64, f64); 4]], one: bool) -> Body {
+        let v = |(x, y)| Vec2::new(x, y);
+        let chain = spans.iter().map(|[a, b, c, d]| solidcore_record::Seg2::Cubic { p0: v(*a), p1: v(*b), p2: v(*c), p3: v(*d) }).collect();
+        crate::surfaces::extrude_sheet_whole_curves(&Plane::XY, &[chain], 0.0, 20.0, &|_, _| one).unwrap()
+    }
+
+    /// [`wall`] in one face where the cubics' curvature jumps from one to the next, which an
+    /// extrude makes a face each side of: they are the spans of one spline, tangent where they meet.
+    fn spline_wall(spans: &[[(f64, f64); 4]]) -> Body {
+        let n = spans.len();
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..n).flat_map(|i| [i as f64; 3]));
+        knots.extend([n as f64; 4]);
+        let ends = spans.iter().flat_map(|s| &s[..3]).chain(spans.last().map(|s| &s[3]));
+        let foot = CurveN { degree: 3, knots, ctrl: ends.map(|(x, y)| [*x, *y, 0.0, 1.0]).collect() };
+        let up = Vec3::Z * 20.0;
+        let reading = |f: f64| {
+            let (p, t) = point_tangent(&foot, f).unwrap();
+            let t = t.normalized().unwrap();
+            (p, t, t.cross(Vec3::Z), Vec3::Z)
+        };
+        let ends = Sampled { first: reading(0.0), last: reading(1.0), planar: false, affine: None };
+        let (start, end) = (ends.first.0, ends.last.0);
+        let strip = Strip::new(foot.clone(), mapped(&foot, |p| p + up), &ends, 20.0);
+        let face = strip.face(&[start, start + up], &[end, end + up], start + up, end + up, 1e-6).unwrap();
+        sheet_of(vec![(face, vec![record::generated(vec![])])], true, &[]).unwrap()
+    }
+
+    /// The point of a plane cubic at `t` and its derivative there.
+    fn cubic([a, b, c, d]: &[(f64, f64); 4], t: f64) -> (Vec2, Vec2) {
+        let (p, s) = ([a, b, c, d].map(|(x, y)| Vec2::new(*x, *y)), 1.0 - t);
+        (
+            p[0] * (s * s * s) + p[1] * (3.0 * s * s * t) + p[2] * (3.0 * s * t * t) + p[3] * (t * t * t),
+            (p[1] - p[0]) * (3.0 * s * s) + (p[2] - p[1]) * (6.0 * s * t) + (p[3] - p[2]) * (3.0 * t * t),
+        )
+    }
+
+    /// How long plane cubics are, and by how much they turn to the left (Simpson's rule on their
+    /// speeds; the turns between close tangents).
+    fn length_and_turn(spans: &[[(f64, f64); 4]]) -> (f64, f64) {
+        let n = 2000;
+        let (mut length, mut turn) = (0.0, 0.0);
+        for span in spans {
+            let der = |i: usize| cubic(span, i as f64 / n as f64).1;
+            for i in 0..n {
+                let (a, m, z) = (der(i), cubic(span, (i as f64 + 0.5) / n as f64).1, der(i + 1));
+                length += (a.len() + 4.0 * m.len() + z.len()) / (6.0 * n as f64);
+                turn += (a.x * z.y - a.y * z.x).det_atan2(a.x * z.x + a.y * z.y);
+            }
+        }
+        (length, turn)
+    }
+
+    /// The area of a strip `width` wide off the top of a wall over plane cubics, its rulings at
+    /// `angle` from the wall's normal, integrated apart from the kernel. A ruling is
+    /// w = σ cos(angle) n + sin(angle) z, n the unit normal to the left of the curve and σ the side
+    /// the strip leaves on, square to the unit tangent t. Along the arc n' = -κ t, κ the curvature,
+    /// so with X = c(s) + v w, X_s = (1 - σ v κ cos(angle)) t and X_v = w are square to each other
+    /// and the area is ∫∫ (1 - σ v κ cos(angle)) dv ds = width · length - σ cos(angle) width² / 2 · turn,
+    /// as long as no ruling reaches its centre of curvature.
+    fn strip_area(spans: &[[(f64, f64); 4]], width: f64, angle: f64, side: f64) -> f64 {
+        let (length, turn) = length_and_turn(spans);
+        width * length - side * angle.det_cos() * width * width / 2.0 * turn
+    }
+
+    /// The side σ (see [`strip_area`]) a strip off the top of [`wall`] leaves on, read from its
+    /// corner over the curve's start.
+    fn side_of(s: &Body, spans: &[[(f64, f64); 4]], width: f64, angle: f64) -> f64 {
+        let (p, t) = cubic(&spans[0], 0.0);
+        let left = Vec2::new(-t.y, t.x) * (1.0 / t.len());
+        let corner = |side: f64| {
+            let out = left * (side * width * angle.det_cos());
+            Vec3::new(p.x + out.x, p.y + out.y, 20.0 + width * angle.det_sin())
+        };
+        let found = |side: f64| s.record().vertices.iter().any(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(corner(side)) < 1e-6);
+        match (found(1.0), found(-1.0)) {
+            (true, false) => 1.0,
+            (false, true) => -1.0,
+            sides => panic!("the strip's corner is on neither side, or both: {sides:?}"),
+        }
+    }
+
+    /// Two bends, the tightest of radius 13.3, 48.8 long.
+    const WAVE: [(f64, f64); 4] = [(0.0, 0.0), (15.0, 12.0), (30.0, -14.0), (45.0, 4.0)];
+
+    /// #40675: strips off a wavy wall's top edge, tilted or along its normal, on either side and
+    /// from wide to a thousandth of a millimetre, have the area their rulings sweep, so their far
+    /// edge is the width asked away all along. A far edge within `tol` of the rulings' ends moves
+    /// that area by no more than about `tol` times its length. The smoother far curve is 3 mm off
+    /// however narrow the strip is: 0.5 wide it made four to five times the area.
+    #[test]
+    fn a_strip_off_a_wavy_edge_is_as_wide_as_asked() {
+        let b = wall(&[WAVE], true);
+        let (middle, _) = cubic(&WAVE, 0.5);
+        let edge = [Vec3::new(middle.x, middle.y, 20.0)];
+        let (length, _) = length_and_turn(&[WAVE]);
+        for degrees in [0.0, 50.0, 70.0, 130.0] {
+            for flip in [false, true] {
+                for width in [0.001, 0.5, 2.0, 5.0] {
+                    let angle = f64::to_radians(degrees);
+                    let mode = if degrees == 0.0 { RuledMode::Normal } else { RuledMode::Angle { angle, reference: None } };
+                    let r = Ruled { distance: width, mode, flip, corners: RuledCorners::Mitre, face: None };
+                    let s = ruled_surface(&b, &edge, &r).unwrap();
+                    let told = format!("{degrees} degrees, {width} wide, flip {flip}");
+                    assert!(s.is_surface() && s.face_count() == 1, "{told}");
+                    // Flipped, a ruling is the other way round: the strip hangs down.
+                    let up = if flip { angle + PI } else { angle };
+                    let want = strip_area(&[WAVE], width, up, side_of(&s, &[WAVE], width, up));
+                    let tol = solidcore_ops::ruled_strip::far_tolerance(b.size(), width);
+                    assert!((area(&s) - want).abs() < 2.0 * tol * length, "{told}: {} mm², not {want}", area(&s));
+                }
+            }
+        }
+    }
+
+    /// The strips off the two halves of a wall (its curve cut at its middle by de Casteljau's
+    /// construction: the same points) add up to the strip off the whole wall.
+    #[test]
+    fn strips_off_two_halves_add_up_to_the_whole() {
+        let mid = |a: (f64, f64), b: (f64, f64)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let [p0, p1, p2, p3] = WAVE;
+        let (a, m, z) = (mid(p0, p1), mid(p1, p2), mid(p2, p3));
+        let (am, mz) = (mid(a, m), mid(m, z));
+        let c = mid(am, mz);
+        for mode in [RuledMode::Normal, RuledMode::Angle { angle: 70f64.to_radians(), reference: None }] {
+            let strip = |span: [(f64, f64); 4]| {
+                let (middle, _) = cubic(&span, 0.5);
+                let r = Ruled { distance: 2.0, mode, flip: false, corners: RuledCorners::Mitre, face: None };
+                area(&ruled_surface(&wall(&[span], true), &[Vec3::new(middle.x, middle.y, 20.0)], &r).unwrap())
+            };
+            let (whole, halves) = (strip(WAVE), strip([p0, a, am, c]) + strip([c, mz, z, p3]));
+            assert!(rel(halves, whole) < 1e-3, "{mode:?}: {halves} mm² in halves, {whole} whole");
+        }
+    }
+
+    /// An edge whose curvature jumps at a joint inside it (a bend, then a straight run into a
+    /// wide one: tangent, no more): the strip's true far edge has a jump of speed there no curve as
+    /// smooth as the edge can follow to the tolerance. It is followed as closely as can be, not
+    /// given up for the smoother far curve, millimetres off.
+    #[test]
+    fn a_strip_past_a_jump_of_curvature_is_as_wide_as_asked() {
+        let bends = [[(0.0, 0.0), (5.0, 0.0), (10.0, 3.0), (12.0, 8.0)], [(12.0, 8.0), (14.0, 13.0), (16.0, 18.0), (18.0, 23.0)]];
+        let b = spline_wall(&bends);
+        assert_eq!(b.face_count(), 1);
+        for flip in [false, true] {
+            let r = Ruled { distance: 2.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None };
+            let s = ruled_surface(&b, &[Vec3::new(12.0, 8.0, 20.0)], &r).unwrap();
+            let up = if flip { PI } else { 0.0 };
+            let want = strip_area(&bends, 2.0, up, side_of(&s, &bends, 2.0, up));
+            assert!(rel(area(&s), want) < 1e-3, "flip {flip}: {} mm², not {want}", area(&s));
+        }
+    }
+
+    /// Along a chain of smoothly joined edges the strips follow their rulings, share their sides and
+    /// have the area of the whole; where one of them would fold (its edge's bend tighter than the
+    /// strip is wide) only that one is on the smoother far curve, and they still share the side.
+    #[test]
+    fn a_chain_follows_its_rulings_but_for_a_strip_that_would_fold() {
+        let wide = [(0.0, 0.0), (10.0, 0.0), (20.0, 4.0), (30.0, 4.0)];
+        let tight = [(30.0, 4.0), (38.0, 4.0), (38.0, 10.0), (38.0, 14.0)];
+        let spans = [wide, tight];
+        let b = wall(&spans, false);
+        assert_eq!(b.face_count(), 2);
+        let at = spans.map(|s| cubic(&s, 0.5).0).map(|p| Vec3::new(p.x, p.y, 20.0));
+        let normal = |distance: f64, flip: bool| Ruled { distance, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None };
+        let mut inside = None;
+        for flip in [false, true] {
+            let s = ruled_surface(&b, &at, &normal(1.0, flip)).unwrap();
+            assert_eq!((s.face_count(), shared(&s)), (2, 1), "flip {flip}");
+            let up = if flip { PI } else { 0.0 };
+            let side = side_of(&s, &spans, 1.0, up);
+            let want = strip_area(&spans, 1.0, up, side);
+            assert!(rel(area(&s), want) < 1e-3, "flip {flip}: {} mm², not {want}", area(&s));
+            // The curve turns to the left: its bend's centre is on the side where that shortens the strip.
+            if side * up.det_cos() > 0.0 {
+                inside = Some(flip);
+            }
+        }
+        let r = normal(12.0, inside.expect("one of the sides is inside the bend"));
+        let plan = planned(&b, &at, &r, &[], Follow::OrSmoother).unwrap();
+        let far_off = |s: &Strip| {
+            let ends = (0..=64).map(|i| f64::from(i) / 64.0);
+            // Square to the edge and 12 long: how far each ruling is from that.
+            ends.map(|f| (point(&s.top, f).unwrap().dist(point(&s.base, f).unwrap()) - 12.0).abs()).fold(0.0, f64::max)
+        };
+        let mut off: Vec<(f64, f64)> = plan.strips.iter().map(|s| (point(&s.base, 0.5).unwrap().x, far_off(s))).collect();
+        off.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(off[0].1 < 0.01 && off[1].1 > 0.1, "only the tight bend's strip is off its rulings: {off:?}");
+        let s = ruled_surface(&b, &at, &r).unwrap();
+        assert_eq!((s.face_count(), shared(&s)), (2, 1));
+    }
+
+    /// Strips wider than their edge's tightest bend, on its inside, would fold over themselves:
+    /// they keep the smoother far curve they were always given, point for point, and build.
+    #[test]
+    fn a_strip_that_would_fold_keeps_its_smoother_far_curve() {
+        let b = wall(&[WAVE], true);
+        let (middle, _) = cubic(&WAVE, 0.5);
+        let edge = [Vec3::new(middle.x, middle.y, 20.0)];
+        for flip in [false, true] {
+            let r = Ruled { distance: 20.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None };
+            assert!(matches!(planned(&b, &edge, &r, &[], Follow::Within(0.01)), Err(KernelError::Invalid(m)) if m.contains("fold over itself")));
+            let [kept, smoother] = [Follow::OrSmoother, Follow::Smoother].map(|f| planned(&b, &edge, &r, &[], f).unwrap());
+            assert!(!kept.follows);
+            assert_eq!(kept.strips[0].top.ctrl, smoother.strips[0].top.ctrl, "flip {flip}");
+            assert_eq!(kept.strips[0].top.ctrl.len(), 4, "the edge's own knots");
+            assert_eq!(ruled_surface(&b, &edge, &r).unwrap().face_count(), 1);
+        }
+    }
+
+    /// The handles of a strip that follows its rulings, given back as they are, make the same
+    /// strip. Those of the edge's own knots (two on a cubic), as designs saved before hold them, are
+    /// still taken; any other number is refused.
+    #[test]
+    fn handles_of_a_strip_that_follows_its_rulings_go_back_in() {
+        let b = wall(&[WAVE], true);
+        let (middle, _) = cubic(&WAVE, 0.5);
+        let edge = [Vec3::new(middle.x, middle.y, 20.0)];
+        let r = Ruled { distance: 2.0, mode: RuledMode::Normal, flip: false, corners: RuledCorners::Mitre, face: None };
+        let handles = ruled_far_handles(&b, &edge, &r).unwrap();
+        let count = handles[0].as_ref().unwrap().len();
+        assert!(count > 2, "{count}");
+        let (plain, given) = (ruled_surface(&b, &edge, &r).unwrap(), ruled_surface_with(&b, &edge, &r, &handles).unwrap());
+        assert!((area(&plain) - area(&given)).abs() < 1e-9, "{} and {} mm²", area(&plain), area(&given));
+        let own = vec![Vec3::new(15.0, 5.0, 22.0), Vec3::new(30.0, 5.0, 22.0)];
+        let plan = planned(&b, &edge, &r, &[Some(own.clone())], Follow::OrSmoother).unwrap();
+        let ctrl: Vec<Vec3> = plan.strips[0].top.ctrl.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect();
+        assert_eq!(ctrl.len(), 4);
+        assert!(ctrl[1..3].iter().zip(&own).all(|(a, b)| a.dist(*b) < 1e-12), "{ctrl:?}");
+        // A cubic's 4 points with its span halved are 5, 7, 11, ...: four handles are none of them.
+        let e = ruled_surface_with(&b, &edge, &r, &[Some(vec![Vec3::ZERO; 4])]).unwrap_err().to_string();
+        assert!(e.contains("takes 2 far-curve handles"), "{e}");
+    }
+
+    /// Inside a horseshoe 10 wide at its neck a strip 6 wide that follows its rulings would cross
+    /// itself, though no bend there is tighter than 9: the strip built is the smoother one. The
+    /// handles listed are that strip's, so given back as they are they make the same surface, not the
+    /// one that crosses itself.
+    #[test]
+    fn handles_of_a_strip_that_would_cross_itself_are_those_of_the_strip_built() {
+        let left = [
+            [(-12.0, 28.0), (-8.0, 23.0), (-5.0, 19.0), (-5.0, 14.0)],
+            [(-5.0, 14.0), (-5.0, 9.0), (-12.0, 7.0), (-12.0, 0.0)],
+            [(-12.0, 0.0), (-12.0, -7.0), (-7.0, -12.0), (0.0, -12.0)],
+        ];
+        let right = left.iter().rev().map(|s| [s[3], s[2], s[1], s[0]].map(|(x, y)| (-x, y)));
+        let spans: Vec<_> = left.iter().copied().chain(right).collect();
+        let b = spline_wall(&spans);
+        assert_eq!(b.face_count(), 1);
+        let edge = [Vec3::new(0.0, -12.0, 20.0)];
+        // The side where the strip can follow its rulings is the inside: outside, it folds at the neck.
+        let sides = [false, true].map(|flip| Ruled { distance: 6.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None });
+        let inside: Vec<Ruled> = sides.into_iter().filter(|r| planned(&b, &edge, r, &[], Follow::OrSmoother).unwrap().follows).collect();
+        let [r] = inside.as_slice() else { panic!("one side: {inside:?}") };
+        let crossed = |s: &Body| s.crossed_face_loops().unwrap();
+        let following = built(&b, r, planned(&b, &edge, r, &[], Follow::OrSmoother).unwrap()).unwrap();
+        assert_eq!(crossed(&following), 1, "a strip that follows its rulings crosses itself");
+        let plain = ruled_surface(&b, &edge, r).unwrap();
+        let given = ruled_surface_with(&b, &edge, r, &ruled_far_handles(&b, &edge, r).unwrap()).unwrap();
+        assert_eq!((crossed(&plain), crossed(&given)), (0, 0));
+        assert!((area(&plain) - area(&given)).abs() < 1e-9, "{} and {} mm²", area(&plain), area(&given));
+    }
+
     /// A wall 20 high on the natural spline through `points`, as the app extrudes a fit spline: one
     /// face, the spline whole.
-    fn spline_wall(points: &[(f64, f64)]) -> Body {
+    fn fit_wall(points: &[(f64, f64)]) -> Body {
         let points: Vec<Vec2> = points.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
         let pieces = solidcore_ops::fit_projection::fit_beziers(&points, false).unwrap();
         let chain = pieces.into_iter().map(|[p0, p1, p2, p3]| solidcore_record::Seg2::Cubic { p0, p1, p2, p3 }).collect();
@@ -1871,7 +2257,7 @@ mod tests {
         let top = Vec3::new(10.0, 8.0, 20.0);
         // The wall's normal points to the inside of its bend. The strips as planned: some can't be
         // built yet for another reason (#40675).
-        let noted = |d: f64, flip: bool| planned(&wall, &[top], &normal_strip(d, flip), &[], None).unwrap().notes;
+        let noted = |d: f64, flip: bool| planned(&wall, &[top], &normal_strip(d, flip), &[], Follow::OrSmoother).unwrap().notes;
         for d in [1.0, 6.0, 6.24] {
             assert_eq!(noted(d, false), [], "{d}");
         }
@@ -1889,7 +2275,7 @@ mod tests {
         }
         let r = normal_strip(8.0, false);
         let handles = ruled_far_handles(&wall, &[top], &r).unwrap();
-        assert_eq!(planned(&wall, &[top], &r, &handles, None).unwrap().notes, []);
+        assert_eq!(planned(&wall, &[top], &r, &handles, Follow::OrSmoother).unwrap().notes, []);
     }
 
     /// #40871, the issue's two walls. The arch through (0, 0), (10, 8), (20, 0) bends to a radius
@@ -1899,7 +2285,7 @@ mod tests {
     /// the areas are 0.72.1's.
     #[test]
     fn a_strip_that_runs_into_itself_at_a_neck_is_noted() {
-        let arch = spline_wall(&[(0.0, 0.0), (10.0, 8.0), (20.0, 0.0)]);
+        let arch = fit_wall(&[(0.0, 0.0), (10.0, 8.0), (20.0, 0.0)]);
         let strip = |wall: &Body, at: Vec3, d: f64, flip: bool| {
             let (strip, notes) = ruled_surface_noted(wall, &[at], &normal_strip(d, flip), &[]).unwrap();
             (area(&strip), notes)
@@ -1910,17 +2296,8 @@ mod tests {
         let [RuledNote::Folds { up_to, .. }] = notes.as_slice() else { panic!("{notes:?}") };
         assert!((up_to - 100.0 / 24.0).abs() < 1e-4, "{up_to}");
         assert_eq!(strip(&arch, top, 6.0, true).1, []);
-        let horseshoe = spline_wall(&[
-            (-12.0, 27.8),
-            (-5.0, 14.6),
-            (-7.7, 9.2),
-            (-11.3, -4.1),
-            (0.0, -12.0),
-            (11.3, -4.1),
-            (7.7, 9.2),
-            (5.0, 14.6),
-            (12.0, 27.8),
-        ]);
+        let horseshoe =
+            fit_wall(&[(-12.0, 27.8), (-5.0, 14.6), (-7.7, 9.2), (-11.3, -4.1), (0.0, -12.0), (11.3, -4.1), (7.7, 9.2), (5.0, 14.6), (12.0, 27.8)]);
         let foot = Vec3::new(0.0, -12.0, 20.0);
         let (inside, notes) = strip(&horseshoe, foot, 6.0, true);
         assert!((inside - 489.78).abs() < 0.01, "{inside}");

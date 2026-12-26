@@ -393,7 +393,7 @@ impl Headless {
                     Guides { grid: shown("grid"), axes: shown("axes"), viewport_height_px: h, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
-                solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
+                solidcraft_engine::io::vfs::check(path).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
                 // Bodies this picture hides, isolates or fades: drawn from a copy, the design
                 // and its undo history stay as they are.
                 let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
@@ -414,7 +414,7 @@ impl Headless {
                 } else {
                     (capture::png(&scene, &cam, w, h)?, None)
                 };
-                solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| format!("{path}: {e}"))?;
+                solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
                 let mut reply = json!({
                     "path": path,
                     "bytes": png.bytes.len(),
