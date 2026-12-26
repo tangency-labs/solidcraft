@@ -1529,6 +1529,32 @@ fn fifty_kept_measurements_are_measured_when_asked_and_only_what_changed() {
     assert!(e.contains("at most 1000"), "{e}");
 }
 
+/// The cut face of a section is measured, but it goes with the section and is no face of its body:
+/// the design keeps no measurement of it, and says so.
+#[test]
+fn a_sections_cut_face_is_measured_and_never_kept() {
+    let mut s = plate_pin_and_stop();
+    let face = |body: &str, at: [f64; 3]| json!({"type": "face", "body": body, "at": at});
+    run(&mut s, "measurement.add", json!({"value": "area", "items": [face("Plate", [40.0, 30.0, 10.0])]}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    let cut = json!({"type": "cut_face", "body": "Plate", "plane": 1, "point": [5.0, 20.0, 5.0]});
+    let r = run(&mut s, "inspect.measure", json!({"items": [cut]}));
+    assert!((r["items"][0]["area_mm2"].as_f64().unwrap() - 150.0).abs() < 1e-6, "{r}");
+    let doc = s.doc.clone();
+    let id = doc.measurements[0].id;
+    for (command, params) in [
+        ("measurement.add", json!({"value": "area", "items": [cut]})),
+        ("measurement.add", json!({"value": "distance", "items": [face("Stop", [60.3, 20.0, 5.0]), cut]})),
+        ("measurement.edit", json!({"measurement": id, "items": [cut]})),
+    ] {
+        let e = refusal(&mut s, command, params);
+        assert!(e.contains("a cut face goes with the section on show"), "{command}: {e}");
+    }
+    let e = refusal(&mut s, "measurement.add", json!({"value": "area", "items": [face("Plate", [5.0, 20.0, 5.0])]}));
+    assert!(e.contains("at that point"), "the place of the cut is no face of the body: {e}");
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc), "a refused call changes nothing");
+}
+
 /// A component inside another one is found by its path (its parent is a component, not a placement).
 #[test]
 fn a_markup_on_a_component_inside_another_is_anchored() {

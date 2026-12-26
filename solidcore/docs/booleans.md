@@ -99,6 +99,18 @@ temporary origin shift (`merge/p1.rs`, `temporary_brep_transform`) that it undoe
 | 5 merge | copy B's kept faces into A, delete the dropped ones, set each region solid or void, find the infinite region, remove redundant edges and vertices | `make_other_faces`, `delete_faces`, `result_solid`, `boolean_post_process` (`merge/p4.rs`, `merge/p1.rs`) | kernel |
 | contract | faces left, and solid operands give a closed, outward solid (touching along edges or at vertices allowed) | `finish` (`solidcore-ops/src/body.rs`), `boolean` (`solidcore-ops/src/boolean.rs`) | ops |
 
+**Bodies whose solids touch.** A body can hold several solids with faces on one another (stacked
+boxes from a STEP file). Where the other operand crosses the plane two of them meet in, both have an
+edge in one place, and step 4 could pair a face of the one with the edge of the other: a refusal, an
+open body, or missing material, by the order the solids were listed in. Such a body is taken apart
+first, into as few bodies as greedy colouring finds with no two touching solids in one. The operation
+is done on each, and the results are put side by side; solids clear of the other operand are left as
+they are. A union joins only solids that meet a solid of the other operand
+(`solidcore-ops/src/boolean/touching.rs`). If a step is refused, or a solid is itself several joined
+at an edge, only the boolean of the bodies as they are is left. That one is done in any case, and
+its body is the one kept where it is closed, holds as much and passes the check once read back from
+its record, so later features and saved designs find the same faces and the same order of solids.
+
 **Operands that touch themselves.** Before step 1, each operand that touches itself along a line
 has the copies of that line glued into one edge of four faces, the form the merge handles
 (`glue_self_touching_edges`, `boolean/api_brep.rs`; WR-754). The record format writes such a line
@@ -1520,9 +1532,9 @@ volume, the same edges on the round, and every such edge on S within its own tol
 - A curve from a closed form (a line, circle or ellipse, [ssi.md](ssi.md) §5) has no UV curves; its
   trims are made by dropping the 3D curve onto each surface (`Surface::drop_curve`,
   `intersect/surface_drop_lib`), which traces and fits a cubic within the drop tolerance. So an exact
-  edge can carry fitted trims. The exact pcurve of a plane section on a cylinder
-  (`surface_drop_lib/cylinder_section.rs`) replaces one class of them; sphere, cone and torus
-  sections are open.
+  edge can carry fitted trims. The exact pcurve of a plane section on a cylinder or a cone
+  (`surface_drop_lib/cylinder_section.rs`) replaces one class of them, on a cone only where the
+  body check takes the exact curve's shape ([ssi.md](ssi.md) §5); sphere and torus sections are open.
 - A traced SSI curve's UV curves are cubic Hermite interpolants, checked at samples and not certified
   ([ssi.md](ssi.md) §6.1); the imprint passes a copy of them to `MakeEdgeInFace`
   (`topology_intersector/p1.rs`, "Intersection trims").

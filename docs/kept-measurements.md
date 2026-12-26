@@ -39,7 +39,7 @@ Adding, editing and deleting are one undo step each. All four need no window and
 ]}
 ```
 
-An item is a `face`, an `edge` or a whole `body`. A face or an edge is picked by a point on it (`at`, where the design shows it) or by its `index`; which one a point lies on is decided with exact geometry. Points of a sketch, vertices, construction geometry and the faces and edges of a mesh body have no lasting name yet and are refused.
+An item is a `face`, an `edge` or a whole `body`. A face or an edge is picked by a point on it (`at`, where the design shows it) or by its `index`; which one a point lies on is decided with exact geometry. Points of a sketch, vertices, construction geometry and the faces and edges of a mesh body have no lasting name yet and are refused. So is the cut face of a section, which goes with the section.
 
 ## What is measured
 

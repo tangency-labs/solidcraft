@@ -12,6 +12,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
 use super::measure_shape::{Shape, Slot, add_round, centre};
+use crate::cut_face::StandIns;
 use crate::params::bad;
 use crate::schema::inspect::{
     EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing,
@@ -720,7 +721,12 @@ pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>
 /// `inspect.measure` gives it (length, area, volume, radius…), its direction where it has one
 /// (a planar face's normal, a straight edge's direction) and, for an edge, whether it is a line,
 /// a circle, an arc or another curve.
-pub(super) fn resolve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
+pub(super) fn resolve(s: &Session, st: &std::sync::Arc<solidcraft_doc::ModelState>, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
+    if matches!(sel, Sel::CutFace { .. }) {
+        let mut cuts = StandIns::new(st.clone());
+        let face = cuts.stand_in(s, sel.clone()).ok()?;
+        return resolve(s, &cuts.world(), &face);
+    }
     let item = describe(s, st, sel)?;
     let mut json = item.json;
     if matches!(sel, Sel::Edge { .. }) {
@@ -1232,7 +1238,12 @@ pub(crate) fn measure_selections(s: &Session, items: &Value) -> Result<Value> {
 /// What [`measure_selections`] answers, measured in the placed model `st`, and which of its figures
 /// were read off the display mesh: `measurement.list` measures many in one model. `area_moments`:
 /// with a flat face's second moments of area, which no kept measurement gives.
-pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items: &Value, area_moments: bool) -> Result<(MeasuredItems, OnMesh)> {
+pub(super) fn measure_items(
+    s: &Session,
+    st: &std::sync::Arc<solidcraft_doc::ModelState>,
+    items: &Value,
+    area_moments: bool,
+) -> Result<(MeasuredItems, OnMesh)> {
     let cmd = "inspect.measure";
     let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
     if list.is_empty() {
@@ -1242,10 +1253,15 @@ pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items:
         return Err(bad(cmd, MEASURE_TOO_MANY));
     }
     let mut sels = Vec::new();
+    // A section's cut face is measured as the flat sheet it is.
+    let mut cuts = StandIns::new(st.clone());
     for value in list {
         let sel = match value.get("type").and_then(Value::as_str) {
             Some(kind @ ("face" | "edge")) => resolve_pick(st, kind == "face", value).map_err(|e| bad(cmd, e))?,
-            _ => serde_json::from_value::<Sel>(value.clone()).map_err(|e| bad(cmd, e.to_string()))?,
+            _ => {
+                let sel = serde_json::from_value::<Sel>(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+                cuts.stand_in(s, sel).map_err(|e| bad(cmd, e))?
+            }
         };
         let duplicate = sels.iter().any(|x| match (x, &sel) {
             (Sel::Edge { body: a, index: i, .. }, Sel::Edge { body: b, index: j, .. })
@@ -1265,6 +1281,7 @@ pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items:
     {
         return Err(bad(cmd, MEASURE_ITEM_COUNT));
     }
+    let st = &cuts.world();
     let mut described = Vec::new();
     for x in &sels {
         // Nothing finds the exact distance from a spline or a conic to another item yet.

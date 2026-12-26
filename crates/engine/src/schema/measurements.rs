@@ -1,7 +1,8 @@
 //! Contracts and result types for the kept measurement commands in `cmd/measurements.rs` (#39287).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, IntoDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use solidcraft_doc::ids::ObjectId;
 
 use super::types::{Point3, present};
@@ -33,11 +34,20 @@ pub enum MeasurementItemKind {
     Body,
 }
 
+/// An item's `type`. A section's cut face is refused with the reason: `inspect.measure` takes it.
+fn kept_kind<'de, D: Deserializer<'de>>(given: D) -> Result<MeasurementItemKind, D::Error> {
+    let word = String::deserialize(given)?;
+    if word == "cut_face" {
+        return Err(D::Error::custom(crate::cut_face::NOT_KEPT));
+    }
+    MeasurementItemKind::deserialize(IntoDeserializer::<D::Error>::into_deserializer(word.as_str()))
+}
+
 /// A face, an edge or a whole body to measure.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MeasurementPick {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "kept_kind")]
     pub kind: MeasurementItemKind,
     /// The body, as the design shows it (`model.info`): one placement of a component's body.
     pub body: String,
