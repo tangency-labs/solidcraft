@@ -225,6 +225,20 @@ pub struct NearestGap {
     pub to: String,
 }
 
+/// A pair of bodies touching at `from` whose exact intersection check was left undone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct UncheckedPair {
+    /// First part (occurrence or root body name).
+    pub a: String,
+    /// Second part (occurrence or root body name).
+    pub b: String,
+    /// The two bodies checked against each other, in the same order as `a` and `b`.
+    pub bodies: [String; 2],
+    /// Why the pair was left unchecked: `cap` when the exact-intersection cap ran out, or the
+    /// kernel's error message when an intersection failed.
+    pub why: String,
+}
+
 /// What `joint.sweep` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SweepResult {
@@ -275,6 +289,11 @@ pub struct SweepResult {
     /// loop or none), `time`, `samples`, `intersections` or `work` can also mean that a pair
     /// touching at the start was not checked exactly, so it may go in before that stop.
     pub budget_ran_out: Option<&'static str>,
+    /// Pairs touching at `from` whose exact check was left undone because the exact-intersection
+    /// cap ran out (`why: "cap"`) or an intersection failed (`why`: the kernel's message). Absent
+    /// when every pair was checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked_pairs: Vec<UncheckedPair>,
     /// Whether the design was left where the sweep stopped (`apply`, and it moved).
     pub applied: bool,
     /// With `report_gaps` only: by part name, the nearest it came to another.

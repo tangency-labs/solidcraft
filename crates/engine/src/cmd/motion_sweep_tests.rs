@@ -1214,3 +1214,75 @@ fn a_value_that_follows_a_motion_link_is_not_swept() {
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Turn"}));
     assert_eq!(r["values"].as_array().map(Vec::len), Some(1), "{r}");
 }
+
+/// #33065: Base (grounded) has a 400 × 60 × 10 rail with its top at z = 0 and a 10 × 60 × 40 stop
+/// block at x = 60; Carriage has a 60 × 60 × 5 plate at z = 20 and a 6 × 6 grid of 36 Ø4 × 20
+/// pins resting on the rail. Without `budget_s`, the exact check hits its 48-intersection cap on
+/// the pins resting on the rail and names the unchecked pairs with `why: "cap"`; with `budget_s`,
+/// the cap is lifted, the sweep checks every pair, stops where the plate meets the stop at 30 mm,
+/// and leaves `budget_exceeded: false` and `unchecked_pairs` absent.
+#[test]
+fn budget_s_lifts_the_exact_intersection_cap_and_reports_unchecked_pairs() {
+    let mut s = Session::default();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 400, "width": 60, "height": 10, "corner": [-200, -30, -10], "operation": "new", "body_name": "Rail"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 60, "height": 40, "corner": [60, -30, 0], "operation": "new", "body_name": "Stop"}));
+
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Carriage", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 20], "operation": "new", "body_name": "Plate"}));
+    for i in 0..6 {
+        for j in 0..6 {
+            let x = -25.0 + 10.0 * f64::from(i);
+            let y = -25.0 + 10.0 * f64::from(j);
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"diameter": 4, "height": 20, "base": [x, y, 0], "operation": "new", "body_name": format!("Pin_{i}_{j}")}),
+            );
+        }
+    }
+
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Carriage"), "flip": true, "name": "X"}));
+
+    // Without `budget_s`: 36 curved pins on the rail need 72 exact intersections, exceeding the
+    // default cap of 48. The sweep reports `budget_ran_out: "intersections"` and names the
+    // unchecked pin/rail pairs with `why: "cap"`.
+    let capped =
+        run(&mut s, "joint.sweep", json!({"joint": "X", "from": 0, "to": 50, "step": 2, "occurrences": ["Carriage:1"], "against": ["Base:1"]}));
+    let capped_at = num(&capped["stopped_at"]);
+    assert!((capped_at - 30.0).abs() < 0.05, "expected plate to meet stop at ~30 mm, got {capped_at}: {capped}");
+    assert!(by_parts(&capped["stopped_by"], "Carriage:1", "Base:1"), "{capped}");
+    assert_eq!((&capped["budget_exceeded"], capped["budget_ran_out"].as_str()), (&json!(true), Some("intersections")), "{capped}");
+    let unchecked = capped["unchecked_pairs"].as_array().expect("unchecked_pairs must be populated when cap runs out");
+    assert_eq!(unchecked.len(), 12, "36 pins - 24 checked within 48 booleans = 12 unchecked: {capped}");
+    for entry in unchecked {
+        let parts = [entry["a"].as_str(), entry["b"].as_str()];
+        assert!(parts.contains(&Some("Carriage:1")) && parts.contains(&Some("Base:1")), "{entry}");
+        let bodies = entry["bodies"].as_array().expect("bodies array");
+        assert_eq!(bodies.len(), 2, "{entry}");
+        let (a_body, b_body) = (bodies[0].as_str().unwrap_or_default(), bodies[1].as_str().unwrap_or_default());
+        if entry["a"] == "Base:1" {
+            assert!(a_body == "Rail" && b_body.starts_with("Pin_"), "{entry}");
+        } else {
+            assert!(a_body.starts_with("Pin_") && b_body == "Rail", "{entry}");
+        }
+        assert_eq!(entry["why"].as_str(), Some("cap"), "{entry}");
+    }
+
+    // With `budget_s`: the exact-intersection cap is lifted, so all 36 pins are checked within
+    // the deadline and `unchecked_pairs` is omitted.
+    let timed = run(
+        &mut s,
+        "joint.sweep",
+        json!({"joint": "X", "from": 0, "to": 50, "step": 2, "occurrences": ["Carriage:1"], "against": ["Base:1"], "budget_s": 60}),
+    );
+    let timed_at = num(&timed["stopped_at"]);
+    assert!((timed_at - 30.0).abs() < 0.05, "expected plate to meet stop at ~30 mm, got {timed_at}: {timed}");
+    assert!(by_parts(&timed["stopped_by"], "Carriage:1", "Base:1"), "{timed}");
+    assert_eq!((&timed["budget_s"], &timed["budget_exceeded"], &timed["budget_ran_out"]), (&json!(60.0), &json!(false), &Value::Null), "{timed}");
+    assert!(timed.get("unchecked_pairs").is_none(), "unchecked_pairs must be omitted when empty: {timed}");
+}
