@@ -852,7 +852,7 @@ pub(super) fn merge_runs_read_on_neighbour_edges<O: ClassObject>(
 }
 
 /// The face a classification object names, with its B-rep.
-fn face_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, FaceId)> {
+pub(super) fn face_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, FaceId)> {
     match g.topology_entity(o)? {
         (b, EntityRef::Face(f)) => Some((b, f)),
         _ => None,

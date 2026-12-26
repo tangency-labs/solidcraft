@@ -498,6 +498,47 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
     assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
 }
 
+/// Half a rod joined to a post that reaches 0.0000001 mm over the rod's flat end. 0.72.0 builds the
+/// join, and the check for a face's side beside an open loop refused it (#35339); done once more
+/// without that check it builds. The two overlap by nothing that shows, so the volume is the sum of
+/// theirs: a post of radius 13.4213 and 39.364 high, and half a rod of radius 15.178 and 24.916 long.
+#[test]
+fn half_a_rod_joined_to_a_post_that_reaches_a_hair_over_its_end_builds() {
+    let mut s = crate::session();
+    let steps = json!([
+        {"command": "solid.cylinder", "params": {"base": [49.732, 0, 0], "axis": [0, 1, 0], "radius": 15.178, "height": 24.916, "operation": "new", "body_name": "P"}},
+        {"command": "solid.box", "params": {"corner": [-129.82, -129.82, -259.64], "length": 259.64, "width": 519.28, "height": 259.64, "operation": "cut", "targets": ["P"]}},
+        {"command": "solid.cylinder", "params": {"base": [64.8891888, -13.421299900000001, -12.012], "axis": [0, 0, 1], "radius": 13.4213, "height": 39.364000000000004, "operation": "new", "body_name": "T0"}},
+        {"command": "solid.combine", "params": {"target": "T0", "tools": ["P"], "operation": "join"}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
+    let (v, want) = (volume(&s, &only.name), std::f64::consts::PI * (13.4213 * 13.4213 * 39.364 + 15.178 * 15.178 / 2.0 * 24.916));
+    assert!((v - want).abs() < 1e-6 * want, "{v} against {want}");
+}
+
+/// #40512: a ring joined to an upright cylinder that touches its outermost circle from inside, to
+/// within 0.000002 mm. 0.72.0 builds it. The volume is integrated apart from the kernel: at the
+/// distance r from the ring's axis the cylinder holds the arc 2 r acos((r² + c² - R²) / 2 r c), and
+/// there the ring is as high as the two share.
+#[test]
+fn a_cylinder_that_touches_a_rings_outermost_circle_joins_it() {
+    let (x, z) = (3.5779993866982243, -4.224);
+    let mut s = crate::session();
+    let steps = json!([
+        {"command": "solid.torus", "params": {"center": [0, 0, 0], "major": 9.056, "minor": 3.407, "operation": "new", "body_name": "A"}},
+        {"command": "solid.cylinder", "params": {"base": [x, 0, z], "axis": [0, 0, 1], "radius": 8.885, "height": 7.098, "operation": "new", "body_name": "B"}},
+        {"command": "solid.move", "params": {"bodies": ["B"], "axis": [0, 0, 1], "angle": 314.92, "origin": [x, 0, z]}},
+        {"command": "solid.move", "params": {"bodies": ["B"], "axis": [0, 0, 1], "angle": 133.64, "origin": [0, 0, 0]}},
+        {"command": "solid.combine", "params": {"target": "A", "tools": ["B"], "operation": "join"}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let v = volume(&s, &only.name);
+    assert!((v - 3046.528777).abs() < 1e-5, "{v}");
+}
+
 /// #38841: a ball round a ring that touches it from inside all round, but for the ball's centre,
 /// 0.01 to 0.1 mm off the ring's axis. On the far side a sliver of the ring, 1 to 6 mm high and as
 /// thin as the offset, stands out of the ball. Its crossing was missed: a cut and an intersect gave
@@ -9556,6 +9597,45 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.len() == expected.len(), "{what}: {got:?} for {expected:?}");
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
+}
+
+/// A plate with a spline side that touches the bar's flat in one line and crosses it again only past
+/// the bar's end (#40067). The touching line's end leaves the intersection open; one of the bar's
+/// faces was then found on the wrong side and put in the plate, and the last of its faces fitted in
+/// no region ("no radial edge use is left after culling").
+///
+/// Up to the bar's end the side stays on or below the flat, 4.8e-10 mm at the touch, so the common
+/// part is a box: the bar's length on the plate by the plate's height above the flat by the plate's
+/// top above the bar's bottom, 10.447 x 5.08 x (8.91 - 3.303).
+#[test]
+fn a_bar_whose_flat_a_spline_side_touches_keeps_its_common_part() {
+    let mut s = crate::session();
+    let plane = |z: f64| json!({"origin": [11.694, 9.586, z], "x_dir": [-0.19980891886282257, 0.9798348819790352, 0], "y_dir": [-0.9798348819790352, -0.19980891886282257, 0]});
+    let side = [
+        [0.0, -0.16510474130887942],
+        [5.218, 0.12798620414369238],
+        [10.436, -0.07508165575248404],
+        [15.654, 0.044336444427480526],
+        [20.872, -0.1419318272950113],
+        [26.089999999999996, 0.6126656755798837],
+    ];
+    let steps = [
+        ("sketch.create", json!({"plane": plane(0.0), "name": "A"})),
+        ("sketch.spline.control_point_5", json!({"points": side})),
+        ("sketch.line", json!({"points": [side[5], [26.09, 5.08], [0, 5.08], side[0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "A", "distance": 8.91, "operation": "new", "body_name": "Plate"})),
+        ("sketch.create", json!({"plane": plane(3.303), "name": "B"})),
+        ("sketch.line", json!({"points": [[-1, 0], [10.447, 0], [10.447, 6.6], [-1, 6.6]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "B", "distance": 8.407, "operation": "new", "body_name": "Bar"})),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Bar"], "operation": "intersect"})),
+    ];
+    for (command, params) in steps {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let (made, expected) = (volume(&s, "Plate"), 10.447 * 5.08 * (8.91 - 3.303));
+    assert!((made - expected).abs() < 1e-5, "{made} for {expected}");
 }
 
 /// A Draft that 0.72.0 builds and that #39690 refused until #40736 took it out. Two L-shaped floors,
