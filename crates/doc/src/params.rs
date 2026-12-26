@@ -150,6 +150,7 @@ impl FeatureKind {
             inputs.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()));
             inputs.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values().map(String::as_str)));
             inputs.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions().map(String::as_str)));
+            inputs.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions().map(String::as_str)));
         }
         inputs
     }
@@ -419,6 +420,12 @@ impl Document {
                         if let Some(err) = first_bad(&refs, feat_idx) {
                             first_error.get_or_insert(err);
                         }
+                    }
+                }
+                for e in sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()) {
+                    let refs = expr::references(e);
+                    if let Some(err) = first_bad(&refs, feat_idx) {
+                        first_error.get_or_insert(err);
                     }
                 }
                 for (_, e) in sketch.text_exprs() {
@@ -2110,8 +2117,11 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, plan: &Pa
             *param = Some(to.to_owned());
         }
     }
-    for e in
-        sketch.patterns.iter_mut().flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut()).chain(p.kind.row_expressions_mut()))
+    for e in sketch
+        .patterns
+        .iter_mut()
+        .flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut()).chain(p.kind.row_expressions_mut()))
+        .chain(sketch.groups.iter_mut().flat_map(|g| g.patterns.iter_mut()).flat_map(|gp| gp.expressions_mut()))
     {
         let r = numeric(e);
         check_rewritten_len(old, new, e, &r, "sketch pattern expression")?;
@@ -3118,6 +3128,7 @@ impl Document {
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
             names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
@@ -3587,6 +3598,7 @@ pub(crate) mod param_rows_tests {
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
             names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));

@@ -2188,7 +2188,7 @@ fn goes_when_finished(s: &Session, id: u64) -> bool {
 /// not the whole session the person had drawn.
 pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> Result<Value> {
     // Leaving the sketch closes the group open in it, in the edit's last step.
-    super::sketch_group::close_on_leaving(s);
+    super::sketch_group::close_on_leaving_checked(s, "sketch.finish")?;
     let id = s.active_sketch.take();
     s.sketching_view = None;
     let profiles = id.and_then(|i| s.model.state().sketch(i).map(|ss| ss.profiles.len())).unwrap_or(0);

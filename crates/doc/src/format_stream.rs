@@ -1382,6 +1382,9 @@ impl<'de> Visitor<'de> for SketchSeed<'_> {
                 "patterns" => {
                     map.next_value_seed(SketchPatternsSeed { summary: &mut summary, error: self.error })?;
                 }
+                "groups" => {
+                    map.next_value_seed(SketchGroupsSeed { summary: &mut summary, error: self.error })?;
+                }
                 "links" => {
                     map.next_value_seed(SketchLinksSeed { summary: &mut summary, error: self.error })?;
                 }
@@ -1881,13 +1884,14 @@ impl<'de> Visitor<'de> for SketchPatternsSeed<'_, 'de> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         let mut count = 0usize;
-        let (mut points, mut curves, mut constraints) = (0usize, 0usize, 0usize);
+        let (mut points, mut curves, mut constraints, mut groups) = (0usize, 0usize, 0usize, 0usize);
         while seq
             .next_element_seed(PatternItemSeed {
                 summary: self.summary,
                 points: &mut points,
                 curves: &mut curves,
                 constraints: &mut constraints,
+                groups: &mut groups,
                 error: self.error,
             })?
             .is_some()
@@ -1906,6 +1910,7 @@ struct PatternItemSeed<'a, 'de> {
     points: &'a mut usize,
     curves: &'a mut usize,
     constraints: &'a mut usize,
+    groups: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -1960,10 +1965,20 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         let mut entities: Option<(bool, usize)> = None;
         let mut instances: Option<(bool, usize)> = None;
+        let mut groups_ok = true;
         while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
             match key.0.as_ref() {
                 "entities" => {
                     entities = Some(map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?);
+                }
+                "groups" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    if is_arr {
+                        *self.groups = self.groups.saturating_add(len);
+                        if *self.groups > solidcraft_sketch::CEILING_CURVES {
+                            groups_ok = false;
+                        }
+                    }
                 }
                 "instances" => {
                     instances = Some(map.next_value_seed(PatternInstancesSeed {
@@ -1971,6 +1986,7 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
                         points: self.points,
                         curves: self.curves,
                         constraints: self.constraints,
+                        groups: self.groups,
                         error: self.error,
                     })?);
                 }
@@ -1979,7 +1995,8 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
                 }
             }
         }
-        let ok = matches!(entities, Some((true, e)) if e <= solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS)
+        let ok = groups_ok
+            && matches!(entities, Some((true, e)) if e <= solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS)
             && matches!(instances, Some((true, i)) if i < 500);
         if !ok {
             self.mark_too_large();
@@ -1996,11 +2013,276 @@ impl PatternItemSeed<'_, '_> {
     }
 }
 
+/// Streaming preflight for `Sketch::groups`: bounds group count, per-group collections,
+/// `GroupPattern` list length, and each `GroupPattern`'s `offsets`/`offsets2` before typed
+/// deserialization allocates vectors.
+struct SketchGroupsSeed<'a, 'de> {
+    summary: &'a mut SketchSummary<'de>,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for SketchGroupsSeed<'_, 'de> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SketchGroupsSeed<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("sketch groups array")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 4, error: self.error }.visit_map(map)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        let mut count = 0usize;
+        let mut group_patterns = 0usize;
+        while seq.next_element_seed(GroupItemSeed { summary: self.summary, group_patterns: &mut group_patterns, error: self.error })?.is_some() {
+            count += 1;
+            if count > solidcraft_sketch::CEILING_CURVES && self.summary.size_err.is_none() {
+                self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct GroupItemSeed<'a, 'de> {
+    summary: &'a mut SketchSummary<'de>,
+    group_patterns: &'a mut usize,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for GroupItemSeed<'_, 'de> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for GroupItemSeed<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("sketch group object")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 5, error: self.error }.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let mut too_large = false;
+        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+            match key.0.as_ref() {
+                "curves" | "radii" | "texts" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    if is_arr && len > solidcraft_sketch::CEILING_CURVES {
+                        too_large = true;
+                    }
+                }
+                "points" | "loose" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    if is_arr && len > solidcraft_sketch::CEILING_POINTS {
+                        too_large = true;
+                    }
+                }
+                "held" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    if is_arr && len > solidcraft_sketch::CEILING_CONSTRAINTS {
+                        too_large = true;
+                    }
+                }
+                "patterns" => {
+                    map.next_value_seed(GroupPatternsSeed { summary: self.summary, group_patterns: self.group_patterns, error: self.error })?;
+                }
+                _ => {
+                    map.next_value_seed(NumberDepthSeed { noun: "design", depth: 6, error: self.error })?;
+                }
+            }
+        }
+        if too_large && self.summary.size_err.is_none() {
+            self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
+        }
+        Ok(())
+    }
+}
+
+struct GroupPatternsSeed<'a, 'de> {
+    summary: &'a mut SketchSummary<'de>,
+    group_patterns: &'a mut usize,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for GroupPatternsSeed<'_, 'de> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for GroupPatternsSeed<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("group patterns array")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 6, error: self.error }.visit_map(map)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        while seq.next_element_seed(GroupPatternItemSeed { summary: self.summary, error: self.error })?.is_some() {
+            *self.group_patterns = self.group_patterns.saturating_add(1);
+            if *self.group_patterns > solidcraft_sketch::CEILING_CONSTRAINTS && self.summary.size_err.is_none() {
+                self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct GroupPatternItemSeed<'a, 'de> {
+    summary: &'a mut SketchSummary<'de>,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for GroupPatternItemSeed<'_, 'de> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for GroupPatternItemSeed<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("group pattern object")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 7, error: self.error }.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let mut too_large = false;
+        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+            match key.0.as_ref() {
+                "offsets" | "offsets2" | "spacing_list" | "spacing_list2" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 8, error: self.error })?;
+                    if is_arr && len > 500 {
+                        too_large = true;
+                    }
+                }
+                _ => {
+                    map.next_value_seed(NumberDepthSeed { noun: "design", depth: 8, error: self.error })?;
+                }
+            }
+        }
+        if too_large && self.summary.size_err.is_none() {
+            self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
+        }
+        Ok(())
+    }
+}
+
 struct PatternInstancesSeed<'a, 'de> {
     summary: &'a mut SketchSummary<'de>,
     points: &'a mut usize,
     curves: &'a mut usize,
     constraints: &'a mut usize,
+    groups: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -2052,6 +2334,7 @@ impl<'de> Visitor<'de> for PatternInstancesSeed<'_, 'de> {
                 points: self.points,
                 curves: self.curves,
                 constraints: self.constraints,
+                groups: self.groups,
                 error: self.error,
             })?
             .is_some()
@@ -2067,6 +2350,7 @@ struct PatternInstanceItemSeed<'a, 'de> {
     points: &'a mut usize,
     curves: &'a mut usize,
     constraints: &'a mut usize,
+    groups: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -2130,6 +2414,12 @@ impl<'de> Visitor<'de> for PatternInstanceItemSeed<'_, 'de> {
                         *self.constraints = self.constraints.saturating_add(len);
                     }
                 }
+                "groups" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 8, error: self.error })?;
+                    if is_arr {
+                        *self.groups = self.groups.saturating_add(len);
+                    }
+                }
                 _ => {
                     map.next_value_seed(NumberDepthSeed { noun: "design", depth: 8, error: self.error })?;
                 }
@@ -2137,7 +2427,8 @@ impl<'de> Visitor<'de> for PatternInstanceItemSeed<'_, 'de> {
         }
         if (*self.points > solidcraft_sketch::CEILING_POINTS
             || *self.curves > solidcraft_sketch::CEILING_CURVES
-            || *self.constraints > solidcraft_sketch::CEILING_CONSTRAINTS)
+            || *self.constraints > solidcraft_sketch::CEILING_CONSTRAINTS
+            || *self.groups > solidcraft_sketch::CEILING_CURVES)
             && self.summary.size_err.is_none()
         {
             self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
