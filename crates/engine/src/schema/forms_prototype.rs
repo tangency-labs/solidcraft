@@ -146,8 +146,36 @@ pub struct Pipe {
     pub section_density: Option<usize>,
     pub path_samples: Option<usize>,
     pub overrides: Option<Vec<PipeOverride>>,
+    /// How the free ends where a path segment starts are finished (soft). Closed loops have no
+    /// ends, and an end at a junction joins the other segments.
+    pub start: Option<PipeEnd>,
+    /// How the free ends where a path segment ends are finished (soft).
+    pub end: Option<PipeEnd>,
     #[serde(default)]
     pub regenerate: bool,
+}
+/// How a free end of a Form Pipe is finished: `soft`, a flat grid whose rim the surface rounds
+/// off; `flat`, flat behind a sharp rim; `round`, a half sphere; `point`, a cone one radius long
+/// to a creased tip; `open`, no cap, so the Form finishes to a surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeEnd {
+    Soft,
+    Flat,
+    Round,
+    Point,
+    Open,
+}
+impl From<PipeEnd> for solidcraft_feature_forms::pipe_network::EndShape {
+    fn from(end: PipeEnd) -> Self {
+        match end {
+            PipeEnd::Soft => Self::Soft,
+            PipeEnd::Flat => Self::Flat,
+            PipeEnd::Round => Self::Round,
+            PipeEnd::Point => Self::Point,
+            PipeEnd::Open => Self::Open,
+        }
+    }
 }
 /// One closed, flat profile of sketch curves or CAD edges, extruded along the normal of its plane.
 /// At most 128 curves or edges, which do not cross or touch one another: curved parts that pass
@@ -463,10 +491,37 @@ pub struct Smooth {
     pub strength: f64,
     /// 1 to 100.
     #[serde(default = "one")]
+    #[schemars(range(min = 1, max = 100))]
     pub iterations: usize,
     /// Control points unless `surface` is given.
     #[serde(default = "control_points")]
     pub points: ProjectionPoints,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Interpolate {
+    /// The points the surface is to pass through, where they are now; every point when empty.
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+}
+/// What an Interpolate did: `interpolate` in the reply of `form.prototype.interpolate` and of its
+/// preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct InterpolateReply {
+    /// How many points the surface now passes through: the given ones and their symmetry
+    /// partners, without the frozen ones.
+    pub points: usize,
+    /// How many of the given points and their partners are frozen: they stay where they were, and
+    /// the surface is not solved for them.
+    pub held: usize,
+    /// How many control points moved.
+    pub moved: usize,
+    /// The farthest a control point went (mm).
+    pub largest_move: f64,
+    /// How far the surface was from the worst of the points before (mm).
+    pub before: f64,
+    /// The largest distance left between the surface and one of the points (mm), at most 1e-6.
+    pub deviation: f64,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -536,6 +591,7 @@ pub struct MakeCircular {
     /// on a body.
     pub line: Option<super::types::AxisLine>,
     /// Number of equal sectors around the axis, 2..64.
+    #[schemars(range(min = 2, max = 64))]
     pub sectors: usize,
     #[serde(default)]
     pub keep: CircularKeep,
@@ -611,6 +667,21 @@ pub struct Topology {
     pub fill_mode: FillMode,
     /// CAD fit tolerance in millimetres for refined Fill, Erase and Fill or cap removal.
     pub tolerance: Option<f64>,
+    /// Bridge: rows of faces across the gap, 1 to 64. Each row after the first adds a ring of
+    /// points between the two openings.
+    #[serde(default = "one")]
+    pub segments: usize,
+    /// Bridge: turns the pairing of the two openings' points by this many points, negative the
+    /// other way. 0 pairs the nearest points.
+    #[serde(default)]
+    pub offset: i64,
+    /// Bridge with several segments: how far the rings follow the direction of the faces at both
+    /// openings, from 0 (straight lines between the openings) to 1 (the default).
+    #[serde(default = "full_blend")]
+    pub blend: f64,
+}
+fn full_blend() -> f64 {
+    1.0
 }
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -657,6 +728,7 @@ pub struct ToolPreview {
     pub project: Option<Project>,
     pub pull: Option<Pull>,
     pub smooth: Option<Smooth>,
+    pub interpolate: Option<Interpolate>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
@@ -819,6 +891,10 @@ pub struct Reply {
     /// normal} in mm in the editor's frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry_plane: Option<serde_json::Value>,
+    /// true when this Weld or Unweld, or its preview, turned symmetry off because the result can't
+    /// keep it; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry_off: Option<bool>,
     /// Frozen points: logical point IDs that edits leave where they are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Vec<usize>>,
@@ -842,6 +918,10 @@ pub struct Reply {
     /// whether the evaluated Form keeps the offset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull: Option<PullReply>,
+    /// What Interpolate did, in its own reply and in its preview's: how many points the surface
+    /// now passes through, how far they moved and what is left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolate: Option<InterpolateReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -968,4 +1048,37 @@ pub struct ValidationReply {
     /// The fitted patches' seams; `None` until the fit converted.
     #[serde(default)]
     pub seams: Option<SeamContinuity>,
+}
+/// A star point of the cage check: a Form point where, in the cage the subdivision runs on, other
+/// than four edges meet, or more than three on an open rim.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CageStarPoint {
+    /// The logical point ID.
+    pub vertex: usize,
+    /// How many cage edges meet there.
+    pub valence: usize,
+    /// Whether it lies on an open rim.
+    pub rim: bool,
+}
+/// A cage face with other than four sides.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CageNGon {
+    /// The logical face ID.
+    pub face: usize,
+    pub sides: usize,
+}
+/// Where the active Form's cage is irregular, each list sorted by ID, for the whole Form (both
+/// sides of a mirror). Read-only.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CageCheckReply {
+    pub star_points: Vec<CageStarPoint>,
+    /// Cage faces with other than four sides; a refined Form has none.
+    pub n_gons: Vec<CageNGon>,
+    /// Logical points on the side of a face where an edge of a finer neighbour ends; only
+    /// refined Forms have them.
+    pub t_points: Vec<usize>,
+    /// Logical edges of one face, each as its two points, the smaller first.
+    pub free_edges: Vec<[usize; 2]>,
+    /// How many separate open rims the free edges make.
+    pub open_rims: usize,
 }

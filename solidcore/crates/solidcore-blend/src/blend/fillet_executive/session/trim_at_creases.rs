@@ -54,6 +54,13 @@
 //!   edges `MergeCurvesOnSurface` names; a later imprint that splits one of them keeps only
 //!   one piece named. Here every piece of a face's edges along one of its imprint curves is
 //!   the imprint, whichever way the edge runs.
+//! - **A bore only just past a rail (not the fork's, #32233).** Where a hole square to a
+//!   round reaches so little past its rail that the round is still within the trim's
+//!   tolerance of the hole's end plane, the crease is the closed form
+//!   ([`crate::blend::fillet_overflow::shallow_bore_creases`]): the general intersection
+//!   follows only part of it, and the sheet was not cut at the hole's wall. The piece of the
+//!   sheet inside the hole is told by its edges, not by a probe, which lies nearer the
+//!   hole's rim than the classification tells apart.
 //! - **A shallow crossing ends on the meet.** A crease that meets a boundary edge at a
 //!   shallow angle is classified short of that meet, by more than the trim's tolerance,
 //!   and the two edges there do not sew. Each curve lies in a tube of that tolerance, so
@@ -63,6 +70,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
+use super::law_corners::RoundBody;
 use super::{invalid, FilletBody, FilletExecutive, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::{
     continued_surface, cut_fillet_at_open_end, section_edge, section_end, section_end_face,
@@ -74,9 +82,9 @@ use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
 use crate::blend::fillet_overflow::{
-    continued_cone_covering, creases, creases_with_surface, edge_curve, edge_on_continued_wall,
-    edge_on_surface, extend, in_material, make_extension_face, plane_of, ContinuedWall,
-    ExtendOutcome, Extension, Rail,
+    continued_cone_covering, creases, creases_with_surface, distance_to_surface, edge_curve,
+    edge_on_continued_wall, edge_on_surface, extend, in_material, make_extension_face, plane_of,
+    shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension, Rail,
 };
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -102,6 +110,7 @@ use crate::query::brep::BrepIdentity;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
+use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -165,6 +174,46 @@ fn takes_off_past_the_sheet<'a>(
                     return Ok(true);
                 }
             }
+        }
+    }
+    Ok(false)
+}
+
+/// How far edge `e` of `b` lies at most from the surface of face `f` of `target`, or from `wall`,
+/// that face continued, at the five points [`edge_on_surface`] takes.
+fn edge_off_wall(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    target: &Brep,
+    f: FaceId,
+    wall: Option<&ContinuedWall>,
+) -> Result<f64> {
+    let curve = edge_curve(k, b, e)?;
+    let ivl = edge::interval(b, e)?;
+    let mut most = 0.0;
+    for i in 0..=4_u32 {
+        let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+        let off = match wall {
+            Some(wall) => wall.distance(p),
+            None => distance_to_surface(k, target, f, p)?,
+        };
+        most = smos_max(most, off);
+    }
+    Ok(most)
+}
+
+/// Whether the loop of one of `extensions` runs along the whole of `curve`: a curve of it has the
+/// same ends and middle within `tol`.
+fn runs_along(k: &Kernel, extensions: &[Extension], curve: &Curve, tol: f64) -> Result<bool> {
+    let at = |c: &Curve, share: f64| c.evaluate_point(k, c.natural_interval().evaluate(share));
+    let (start, middle, end) = (at(curve, 0.0)?, at(curve, 0.5)?, at(curve, 1.0)?);
+    for piece in extensions.iter().flat_map(|x| &x.lp) {
+        let ends = (at(&piece.curve, 0.0)?, at(&piece.curve, 1.0)?);
+        let same = start.distance(ends.0) <= tol && end.distance(ends.1) <= tol;
+        let turned = start.distance(ends.1) <= tol && end.distance(ends.0) <= tol;
+        if (same || turned) && middle.distance(at(&piece.curve, 0.5)?) <= tol {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -468,6 +517,30 @@ fn coordinate_scale(p: Point3) -> f64 {
     smos_max(p.x.abs(), smos_max(p.y.abs(), p.z.abs()))
 }
 
+/// Where [`meets_across_at_rail`] reads a target face's normal (not the fork's,
+/// solidcraft#38216).
+///
+/// The rail was found on the face's surface ([`edge_on_surface`]), and the face itself may lie
+/// elsewhere on it. A disc's side is two faces where notches cut it at its seam, and the rail on one
+/// half lies on the other half's cylinder too. Read at the nearest point of that other half, a
+/// round touching the cylinder passes for one that meets it across, and is refused at the seam.
+/// Read on the whole surface at once, some rounds on a spline side with a notch are refused that
+/// the reading at the face builds. So [`FilletSession::trim_at_creases`] reads at the face first,
+/// and on the whole surface only where that trim is refused and a face was read away from the rail.
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // two choices, and what each met
+struct RailReading {
+    /// On the face's whole surface, not at the nearest point of the face.
+    whole_surface: bool,
+    /// A face was read further from the rail than the trim's tolerance.
+    away: bool,
+    /// A rail that rises off its own face by less than the trim's tolerance, and lies far nearer to
+    /// a wall beside it, is that wall's alone (solidcraft#39443).
+    near_lines: bool,
+    /// Such a rail was met.
+    met_near: bool,
+}
+
 /// An enclosed bound on the distance from every point of `crease` to the line through
 /// `a` and `b` (`None` when it cannot be bounded: see [`hull_points`], or `a` and `b` one
 /// point). A B-spline with positive weights lies in its control points' convex hull, and
@@ -483,6 +556,8 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// edge `e` that `f` holds: at the rail's middle, the two faces' normals are further apart than
 /// the tangency tolerance `tangency_tol` (radians). A chamfer's sheet meets the faces it ends on
 /// across; a round's touches them, and a crease of such a face near the rail is no crossing.
+///
+/// `reading` says where the face's normal is read ([`RailReading`]).
 fn meets_across_at_rail(
     k: &Kernel,
     sheet: &Brep,
@@ -491,18 +566,30 @@ fn meets_across_at_rail(
     target: &Brep,
     f: FaceId,
     tangency_tol: f64,
+    on_tol: f64,
+    reading: &mut RailReading,
 ) -> Result<bool> {
     let curve = edge_curve(k, sheet, e)?;
     let p = curve.evaluate_point(k, edge::interval(sheet, e)?.evaluate(0.5))?;
     let mut normals = [Vec3::default(); 2];
-    for (normal, (b, face)) in normals.iter_mut().zip([(sheet, s), (target, f)]) {
+    for (normal, (b, face, of_target)) in normals
+        .iter_mut()
+        .zip([(sheet, s, false), (target, f, true)])
+    {
         let surface =
             face::p2::surface(b, face)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
-        let domain = face::p2::uv_domain(b, face)?;
+        let domain = if of_target && reading.whole_surface {
+            surface.natural_uv_domain_with_nurb(k)?
+        } else {
+            face::p2::uv_domain(b, face)?
+        };
         let dropped =
             surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
         if !dropped.success {
             return Ok(false);
+        }
+        if of_target && dropped.gap > on_tol {
+            reading.away = true;
         }
         *normal = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
     }
@@ -510,15 +597,16 @@ fn meets_across_at_rail(
     Ok(a.cross(b).length() > tangency_tol)
 }
 
-/// Whether the crease piece `crease` lies along the boundary of sheet face `s` its whole length:
-/// the face's classification of it ([`face::p2::classify_free_curve_on_face`]) runs over its
-/// whole interval, every run along an edge of the face, each classified so through its two ends
+/// Whether the crease piece `crease` never enters sheet face `s`: the face's classification of it
+/// ([`face::p2::classify_free_curve_on_face`]) runs over its whole interval, every run along an
+/// edge of the face or off the face. A run along an edge is classified so through its two ends
 /// (on an edge or a vertex of the face), not by the classifier's one point inside a run whose
 /// ends it could not classify. Such a piece is the sheet's own boundary (the rail a face
-/// holds), crossing nothing. A crossing taken for such a piece is dropped, and the trim is then
-/// refused as taking off the body past the sheet (`takes_off_past_the_sheet`): never a wrong
-/// body.
-fn runs_along_sheet_boundary(
+/// holds), carried on past the sheet's corner where the target face is larger than the sheet
+/// (tangency-labs/solidcraft#37609), and crosses nothing. A crossing taken for such a piece is
+/// dropped, and the trim is then refused as taking off the body past the sheet
+/// (`takes_off_past_the_sheet`): never a wrong body.
+fn stays_out_of_sheet_face(
     k: &Kernel,
     sheet: &mut Brep,
     s: FaceId,
@@ -540,8 +628,10 @@ fn runs_along_sheet_boundary(
         )
     };
     Ok(covers
-        && runs.iter().all(|r| {
-            r.mid == PointClassType::Edge && on_boundary(r.start.0) && on_boundary(r.end.0)
+        && runs.iter().all(|r| match r.mid {
+            PointClassType::Edge => on_boundary(r.start.0) && on_boundary(r.end.0),
+            PointClassType::Unknown => true,
+            _ => false,
         }))
 }
 
@@ -589,6 +679,29 @@ fn distance_to_plane_bound(crease: &Curve, at: Point3, normal: Vec3) -> Option<f
         bound = smos_max(bound, off);
     }
     Some(bound + 64.0 * f64::EPSILON * scale)
+}
+
+/// The trimmed endpoints when the seam can be replaced by its chord.
+pub(in crate::blend) fn straight_seam(
+    k: &Kernel,
+    curve: &Curve,
+    iv: &crate::geom::extent1d::Extent1d,
+    tol: f64,
+) -> Result<Option<(Point3, Point3)>> {
+    let a = curve.evaluate_point(k, iv.min())?;
+    let b = curve.evaluate_point(k, iv.max())?;
+    let length = (b - a).length();
+    if !length.is_finite() || length <= tol {
+        return Ok(None);
+    }
+    // A sample test can miss a bow even when all the sampled tangents
+    // agree. Bound the entire spline against the actual trim's line.
+    let straight = match curve.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(_) => distance_to_line_bound(curve, a, b).is_some_and(|d| d <= tol),
+        _ => false,
+    };
+    Ok(straight.then_some((a, b)))
 }
 
 /// Whether `curve` is straight: a line, or a B-spline whose control points all lie on the
@@ -1927,6 +2040,56 @@ fn curve_plane_crossing(
     Ok(best.map(|(_, p)| p))
 }
 
+/// Whether edge `e` of `sheet` lies along face `f` of `target`: on its surface within `on_tol`
+/// ([`edge_on_surface`]), and not only because it is short.
+///
+/// The side of a cap that closes a round just past a wall's top lies in that wall and stands
+/// upright on the top face, and is all of it within `on_tol` of the top where it is shorter than
+/// that. It touches the top at one end and does not run in it: imprinted there it leaves an edge
+/// square to the face in the face's own outline. So an edge that leaves `f` by more than `tol`,
+/// at a slope over 30 degrees, is not taken as along `f` where it lies within `tol` in another of
+/// `faces`, the target's, which takes its imprint. One in no other face is kept: its imprint is
+/// all that closes the blend there.
+///
+/// # Errors
+/// Those of [`edge_on_surface`].
+#[allow(clippy::too_many_arguments)]
+fn edge_lies_along_face(
+    k: &Kernel,
+    sheet: &Brep,
+    e: EdgeId,
+    target: &Brep,
+    f: FaceId,
+    faces: &[FaceId],
+    tol: f64,
+    on_tol: f64,
+) -> Result<bool> {
+    if !edge_on_surface(k, sheet, e, target, f, on_tol)? {
+        return Ok(false);
+    }
+    let curve = edge::curve(sheet, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+    let ivl = edge::interval(sheet, e)?;
+    let (mut nearest, mut farthest, mut length) = (f64::INFINITY, 0.0_f64, 0.0_f64);
+    let mut last: Option<Point3> = None;
+    for i in 0..=4_u32 {
+        let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+        let gap = distance_to_surface(k, target, f, p)?;
+        nearest = smos_min(nearest, gap);
+        farthest = smos_max(farthest, gap);
+        length += last.map_or(0.0, |q| q.distance(p));
+        last = Some(p);
+    }
+    if farthest <= tol || 2.0 * (farthest - nearest) <= length {
+        return Ok(true);
+    }
+    for &g in faces {
+        if g != f && edge_on_surface(k, sheet, e, target, g, tol)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Along-`away` extent from `p_v` of the uncut sheet rails on `support_face`, together with
 /// their crossing with `end_plane` nearest `p_v`.
 #[allow(clippy::too_many_arguments)]
@@ -2579,17 +2742,7 @@ impl SessionObjects<'_> {
         // session stitches and shrinks under its issued identities, including the
         // retained faces recorded by ManagedFace above. Restore those identities on
         // failure too, preserving the boundary construction's original error.
-        let rebound = (|| {
-            let serial = sheet
-                .notify_serial()
-                .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
-            let naming = sheet.naming();
-            p3::rebind_geometry_owners(
-                &mut sheet,
-                |e| crate::topology::scheme_owner_identity(naming, e),
-                |e| p3::topology_ref(serial, e),
-            )
-        })();
+        let rebound = own_sheet_geometry(&mut sheet);
         self.intermediate = Some(sheet);
         bounded.and(rebound)
     }
@@ -3039,25 +3192,88 @@ impl FilletSession<'_> {
                 })?,
             );
         }
-        let mut note = None;
-        let mut site = None;
+        let (mut note, mut site);
 
         // the target is trimmed in place; a failed trim puts it back as it was, from a
         // snapshot that keeps its geometry's owners (#2715: a clone's surfaces have none)
-        let kept = self.objects.target.snapshot()?;
-        let trimmed = self.trim_sheet_into(
-            k,
-            sheet,
-            &solvers,
-            &faces_of,
-            &blended_edges,
-            &approx,
-            &tangency,
-            face_tangency,
-            &section_ends,
-            &mut note,
-            &mut site,
-        );
+        let mut kept = self.objects.target.snapshot()?;
+        // what another try starts from: the sheet, and the session's notes and stores
+        let mut whole_sheet = sheet.snapshot()?;
+        let error = self.executive.error.clone();
+        let records = self.objects.notification_records.clone();
+        let attributes = self.objects.attributes.clone();
+        // Not the fork's: refused, the trim is tried again from the same start, and the first
+        // refusal of a trim without near lines is the one given.
+        // - With a line read as a neighbouring wall's as it runs only just over a face's rim
+        //   ([`RailReading::near_lines`], solidcraft#39443): with none read so. A chamfer at the
+        //   rim is such a wall and takes no such line.
+        // - With a face read away from the rail (solidcraft#38216): with every face read at the
+        //   rail ([`RailReading::whole_surface`]).
+        let mut reading = RailReading {
+            near_lines: true,
+            ..RailReading::default()
+        };
+        let mut start = Some(sheet);
+        let mut first = None;
+        let trimmed = loop {
+            let sheet = if let Some(sheet) = start.take() {
+                sheet
+            } else {
+                self.objects.target.restore(kept);
+                kept = self.objects.target.snapshot()?;
+                self.executive.error = error.clone();
+                self.objects.notification_records = records.clone();
+                self.objects.attributes = attributes.clone();
+                let mut sheet = Brep::new();
+                sheet.restore(whole_sheet);
+                whole_sheet = sheet.snapshot()?;
+                sheet
+            };
+            (note, site) = (None, None);
+            let made = self.trim_sheet_into(
+                k,
+                sheet,
+                &solvers,
+                &faces_of,
+                &blended_edges,
+                &approx,
+                &tangency,
+                face_tangency,
+                &section_ends,
+                &mut reading,
+                &mut note,
+                &mut site,
+            );
+            let refused = match made {
+                Err(e) if !e.is_unported_or_cancelled() => e,
+                made => break made,
+            };
+            if reading.near_lines && reading.met_near {
+                reading = RailReading::default();
+                continue;
+            }
+            if let Some((e, error, records, attributes, said)) = first.take() {
+                self.executive.error = error;
+                self.objects.notification_records = records;
+                self.objects.attributes = attributes;
+                (note, site) = said;
+                break Err(e);
+            }
+            if !reading.away {
+                break Err(refused);
+            }
+            first = Some((
+                refused,
+                self.executive.error.clone(),
+                self.objects.notification_records.clone(),
+                self.objects.attributes.clone(),
+                (note.take(), site.take()),
+            ));
+            reading = RailReading {
+                whole_surface: true,
+                ..RailReading::default()
+            };
+        };
         if let Some(refused) = note.take() {
             self.note_refusal(refused);
             if let Some((edge, at)) = site {
@@ -3147,6 +3363,7 @@ impl FilletSession<'_> {
         tangency: &[f64],
         face_tangency: f64,
         section_ends: &[SectionEnd],
+        reading: &mut RailReading,
         note: &mut Option<Refusal>,
         site: &mut Option<(EdgeId, Point3)>,
     ) -> Result<()> {
@@ -3322,13 +3539,15 @@ impl FilletSession<'_> {
             // the sheet edges the pieces meet, each at the meet's parameter on it
             let mut meet_splits: Vec<(EdgeId, f64)> = Vec::new();
             let mut only: Option<Surface> = None;
+            // #32233: the bores that reach only just past a rail and crease the sheet
+            let mut shallow_bores: Vec<ContinuedWall> = Vec::new();
             let mut crossed = 0_usize;
             // the faces the sheet face rolls on or ends on: each holds one of its boundary
             // edges
             let mut supports: BTreeSet<FaceId> = BTreeSet::new();
             // WR-717: the supports that hold one of the edges to the trim's own tolerance
             let mut held: BTreeSet<FaceId> = BTreeSet::new();
-            // those of them the sheet meets across, not tangentially, along the rail they hold
+            // those of them the sheet meets across, not tangentially, along every edge they hold
             let mut held_across: BTreeSet<FaceId> = BTreeSet::new();
             for (&f, bx) in target_faces.iter().zip(&target_boxes) {
                 if bx.are_disjoint(&sheet_box, on_tol) {
@@ -3336,10 +3555,32 @@ impl FilletSession<'_> {
                 }
                 let mut holds = false;
                 for &e in &sheet_edges {
-                    if holds {
+                    if holds && !held_across.contains(&f) {
                         break;
                     }
                     if !edge::is_lamina(&sheet, e)? {
+                        continue;
+                    }
+                    if holds {
+                        // #37479: a round may meet a face across at its end and still touch it
+                        // tangentially along its rail (a cylinder's side, by a rim with
+                        // notches). Beside that rail a fitted round is through the face and back
+                        // by less than its tolerance: no crossing.
+                        if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?
+                            && !meets_across_at_rail(
+                                k,
+                                &sheet,
+                                s,
+                                e,
+                                self.objects.target,
+                                f,
+                                face_tangency,
+                                on_tol,
+                                reading,
+                            )?
+                        {
+                            held_across.remove(&f);
+                        }
                         continue;
                     }
                     holds = edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?;
@@ -3353,6 +3594,8 @@ impl FilletSession<'_> {
                             self.objects.target,
                             f,
                             face_tangency,
+                            on_tol,
+                            reading,
                         )? {
                             held_across.insert(f);
                         }
@@ -3417,6 +3660,24 @@ impl FilletSession<'_> {
                     }
                 } else {
                     None
+                };
+                let shallow = if continues || is_obstacle || s_adds || certified.is_some() {
+                    None
+                } else {
+                    creases_with_shallow_bore(
+                        k,
+                        &sheet,
+                        s,
+                        &sheet_edges,
+                        self.objects.target,
+                        f,
+                        tol,
+                        body_tol * SECTION_FIT,
+                    )?
+                };
+                let (certified, bore) = match shallow {
+                    Some((curves, wall)) => (Some(curves), Some(wall)),
+                    None => (certified, None),
                 };
                 let found = match certified {
                     Some(found) => found,
@@ -3489,21 +3750,22 @@ impl FilletSession<'_> {
                 }
                 // A face that holds a rail is creased only where the sheet crosses it away
                 // from its own boundary: a crease piece that lies along the sheet face's
-                // edges its whole length (the rail the face holds) is the sheet's boundary,
-                // never split along. The sheet of a chamfer wider than the tooth between two
-                // notches ends on the rim at one end and crosses the same rim again past the
-                // tooth; that crossing is a crease like any other.
+                // edges, or off the sheet, its whole length (the rail the face holds, and its
+                // line past the sheet's corner) crosses no sheet, and is never split along.
+                // The sheet of a chamfer wider than the tooth between two notches ends on the
+                // rim at one end and crosses the same rim again past the tooth; that crossing
+                // is a crease like any other.
                 if held_across.contains(&f) && !continues && !is_obstacle {
                     let mut kept = Vec::new();
                     for c in in_face {
-                        if !runs_along_sheet_boundary(k, &mut sheet, s, &c, on_tol)? {
+                        if !stays_out_of_sheet_face(k, &mut sheet, s, &c, on_tol)? {
                             kept.push(c);
                         }
                     }
                     in_face = kept;
                     let mut kept = Vec::new();
                     for (c, taken) in along {
-                        if !runs_along_sheet_boundary(k, &mut sheet, s, &c, on_tol)? {
+                        if !stays_out_of_sheet_face(k, &mut sheet, s, &c, on_tol)? {
                             kept.push((c, taken));
                         }
                     }
@@ -3564,6 +3826,7 @@ impl FilletSession<'_> {
                         );
                     }
                     crossed += 1;
+                    shallow_bores.extend(bore);
                     only = Some(
                         face::p2::surface(self.objects.target, f)?
                             .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?
@@ -3587,6 +3850,10 @@ impl FilletSession<'_> {
             all.extend(new_faces);
             let mut kept_of_s: Vec<(FaceId, crate::geom::extent2d::Extent2d)> = Vec::new();
             for p in all {
+                if piece_in_a_bore(k, &sheet, p, &shallow_bores, tol)? {
+                    with_kernel_callbacks(k, &mut sheet, |k, b, env| delete(k, b, env, p))?;
+                    continue;
+                }
                 // a piece keeps the domain of the face it was split from: its own, from its
                 // trims
                 let domain = face::p1::calculate_uv_domain_from_uv_trim_curves(
@@ -3748,13 +4015,26 @@ impl FilletSession<'_> {
         // Matching another face's surface does not make that face a support of this round,
         // whether the faces share a surface or merely meet along the rail. Creases and
         // section ends with no own-face match keep all the faces they lie on.
+        // (tangency-labs/solidcraft#39443) A round that runs just over a face's rim ends on the
+        // wall there in a line that rises off the face by less than `on_tol`. It is that wall's
+        // rail, not the face's ([`RailReading::near_lines`]).
         let mut on_faces: Vec<Vec<FaceId>> = Vec::new();
+        let mut only_near: BTreeSet<(EdgeId, FaceId)> = BTreeSet::new();
         for &e in &lamina_edges {
             let mut on = Vec::new();
             for &f in &target_faces {
                 let on_wall = match continued_wall_geoms.get(&f) {
                     Some(wall) => edge_on_continued_wall(k, &sheet, e, wall, on_tol)?,
-                    None => edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?,
+                    None => edge_lies_along_face(
+                        k,
+                        &sheet,
+                        e,
+                        self.objects.target,
+                        f,
+                        &target_faces,
+                        tol,
+                        on_tol,
+                    )?,
                 };
                 if on_wall {
                     on.push(f);
@@ -3767,11 +4047,31 @@ impl FilletSession<'_> {
                     own.extend(edge::faces(self.objects.target, be, None)?);
                 }
             }
+            let mut off = Vec::new();
+            for &f in &on {
+                let wall = continued_wall_geoms.get(&f);
+                off.push(edge_off_wall(k, &sheet, e, self.objects.target, f, wall)?);
+            }
+            let others = on.iter().zip(&off).filter(|(f, _)| !own.contains(f));
+            let nearest = others.fold(f64::INFINITY, |least, (_, &d)| smos_min(least, d));
+            for (&f, &d) in on.iter().zip(&off) {
+                if reading.near_lines
+                    && own.contains(&f)
+                    && d > smos_max(10.0 * nearest, 0.01 * tol)
+                {
+                    reading.met_near = true;
+                    only_near.insert((e, f));
+                }
+            }
+            on.retain(|&f| !only_near.contains(&(e, f)));
             if on.iter().any(|f| own.contains(f)) {
                 on.retain(|f| own.contains(f));
             }
             on_faces.push(on);
         }
+        // such lines that an extension of the wall runs along whole: the extension ends the wall
+        // there. Imprinted on the wall, one this near its rim would cut the rim in pieces.
+        let mut extended_to: BTreeSet<(EdgeId, FaceId)> = BTreeSet::new();
         let mut extensions: Vec<Extension> = Vec::new();
         let mut along: Vec<Curve> = Vec::new();
         let mut void_loops: Vec<Curve> = Vec::new();
@@ -3838,6 +4138,11 @@ impl FilletSession<'_> {
                         );
                     }
                     ExtendOutcome::Extended(made) => {
+                        for &(e, _) in &only_near {
+                            if runs_along(k, &made, &edge_curve(k, &sheet, e)?, tol)? {
+                                extended_to.insert((e, f));
+                            }
+                        }
                         for ext in &made {
                             for &e in &ext.along {
                                 along.push(edge_curve(k, self.objects.target, e)?);
@@ -3897,7 +4202,19 @@ impl FilletSession<'_> {
         for &f in &target_faces {
             let mut on = Vec::new();
             for &e in &lamina_edges {
-                if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)? {
+                if !only_near.contains(&(e, f))
+                    && !extended_to.contains(&(e, f))
+                    && edge_lies_along_face(
+                        k,
+                        &sheet,
+                        e,
+                        self.objects.target,
+                        f,
+                        &target_faces,
+                        tol,
+                        on_tol,
+                    )?
+                {
                     on.push(edge_curve(k, &sheet, e)?);
                 }
             }
@@ -4505,6 +4822,77 @@ fn curved_obstacle_walls_for_sheet_face(
     Ok(walls)
 }
 
+/// #32233: the closed-form creases of sheet face `s` with target face `f`, and the bore `f`
+/// is, where `s` is a round's cylinder and `f` a hole square to it that reaches only just past
+/// its rail ([`shallow_bore_creases`]); `None` for any other pair.
+#[allow(clippy::too_many_arguments)]
+fn creases_with_shallow_bore(
+    k: &Kernel,
+    sheet: &Brep,
+    s: FaceId,
+    sheet_edges: &[EdgeId],
+    target: &Brep,
+    f: FaceId,
+    tol: f64,
+    fit: f64,
+) -> Result<Option<(Vec<Curve>, ContinuedWall)>> {
+    let Some(wall) = ContinuedWall::of(k, target, f)? else {
+        return Ok(None);
+    };
+    let ContinuedWall::Cone {
+        tan_angle: 0.0,
+        material_inside: false,
+        ..
+    } = wall
+    else {
+        return Ok(None);
+    };
+    let (Some(round), Some(bore)) = (face::p2::surface(sheet, s)?, face::p2::surface(target, f)?)
+    else {
+        return Ok(None);
+    };
+    // the round's own cylinder, proved on its net to rounding
+    let round = match analytic_of(k, round, 0.0)? {
+        Some(found) if found.exact => found.implicit,
+        _ => return Ok(None),
+    };
+    let mut edge_points = Vec::new();
+    for &e in sheet_edges {
+        edge_points.push(edge_midpoint(k, sheet, e)?);
+    }
+    let seam = bore.evaluate_point(k, face::p2::uv_domain(target, f)?.evaluate(0.0, 0.5))?;
+    let creases = shallow_bore_creases(&round, &edge_points, &wall, seam, tol, fit)?;
+    Ok(creases.map(|curves| (curves, wall)))
+}
+
+/// #32233: whether sheet piece `p` lies inside one of the holes `bores`: each of its edges
+/// inside the hole's cylinder or on it, within `tol`, and one of them inside by more.
+fn piece_in_a_bore(
+    k: &Kernel,
+    sheet: &Brep,
+    p: FaceId,
+    bores: &[ContinuedWall],
+    tol: f64,
+) -> Result<bool> {
+    if bores.is_empty() {
+        return Ok(false);
+    }
+    let mut points = Vec::new();
+    for e in face::p4::edges(sheet, p, None, false, None)? {
+        points.push(edge_midpoint(k, sheet, e)?);
+    }
+    Ok(bores.iter().any(|bore| {
+        let inside = |q: &Point3| bore.signed_outward_distance(*q);
+        points.iter().all(|q| inside(q) >= -tol) && points.iter().any(|q| inside(q) > tol)
+    }))
+}
+
+/// The middle of edge `e`'s curve over its interval.
+fn edge_midpoint(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Point3> {
+    let curve = edge_curve(k, b, e)?;
+    curve.evaluate_point(k, curve.natural_interval().evaluate(0.5))
+}
+
 /// Side of `point` relative to `wall`'s outward faceuse (`Front` = air/outward, `Back` =
 /// solid/inward), delegating the surface drop and normal query to
 /// [`crate::query::continuity::point_side`] and accounting for faces whose outer faceuse is
@@ -4589,6 +4977,24 @@ fn failing_blended_edge(
     Ok(best.map(|(_, edge_id, mid)| (edge_id, mid)))
 }
 
+/// The geometry of the intermediate body `sheet` that a standalone edit bound under the
+/// body's naming scheme, owned under the live session's issued identities again.
+///
+/// # Errors
+///
+/// A body without an issued identity; those of the rebinding.
+pub(super) fn own_sheet_geometry(sheet: &mut Brep) -> Result<()> {
+    let serial = sheet
+        .notify_serial()
+        .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
+    let naming = sheet.naming();
+    p3::rebind_geometry_owners(
+        sheet,
+        |e| crate::topology::scheme_owner_identity(naming, e),
+        |e| p3::topology_ref(serial, e),
+    )
+}
+
 /// [`FilletSession`]'s target edit through its notifications, on its objects alone (for
 /// the session's other steps, which hold other fields of the session meanwhile).
 pub(super) fn with_target_env_of<R>(
@@ -4596,7 +5002,18 @@ pub(super) fn with_target_env_of<R>(
     k: &mut Kernel,
     edit: impl FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>, BrepIdentity<'_>) -> Result<R>,
 ) -> Result<R> {
-    let serial = objects.target_serial;
+    with_body_env_of(objects, k, RoundBody::Target, edit)
+}
+
+/// [`with_target_env_of`] on the target or on the intermediate body: the session's records and
+/// attributes hold both, each under its own issued identities.
+pub(super) fn with_body_env_of<R>(
+    objects: &mut SessionObjects<'_>,
+    k: &mut Kernel,
+    on: RoundBody,
+    edit: impl FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>, BrepIdentity<'_>) -> Result<R>,
+) -> Result<R> {
+    let serial = objects.round_body_serial(on)?;
     let key_of = |entity| p3::topology_ref(serial, entity);
     let keys = |object| match object {
         CacheObject::Brep => key_of(EntityRef::Brep(BrepId::from_index(0))),
@@ -4607,31 +5024,26 @@ pub(super) fn with_target_env_of<R>(
     let identity = BrepIdentity {
         brep_id: BrepId::from_index(
             u32::try_from(serial)
-                .map_err(|_| invalid("target body identity exceeds query domain"))?,
+                .map_err(|_| invalid("edited body identity exceeds query domain"))?,
         ),
         keys: &keys,
         owner_of: &owner_of,
     };
-    let SessionObjects {
-        target,
-        notification_records,
-        attributes,
-        ..
-    } = objects;
-    if k.context.issued_brep_serial(target.notify_identity_slot()) != Some(serial) {
+    let (body, records, attributes) = objects.round_body_parts(on)?;
+    if k.context.issued_brep_serial(body.notify_identity_slot()) != Some(serial) {
         return Err(invalid(
-            "target body belongs to another notification context",
+            "edited body belongs to another notification context",
         ));
     }
     crate::geom::context::Context::with_notification_context(k, |k, context| {
-        p3::seed_records(notification_records, target, &key_of);
+        p3::seed_records(records, body, &key_of);
         let mut env = NotifyEnv {
-            records: notification_records,
+            records,
             attributes,
             context: Some(context),
             key_of: &key_of,
         };
-        edit(k, target, &mut env, identity)
+        edit(k, body, &mut env, identity)
     })?
 }
 
@@ -4699,6 +5111,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// y = 60 t²(t - 1/2)²(t - 1)² vanishes with its derivative at all three
+    /// line samples. The seam bows more than 0.13 away at the quarter point.
+    #[test]
+    fn a_seam_tangent_to_its_chord_at_all_three_samples_is_still_curved() {
+        let k = Kernel::default();
+        let seam = |h: f64| {
+            let points = [0., 0., h, -1.5 * h, h, 0., 0.]
+                .into_iter()
+                .enumerate()
+                .map(|(i, y)| CPoint::new(i as f64, y, 0., NOW))
+                .collect();
+            let knots = [vec![0.; 7], vec![1.; 7]].concat();
+            Curve::from(BSplineCurve::from_nurb(
+                NlCurve::new(points, 6, knots).unwrap(),
+                3,
+                false,
+            ))
+        };
+        let bowed = seam(1.);
+        let interval = bowed.natural_interval();
+        assert!(bowed.evaluate_point(&k, 0.25).unwrap().y > 0.13);
+        assert!(straight_seam(&k, &bowed, &interval, TOL).unwrap().is_none());
+        assert!(straight_seam(&k, &seam(0.), &interval, TOL)
+            .unwrap()
+            .is_some());
     }
 
     /// A cubic S through (0, 0, 0) and (3, 0, 0) that crosses its chord at its middle:

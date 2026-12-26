@@ -231,7 +231,7 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     };
     let rest: Vec<String> = curves.iter().filter(|c| !lines.contains(c)).cloned().collect();
     // Part of the drawing's own undo step.
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     if !lines.is_empty() {
         let line_type = if m == 3 { "sketch.infinite" } else { "sketch.centerline" };
         let _ = app.session.execute(line_type, &json!({ "curves": lines, "value": true }));
@@ -239,7 +239,7 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     if !rest.is_empty() {
         let _ = app.session.execute("sketch.construction", &json!({ "curves": rest, "value": true }));
     }
-    app.session.undo.truncate(depth);
+    start.join(&mut app.session.undo);
 }
 
 /// A sketch just made starts with the Sketch Grid choice made last (#28838), in the undo step
@@ -249,9 +249,9 @@ pub fn apply_grid_choice(app: &mut SolveApp, id: &str) {
         return;
     }
     let Some(sketch) = app.session.active_sketch else { return };
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let _ = app.session.execute("sketch.options", &json!({ "sketch": sketch, "grid": false }));
-    app.session.undo.truncate(depth);
+    start.join(&mut app.session.undo);
 }
 
 /// Selected curves of the active sketch.
@@ -375,13 +375,23 @@ fn frame_mode_row(ui: &mut egui::Ui, framing: bool) -> bool {
     section.unwrap_or(false)
 }
 
-/// The body while Canvas or Decal runs with no sketch open: only the frame mode, which then
-/// frames the placed image in a new sketch.
+/// "Use fixed plane" while the Canvas or Decal tool stands refused on a face that can't keep an
+/// attachment; whether it was clicked.
+fn fixed_plane_rows(ui: &mut egui::Ui) -> bool {
+    crate::dialogs::tool_body::desktop_fields(ui, |host| crate::dialogs::fixed_plane_offer(host, tr!("ui.image_use_fixed_plane_explained")))
+}
+
+/// The body while Canvas or Decal runs with no sketch open: the frame mode, which then frames the
+/// placed image in a new sketch, under the way out of a refused face.
 fn image_tool_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let framing = app.preferences.frame_images_in_sketch;
-    let clicked = crate::ui_kit::scope(ui, |ui| frame_mode_row(ui, framing));
+    let offered = crate::sketch_tools::fixed_plane_offered(app);
+    let (use_fixed, clicked) = crate::ui_kit::scope(ui, |ui| (offered && fixed_plane_rows(ui), frame_mode_row(ui, framing)));
     if clicked {
         app.preferences.frame_images_in_sketch = !framing;
+    }
+    if use_fixed {
+        crate::sketch_tools::place_on_fixed_plane(app);
     }
 }
 
@@ -696,8 +706,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
+    // Project to Surface's Past Edge (#34823): continue a curve that runs past the face's edge
+    // on the face's surface. A mode of the tool, kept for the next time it runs.
+    let surface_past_edge = crate::sketch_tools::surface_past_edge();
+    let mut surface_past_edge_clicked = false;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
+    let fixed_offered = image_tool && crate::sketch_tools::fixed_plane_offered(app);
+    let mut use_fixed = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
     // Preferences; kept for the next time the tool runs.
     let arc_snap = app.preferences.sketch_arc_tangent_snap;
@@ -826,6 +842,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.add_space(t.space_6);
         }
         if image_tool {
+            use_fixed = fixed_offered && fixed_plane_rows(ui);
             frame_image = frame_mode_row(ui, framing);
             ui.add_space(t.space_6);
         }
@@ -855,6 +872,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
+                surface_past_edge_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "project_surface_past_edge",
+                    tr!(app, "ui.project_surface_past_edge"),
+                    surface_past_edge,
+                    tr!(app, "ui.project_surface_past_edge_tip"),
+                );
             });
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
@@ -1096,6 +1120,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if frame_image {
         app.preferences.frame_images_in_sketch = !framing;
     }
+    if use_fixed {
+        crate::sketch_tools::place_on_fixed_plane(app);
+    }
     if arc_snap_clicked {
         app.preferences.sketch_arc_tangent_snap = !arc_snap;
     }
@@ -1126,6 +1153,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(along_curves) = chosen_surface_along {
         crate::sketch_tools::set_surface_along_curves(along_curves);
+    }
+    if surface_past_edge_clicked {
+        crate::sketch_tools::set_surface_past_edge(!surface_past_edge);
     }
     if let Some(id) = start {
         app.start(id);
@@ -1536,6 +1566,27 @@ mod tests {
             assert!(sketch.curves.iter().all(|c| c.construction), "{command}");
             h.app.run("edit.undo", json!({})).unwrap();
             assert!(h.app.session.world_state().unwrap().sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty());
+            set_mode(&mut h.app, 0);
+        }
+    }
+
+    /// #37132: with the undo history full, a line drawn as construction, or as a centerline, is
+    /// still one undo step.
+    #[test]
+    fn a_line_type_joins_the_drawn_lines_undo_step_with_a_full_history() {
+        for m in [1, 2] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.fill_undo_history();
+            set_mode(&mut h.app, m);
+            let last = h.app.session.undo.last().unwrap().doc.clone();
+            h.app.run("sketch.line", json!({"points":[[0,0],[20,10]],"infer":false})).unwrap();
+            let curves = |h: &crate::scenario::Harness| h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().curves.clone();
+            assert!(curves(&h).iter().any(|c| if m == 1 { c.construction } else { c.centerline }), "mode {m}: the line has its type");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(curves(&h).is_empty(), "mode {m}: one undo takes the line away");
+            let under = &h.app.session.undo.last().unwrap().doc;
+            assert!(std::sync::Arc::ptr_eq(under, &last), "mode {m}: the step under the line is the one made before it");
             set_mode(&mut h.app, 0);
         }
     }

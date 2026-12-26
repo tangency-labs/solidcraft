@@ -73,13 +73,21 @@ fn horizontal_history_scrollbar_is_grabbable_in_the_lane_below_chips() {
     let [_, toggle_y] = h.at(&json!({"handle":"timeline:components"})).unwrap();
     assert!((toggle_y - f64::from(strip.center().y)).abs() < 0.5, "toggle y {toggle_y} != strip center {}", strip.center().y);
     let [before_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
-    // Two points of inset plus three inside the four-point target, beyond the old two-point target.
-    let bar_y = strip.bottom() - 5.0;
+    // The host's two-point inset, then the chips' 6..34: one point under them is well above the
+    // two-point idle bar.
+    let t = solidcraft_theme::Tokens::get();
+    let bar_y = strip.top() + t.space_2 + 6.0 + 28.0 + 1.0;
     h.step(&json!({"drag":[[before_x, bar_y], [before_x + 120.0, bar_y]]})).unwrap();
     h.frames(2);
     let [after_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
     assert!(after_x < before_x - 20.0, "dragging the scrollbar lane scrolled the strip ({before_x} -> {after_x})");
     assert!(h.app.session.selection.is_empty(), "dragging the scrollbar must not select a feature");
+    // The bar also reaches past the host's content clip, to one point short of the card's edge.
+    let low_y = strip.bottom() - t.space_2 * 0.75;
+    h.step(&json!({"drag":[[before_x + 120.0, low_y], [before_x, low_y]]})).unwrap();
+    h.frames(2);
+    let [back_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
+    assert!(back_x > after_x + 20.0, "dragging at the bar's lower edge scrolled the strip back ({after_x} -> {back_x})");
 }
 
 #[test]
@@ -158,7 +166,8 @@ fn angle_dimension_both_interactive_workflows() {
         h.run(&json!([
             {"click":{"sketch":[20,8]}},
             {"text":"45"}, {"key":"Enter"},
-            {"expect":{"errors":0,"param":{"d1":std::f64::consts::FRAC_PI_4}}}
+            // Inspect reports an angle parameter in degrees: the 45 typed is π/4 rad.
+            {"expect":{"errors":0,"param":{"d1":45.0}}}
         ]))
         .unwrap();
         let sk = &h.app.session.model.state().sketches[0].sketch;
@@ -396,4 +405,96 @@ fn approved_plugin_sketch_finish_restores_saved_camera_only_after_success() {
             assert_eq!(h.app.cam, before_sketch, "restore the view saved on interactive entry");
         }
     }
+}
+
+/// Every way to pick and move the T-spline Surface editor's cage, checked on the points of the
+/// design: click, Shift, Ctrl, a line, a square, a box, an empty click, and one undo step a drag.
+#[test]
+fn the_tspline_cage_is_picked_and_moved_by_points_lines_squares_and_boxes() {
+    use serde_json::{Value, json};
+    use solidcraft_ui_egui::scenario::handles;
+
+    const UP: f64 = 20.0;
+    fn net(h: &mut Harness) -> Value {
+        h.app.run("surface.tspline.net", json!({"feature": "Sheet"})).unwrap()
+    }
+    /// The shown points off the flat sheet. The hidden frame points go along with the rim's.
+    fn lifted(h: &mut Harness) -> Vec<usize> {
+        let net = net(h);
+        let z = |p: &Value| p[2].as_f64().unwrap();
+        let frame = |k: usize| net["frame"].as_array().unwrap().contains(&json!(k));
+        net["points"].as_array().unwrap().iter().enumerate().filter(|(k, p)| z(p) > 1.0 && !frame(*k)).map(|(k, _)| k).collect()
+    }
+    /// Lift the picks with the triad's Z arrow, say which points went up, and undo it in one step.
+    fn lift(h: &mut Harness) -> Vec<usize> {
+        h.step(&json!({"frames": 5})).unwrap();
+        let before = h.app.session.undo.len();
+        h.step(&json!({"drag": [{"gizmo": "z"}, {"gizmo": "z", "by": [0, 0, UP]}], "steps": 10})).unwrap();
+        h.step(&json!({"frames": 5})).unwrap();
+        assert_eq!(h.app.session.undo.len(), before + 1, "a drag is one undo step");
+        let up = lifted(h);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.step(&json!({"frames": 5})).unwrap();
+        assert!(lifted(h).is_empty());
+        up
+    }
+    fn click(h: &mut Harness, handle: &str, with: Value) {
+        let mut step = json!({"click": {"handle": handle}});
+        step.as_object_mut().unwrap().extend(with.as_object().unwrap().clone());
+        h.step(&step).unwrap();
+        h.step(&json!({"frames": 5})).unwrap();
+    }
+
+    let mut h = Harness::new();
+    h.step(&json!({"call": "ui.resize", "params": {"width": 1280, "height": 900}})).unwrap();
+    h.app.run("surface.tspline", json!({"size": [120, 120], "spans": [4, 4], "centred": false, "name": "Sheet"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.camera", "params": {"fit": true}})).unwrap();
+    h.step(&json!({"frames": 10})).unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Sheet"}})).unwrap();
+    h.step(&json!({"frames": 5})).unwrap();
+
+    let cage = net(&mut h);
+    let ends = |v: &Value| {
+        let mut ids: Vec<usize> = v.as_array().unwrap().iter().map(|k| k.as_u64().unwrap() as usize).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let shown: Vec<(usize, egui::Pos2)> =
+        handles("tspline:point:").into_iter().filter_map(|(name, at)| Some((name.strip_prefix("tspline:point:")?.parse().ok()?, at))).collect();
+    assert!(shown.len() > 9, "{shown:?}");
+
+    // Two points far apart, so the triad on one, or between both, covers neither.
+    let (left, _) = *shown.iter().min_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap();
+    let (right, _) = *shown.iter().max_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap();
+    let both = |a: usize, b: usize| [a.min(b), a.max(b)];
+    let around = egui::Rect::from_points(&shown.iter().map(|(_, at)| *at).collect::<Vec<_>>()).expand(14.0);
+    // An empty click clears the picks, and the triad with them.
+    let clear = |h: &mut Harness| {
+        h.step(&json!({"click": [around.left(), around.top()]})).unwrap();
+        h.step(&json!({"frames": 5})).unwrap();
+        h.step(&json!({"expect": {"dialog": "TsplineEdit", "hidden_handles": ["move_z"], "errors": 0}})).unwrap();
+    };
+
+    click(&mut h, &format!("tspline:point:{left}"), json!({}));
+    assert_eq!(lift(&mut h), [left]);
+    click(&mut h, &format!("tspline:point:{right}"), json!({"shift": true}));
+    assert_eq!(lift(&mut h), both(left, right));
+    click(&mut h, &format!("tspline:point:{left}"), json!({"ctrl": true}));
+    assert_eq!(lift(&mut h), [right]);
+    click(&mut h, &format!("tspline:point:{left}"), json!({}));
+    assert_eq!(lift(&mut h), [left], "a plain click replaces the picks");
+    clear(&mut h);
+    click(&mut h, "tspline:line:0", json!({}));
+    assert_eq!(lift(&mut h), ends(&cage["lines"][0]));
+    clear(&mut h);
+    click(&mut h, "tspline:square:0", json!({}));
+    assert_eq!(lift(&mut h), ends(&cage["squares"][0]["outline"]));
+    clear(&mut h);
+
+    // A box round the whole cage takes every shown point.
+    h.step(&json!({"drag": [[around.left(), around.top()], [around.right(), around.bottom()]], "steps": 10})).unwrap();
+    let mut all: Vec<usize> = shown.iter().map(|(k, _)| *k).collect();
+    all.sort_unstable();
+    assert_eq!(lift(&mut h), all);
 }
