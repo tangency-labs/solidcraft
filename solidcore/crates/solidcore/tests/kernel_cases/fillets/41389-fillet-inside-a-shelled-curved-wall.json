@@ -218,7 +218,10 @@
   "tolerance": {
    "rel": 5e-07
   },
-  "volume_mm3": 102188.00255201182,
+  "volume_mm3": [
+   102187.9515,
+   102188.0536
+  ],
   "what": "a boundary surface between half circles of radius 60 and 40, 30 high, shelled at 2.2 and cut from its solid: a 3 fillet on the edge between the flat top and the curved wall of what is left, which crosses the old border of the extended wall at the ends of the edge"
  },
  "expressible": true,
