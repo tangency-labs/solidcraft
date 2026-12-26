@@ -33,12 +33,8 @@
 //! and 1.04e-26, again. Since a span whose least values are over the target is left at its
 //! first piece for its halves (`SpanReuse::over_is_halved`, #13692), the halves take their
 //! own levels, not its finest interval pieces: the root round's bound is another level's,
-//! 1.49e-5, still under its target and above the net's distance at every point checked. Since
-//! #35734 a face's partials are formed from differences of its control points, which round in
-//! another order: that bound moved by 2.7e-12 of itself, and at (0.37, 0.5) the net's
-//! y is the fork's `4.639_192_921_248_099_57` plus, and the definition's the fork's
-//! `4.639_193_025_796_938_49` less, one unit in the last place. The spans and the other points
-//! are the fork's, bit for bit.
+//! 1.49e-5, still under its target and above the net's distance at every point checked. The
+//! spans and points are the fork's, bit for bit.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -258,15 +254,14 @@ fn the_root_round_is_the_fork_s_order_1_definition() {
     // the fork's 9.034_561_390_963_572e-5; tighter here (module docs, #13984, #14405; the
     // offset point enclosed as one expansion, #16652: 7.424_961_576_754_573e-5, and as the
     // sum again away from a focal distance since #19306: 7.884_813_700_446_398e-5; the
-    // halves' own levels, #13692; 1.490_752_459_228_076e-5 until the faces' partials were
-    // formed from control point differences, #35734)
-    assert_eq!(bound, 1.490_752_459_232_029_7e-5);
+    // halves' own levels, #13692)
+    assert_eq!(bound, 1.490_752_459_228_076e-5);
     let net = net_of(&s);
     assert_pt(
         net.evaluate_point(Point2::new(0.37, 0.5)).unwrap(),
         [
             7.224_514_355_152_565_24,
-            4.639_192_921_248_100_5,
+            4.639_192_921_248_099_57,
             5.857_864_376_269_049_66e-1,
         ],
         "net (0.37, 0.5)",
@@ -275,7 +270,7 @@ fn the_root_round_is_the_fork_s_order_1_definition() {
         s.evaluate_point(&k, Point2::new(0.37, 0.5)).unwrap(),
         [
             7.224_514_988_698_906_85,
-            4.639_193_025_796_938,
+            4.639_193_025_796_938_49,
             5.857_864_376_269_049_66e-1,
         ],
         "definition (0.37, 0.5)",
