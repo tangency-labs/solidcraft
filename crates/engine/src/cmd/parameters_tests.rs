@@ -2474,6 +2474,51 @@ fn a_new_features_inputs_do_not_take_a_driven_dimensions_name() {
     assert_eq!(reopened, saved, "the design opens as it was saved");
 }
 
+/// A new dimension, drawn or pasted, is numbered past the highest number in the design: it does not
+/// take the number of a deleted one. A number that is only still used counts too, so what uses it
+/// goes on failing and says so, and does not take another dimension's value.
+#[test]
+fn new_dimensions_are_numbered_past_the_highest_one() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    for (id, y) in [("a", 0), ("b", 10), ("c", 20), ("e", 30)] {
+        run(&mut s, "sketch.line", json!({"points": [[0, y], [30, y]], "ids": [id], "infer": false}));
+    }
+    let dimension = |s: &mut Session, line: &str| {
+        let made = run(s, "sketch.dimension", json!({"entities": [line], "value": 30}));
+        (made["param"].as_str().unwrap().to_string(), made["created"]["dimensions"][0].clone())
+    };
+    let (first, second, third) = (dimension(&mut s, "a"), dimension(&mut s, "b"), dimension(&mut s, "c"));
+    assert_eq!([first.0, second.0, third.0], ["d1", "d2", "d3"]);
+    // The gap in the middle stays, for a new dimension and for a pasted one.
+    run(&mut s, "sketch.delete", json!({"entities": [second.1]}));
+    assert_eq!(dimension(&mut s, "b").0, "d4");
+    run(&mut s, "sketch.copy", json!({"entities": ["a"]}));
+    run(&mut s, "sketch.paste", json!({"at": [60, 0]}));
+    assert!(s.doc.param("d5").is_some() && s.doc.param("d2").is_none(), "{:?}", s.doc.params);
+    // The highest, deleted and used by nothing, comes back: no design says it was there.
+    let highest = dimension(&mut s, "e");
+    assert_eq!(highest.0, "d6");
+    run(&mut s, "sketch.delete", json!({"entities": [highest.1]}));
+    let driven = run(&mut s, "sketch.dimension", json!({"entities": ["e"], "driven": true, "name": "d6"}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Deleted while a post's height reads it, it is not given away.
+    let post = json!({"length": 2, "width": 2, "height": "d6 / 3", "body_name": "Post"});
+    let post = run(&mut s, "solid.box", post)["feature"].as_u64().unwrap();
+    assert!(rel(volume(&mut s), 2.0 * 2.0 * 10.0) < 1e-6);
+    for (at, name) in ["long", "wide", "high"].into_iter().enumerate() {
+        let old = s.doc.feature(post).unwrap().param_names[at].clone();
+        run(&mut s, "parameters.rename", json!({"name": old, "new_name": name}));
+    }
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.delete", json!({"entities": driven["created"]["dimensions"]}));
+    assert_eq!(dimension(&mut s, "e").0, "d7");
+    run(&mut s, "sketch.finish", json!({}));
+    let failed = s.model.results.iter().find(|r| r.id == post).and_then(|r| r.error.clone());
+    assert!(failed.as_ref().is_some_and(|e| e.contains("d6")), "{failed:?}");
+}
+
 /// #14426: self-references, forward-references and attempts to overwrite or delete a read-only
 /// driven dimension parameter are cleanly rejected, and `sketch.toggle_driven` can name a driven
 /// dimension.
