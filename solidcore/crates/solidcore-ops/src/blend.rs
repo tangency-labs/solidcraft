@@ -93,7 +93,7 @@ use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
     band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
-    with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
+    watching_seams_to_clear, with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -13121,7 +13121,9 @@ fn chamfer_sides_impl_in(
 ///
 /// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
-/// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too,
+/// end must not cost the chamfer its setback (solidcraft#38020). Where no such seam was met
+/// ([`watching_seams_to_clear`]) that run is left out, as it would only be refused again after
+/// the same proofs (solidcraft#41144). Where that is refused too,
 /// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
 /// gives nothing or fails, the rest goes as if neither had run. [`with_rim_chamfers`] leaves out
@@ -13148,7 +13150,8 @@ fn held_or_one_offset<T>(
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
-    let refused = match attempt() {
+    let (first, seam_to_clear) = watching_seams_to_clear(&attempt);
+    let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
@@ -13156,12 +13159,14 @@ fn held_or_one_offset<T>(
         Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
-    match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
-        Ok(built) => return Ok(built),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e);
+    if seam_to_clear {
+        match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
+            Ok(built) => return Ok(built),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Err(_) => {}
         }
-        Err(_) => {}
     }
     let note = crate::session::note();
     let code = crate::session::code_now();
