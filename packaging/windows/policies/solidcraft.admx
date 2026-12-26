@@ -574,6 +574,11 @@
               <string>nord</string>
             </value>
           </item>
+          <item displayName="$(string.Theme_nord-light)">
+            <value>
+              <string>nord-light</string>
+            </value>
+          </item>
           <item displayName="$(string.Theme_nosferatu)">
             <value>
               <string>nosferatu</string>

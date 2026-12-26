@@ -1060,3 +1060,21 @@ fn shipped_themes_keep_menu_separators_visible_on_dialog_body() {
         }
     }
 }
+
+#[test]
+fn nord_light_uses_snow_storm_surfaces_and_polar_night_text_beside_nord() {
+    crate::test_support::host_data();
+    let nord = find("nord", &[]).expect("Nord built-in theme stays present");
+    let nord_light = find("nord-light", &[]).expect("Nord Light built-in theme is shipped");
+    assert_eq!(nord.base, Base::Dark);
+    assert_eq!(nord_light.base, Base::Light);
+    assert_eq!(nord_light.name, "Nord Light");
+    let order: Vec<&str> = builtin().iter().map(|t| t.id.as_str()).collect();
+    let idx_nord = order.iter().position(|&id| id == "nord").unwrap();
+    let idx_light = order.iter().position(|&id| id == "nord-light").unwrap();
+    assert_eq!(idx_light, idx_nord + 1, "Nord Light sits right beside Nord in the picker: {order:?}");
+    let t = resolve(nord_light);
+    assert_eq!(t.panel, Color32::from_rgb(0xe5, 0xe9, 0xf0), "Snow Storm nord5 panel");
+    assert_eq!(t.viewport_top, Color32::from_rgb(0xec, 0xef, 0xf4), "Snow Storm nord6 viewport");
+    assert_eq!(t.text, Color32::from_rgb(0x2e, 0x34, 0x40), "Polar Night nord0 text");
+}
