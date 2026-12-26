@@ -5617,6 +5617,150 @@ fn a_bead_whose_edges_weave_about_a_cylinder_joins_to_it() {
     );
 }
 
+/// A bar 90 wide and 35 long under a top edge that is one spline: `points` (the share of the width
+/// from its right side, and the height) on `knots`. Its walls are extruded, or a net lofted
+/// between the two ends.
+fn bar_under(degree: usize, points: &[[f64; 2]], knots: &[f64], lofted: bool) -> Body {
+    let end = |z: f64| {
+        let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+            start: [a[0], a[1], z],
+            end: [b[0], b[1], z],
+        };
+        let at = |p: [f64; 2]| [90.0 * (1.0 - p[0]), p[1]];
+        let (right, left) = (at(points[0]), at(points[points.len() - 1]));
+        vec![
+            line([0.0, 0.0], [90.0, 0.0]),
+            line([90.0, 0.0], right),
+            Curve::Nurbs {
+                degree,
+                points: points
+                    .iter()
+                    .map(|&p| [at(p)[0], at(p)[1], z, 1.0])
+                    .collect(),
+                knots: knots.to_vec(),
+            },
+            line(left, [0.0, 0.0]),
+        ]
+    };
+    if lofted {
+        solidcore_ops::sweep::loft(&[end(0.0), end(35.0)], 1, true).unwrap()
+    } else {
+        let up = [0.0, 0.0, 1.0];
+        extrude(&end(0.0), up, 35.0, 0.0, DraftCorner::Tangent, true).unwrap()
+    }
+}
+
+/// A bar with a parabolic arch `bow` high on top, 25 high at its sides: one spline of `degree` with
+/// the inner knots `inner`, exact for any of them (its poles are the parabola's blossom).
+fn arched_bar(bow: f64, degree: usize, inner: &[f64], lofted: bool) -> Body {
+    let mut knots = vec![0.0; degree + 1];
+    knots.extend_from_slice(inner);
+    knots.extend(vec![1.0; degree + 1]);
+    let n = degree as f64;
+    let points: Vec<[f64; 2]> = knots[1..knots.len() - 1]
+        .windows(degree)
+        .map(|t| {
+            let sum: f64 = t.iter().sum();
+            let squares: f64 = t.iter().map(|x| x * x).sum();
+            let pairs = (sum * sum - squares) / (n * (n - 1.0));
+            [sum / n, 25.0 + 4.0 * bow * (sum / n - pairs)]
+        })
+        .collect();
+    bar_under(degree, &points, &knots, lofted)
+}
+
+/// `bar` and a block over it, whose flat bottom is `depth` below y = 25 + `top` and whose ends are
+/// `past` the bar's, share `shared`: intersected both ways round, and as what a cut takes.
+fn assert_shares_the_dip(case: &str, bar: &Body, [top, depth, past]: [f64; 3], shared: f64) {
+    let bar = || bar.copy().unwrap();
+    let whole = bar().volume(1e-10).unwrap();
+    let block = || {
+        let low = [-3.0, 25.0 + top - depth, -past];
+        make_box(low, [96.0, 11.0, 35.0 + 2.0 * past]).unwrap()
+    };
+    let case = format!("{case} depth {depth:e} past {past}");
+    for (what, a, b, op) in [
+        ("bar * block", bar(), block(), BooleanOp::Intersect),
+        ("block * bar", block(), bar(), BooleanOp::Intersect),
+        ("bar - block", bar(), block(), BooleanOp::Subtract),
+    ] {
+        let r = boolean(a, b, op).unwrap();
+        assert!(r.is_some(), "{case}, {what}: nothing");
+        let r = r.unwrap();
+        let v = r.volume(1e-10).unwrap();
+        let got = if op == BooleanOp::Subtract {
+            whole - v
+        } else {
+            v
+        };
+        assert!(
+            (got - shared).abs() < 1e-3 * shared,
+            "{case}, {what}: {got}, not {shared}"
+        );
+        let report = r.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}, {what}: {}", report.text);
+    }
+}
+
+/// A block whose flat bottom dips up to 4e-3 into the arched top of a bar. The plane cuts each end
+/// face of the bar beside the arch, in a line that leaves the arch and comes back to it at under
+/// half a degree. That line was taken for the arch itself, as if the arch were an edge fitted
+/// badly to the plane: the block and the bar shared nothing, and the bar less the block was the
+/// whole bar. What they share is a parabola's segment, 4/3 of its height times its half width.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+#[test]
+fn a_block_that_dips_a_little_into_an_arched_top_shares_the_dip() {
+    all_fixes();
+    let bow: f64 = 0.7;
+    let shapes: [(usize, &[f64]); 3] = [(2, &[]), (3, &[0.2, 0.45, 0.8]), (9, &[])];
+    for (degree, inner) in shapes {
+        for lofted in [false, true] {
+            let bar = arched_bar(bow, degree, inner, lofted);
+            // the block flush with the bar's ends, and past them
+            for past in [0.0, 2.5] {
+                for depth in [1e-4, 1e-3, 4e-3] {
+                    let shared = 4.0 / 3.0 * depth * 45.0 * (depth / bow).sqrt() * 35.0;
+                    let case = format!("degree {degree} lofted {lofted}");
+                    assert_shares_the_dip(&case, &bar, [bow, depth, past], shared);
+                }
+            }
+        }
+    }
+}
+
+/// The same with a top of two humps, so that the plane cuts two such lines beside one edge: no
+/// weaving either. The top is y = 25 - h (16 s^2 - 1)^2 over s from -1/2 to 1/2 of the width.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+#[test]
+fn a_block_that_dips_a_little_into_two_humps_shares_both_dips() {
+    all_fixes();
+    let h: f64 = 0.02;
+    // (16 s^2 - 1)^2 in Bernstein form over the whole width
+    let points: Vec<[f64; 2]> = [9.0, -15.0, 59.0 / 3.0, -15.0, 9.0]
+        .iter()
+        .zip([0.0, 0.25, 0.5, 0.75, 1.0])
+        .map(|(c, x)| [x, 25.0 - h * c])
+        .collect();
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    for lofted in [false, true] {
+        let bar = bar_under(4, &points, &knots, lofted);
+        for past in [0.0, 2.5] {
+            for depth in [1e-4, 1e-3] {
+                // over a hump the top is above the plane where |16 s^2 - 1| < sqrt(depth / h)
+                let r = (depth / h).sqrt();
+                let up_to = |s: f64| {
+                    let cube = s * s * s;
+                    depth * s - h * (51.2 * cube * s * s - 32.0 / 3.0 * cube + s)
+                };
+                let hump = up_to((1.0 + r).sqrt() / 4.0) - up_to((1.0 - r).sqrt() / 4.0);
+                let shared = 2.0 * hump * 90.0 * 35.0;
+                let case = format!("lofted {lofted}");
+                assert_shares_the_dip(&case, &bar, [0.0, depth, past], shared);
+            }
+        }
+    }
+}
+
 /// #16237's cut as SolidCraft passed it: the block less a stadium sketched with its bottom
 /// 3.756e-11 below z = 12, less the rectangle cut from z = 12 up, flush with the block's top and
 /// back. It failed in the merge; it is the closed form of the block, the stadium and the cut.

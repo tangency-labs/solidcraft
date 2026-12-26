@@ -1,0 +1,1 @@
+boolean: a tool that dips up to 0.005 mm into an arched spline top cuts it (tangency-labs/solidcore#3802)
