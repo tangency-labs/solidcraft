@@ -106,6 +106,53 @@ pub struct Brush3dParams {
     pub color: Option<[u8; 3]>,
 }
 
+/// A clean shape the 3D Brush draws in place of a freehand stroke.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushShape {
+    /// One straight stroke from `from` to `to`.
+    #[default]
+    Line,
+    /// A straight stroke from `from` to its tip at `to`, and two short strokes that make its head.
+    Arrow,
+    /// Four straight strokes round the rectangle with opposite corners `from` and `to`.
+    Rectangle,
+    /// One closed smooth stroke round the ellipse that fills the rectangle from `from` to `to`.
+    Ellipse,
+}
+
+/// Add a 3D Brush shape (a line, an arrow, a rectangle or an ellipse) as brush strokes on a flat
+/// plane, enabling 3D Sketch on the target. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrushShapeParams {
+    /// Which shape to draw.
+    pub shape: BrushShape,
+    /// Where the shape starts, world [x, y, z] in mm: a line's first end, an arrow's tail, or a
+    /// corner of the rectangle (for an ellipse, of the rectangle it fills).
+    pub from: [f64; 3],
+    /// Where the shape ends, world [x, y, z] in mm: a line's other end, an arrow's tip, or the
+    /// opposite corner. It is moved onto the shape's plane through `from`.
+    pub to: [f64; 3],
+    /// The direction along the shape's plane that a rectangle's first sides run along. Default:
+    /// world X.
+    #[serde(default)]
+    pub x_axis: Option<[f64; 3]>,
+    /// A second direction along the plane, made square to `x_axis`. Default: world Y.
+    #[serde(default)]
+    pub y_axis: Option<[f64; 3]>,
+    /// Feature id or name of the sketch. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// Brush diameter in millimetres. Defaults to 1 mm.
+    #[serde(default)]
+    #[schemars(range(min = 1e-9, max = 1e9))]
+    pub diameter: Option<f64>,
+    /// Opaque sRGB color as three bytes. Defaults to the theme's sketch color.
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
+}
+
 /// A copied stroke in world coordinates, independent of its source sketch.
 #[derive(Clone, Debug, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

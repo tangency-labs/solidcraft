@@ -659,6 +659,7 @@ sketch.blend_curve3d              3D sketch curve: tested in crates/engine/src/c
 sketch.break                      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.break_link                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.brush_3d                   freehand 3D sketch strokes: tested in crates/ui-egui/tests/scenarios/brush_3d.json
+sketch.brush_shape                3D sketch strokes laid out as a line, arrow, rectangle or ellipse: tested in crates/engine/src/cmd/sketch_3d_frame_tests.rs and crates/ui-egui/tests/scenarios/brush_3d.json
 sketch.cancel                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.centerline                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.chain                      2D sketch only (the sketch solver and engine tests); no kernel operation

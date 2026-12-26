@@ -15,6 +15,7 @@ pub mod batch_params;
 pub mod batch_preflight;
 pub mod browser_ahead;
 pub mod browser_find;
+pub mod brush_shapes;
 pub mod capture;
 pub mod cmd;
 pub mod control_auth;
