@@ -408,6 +408,7 @@ fn recouple(s: &mut Session) {
     if !offsets.is_empty() {
         set_relinked_offsets(s.doc_mut(), offsets);
     }
+    s.cam_tables_recorded();
 }
 
 /// Store the offsets [`relinked_offsets`] worked out.
@@ -649,7 +650,7 @@ fn same_as_a_solve_of_its_own(s: &Session, held: &joints::Held, sol: &joints::So
 /// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
 fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
     reexpress(s);
-    if let Some(settled) = s.settled_joints_doc()
+    if let Some(settled) = s.settled_cam_doc()
         && only_values_and_poses_changed(&settled, &s.doc)
     {
         let moved = moved_occurrence_set(&settled, &s.doc);
@@ -657,6 +658,11 @@ fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::So
         if !changed.is_empty() {
             set_recoupled(s.doc_mut(), changed);
         }
+        let offsets = relinked_offsets(&s.doc);
+        if !offsets.is_empty() {
+            set_relinked_offsets(s.doc_mut(), offsets);
+        }
+        s.cam_tables_recorded();
     } else {
         recouple(s);
     }
@@ -4194,7 +4200,7 @@ fn placed_with_values(s: &Session, values: &BTreeMap<u64, Vec<f64>>) -> Document
     set_reexpressed(&mut doc, changed);
     let changed = reexpressed_studies(&doc);
     set_reexpressed_studies(&mut doc, changed);
-    if let Some(settled) = s.settled_joints_doc()
+    if let Some(settled) = s.settled_cam_doc()
         && only_values_and_poses_changed(&settled, &doc)
     {
         let moved = moved_occurrence_set(&settled, &doc);
