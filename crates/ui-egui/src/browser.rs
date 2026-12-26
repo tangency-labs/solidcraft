@@ -6667,13 +6667,15 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// A command that only reads the design never asks (#31977); where a moved component sits makes
 /// no difference to it. That is one its specification declares read-only (Measure, Inspect
 /// Design), or an analysis or report: an `inspect.` command that adds no undo step (Zebra, Draft,
-/// Interference; Section adds one and asks), Component Properties and Check Contact. Other
+/// Interference; Section adds one and asks), Component Properties, Check Contact, Compare Bodies
+/// (its undo step only colours faces), Bill of Materials and Parameter Graph. Other
 /// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
 /// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
     let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
+            || matches!(spec.id, "inspect.compare" | "assembly.bom" | "parameters.graph")
     });
     app.session.has_uncaptured_positions()
         && !reads

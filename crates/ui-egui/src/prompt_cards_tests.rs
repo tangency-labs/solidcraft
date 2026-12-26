@@ -590,6 +590,9 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
         "inspect.curvature_comb",
         "inspect.isocurve",
         "document.inspect",
+        "inspect.compare",
+        "assembly.bom",
+        "parameters.graph",
     ] {
         assert!(!crate::browser::needs_capture(&h.app, id), "{id} only reads the design and must not ask for Capture Position");
     }

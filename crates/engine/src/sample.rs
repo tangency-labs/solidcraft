@@ -84,6 +84,8 @@ fn hinge() -> Value {
             "a": {"occurrence": "Leaf A:1", "circle": [1, 37, 4]}, "b": {"occurrence": "Leaf B:1", "circle": [1, 37, 4]},
             "limits": [["0 deg", "180 deg"]]}}),
         json!({"command": "joint.drive", "params": {"joint": "Hinge", "value": 60}}),
+        // (captured: a design just opened has no move of the user's to ask about, #31977)
+        json!({"command": "component.capture_position", "params": {}}),
     ]);
     json!({ "commands": cmds })
 }
@@ -218,6 +220,21 @@ mod tests {
         // The 40 × 30 × 3 leaf loses a triangular prism: 40 × 1 × 1 / 2.
         let leaf = bodies.iter().find(|body| body["name"] == "Body1").unwrap();
         assert!((leaf["volume_mm3"].as_f64().unwrap() - 3580.0).abs() < 1e-6);
+    }
+
+    /// A sample opens with every position captured, so its first command does not ask about a move
+    /// that the person never made (#31977). The hinge stays at the 60° its script drives it to.
+    #[test]
+    fn no_sample_opens_with_a_position_to_capture() {
+        for sample in super::samples() {
+            let mut session = crate::Session::default();
+            session.run_script(&(sample.script)()).unwrap();
+            assert!(!session.has_uncaptured_positions(), "{}", sample.name);
+            if sample.name == "Hinge Assembly" {
+                let angle = session.doc.assembly.joints[0].values[0].to_degrees();
+                assert!((angle - 60.0).abs() < 1e-9, "{angle}");
+            }
+        }
     }
 
     // Refs #2686: restoring a face extrusion after suppressing its earlier fillet.
