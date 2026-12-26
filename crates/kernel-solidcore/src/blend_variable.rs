@@ -794,6 +794,145 @@ mod tests {
         assert!(matches!(fillet_variable_spline(&b, at, start, &big), Err(KernelError::TooLarge(_))));
     }
 
+    /// #39682: a smooth radius (6.46, 8.61, 10.22, 5.00) along the free-form side of a pointed
+    /// slab, wide enough to take the whole top. The round's contact line runs past the two
+    /// straight sides, off the top face, over its whole length, and the round was refused for
+    /// lack of room. It is one face, beside the bottom and the three walls: five in all.
+    ///
+    /// The second side has its derivatives rounded to three decimals: it still runs smoothly, but
+    /// its curvature jumps by about 1e-5 per mm at its joints. One face was refused there; the
+    /// round is built in several, so only its volume is asserted.
+    ///
+    /// Expected volume: over each point of the outline the body goes up to the highest of the
+    /// balls there. The ball at a point of the edge has the law's radius `r` at that share of the
+    /// edge's length, and its centre `r` in from the wall and `r` below the top.
+    #[test]
+    fn a_smooth_variable_round_takes_the_whole_top_of_a_pointed_slab() {
+        // The side as a natural cubic spline: at each knot its point and its derivative. The
+        // derivatives solve for a continuous curvature.
+        let side = [
+            (0.0, (101.594, 0.0), (-21.360364086810144, -3.1188158642493278)),
+            (1.0, (80.427, -3.684), (-20.780271826379675, -4.814368271501344)),
+            (1.901, (61.673, -8.459), (-21.406070639260324, -4.7425718479411545)),
+            (3.063, (36.701, -8.487), (-20.17831315719267, 7.350028364363095)),
+            (4.123, (16.175, 1.381), (-20.206943520030375, 4.078881578327678)),
+            (4.879, (0.0, 0.0), (-21.98978220823882, -4.779520154243206)),
+        ];
+        let (round, volume) = whole_top_round(&side);
+        assert_eq!(round.face_count(), 5);
+        let v = measure(&round).unwrap().volume;
+        assert!(rel(v, volume) < 1e-4, "{v} vs {volume}");
+
+        let near = |x: f64| (x * 1e3).round() / 1e3;
+        let jumping = side.map(|(t, at, (dx, dy))| (t, at, (near(dx), near(dy))));
+        let (round, volume) = whole_top_round(&jumping);
+        let v = measure(&round).unwrap().volume;
+        assert!(rel(v, volume) < 1e-4, "curvature jumps: {v} vs {volume}");
+    }
+
+    /// #39682: a smooth radius through two middle points 0.0001 mm apart on a 100 mm edge. The law
+    /// turns in the short piece between them by no more than rounding there allows, so its round is
+    /// first made in one face. That was refused; divided at the joints it builds, as before.
+    #[test]
+    fn a_smooth_round_refused_as_one_face_is_built_in_strips() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 40.0, 30.0)).unwrap();
+        let radii = [(0.0, 3.0), (0.5, 4.0), (0.500001, 4.000002), (1.0, 5.0499999)];
+        let f = fillet_variable_points(&b, Vec3::new(50.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), &radii, true).unwrap();
+        let (v, want) = (fine_volume(&f), removed(&RadiusSpline::through(&radii, true), 100.0));
+        assert!(rel(120_000.0 - v, want) < 1e-3, "{} vs {want}", 120_000.0 - v);
+        assert!(f.validity().is_empty(), "{:?}", f.validity());
+    }
+
+    /// The slab of [`a_smooth_variable_round_takes_the_whole_top_of_a_pointed_slab`] with the
+    /// spline `side` (at each knot its point and its derivative), rounded, and the volume that
+    /// leaves.
+    fn whole_top_round(side: &[(f64, (f64, f64), (f64, f64)); 6]) -> (Body, f64) {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let height = 36.133;
+        let apex = Vec2::new(50.797, -15.987);
+        let point = |i: usize| Vec2::new(side[i].1.0, side[i].1.1);
+        let pieces: Vec<[Vec2; 4]> = (0..5)
+            .map(|i| {
+                let (third, a, b) = ((side[i + 1].0 - side[i].0) / 3.0, side[i].2, side[i + 1].2);
+                let (p, q) = (point(i), point(i + 1));
+                [p, Vec2::new(p.x + a.0 * third, p.y + a.1 * third), Vec2::new(q.x - b.0 * third, q.y - b.1 * third), q]
+            })
+            .collect();
+        let mut segs = vec![Seg2::Line { a: point(5), b: apex }, Seg2::Line { a: apex, b: point(0) }];
+        segs.extend(pieces.iter().map(|p| Seg2::Cubic { p0: p[0], p1: p[1], p2: p[2], p3: p[3] }));
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let one_curve = |a: &Seg2, b: &Seg2| matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. }));
+        let slab = crate::extrude_whole_sides(&Plane::XY, &[region], 0.0, height, &one_curve).unwrap().pop().unwrap();
+        assert_eq!(slab.face_count(), 5);
+
+        let radii = [(0.0, 6.457), (1.0 / 3.0, 8.606), (2.0 / 3.0, 10.218), (1.0, 4.995)];
+        let at = Vec3::new(point(1).x, point(1).y, height);
+        let round = fillet_variable_points(&slab, at, Vec3::new(point(0).x, point(0).y, height), &radii, true).unwrap();
+        assert_eq!(round.unmeshed_faces(), 0);
+
+        // The side's points and its directions, evenly in each piece's parameter.
+        let per = 800;
+        let mut edge: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            for j in usize::from(i > 0)..=per {
+                let t = j as f64 / per as f64;
+                let u = 1.0 - t;
+                let on = |a: f64, b: f64, c: f64, d: f64| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+                let along = |a: f64, b: f64, c: f64, d: f64| u * u * (b - a) + 2.0 * u * t * (c - b) + t * t * (d - c);
+                let (dx, dy) = (along(p[0].x, p[1].x, p[2].x, p[3].x), along(p[0].y, p[1].y, p[2].y, p[3].y));
+                let l = cad_geom::det::hypot(dx, dy);
+                edge.push((on(p[0].x, p[1].x, p[2].x, p[3].x), on(p[0].y, p[1].y, p[2].y, p[3].y), dx / l, dy / l));
+            }
+        }
+        let mut length = vec![0.0];
+        for w in edge.windows(2) {
+            length.push(length[length.len() - 1] + cad_geom::det::hypot(w[1].0 - w[0].0, w[1].1 - w[0].1));
+        }
+        let whole = length[length.len() - 1];
+        let law = RadiusSpline::through(&radii, true);
+        // The outline runs counter-clockwise, so its inside is on the left of the direction.
+        let balls: Vec<[f64; 3]> = edge
+            .iter()
+            .zip(&length)
+            .map(|((x, y, dx, dy), l)| {
+                let r = law.eval(l / whole);
+                [x - r * dy, y + r * dx, r]
+            })
+            .collect();
+        // How far below the top the ball `k` reaches over (x, y): its radius right at the wall,
+        // where it touches in one point, and more than that where it is not there.
+        let depth = |k: usize, x: f64, y: f64| {
+            let [a, b, r] = balls[k];
+            let d = r * r - (x - a) * (x - a) - (y - b) * (y - b);
+            r - d.abs().sqrt().copysign(d)
+        };
+        let largest = balls.iter().map(|b| b[2]).fold(0.0, f64::max);
+        // Columns across x; in each, points closer together towards the wall, where the round is
+        // steep: y = top - (top - low) q^2.
+        let (columns, rows, stride) = (300, 100, 20);
+        let (wide, mut volume) = (point(0).x, 0.0);
+        for i in 0..columns {
+            let x = wide * (i as f64 + 0.5) / columns as f64;
+            // The side runs towards smaller x all the way.
+            let k = edge.partition_point(|e| e.0 > x);
+            let (p, q) = (edge[k - 1], edge[k]);
+            let top = p.1 + (q.1 - p.1) * (x - p.0) / (q.0 - p.0);
+            let low = if x <= apex.x { apex.y * x / apex.x } else { apex.y * (wide - x) / (wide - apex.x) };
+            for j in 0..rows {
+                let q = (j as f64 + 0.5) / rows as f64;
+                let y = top - (top - low) * q * q;
+                let least = |ks: &mut dyn Iterator<Item = usize>| {
+                    ks.map(|k| (depth(k, x, y), k)).fold((f64::INFINITY, 0), |a, b| if b.0 < a.0 { b } else { a })
+                };
+                let (_, near) = least(&mut (0..balls.len()).step_by(stride));
+                let (d, _) = least(&mut (near.saturating_sub(stride)..(near + stride + 1).min(balls.len())));
+                assert!(d < largest + 0.05, "no ball over ({x}, {y})");
+                volume += (height - d) * (top - low) * 2.0 * q / rows as f64 * wide / columns as f64;
+            }
+        }
+        (round, volume)
+    }
+
     #[test]
     fn chord_length_on_a_right_angle() {
         let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();

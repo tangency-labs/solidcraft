@@ -89,7 +89,14 @@ pub struct ArcLengthMap {
     s0: f64,
     /// `(t1 - t0) / (s(t1) - s(t0))`.
     scale: f64,
+    /// Whether the curvature jumps at a knot inside the edge, for a B-spline curve; `false` for
+    /// any other.
+    curvature_jumps: bool,
 }
+
+/// An edge whose curve ends this near its start is closed: its one vertex covers such a gap
+/// within its tolerance, and no edge that carries a round is this short.
+const CLOSED_GAP: f64 = 1.0e-5;
 
 /// What evaluates the curve's first two derivatives for the table.
 enum Source<'a> {
@@ -149,6 +156,34 @@ impl Source<'_> {
             left,
             right,
         }))
+    }
+
+    /// Whether the curvature vector jumps at the knot `t` by more than rounding, `span` the
+    /// length of the shorter span beside it. `false` where an evaluation fails.
+    ///
+    /// The second derivative is a second difference of control points of size at most `R`, over
+    /// `span` squared: `degree (degree - 1)` times four points, each off by up to two roundings
+    /// of half an epsilon and as much again from its product, so `8 degree^2 epsilon R / span^2`
+    /// on each side. The curvature is its part square to the curve, over the speed squared. An
+    /// edge moved here from far away, or a rational one, can carry more: it then counts as one
+    /// that jumps, which only keeps the fork's limit ([`FilletLaw::divides_at_rounding`]).
+    fn curvature_jumps_at(&self, t: f64, span: f64) -> Result<bool> {
+        let Self::BSpline(c) = self else {
+            return Ok(false);
+        };
+        let (Some((l1, l2)), Some((r1, r2))) =
+            (self.derivatives(t, true)?, self.derivatives(t, false)?)
+        else {
+            return Ok(false);
+        };
+        let curvature = |d1: Vec3, d2: Vec3| (d2 - d1 * (d1.dot(d2) / d1.dot(d1))) / d1.dot(d1);
+        let jump = curvature(l1, l2).distance(curvature(r1, r2));
+        let degree = c.degree()? as f64;
+        let at = c.evaluate(t, 0, true, false)?;
+        let size = at.first().map_or(0.0, |p| p.length()) + l1.length().max(r1.length()) * span;
+        let speed = l1.dot(l1).min(r1.dot(r1));
+        let rounding = 16.0 * degree * degree * f64::EPSILON * size / (span * span * speed);
+        Ok(jump > rounding)
     }
 
     /// The arc length from `a` to `b` (Gauss-Legendre); `None` where an evaluation fails.
@@ -212,6 +247,19 @@ impl ArcLengthMap {
             None => (Source::Curve(k, curve), Vec::new(), PIECES_NO_KNOTS, 0.0),
         };
         let (a, b) = (t0 - reach, t1 + reach);
+        // whether the curvature jumps at a knot inside the edge
+        let mut curvature_jumps = false;
+        let mut distinct = breaks.clone();
+        distinct.dedup();
+        for spans in distinct.windows(3) {
+            let &[before, t, after] = spans else {
+                continue;
+            };
+            curvature_jumps = curvature_jumps
+                || (t > t0
+                    && t < t1
+                    && source.curvature_jumps_at(t, (t - before).min(after - t))?);
+        }
         // the breakpoints: the table's ends, the edge's ends and the knots between
         let mut cuts: Vec<f64> = [a, t0, t1, b]
             .into_iter()
@@ -311,6 +359,7 @@ impl ArcLengthMap {
             nodes,
             s0: 0.0,
             scale: 1.0,
+            curvature_jumps,
         };
         let (s_start, s_end) = (map.arc(t0).0, map.arc(t1).0);
         if s_end.partial_cmp(&s_start) != Some(core::cmp::Ordering::Greater) {
@@ -493,6 +542,7 @@ impl FilletLaw {
         let Some(map) = ArcLengthMap::for_edge(k, curve, interval, run_on)? else {
             return Ok(None);
         };
+        let closed = curve.is_closed(k, interval, CLOSED_GAP)?;
         let (t0, t1) = (interval.min(), interval.max());
         let length = t1 - t0;
         let sign = if reverse { -1.0 } else { 1.0 };
@@ -546,12 +596,17 @@ impl FilletLaw {
         };
         let mut pieces: Vec<[f64; 6]> = Vec::new();
         let mut knots: Vec<f64> = Vec::new();
+        // (the radius at a joint, one value for the pieces on both sides of it: read from each
+        // side it differs by the rounding of the edge's parameter, which would turn the law)
+        let mut joint: Option<f64> = None;
         for pair in cuts.windows(2) {
             let [a, b] = *pair else {
                 continue;
             };
-            let start = at(a, false)?;
+            let mut start = at(a, false)?;
+            start.s = joint.unwrap_or(start.s);
             let end = at(b, true)?;
+            joint = Some(end.s);
             if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
                 return Ok(None);
             }
@@ -600,6 +655,8 @@ impl FilletLaw {
             keeps_parameter: false,
             short_proof: self.short_proof,
             proof_work: self.proof_work.clone(),
+            divides_at_rounding: self.divides_at_rounding || map.curvature_jumps || closed,
+            rounding_let_by: self.rounding_let_by.clone(),
         }))
     }
 }
@@ -631,7 +688,8 @@ fn fit_piece(
             return Ok(false);
         }
         let mid = start.t + 0.5 * h;
-        let (left, right) = (at(mid, true)?, at(mid, false)?);
+        let (left, mut right) = (at(mid, true)?, at(mid, false)?);
+        right.s = left.s;
         if !fit_piece(at, start, left, halvings + 1, pieces, knots)? {
             return Ok(false);
         }
@@ -983,12 +1041,70 @@ mod tests {
             last: nodes[8],
             s0: node(0.0).s,
             scale: 1.0 / (node(1.0).s - node(0.0).s),
+            curvature_jumps: false,
             nodes,
         };
         assert!(map.map(0.0).abs() < 1e-15 && (map.map(1.0) - 1.0).abs() < 1e-15);
         for t in [-0.7, -0.5, -0.1, 0.0, 0.2, 0.5, 0.77, 1.0, 1.5, 1.9] {
             let back = map.inverse(map.map(t));
             assert!((back - t).abs() < 1e-12, "{t}: {back}");
+        }
+    }
+
+    /// (#39682) A law along a whole circle, or along a spline whose curvature jumps, keeps the
+    /// fork's limit for a corner; one along half the circle, or along the same spline without the
+    /// jump, allows the rounding of its short pieces. The spline is two cubic pieces on
+    /// `[0, 1, 2]` with the control points of `y = x^3`'s graph over `[-1, 1]`: at `x = 0` both
+    /// sides have the curvature vector 0. Raising the second piece's third point by 0.1 gives
+    /// that side the second derivative `6 * 0.1`, and leaves the point and the slope there.
+    #[test]
+    fn a_closed_edge_and_one_whose_curvature_jumps_keep_the_forks_limit() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::ellipse::Ellipse;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use std::f64::consts::PI;
+        let k = Kernel::default();
+        let divides = |curve: &Curve, ivl: Extent1d| {
+            let law = FilletLaw::linear(1.0, 2.0, None);
+            let fitted = law.along_arc_length(&k, curve, &ivl, false, 0.5).unwrap();
+            fitted.unwrap().divides_at_rounding
+        };
+        let arc = |end: f64| {
+            let arc = ArcDefinition {
+                centre: Point3::new(0.0, 0.0, 6.0),
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                reference: Vec3::new(1.0, 0.0, 0.0),
+                radius: 5.0,
+                start: 0.0,
+                end,
+            };
+            Curve::from(Ellipse::arc(&k, &arc).unwrap())
+        };
+        for (end, want) in [(PI, false), (2.0 * PI, true)] {
+            let circle = arc(end);
+            assert_eq!(divides(&circle, circle.natural_interval()), want, "{end}");
+        }
+        let third = 1.0 / 3.0;
+        for (raised, want) in [(0.0, false), (0.1, true)] {
+            let points = [
+                (-1.0, -1.0),
+                (-2.0 * third, 0.0),
+                (-third, 0.0),
+                (0.0, 0.0),
+                (third, 0.0),
+                (2.0 * third, raised),
+                (1.0, 1.0),
+            ];
+            let points = points.map(|(x, y)| CPoint::new(x, y, 0.0, NOW)).to_vec();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+            let nurb = NurbCurve::new(points, 3, knots).unwrap();
+            let spline = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+            assert_eq!(
+                divides(&spline, Extent1d::from_min_max(0.0, 2.0)),
+                want,
+                "{raised}"
+            );
         }
     }
 }
