@@ -5267,10 +5267,6 @@ impl ChamferMeasure {
     }
 }
 
-/// Why a chamfered corner is refused with `distance2` or `angle`, and what a design that asks for
-/// one there builds instead.
-pub const CHAMFER_CORNER_EQUAL_ONLY: &str = "a chamfered corner (`corner: chamfer`) is built for equal-distance chamfers only: a chamfer of two distances or an angle meets at its corners in a mitre";
-
 /// How a Chamfer's chamfers close a corner where every edge meeting it is chamfered (#14244).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -74,6 +74,7 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
         on_plane,
         ChamferSecond::Distance(on_wall),
         Contract::Closed,
+        super::ChamferCorner::Mitre,
         InTurn::Yes,
     )?;
     let Some(taken) = boolean(ring, left, BooleanOp::Subtract)? else {

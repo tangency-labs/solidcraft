@@ -38794,7 +38794,7 @@ fn eval_feature(
         FeatureKind::Chamfer { measure, .. } => Some(kernel::chamfers_as_before_scope(measure.as_before())),
         _ => None,
     };
-    // How a Chamfer's equal chamfers close a corner where every edge is chamfered (#14244); every
+    // How a Chamfer's chamfers close a corner where every edge is chamfered (#14244); every
     // other feature's chamfers, and a Chamfer saved without the choice, are mitred.
     let _corner_scope = match &f.kind {
         FeatureKind::Chamfer { corner, .. } => Some(kernel::chamfer_corner_scope(corner.kernel())),
@@ -38880,14 +38880,6 @@ fn eval_feature(
                 append_warning(warning, came_apart_note(&body, pieces));
             }
         }
-    }
-    // A chamfered corner is built for equal distances only (a chamfer of two distances or an
-    // angle is mitred, as before): a design that asks for one on such a chamfer says so.
-    if result.is_ok()
-        && let FeatureKind::Chamfer { corner: crate::ChamferCorner::Chamfer, distance2, angle, .. } = &f.kind
-        && (distance2.is_some() || angle.is_some())
-    {
-        append_warning(warning, crate::CHAMFER_CORNER_EQUAL_ONLY.to_string());
     }
     let result = result.map_err(|e| crate::bump_note::with_bump_note(f, st, e));
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {

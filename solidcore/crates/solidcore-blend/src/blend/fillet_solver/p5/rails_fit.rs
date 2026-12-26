@@ -196,7 +196,7 @@ pub fn is_concave_edge(k: &Kernel, target: &mut Brep, edge_id: EdgeId) -> Result
 
 /// The material-side radial-sector test at an actual crossing, rather than the
 /// whole-edge samples: a spline seam can change convexity along its length.
-fn is_concave_edge_at(
+pub(crate) fn is_concave_edge_at(
     k: &Kernel,
     target: &mut Brep,
     edge_id: EdgeId,

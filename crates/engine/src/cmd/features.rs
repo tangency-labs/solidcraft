@@ -4871,9 +4871,6 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // What a chamfer bigger than a face beside its edge does at that face's far edge (#36390).
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW_CHAMFER);
-    if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
-        return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
-    }
     let picked_edges = picks.points.len();
     let mut out = add_feature(
         s,

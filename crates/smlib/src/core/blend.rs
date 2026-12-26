@@ -617,12 +617,18 @@ fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: Cham
         ChamferSecond::Distance(d) => solidcore_ops::ChamferSecond::Distance(d),
         ChamferSecond::Angle(a) => solidcore_ops::ChamferSecond::Angle(a),
     };
+    let corner = match crate::chamfer_corner() {
+        crate::ChamferCorner::Facet => solidcore_ops::ChamferCorner::Facet,
+        crate::ChamferCorner::Mitre => solidcore_ops::ChamferCorner::Mitre,
+    };
     match firsts {
-        [first] => ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, *first))?,
+        [first] => ops(CALL, &w, || {
+            solidcore_ops::chamfer_sides_facing_with_corner(&w, &picked.entities, distance, second, *first, solidcore_ops::Contract::Closed, corner)
+        })?,
         _ => {
             // an edge picked twice keeps its first pick's direction
             let each: Vec<[f64; 3]> = picked.first.iter().filter_map(|&i| firsts.get(i).copied()).collect();
-            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_each(&w, &picked.entities, distance, second, &each))?
+            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_each_with_corner(&w, &picked.entities, distance, second, &each, corner))?
         }
     }
     Ok(w)

@@ -11274,28 +11274,48 @@ fn a_chamfers_corner_is_mitred_or_chamfered() {
     saved.as_object_mut().unwrap().remove("corner");
     let read: solidcraft_doc::Feature = serde_json::from_value(saved).unwrap();
     assert!(matches!(read.kind, solidcraft_doc::FeatureKind::Chamfer { corner: solidcraft_doc::ChamferCorner::Mitre, .. }), "{:?}", read.kind);
-    // Equal-distance chamfers only, and only the words it knows.
+    // Two-distance and distance-and-angle chamfers also build a chamfered corner:
+    // on the 10 mm cube with d1 = 2 along +Z and d2 = 1 along the side (and d1, d2 on the
+    // upright edge), the mitre leaves 1000 - 250/9 = 8750/9 mm³ (9 faces) and the facet cuts
+    // off the tetrahedron d1² d2² / (6 (d1 + d2)) = 2/9 mm³, leaving 972 mm³ (10 faces).
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     let edges = json!([[10, 10, 5], [10, 5, 10], [5, 10, 10]]);
-    for extra in [json!({"distance2": 1}), json!({"angle": "30 deg"})] {
-        let mut c = json!({"edges": edges, "distance": 2, "corner": "chamfer"});
-        c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        let e = s.execute("solid.chamfer", &c).expect_err("built").to_string();
-        assert!(e.contains("equal-distance chamfers only"), "{extra}: {e}");
+    for (extra, d2) in [(json!({"distance2": 1}), 1.0_f64), (json!({"angle": "30 deg"}), 2.0 * (30.0_f64.to_radians()).det_tan())] {
+        let build = |corner_opt: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+            let mut c = json!({"edges": edges, "distance": 2});
+            c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            if let Some(k) = corner_opt {
+                c["corner"] = json!(k);
+            }
+            run(&mut s, "solid.chamfer", c);
+            let m = run(&mut s, "inspect.measure", json!({}));
+            (volume(&mut s), m["total"]["faces"].as_u64())
+        };
+        let (v_mitre, f_mitre) = build(None);
+        let (v_facet, f_facet) = build(Some("chamfer"));
+        let tet = (2.0 * 2.0 * d2 * d2) / (6.0 * (2.0 + d2));
+        assert_eq!(f_mitre, Some(9), "{extra}: mitre faces");
+        assert_eq!(f_facet, Some(10), "{extra}: facet faces");
+        assert!((v_mitre - v_facet - tet).abs() < 1e-4, "{extra}: mitre {v_mitre}, facet {v_facet}, tet {tet}");
+        if (d2 - 1.0).abs() < 1e-12 {
+            assert!(rel(v_mitre, 8750.0 / 9.0) < 1e-6, "two-distance mitre: {v_mitre}");
+            assert!(rel(v_facet, 972.0) < 1e-6, "two-distance facet: {v_facet}");
+        }
     }
     let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 2, "corner": "round"})).expect_err("built").to_string();
     assert!(e.contains("unknown corner `round`"), "{e}");
     assert_eq!(s.doc.features.len(), 1, "nothing added");
-    // An unequal chamfer given a chamfered corner by an edit builds mitred, as before, and says so.
-    run(&mut s, "solid.chamfer", json!({"edges": [[10, 10, 5]], "distance": 2, "distance2": 1, "name": "Bevel"}));
-    let before = volume(&mut s);
+    // Editing an unequal chamfer to `corner: "chamfer"` builds the facet with no warning.
+    run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 2, "distance2": 1, "name": "Bevel"}));
     let bevel = s.doc.features.last().unwrap().id;
+    assert!(rel(volume(&mut s), 8750.0 / 9.0) < 1e-6, "mitred: {}", volume(&mut s));
     assert!(s.model.result(bevel).and_then(|r| r.warning.clone()).is_none());
     run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"corner": "chamfer"}}));
-    assert!(rel(volume(&mut s), before) < 1e-9, "mitred as before");
-    let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
-    assert!(warning.contains("equal-distance chamfers only"), "{warning}");
+    assert!(rel(volume(&mut s), 972.0) < 1e-6, "facet after edit: {}", volume(&mut s));
+    assert!(s.model.result(bevel).and_then(|r| r.warning.clone()).is_none(), "no warning on unequal facet");
     // Each body of a chamfer over two bodies (blended on worker threads) and each corner of a
     // mirror's copy of it (built after the chamfer's own scope ends) is chamfered too: a mitred
     // corner would leave 2/3 mm³ more.
