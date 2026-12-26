@@ -2793,30 +2793,43 @@ fn open_loop_evidence(
     if pairs.is_empty() {
         return Ok(proved);
     }
-    let found = primary.with_rollback_on_write(
-        |primary| {
-            other.with_rollback_on_write(
-                |other| {
-                    sector_conflict(
-                        kernels,
-                        primary,
-                        other,
-                        &pairs,
-                        operation,
-                        faces,
-                        clear,
-                        &mut proved,
-                    )
-                },
-                |_| false,
-            )
-        },
-        |_| false,
-    );
+    let found = leaving_nothing(primary, other, |primary, other| {
+        sector_conflict(
+            kernels,
+            primary,
+            other,
+            &pairs,
+            operation,
+            faces,
+            clear,
+            &mut proved,
+        )
+    });
     match found {
         Err(e) if e.is_cancelled() => Err(e),
         Ok(()) | Err(_) => Ok(proved),
     }
+}
+
+/// `read`'s answer, with both B-reps left as a snapshot of each put back would leave them: with
+/// the value they had, and with their surfaces' caches started again. A B-rep is copied only
+/// where `read` writes to it ([`Brep::with_rollback_on_write`]).
+///
+/// The caches start again also where nothing was written. What a merge does next reads them, and
+/// a shell can be refused where it finds those from before the check: some slotted blocks were,
+/// which build with the caches made anew.
+fn leaving_nothing<T>(
+    primary: &mut Brep,
+    other: &mut Brep,
+    read: impl FnOnce(BrepEdit<'_>, BrepEdit<'_>) -> Result<T>,
+) -> Result<T> {
+    let answer = primary.with_rollback_on_write(
+        |primary| other.with_rollback_on_write(|other| read(primary, other), |_| false),
+        |_| false,
+    );
+    primary.start_caches_again();
+    other.start_caches_again();
+    answer
 }
 
 /// How far from the other operand's boundary a point has to lie to show that a piece was put on
@@ -6080,6 +6093,46 @@ fn finish_boolean(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #40977: a check of a merge that reads both B-reps leaves them as it found them, with no
+    /// surface cache, whether it wrote to one or not. The merge goes on with caches made anew: with
+    /// the ones from before the check a shell that builds was refused.
+    #[test]
+    fn a_check_leaves_no_cache_and_no_write_behind() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let caches = |b: &Brep| {
+            let surfaces = b.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+            surfaces.filter(|s| s.has_trim_cache()).count()
+        };
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        for writes in [false, true] {
+            let mut block = || {
+                let b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+                for (_, f) in b.faces().iter() {
+                    f.surface
+                        .as_ref()
+                        .unwrap()
+                        .attach_trim_cache(|_| ())
+                        .unwrap();
+                }
+                b
+            };
+            let (mut one, mut two) = (block(), block());
+            let before = (value(&one), value(&two));
+            assert_eq!((caches(&one), caches(&two)), (6, 6));
+            let seen = leaving_nothing(&mut one, &mut two, |one, mut two| {
+                if writes {
+                    let f = bp::faces(&two, None)?[0];
+                    two.edit()?.face_mut(f)?.tolerance = 0.5;
+                }
+                Ok((caches(&one), two.wrote()))
+            });
+            assert_eq!(seen.unwrap(), (6, writes));
+            assert_eq!((caches(&one), caches(&two)), (0, 0), "writes: {writes}");
+            assert!((value(&one), value(&two)) == before, "writes: {writes}");
+        }
+    }
 
     #[test]
     fn boolean_live_faces_receive_decisions_on_both_operands() {
