@@ -524,7 +524,9 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
 /// took their places there: the same solid where the design shows it, the one of the same name
 /// first. A body in separate pieces has a body for each piece now: a face or an edge of it is on
 /// the one that has it where it was, and the body as a whole is no one body any more, so what
-/// measured it is lost. So is one whose face or edge none of them has there.
+/// measured it is lost. So is one whose face or edge none of them has there. Called once the bodies
+/// have the names the command leaves them with: those are stored here, as at the end of every
+/// command, since storing them later reads as a rename.
 fn rename_measured_bodies(
     s: &mut Session,
     old: &ModelState,
@@ -536,6 +538,7 @@ fn rename_measured_bodies(
     if stood.iter().all(Option::is_none) {
         return;
     }
+    s.pin_body_names();
     let state = s.model.state();
     let makers: BTreeMap<&str, u64> = state.bodies.iter().filter(|b| new(b)).map(|b| (b.definition_name(), b.feature)).collect();
     let world = s.world_state().ok();
@@ -1809,6 +1812,8 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut warnings = Vec::new();
     let mut replaced = Vec::new();
+    // Each component replaced with the bodies and the kept measurements as they were before.
+    let mut left = Vec::new();
     for t in targets {
         if t == linked || s.doc.component_within(linked, t) || s.doc.component_within(t, linked) {
             return Err(bad(cmd, format!("{lname} can't replace itself")));
@@ -1851,13 +1856,16 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
-        rename_measured_bodies(s, &state, &measured, &|b| sc.has(&b.name), &|b| b.feature == link.feature, &sc.own);
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
-        replaced.push(sc.name);
+        replaced.push(sc.name.clone());
+        left.push((state, measured, sc));
     }
     if let Some(o) = inserted {
         s.doc_mut().occurrences.retain(|x| x.id != o);
         s.refresh();
+    }
+    for (state, measured, sc) in &left {
+        rename_measured_bodies(s, state, measured, &|b| sc.has(&b.name), &|b| b.feature == link.feature, &sc.own);
     }
     reply(cmd, ReplaceWithLinkResult { component: linked, name: lname, replaced, warnings, param_warnings: Vec::new() })
 }
@@ -4987,7 +4995,8 @@ mod tests {
 
     /// What goes into the file with a component keeps its measurements too: a linked part placed in
     /// it and elsewhere, whose body has another name in the link, and a part of a component inside
-    /// it, which has a frame of its own. The linked part's other placement keeps its own.
+    /// it, which has a frame of its own. The linked part's other placement keeps its own. So it is
+    /// when a file made before replaces the component, and when the link is broken.
     #[test]
     fn kept_measurements_follow_the_parts_inside_an_extracted_component() {
         let dir = folder("kept-inside");
@@ -5025,8 +5034,18 @@ mod tests {
         let all = kept_numbers(&mut s);
         assert_eq!((all[3], all[4]), (Some(1000.0), Some(28.0)), "{all:?}");
         assert!(all.iter().all(Option::is_some), "{all:?}");
+        // The same when a design file made before takes the holder's place.
+        let (file, mut replaced) = (dir.join("holder-made-before.sc"), s.scratch());
+        run(&mut s.scratch(), "component.extract", json!({"component": holder, "path": file}));
+        run(&mut replaced, "component.replace_with_link", json!({"component": holder, "path": file}));
+        assert_eq!(kept_numbers(&mut replaced), all, "replaced with a link");
         run(&mut s, "component.extract", json!({"component": holder, "path": dir.join("holder.sc")}));
         assert_eq!(kept_numbers(&mut s), all);
+        // And back, when the link is broken.
+        let mut broken = s.scratch();
+        let out = run(&mut broken, "component.break_link", json!({"component": holder}));
+        assert_eq!(out["history"], true, "{out}");
+        assert_eq!(kept_numbers(&mut broken), all, "the link broken");
         // Its own placement of the holder is what each is in: the holder gone, so are they, and
         // the block at the root is not taken for the one that was inside.
         let inside = s.doc.occurrence_of(holder).unwrap().id;

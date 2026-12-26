@@ -772,8 +772,9 @@ fn a_kept_measurement_follows_its_body_and_never_another_one_given_its_name() {
     assert_eq!(numbers(&mut s)[0].1, "lost", "{:?}", kept(&mut s));
 }
 
-/// One copy of a pattern is not another: with the copy measured gone, its volume and its face are
-/// lost, though one copy is left and stands where the measured one did. Put back, it is measured.
+/// One copy of a pattern is not another: with the copy measured gone, its distance, its volume and
+/// its face are lost, though one copy is left and stands where the measured one did. Put back, it
+/// is measured.
 #[test]
 fn a_kept_measurement_never_takes_another_copy_of_a_pattern_for_its_own() {
     let mut s = Session::default();
@@ -787,18 +788,23 @@ fn a_kept_measurement_never_takes_another_copy_of_a_pattern_for_its_own() {
         "solid.box",
         json!({"corner": [22, 2, 5], "length": 4, "width": 4, "height": 5, "operation": "cut", "targets": [first], "name": "Pocket"}),
     );
-    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": last}]}));
+    // And a post 50 mm from the last copy, 70 mm from the one before.
+    let post = json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "Post", "name": "Post"});
+    run(&mut s, "solid.box", post);
+    let whole = |body: &str| json!({"type": "body", "body": body});
+    run(&mut s, "measurement.add", json!({"value": "distance", "items": [whole(&last), whole("Post")]}));
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [whole(&last)]}));
     run(&mut s, "measurement.add", json!({"value": "area", "items": [{"type": "face", "body": last, "at": [50.0, 5.0, 5.0]}]}));
-    assert_numbers(&mut s, &[1000.0, 100.0]);
+    assert_numbers(&mut s, &[50.0, 1000.0, 100.0]);
     let states = |s: &mut Session| numbers(s).into_iter().map(|(_, state)| state).collect::<Vec<_>>();
     run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": "2"}}));
-    assert_eq!(s.model.state().bodies.len(), 2);
-    assert_eq!(states(&mut s), ["lost", "lost"], "{:?}", kept(&mut s));
+    assert_eq!(s.model.state().bodies.len(), 3);
+    assert_eq!(states(&mut s), ["lost"; 3], "{:?}", kept(&mut s));
     run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.spacing1": "40"}}));
-    assert_eq!(states(&mut s), ["lost", "lost"], "{:?}", kept(&mut s));
+    assert_eq!(states(&mut s), ["lost"; 3], "{:?}", kept(&mut s));
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": "3"}}));
-    assert_numbers(&mut s, &[1000.0, 100.0]);
+    assert_numbers(&mut s, &[50.0, 1000.0, 100.0]);
 }
 
 /// The name of a suppressed body is free, and another body can take it. Each measurement stays with
