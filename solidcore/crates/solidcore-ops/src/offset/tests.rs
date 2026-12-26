@@ -20756,6 +20756,105 @@ fn shell_with_only_some_uprights_rounded_under_a_thinner_top_round() {
     }
 }
 
+/// #41139: an L-shaped block with its five outer upright edges rounded and the inside one left
+/// sharp. Over the sharp inside edge the two top rounds meet at a mitre as well, running on past
+/// the corner into the block. The cavity is the L moved in by the wall, with sharp corners.
+#[test]
+fn shell_of_an_l_block_with_a_sharp_inside_upright_under_a_thinner_top_round() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+    let outline = [
+        [0.0, 0.0],
+        [60.0, 0.0],
+        [60.0, 20.0],
+        [30.0, 20.0],
+        [30.0, 40.0],
+        [0.0, 40.0],
+    ];
+    let curves: Vec<_> = (0..outline.len())
+        .map(|i| {
+            let (a, z) = (outline[i], outline[(i + 1) % outline.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [z[0], z[1], 0.0],
+            }
+        })
+        .collect();
+    let made = extrude(
+        &curves,
+        [0.0, 0.0, 1.0],
+        25.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let (rec, _) = made.to_record().unwrap();
+    let (b, _) = Body::from_record(&rec, true).unwrap();
+    // The outer corners, each with the way into the block along its diagonal. The corner at
+    // (30, 20) is the inside one.
+    let outer = [
+        ([0.0, 0.0], [1.0, 1.0]),
+        ([60.0, 0.0], [-1.0, 1.0]),
+        ([60.0, 20.0], [-1.0, -1.0]),
+        ([30.0, 40.0], [-1.0, -1.0]),
+        ([0.0, 40.0], [1.0, -1.0]),
+    ];
+    let uprights: Vec<_> = outer
+        .iter()
+        .map(|(p, _)| edge_at(&b, [p[0], p[1], 12.5]))
+        .collect();
+    blend(&b, Blend::Round, &uprights, &[4.0], &[], Corners::Filled).unwrap();
+    // The middle of each straight top edge, and of the arc round each rounded corner:
+    // 4 - 4 / sqrt(2) in from the corner both ways.
+    let arc = 4.0 - 4.0 / 2.0_f64.sqrt();
+    let top: Vec<_> = [
+        [30.0, 0.0],
+        [60.0, 10.0],
+        [45.0, 20.0],
+        [30.0, 30.0],
+        [15.0, 40.0],
+        [0.0, 20.0],
+    ]
+    .into_iter()
+    .chain(
+        outer
+            .iter()
+            .map(|(p, into)| [p[0] + arc * into[0], p[1] + arc * into[1]]),
+    )
+    .map(|p| edge_at(&b, [p[0], p[1], 25.0]))
+    .collect();
+    blend(&b, Blend::Round, &top, &[2.0], &[], Corners::Filled).unwrap();
+    // Top, bottom and six walls, five upright rounds, and a rim of six straight rounds and
+    // five round the corners, joined at ten edges and the mitre over the inside edge: eleven
+    // edges and vertices on each of the bottom, the walls' tops and the top face.
+    assert_eq!(b.counts().unwrap(), [24, 55, 33], "the rounded block");
+
+    let o = order(&b);
+    let bottom = b.face_at(&o, [15.0, 10.0, 0.0], 1.0).unwrap().unwrap();
+    let wall = 6.0;
+    shell_with(&b, &o, &[bottom], -wall, Contract::Closed).unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    // The bottom face becomes the rim under the walls; the cavity adds six walls and a
+    // ceiling, 18 edges and 12 vertices.
+    assert_eq!(b.counts().unwrap(), [31, 73, 45]);
+    assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
+
+    // The L moved in by d has the area 1800 - 200 d + 4 d^2: (60 - 2d)(40 - 2d) less the
+    // 30 x 20 the notch keeps. The outside is that, less (1 - pi/4)(4 - d)^2 at each of the
+    // five rounded corners, with d = 0 up to z = 23 and d = 2 - s over the top two
+    // millimetres, where the integrals of s and s^2 are pi and 16/3.
+    let lost_per_corner = (1.0 - PI / 4.0) * (1144.0 / 3.0 + 4.0 * PI);
+    let outside = 44_232.0 + 64.0 / 3.0 + 184.0 * PI - 5.0 * lost_per_corner;
+    let cavity = (1800.0 - 200.0 * wall + 4.0 * wall * wall) * (25.0 - wall);
+    let want = outside - cavity;
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-7 * want, "volume {got} vs {want}");
+}
+
 /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
 /// and shelled inward by 3000 mm leaves 0.01 mm inner corner rounds that are 22 m tall.
 /// Re-recognising those inner cylinders through `Cone::is_nurb_surface_cylinder` must keep
