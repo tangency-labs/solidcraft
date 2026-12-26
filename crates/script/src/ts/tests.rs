@@ -633,4 +633,19 @@ sketch.rectangle.two_point({ p0: [0, 0], p1: [40, 30] });
     // Non-erasable TypeScript is refused with exact line number.
     let err = super::inspect_calls("const a = 1;\nenum E { A }\n").unwrap_err();
     assert_eq!(err.line, 2);
+
+    // Ambient `declare` bindings are stripped and must not shadow command globals.
+    let ambient = super::inspect_calls("declare const solid: any;\nsolid.bxo({});\n").unwrap();
+    assert_eq!(ambient.len(), 1);
+    assert_eq!(ambient[0].command, "solid.bxo");
+    assert_eq!(ambient[0].line, 2);
+
+    // `var` declared in a for-loop initializer hoists to its function/program scope.
+    let var_loop = super::inspect_calls("for (var helper = { run() {} }; false;) {}\nhelper.run();\n").unwrap();
+    assert!(var_loop.is_empty(), "{var_loop:?}");
+
+    // Default expressions inside destructuring binding patterns are inspected.
+    let pat = super::inspect_calls("const { x = solid.bxo({}) } = {};\n").unwrap();
+    assert_eq!(pat.len(), 1);
+    assert_eq!(pat[0].command, "solid.bxo");
 }

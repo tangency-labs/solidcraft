@@ -6535,6 +6535,7 @@ impl Session {
         let null = Value::Object(Default::default());
         let params = if params.is_null() { &null } else { params };
         let given = params;
+        let prev_undo_id = self.undo.last().map(|s| s.id);
         // Picks in the world go into their component's frame (once: commands run by commands
         // already have them there).
         let (_nested, outermost) = frames::Nested::enter(spec.id);
@@ -6767,7 +6768,6 @@ impl Session {
         if sectioned {
             before.section = Some(section_before);
         }
-        let undo_len_before = self.undo.len();
         let result = match r {
             Ok((v, live_edit)) => {
                 let mut v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
@@ -6909,9 +6909,11 @@ impl Session {
                     if !ignored.is_empty() {
                         cmd::kept_body::warn(spec.id, &mut v, &self.doc, &ignored);
                     }
-                    let undo_len_after = self.undo.len();
-                    let undo_pushed = undo_len_after > undo_len_before;
-                    self.recorder.note_command(spec, given, changed, hidden, undo_pushed, undo_len_after);
+                    let undo_after_id = self.undo.last().map(|s| s.id);
+                    let undo_step_id = undo_after_id.filter(|id| Some(*id) != prev_undo_id);
+                    let undone_step_id = (spec.id == "edit.undo").then_some(prev_undo_id).flatten().filter(|id| undo_after_id != Some(*id));
+                    let redone_step_id = (spec.id == "edit.redo").then_some(undo_after_id).flatten().filter(|id| Some(*id) != prev_undo_id);
+                    self.recorder.note_command(spec, given, changed, hidden, undo_step_id, undone_step_id, redone_step_id);
                 }
                 Ok(v)
             }
@@ -8060,8 +8062,19 @@ impl Session {
                 }
             }
         }
+        let prev_undo_id = self.undo.last().map(|s| s.id);
+        let accepted_for_recorder: Vec<(String, Value, bool)> =
+            prepared.steps.iter().map(|step| (step.id.clone(), step.params.clone(), step.changed)).collect();
         let replies = prepared.steps.into_iter().map(|step| (step.id, step.reply)).collect();
         self.accept_computed(prepared.computed)?;
+        if self.recorder.state == recorder::RecorderState::Recording {
+            let undo_step_id = self.undo.last().map(|s| s.id).filter(|id| Some(*id) != prev_undo_id);
+            for (cmd_id, cmd_params, changed) in accepted_for_recorder {
+                if let Some(spec) = find_command(&cmd_id) {
+                    self.recorder.note_command(spec, &cmd_params, changed, false, undo_step_id, None, None);
+                }
+            }
+        }
         for change in observations {
             if self.doc.links.get(&change.component).is_some_and(|link| link.path == change.path) {
                 plugin::record_link_change(self, change.component, change.path, change.digest, change.read);

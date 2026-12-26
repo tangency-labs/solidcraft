@@ -85,15 +85,17 @@ const JS_GLOBALS: &[&str] = &[
 /// Validate erasable TypeScript syntax and extract all engine command call sites in source order.
 pub fn inspect_calls(source: &str) -> Result<Vec<CallSite>, StripError> {
     // Strip validates nesting depth, syntax, non-erasable TypeScript, imports and `**`.
-    let _ = strip(source)?;
+    // Parsing the stripped source keeps ambient `declare` bindings from shadowing command globals
+    // while preserving original line/column offsets.
+    let stripped = strip(source)?;
     let alloc = Allocator::default();
-    let parsed = Parser::new(&alloc, source, SourceType::ts()).parse();
+    let parsed = Parser::new(&alloc, &stripped, SourceType::ts()).parse();
     if let Some(error) = parsed.diagnostics.errors().next() {
         let at = error.labels.first().map_or(0, |l| l.offset() as usize);
-        let (line, column) = line_col(source, at);
+        let (line, column) = line_col(&stripped, at);
         return Err(StripError { line, column, message: error.message.to_string() });
     }
-    let mut visitor = CallInspector { source, scopes: vec![HashSet::new()], calls: Vec::new() };
+    let mut visitor = CallInspector { source: &stripped, scopes: vec![HashSet::new()], fn_scopes: vec![0], in_var_decl: false, calls: Vec::new() };
     visitor.visit_program(&parsed.program);
     Ok(visitor.calls)
 }
@@ -101,6 +103,10 @@ pub fn inspect_calls(source: &str) -> Result<Vec<CallSite>, StripError> {
 struct CallInspector<'s> {
     source: &'s str,
     scopes: Vec<HashSet<String>>,
+    /// Stack of indices into `scopes` representing program/function scopes where `var` hoists.
+    fn_scopes: Vec<usize>,
+    /// Whether the enclosing `VariableDeclaration` being walked is `var`.
+    in_var_decl: bool,
     calls: Vec<CallSite>,
 }
 
@@ -109,10 +115,23 @@ impl<'s> CallInspector<'s> {
         self.scopes.push(HashSet::new());
     }
 
+    fn push_fn_scope(&mut self) {
+        let idx = self.scopes.len();
+        self.scopes.push(HashSet::new());
+        self.fn_scopes.push(idx);
+    }
+
     fn pop_scope(&mut self) {
         if self.scopes.len() > 1 {
             self.scopes.pop();
         }
+    }
+
+    fn pop_fn_scope(&mut self) {
+        if self.fn_scopes.len() > 1 {
+            self.fn_scopes.pop();
+        }
+        self.pop_scope();
     }
 
     fn declare(&mut self, name: &str) {
@@ -121,31 +140,44 @@ impl<'s> CallInspector<'s> {
         }
     }
 
+    fn declare_var(&mut self, name: &str) {
+        let idx = self.fn_scopes.last().copied().unwrap_or(0);
+        if let Some(scope) = self.scopes.get_mut(idx) {
+            scope.insert(name.to_owned());
+        }
+    }
+
     fn is_local(&self, name: &str) -> bool {
         self.scopes.iter().rev().any(|scope| scope.contains(name))
     }
 
-    fn collect_binding(&mut self, pattern: &BindingPattern<'_>) {
+    fn collect_binding(&mut self, pattern: &BindingPattern<'_>, is_var: bool) {
         match pattern {
-            BindingPattern::BindingIdentifier(id) => self.declare(id.name.as_str()),
+            BindingPattern::BindingIdentifier(id) => {
+                if is_var {
+                    self.declare_var(id.name.as_str());
+                } else {
+                    self.declare(id.name.as_str());
+                }
+            }
             BindingPattern::ObjectPattern(obj) => {
                 for prop in &obj.properties {
-                    self.collect_binding(&prop.value);
+                    self.collect_binding(&prop.value, is_var);
                 }
                 if let Some(rest) = &obj.rest {
-                    self.collect_binding(&rest.argument);
+                    self.collect_binding(&rest.argument, is_var);
                 }
             }
             BindingPattern::ArrayPattern(arr) => {
                 for item in arr.elements.iter().flatten() {
-                    self.collect_binding(item);
+                    self.collect_binding(item, is_var);
                 }
                 if let Some(rest) = &arr.rest {
-                    self.collect_binding(&rest.argument);
+                    self.collect_binding(&rest.argument, is_var);
                 }
             }
             BindingPattern::AssignmentPattern(assign) => {
-                self.collect_binding(&assign.left);
+                self.collect_binding(&assign.left, is_var);
             }
         }
     }
@@ -164,8 +196,9 @@ impl<'s> CallInspector<'s> {
                     }
                 }
                 Statement::VariableDeclaration(v) => {
+                    let is_var = v.kind == VariableDeclarationKind::Var;
                     for decl in &v.declarations {
-                        self.collect_binding(&decl.id);
+                        self.collect_binding(&decl.id, is_var);
                     }
                 }
                 _ => {}
@@ -234,37 +267,38 @@ impl<'a, 's> Visit<'a> for CallInspector<'s> {
     }
 
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
-        self.push_scope();
+        self.push_fn_scope();
         if let Some(id) = &it.id {
             self.declare(id.name.as_str());
         }
         for param in &it.params.items {
-            self.collect_binding(&param.pattern);
+            self.collect_binding(&param.pattern, false);
         }
         if let Some(rest) = &it.params.rest {
-            self.collect_binding(&rest.rest.argument);
+            self.collect_binding(&rest.rest.argument, false);
         }
         walk::walk_function(self, it, flags);
-        self.pop_scope();
+        self.pop_fn_scope();
     }
 
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        self.push_scope();
+        self.push_fn_scope();
         for param in &it.params.items {
-            self.collect_binding(&param.pattern);
+            self.collect_binding(&param.pattern, false);
         }
         if let Some(rest) = &it.params.rest {
-            self.collect_binding(&rest.rest.argument);
+            self.collect_binding(&rest.rest.argument, false);
         }
         walk::walk_arrow_function_expression(self, it);
-        self.pop_scope();
+        self.pop_fn_scope();
     }
 
     fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
         self.push_scope();
         if let Some(ForStatementInit::VariableDeclaration(v)) = &it.init {
+            let is_var = v.kind == VariableDeclarationKind::Var;
             for decl in &v.declarations {
-                self.collect_binding(&decl.id);
+                self.collect_binding(&decl.id, is_var);
             }
         }
         walk::walk_for_statement(self, it);
@@ -274,8 +308,9 @@ impl<'a, 's> Visit<'a> for CallInspector<'s> {
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
         self.push_scope();
         if let ForStatementLeft::VariableDeclaration(v) = &it.left {
+            let is_var = v.kind == VariableDeclarationKind::Var;
             for decl in &v.declarations {
-                self.collect_binding(&decl.id);
+                self.collect_binding(&decl.id, is_var);
             }
         }
         walk::walk_for_in_statement(self, it);
@@ -285,8 +320,9 @@ impl<'a, 's> Visit<'a> for CallInspector<'s> {
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
         self.push_scope();
         if let ForStatementLeft::VariableDeclaration(v) = &it.left {
+            let is_var = v.kind == VariableDeclarationKind::Var;
             for decl in &v.declarations {
-                self.collect_binding(&decl.id);
+                self.collect_binding(&decl.id, is_var);
             }
         }
         walk::walk_for_of_statement(self, it);
@@ -296,17 +332,25 @@ impl<'a, 's> Visit<'a> for CallInspector<'s> {
     fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
         self.push_scope();
         if let Some(param) = &it.param {
-            self.collect_binding(&param.pattern);
+            self.collect_binding(&param.pattern, false);
         }
         walk::walk_catch_clause(self, it);
         self.pop_scope();
+    }
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        let prev = self.in_var_decl;
+        self.in_var_decl = it.kind == VariableDeclarationKind::Var;
+        walk::walk_variable_declaration(self, it);
+        self.in_var_decl = prev;
     }
 
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let Some(init) = &it.init {
             self.visit_expression(init);
         }
-        self.collect_binding(&it.id);
+        self.visit_binding_pattern(&it.id);
+        self.collect_binding(&it.id, self.in_var_decl);
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {

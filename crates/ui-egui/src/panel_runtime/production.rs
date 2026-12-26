@@ -113,7 +113,7 @@ impl Product {
             }
             Self::DrawingInspector => {}
             Self::Bom if !open => app.bom = None,
-            Self::ScriptRecorder if !open => app.recorder_panel = None,
+            Self::ScriptRecorder if !open => crate::recorder_panel::close(app),
             Self::PartsLibrary => app.preferences.library_open = open,
             Self::Bom | Self::ScriptRecorder | Self::SketchOptions => {}
         }

@@ -231,7 +231,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (app.sketch_report.is_some(), "sketch.inspect"),
         (app.design_report.is_some(), "document.inspect"),
         (app.bom.is_some(), "assembly.bom"),
-        (app.recorder_panel.is_some(), "recorder.start"),
+        (crate::recorder_panel::available(app), "recorder.start"),
         (app.material_card_review.is_some(), "material.properties.validate"),
         (configuration_options.is_some(), configuration_options.map_or("", crate::insert_design_options::Ask::window_id)),
         (app.help.about, "about"),

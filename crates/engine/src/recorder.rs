@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::cmd::{CommandSpec, did_you_mean};
 use crate::schema::recorder::{PreflightIssue, PreflightResult, ReplayResult, StepInfo};
-use crate::{EngineError, Result, Session, find_command, script_api};
+use crate::{EngineError, Result, Session, StepId, find_command, script_api};
 
 /// Maximum number of steps held in one live recording session.
 pub const MAX_RECORDED_STEPS: usize = 2_000;
@@ -49,8 +49,8 @@ pub struct RecordedStep {
     pub label: String,
     pub effect: craft_plugin::Effect,
     pub params: Value,
-    /// `Session::undo.len()` right after this command committed, if it pushed an undo step.
-    pub undo_depth_after: Option<usize>,
+    /// Stable undo snapshot id created by this command, if it pushed an undo step.
+    pub undo_step_id: Option<StepId>,
 }
 
 /// Per-session recording state (kept outside saved `.sc` files and outside undo snapshots).
@@ -61,9 +61,11 @@ pub struct Recorder {
     pub include_reads: bool,
     pub collapse_undo: bool,
     pub truncated: bool,
+    /// Monotonic counter incremented on every state or step mutation so UI views stay in sync.
+    pub revision: u64,
     pub steps: Vec<RecordedStep>,
     /// Steps popped by `edit.undo` while recording so an immediate `edit.redo` restores them.
-    undone_steps: Vec<RecordedStep>,
+    undone_steps: Vec<(usize, RecordedStep)>,
     next_id: u64,
 }
 
@@ -75,6 +77,7 @@ impl Default for Recorder {
             include_reads: false,
             collapse_undo: true,
             truncated: false,
+            revision: 0,
             steps: Vec::new(),
             undone_steps: Vec::new(),
             next_id: 1,
@@ -83,6 +86,10 @@ impl Default for Recorder {
 }
 
 impl Recorder {
+    fn bump(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
     pub fn start(&mut self, name: Option<String>, include_reads: Option<bool>, collapse_undo: Option<bool>, append: bool) {
         if !append {
             self.steps.clear();
@@ -102,6 +109,7 @@ impl Recorder {
             self.collapse_undo = collapse;
         }
         self.state = RecorderState::Recording;
+        self.bump();
     }
 
     pub fn pause(&mut self) -> Result<()> {
@@ -109,6 +117,7 @@ impl Recorder {
             return Err(EngineError::BadParams { cmd: "recorder.pause".into(), msg: "script recorder is not currently recording".into() });
         }
         self.state = RecorderState::Paused;
+        self.bump();
         Ok(())
     }
 
@@ -117,12 +126,14 @@ impl Recorder {
             return Err(EngineError::BadParams { cmd: "recorder.resume".into(), msg: "script recorder is not paused".into() });
         }
         self.state = RecorderState::Recording;
+        self.bump();
         Ok(())
     }
 
     pub fn stop(&mut self) {
         self.state = RecorderState::Idle;
         self.undone_steps.clear();
+        self.bump();
     }
 
     pub fn discard(&mut self) {
@@ -131,6 +142,7 @@ impl Recorder {
         self.undone_steps.clear();
         self.truncated = false;
         self.next_id = 1;
+        self.bump();
     }
 
     pub fn enabled_count(&self) -> usize {
@@ -143,6 +155,7 @@ impl Recorder {
         };
         if delete {
             self.steps.remove(pos);
+            self.bump();
             return Ok((true, false));
         }
         if let Some(flag) = enabled
@@ -151,6 +164,7 @@ impl Recorder {
             step.enabled = flag;
         }
         let now_enabled = self.steps.get(pos).is_some_and(|s| s.enabled);
+        self.bump();
         Ok((false, now_enabled))
     }
 
@@ -175,15 +189,17 @@ impl Recorder {
             .collect()
     }
 
-    /// Capture one finished outermost non-live command from `Session::execute_spec_inner`.
+    /// Capture one finished outermost non-live command from `Session::execute_spec_inner` or
+    /// `Session::accept_commands`.
     pub(crate) fn note_command(
         &mut self,
         spec: &CommandSpec,
         given_params: &Value,
         changed: bool,
         hidden: bool,
-        undo_pushed: bool,
-        undo_len_after: usize,
+        undo_step_id: Option<StepId>,
+        undone_step_id: Option<StepId>,
+        redone_step_id: Option<StepId>,
     ) {
         if self.state != RecorderState::Recording {
             return;
@@ -196,25 +212,24 @@ impl Recorder {
         }
         if spec.id == "edit.undo" {
             if self.collapse_undo
-                && let Some(last) = self.steps.last()
-                && last.undo_depth_after.is_some_and(|depth| depth > undo_len_after)
-                && let Some(popped) = self.steps.pop()
+                && let Some(undone_id) = undone_step_id
+                && let Some(pos) = self.steps.iter().rposition(|s| s.undo_step_id == Some(undone_id))
             {
-                self.undone_steps.push(popped);
-                return;
+                let popped = self.steps.remove(pos);
+                self.undone_steps.push((pos, popped));
+                self.bump();
             }
-            // Undoing past what was recorded: do not record a raw undo step if it has no replay
-            // meaning on a fresh part.
             return;
         }
         if spec.id == "edit.redo" {
             if self.collapse_undo
-                && let Some(next) = self.undone_steps.last()
-                && next.undo_depth_after == Some(undo_len_after)
-                && let Some(restored) = self.undone_steps.pop()
+                && let Some(redone_id) = redone_step_id
+                && self.undone_steps.last().is_some_and(|(_, s)| s.undo_step_id == Some(redone_id))
+                && let Some((pos, restored)) = self.undone_steps.pop()
             {
-                self.steps.push(restored);
-                return;
+                let idx = pos.min(self.steps.len());
+                self.steps.insert(idx, restored);
+                self.bump();
             }
             return;
         }
@@ -223,6 +238,7 @@ impl Recorder {
         }
         if self.steps.len() >= MAX_RECORDED_STEPS {
             self.truncated = true;
+            self.bump();
             return;
         }
         let cleaned = clean_params(given_params);
@@ -240,15 +256,20 @@ impl Recorder {
             label: spec.label.to_owned(),
             effect: spec.effect,
             params: cleaned,
-            undo_depth_after: undo_pushed.then_some(undo_len_after),
+            undo_step_id,
         });
+        self.bump();
     }
 
     /// Emit erasable TypeScript runnable directly in `craft_script::ts`.
     pub fn emit_typescript(&self) -> String {
         let mut out = String::new();
         let title = if self.name.is_empty() { "Recorded Script" } else { self.name.as_str() };
-        let _ = writeln!(out, "// {title}");
+        for line in title.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            if !line.is_empty() {
+                let _ = writeln!(out, "// {line}");
+            }
+        }
         let _ = writeln!(out, "// Recorded with SolidCraft Script Recorder");
         let enabled: Vec<&RecordedStep> = self.steps.iter().filter(|s| s.enabled).collect();
         if enabled.is_empty() {
@@ -615,11 +636,14 @@ pub fn replay_typescript(session: &mut Session, source: &str) -> Result<ReplayRe
 #[cfg(not(target_arch = "wasm32"))]
 fn run_ts_on_host(source: &str, host: Arc<ScratchScriptHost>) -> std::result::Result<Outcome, ScriptError> {
     let src = source.to_owned();
+    let vfs_ctx = solidcraft_io::vfs::ThreadContext::current();
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new().name("recorder_replay".into()).stack_size(REPLAY_WORKER_STACK).spawn_scoped(scope, move || {
-            let rt = TsRuntime::new(script_api::profile(TsLimits::agent(), host))
-                .map_err(|e| ScriptError::Internal { message: format!("script binding: {e}") })?;
-            rt.run(&src, &Run::new())
+            vfs_ctx.run(|| {
+                let rt = TsRuntime::new(script_api::profile(TsLimits::agent(), host))
+                    .map_err(|e| ScriptError::Internal { message: format!("script binding: {e}") })?;
+                rt.run(&src, &Run::new())
+            })
         });
         match worker {
             Ok(handle) => {

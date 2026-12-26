@@ -210,13 +210,12 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut written_path = None;
     let mut written_bytes = None;
     if let Some(path) = args.path {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
+        if path.trim().is_empty() {
             return Err(bad("recorder.export", "`path` must not be empty"));
         }
-        solidcraft_io::vfs::write(trimmed, content.as_bytes()).map_err(|e| EngineError::Other(format!("could not write `{trimmed}`: {e}")))?;
+        solidcraft_io::vfs::write(&path, content.as_bytes()).map_err(|e| EngineError::Other(format!("could not write `{path}`: {e}")))?;
         written_bytes = Some(content.len());
-        written_path = Some(trimmed.to_owned());
+        written_path = Some(path);
     }
     let reply = ExportResult { format: args.format, steps, content, path: written_path, bytes: written_bytes };
     serde_json::to_value(reply).map_err(|e| bad("recorder.export", e.to_string()))

@@ -19,13 +19,14 @@ pub(crate) const TITLE_KEY: &str = "cmd.recorder_start";
 #[derive(Default)]
 pub struct RecorderPanel {
     document: String,
+    open: bool,
     focus_pending: bool,
     /// Editable TypeScript buffer shown in the code preview area.
     pub code_draft: String,
     /// True once the user edits `code_draft` by hand instead of mirroring the recorded steps.
     pub code_dirty: bool,
-    /// Signature of the recording last mirrored into `code_draft`.
-    synced_sig: (RecorderState, usize, usize, u64),
+    /// Recording revision last mirrored into `code_draft`.
+    synced_rev: u64,
     /// Last preflight diagnostics shown inline beneath the code box.
     pub preflight_issues: Vec<String>,
     /// Last status or error banner `(is_error, message)`.
@@ -35,36 +36,46 @@ pub struct RecorderPanel {
 impl RecorderPanel {
     fn sync_from_session(&mut self, app: &SolveApp) {
         let rec = &app.session.recorder;
-        let last_id = rec.steps.last().map_or(0, |s| s.id);
-        let sig = (rec.state, rec.steps.len(), rec.enabled_count(), last_id);
-        if sig != self.synced_sig {
-            self.synced_sig = sig;
+        if rec.revision != self.synced_rev {
+            self.synced_rev = rec.revision;
             if !self.code_dirty {
                 self.code_draft = rec.emit_typescript();
+                self.preflight_issues.clear();
+                self.feedback = None;
             }
         }
     }
 }
 
-/// Open the Script Recorder panel for the current document.
+/// Open the Script Recorder panel for the current document, preserving any edited draft.
 pub fn open(app: &mut SolveApp) {
-    let mut panel = RecorderPanel { document: app.session.document_id.clone(), focus_pending: true, ..RecorderPanel::default() };
+    if let Some(panel) = &mut app.recorder_panel
+        && panel.document == app.session.document_id
+    {
+        panel.open = true;
+        panel.focus_pending = true;
+        return;
+    }
+    let mut panel = RecorderPanel { document: app.session.document_id.clone(), open: true, focus_pending: true, ..RecorderPanel::default() };
     panel.code_draft = app.session.recorder.emit_typescript();
-    panel.synced_sig = (
-        app.session.recorder.state,
-        app.session.recorder.steps.len(),
-        app.session.recorder.enabled_count(),
-        app.session.recorder.steps.last().map_or(0, |s| s.id),
-    );
+    panel.synced_rev = app.session.recorder.revision;
     app.recorder_panel = Some(panel);
 }
 
+/// Hide the Script Recorder panel without discarding an unsaved manual draft.
+pub(crate) fn close(app: &mut SolveApp) {
+    if let Some(panel) = &mut app.recorder_panel {
+        panel.open = false;
+        panel.focus_pending = false;
+    }
+}
+
 pub(crate) fn available(app: &SolveApp) -> bool {
-    app.recorder_panel.as_ref().is_some_and(|p| p.document == app.session.document_id)
+    app.recorder_panel.as_ref().is_some_and(|p| p.open && p.document == app.session.document_id)
 }
 
 pub(crate) fn focus_pending(app: &SolveApp) -> bool {
-    app.recorder_panel.as_ref().is_some_and(|p| p.document == app.session.document_id && p.focus_pending)
+    app.recorder_panel.as_ref().is_some_and(|p| p.open && p.document == app.session.document_id && p.focus_pending)
 }
 
 pub(crate) fn set_focus_pending(app: &mut SolveApp, pending: bool) {
@@ -77,7 +88,7 @@ pub(crate) fn set_focus_pending(app: &mut SolveApp, pending: bool) {
 
 /// Draw the Script Recorder inside the shared panel host.
 pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let Some(mut panel) = app.recorder_panel.take().filter(|p| p.document == app.session.document_id) else {
+    let Some(mut panel) = app.recorder_panel.take().filter(|p| p.open && p.document == app.session.document_id) else {
         return;
     };
     body(app, ui, &mut panel);
@@ -280,6 +291,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
         if code_resp.changed() {
             p.code_dirty = true;
             p.preflight_issues.clear();
+            p.feedback = None;
         }
     });
 
@@ -291,7 +303,10 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
         handle_footer(app, ui, p, act);
     }
 
-    let natural = body_scroll.content_size.y + footer.response.rect.height() + ui.spacing().item_spacing.y * 2.0;
+    let body_height = body_scroll.content_size.y;
+    let footer_height = footer.response.rect.height();
+    let spacing = ui.spacing().item_spacing.y * 2.0;
+    let natural = body_height + footer_height + spacing;
     crate::panel_runtime::report_content_extent(ui, top, natural.max(320.0), false);
 }
 
@@ -378,13 +393,11 @@ fn handle_transport(app: &mut SolveApp, p: &mut RecorderPanel, act: TransportAct
             app.session.recorder.include_reads = v;
         }
         TransportAction::ToggleStep(id, enabled) => {
-            p.code_dirty = false;
             if let Err(e) = app.run("recorder.edit_step", json!({ "id": id, "enabled": enabled })) {
                 p.feedback = Some((true, e));
             }
         }
         TransportAction::DeleteStep(id) => {
-            p.code_dirty = false;
             if let Err(e) = app.run("recorder.edit_step", json!({ "id": id, "delete": true })) {
                 p.feedback = Some((true, e));
             }

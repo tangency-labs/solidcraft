@@ -214,3 +214,40 @@ fn strict_contracts_reject_unknown_keys_on_recorder_commands() {
     assert!(s.execute("recorder.replay", &json!({ "code": "1" })).is_err());
     assert!(s.execute("recorder.export", &json!({ "fmt": "ts_script" })).is_err());
 }
+
+#[test]
+fn undo_collapses_past_read_steps_and_multiline_name_stays_commented() {
+    let mut s = strict_session();
+    s.execute("recorder.start", &json!({ "name": "Plate\nWith Boss", "include_reads": true, "collapse_undo": true })).unwrap();
+    s.execute("solid.box", &json!({ "length": 10, "width": 10, "height": 10, "body_name": "A" })).unwrap();
+    s.execute("inspect.measure", &json!({})).unwrap();
+    assert_eq!(s.recorder.steps.len(), 2);
+
+    // Undoing removes the Box step even though inspect.measure was recorded after it.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.recorder.steps.len(), 1);
+    assert_eq!(s.recorder.steps[0].command, "inspect.measure");
+
+    // Multi-line recording name stays fully commented so preflight passes.
+    let ts = s.recorder.emit_typescript();
+    assert!(ts.contains("// Plate\n// With Boss"), "{ts}");
+    let pre = s.execute("recorder.preflight", &json!({ "source": ts })).unwrap();
+    assert_eq!(pre["ok"], true, "{pre:?}");
+}
+
+#[test]
+fn accept_commands_captures_computed_dialog_transactions_and_file_scope_registers_export() {
+    let mut s = strict_session();
+    s.execute("recorder.start", &json!({})).unwrap();
+    let computed = s
+        .scratch()
+        .compute_commands(&[("solid.box".to_owned(), json!({ "length": 12, "width": 8, "height": 5, "body_name": "DialogBox" }))], None)
+        .unwrap();
+    s.accept_commands(computed).unwrap();
+    assert_eq!(s.recorder.steps.len(), 1);
+    assert_eq!(s.recorder.steps[0].command, "solid.box");
+    assert_eq!(s.recorder.steps[0].params["body_name"], "DialogBox");
+
+    // Plugin file-command group includes recorder.export.
+    assert_eq!(crate::plugin::command_group_for("recorder.export", &json!({})), Some("file"));
+}
