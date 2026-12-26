@@ -3528,8 +3528,9 @@ const RUN_ALONG_PIECES: usize = 1024;
 /// the other (their Hausdorff distance); decided on enclosures, never on samples.
 ///
 /// The two are cut into pieces paired end to end, the curve's start with the end of `other`
-/// whose point is nearer to it ([`runs_reversed`]); a pair is proved by [`pieces_apart_bound`] (each piece within
-/// its enclosure's distance from its chord, the chords within their end gaps). A pair
+/// whose point is nearer to it ([`runs_reversed`]); a pair is proved by [`pieces_apart_bound`]
+/// (each piece within its enclosure's distance from its chord, the chords within their end
+/// gaps). A pair
 /// whose bound is not below `tol` is halved: the curve at its middle parameter, `other` at the
 /// drop of the curve's middle point onto its piece. The drop only chooses where `other` is
 /// cut; any cut gives pieces that cover both curves, so the bound holds whatever it returns.
@@ -6770,7 +6771,8 @@ mod tests {
     }
 
     /// The circle of radius `r` round (0, 0, `z`) in the plane square to z, starting at `from`
-    /// degrees and running on round +z, or round -z where `down`.
+    /// degrees and running on round +z, or round -z where `down`. Its parameter is its NURB's, 0
+    /// to 1 with a quarter turn every 0.25, not the angle.
     fn rim(k: &Kernel, r: f64, z: f64, from: f64, down: bool) -> Curve {
         use crate::curve::ellipse::{Ellipse, EllipseOptions};
         let (s, c) = (det::sin(from.to_radians()), det::cos(from.to_radians()));
@@ -6790,14 +6792,18 @@ mod tests {
     }
 
     /// A closed curve lies on a closed edge whichever way each runs, from the edge's own vertex
-    /// (to rounding too, 1e-9 degrees round it) or from elsewhere on it, and so do its halves; one
-    /// 1e-3 wider or higher does not, nor does the whole on half the edge.
+    /// (to rounding too, 1e-9 degrees round it) or from elsewhere on it, and so do its halves and
+    /// other pieces, also one over the edge's vertex; one 1e-3 wider or higher does not, nor does
+    /// the whole on half the edge.
     #[test]
     fn a_closed_curve_is_on_a_closed_edge_whichever_way_each_runs() {
         let k = Kernel::default();
         let tol = 1e-5;
-        let all = Extent1d::from_min_max(0.0, 360.0);
+        let all = Extent1d::from_min_max(0.0, 1.0);
         let edge = rim(&k, 10.0, 0.0, 0.0, false);
+        assert_eq!(edge.natural_interval(), all);
+        let across = edge.evaluate_point(&k, 0.5).expect("point");
+        assert!(across.distance(Point3::new(-10.0, 0.0, 0.0)) < 1e-12);
         let on = |curve: &Curve, piece: &Extent1d| {
             curve_within_edges(&k, (curve, piece), &[(&edge, &all, true)], tol).expect("proof")
         };
@@ -6805,7 +6811,7 @@ mod tests {
             for from in [0.0, 1e-9, -1e-9, 90.0, 200.0] {
                 let curve = rim(&k, 10.0, 0.0, from, down);
                 assert!(on(&curve, &all), "from {from}, down {down}");
-                for (a, b) in [(0.0, 180.0), (180.0, 360.0), (0.0, 100.0), (100.0, 300.0)] {
+                for (a, b) in [(0.0, 0.5), (0.5, 1.0), (0.0, 0.3), (0.3, 0.8)] {
                     let piece = Extent1d::from_min_max(a, b);
                     assert!(on(&curve, &piece), "from {from}, down {down}, {a} to {b}");
                 }
@@ -6813,7 +6819,7 @@ mod tests {
                     let off = rim(&k, r, z, from, down);
                     assert!(!on(&off, &all), "from {from}, down {down}, {r} at {z}");
                 }
-                let half = Extent1d::from_min_max(0.0, 180.0);
+                let half = Extent1d::from_min_max(0.0, 0.5);
                 assert!(
                     !curve_within_edges(&k, (&curve, &all), &[(&edge, &half, false)], tol)
                         .expect("proof"),

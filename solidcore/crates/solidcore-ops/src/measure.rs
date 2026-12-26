@@ -610,8 +610,8 @@ pub struct FaceLineHit {
 /// be measured against faces and edges of any body ([`Body::closest_to_curve`]).
 #[derive(Debug)]
 pub struct EdgeCurve {
-    curve: solidcore::curve::curve::Curve,
-    interval: solidcore::geom::extent1d::Extent1d,
+    curve: Curve,
+    interval: Extent1d,
 }
 
 impl Answer for EdgeCurve {}
@@ -1979,7 +1979,7 @@ impl Body {
         let line =
             solidcore::primitive::api_curves::create_line_segment(point(start)?, point(end)?)
                 .map_err(status)?;
-        let curve = solidcore::curve::curve::Curve::from(line);
+        let curve = Curve::from(line);
         let segment = EdgeCurve {
             interval: curve.natural_interval(),
             curve,
