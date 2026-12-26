@@ -1468,8 +1468,16 @@ fn a_surface_loft_leaves_out_a_strip_with_no_area() {
     }
 
     let on_x = |d: f64| (at(0.0), chain(&[p(d, 0.0), p(d + 10.0, 0.0)]));
-    let nothing = loft_sheet_with_rails(&[on_x(0.0), on_x(10.0)], &[], RailFit::Scale).unwrap_err();
-    assert!(matches!(&nothing, KernelError::Invalid(m) if m.starts_with("the loft has no area")), "{nothing:?}");
+    let back = |d: f64| (at(0.0), chain(&[p(d + 10.0, 0.0), p(d, 0.0)]));
+    for second in [on_x(10.0), back(10.0), back(0.0)] {
+        let nothing = loft_sheet_with_rails(&[on_x(0.0), second], &[], RailFit::Scale).unwrap_err();
+        assert!(matches!(&nothing, KernelError::Invalid(m) if m.starts_with("the loft has no area")), "{nothing:?}");
+    }
+    // The second leg down where the first section's is up: the one strip with an area folds
+    // (#33629), which is what the refusal says.
+    let down = (at(0.0), chain(&[p(10.0, 0.0), p(20.0, 0.0), p(20.0, -4.0)]));
+    let folds = loft_sheet_with_rails(&[flat(0.0), down], &[], RailFit::Scale).unwrap_err();
+    assert!(matches!(&folds, KernelError::Invalid(m) if m.contains("fold")), "{folds:?}");
 }
 
 /// Closed sections drawn in space (#32025) are paired as a planar loft pairs closed sections, each

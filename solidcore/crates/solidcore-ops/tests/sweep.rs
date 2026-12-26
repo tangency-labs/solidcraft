@@ -8404,6 +8404,52 @@ fn a_loft_sheet_leaves_out_a_strip_on_a_line() {
     assert!(loft_sheet(&[on_x(0.0), on_x(10.0)], 1).is_err());
 }
 
+/// Where a strip on a line is left out and one wall is left, that wall is the loft's only one, so
+/// the check for a loft that folds (tangency-labs/solidcraft#33629) judges it. An L whose second
+/// leg runs down where the first section's runs up: every ruling between the two legs passes the
+/// line of the first ones, and the loft is refused as folding. Two half discs of radius 5 hinged
+/// on their straight side: the wall between the arcs narrows to a point at both ends without
+/// folding, and builds. It is `(5 cos t, 5 (1 - u) sin t, 5 u sin t)`, so its area is 25 times the
+/// integral of `sqrt(2 - x^2)` over x from -1 to 1, 25 (1 + pi / 2). Two lines on one line, the
+/// second drawn the other way, over the first or beside it, have no strip with an area.
+#[test]
+fn a_loft_sheet_left_with_one_wall_is_refused_only_where_that_wall_folds() {
+    rig_fixes();
+    let ell = |x: f64, leg: f64| {
+        vec![
+            line([x, 0.0, 0.0], [x + 10.0, 0.0, 0.0]),
+            line([x + 10.0, 0.0, 0.0], [x + 10.0, leg, 0.0]),
+        ]
+    };
+    assert_eq!(
+        loft_sheet(&[ell(0.0, 10.0), ell(10.0, -4.0)], 1).err(),
+        Some(Error::Refused {
+            operation: "loft",
+            reason: "the loft's walls fold",
+        })
+    );
+    let half = |axis: [f64; 3]| {
+        vec![
+            line([-5.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+            Curve::Arc {
+                center: [0.0; 3],
+                axis,
+                reference: [1.0, 0.0, 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: PI,
+            },
+        ]
+    };
+    let (b, sources) = loft_sheet(&[half(Z), half([0.0, -1.0, 0.0])], 1).unwrap();
+    assert_eq!(sources, Some(vec![vec![1, 3]]));
+    assert!(rel(b.area(1e-9).unwrap(), 25.0 * (1.0 + FRAC_PI_2)) < 1e-6);
+    let on_x = |a: f64, b: f64| vec![line([a, 0.0, 0.0], [b, 0.0, 0.0])];
+    for back in [on_x(10.0, 0.0), on_x(20.0, 10.0)] {
+        assert!(loft_sheet(&[on_x(0.0, 10.0), back], 1).is_err());
+    }
+}
+
 /// A loft sheet between two opposite-running coplanar lines forms a self-crossing
 /// bowtie ruled surface (`S(u, v) = (1 - u) * L0(v) + u * L1(v)` with `S_u × S_v = 0`
 /// along `u = 0.5`) and must be refused rather than returning an invalid zero-area face (#33629).
@@ -8542,7 +8588,6 @@ fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
         ((ring_vol - want_vol) / want_vol).abs() < 1e-5,
         "expected joined ring volume {want_vol}, got {ring_vol}"
     );
-
 }
 
 /// brep-bench's bars screwed through a rod, built as its runner builds them: a rod of radius 5
