@@ -1,7 +1,15 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, length_and_unit, length_squared, scaled, sub, unit};
+use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
+
+/// Whether a plane is transverse to the unit cylinder axis. Its two in-plane directions
+/// then have no axial extent, so a profile cannot be laid out on the wall. The plane's
+/// normal may have any length; a zero or non-finite normal is not transverse.
+#[must_use]
+pub fn plane_is_transverse(normal: [f64; 3], axis: [f64; 3]) -> bool {
+    length_and_unit(normal).is_some_and(|(_, n)| dot(n, axis).abs() >= 1.0 - 1e-8)
+}
 
 /// Enclose distances from the line `origin + t axis` over an axis-aligned box.
 /// Every operation rounds outward. Component dependencies may widen the enclosure,
@@ -133,6 +141,24 @@ pub fn circle_extreme(
     Some(add(centre, scaled(way, radius)))
 }
 
+/// How far apart the ends of two unit axes may be for circles round them to be one circle.
+const SAME_CIRCLE_AXIS: f64 = 1e-5;
+
+/// Whether two circles, each its centre, its unit axis and its radius, are one: centres and radii
+/// within `tol`, and one axis, whichever way each runs. The pieces of a round edge a body splits
+/// lie on one circle so. `false` where a number isn't finite.
+#[must_use]
+pub fn circles_coincide(
+    (centre_a, axis_a, radius_a): ([f64; 3], [f64; 3], f64),
+    (centre_b, axis_b, radius_b): ([f64; 3], [f64; 3], f64),
+    tol: f64,
+) -> bool {
+    length(sub(centre_a, centre_b)) <= tol
+        && (radius_a - radius_b).abs() <= tol
+        && (length(sub(axis_a, axis_b)) <= SAME_CIRCLE_AXIS
+            || length(add(axis_a, axis_b)) <= SAME_CIRCLE_AXIS)
+}
+
 /// The vector from `point` square towards the line through `origin` along unit `axis`.
 #[must_use]
 pub fn towards_axis(point: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
@@ -221,6 +247,25 @@ pub fn region_half_width(
     }
 }
 
+/// Whether profiles laid on a cylinder's wall would lose how far apart they are: the sketch plane
+/// is square to the axis (`rise`, the parts of its unit x and y along the axis, both zero), so no
+/// direction of it moves a point along the wall, and two of the profiles' `centres` (`[x, y]` on
+/// the sketch) differ by more than `tol` square to `round`, the parts of x and y that move a
+/// point round it. Such profiles would all be laid at one height.
+#[must_use]
+pub fn stacks_at_one_height(
+    rise: [f64; 2],
+    [tx, ty]: [f64; 2],
+    centres: &[[f64; 2]],
+    tol: f64,
+) -> bool {
+    let lost = |[x, y]: [f64; 2]| y * tx - x * ty;
+    rise.iter().all(|k| k.abs() <= 1e-8)
+        && centres
+            .first()
+            .is_some_and(|&first| centres.iter().any(|&c| (lost(c) - lost(first)).abs() > tol))
+}
+
 /// How deep a prism through a wall's ring (outer radius `r`, inner radius `r_in`) reaches each side
 /// of the region's tangent plane, so it covers the ring under a region `w` wide at its widest (see
 /// [`region_half_width`]), for an emboss `reach` deep (its depth and overlap) and overlapping the
@@ -250,7 +295,6 @@ pub fn hull_round_axis(
     tangent: [f64; 3],
     near: f64,
 ) -> Option<[f64; 4]> {
-    let tau = std::f64::consts::TAU;
     if points.is_empty() || !near.is_finite() {
         return None;
     }
@@ -268,8 +312,7 @@ pub fn hull_round_axis(
         if !(len > 0.0 && len.is_finite() && h.is_finite()) {
             return None;
         }
-        let a = dot(off, tangent).det_atan2(dot(off, radial)) - near;
-        let a = near + (a - tau * (a / tau).round());
+        let a = angle_near(off, radial, tangent, near);
         b = [b[0].min(a), b[1].max(a), b[2].min(h), b[3].max(h)];
     }
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
@@ -311,10 +354,22 @@ pub fn plane_square_through_wall(
     off <= slack || (along <= slack && dot(sub(origin, point), n).abs() <= near)
 }
 
+/// The angle of `off` (square to the axis) from the unit `radial` towards the unit `tangent`, on
+/// the turn about the angle `near`: within a half turn of it.
+fn angle_near(off: [f64; 3], radial: [f64; 3], tangent: [f64; 3], near: f64) -> f64 {
+    on_turn_about(dot(off, tangent).det_atan2(dot(off, radial)), near)
+}
+
+/// The angle `a` on the turn about the angle `near`: whole turns added, within a half turn of it.
+pub(crate) fn on_turn_about(a: f64, near: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let a = a - near;
+    near + (a - tau * (a / tau).round())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vector::length;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
@@ -420,6 +475,53 @@ mod tests {
             circle_extreme(centre, Z, f64::INFINITY, [1.0, 0.0, 0.0]),
             None
         );
+    }
+
+    #[test]
+    fn two_circles_are_one_with_one_centre_radius_and_axis_whichever_way_it_runs() {
+        let (centre, tol) = ([10.0, 0.0, 5.0], 1e-6);
+        let circle = (centre, Z, 50.0);
+        assert!(circles_coincide(circle, circle, tol));
+        assert!(circles_coincide(
+            circle,
+            (centre, [0.0, 0.0, -1.0], 50.0),
+            tol
+        ));
+        assert!(circles_coincide(
+            circle,
+            ([10.0, 0.0, 5.0 + 5e-7], Z, 50.0 - 5e-7),
+            tol
+        ));
+        // Another radius, a centre moved across the axis or along it, and another axis.
+        assert!(!circles_coincide(circle, (centre, Z, 50.0 + 2e-6), tol));
+        assert!(!circles_coincide(
+            circle,
+            ([10.0 + 2e-6, 0.0, 5.0], Z, 50.0),
+            tol
+        ));
+        assert!(!circles_coincide(circle, ([10.0, 0.0, 6.0], Z, 50.0), tol));
+        assert!(!circles_coincide(
+            circle,
+            (centre, [1.0, 0.0, 0.0], 50.0),
+            tol
+        ));
+        assert!(!circles_coincide(circle, (centre, Z, f64::NAN), tol));
+        assert!(!circles_coincide(
+            circle,
+            ([f64::NAN, 0.0, 5.0], Z, 50.0),
+            tol
+        ));
+    }
+
+    #[test]
+    fn a_plane_transverse_to_the_axis_has_no_axial_extent() {
+        assert!(plane_is_transverse(Z, Z));
+        assert!(plane_is_transverse([0.0, 0.0, -1.0], Z));
+        assert!(!plane_is_transverse([0.0, 1.0, 0.0], Z));
+        assert!(!plane_is_transverse([0.0, 0.6, 0.8], Z));
+        assert!(plane_is_transverse([0.0, 0.0, 2.5], Z));
+        assert!(!plane_is_transverse([0.0, 1.2, 1.6], Z));
+        assert!(!plane_is_transverse([0.0, 0.0, 0.0], Z));
     }
 
     #[test]
@@ -529,6 +631,23 @@ mod tests {
         let (c, lo, hi) = ([1.0, 2.0], [-3.0, -1.0], [2.0, 9.0]);
         assert_eq!(region_half_width(c, lo, hi, false), 4.0);
         assert_eq!(region_half_width(c, lo, hi, true), 7.0);
+    }
+
+    #[test]
+    fn profiles_stack_only_where_the_plane_is_square_to_the_axis() {
+        // x runs round the wall: what differs in y is lost.
+        let apart = [[0.0, 8.0], [0.0, -10.0]];
+        let level = [[-5.0, 8.0], [5.0, 8.0]];
+        let stacks =
+            |rise, centres: &[[f64; 2]]| stacks_at_one_height(rise, [1.0, 0.0], centres, 1e-6);
+        assert!(stacks([0.0, 0.0], &apart));
+        assert!(!stacks([0.0, 0.0], &level));
+        assert!(!stacks([0.0, 0.0], &[[0.0, 8.0]]));
+        assert!(!stacks([0.0, 0.0], &[]));
+        // y runs along the axis, as on an upright sketch.
+        assert!(!stacks([0.0, 1.0], &apart));
+        // x is turned a quarter: now it is x that is lost.
+        assert!(stacks_at_one_height([0.0, 0.0], [0.0, 1.0], &level, 1e-6));
     }
 
     #[test]

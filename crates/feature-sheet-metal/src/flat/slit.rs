@@ -12,6 +12,7 @@
 //! |------------------------|---------------------------------------------------|
 //! | [`tear_slit`]          | `sheet_surface_convert::tear_slits`               |
 //! | [`inside_corner_slit`] | `sheet_surface_features::slit_inside_corners`     |
+//! | [`corner_spread`]      | `eval_more::sheet_eval`                           |
 //! | [`stretch_through`]    | `sheet_surface_features::slit_edge`               |
 //! | [`opening_corner_slit`] | `sheet_surface_convert::cut_opening_corners`     |
 //! | [`opening_corner_apart`] | `sheet_surface_convert::cut_opening_corners`    |
@@ -22,6 +23,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::{Anchor, Bend, Rigid2};
+use cad_geom::bend_side::ahead_of_side;
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use cad_values::{Loop2, Seg2};
@@ -78,14 +80,29 @@ pub fn inside_corner_depth(radius: f64, thickness: f64, angle: f64, offset: f64)
     ((radius + thickness) * (angle / 2.0).det_tan() + thickness - offset).max(0.0)
 }
 
+/// How much further out from an edge at an inside corner, toward the flange on the other edge, a
+/// flange bent `angle` there reaches than the side it ends on, the slit's carried straight on
+/// across the bend: what [`inside_corner_slit`] takes up as its `spread`, so that the two flanges'
+/// metal stays the gap apart, folded and laid flat. Folded, the outside of the bend (radius
+/// `radius` + `thickness`) reaches past that side early in its turn, though the wall it ends on
+/// may not; laid flat, the bend and the wall do where the allowance is longer than the setbacks
+/// either side of the sharp. The sharp lies outside the sheet where the bend turns
+/// `toward_material` and on its inside where it turns away. Never negative.
+#[must_use]
+pub fn corner_spread(angle: f64, radius: f64, thickness: f64, k_factor: f64, toward_material: bool) -> f64 {
+    let outside = radius + thickness;
+    ahead_of_side(angle, if toward_material { outside } else { radius }, radius + k_factor * thickness, outside)
+}
+
 /// The slit that parts two flanges at an inside corner of a panel (#11903): where two straight
 /// edges of a panel's region (`outer` less `holes`) meet at `corner`, running from it to `a` and to `b`, and the panel's
 /// material does not fill the angle between them (a corner of a hole, or one the outline turns
 /// in at). Laid flat beside their edges, flanges on both would run into each other there. The
 /// slit runs from the corner into the panel along the corner's bisector, `gap` wide and as much
-/// wider as takes up `spread` (how much further out than the panel unfolded about its sharp each
-/// flange lies flat, toward the other) at the cosine of half the corner's angle, so that laid flat
-/// the two still lie `gap` apart. It reaches `depth` square to either edge, and starts in the
+/// wider as takes up `spread` (how much further toward the other each flange reaches than the
+/// slit's side carried on across its bend: see [`corner_spread`]) at the cosine of half the
+/// corner's angle, so that the two are `gap` apart where they come closest, folded or laid flat.
+/// It reaches `depth` square to either edge, and starts in the
 /// corner's opening far enough out (half its width over the tangent of half the angle, and `gap`
 /// more) that its end there stays clear of both edges: beside each edge's end lies only the slit's
 /// side. Its four corners, in turn round it.
@@ -125,9 +142,9 @@ pub fn inside_corner_slit(outer: &Loop2, holes: &[Loop2], corner: Vec2, a: Vec2,
 /// slit that parts them there. The walls bend from the panel along the lines `a` and `b` on it,
 /// each its anchor on the panel and its bend, running the bend's length from the anchor's origin;
 /// the lines end at one point, within `near`: the corner. The slit is [`inside_corner_slit`]'s, the
-/// sheet's `gap` wide and wider by as much as either wall lies further out laid flat than unfolded
-/// about its sharp (its bend's allowance less twice its setback, the sheet `t` thick with K-factor
-/// `k`), reaching the deeper setback and `t` into the panel past the corner. The corner, the slit,
+/// sheet's `gap` wide and wider by as much as either wall reaches past its side toward the other
+/// ([`Bend::spread`], the sheet `t` thick with K-factor `k`), reaching the deeper setback and `t`
+/// into the panel past the corner. The corner, the slit,
 /// and for each line whether the corner lies at its end (else at its origin). `None` where the
 /// lines share no end, or the panel's material fills the corner.
 #[must_use]
@@ -149,7 +166,7 @@ pub fn opening_corner_slit(
     let (corner, far_a, end_a, far_b, end_b) = ends(a)
         .into_iter()
         .find_map(|(ca, fa, ea)| ends(b).into_iter().find(|(cb, ..)| ca.dist(*cb) <= near).map(|(_, fb, eb)| (ca, fa, ea, fb, eb)))?;
-    let spread = [a.1, b.1].iter().map(|bend| bend.allowance(t, k) - 2.0 * bend.setback(t)).fold(0.0, f64::max);
+    let spread = a.1.spread(t, k).max(b.1.spread(t, k));
     let depth = a.1.setback(t).max(b.1.setback(t)) + t;
     let slit = inside_corner_slit(outer, holes, corner, far_a, far_b, gap, spread, depth)?;
     Some((corner, slit, end_a, end_b))
@@ -232,7 +249,7 @@ pub fn opening_corner_apart(
     // The slit, as the panel leaves the corner once the square has gone.
     let mut without = holes.to_vec();
     without.push(Loop2::polygon(&square).ccw());
-    let spread = [bend_a, bend_b].iter().map(|bend| bend.allowance(t, k) - 2.0 * bend.setback(t)).fold(0.0, f64::max);
+    let spread = bend_a.spread(t, k).max(bend_b.spread(t, k));
     let depth = bend_a.setback(t).max(bend_b.setback(t)) + t;
     let slit = inside_corner_slit(outer, &without, corner, far_a, far_b, gap, spread, depth)?;
     Some(ApartCorner { corner, slit, at_end: (end_a, end_b), short: (short_a, short_b), square })
@@ -490,9 +507,11 @@ mod tests {
         let left = Anchor { panel: 0, origin: Vec2::new(0.0, 10.0), dir: Vec2::new(0.0, -1.0) };
         let (corner, slit, end_a, end_b) = opening_corner_slit(&outer, &holes, (&bottom, &b10), (&left, &b10), t, k, gap, 1e-9).unwrap();
         assert!(corner.dist(Vec2::ZERO) < 1e-12 && !end_a && end_b, "{corner:?} {end_a} {end_b}");
-        // The slit is the one the bends' allowance and setback ask for: a bend away from the
-        // material, R 1, its setback R tan 45° = 1, so it lies BA − 2 = 0.261 further out.
-        let spread = b10.allowance(t, k) - 2.0 * b10.setback(t);
+        // The slit is as wide as the bends ask for: a bend away from the material, R 1 and T 1,
+        // gets (2^⅔ − 1)^1.5 = 0.450 past its side folded, more than its BA − 2 = 0.261 laid flat.
+        let spread = (2.0_f64.det_powf(2.0 / 3.0) - 1.0).det_powf(1.5);
+        assert!((spread - 0.450_197).abs() < 1e-6 && (b10.spread(t, k) - spread).abs() < 1e-12, "{spread}, {}", b10.spread(t, k));
+        let spread = b10.spread(t, k);
         let want =
             inside_corner_slit(&outer, &holes, Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0), gap, spread, b10.setback(t) + t).unwrap();
         assert_eq!(slit, want);
@@ -550,7 +569,7 @@ mod tests {
         // The slit is the one walls meeting at a corner of a plain hole there are parted by:
         // the hole's own corner once the square has gone.
         let (plain, plain_holes) = holed();
-        let spread = b9.allowance(t, k) - 2.0 * b9.setback(t);
+        let spread = b9.spread(t, k);
         let want =
             inside_corner_slit(&plain, &plain_holes, Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0), gap, spread, b9.setback(t) + t).unwrap();
         assert!(found.slit.iter().zip(want).all(|(p, q)| p.dist(q) < 1e-12), "{:?} vs {want:?}", found.slit);

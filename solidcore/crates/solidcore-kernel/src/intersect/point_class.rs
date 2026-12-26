@@ -103,6 +103,20 @@
 //!   (`sm_SetXSectEdgeThroughPoint`), and kept only when certified to put the end within
 //!   half the vertex tolerance without pushing another valid end out; otherwise, and for a
 //!   curve kind neither edit applies to, the edge stays as upstream leaves it.
+//! - **A source point on a seam stays on it.** A vertex definition held by a seam edge of
+//!   one object has its position on that seam (`resolve_vertex_definition`). Its merge into
+//!   the other object ([`PointClassification::merge_into_brep`], told by
+//!   [`PointClassification::set_src_on_seam`]) keeps a vertex it makes by splitting an edge
+//!   at that position and grows its tolerance over the gap to the split point, where
+//!   upstream puts the vertex between the two. A vertex the object already had is merged as
+//!   upstream merges it, and so is, where a boolean was refused without that, a split
+//!   point whose own tolerance covers the seam point's neighbourhood
+//!   (`ContactReadings::on_loose_edges`). An existing spline edge on a sphere that a second body shares
+//!   is split about 1e-8 from the seam point, and the vertex between them was up to that far
+//!   beside the seam: the face's seam test refused it as an edge near the seam (test 36). Where
+//!   the split point and the seam point are one point but for rounding
+//!   ([`is_one_point_on_seam`]), the split point is on the seam already: the vertex stays
+//!   there, on the edge it splits, as upstream leaves it (solidcraft#38173).
 //! - **Mutable topology.** [`BrepMerge`] supplies an arena, resolved target,
 //!   handle mapping and notification environment for [`PointClassification::merge_into_brep`],
 //!   and [`CombineBrep`] the arena and notifications
@@ -201,7 +215,7 @@ use crate::geom::tol::{
 };
 use crate::intersect::curve_class::p5::ClassGeometryMut;
 use crate::kernel::Kernel;
-use crate::math::{max2, Point2, Point3, Vec3, BIG_DOUBLE};
+use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p4::{global_point_solve_starts, NoObject};
 use crate::surface::surface::{Surface, TrimCacheSlot};
@@ -531,6 +545,9 @@ pub struct PointClassification<O> {
     sss_point_flag: bool,
     /// `m_vSSSPoint`.
     sss_point: Point3,
+    /// Not upstream: the source point lies on a seam edge of the other object of its
+    /// vertex definition ([`Self::set_src_on_seam`]).
+    src_on_seam: bool,
 }
 
 /// A regular chart marker together with the complete material trim that it marks.
@@ -664,6 +681,7 @@ impl<O: ClassObject> PointClassification<O> {
             pre_snap_param: self.pre_snap_param,
             sss_point_flag: self.sss_point_flag,
             sss_point: self.sss_point,
+            src_on_seam: self.src_on_seam,
         })
     }
 
@@ -687,6 +705,7 @@ impl<O: ClassObject> PointClassification<O> {
             pre_snap_param: BIG_DOUBLE,
             sss_point_flag: false,
             sss_point: Point3::new(0.0, 0.0, 0.0),
+            src_on_seam: false,
         }
     }
 
@@ -710,6 +729,7 @@ impl<O: ClassObject> PointClassification<O> {
         self.pre_snap_param = BIG_DOUBLE;
         self.sss_point_flag = false;
         self.sss_point = Point3::new(0.0, 0.0, 0.0);
+        self.src_on_seam = false;
     }
 
     /// Copies everything from `other` except the surf/surf/surf point
@@ -1183,6 +1203,17 @@ impl<O: ClassObject> PointClassification<O> {
     pub fn set_sss_point(&mut self, sss_point: Point3) {
         self.sss_point_flag = true;
         self.sss_point = sss_point;
+    }
+
+    /// Not upstream: says whether the source point of the next [`Self::merge_into_brep`]
+    /// lies on a seam edge of the other object of the classification's vertex definition.
+    /// The vertex definition's imprint sets it for the merge into the object that does not
+    /// carry the seam and clears it afterwards
+    /// (`ProtoTopologyManager::imprint_vertex_definition`); the merge then keeps a vertex it
+    /// makes at the source point, unless the two are one point ([`is_one_point_on_seam`]).
+    /// An existing vertex is merged as without it.
+    pub fn set_src_on_seam(&mut self, src_on_seam: bool) {
+        self.src_on_seam = src_on_seam;
     }
 
     /// The zone tolerance of what was classified (`GetTolerance`, the obsolete name of
@@ -1921,6 +1952,30 @@ impl<O: ClassObject> PointClassification<O> {
                 zone_tol_3d: cover,
                 exact: gap < point.scaled_zero(),
             }
+        } else if self.src_on_seam
+            && !matches!(target, EntityRef::Vertex(_))
+            && !is_one_point_on_seam(point, src_point)
+            && goes_to_seam(k, v_tol, self.src_zone_tol_3d(), point.distance(src_point))
+        {
+            // Not upstream: the source point is the vertex definition's position, which its
+            // resolution put on a seam edge of the other object (`onto_seam`). A vertex this
+            // merge made (an edge's split point) stays there and its tolerance grows to
+            // cover the neighbourhood of the split point. The neighbourhood midpoint would
+            // leave the seam by half the gap's part across it, and the vertex of the result
+            // would be a near miss of the seam (`SmFace::Test #36`) once that part reaches
+            // 1e-9. Where the split point's own tolerance covers the source's neighbourhood (an
+            // edge read from a file up to 0.04 beside its face), the vertex moved to the seam
+            // no longer lies on its edge. Neither place is right for every part, so a boolean
+            // refused with this one is done again with the vertex left on the edge, as one the
+            // object already had is (`ContactReadings::on_loose_edges`). A vertex the object already had is merged as
+            // upstream merges it: it ends edges at its own point and keeps its place when its
+            // tolerance covers the source point.
+            let gap = point.distance(src_point);
+            MergedVertex {
+                position: src_point,
+                zone_tol_3d: max2(self.src_zone_tol_3d(), v_tol + gap),
+                exact: gap < point.scaled_zero(),
+            }
         } else {
             merge_vertex_neighborhood(
                 src_point,
@@ -2241,7 +2296,7 @@ fn merge_vertex_neighborhood(
     } else if src_zone_tol_3d >= v_zone_tol_3d + gap_size {
         // use SrcPt location and ZoneTol3d
         (src_point, src_zone_tol_3d)
-    } else if v_zone_tol_3d >= src_zone_tol_3d + gap_size {
+    } else if covers(v_zone_tol_3d, src_zone_tol_3d, gap_size) {
         // use VertexPt location and ZoneTol3d
         (v_point, v_zone_tol_3d)
     } else {
@@ -2258,6 +2313,35 @@ fn merge_vertex_neighborhood(
         zone_tol_3d,
         exact,
     }
+}
+
+/// Whether a split point at `zone_tol_3d`, `gap` away from a seam point at `src_zone_tol_3d`, is
+/// moved to the seam: always, except where its own tolerance covers the seam point's neighbourhood
+/// and the operation leaves such vertices on their edges (`ContactReadings::on_loose_edges`).
+fn goes_to_seam(k: &Kernel, zone_tol_3d: f64, src_zone_tol_3d: f64, gap: f64) -> bool {
+    !covers(zone_tol_3d, src_zone_tol_3d, gap) || !k.contact_readings().keeps_on_loose_edge()
+}
+
+/// Whether a neighbourhood of radius `zone_tol_3d` holds one of radius `other_zone_tol_3d` whose
+/// centre is `gap` away.
+fn covers(zone_tol_3d: f64, other_zone_tol_3d: f64, gap: f64) -> bool {
+    zone_tol_3d >= other_zone_tol_3d + gap
+}
+
+/// Not upstream (solidcraft#38173): whether a vertex at `point`, where a merge split an edge,
+/// is the point `on_seam` of another object's seam but for rounding. Two limits hold:
+/// - under the scaled zero of `point`, where [`merge_vertex_neighborhood`] takes the two for
+///   one point and leaves the vertex where it is, with no tolerance added;
+/// - under `1000 * EFF_ZERO`, where the face's seam test takes a vertex to be on the seam
+///   (`CurveClassification::has_near_misses`, `SmFace::Test #36`). That limit is a fixed
+///   length and the scaled zero grows with the coordinates, past it from 999 on.
+///
+/// Such a vertex needs no move onto the seam, and a move would only take it off the edge it
+/// splits: a loft's end arc split 1.6e-14 from the seam of a cylinder joined to it left a
+/// body whose thin shell was refused.
+fn is_one_point_on_seam(point: Point3, on_seam: Point3) -> bool {
+    use crate::geom::tol::ScaledZero;
+    point.distance(on_seam) < min2(point.scaled_zero(), 1000.0 * EFF_ZERO)
 }
 
 /// `SmSurface::EvaluateNormal(uv, TRUE, TRUE, normal)` (virtual).

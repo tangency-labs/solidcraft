@@ -8,7 +8,7 @@
     "ui.offset_curve_other_sketch": "اختر منحنى من رسم آخر: لا يمكن إزاحة منحنى من الرسم الذي يجري تعديله إلى داخله",
     "ui.offset_curve_pick_face": "اختر الوجه الذي يقع عليه المنحنى",
     "ui.offset_curve_pick_from": "اختر حافة للوجه، أو منحنى من رسم آخر يقع عليه",
-    "ui.offset_curve_tolerance_hint": "0.01 مم (الافتراضي)"
+    "ui.offset_curve_tolerance_hint": "0.01 mm (الافتراضي)"
   },
   "de": {
     "ui.edit_offset_curve": "Versatzkurve bearbeiten",
@@ -41,7 +41,7 @@
     "ui.offset_curve_other_sketch": "בחרו עקומה מסקיצה אחרת: אי אפשר להסיט עקומה של הסקיצה הנערכת אל תוכה",
     "ui.offset_curve_pick_face": "בחרו את הפאה שעליה מונחת העקומה",
     "ui.offset_curve_pick_from": "בחרו מקצוע של הפאה, או עקומה מסקיצה אחרת המונחת עליה",
-    "ui.offset_curve_tolerance_hint": "0.01 מ\"מ (ברירת מחדל)"
+    "ui.offset_curve_tolerance_hint": "0.01 mm (ברירת מחדל)"
   },
   "ja": {
     "ui.edit_offset_curve": "オフセット曲線を編集",
@@ -96,6 +96,6 @@
     "ui.offset_curve_other_sketch": "Виберіть криву іншого ескізу: криву ескізу, що редагується, не можна змістити в ньому самому",
     "ui.offset_curve_pick_face": "Виберіть грань, на якій лежить крива",
     "ui.offset_curve_pick_from": "Виберіть ребро грані або криву іншого ескізу, що лежить на ній",
-    "ui.offset_curve_tolerance_hint": "0.01 мм (типово)"
+    "ui.offset_curve_tolerance_hint": "0.01 mm (типово)"
   }
 }

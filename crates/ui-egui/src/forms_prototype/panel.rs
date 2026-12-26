@@ -69,6 +69,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Keep picking and sculpting modes above asynchronous status rows.
         ui.add_enabled_ui(!busy, |ui| {
             selection(app, ui);
+            edited_points(app, ui);
             controls::transform_mode(app, ui);
             if let Some(form) = app.session.forms_prototype.as_ref()
                 && (form.isolated || !app.session.model.state().bodies.is_empty() || !form.parts.is_empty())
@@ -92,6 +93,12 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         });
     }
+    // An insertion tool's own options, under its switches and above the status rows, so they stay in
+    // view and don't move as the status changes; refining faces waits under More.
+    let inserting = !modal && !profile && tools::active(app) && app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_none());
+    if inserting {
+        ui.add_enabled_ui(!busy, |ui| tools::show_options(app, ui, true));
+    }
     header_status(app, ui);
     if !modal {
         diagnostics::show_status(app, ui);
@@ -105,9 +112,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
             repair_settings(app, ui);
             return;
         }
-        // An insertion tool's own options; refining faces waits under More.
-        if !profile && tools::active(app) {
-            tools::show_options(app, ui, true);
+        if inserting {
             return;
         }
         if profile {
@@ -125,6 +130,25 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if app.forms_prototype.setting_pivot {
             ui.colored_label(t.accent, tr!(app, "forms.prototype.pivot_help"));
+        }
+    });
+}
+/// Edit Face's points lie on a net: the picked ones grow to their whole rows or columns, or to the
+/// block of the net between them.
+pub(super) fn net_lines(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let picked = app.forms_prototype.selected.len();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr!(app, "forms.edit_face.grow"));
+        for (name, label, help, least, grow) in [
+            ("forms_select_row", msg!("forms.edit_face.row"), msg!("forms.edit_face.row_help"), 1, selection::NetGrowth::Rows),
+            ("forms_select_column", msg!("forms.edit_face.column"), msg!("forms.edit_face.column_help"), 1, selection::NetGrowth::Columns),
+            ("forms_select_region", msg!("forms.edit_face.region"), msg!("forms.edit_face.region_help"), 2, selection::NetGrowth::Region),
+        ] {
+            let r = crate::ui_kit::button(ui, app.tr(label), crate::ui_kit::Button::Enabled(picked >= least));
+            crate::scenario::publish_handle(name, r.rect.center());
+            if r.backing_on_hover_text(app.tr(help)).clicked() {
+                selection::grow_on_net(app, grow);
+            }
         }
     });
 }
@@ -150,10 +174,14 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
             selection::expand(app, true);
         }
     });
+    if combine_preview::edit_face(app) {
+        net_lines(app, ui);
+    }
     freeze(app, ui);
     soft_selection::show(app, ui);
     controls::transform_frame(app, ui);
     translation_snap::show(app, ui);
+    translation_snap::show_scale(app, ui);
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.fit"), crate::ui_kit::Button::Normal).clicked() {
             fit(app);
@@ -188,7 +216,9 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
     section(app, ui, "forms.diagnostics.details", false, diagnostics::show_check);
     section(app, ui, "forms.prototype.display_section", false, display);
     section(app, ui, "forms.prototype.interchange", false, interchange::show);
-    ui.add(egui::Label::new(if profile { tr!(app, "forms.prototype.surface_short_help") } else { tr!(app, "forms.prototype.short_help") }).wrap());
+    let help = if profile { tr!(app, "forms.prototype.surface_short_help") } else { tr!(app, "forms.prototype.short_help") };
+    let help = crate::tool_modifiers::mac_key_names(ui.ctx(), help).into_owned();
+    ui.add(egui::Label::new(help).wrap());
 }
 fn repair_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.add(egui::Label::new(tr!(app, "forms.repair.retained")).wrap());
@@ -288,7 +318,8 @@ fn section(app: &mut SolveApp, ui: &mut egui::Ui, key: &'static str, open: bool,
     }
 }
 fn selection(app: &mut SolveApp, ui: &mut egui::Ui) {
-    ui.label(tr!(app, "forms.prototype.selection_filter")).backing_on_hover_text(tr!(app, "forms.prototype.region_help"));
+    let region_help = crate::tool_modifiers::mac_key_names(ui.ctx(), tr!(app, "forms.prototype.region_help")).into_owned();
+    ui.label(tr!(app, "forms.prototype.selection_filter")).backing_on_hover_text(region_help);
     ui.horizontal(|ui| {
         for (mode, key, handle) in [
             (Pick::All, "forms.prototype.all", "forms_pick_all"),
@@ -452,15 +483,35 @@ fn surface_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         run(app, "form.prototype.detach_surface", json!({}));
     }
 }
-fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
-    for (key, value) in [
-        ("forms.prototype.show_points", &mut app.forms_prototype.points),
-        ("forms.prototype.cage", &mut app.forms_prototype.cage),
-        ("forms.prototype.wire", &mut app.forms_prototype.wire),
-    ] {
-        let label = solidcraft_ui_text::tr_by_id(key);
-        crate::ui_kit::checkbox(ui, label, value);
+/// Surface or Cage: which points are drawn, picked and moved. Cage greys out, with the reason on
+/// hover, on a Form without a cage to edit.
+fn edited_points(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let reason = app.session.forms_prototype.as_ref().and_then(|form| cage::unavailable(form)).map(|key| app.tr(key).to_owned());
+    let label = tr!(app, "forms.cage.edit").to_owned();
+    let options = [msg!("forms.cage.surface"), msg!("forms.cage.cage")].map(|key| app.tr(key).to_owned());
+    let mut selected = usize::from(cage::on(app));
+    let changed = ui_kit::row(ui, &label, |ui| {
+        let segments = ui_kit::Segments {
+            disabled_reasons: &[None, reason.as_deref()],
+            targets: &["forms_edit_surface", "forms_edit_cage"],
+            compact: true,
+            ..Default::default()
+        };
+        ui_kit::segmented(ui, &mut selected, &[&options[0], &options[1]], segments)
+    });
+    if changed {
+        app.ui.forms_cage = selected == 1;
     }
+}
+pub(super) fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let label = tr!(app, "forms.prototype.cage_only").to_owned();
+    let (help, needs_cage) = (tr!(app, "forms.prototype.cage_only_help").to_owned(), tr!(app, "forms.prototype.cage_only_needs_cage").to_owned());
+    let r = ui.add_enabled_ui(cage::on(app), |ui| ui_kit::checkbox(ui, &label, &mut app.ui.forms_cage_only).backing_on_hover_text(help)).inner;
+    crate::scenario::publish_handle("forms_cage_only", r.backing_on_disabled_hover_text(needs_cage).rect.center());
+    // The cage always shows its points.
+    let surface = !cage::on(app);
+    ui.add_enabled_ui(surface, |ui| ui_kit::checkbox(ui, tr!("forms.prototype.show_points"), &mut app.forms_prototype.points));
+    ui_kit::checkbox(ui, tr!("forms.prototype.wire"), &mut app.forms_prototype.wire);
     let mut level = app.session.forms_prototype.as_ref().map_or(3, |f| f.levels);
     let old = level;
     let label = tr!(app, "forms.prototype.smoothness").to_owned();

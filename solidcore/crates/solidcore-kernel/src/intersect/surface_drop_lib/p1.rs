@@ -205,6 +205,9 @@ pub struct DropPt {
     /// line across which the surface is smooth and only `C0` in its parameters
     /// (`surface_drop_lib::knot_lines`), set by [`DropPt::set_properties`].
     pub on_knot_line: [bool; 2],
+    /// Not upstream (#29854): the singularity test reads the drop point as singular, but it
+    /// lies off the pole (`DropOffset::on_pole`), set by [`DropPt::set_properties`].
+    pub beside_pole: bool,
 }
 
 /// What [`DropPt::test_span_accuracy`] measured (`TestSpanAccuracy`'s outputs).
@@ -297,6 +300,7 @@ impl DropPt {
             entering_domain: None,
             drop_deriv_rtn: BIG_ULONG,
             on_knot_line: [false; 2],
+            beside_pole: false,
         };
         s.set_uninitialized();
         s.t = t;
@@ -336,6 +340,7 @@ impl DropPt {
         self.entering_domain = None;
         self.drop_deriv_rtn = BIG_ULONG;
         self.on_knot_line = [false; 2];
+        self.beside_pole = false;
     }
 
     /// True when the curve tangent drops to the surface within 3 degrees and without
@@ -1313,7 +1318,7 @@ pub struct IsoDrop {
 }
 
 impl IsoDrop {
-    const fn none() -> Self {
+    pub(super) const fn none() -> Self {
         Self {
             successful: false,
             max_drop_to_surf: 0.0,

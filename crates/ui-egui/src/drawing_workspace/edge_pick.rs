@@ -152,12 +152,32 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": edge}, "path": self.path})
     }
 
-    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
-    /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
-    /// engine measures but no centre to measure from.
-    pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
+    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model, or, on
+    /// `view`, the view draws it as a whole circle, by the same `whole_arc` test with the view's
+    /// basis that `drawing.dimension.add` falls back to for a `{centre}` pick (#35510), such as a
+    /// cross hole's rim seen along the hole. With no view (the Center Mark and Center Line tools,
+    /// whose commands want a centre in the model), only the model's circles and arcs.
+    pub(super) fn has_centre(&self, app: &SolveApp, view: Option<u64>) -> bool {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
+        let resolved = view.and_then(|view| app.session.drawing("drawing.inspect").ok()?.resolve_view(view).ok());
+        app.session.doc.edge_has_centre(&app.session.model, &pick, &self.path, resolved.as_ref().map(|r| &r.basis))
+    }
+
+    /// The outermost point of this pick's circle or arc along `axis`, a direction on `view`'s own
+    /// axes (the farthest that way with `high`), as `drawing.dimension.add` takes a corner of a
+    /// dimension measured along `axis`: named by the edge and the side, so another corner or arc
+    /// at that point doesn't take its place. `None` when the edge doesn't reach it.
+    pub(super) fn extreme(&self, app: &SolveApp, view: u64, axis: Vec2, high: bool) -> Option<Value> {
+        solidcraft_engine::cmd::drawing_picked_extreme(&app.session, view, &self.body, self.index(), &self.path, axis, high)?;
+        let side = if high { "high" } else { "low" };
+        Some(json!({"extreme": {"body": self.body, "index": self.index()}, "side": side, "path": self.path}))
+    }
+
+    /// The flat face beside this pick's edge that is square to `axis`, a direction on `view`'s own
+    /// axes, as `drawing.dimension.add` takes a face.
+    pub(super) fn face_across(&self, app: &SolveApp, view: u64, axis: Vec2) -> Option<Value> {
+        let face = solidcraft_engine::cmd::drawing_picked_face_across(&app.session, view, &self.body, self.index(), &self.path, axis)?;
+        Some(json!({"body": self.body, "index": face, "path": self.path}))
     }
 
     /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
@@ -203,17 +223,21 @@ impl Picked {
     /// One end of a straight edge as a corner: named by the edges of this body that meet there
     /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
     /// start point if no unique edge set names an end, or to the circle's centre when the edge is
-    /// a round edge seen edge-on (#25581).
-    pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
+    /// a round edge seen edge-on (#25581), or one `view` draws round ([`Picked::has_centre`]). In
+    /// detail view `view`, an end its region shows (#37054).
+    pub(super) fn end(&self, app: &SolveApp, view: u64) -> Option<Value> {
+        let ends = solidcraft_engine::cmd::drawing_ends_to_measure(&app.session, view, &self.body, self.index(), &self.path);
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
+        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path, &ends) {
             let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
             return Some(json!({"edges": edges, "path": self.path}));
         }
-        if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
-            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
+        if let Ok(line) = app.session.doc.edge_line(&app.session.model, &pick, &self.path)
+            && let Some(at) = ends.first().and_then(|&end| line.get(end))
+        {
+            return Some(json!({"point": [at.x, at.y, at.z], "path": self.path}));
         }
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
+        self.has_centre(app, Some(view)).then(|| self.centre())
     }
 }
 

@@ -30,7 +30,7 @@ const CONTAINERS: &[&str] = &["solidcraft-container/1", "solvecraft-container/1"
 /// The largest design file looked at, as the app's own cap on a design (`io::max_design`).
 const MAX_FILE: u64 = 2 << 30;
 /// More entries than any design the app writes (docs/design-container.md, "Bounds").
-const MAX_ENTRIES: usize = 10_000;
+const MAX_ENTRIES: usize = 65_534;
 const MAX_CONTAINER_JSON: u64 = 4 << 10;
 /// The saved picture's own bound is 256 KiB; a later, larger picture still fits.
 const MAX_PICTURE: u64 = 8 << 20;

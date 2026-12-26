@@ -35,13 +35,15 @@
 
 use solidcore::blend::fillet_executive::api::create_face_from_surface;
 use solidcore::geom::tol::USE_DEFAULT;
+use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_internal_point;
 use solidcore::query::continuity::{point_side, FaceSide};
 use solidcore::sweep::section_blend::{
-    section_blend_surface, section_frames_outward as kernel_frames, EndOrder, SectionFrame,
+    open_section_turns, section_blend_surface, section_frames_outward as kernel_frames, EndOrder,
+    SectionFrame,
 };
 use solidcore::topology::brep::p3::new_brep;
-use solidcore::Vec3;
+use solidcore::{SolidError, Vec3};
 
 use crate::body::{finish, Body, Expect};
 use crate::continuity::{ContinuityTolerances, SeamReport, MAX_STATIONS, MIN_STATIONS};
@@ -160,7 +162,7 @@ pub fn blend_edges(
                 (Ok(a), Ok(b)) => (a, b),
                 (Err(e), _) | (_, Err(e)) => return Ok(Err(status(e))),
             };
-            match crossed(&first, &second) {
+            match crossed(k, &first, &second) {
                 Ok(true) => second.reverse(),
                 Ok(false) => {}
                 Err(e) => return Ok(Err(e)),
@@ -192,23 +194,25 @@ fn end_order(c: Continuity) -> EndOrder {
 }
 
 /// Whether the second section's stations, as they run, pair the first's ends with the farther
-/// ends: the first section's start is nearer the second's end than its start, and the first's
-/// end nearer the second's start than its end ([`crate::measure::point_distance`], the
-/// kernel's). Where the two ends disagree the stations are kept as they run.
+/// ends, the kernel's rule for turning an open section round
+/// ([`solidcore::sweep::section_blend::open_section_turns`]): the two ends together lie farther
+/// apart as they run than crosswise. Both ends are judged together, so edges of different
+/// lengths, or shifted along each other, are paired the right way round (#35705). A tie, and a
+/// closed edge (no ends to pair), keep the stations as they run.
 ///
 /// # Errors
-/// Those of the distances (a station not finite).
-fn crossed(first: &[SectionFrame], second: &[SectionFrame]) -> Result<bool> {
+/// Those of the kernel's rule (a station not finite).
+fn crossed(k: &Kernel, first: &[SectionFrame], second: &[SectionFrame]) -> Result<bool> {
     let (Some(a0), Some(a1), Some(b0), Some(b1)) =
         (first.first(), first.last(), second.first(), second.last())
     else {
         return Ok(false);
     };
-    let at = |f: &SectionFrame| [f.p.x, f.p.y, f.p.z];
-    let apart = |f: &SectionFrame, g: &SectionFrame| {
-        crate::measure::point_distance(at(f), at(g)).map(|d| d.value)
-    };
-    Ok(apart(a0, b1)? < apart(a0, b0)? && apart(a1, b0)? < apart(a1, b1)?)
+    match open_section_turns(k, &[[a0.p, a1.p], [b0.p, b1.p]]) {
+        Ok(turns) => Ok(turns.get(1).copied().unwrap_or(false)),
+        Err(SolidError::Unsupported { .. }) => Ok(false),
+        Err(e) => Err(status(e)),
+    }
 }
 
 /// The seam `blend` makes with each side's sheet: the blend and copies of the sheets in one body,

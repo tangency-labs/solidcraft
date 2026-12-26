@@ -158,7 +158,10 @@ sum of 2e-5 keeps the sliver of its bottom face past the edge, its arc 2.0000000
 edge at the apex, and samples 1.7e-6 beside the apex read 1.99999997e-5 (#30012).
 
 A containment ray starts from a sampled face. A face with no interior sampling iso line supplies
-no ray. The containment test can still use the other faces to decide (Brep 12).
+no ray. The containment test can still use the other faces to decide (Brep 12). The first ray that
+decides speaks for the whole shell, which is right only when no other shell crosses it. Before the
+conversion of a mesh to a faceted solid builds the body, it proves on the mesh's facets that the
+outer shell a cavity lies in does not cross it (`mesh_reduce/nesting.rs`).
 
 A shell is closed (`Shell::is_closed`, `topology/shell.rs`) when a face use's mate lies in another
 shell: in the radial-edge structure the two sides of a closed shell's faces belong to the shells of
@@ -496,6 +499,12 @@ and the tolerance pass.
 
 **Open.**
 - Gaps are sampled (20 samples), not enclosed; every growth path of §8 rests on them.
+- A file import raises an edge's tolerance over a trim by a sampled distance, not an enclosed one: for
+  every trim a face is read with (`Kernel::with_sampled_trim_raise`), and, where the faces of a part
+  with very long edges are sewn, for the trims of those edges (`Kernel::with_long_trims_sampled`). A
+  proof fast enough for them removes both.
+- In every command, the proof of a trim of an edge of more than 4,096 knots stops at a number of
+  pieces (`trim_raise_distance`). Where they run out, the raise is the measured one.
 - No growth is recorded on the body. Imported data (the healer, the stitch) grows to the gap; a
   construction refuses a measured gap past the tolerances its two inputs certify
   (`ToleranceGrowthPastBound`, or `EdgeMergeOverreaches` in the imprint), and the lens collapse

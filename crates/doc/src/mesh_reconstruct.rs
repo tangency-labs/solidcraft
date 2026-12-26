@@ -6,6 +6,7 @@
 
 use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
 use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
+use solidcraft_feature_mesh_fit::untessellator::{Reconstruction, reconstruct_watched};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
 use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES};
@@ -20,13 +21,19 @@ pub(crate) struct Reconstructed {
     pub facet_faces: usize,
     /// The tolerance the surfaces were fitted to (mm), after the fitter's limits.
     pub tolerance: f64,
+    /// Places read as two bands of cylinders or cones that could also be one round face.
+    pub also_round: usize,
+    /// Round faces that could also be two bands of cylinders or cones.
+    pub also_bands: usize,
+    /// How far those faces are from the middles of the sides of the mesh's facets, at most (mm).
+    pub also_bands_off: f64,
 }
 
 /// `triangles` over `positions` rebuilt as a solid on fitted primitives within `tolerance` (mm).
 ///
 /// # Errors
-/// A malformed, too large, open or several-body mesh (the fitter's words), or a solid the kernel
-/// does not build.
+/// A malformed, too large, open or several-body mesh (the fitter's words), a solid the kernel does
+/// not build, or one whose volume is not the mesh's ([`holds_the_meshs_volume`]).
 pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<Reconstructed, KernelError> {
     if triangles.len() > MAX_TRIANGLES {
         return Err(KernelError::Invalid(format!("the mesh has {} triangles, more than {MAX_TRIANGLES}", triangles.len())));
@@ -41,14 +48,62 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
         }
     };
     let watch = Watch::new(&cancelled, &progress);
-    let fitted = solidcraft_kernel::guard("mesh fitting", || {
-        solidcraft_feature_mesh_fit::untessellator::reconstruct_watched(&points, triangles, tolerance, &watch).map_err(|e| match e {
-            Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
-            Error::Refused(why) => KernelError::Invalid(why),
-        })
-    })?;
+    let refused = |e: Error| match e {
+        Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
+        Error::Refused(why) => KernelError::Invalid(why),
+    };
+    let mut fitted = solidcraft_kernel::guard("mesh fitting", || reconstruct_watched(&points, triangles, tolerance, &watch).map_err(refused))?;
+    // The kernel's check refuses some solids of the right shape: a round read by the rows of facets
+    // beside it, or a wall read as a cone. The mesh is then built without such a reading, as it was
+    // before there was one, so that what converted still does. The bar has run its course.
+    let quiet = |_: Stage, _: usize, _: usize| {};
+    let again = Watch::new(&cancelled, &quiet);
+    let mut refusal = None;
+    loop {
+        // the first choice is the likeliest, so what is said of it is what the user reads
+        let why = match built(&fitted) {
+            Err(why) if !cancelled() => refusal.take().unwrap_or(why),
+            made => return made,
+        };
+        fitted = match solidcraft_kernel::guard("mesh fitting", || fitted.or_else(&again).map_err(refused)) {
+            Ok(Some(other)) => other,
+            Err(e) if cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Err(why),
+        };
+        refusal = Some(why);
+    }
+}
+
+/// The fitter's solid as a body, with what was read of the mesh.
+fn built(fitted: &Reconstruction) -> Result<Reconstructed, KernelError> {
     let body = solidcraft_kernel::solid_from_faces(&solid(&fitted.brep))?;
-    Ok(Reconstructed { body, surface_faces: fitted.brep.surface_faces(), facet_faces: fitted.brep.facet_faces(), tolerance: fitted.tolerance })
+    // A solid that cannot be measured is kept, as it was before its volume was compared.
+    if let Ok(measured) = solidcraft_kernel::measure(&body) {
+        holds_the_meshs_volume(measured.volume, fitted.brep.mesh_volume, fitted.brep.volume_gap)?;
+    }
+    Ok(Reconstructed {
+        body,
+        surface_faces: fitted.brep.surface_faces(),
+        facet_faces: fitted.brep.facet_faces(),
+        tolerance: fitted.tolerance,
+        also_round: fitted.also_round,
+        also_bands: fitted.also_bands,
+        also_bands_off: fitted.also_bands_off,
+    })
+}
+
+/// Refuses a solid whose `volume` differs from its `mesh`'s by more than `gap`, the most that can lie
+/// between the facets and the surfaces fitted to them (all mm³): one of its faces is then not
+/// where the facets it replaces are, such as the other side of its ball.
+fn holds_the_meshs_volume(volume: f64, mesh: f64, gap: f64) -> Result<(), KernelError> {
+    // The rounding of the two volumes themselves, where a mesh of planes leaves next to no gap.
+    let off = (volume - mesh).abs();
+    if off <= gap + 1e-9 * mesh.abs() || !(off.is_finite() && gap.is_finite()) {
+        return Ok(());
+    }
+    Err(KernelError::Invalid(format!(
+        "the reconstructed solid is not the mesh's shape: its volume is {volume:.2} mm³, the mesh's {mesh:.2} mm³, and its surfaces can account for {gap:.2} mm³ between them: convert the mesh with the Standard method instead"
+    )))
 }
 
 /// The steps of the one progress bar Reconstruct shows: the fitter's stages one after another, so
@@ -114,6 +169,16 @@ fn solid(b: &Brep) -> faces::Solid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two balls of radius 8 and 7 joined 8.5 apart are 3159.47 mm³ and share 421.95 mm³. Their
+    /// surface is about 1100 mm², so facets within 0.05 mm of it account for some 55 mm³: the part
+    /// they share is refused, and the balls are not.
+    #[test]
+    fn a_solid_that_is_not_the_meshs_volume_is_refused_with_both() {
+        assert!(holds_the_meshs_volume(3159.47, 3140.0, 55.0).is_ok());
+        let refused = holds_the_meshs_volume(421.95, 3140.0, 55.0).unwrap_err().to_string();
+        assert!(refused.contains("421.95") && refused.contains("3140.00") && refused.contains("Standard method"), "{refused}");
+    }
 
     /// The bar only moves forward through the stages, whatever their counts, and ends full.
     #[test]

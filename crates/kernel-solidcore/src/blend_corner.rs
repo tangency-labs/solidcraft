@@ -619,35 +619,40 @@ mod tests {
     }
 
     /// A 40 x 80 x 27 box (and the same shelled 1 mm, open at the top) with its bottom edges
-    /// rounded R2 as four separate fillets (mitred at the bottom corners), then one vertical
-    /// edge R2: the same solid whichever of its picks comes first. Horizontal sections: below
+    /// rounded R2, and then `verticals` of its vertical edges R2 as well. Horizontal sections: below
     /// z = r above the bottom, s up, the rectangle moved in by d = r − ρ, ρ = √(r² − (r − s)²),
-    /// with the rounded corner a quarter disc of radius ρ less than its square (the sphere octant
+    /// with a rounded corner a quarter disc of radius ρ less than its square (the sphere octant
     /// where the three rounds meet); above, the rectangle less that corner at r. With
     /// ∫ ρ = π r² / 4, ∫ ρ² = 2 r³ / 3, ∫ d = r² (1 − π/4) and ∫ d² = r³ (5/3 − π/2) over the
-    /// bottom r. The shell's cavity, 38 x 78 x 26, lies clear of both rounds (the bottom round's
+    /// bottom r. The shell's cavity, 38 x 78 x 26, lies clear of the rounds (the bottom round's
     /// arc passes 2 − √2 from the outer corner along the diagonal, the cavity's corner 1).
-    #[test]
-    fn issue2422_vertical_after_separate_bottom_rounds() {
+    fn issue2422_boxes(verticals: f64) -> [(Body, f64); 2] {
         use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
         let origin = Vec3::new(-5.0, 7.2, -2.0);
         let (l, w, h, r) = (40.0, 80.0, 27.0, 2.0);
         let b = box_solid(origin, origin + Vec3::new(l, w, h)).unwrap();
-        let bottom = [Vec3::new(15.0, 7.2, -2.0), Vec3::new(35.0, 47.2, -2.0), Vec3::new(15.0, 87.2, -2.0), Vec3::new(-5.0, 47.2, -2.0)];
         let spandrel = 1.0 - FRAC_PI_4;
-        let solid = l * w * r - 2.0 * (l + w) * r * r * spandrel + 4.0 * r * r * r * (5.0 / 3.0 - FRAC_PI_2) - spandrel * 2.0 * r * r * r / 3.0
-            + (h - r) * (l * w - spandrel * r * r);
+        let solid = l * w * r - 2.0 * (l + w) * r * r * spandrel + 4.0 * r * r * r * (5.0 / 3.0 - FRAC_PI_2)
+            - verticals * spandrel * 2.0 * r * r * r / 3.0
+            + (h - r) * (l * w - verticals * spandrel * r * r);
         let cavity = (l - 2.0) * (w - 2.0) * (h - 1.0);
+        let shelled = crate::shell(&b, &[Vec3::new(15.0, 47.2, 25.0)], 1.0).unwrap();
+        [(b, solid), (shelled, solid - cavity)]
+    }
+
+    const ISSUE2422_BOTTOM: [Vec3; 4] =
+        [Vec3::new(15.0, 7.2, -2.0), Vec3::new(35.0, 47.2, -2.0), Vec3::new(15.0, 87.2, -2.0), Vec3::new(-5.0, 47.2, -2.0)];
+
+    /// The bottom edges rounded together (mitred at the bottom corners), then one vertical edge:
+    /// the same solid ([`issue2422_boxes`]) whichever of the reported picks, the vertical edge and
+    /// the mitre's seam below it, comes first.
+    #[test]
+    fn issue2422_vertical_after_mitred_bottom_rounds() {
         // The issue has no design attached. Reconstruct its outside corner and bottom mitre,
         // using the reported picks, with and without the open cavity visible in the screenshot.
         let picks = [Vec3::new(-5.0, 87.2, 12.5), Vec3::new(-4.283446394180081, 86.48344639418008, -1.5001085324947512)];
-        for (base, want) in [(b.clone(), solid), (crate::shell(&b, &[Vec3::new(15.0, 47.2, 25.0)], 1.0).unwrap(), solid - cavity)] {
-            // Each fillet with its tangent chain, as the Fillet feature asks for it by default
-            // (tangent propagation).
-            let mut rounded = base;
-            for edge in bottom {
-                rounded = fillet(&rounded, &crate::tangent_chain(&rounded, &[edge]).unwrap(), 2.0).unwrap();
-            }
+        for (base, want) in issue2422_boxes(1.0) {
+            let rounded = fillet(&base, &ISSUE2422_BOTTOM, 2.0).unwrap();
             for selection in [&picks[..1], &picks[..], &[picks[1], picks[0]][..]] {
                 let result = fillet(&rounded, &crate::tangent_chain(&rounded, selection).unwrap(), 2.0).unwrap();
                 assert!(result.validity().is_empty(), "{:?}", result.validity());
@@ -655,6 +660,22 @@ mod tests {
                 assert_eq!(result.classify_point(Vec3::new(-4.9, 87.1, 10.0)).unwrap(), crate::PointClass::Outside);
                 assert_eq!(result.classify_point(Vec3::new(-4.1, 86.3, 10.0)).unwrap(), crate::PointClass::Inside);
             }
+        }
+    }
+
+    /// The bottom edges rounded one after another, each with its tangent chain as the Fillet
+    /// feature rounds by default: from the second on, the edge runs on round the end arc of the
+    /// round before it and up the vertical edge there, so the four rounds take the four vertical
+    /// edges with them and leave no mitre ([`issue2422_boxes`] with all four).
+    #[test]
+    fn issue2422_separate_bottom_rounds_take_the_vertical_edges_with_them() {
+        for (base, want) in issue2422_boxes(4.0) {
+            let mut rounded = base;
+            for edge in ISSUE2422_BOTTOM {
+                rounded = fillet(&rounded, &crate::tangent_chain(&rounded, &[edge]).unwrap(), 2.0).unwrap();
+            }
+            assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
+            assert!((vol(&rounded) - want).abs() < 1e-6 * want, "{} vs {want}", vol(&rounded));
         }
     }
 
@@ -754,14 +775,24 @@ mod tests {
         // Not a size: errors, no panic. Large but fitting is fine.
         assert!(fillet_radii(&bx, &[(a, 15.0), (b, 2.0)]).is_ok_and(|r| r.unmeshed_faces() == 0));
         // R25 on a overflows both its faces and goes first: its circle about (x, z) = (-5, -5)
-        // takes all of the top, and with it b, which is gone. What is left is R25's alone: the
-        // square [0, 20]² inside that circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5),
-        // along 20.
+        // takes all of the top, and with it b. R25's alone leaves the square [0, 20]² inside that
+        // circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5), along 20. b's own R2 takes
+        // off more, and is built too (#33887): at a height z = 18 + 2 sin s it goes 2 (1 − cos s)
+        // deep from b's side, over the √(625 − (z + 5)²) − 5 the circle leaves there, up to the
+        // circle's top z = √600 − 5.
         let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).det_asin());
         let w = 600f64.sqrt();
-        let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0));
+        let last = ((w - 23.0) / 2.0).det_asin();
+        let strip = |s: f64| {
+            let z = 23.0 + 2.0 * s.det_sin();
+            2.0 * (1.0 - s.det_cos()) * ((625.0 - z * z).max(0.0).sqrt() - 5.0) * 2.0 * s.det_cos()
+        };
+        let h = last / 4000.0;
+        let inner: f64 = (1..4000).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * strip(f64::from(i) * h)).sum();
+        let own = (strip(0.0) + inner + strip(last)) * h / 3.0;
+        let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0)) - own;
         let r = fillet_radii(&bx, &[(a, 25.0), (b, 2.0)]).unwrap();
-        assert!((vol(&r) - want).abs() < 1e-9 * want, "{} vs {want}", vol(&r));
+        assert!((vol(&r) - want).abs() < 1e-7 * want, "{} vs {want}", vol(&r));
         assert!(fillet_radii(&bx, &[(a, f64::NAN)]).is_err());
         assert!(fillet_radii(&bx, &[(a, 0.0)]).is_err());
         assert!(fillet_radii(&bx, &[]).is_err());

@@ -454,6 +454,9 @@ pub enum HeldSplitTool<'a> {
         curves: &'a [Vec<crate::Seg2>],
         /// The direction they are swept along.
         along: Option<crate::Vec3>,
+        /// Which segments carry on the one before as one curve, as
+        /// [`crate::SplitTool::Curves`] says.
+        one_curve: &'a [Vec<bool>],
     },
     /// Curves in space, each swept along its own direction, as [`crate::SplitTool::Curves3d`]
     /// says.
@@ -1089,8 +1092,15 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
 
     /// Rounds of the edges of `body` nearest `edges` that are `chord` wide across, contact to
     /// contact, their radius following the face angle along each edge; held by this kernel, with
-    /// its history over `[body]`. `None`: the router runs solidcore's.
-    fn fillet_chord(&self, _body: &dyn HeldBody, _edges: &[crate::Vec3], _chord: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+    /// its history over `[body]`; with it the picks whose edges are gone, as
+    /// [`HeldKernel::fillet_removing`] gives them. `None`: the router runs solidcore's.
+    #[allow(clippy::type_complexity)]
+    fn fillet_chord(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _chord: f64,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<crate::Vec3>), BackendError>> {
         None
     }
 
@@ -1104,7 +1114,9 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// more rounded edges meet, are curvature-continuous patches set back from the vertices
     /// nearest each point of `setbacks` by its distance; the rounds' own sections circular, or
     /// curvature-continuous too with `curvature`. Held by this kernel, with its history over
-    /// `[body]`. `None`: the router runs solidcore's.
+    /// `[body]`; with it the picks whose edges are gone, as [`HeldKernel::fillet_removing`]
+    /// gives them. `None`: the router runs solidcore's.
+    #[allow(clippy::type_complexity)]
     fn fillet_g2_corners(
         &self,
         _body: &dyn HeldBody,
@@ -1112,7 +1124,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _radius: f64,
         _setbacks: &[(crate::Vec3, f64)],
         _curvature: bool,
-    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<crate::Vec3>), BackendError>> {
         None
     }
 
@@ -1320,7 +1332,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _d1: f64,
         _side: crate::ChamferSide,
-        _flip: bool,
+        _first: crate::FirstFace,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

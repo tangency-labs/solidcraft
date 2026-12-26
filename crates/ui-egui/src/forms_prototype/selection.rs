@@ -232,6 +232,27 @@ pub(super) fn cancel_press(app: &mut SolveApp) {
     app.forms_prototype.selection.pending = None;
     app.forms_prototype.selection.blocked_drag = None;
 }
+/// How the picked points of an open Edit Face grow on the face's net.
+#[derive(Clone, Copy)]
+pub(super) enum NetGrowth {
+    Rows,
+    Columns,
+    Region,
+}
+/// The picked points of an open Edit Face, grown on the face's net.
+pub(super) fn grow_on_net(app: &mut SolveApp, growth: NetGrowth) {
+    use solidcraft_engine::forms_prototype::NetLine;
+    let Some(source) = app.session.forms_prototype.as_ref().and_then(|form| form.edit_face.as_ref()) else { return };
+    let picked: BTreeSet<usize> = app.forms_prototype.selected.iter().copied().collect();
+    let grown = match growth {
+        NetGrowth::Rows => source.whole_lines(&picked, NetLine::Row),
+        NetGrowth::Columns => source.whole_lines(&picked, NetLine::Column),
+        NetGrowth::Region => source.region(&picked),
+    };
+    app.forms_prototype.elements = grown.into_iter().map(Element::Vertex).collect();
+    app.forms_prototype.pivot = None;
+    sync(app);
+}
 pub(super) fn expand(app: &mut SolveApp, connected: bool) {
     let Some(form) = &app.session.forms_prototype else { return };
     let mut selected = app.forms_prototype.elements.clone();
@@ -286,6 +307,7 @@ struct RegionKey {
     pick: Pick,
     lasso: bool,
     greedy: bool,
+    cage: bool,
 }
 impl RegionKey {
     fn current(app: &SolveApp) -> Option<Self> {
@@ -305,6 +327,7 @@ impl RegionKey {
             pick: app.forms_prototype.pick,
             lasso: app.ui.lasso_select,
             greedy: app.preferences.forms_greedy_selection,
+            cage: cage::on(app),
         })
     }
 }
@@ -590,7 +613,8 @@ fn finish_region(app: &mut SolveApp, proj: &Proj, drag: RegionDrag, result: Regi
                 return;
             }
         };
-        if !valid_region(app, &found) {
+        // The cage is picked from the Form itself, so it needs no fitted CAD to be checked against.
+        if !drag.key.cage && !valid_region(app, &found) {
             let error = tr!(app, "forms.prototype.region_invalid").to_owned();
             report_region_error(app, error);
             return;
@@ -740,6 +764,11 @@ fn release_region(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, mut drag
     // Tiny clicks and overlong outlines never capture or classify geometry.
     if !drag.moved || drag.exceeded {
         finish_region(app, proj, drag, Ok(BTreeSet::new()));
+        return;
+    }
+    if drag.key.cage {
+        let found = cage::boxed(app, proj, &drag.shape);
+        finish_region(app, proj, drag, Ok(found));
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]

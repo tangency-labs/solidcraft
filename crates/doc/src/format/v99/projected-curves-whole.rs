@@ -8,6 +8,9 @@
 //! the ring there.
 use serde_json::Value;
 
+/// Each feature by itself; one it changes has one of these words (see `README.md`).
+pub const EACH_FEATURE: &[&str] = &["on_surface"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(Value::Array(features)) = v.get_mut("features") else {
         return Ok(());
