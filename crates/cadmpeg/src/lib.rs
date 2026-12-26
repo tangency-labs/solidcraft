@@ -81,6 +81,8 @@ pub struct DesignHistory {
     /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
     /// import, only sketches or other edges.
     pub faces: usize,
+    /// The note that the file's drawings do not come in, when it holds any.
+    pub drawings_note: Option<String>,
     /// The shapes the file stores for the states of its design, read when asked for.
     pub stored: StoredShapes,
 }
@@ -318,6 +320,10 @@ pub enum ExchangeError {
     /// The file is larger than [`ImportOptions::max_bytes`].
     #[error("{0}")]
     TooLarge(String),
+    /// The decoder exceeded its retained-byte budget. The import size setting scales this
+    /// budget, but cannot help with an allocation failure or a fixed structural limit.
+    #[error("{detail}")]
+    ImportMemory { detail: String, required: u64 },
     /// The contents are not the format asked for, or no format cadmpeg reads.
     #[error("{0}")]
     WrongFormat(String),

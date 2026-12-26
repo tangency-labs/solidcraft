@@ -137,7 +137,7 @@ pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str,
         body_index: None,
     };
     let mut body_names = Vec::new();
-    avoid_stale_body_names(s, &kind, Some(&imp), &mut body_names);
+    avoid_stale_body_names(s, &kind, Some(&imp), &[], &Default::default(), &mut body_names);
     let id = s.doc_mut().add_feature(kind, Some(feature_name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = component;
@@ -461,7 +461,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     let links = (!f.link_faces.is_empty()).then(|| by_new_index(&slots, &f.link_faces));
     let threads = (!f.link_threads.is_empty()).then(|| by_new_index(&slots, &f.link_threads));
     let unchanged = names == f.body_names
-        && links.as_ref().is_none_or(|l| *l == f.link_faces)
+        && links.as_ref().is_none_or(|l| *l == *f.link_faces)
         && threads.as_ref().is_none_or(|t| *t == f.link_threads)
         && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if *components == tree && *stored == skip);
     if unchanged {
@@ -469,7 +469,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     }
     f.body_names = names;
     if let Some(links) = links {
-        f.link_faces = links;
+        f.link_faces = links.into();
     }
     if let Some(threads) = threads {
         f.link_threads = threads;
@@ -758,7 +758,7 @@ pub(crate) fn add_into_component(
         skip.sort_unstable();
         skip.dedup();
     }
-    avoid_stale_body_names(s, &kind, imp, &mut body_names);
+    avoid_stale_body_names(s, &kind, imp, &[], &Default::default(), &mut body_names);
     // The bodies' names, as the feature will give them (checked once it is built).
     let names = match (&kind, imp) {
         (FeatureKind::Import { skip, .. }, Some(imp)) => solidcraft_doc::import_body_names(&s.model.state(), &body_names, imp, skip),
@@ -1176,9 +1176,19 @@ fn slot_base_name<'a>(body_names: &'a [String], index: usize, fallback: &'a str)
 /// `body_components` or `body_offsets`. Those maps are design-wide and keyed by name, so removing
 /// or overwriting an entry would change the ownership or frame of an earlier body of that name at
 /// earlier points in the timeline. Naming the new body past those entries keeps earlier timeline
-/// states unchanged and puts the new body in this import's component and frame.
-fn avoid_stale_body_names(s: &Session, kind: &FeatureKind, imp: Option<&StepImport>, body_names: &mut Vec<String>) {
-    if s.doc.body_components.is_empty() && s.doc.body_offsets.is_empty() {
+/// states unchanged and puts the new body in this import's component and frame. `also_taken`
+/// are names of bodies added before these that the model does not have yet. `also_held` are
+/// names to number past like those with an entry: a caller that is about to write entries passes
+/// the names older bodies have without one.
+pub(crate) fn avoid_stale_body_names(
+    s: &Session,
+    kind: &FeatureKind,
+    imp: Option<&StepImport>,
+    also_taken: &[String],
+    also_held: &std::collections::HashSet<String>,
+    body_names: &mut Vec<String>,
+) {
+    if s.doc.body_components.is_empty() && s.doc.body_offsets.is_empty() && also_held.is_empty() {
         return;
     }
     let slots: Vec<(usize, String)> = match (kind, imp) {
@@ -1203,13 +1213,14 @@ fn avoid_stale_body_names(s: &Session, kind: &FeatureKind, imp: Option<&StepImpo
     // Names the evaluator sees as taken before this import (live bodies plus trailing kept names),
     // updated as each slot claims a name so later slots see the same numbering as `BodyNames`.
     let mut eval_taken: std::collections::HashSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
+    eval_taken.extend(also_taken.iter().cloned());
     if let Some(imp) = imp {
         for kept in body_names.iter().skip(imp.bodies.len()).map(|n| n.trim()).filter(|n| !n.is_empty()) {
             eval_taken.insert(kept.to_string());
         }
     }
     let mut next: HashMap<String, u64> = HashMap::new();
-    let has_owner = |name: &str| s.doc.body_components.contains_key(name) || s.doc.body_offsets.contains_key(name);
+    let has_owner = |name: &str| s.doc.body_components.contains_key(name) || s.doc.body_offsets.contains_key(name) || also_held.contains(name);
     for (k, base) in slots {
         let (natural, next_i) = if !eval_taken.contains(&base) {
             (base.clone(), None)
