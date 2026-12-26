@@ -630,6 +630,11 @@ fn coplanar_flat_panel_wall(
     matched == 1
 }
 
+/// Whether `u` and `v` run parallel within `tol` over a body of size `size`.
+fn parallel(u: Vec3, v: Vec3, size: f64, tol: f64) -> bool {
+    cad_geom::affine::lines_angle_deg(u.into(), v.into()).is_some_and(|a| a.to_radians() * size <= tol)
+}
+
 /// Which of the panel's two faces the walls `group` reach, and whether they reach any other face
 /// but their own.
 fn meets(now: &Body, q: &Query, frame: &Rigid3, t: f64, group: &[usize], tol: f64) -> (bool, bool, bool) {
@@ -644,8 +649,8 @@ fn meets(now: &Body, q: &Query, frame: &Rigid3, t: f64, group: &[usize], tol: f6
                     continue;
                 }
                 let depth = match face_surface(now, g) {
-                    Some(FaceSurface::Plane { normal, point }) if normal.vec().cross(frame.z).len() * size <= tol => {
-                        Some((point - frame.shift).dot(frame.z))
+                    Some(FaceSurface::Plane { normal, point }) if parallel(normal.vec(), frame.z, size, tol) => {
+                        Some(cad_geom::vector::distance_along(point.into(), frame.shift.into(), frame.z.into()))
                     }
                     _ => None,
                 };
@@ -724,7 +729,7 @@ fn lying(
         return Ok((bands, read));
     }
     let size = now.size();
-    let parallel = |u: Vec3, v: Vec3| u.cross(v).len() * size <= tol;
+    let parallel = |u: Vec3, v: Vec3| parallel(u, v, size, tol);
     for group in components(q, here).map_err(|e| e.to_string())? {
         let Some((o, a, r)) = group.iter().find_map(|f| match lean(now, *f, frame, t, tol) {
             Lean::Lying(o, a, r) => Some((o, a, r)),

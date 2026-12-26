@@ -376,7 +376,7 @@ crates/doc/src/sheet_surface_cuts.rs:held dot=2,normalized=1
 crates/doc/src/sheet_surface_cuts.rs:lean cross=1,dot=1
 crates/doc/src/sheet_surface_cuts.rs:lift components=5
 crates/doc/src/sheet_surface_cuts.rs:line_near cross=1,dot=2,normalized=1
-crates/doc/src/sheet_surface_cuts.rs:lying cross=1,dot=8,normalized=1
+crates/doc/src/sheet_surface_cuts.rs:lying dot=7,normalized=1
 crates/doc/src/sheet_surface_cuts.rs:near_each_other components=4
 crates/doc/src/sheet_surface_cuts.rs:on_panel components=5,cross=1,dot=2
 crates/doc/src/sheet_surface_cuts.rs:ray_crossings components=8,powi=1,sqrt=1

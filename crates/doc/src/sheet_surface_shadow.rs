@@ -834,13 +834,7 @@ fn runs_on_to(now: &Body, q: &Query, slab: &dyn Fibers, f: usize, side: f64, tol
     let axis = axis.vec();
     // The wall's point `s` on from `p`, along the axis or round it.
     let on = |p: Vec3, round: bool, s: f64| {
-        if !round {
-            return p + axis * s;
-        }
-        let along = axis * (p - origin).dot(axis);
-        let out = p - origin - along;
-        let (sin, cos) = (s / radius).det_sin_cos();
-        origin + along + out * cos + axis.cross(out) * sin
+        if round { cad_geom::path::rotate_about(p, origin, axis, s / radius) } else { p + axis * s }
     };
     let t = slab.thickness();
     let step = t / 16.0;
