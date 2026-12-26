@@ -77,7 +77,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("path: .blend destination; surface?: false (editable quad cages with subdivision and creases) or true (evaluated CAD triangle meshes, no subdivision modifier); features?: saved feature ids (cages require Forms); name?: current editor object name; tolerance?, operation?, targets?: active Form fitting/Finish options. Default: current editor and staged Forms, otherwise saved Forms for cages or current bodies for surfaces. Export never finishes the live editor."),
     CommandSpec::new("form.pipe","Form Pipe",crate::checked!("form.pipe",pipe::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&PIPE).output(output_schema_for::<params::Reply>)
-        .params("sketch and optional curves, or body and optional edges: source path; diameter?, section_density?:1..12, path_samples?:1..20. Overrides replace the segment list; zero diameter/samples inherit globals. regenerate?: false, required to replace a sculpted pipe cage."),
+        .params("sketch and optional curves, or body and optional edges: source path; diameter?, section_density?:1..12, path_samples?:1..20. Overrides replace the segment list; zero diameter/samples inherit globals. start?, end?: soft|flat|round|point|open (soft), shape of the free ends; closed loops and junction ends ignore them. Round and Point reach one radius beyond the end of the path with their controls (the surface about 0.44 and 0.85 of a radius at one section segment); Soft and Flat end at it. regenerate?: false, required to replace a sculpted pipe cage."),
     CommandSpec::new("form.extrude","Form Extrude",crate::checked!("form.extrude",extrude::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&EXTRUDE).output(output_schema_for::<params::Reply>)
         .params("sketch and optional curves, or body and optional edges: one closed, flat profile of at most 128 curves that does not cross itself; distance?: mm along the normal of the profile's plane, either way (20); symmetric?: false; segments?: 3..256 around the profile (16); layers?: 1..64 along the distance (2), at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge; caps?: true, close both ends. regenerate?: false, required to replace a sculpted cage."),
@@ -765,9 +765,12 @@ fn project(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|p| [p.x, p.y, p.z])
         .collect();
+    // Frozen points stay; they only help place the plane or line. Left in, a projection that moves
+    // every point by one map would place the whole Form, frozen points included.
+    let (vertices, positions) = form.without_frozen(&args.vertices, &positions)?;
     edit_with_derived_fit(form, tolerance, |form| match args.points {
-        params::ProjectionPoints::Control => form.set(&args.vertices, &positions, true),
-        params::ProjectionPoints::Surface => form.set_surface(&args.vertices, &positions, true),
+        params::ProjectionPoints::Control => form.set(&vertices, &positions, true),
+        params::ProjectionPoints::Surface => form.set_surface(&vertices, &positions, true),
     })?;
     Ok(form.inspect())
 }
@@ -796,14 +799,16 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
             moving.extend([(id, shared), (partner, shared)]);
         }
     }
+    // Frozen points stay like the rim of a Form Surface, also between iterations. Left in, a smooth
+    // that moves every point by one map (a box shrinks) would place the whole Form with them.
     let fixed = form.profile.as_ref().map(|profile| profile.boundary()).unwrap_or_default();
-    let moving: Vec<_> = moving.into_iter().filter(|(id, _)| !fixed.contains(id)).collect();
+    let moving: Vec<_> = moving.into_iter().filter(|(id, _)| !fixed.contains(id) && !form.frozen.contains(id)).collect();
     let mode = if args.mode == params::SmoothMode::EvenOut { Smoothing::EvenOut } else { Smoothing::Smooth };
     let moved = smooth_points(&form.cage, form.hierarchy.as_ref(), &points, &moving, mode, args.strength, args.iterations)
         .map_err(|e| EngineError::Other(e.to_string()))?;
     if moved.is_empty() {
         return Err(EngineError::Other(
-            "nothing moves: the points are already in place or are held; the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay".into(),
+            "nothing moves: the points are already in place or are held; frozen points, the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay".into(),
         ));
     }
     let (ids, positions): (Vec<_>, Vec<_>) = moved.into_iter().map(|(id, p)| (id, [p.x, p.y, p.z])).unzip();
@@ -4707,6 +4712,108 @@ mod tests {
         }
         assert_eq!(reopened.model.state().bodies.len(), 1);
         assert!(reopened.model.state().bodies[0].body.validity().is_empty());
+    }
+
+    /// #40506: welding an open Form Box to a same-winding Form Face beneath it pairs the four
+    /// corners cleanly (volume ~11267.84 mm³ for 40×40×20 moved +13 mm, instead of ~5633.92 mm³
+    /// with seam corners collapsed on x = 0), in either selection order.
+    #[test]
+    fn weld_same_winding_face_and_open_box_finishes_with_full_volume() {
+        for (dim_x, dim_y, lift, box_first) in
+            [(40.0_f64, 40.0_f64, 13.0_f64, true), (40.0_f64, 40.0_f64, 13.0_f64, false), (60.0_f64, 40.0_f64, 14.0_f64, true)]
+        {
+            // Reference closed box Form with identical corner coordinates:
+            // bottom at z = (lift - 10) / 2, top at z = lift + 10.
+            let seam_z = (lift - 10.0) * 0.5;
+            let top_z = lift + 10.0;
+            let mut ref_s = Session::default();
+            ref_s
+                .execute("form.prototype.create", &json!({"primitive":"box","dimensions":[dim_x,dim_y,top_z - seam_z],"segments":[1,1,1],"levels":1}))
+                .unwrap();
+            ref_s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+            let want_vol = solidcraft_kernel::measure(&ref_s.model.state().bodies[0].body).unwrap().volume;
+
+            let mut s = Session::default();
+            // 1. Create Form Face on XY plane and finish.
+            s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[dim_x,dim_y,20.0],"segments":[1,1,1],"levels":1})).unwrap();
+            let face_feat = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+
+            // 2. Create Form Box, delete bottom face, move all points up by `lift`.
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[dim_x,dim_y,20.0],"segments":[1,1,1],"levels":1})).unwrap();
+            let bottom = {
+                let cage = &s.forms_prototype.as_ref().unwrap().cage;
+                cage.faces.iter().position(|f| f.iter().all(|&v| cage.points[v].z < 0.0)).unwrap()
+            };
+            s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[bottom]})).unwrap();
+            let (ids, positions): (Vec<usize>, Vec<[f64; 3]>) =
+                s.forms_prototype.as_ref().unwrap().cage.points.iter().enumerate().map(|(i, p)| (i, [p.x, p.y, p.z + lift])).unzip();
+            s.execute("form.prototype.set_vertices", &json!({"vertices": ids, "positions": positions})).unwrap();
+
+            if box_first {
+                let edge_a = opening(&s.forms_prototype.as_ref().unwrap().cage);
+                let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(face_feat).unwrap().kind else { panic!("expected Form face") };
+                let edge_b = opening(&definition.cage);
+                s.execute("form.prototype.weld", &json!({"other":{"kind":"feature","feature":face_feat},"first_edge":edge_a,"second_edge":edge_b}))
+                    .unwrap();
+            } else {
+                let box_feat = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+                s.execute("form.edit", &json!({"feature": face_feat})).unwrap();
+                let edge_a = opening(&s.forms_prototype.as_ref().unwrap().cage);
+                let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(box_feat).unwrap().kind else { panic!("expected Form box") };
+                let edge_b = opening(&definition.cage);
+                s.execute("form.prototype.weld", &json!({"other":{"kind":"feature","feature":box_feat},"first_edge":edge_a,"second_edge":edge_b}))
+                    .unwrap();
+            }
+            s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+            assert_eq!(s.model.state().bodies.len(), 1);
+            let body = &s.model.state().bodies[0].body;
+            assert!(!body.is_surface(), "case ({dim_x}, {dim_y}, {lift}, {box_first}) must be a closed solid");
+            assert!(body.validity().is_empty(), "case ({dim_x}, {dim_y}, {lift}, {box_first}): {:?}", body.validity());
+            let got_vol = solidcraft_kernel::measure(body).unwrap().volume;
+            assert!(
+                (got_vol - want_vol).abs() < 1e-3 * want_vol,
+                "case ({dim_x}, {dim_y}, {lift}, {box_first}): got {got_vol:.2}, want {want_vol:.2}"
+            );
+        }
+    }
+    /// Two open boxes with 80 degrees between them weld to a full solid, neither turned inside out.
+    /// 41402.495 mm³ is the volume released versions give this elbow (the review of #40591).
+    #[test]
+    fn weld_of_two_open_boxes_at_a_sharp_angle_keeps_its_volume() {
+        let (sin, cos) = cad_geom::det::sin_cos(40.0_f64.to_radians());
+        let mut s = Session::default();
+        let mut open_box = |side: f64| {
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,30,60],"segments":[1,1,1],"levels":1})).unwrap();
+            let end = {
+                let cage = &s.forms_prototype.as_ref().unwrap().cage;
+                cage.faces.iter().position(|f| f.iter().all(|&v| cage.points[v].z < 0.0)).unwrap()
+            };
+            s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[end]})).unwrap();
+            // The open end's middle at (side, 0, 0), the box running away along (side sin, 0, cos).
+            let (ids, positions): (Vec<usize>, Vec<[f64; 3]>) = s
+                .forms_prototype
+                .as_ref()
+                .unwrap()
+                .cage
+                .points
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, [side + cos * p.x + side * sin * (p.z + 30.0), p.y, cos * (p.z + 30.0) - side * sin * p.x]))
+                .unzip();
+            s.execute("form.prototype.set_vertices", &json!({"vertices": ids, "positions": positions})).unwrap();
+            let edge = opening(&s.forms_prototype.as_ref().unwrap().cage);
+            (edge, (side < 0.0).then(|| s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].clone()))
+        };
+        let (second_edge, feature) = open_box(-1.0);
+        let (first_edge, _) = open_box(1.0);
+        s.execute("form.prototype.weld", &json!({"other":{"kind":"feature","feature":feature},"first_edge":first_edge,"second_edge":second_edge}))
+            .unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        assert_eq!(s.model.state().bodies.len(), 1);
+        let body = &s.model.state().bodies[0].body;
+        assert!(!body.is_surface() && body.validity().is_empty(), "{:?}", body.validity());
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - 41402.495).abs() < 0.01, "{volume}");
     }
     #[test]
     fn weld_refuses_to_merge_distinct_body_pattern_inputs() {
@@ -8683,7 +8790,7 @@ mod tests {
         let p = s.forms_prototype.as_ref().unwrap().control_positions()[id];
         [p.x, p.y, p.z].map(|v| (v * 1e9).round() / 1e9 + 0.0)
     }
-    const SMOOTH_NOTHING: &str = "nothing moves: the points are already in place or are held; the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay";
+    const SMOOTH_NOTHING: &str = "nothing moves: the points are already in place or are held; frozen points, the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay";
     #[test]
     fn smooth_steps_points_toward_their_neighbours_in_one_undo_step() {
         let mut s = smooth_sheet();
