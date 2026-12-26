@@ -248,6 +248,27 @@ fn files_outside_the_data_folder_are_refused() {
         let listed = authed(&s.addr, "GET", "/api/v1/files", &[], b"").json();
         assert_eq!(listed["files"], json!([]), "links are not listed: {listed}");
 
+        // A link to something hidden in the folder is judged by what it leads to.
+        std::fs::create_dir(s.data.join(".git")).unwrap();
+        for hidden in [".env", ".git/config", ".git/old.sc"] {
+            std::fs::write(s.data.join(hidden), b"secret").unwrap();
+        }
+        for (target, link) in [(".env", "env.sc"), (".git/config", "config.sc"), (".git", "shown")] {
+            std::os::unix::fs::symlink(s.data.join(target), s.data.join(link)).unwrap();
+        }
+        for path in ["/api/v1/files/env.sc", "/api/v1/files/config.sc", "/api/v1/files/shown/old.sc", "/api/v1/files/shown/new.sc"] {
+            for method in ["GET", "PUT", "DELETE"] {
+                assert_eq!(authed(&s.addr, method, path, &[], b"overwritten").status, 400, "{method} {path}");
+            }
+        }
+        assert_eq!(authed(&s.addr, "GET", "/api/v1/folder/shown", &[], b"").status, 400, "its names are not listed either");
+        assert_eq!(authed(&s.addr, "PUT", "/api/v1/folder/shown/made", &[], b"").status, 400);
+        assert!(!s.data.join(".git/new.sc").exists() && !s.data.join(".git/made").exists());
+        for hidden in [".env", ".git/config", ".git/old.sc"] {
+            assert_eq!(std::fs::read(s.data.join(hidden)).unwrap(), b"secret", "{hidden}");
+        }
+        assert!(s.data.join("env.sc").is_symlink(), "the link itself is left alone");
+
         // MCP tools reach only the data folder too.
         let session = initialize(&s.addr);
         let opened = tool(&s.addr, &session, "open", json!({"path": outside.to_string_lossy()}));

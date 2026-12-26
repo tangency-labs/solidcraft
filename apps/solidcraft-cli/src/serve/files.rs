@@ -2,7 +2,7 @@
 //! path confined to the folder. A path is judged as text first (no `..`, `.`, empty, hidden or
 //! backslash segments, no `:`; a design file's extension), then resolved through links and checked
 //! against the folder with the same `PathScope` MCP's `--allow-path` uses, so a link inside the
-//! folder that leads out is refused too.
+//! folder that leads out, or to a hidden file, is refused too.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -43,7 +43,7 @@ impl Store {
         if !root.is_dir() {
             return Err(format!("--dir {}: not a folder", root.display()));
         }
-        let scope = PathScope::new([root.clone()]);
+        let scope = PathScope::new([root.clone()]).without_hidden();
         Ok(Store { root, scope })
     }
 
@@ -68,7 +68,7 @@ impl Store {
         match checked {
             Ok(()) => Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(HttpError::new(404, format!("{rel}: no such file"))),
-            Err(_) => Err(HttpError::new(400, format!("{rel}: outside the data folder"))),
+            Err(_) => Err(HttpError::new(400, format!("{rel}: outside the data folder, or hidden in it"))),
         }
     }
 
@@ -94,7 +94,7 @@ impl Store {
         match checked {
             Ok(()) => Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(HttpError::new(404, format!("{rel}: no such folder"))),
-            Err(_) => Err(HttpError::new(400, format!("{rel}: outside the data folder"))),
+            Err(_) => Err(HttpError::new(400, format!("{rel}: outside the data folder, or hidden in it"))),
         }
     }
 

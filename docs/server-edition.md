@@ -175,7 +175,8 @@ so a page on another site can't make the browser use the token (no CSRF).
 
 All under `/api/v1/`, JSON unless the call moves a file's bytes. Paths are relative to the
 folder, `/`-separated, percent-encoded in the URL. Hidden files and folders (`.git`, `.env`, any
-name starting with a dot) are never listed, read or written; links are not listed.
+name starting with a dot) are never listed, read or written, not even through a link; links are not
+listed.
 
 | Call | Answer |
 | --- | --- |
@@ -373,7 +374,7 @@ is exposed, other web pages open in a token holder's browser, and the contents o
 | Sniffing the token or the designs | The server speaks plain HTTP and binds to loopback by default. Reach it through HTTPS (`tailscale serve`, Caddy, nginx); the browser app refuses to send the token over plain HTTP to anything but loopback. |
 | `--no-token` reached from elsewhere | Refused at start with any `--listen` but loopback; then only requests whose `Host` names this computer are served, so a web page that reached it through a DNS name it controls (DNS rebinding) is refused. |
 | Reading or writing outside the folder | Every path is judged as text: no `..`, `.`, empty, hidden (`.x`) or backslash segments, no NUL or `:`, a design file's extension. Then it is resolved (links followed) and must still lie in the folder (`vfs::PathScope`, the same check `--allow-path` uses), and a save never writes through a link at the final name (it renames a new file over it). MCP tools go through the same scope. Tests cover `..`, encoded `..`, absolute paths, hidden files, `.git`, and links inside the folder that lead out. |
-| The rest of a repository | Hidden entries (`.git`, `.env`) are never listed, read or written; files without a design extension (source, keys, notes) are never served. |
+| The rest of a repository | Hidden entries (`.git`, `.env`) are never listed, read or written, and a link that leads to one is refused; files without a design extension (source, keys, notes) are never served. |
 | A malicious design file | It is opened by the same engine as on the desktop, in a session that can reach only the folder and no network host. A failure in one MCP session's thread ends that session, not the server. |
 | A web page in the user's browser calling the server (CSRF, DNS rebinding) | No cookies, so the browser never adds the token on its own. Requests with an `Origin` header must come from the server's own origin (its `Host`) or an `--allow-origin`, as the MCP transport requires. |
 | Memory or disk exhaustion | Request heads at most 16 KiB and 64 headers; MCP bodies at most the stdio line limit; uploads at most `--max-upload`; no chunked request bodies (`411`), which also rules out request smuggling through a proxy; at most 64 connections and `--max-sessions` sessions; 30 s for a request head, and for a body 30 s plus a second for each 64 KiB it announces (just over an hour for 256 MB); a read that gets nothing for 30 s ends the request. The time to answer isn't limited. The disk is the operator's to size. |
@@ -398,7 +399,7 @@ temporary folder and checks, over real HTTP:
 - a request with no token, a wrong one and another scheme is refused (`401`), on the API and on
   `/mcp`; a start without a token, with a short one, or with `--token` is refused;
 - path escapes are refused: `..`, percent-encoded `..`, an absolute path, a hidden file, and links
-  inside the folder that lead out, through the HTTP API and through the MCP `save` and `open`
+  inside the folder that lead out or to a hidden file, through the HTTP API and through the MCP `save` and `open`
   tools;
 - the folder browser on a git checkout: `.git`, dotfiles and non-design files never show, folders
   list and are made, and a save in place leaves the same file name with no temporary file beside it;
