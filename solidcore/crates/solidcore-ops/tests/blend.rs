@@ -42480,6 +42480,357 @@ fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
     }
 }
 
+/// #41144: the rim of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`]
+/// chamfered in one step with an edge it meets at a corner keeps its setback as it does alone.
+/// The cylinder's axis lies in the side face y = 20, so it leaves that face along two straight
+/// lines through the rim's ends, (+-8 / cos 30, 20, 0), leaning with the axis: the point 5 below
+/// the top is `5 tan 30` back in x. With one offset for the rim the setbacks ran from 0.58 to 1.72.
+#[test]
+fn an_open_rim_chamfered_with_an_edge_it_meets_keeps_its_setback() {
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    let on_side = [(8.0 - 5.0 * sin) / cos, 20.0, -5.0];
+    let (top, wall) = leaning_rim_setbacks(20.0, |body, rim| {
+        let side = edge_at(body, on_side);
+        blend(
+            body,
+            Blend::Chamfer,
+            &[rim, side],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("the chamfers do not build: {e:?}"));
+    });
+    // as in the test above: the cylinder's bend over the setback
+    let bend = 1.0 / (2.0 * 8.0);
+    for (what, [low, high]) in [("top", top), ("wall", wall)] {
+        assert!(
+            (low - 1.0).abs() < bend && (high - 1.0).abs() < bend,
+            "setback on the {what} {low} to {high}"
+        );
+    }
+}
+
+/// A loft of #41144 as the application builds it: from the polygon `foot`, anticlockwise about
+/// (0, 0) at z = 0, to the circle of radius `r` about `centre`, each wall one face. An arc of the
+/// circle runs between the directions of two corners from (0, 0); one past a quarter turn is given
+/// as two equal pieces, and the side it goes with as two halves, joined into one curve each
+/// ([`solidcore_ops::sweep::loft_runs`]). Gives the loft and the points of the circle its upright
+/// edges run to.
+fn loft_to_circle(foot: &[[f64; 2]], centre: [f64; 3], r: f64) -> (Body, Vec<[f64; 3]>) {
+    use solidcore_ops::sweep::{loft, loft_runs, LoftCurve, LoftRunSection};
+
+    let n = foot.len();
+    let mut at: Vec<f64> = foot.iter().map(|[x, y]| det::atan2(*y, *x)).collect();
+    at.push(at[0]);
+    for i in 1..=n {
+        while at[i] <= at[i - 1] {
+            at[i] += 2.0 * PI;
+        }
+    }
+    let on = |angle: f64, r: f64| {
+        let (sin, cos) = det::sin_cos(angle);
+        [centre[0] + r * cos, centre[1] + r * sin, centre[2]]
+    };
+    let weighted = |[x, y, z]: [f64; 3], w: f64| [w * x, w * y, w * z, w];
+    let mut sections = [(); 2].map(|()| LoftRunSection {
+        pieces: Vec::new(),
+        joins: Vec::new(),
+    });
+    let [polygon, circle] = &mut sections;
+    for i in 0..n {
+        let (p, q) = (foot[i], foot[(i + 1) % n]);
+        let span = at[i + 1] - at[i];
+        let pieces = if span > PI / 2.0 { 2 } else { 1 };
+        for piece in 0..pieces {
+            let part = |j: i32| f64::from(j) / f64::from(pieces);
+            let side = |t: f64| [0, 1].map(|c| p[c] + (q[c] - p[c]) * t);
+            let ends = [part(piece), part(piece + 1)];
+            polygon.pieces.push(LoftCurve {
+                degree: 1,
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: ends
+                    .map(|t| weighted([side(t)[0], side(t)[1], 0.0], 1.0))
+                    .to_vec(),
+            });
+            // a rational quadratic, its middle weight the cosine of half the piece's turn
+            let [a, b] = ends.map(|t| at[i] + span * t);
+            let w = det::cos((b - a) / 2.0);
+            circle.pieces.push(LoftCurve {
+                degree: 2,
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: vec![
+                    weighted(on(a, r), 1.0),
+                    weighted(on((a + b) / 2.0, r / w), w),
+                    weighted(on(b, r), 1.0),
+                ],
+            });
+            polygon.joins.push(piece > 0);
+            circle.joins.push(piece > 0);
+        }
+    }
+    // from the lower section up
+    if centre[2] < 0.0 {
+        sections.reverse();
+    }
+    let curves: Vec<Vec<Curve>> = loft_runs(&sections, true, true)
+        .unwrap()
+        .into_iter()
+        .map(|runs| {
+            runs.into_iter()
+                .map(|run| Curve::Nurbs {
+                    degree: run.curve.degree,
+                    knots: run.curve.knots,
+                    points: run
+                        .curve
+                        .points
+                        .iter()
+                        .map(|&[x, y, z, w]| [x / w, y / w, z / w, w])
+                        .collect(),
+                })
+                .collect()
+        })
+        .collect();
+    let loft = loft(&curves, 1, true).unwrap();
+    let order = loft.own_order();
+    assert_eq!((order.faces.len(), order.edges.len()), (n + 2, 3 * n));
+    (loft, at[..n].iter().map(|&a| on(a, r)).collect())
+}
+
+/// How far the contact lines a chamfer of `made` leaves on the foot z = 0 lie from the points
+/// `stations` along the foot's edge from `p` to `q`: the least and the most.
+fn foot_setbacks(made: &Body, p: [f64; 2], q: [f64; 2], stations: &[f64]) -> [f64; 2] {
+    let (k, brep) = kernel_copy(made);
+    let samples = made
+        .edge_samples(&made.own_order(), &[0.0, 0.5, 1.0])
+        .unwrap();
+    let flat: Vec<EdgeId> = samples
+        .iter()
+        .zip(brep.edge_list())
+        .filter(|(s, _)| s.iter().all(|p| p[2].abs() < 1e-7))
+        .map(|(_, &e)| e)
+        .collect();
+    stations
+        .iter()
+        .fold([f64::INFINITY, 0.0], |[low, high], &t| {
+            let [x, y] = [0, 1].map(|c| p[c] + (q[c] - p[c]) * t);
+            let near = |&e: &EdgeId| {
+                let found = edge_closest_point(&k, &brep, e, Vec3::new(x, y, 0.0)).unwrap();
+                found.closest.distance
+            };
+            let gap = flat.iter().map(near).fold(f64::INFINITY, f64::min);
+            [low.min(gap), high.max(gap)]
+        })
+}
+
+/// #41144: a loft's upright edge and a foot edge beside it, or two foot edges, chamfered in one
+/// step: each keeps its setback, as one after the other. The foot lies in the plane z = 0, so on
+/// it a chamfer's contact line is the foot's straight edge moved in by the distance `d`, near its
+/// ends as at its middle, until another foot edge's chamfer cuts it off. With one offset for the
+/// edge, measured at its middle, the contact line bent away towards the ends, where a section came
+/// out up to a third too large.
+///
+/// A held setback is measured between the faces' tangent planes at the contact lines. The wall
+/// twists from the foot's edge, of length `s`, to an arc of length `l`, `h` below: its tangent
+/// plane at the contact line, `d` up it, is turned from that at the foot by about
+/// `(d / h) (l / s)` at most, and the rulings lean less than `h` along the foot, so the contact
+/// lines are off by no more than that part of `d`.
+///
+/// The upright edge and the foot chamfered in turn take the same volume, to the kernel's fit.
+#[test]
+fn a_loft_s_upright_and_foot_edges_chamfered_together_keep_their_setbacks() {
+    all_fixes();
+    let foot = [
+        [-17.475_310_492_270_037, -0.508_687_598_728_017_8],
+        [9.302_091_551_602_292, -11.557_627_248_432_063],
+        [8.173_218_940_667_74, 12.066_314_847_160_072],
+    ];
+    let centre = [
+        -3.107_227_447_411_399_4,
+        1.362_101_890_996_093_6,
+        -17.041_734_626_520_06,
+    ];
+    let (loft, tops) = loft_to_circle(&foot, centre, 5.064_344_006_789_648);
+    let half = |p: [f64; 2], q: [f64; 3]| {
+        let [x, y] = [0, 1].map(|c| f64::midpoint(p[c], q[c]));
+        [x, y, q[2] / 2.0]
+    };
+    let side = |i: usize| half(foot[i], [foot[(i + 1) % 3][0], foot[(i + 1) % 3][1], 0.0]);
+    let upright = half(foot[0], tops[0]);
+    // the first side is 28.967 long, and its arc turns 2.219
+    let twist = 5.064_344_006_789_648 * 2.219 / 28.967 / 17.041_734_626_520_06;
+    let before = volume(&loft);
+
+    for d in [0.156_009_620_774_868_9, 0.5] {
+        let edges = [upright, side(0)].map(|p| edge_at(&loft, p));
+        let made = chamfered_copy(&loft, &edges, d).unwrap();
+        assert!(made.check(CheckLevel::All).unwrap().is_valid());
+        let [low, high] = foot_setbacks(&made, foot[0], foot[1], &[0.05, 0.1, 0.5, 0.8, 0.95]);
+        assert!(
+            (low - d).abs() < twist * d * d && (high - d).abs() < twist * d * d,
+            "with the upright edge: {low} to {high} for {d}"
+        );
+        let turn = chamfered_copy(&loft, &edges[..1], d).unwrap();
+        let turn = chamfered_copy(&turn, &[nearest_edge(&turn, side(0))], d).unwrap();
+        let (together, apart) = (before - volume(&made), before - volume(&turn));
+        assert!(
+            (together - apart).abs() < 1e-3 * apart,
+            "{together} taken together, {apart} in turn"
+        );
+
+        let edges = [side(2), side(0)].map(|p| edge_at(&loft, p));
+        let made = chamfered_copy(&loft, &edges, d).unwrap();
+        assert!(made.check(CheckLevel::All).unwrap().is_valid());
+        // clear of the corner, where the other chamfer cuts the contact line off
+        let [low, high] = foot_setbacks(&made, foot[0], foot[1], &[0.1, 0.3, 0.5, 0.8, 0.95]);
+        assert!(
+            (low - d).abs() < twist * d * d && (high - d).abs() < twist * d * d,
+            "with the other foot edge: {low} to {high} for {d}"
+        );
+    }
+}
+
+/// #41144: all four edges of a loft's foot in one step. The foot is a square standing on a corner,
+/// so the boxes round two opposite edges meet at its middle though the edges are `12 sqrt 2` apart:
+/// no band of one comes near the other's, and each edge keeps its setback `d` all along, as in
+/// [`a_loft_s_upright_and_foot_edges_chamfered_together_keep_their_setbacks`]. The corners are
+/// square, so a neighbour's chamfer cuts the contact line off `d` before the edge's end.
+#[test]
+fn a_loft_s_whole_foot_chamfered_keeps_its_setback_on_every_edge() {
+    all_fixes();
+    let foot = [[12.0, 0.0], [0.0, 12.0], [-12.0, 0.0], [0.0, -12.0]];
+    let (loft, _) = loft_to_circle(&foot, [4.0, 1.0, 15.0], 5.0);
+    let edges: Vec<usize> = (0..4)
+        .map(|i| {
+            let ([x0, y0], [x1, y1]) = (foot[i], foot[(i + 1) % 4]);
+            edge_at(&loft, [(x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0])
+        })
+        .collect();
+    // the wall's twist, as there: arcs a quarter of the circle, sides 12 sqrt 2, 15 up
+    let d = 0.4;
+    let twist = 5.0 * (PI / 2.0) / (12.0 * 2f64.sqrt()) / 15.0;
+    let made = chamfered_copy(&loft, &edges, d).unwrap();
+    assert!(made.check(CheckLevel::All).unwrap().is_valid());
+    for i in 0..4 {
+        // 0.05 of an edge 12 sqrt 2 long is 0.85, past `d`
+        let stations = [0.05, 0.2, 0.5, 0.8, 0.95];
+        let [low, high] = foot_setbacks(&made, foot[i], foot[(i + 1) % 4], &stations);
+        assert!(
+            (low - d).abs() < twist * d * d && (high - d).abs() < twist * d * d,
+            "edge {i}: {low} to {high} for {d}"
+        );
+    }
+}
+
+/// A curved blade that leans, lofted through four corners at y = 10, 14 and 18, standing in the
+/// plane z = 0 (#41144).
+fn leaning_blade() -> Body {
+    // four corners [x, z] of a section at a distance y along the blade
+    let section = |y: f64, corners: [[f64; 2]; 4]| -> Vec<Curve> {
+        let at = |i: usize| [corners[i % 4][0], y, corners[i % 4][1]];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect()
+    };
+    solidcore_ops::sweep::loft(
+        &[
+            section(10.0, [[2.7, -3.0], [-0.1, -3.0], [-2.6, 24.0], [0.2, 24.0]]),
+            section(14.0, [[2.5, -3.0], [-0.3, -3.0], [9.4, 18.0], [12.2, 18.0]]),
+            section(18.0, [[1.9, -3.0], [-0.9, -3.0], [-1.5, 18.0], [1.3, 18.0]]),
+        ],
+        2,
+        true,
+    )
+    .unwrap()
+}
+
+/// The foot of each side of [`leaning_blade`] on `hub` and the foot of the end at `end_y`,
+/// chamfered in one step by each of `sizes`, add what they add one by one, and the piece round
+/// the upright edge between them. Round a square corner that piece is `d^3 / 3`; here the walls
+/// lean. `on_hub`: whether a point is on the hub's face.
+fn feet_of_a_leaning_blade_add_up(
+    hub: Body,
+    on_hub: impl Fn(&[f64; 3]) -> bool,
+    end_y: f64,
+    sizes: &[f64],
+) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let part = boolean(hub, leaning_blade(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // the feet by their middles: of the two ends, and of the two sides
+    let feet: Vec<(usize, f64)> = part
+        .edge_samples(&part.own_order(), &[0.0, 0.3, 0.5, 1.0])
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.len() == 4
+                && s.iter()
+                    .all(|p| on_hub(p) && p[1] > 9.99 && p[1] < 18.01 && p[0].abs() < 12.0)
+        })
+        .map(|(e, s)| (e, s[2][1]))
+        .collect();
+    assert_eq!(feet.len(), 4, "{feet:?}");
+    let end = feet.iter().find(|f| (f.1 - end_y).abs() < 0.01).unwrap().0;
+    let sides = feet.iter().filter(|f| f.1 > 10.01 && f.1 < 17.99);
+    let before = volume(&part);
+    for &d in sizes {
+        let added = |edges: &[usize]| {
+            let made = chamfered_copy(&part, edges, d).unwrap();
+            assert!(made.check(CheckLevel::All).unwrap().is_valid());
+            volume(&made) - before
+        };
+        for &(side, _) in sides.clone() {
+            let corner = added(&[side, end]) - added(&[side]) - added(&[end]);
+            let square = d.powi(3) / 3.0;
+            assert!(
+                corner > 0.5 * square && corner < 2.0 * square,
+                "side {side}, {d}: {corner} round the corner, {square} round a square one"
+            );
+        }
+    }
+}
+
+/// #41144: a curved blade that leans, on a round bar: with one offset for the side's foot the
+/// feet of a side and an end, chamfered in one step, added 19% less than one by one.
+#[test]
+fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone() {
+    all_fixes();
+    // the bar's axis runs along y, its top at z = 0
+    let bar = make_cylinder([0.0, 0.0, -5.0], 25.0, 60.0).unwrap();
+    bar.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -25.0, 1.0],
+    ])
+    .unwrap();
+    let on_bar = |p: &[f64; 3]| (p[0].hypot(p[2] + 25.0) - 25.0).abs() < 1e-5;
+    feet_of_a_leaning_blade_add_up(bar, on_bar, 10.0, &[0.0375, 0.3]);
+}
+
+/// #41144: the same blade on a flat plate. The side's chamfer meets the end's plane a hair
+/// inside the upright edge, and the line between the two chamfers started a hair past the
+/// side's chamfer, off the plane: a kink, for which the pair was made again with one offset
+/// for the side's foot, at the wrong size.
+#[test]
+fn two_feet_of_a_leaning_curved_blade_on_a_plate_add_what_they_do_alone() {
+    all_fixes();
+    for end_y in [10.0, 18.0] {
+        let plate = make_box([-20.0, -5.0, -12.0], [40.0, 50.0, 12.0]).unwrap();
+        feet_of_a_leaning_blade_add_up(
+            plate,
+            |p| p[2].abs() < 1e-5,
+            end_y,
+            &[0.02, 0.0375, 0.05, 0.06, 0.3],
+        );
+    }
+}
+
 /// T-7073: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`], with
 /// the chamfer by two distances, 1 on the top (the face facing up) and 0.75 on the cylinder: each
 /// contact line keeps its own setback all along the rim, to within the cylinder's second-order

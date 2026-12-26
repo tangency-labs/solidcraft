@@ -1,0 +1,1 @@
+offset: Move and Offset Faces reblend a corner where a chamfer or round ends a hair inside a flat face's edge with the line between the two starting on both of them, so chamfers there keep their sizes (#41144)
