@@ -77,6 +77,7 @@ use super::eliminated_strip::neighbour;
 use super::tube_pinch::corners::{self, apart, apex_height, radial, sharp_corner, PinchedArc};
 use super::tube_pinch::or_none;
 use crate::error::Result;
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
@@ -120,9 +121,10 @@ impl FootCorner {
     }
 }
 
-/// The analytic surface `surface` is: by its label, or proved of its net (the rounds of a fillet
-/// are nets). `None` for any other surface.
-fn implicit(k: &Kernel, surface: &Surface) -> Result<Option<Implicit>> {
+/// The analytic surface `surface` is within `tol`: by its label, or read off its net (the rounds
+/// of a fillet are nets, and a net turned off the axes holds its cylinder only to rounding).
+/// `None` for any other surface.
+fn implicit(k: &Kernel, surface: &Surface, tol: f64) -> Result<Option<Implicit>> {
     if let Some(labelled) = AnalyticSupport::of(surface) {
         return Ok(Some(labelled.implicit()));
     }
@@ -132,8 +134,8 @@ fn implicit(k: &Kernel, surface: &Surface) -> Result<Option<Implicit>> {
     ) {
         return Ok(None);
     }
-    match analytic_of(k, surface, 0.0) {
-        Ok(found) => Ok(found.filter(|f| f.exact).map(|f| f.implicit)),
+    match analytic_of(k, surface, tol) {
+        Ok(found) => Ok(found.map(|f| f.implicit)),
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
@@ -149,7 +151,7 @@ fn cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3, f64
         axis,
         radius,
         tan_angle: 0.0,
-    }) = implicit(k, surface)?
+    }) = implicit(k, surface, b.tolerance())?
     else {
         return Ok(None);
     };
@@ -160,12 +162,12 @@ fn cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3, f64
 }
 
 /// The torus `surface` is, as its centre, axis, major and minor radius: by the definition of a
-/// round about a circle, or as [`implicit`] finds it. `None` for any other surface.
-fn torus(k: &Kernel, surface: &Surface) -> Result<Option<(Point3, Vec3, f64, f64)>> {
+/// round about a circle, or as [`implicit`] finds it within `tol`. `None` for any other surface.
+fn torus(k: &Kernel, surface: &Surface, tol: f64) -> Result<Option<(Point3, Vec3, f64, f64)>> {
     if let Some(found) = circle_round_torus(surface)? {
         return Ok(Some(found));
     }
-    Ok(match implicit(k, surface)? {
+    Ok(match implicit(k, surface, tol)? {
         Some(Implicit::Torus {
             centre,
             axis,
@@ -228,12 +230,12 @@ fn foot_corner(
     let Ok(mut sides) = <[(EdgeId, FaceId); 4]>::try_from(sides) else {
         return Ok(None);
     };
+    let tol = b.tolerance();
     let Some((middle, major, minor)) =
-        torus(k, surface)?.map(|(centre, _, major, minor)| (centre, major, minor))
+        torus(k, surface, tol)?.map(|(centre, _, major, minor)| (centre, major, minor))
     else {
         return Ok(None);
     };
-    let tol = b.tolerance();
     for _ in 0..4 {
         let [first, second, third, fourth] = sides;
         sides = [second, third, fourth, first];
@@ -350,9 +352,47 @@ fn foot_corner(
 }
 
 /// Whether no other face of `b` can have an inset by `t` in the region between `corner`'s mitre
+/// and its tube, shown by boxes along the axes, or along the corner's own directions: a face
+/// slanted to the axes has a box far wider than itself, so on a turned body the first alone
+/// says nothing.
+///
+/// # Errors
+///
+/// Those of the copy's move and of [`clear_along_axes`].
+fn clear(
+    k: &mut Kernel,
+    b: &Brep,
+    corner: &FootCorner,
+    all: &[FootCorner],
+    t: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    if clear_along_axes(k, b, corner, all, t, unmoved)? {
+        return Ok(true);
+    }
+    let PinchedArc {
+        centre, out, ends, ..
+    } = corner.arc;
+    let across = (ends[0] - centre).unitize()?;
+    let own = Axis2Placement::new(centre, across, across.cross(out)).invert();
+    let mut turned = b.clone_standing_for_self()?;
+    crate::topology::brep::p5::transform(k, &mut turned, &own, None, false)?;
+    let corner = FootCorner {
+        arc: PinchedArc {
+            centre: own.transform_point(centre),
+            out: own.transform_vector(out),
+            ends: ends.map(|end| own.transform_point(end)),
+            ..corner.arc
+        },
+        ..corner.clone()
+    };
+    clear_along_axes(k, &turned, &corner, all, t, unmoved)
+}
+
+/// Whether no other face of `b` can have an inset by `t` in the region between `corner`'s mitre
 /// and its tube (the module notes): each is further from the box of that region than the wall,
 /// a face the inset leaves in place (`unmoved`) outside the box itself.
-fn clear(
+fn clear_along_axes(
     k: &Kernel,
     b: &Brep,
     corner: &FootCorner,
@@ -417,12 +457,12 @@ const OP: &str = "offset::offset_executive::foot_corner";
 ///
 /// A cancellation or spent fuel; any other failure finds no corner.
 pub(super) fn foot_arcs(
-    k: &Kernel,
+    k: &mut Kernel,
     b: &Brep,
     t: f64,
     unmoved: &[FaceId],
 ) -> Result<Vec<PinchedArc>> {
-    let found = || -> Result<Option<Vec<PinchedArc>>> {
+    let mut found = || -> Result<Option<Vec<PinchedArc>>> {
         let mut all = Vec::new();
         for f in bp1::faces(b, None)? {
             k.check_cancelled(OP)?;

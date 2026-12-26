@@ -7626,15 +7626,16 @@ mod tests {
     /// may have an inset at one of them: a post 3 beside the first corner's foot.
     #[test]
     fn a_boss_foots_corners_are_found_once_the_wall_takes_its_upright_rounds() {
+        use crate::geom::axis2_placement::Axis2Placement;
         use crate::math::Point3;
         use crate::offset::offset_executive::foot_corner::foot_arcs;
         let mut k = Kernel::default();
         let b = boss_with_a_rounded_foot(&mut k, None);
         for wall in [2.9, 3.0] {
-            assert!(foot_arcs(&k, &b, wall, &[]).unwrap().is_empty());
+            assert!(foot_arcs(&mut k, &b, wall, &[]).unwrap().is_empty());
         }
         for wall in [3.1, 3.5] {
-            let found = foot_arcs(&k, &b, wall, &[]).unwrap();
+            let found = foot_arcs(&mut k, &b, wall, &[]).unwrap();
             assert_eq!(found.len(), 4, "wall {wall}");
             for (x, y) in [(16.0, 15.0), (34.0, 15.0), (16.0, 25.0), (34.0, 25.0)] {
                 let c = Point3::new(x, y, 12.0);
@@ -7644,8 +7645,24 @@ mod tests {
                 assert!(arc.out.distance(Vec3::new(0.0, 0.0, -1.0)) < 1e-9);
             }
         }
+        // off the axes too, where a slanted face's box is wider than the face
+        let turn = Axis2Placement::new(
+            Point3::new(11.0, 4.0, -6.0),
+            Vec3::new(0.28, 0.96, 0.0),
+            Vec3::new(-0.576, 0.168, 0.8),
+        );
+        let turned = |mut b: Brep, k: &mut Kernel| {
+            crate::topology::brep::p5::transform(k, &mut b, &turn, None, false).unwrap();
+            b
+        };
+        let leaning = turned(b, &mut k);
+        for wall in [3.2, 3.6] {
+            assert_eq!(foot_arcs(&mut k, &leaning, wall, &[]).unwrap().len(), 4);
+        }
         let b = boss_with_a_rounded_foot(&mut k, Some(Point3::new(6.0, 5.0, 9.0)));
-        assert!(foot_arcs(&k, &b, 3.5, &[]).unwrap().is_empty());
+        assert!(foot_arcs(&mut k, &b, 3.5, &[]).unwrap().is_empty());
+        let leaning = turned(b, &mut k);
+        assert!(foot_arcs(&mut k, &leaning, 3.6, &[]).unwrap().is_empty());
     }
 
     /// check-once: the fold test of a face's offset is proved once. A cylinder's side offset by

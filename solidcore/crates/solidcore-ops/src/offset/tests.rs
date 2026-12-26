@@ -20759,9 +20759,10 @@ fn a_boss_with_a_rounded_foot_shells_past_its_upright_rounds() {
     );
     let misses = footed_boss_misses(&boss, r, f, None, &[r - 1e-4, r + 1e-4]);
     assert!(misses.is_empty(), "{}", misses.join("\n"));
-    // turned off the axes
+    // turned off the axes (as thick as the uprights' radius exactly is left out: made without
+    // these corners, and that shell depends on how the body lies)
     let turn = crate::affine::rotation([7.0, -3.0, 2.0], [0.48, 0.6, 0.64], 0.7).unwrap();
-    let misses = footed_boss_misses(&boss, r, f, Some(&turn), &[4.0, 5.5]);
+    let misses = footed_boss_misses(&boss, r, f, Some(&turn), &[3.9, 4.1, 5.5]);
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
