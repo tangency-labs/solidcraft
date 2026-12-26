@@ -903,7 +903,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     ));
     // Print stays directly accessible when a drawing is open.
     if open_drawing {
-        rows.push(row("drawing.print", &format!("{}…", tr!(app, "ui.drawing_print.menu")), &key("drawing.print"), "export", true));
+        rows.push(row("drawing.print", &format!("{}…", tr!(app, "ui.drawing_print.menu")), &key("drawing.print"), "drawing_print", true));
     }
     rows.push(Item::sep());
     rows.push(row("document.metadata", &format!("{}…", app.tr_label("Design Properties")), "", "settings", shown));
@@ -2121,8 +2121,19 @@ impl<'n> RibbonPanels<'n> {
                 panel,
                 key: format!("{tab}:{panel}"),
                 label: resolve(label),
-                tip: format!("{} ({})", app.tr_label(panel), (large.len() + gallery.len()).max(commands.len())),
-                icon: large.first().or(gallery.first()).map(|b| b.pinned).or(first_command).map(|c| c.icon),
+                // SELECT holds the selection filter, which has no commands: its one button opens it.
+                tip: if panel == "SELECT" {
+                    app.tr_label("Selection filter").to_owned()
+                } else {
+                    format!("{} ({})", app.tr_label(panel), (large.len() + gallery.len()).max(commands.len()))
+                },
+                icon: large
+                    .first()
+                    .or(gallery.first())
+                    .map(|b| b.pinned)
+                    .or(first_command)
+                    .map(|c| c.icon)
+                    .or((panel == "SELECT").then_some("select")),
                 enabled: !commands.is_empty() || panel == "SELECT",
                 commands,
                 open: open_menu == Some(popup_id),
@@ -10081,6 +10092,38 @@ mod fill_width_tests {
         assert!(crate::scenario::rect_of("toolbar_dropdown").is_some(), "the button opens the panel's drop-down");
         h.step(&json!({"click":{"handle":"dropdown:sketch.create"}})).unwrap();
         assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Sketch)), "New Sketch starts from it");
+    }
+
+    /// #39155: no group of any tab is blank. The View tab's Select group lists no commands, so
+    /// its one button opens the selection filter.
+    #[test]
+    fn every_ribbon_group_shows_a_button_and_select_opens_the_filter() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":2400,"height":900}));
+        let mut groups = 0;
+        for tab in crate::workspace::visible_tabs(&h.app) {
+            h.app.ui.tab = tab.into();
+            h.frames(3);
+            for (panel, ..) in ribbon_panels(&h.app, tab) {
+                let Some(rect) = crate::scenario::rect_of(&format!("panel:{tab}:{panel}")) else { continue };
+                groups += 1;
+                let filled = crate::scenario::handles("button:").iter().any(|(_, at)| rect.contains(*at))
+                    || crate::scenario::handle_at(&format!("collapsed:{tab}:{panel}")).is_some();
+                assert!(filled, "{tab} > {panel} is drawn with no button");
+            }
+        }
+        assert!(groups > 20, "the tabs' groups are drawn: {groups}");
+
+        h.app.ui.tab = "VIEW".into();
+        h.frames(3);
+        assert!(h.app.ui.pick_off.is_empty(), "{:?}", h.app.ui.pick_off);
+        h.step(&json!({"click":{"handle":"collapsed:VIEW:SELECT"}})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("toolbar_dropdown").is_some(), "the button opens the selection filter");
+        h.step(&json!({"widget":"Faces"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.ui.pick_off, ["faces"], "its Faces row turns faces off");
     }
 }
 

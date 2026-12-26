@@ -2,7 +2,7 @@
 // Test helpers outside #[test] functions print what they skip or measure; clippy.toml
 // `allow-print-in-tests` covers only #[test] functions and #[cfg(test)] code.
 #![allow(clippy::print_stderr)]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
@@ -1089,6 +1089,65 @@ fn audit_is_opt_in_drains_and_records_resolved_aliases() {
     assert!(requests.iter().any(|r| r.name == "missing_audit_test_icon" && r.master == "placeholder" && r.placeholder));
     assert!(icon_svg::audit::take().is_empty());
     icon_svg::audit::stop();
+}
+
+/// Two commands of one ribbon group with the same drawing can only be told apart by reading them
+/// (#39155). Buttons and the group's menu count alike, and two names for one drawing are one icon.
+#[test]
+fn commands_of_a_ribbon_group_have_their_own_icons() {
+    use solidcraft_engine::ribbon;
+    // Those that still wait for a drawing of their own. Give a new command its own icon instead of
+    // adding it here; a set that got one leaves the list.
+    let known = [
+        "canvas.edit canvas.insert",
+        "component.create component.from_bodies component.insert_design",
+        "component.properties inspect.measure",
+        "config.configure parameters.change",
+        "contact.check inspect.interference inspect.socket_reach",
+        "file.insert_gerber file.insert_mesh file.insert_step pointcloud.insert",
+        "file.insert_mesh mesh.convert",
+        "file.save_mesh file.send_to_app file.send_to_slicer",
+        "form.blend.export form.blend.import form.extrude form.pipe form.refined_weld form.surface",
+        "form.extrude form.pipe form.surface",
+        "form.prototype.insert_edge form.prototype.insert_points form.prototype.unweld form.prototype.weld",
+        "gear.edit gear.insert pulley.insert",
+        "joint.create joint.limits",
+        "material.assign material.properties.validate",
+        "parts.fastener parts.insert",
+        "scan.align solid.align",
+        "sheet.convert sheet.recognize",
+        "sketch.auto_constrain sketch.auto_constrain_from_datum",
+        "sketch.construction_line sketch.crosshairs",
+        "sketch.create sketch.edit",
+        "sketch.finish sketch.finish_auto_constrain",
+        "sketch.move sketch.transform",
+        "sketch.point sketch.point.divide",
+        "sketch.spline.control_point sketch.spline.control_point_5",
+        "solid.chamfer solid.vertex_chamfer",
+        "solid.draft solid.parting_draft",
+        "solid.remove timeline.delete",
+        "surface.chamfer surface.fillet",
+        "view.apply view.save",
+        "view.browser view.list view.timeline",
+        "view.navigate view.tool",
+    ];
+    let specs = solidcraft_engine_app::command_specs();
+    let mut found = BTreeSet::new();
+    for section in ribbon::SECTIONS {
+        let Some((commands, _)) = ribbon::layout(section.tab, section.panel, &specs) else { continue };
+        let mut drawings = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for command in commands {
+            drawings.entry(icon_svg::resolve(command.icon).master).or_default().insert(command.id);
+        }
+        // The same commands stand on several tabs (Configure): one entry.
+        found.extend(drawings.into_values().filter(|ids| ids.len() > 1).map(|ids| ids.into_iter().collect::<Vec<_>>().join(" ")));
+    }
+    assert_eq!(
+        found.iter().map(String::as_str).collect::<Vec<_>>(),
+        known,
+        "left: the commands of one ribbon group that share a drawing; right: the known ones. Give the new command its own icon, \
+         or take a corrected set off `known`"
+    );
 }
 
 /// Review evidence uses the application's actual SVG renderer, without a window or screenshot.

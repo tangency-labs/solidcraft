@@ -131,7 +131,7 @@ CommandSpec::new("view.wireframe", "Toggle Wireframe", crate::checked!("view.wir
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; switch between wireframe and this view's last shaded style"),
 CommandSpec::new("view.grid", "Grid", crate::checked!("view.grid", grid))
-    .icon("style").noundo().doc_only()
+    .icon("grid").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; show the viewport grid"),
 CommandSpec::new("view.quick_measure", "Quick Measurement", crate::checked!("view.quick_measure", quick_measure))
@@ -139,7 +139,7 @@ CommandSpec::new("view.quick_measure", "Quick Measurement", crate::checked!("vie
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; show measurements for the current selection in the bottom right corner of the view"),
 CommandSpec::new("view.ground_shadow", "Ground Shadow", crate::checked!("view.ground_shadow", ground_shadow))
-    .icon("style").noundo().doc_only()
+    .icon("ground_shadow").noundo().doc_only()
     .contract(&GROUND_SHADOW_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::GroundShadowReply>)
     .params("mode: off|ellipse|projected; or on?: bool (omitted: toggle) → mode? or on?; display only, independent of ambient occlusion"),
 CommandSpec::new("view.navigation_bar", "Navigation Bar", crate::checked!("view.navigation_bar", navigation_bar))
