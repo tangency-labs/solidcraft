@@ -3,6 +3,8 @@
 //! a component's over the physical material's look; a body with none of these keeps the colour
 //! it was imported with.
 
+mod transfer;
+
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

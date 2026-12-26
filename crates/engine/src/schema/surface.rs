@@ -190,6 +190,9 @@ pub struct ReverseNormalParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct ThickenParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     // Required in the schema (`bodies_required`), optional in the type, as Stitch's.
     #[serde(default, deserialize_with = "surface_bodies")]
     #[schemars(schema_with = "bodies_schema")]
@@ -283,6 +286,9 @@ fn faces_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetParams {
+    /// Copy the source face appearance to the offset surface (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     // Optional in the type, required in the schema: left out, the handler refuses the call with
     // its own message, which the contract gives `null` and an empty list (`present`: a `null`
     // goes to `OffsetFaces`, which refuses it).
@@ -1347,6 +1353,9 @@ fn loft_centerline_schema(generator: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = sections_required)]
 pub struct SolidLoftParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     // As in Surface Loft, a missing list goes to the handler for its own message.
     #[serde(default, deserialize_with = "solid_loft_sections", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "solid_loft_sections_schema")]

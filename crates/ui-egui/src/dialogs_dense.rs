@@ -1682,6 +1682,30 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(operation) = trailing_cut_options(&d.kind) {
         cut_options(host, &mut d.extra, operation);
     }
+    // Copy once at creation. Editing dimensions must leave subsequent paint edits alone.
+    if d.editing.is_none()
+        && matches!(
+            &d.kind,
+            Kind::Extrude { .. }
+                | Kind::Revolve { .. }
+                | Kind::Loft { .. }
+                | Kind::Sweep { .. }
+                | Kind::Combine { .. }
+                | Kind::Fillet { .. }
+                | Kind::Shell { .. }
+                | Kind::OffsetFaces { .. }
+                | Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. } | crate::dialogs_surface::Surf::Offset { .. })
+        )
+        && app.session.doc.has_transferable_appearance(&app.session.model.state())
+    {
+        let mut transfer = d.extra.get("transfer_appearance").and_then(Value::as_bool).unwrap_or(true);
+        render(host, [Field::toggle("transfer_appearance", "ui.transfer_appearance", &mut transfer).with_help(tr!("ui.transfer_appearance_tip"))]);
+        if transfer {
+            d.extra.remove("transfer_appearance");
+        } else {
+            d.extra.insert("transfer_appearance".into(), json!(false));
+        }
+    }
     enter
 }
 

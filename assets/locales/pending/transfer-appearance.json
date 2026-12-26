@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.transfer_appearance": "Transfer appearance",
+    "ui.transfer_appearance_tip": "Copy the source face or tool appearance to new faces. You can repaint them later."
+  },
+  "ar": {
+    "ui.transfer_appearance": "نقل المظهر",
+    "ui.transfer_appearance_tip": "انسخ مظهر الوجه المصدر أو الأداة إلى الأوجه الجديدة. يمكنك إعادة تلوينها لاحقًا."
+  },
+  "de": {
+    "ui.transfer_appearance": "Erscheinungsbild übertragen",
+    "ui.transfer_appearance_tip": "Übernimmt das Erscheinungsbild der Ausgangsfläche oder des Werkzeugs für neue Flächen. Sie können diese später umfärben."
+  },
+  "he": {
+    "ui.transfer_appearance": "העברת מראה",
+    "ui.transfer_appearance_tip": "העתקת המראה של פאת המקור או הכלי לפאות החדשות. אפשר לצבוע אותן מחדש מאוחר יותר."
+  },
+  "ja": {
+    "ui.transfer_appearance": "外観を引き継ぐ",
+    "ui.transfer_appearance_tip": "元の面またはツールの外観を新しい面にコピーします。後で色を変更できます。"
+  },
+  "ko": {
+    "ui.transfer_appearance": "모양 전송",
+    "ui.transfer_appearance_tip": "원본 면 또는 도구의 모양을 새 면에 복사합니다. 나중에 색상을 변경할 수 있습니다."
+  },
+  "vi": {
+    "ui.transfer_appearance": "Chuyển diện mạo",
+    "ui.transfer_appearance_tip": "Sao chép diện mạo của mặt nguồn hoặc công cụ sang các mặt mới. Bạn có thể đổi màu sau."
+  },
+  "zh": {
+    "ui.transfer_appearance": "传递外观",
+    "ui.transfer_appearance_tip": "将源面或工具的外观复制到新面。之后可以重新着色。"
+  }
+}

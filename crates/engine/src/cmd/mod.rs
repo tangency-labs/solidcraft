@@ -21,11 +21,15 @@ macro_rules! sketch_target_doc {
 /// when a feature is redefined.
 ///
 /// - `feature_common_doc!()`: `name`, `body_name` and `body_names`.
+/// - `feature_common_doc!(transfer_appearance)`: copy paint from a tool or picked face.
 /// - `feature_common_doc!(all_bodies_touched)`: those, and `all_bodies_touched`, for a command
 ///   whose contract takes it.
 /// - `feature_common_doc!(body_names)`: `body_names` alone, for a note that describes `name` and
 ///   `body_name` in its own words because the command uses them differently.
 macro_rules! feature_common_doc {
+    (transfer_appearance) => {
+        "; transfer_appearance?: bool (default true on creation, copy an unambiguous tool or face appearance to new faces)"
+    };
     () => {
         concat!(
             "; name?: string (the feature's name in the timeline; default: a numbered name such as Fillet1); ",
