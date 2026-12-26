@@ -555,7 +555,8 @@ impl LinkBodies {
     /// The bodies of `link` in `s`, whose design is `part`.
     fn of(part: &Session, s: &Session, link: &DesignLink) -> LinkBodies {
         let state = part.model.state();
-        let shown = part.placed_document().body_frames_with_source(&state).into_iter().map(|(shown, name, _, path, _)| ((name, path), shown)).collect();
+        let shown =
+            part.placed_document().body_frames_with_source(&state).into_iter().map(|(shown, name, _, path, _)| ((name, path), shown)).collect();
         let here = s.doc.feature(link.feature).map(|f| f.body_names.as_slice()).unwrap_or_default();
         LinkBodies { shown, source: here.iter().cloned().zip(link.source_names.iter().cloned()).collect() }
     }
