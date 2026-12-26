@@ -3854,7 +3854,11 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
 /// then follows the face to whatever pieces an edit leaves (`whole_split_face_points`), where a
 /// pattern whose count changes leaves some pieces gone and renames others (#29170). A face whose
 /// pieces lie on several bodies, or that the list picks only some pieces of, keeps its piece names.
+/// So does every face of a list that [`names_one_piece`].
 pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
+    if names_one_piece(st, names) {
+        return;
+    }
     let picked: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let stems: std::collections::BTreeSet<String> =
         picked.iter().map(|n| split_face_own_name(n)).filter(|stem| !stem.is_empty() && !picked.contains(stem.as_str())).collect();
@@ -3873,6 +3877,19 @@ pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
             name.clone_from(stem);
         }
     }
+}
+
+/// Whether `names`, the names of a face list, hold a split face's own name for one of its pieces
+/// and leave another piece out. A piece keeps that name when nothing round it tells it apart (the
+/// face inside a ring groove of one round surface), and it then must not stand for every piece.
+pub(crate) fn names_one_piece(st: &ModelState, names: &[String]) -> bool {
+    names.iter().any(|name| {
+        let Some((bi, pieces)) = split_face_pieces(st, name) else { return false };
+        let Some(b) = st.bodies.get(bi) else { return false };
+        let own = naming::face_names(b);
+        let pieces: Vec<&String> = pieces.iter().filter_map(|&f| own.get(f)).collect();
+        pieces.contains(&name) && pieces.iter().any(|piece| !names.contains(piece))
+    })
 }
 
 /// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept

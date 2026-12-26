@@ -7579,7 +7579,8 @@ pub struct Feature {
     pub plain_face_names: bool,
     /// Offset Faces saved before a pick of every piece of a split face saved that face's own name
     /// (`format/pending/offset-faces-whole-split-face.rs`): a stored name that is a split face's
-    /// own name means the one piece it found before, not every piece the face has now.
+    /// own name means the one piece it found before, not every piece the face has now. Also one
+    /// made now that picks a piece keeping the face's own name, without the other pieces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
     /// The names this feature still has from before format 52 of the caps of two-sided extrudes, which

@@ -42856,6 +42856,19 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
     names.into_iter().next().unwrap_or_default()
 }
 
+/// Whether an Offset Face with the picks `kind` has on `st`, named `names` ([`face_point_names`]),
+/// means one piece by a split face's own name (`Feature::piece_face_names`).
+pub fn offset_face_names_one_piece(st: &ModelState, kind: &FeatureKind, names: &[String]) -> bool {
+    if !matches!(kind, FeatureKind::OffsetFace { .. }) {
+        return false;
+    }
+    let own: Vec<_> = kind.face_body().map(|n| st.bodies.iter().filter(|b| b.name == n).cloned().collect()).unwrap_or_default();
+    if own.is_empty() {
+        return crate::name_lookup::names_one_piece(st, names);
+    }
+    crate::name_lookup::names_one_piece(&ModelState { bodies: own, ..ModelState::default() }, names)
+}
+
 /// The walls of each sheet of a Midsurface that `kind`'s face points pick ([`Feature::sheet_walls`]),
 /// by the faces' `names` ([`face_point_names`]), as the model `st` before the feature has them. The
 /// feature is of component `comp`.
