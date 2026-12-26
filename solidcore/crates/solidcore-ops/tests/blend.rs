@@ -37859,7 +37859,7 @@ fn a_knife_edges_chamfer_distances_are_along_its_faces() {
 /// patch that stood out past the bar's side (y up to 10.126 at radius 1).
 mod rim_touching_a_foot {
     use super::*;
-    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::blend::{blend, tangent_chain, Blend, Corners};
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{make_box, make_cylinder, BooleanOp, CheckLevel};
 
@@ -38064,6 +38064,84 @@ mod rim_touching_a_foot {
             let got = volume(&b);
             assert!((got - want).abs() < 1e-5, "round {r}: {got}, not {want}");
         }
+    }
+
+    /// The angles, in degrees about the post's axis, of the seams of its wall's faces.
+    fn wall_seams(b: &Body, post: f64) -> Vec<f64> {
+        let (k, mut brep) = kernel_copy(b);
+        let mut out: Vec<f64> = Vec::new();
+        for e in brep.edge_list().to_vec() {
+            let faces = edge::faces(&brep, e, None).unwrap();
+            let [f] = faces.as_slice() else { continue };
+            let wall = match brep.face(*f).unwrap().surface.as_ref().unwrap().kind() {
+                SurfaceKind::Cone(c) => c.is_cylinder() && (c.radius(0.0) - post).abs() < 1e-9,
+                _ => false,
+            };
+            if wall && edge::is_seam(&k, &mut brep, e).unwrap() {
+                let at = edge::interval(&brep, e).unwrap().evaluate(0.5);
+                let curve = edge::curve(&brep, e).unwrap().unwrap();
+                let p = curve.evaluate_point(&k, at).unwrap();
+                out.push(det::atan2(p.y - (HALF - post), p.x - 10.0).to_degrees());
+            }
+        }
+        out
+    }
+
+    /// (tangency-labs/solidcraft#41015) The rims rounded first and the foot after, two blends, with
+    /// the seam of the post's wall where the foot runs on onto the rim's round, and a hair past it
+    /// towards the touch, on either side. The rims' round leaves the seam where it was.
+    #[test]
+    fn a_post_s_seam_at_the_end_of_its_foot_does_not_matter() {
+        all_fixes();
+        let mut wrong = Vec::new();
+        for (post, r) in [(6.0, 3.0), (3.0, 2.0), (5.0, 2.0), (6.0, 1.0), (5.0, 1.0)] {
+            let [bare, want] = rounded(post, r);
+            let end = det::asin((post - r) / post).to_degrees();
+            for past in [-0.05, 0.0, 0.005, 0.05, 0.1, 0.2, 0.3] {
+                for turn in [end + past, 180.0 - end - past] {
+                    let label = format!("post {post}, round {r}, turned {turn}");
+                    let b = bar_with_post(post, turn);
+                    let rims = at_the_top(&b, false);
+                    if let Err(e) = blend(&b, Blend::Round, &rims, &[r], &[], Corners::Filled) {
+                        wrong.push(format!("{label}, rims: {e:?}"));
+                        continue;
+                    }
+                    whole(&b, &label);
+                    if (volume(&b) - bare).abs() >= 1e-5 {
+                        wrong.push(format!("{label}, rims: {}, not {bare}", volume(&b)));
+                    }
+                    let seams = wall_seams(&b, post);
+                    if seams.is_empty() || seams.iter().any(|a| (a - turn).abs() > 1e-6) {
+                        wrong.push(format!("{label}: seams at {seams:?}"));
+                    }
+                    let foot: Vec<usize> = {
+                        let (k, mut brep) = kernel_copy(&b);
+                        at_the_top(&b, true)
+                            .into_iter()
+                            .filter(|&i| {
+                                let e = brep.edge_list()[i];
+                                solidcore::blend::fillet_solver::p5::is_concave_edge(
+                                    &k, &mut brep, e,
+                                )
+                                .unwrap()
+                            })
+                            .collect()
+                    };
+                    let foot = tangent_chain(&b, None, &foot, &[], 2.0_f64.to_radians())
+                        .unwrap()
+                        .edges;
+                    if let Err(e) = blend(&b, Blend::Round, &foot, &[r], &[], Corners::Filled) {
+                        wrong.push(format!("{label}, foot: {e:?}"));
+                        continue;
+                    }
+                    whole(&b, &label);
+                    if (volume(&b) - want).abs() >= 2e-3 {
+                        wrong.push(format!("{label}: {}, not {want}", volume(&b)));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A round sized by its chord, or by two distances, is not built in that order: it is refused,
