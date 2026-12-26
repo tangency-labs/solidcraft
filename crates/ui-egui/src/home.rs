@@ -437,6 +437,8 @@ pub(crate) fn part_picture(key: &str) -> Option<PreviewImage> {
         return Some(img);
     }
     let mut s = Session::default();
+    // A picture shows the parts as read: it does not wait for the check of them.
+    s.set_answers_import_checks(false);
     s.execute("doc.open", &serde_json::json!({ "path": key })).ok()?;
     remember_file(&s, key)
 }
@@ -496,6 +498,8 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
         return (key.to_string(), Some(img), None);
     }
     let mut s = Session::default();
+    // A picture shows the parts as read: it does not wait for the check of them.
+    s.set_answers_import_checks(false);
     let built = match sample {
         Some(i) => solidcraft_engine::sample::samples().get(i).is_some_and(|smp| {
             let ok = s.run_script(&(smp.script)()).is_ok();
