@@ -4,9 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
+use solidcraft_doc::ModelBody;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
-    CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
+    CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circles_across, circular_edges, group_candidates,
+    resolve_exclusions,
 };
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::ARMS;
@@ -498,7 +500,7 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
         let cut = view.cut.as_ref().filter(|cut| !item.reference && drawing_view::not_cut_yet_kind(cut.line.kind()).is_none());
         let mut found = circular_edges(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
         match cut.filter(|cut| cut.faces_only.is_some()) {
-            Some(cut) => found = cut_circles(found, cut, &view.basis),
+            Some(cut) => found = cut_circles(found, body, cut, &view.basis)?,
             None => found.retain(|edge| cut_keeps(cut, view.basis.offset(edge.depth).to_world(edge.center))),
         }
         edges.extend(found);
@@ -516,25 +518,21 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
 /// How near, in millimetres, a point and a cutting line count as the same place.
 const ON_CUT_MM: f64 = 1e-6;
 
-/// The circles that a section showing its cut faces alone marks, of `found`, one body's circular edges on
-/// its plane `basis`: those in the cutting plane, and both rims of every round wall that runs through it,
-/// as a hole drilled through the part or a shaft does. The cut leaves such a wall a circle, which its
-/// rims name.
-fn cut_circles(found: Vec<CircularEdge>, cut: &Cut, basis: &Plane) -> Vec<CircularEdge> {
-    let Some(on) = cut.line.points().first().map(|point| basis.height(cut.parent.to_world(*point))) else { return Vec::new() };
-    let mut walls: BTreeMap<u32, Vec<&CircularEdge>> = BTreeMap::new();
-    for edge in &found {
-        edge.faces.iter().for_each(|face| walls.entry(*face).or_default().push(edge));
-    }
-    // A flat face's circles all lie at one depth, so only a wall has some on either side.
-    walls.retain(|_, rims| rims.iter().any(|rim| rim.depth < on) && rims.iter().any(|rim| rim.depth > on));
-    let round = |a: &CircularEdge, b: &CircularEdge| a.center.dist(b.center) <= ON_CUT_MM && (a.radius - b.radius).abs() <= ON_CUT_MM;
-    let through = |edge: &CircularEdge| {
-        let rims = edge.faces.iter().filter_map(|face| walls.get(face)).flatten();
-        rims.into_iter().any(|other| (other.depth < on) != (edge.depth < on) && round(edge, other))
+/// The circles that a section showing its cut faces alone marks, of `found`, the circular edges of `body`
+/// on its plane `basis`: those in the cutting plane, and every round wall the plane runs through, as the
+/// circle the cut leaves of it (a countersink's at that height, not a rim's). The wall's rims name it.
+fn cut_circles(found: Vec<CircularEdge>, body: &ModelBody, cut: &Cut, basis: &Plane) -> Result<Vec<CircularEdge>> {
+    let Some(on) = cut.line.points().first().map(|point| basis.height(cut.parent.to_world(*point))) else { return Ok(Vec::new()) };
+    let walls: BTreeSet<u32> = found.iter().flat_map(|edge| edge.faces.iter().copied()).collect();
+    let circles = circles_across(body, &basis.offset(on), &walls).map_err(|e| bad(CMD, e.to_string()))?;
+    let across = |edge: CircularEdge| {
+        if (edge.depth - on).abs() <= ON_CUT_MM {
+            return vec![edge];
+        }
+        let cut = edge.faces.iter().filter_map(|face| circles.get(face));
+        cut.map(|&(center, radius)| CircularEdge { center, radius, ..edge.clone() }).collect()
     };
-    let kept: Vec<bool> = found.iter().map(|edge| (edge.depth - on).abs() <= ON_CUT_MM || through(edge)).collect();
-    found.into_iter().zip(kept).filter_map(|(edge, kept)| kept.then_some(edge)).collect()
+    Ok(found.into_iter().flat_map(across).collect())
 }
 
 /// Whether a section view's `cut` keeps the model point `at`: it lies on the arrows' side of the

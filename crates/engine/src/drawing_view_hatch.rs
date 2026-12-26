@@ -720,8 +720,8 @@ pub(super) struct FaceOutline {
 #[derive(Clone, Debug)]
 pub(super) struct EdgeRun {
     pub segs: Vec<Seg2>,
-    /// For a rational spline, which has no segments of its own: how far the chords through points
-    /// along it were found to leave it. `None` when `segs` are the edge itself.
+    /// For a rational spline, which has no segments of its own: a distance the chords through points
+    /// along it leave it by at most. `None` when `segs` are the edge itself.
     pub sampled_mm: Option<f64>,
 }
 
@@ -1006,7 +1006,7 @@ mod tests {
     use super::*;
 
     /// A rational spline with a knot span a millionth of its length, a loop 30 mm high there: the run
-    /// goes round it, and says how far it was found to leave the curve.
+    /// goes round it, and says how far it leaves the curve at most.
     #[test]
     fn an_edges_run_follows_a_short_knot_span() {
         let at = |x: f64, y: f64| Vec2::new(x, y);

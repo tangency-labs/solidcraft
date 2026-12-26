@@ -1,15 +1,18 @@
 //! Candidate geometry for automatic centre marks. This does not draw marks or decide which
 //! features belong together: callers must first establish that the arcs are on the same rim.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
 use crate::kernel::PlanarPiece;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_sketch::LinkGeom;
 
 use super::dimension::{Lookup, ModelEdge, Status, check_edge, edge_candidates};
 use super::view::MAX_MARK_EXCLUSIONS;
 use crate::name_lookup::BodyEdges;
+use crate::project::{exact_face_section, exact_face_sections};
 use crate::{DocError, Document, MAX_PLACEMENT_DEPTH, Model, ModelBody, Result};
 
 /// Maximum number of arc pieces considered for one candidate rim.
@@ -176,6 +179,32 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
         check_edge(&edge)?;
         let faces = named.mesh.edge_faces.get(index).cloned().unwrap_or_default();
         out.push(CircularEdge { edge, index, faces, center, radius, depth, spans, exact: named.verified(index), bore: bore_of.get(&index).copied() });
+    }
+    Ok(out)
+}
+
+/// The circle in which `plane` cuts each of `faces` of one placed body, by face, in the plane's
+/// coordinates: its centre and radius, read from the face's own surface and trims, so a countersink's
+/// wall gives its radius at that height. A face cut in an arc gives the arc's circle, and one cut in
+/// several circles the largest. A flat face, one the plane misses or cuts in no circle, and one whose
+/// cut the kernel can't make have none.
+pub fn circles_across(body: &ModelBody, plane: &Plane, faces: &BTreeSet<u32>) -> Result<BTreeMap<u32, (Vec2, f64)>> {
+    let walls: Vec<u32> = faces.iter().copied().filter(|face| body.body.planar_face(*face as usize).is_none()).collect();
+    let mut out = BTreeMap::new();
+    for (face, cut) in walls.iter().zip(exact_face_sections(body, plane, &walls)?) {
+        // One face that can't be cut fails them all, so each is then asked by itself.
+        let cut = match cut {
+            Some(cut) => cut,
+            None => exact_face_section(body, plane, *face)?.unwrap_or_default(),
+        };
+        let circles = cut.iter().filter_map(|curve| match *curve {
+            LinkGeom::Circle(center, radius) => Some((center, radius)),
+            LinkGeom::Arc { c, a, .. } => Some((c, a.dist(c))),
+            _ => None,
+        });
+        if let Some(largest) = circles.max_by(|a, b| a.1.total_cmp(&b.1)) {
+            out.insert(*face, largest);
+        }
     }
     Ok(out)
 }

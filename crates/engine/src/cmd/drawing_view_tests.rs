@@ -7089,6 +7089,36 @@ fn a_cut_only_section_marks_the_holes_in_its_cut_faces() {
     }
 }
 
+/// A section of its cut faces alone marks the circle the cut leaves of a round wall, whose radius need not
+/// be a rim's: a countersink narrowing from radius 6 to 3 over 3 mm has 4.5 halfway down, and the point of
+/// its hole, 2 mm deep, has 1.5 halfway though its cone has only one rim.
+#[test]
+fn a_cut_only_section_marks_a_cone_with_its_radius_at_the_cut() {
+    let mut s = block();
+    let cut = |name: &str, from: f64, more: Value| {
+        let mut p = json!({"base": [from, 20, 10], "axis": "X", "operation": "cut", "targets": ["Block"], "name": name});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    run(&mut s, "solid.cone", cut("Countersink", 0.0, json!({"radius": 6, "top_radius": 3, "height": 3})));
+    run(&mut s, "solid.cylinder", cut("Hole", 3.0, json!({"radius": 3, "height": 27})));
+    run(&mut s, "solid.cone", cut("Point", 30.0, json!({"radius": 3, "height": 2})));
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 150]}));
+    for (x, radius) in [(1.5, Some(4.5)), (10.0, Some(3.0)), (31.0, Some(1.5)), (40.0, None)] {
+        let line = cutting("full", json!([[x, -10], [x, 30]]), "right");
+        let (_, id) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "cut_only": "revolved"}));
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(id), "enabled": true}));
+        let (marks, _) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+        let basis = s.drawing(CMD).unwrap().resolve_view(id).unwrap().basis;
+        let found: Vec<_> = marks.iter().map(|mark| (basis.to_world(mark.center), mark.radius)).collect();
+        assert_eq!(found.len(), usize::from(radius.is_some()), "at {x}: {found:?}");
+        for ((center, r), wanted) in found.iter().zip(radius) {
+            assert!((center.y - 20.0).abs() < 1e-9 && (center.z - 10.0).abs() < 1e-9 && (r - wanted).abs() < 1e-9, "at {x}: {found:?}");
+        }
+    }
+}
+
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.
 fn cutting(kind: &str, points: Value, arrows: &str) -> Value {
     json!({"kind": kind, "points": points, "arrows": arrows})
