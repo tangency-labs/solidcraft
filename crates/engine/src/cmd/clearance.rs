@@ -28,7 +28,7 @@ use crate::{Result, Session};
 
 const CONTRACT: TypedContract<ClearanceParams> = TypedContract::new();
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "Clearance", crate::checked!("inspect.clearance", clearance))
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "Clearance", crate::checked!("inspect.clearance", clearance_as_designed))
     .icon("interference")
     .noundo()
     .contract(&CONTRACT)
@@ -398,12 +398,12 @@ fn certifies() -> u64 {
 /// `inspect.clearance`, at the rigor of the design ("Certify geometry"): the distances are proved
 /// when it is on and sampled on the exact faces when it is off, as the design's features are
 /// (behaviour decision 193).
-pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn clearance_as_designed(s: &mut Session, p: &Value) -> Result<Value> {
     let rigor = solidcraft_kernel::rigor::for_design(s.doc.certify_geometry);
-    solidcraft_kernel::with_rigor(rigor, || clearance_at_rigor(s, p))
+    solidcraft_kernel::with_rigor(rigor, || clearance(s, p))
 }
 
-fn clearance_at_rigor(s: &mut Session, p: &Value) -> Result<Value> {
+fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.clearance";
     let started = web_time::Instant::now();
     let param = |k: &str, default: f64, max: f64| -> Result<f64> {
