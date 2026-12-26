@@ -2592,7 +2592,7 @@ mod tests {
         sk.refresh_freeform_chain_offsets().unwrap();
         assert_eq!(sk.points.len(), count, "a rebuild renumbers no point");
         assert!(extra.iter().all(|p| !nodes(&sk).contains(p)), "the fit needs neither");
-        sk.add_constraint(crate::ConstraintKind::Distance { a: 0, b: extra[1], value: 5.0 }, None).unwrap();
+        sk.add_constraint(crate::ConstraintKind::Distance { p: 0, q: extra[1], value: 5.0 }, None).unwrap();
         let (kept, drawn, constraints) = (sk.points[extra[1]].clone(), shape(&sk, output), sk.constraints.len());
         assert_eq!(sk.drop_offset_leftovers(), [extra[0]]);
         assert_eq!(sk.points.len(), count - 1);
