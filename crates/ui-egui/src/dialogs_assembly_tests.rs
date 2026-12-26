@@ -7694,6 +7694,74 @@ fn interference_window_shows_the_pair_selected_after_a_decision() {
     // The list glides there.
     h.frames(60);
     assert!(selected_in_view(&h), "{:?}", clash_row("Plate · Pin13"));
+
+    // With the line under the row that says what changed.
+    for i in 0..16 {
+        h.app.run("assembly.clash_review.set", json!({"a": "Plate", "b": format!("Pin{i}"), "state": "open"})).unwrap();
+    }
+    h.app.run("solid.move", json!({"bodies": ["Plate"], "translate": [0.5, 0, 0]})).unwrap();
+    h.settle();
+    compute_clashes(&mut h);
+    assert_eq!((clash_groups().first().cloned(), selected_clash(&h)), (Some("clash_changed".into()), "Plate · Pin13".into()));
+    let decide = |h: &mut crate::scenario::Harness| {
+        h.step(&json!({"click": {"handle": "dialog:button:clash_to_fix"}})).unwrap();
+        h.settle();
+        h.frames(60);
+    };
+    decide(&mut h);
+    // How far the end of the selected row's second line is under the list's lower edge.
+    let hidden = |h: &crate::scenario::Harness| {
+        let list = crate::scenario::rect_of("dialog:list:interference_results:viewport").unwrap();
+        let row = clash_row(&selected_clash(h)).unwrap();
+        (row.bottom() + row.height() - list.bottom(), row.height(), list.center())
+    };
+    // Scroll until the row can be seen and that line cannot.
+    for _ in 0..200 {
+        let (under, height, at) = hidden(&h);
+        if (0.5 * height..height).contains(&under) {
+            break;
+        }
+        h.call("ui.scroll", json!({"x": at.x, "y": at.y, "delta": if under < height { 6 } else { -6 }}));
+        h.frames(20);
+    }
+    let (under, height, _) = hidden(&h);
+    assert!((0.5 * height..height).contains(&under), "{under} of {height}");
+    // The next pair takes the place of the one decided on.
+    let before = selected_clash(&h);
+    decide(&mut h);
+    assert_ne!(selected_clash(&h), before);
+    assert!(hidden(&h).0 <= 1.0, "{} of {height}", hidden(&h).0);
+}
+
+/// #39281: the last pair accepted stays selected in the closed group. There is no row to scroll to
+/// then, and the list does not jump to it when the group is opened later.
+#[test]
+fn interference_window_does_not_jump_when_the_accepted_group_is_opened() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 200, "width": 20, "height": 10, "operation": "new", "body_name": "Plate"})).unwrap();
+    for i in 0..16 {
+        let p = json!({"corner": [2 + 12 * i, 5, 5], "length": 4, "width": 4, "height": 10, "operation": "new", "body_name": format!("Pin{i}")});
+        h.app.run("solid.box", p).unwrap();
+        if i < 15 {
+            let p = json!({"a": "Plate", "b": format!("Pin{i}"), "state": "accepted", "reason": "press fit"});
+            h.app.run("assembly.clash_review.set", p).unwrap();
+        }
+    }
+    h.app.start("inspect.interference");
+    h.settle();
+    compute_clashes(&mut h);
+    decide_on(&mut h, "Plate · Pin15", "press fit", "clash_accept");
+    assert_eq!((clash_groups(), selected_clash(&h)), (vec!["clash_accepted".to_owned(), "nearest".to_owned()], "Plate · Pin15".into()));
+    // The clicks above turned the wheel over the list: back to its top.
+    let list = crate::scenario::rect_of("dialog:list:interference_results:viewport").unwrap();
+    h.call("ui.scroll", json!({"x": list.center().x, "y": list.center().y, "delta": 2000}));
+    h.frames(60);
+    h.step(&json!({"click": {"handle": "dialog:table:interference_results:group:clash_accepted"}})).unwrap();
+    h.settle();
+    h.frames(60);
+    let list = crate::scenario::rect_of("dialog:list:interference_results:viewport").unwrap();
+    let first = clash_row("Plate · Pin0");
+    assert!(first.is_some_and(|row| list.expand(1.0).contains_rect(row)), "still at the top: {first:?} in {list:?}");
 }
 
 /// #39281: a reason typed about a pair is not taken for another one that is selected because a new
