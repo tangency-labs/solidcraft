@@ -721,6 +721,29 @@ pub(crate) fn inherited_untouched_curve_cusps(
     matches!(failing_check_local(body, &changed_faces, &changed_edges), Ok(Checked::Passed))
 }
 
+/// Whether a cut whose result SMLib's check refuses with `detail` takes it anyway, because all it
+/// fails is a fold the body cut came in with ([`FOLD_TEST`]): the test reads a surface's control
+/// points, which can step back where the surface does not, so a file's part can fail it as it is
+/// and every cut on it was refused, wherever the cut was. `checks` are those of the body cut and
+/// of the tool, in that order.
+///
+/// `true` only where the result fails the test no more often than the body cut did, and nothing
+/// else but [`STORAGE_TESTS`] that body fails too; the tool passes its check (a tool that folds is
+/// a sweep wider than its bend, and stays refused); and every face and edge the cut made or
+/// changed passes [`failing_check_local`], so the fold is on a face the cut left as it was.
+pub(crate) fn cut_keeps_untouched_fold(body: &Body, detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> bool {
+    let [Ok(target), Ok(tool)] = checks else { return false };
+    let (Some(names), Some(had)) = (test_names(detail), test_names(&target.text)) else { return false };
+    let folds = |names: &[&str]| names.iter().filter(|n| matches_named_test(n, &[FOLD_TEST])).count();
+    let carried = |n: &&str| matches_named_test(n, &[FOLD_TEST]) || matches_named_test(n, STORAGE_TESTS) && had.contains(n);
+    if !tool.is_valid() || folds(&names) == 0 || folds(&names) > folds(&had) || !names.iter().all(carried) {
+        return false;
+    }
+    let Some((faces, edges)) = changed_entities_from_history(body) else { return false };
+    // GATE: the result is kept only on a local check that ran and passed.
+    faces.is_empty() && edges.is_empty() || matches!(failing_check_local(body, &faces, &edges), Ok(Checked::Passed))
+}
+
 /// SMLib's warning-level tests of a B-spline curve: each is labelled a warning in SMLib's own
 /// table (`SmBSplineCurve`'s "Warn …" and "… Warning: …" labels, `solidcore-kernel`
 /// `geom/assert_array/labels.rs`), or says how the curve is stored ([`STORAGE_TESTS`]). They
@@ -1032,7 +1055,8 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
                     let bodies = bodies();
                     let refs: Vec<&Body> = bodies.iter().collect();
                     refs.len() == operands.len() && accepts_inherited(body, &detail, &checks, &refs)
-                };
+                }
+                || cut_target.is_some() && body.is_some_and(|b| cut_keeps_untouched_fold(b, &detail, &checks));
             if accepted {
                 return Ok(());
             }
@@ -2434,6 +2458,102 @@ mod tests {
         assert!(accepts_inherited(Some(&cut), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(Some(&cut.clone().without_history()), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(None, &detail, &checks, &[&part, &tool]));
+    }
+
+    /// A 10 mm box whose face at x = 0 is a bicubic surface. It is that square, and it runs one way
+    /// all through (its rows' ends are evenly spaced, and the row points between them, at 0, 6, 4
+    /// and 10, give a speed of at least 6 (1 - t)² - 4 t (1 - t) + 6 t² > 0), but those points
+    /// step back, which is all SMLib's fold test reads. As a file's part can come.
+    fn box_with_a_face_whose_points_step_back() -> Body {
+        use solidcore_record::Vec3;
+        use solidcore_record::brep::{Curve2, Loop, Surface};
+        let mut rec = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().record().clone();
+        let ends = |e: u32| rec.edges[e as usize].vertices.map(|v| rec.vertices[v as usize].point);
+        let of_face = |f: &solidcore_record::brep::Face| -> Vec<u32> {
+            f.loops.iter().flat_map(|l| if let Loop::Edges { edges } = l { edges.iter().map(|e| e.edge).collect() } else { Vec::new() }).collect()
+        };
+        let at = rec.faces.iter().position(|f| of_face(f).iter().all(|e| ends(*e).iter().all(|p| p[0].abs() < 1e-9))).expect("the face at x = 0");
+        let Surface::Plane { origin, u_axis, v_axis } = rec.faces[at].surface else { panic!("a flat face") };
+        let uv = |p: [f64; 3]| {
+            let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+            [d[0] * u_axis[0] + d[1] * u_axis[1] + d[2] * u_axis[2], d[0] * v_axis[0] + d[1] * v_axis[1] + d[2] * v_axis[2]]
+        };
+        let corners: Vec<[f64; 2]> = of_face(&rec.faces[at]).iter().flat_map(|e| ends(*e)).map(uv).collect();
+        let low = |i: usize| corners.iter().map(|c| c[i]).fold(f64::INFINITY, f64::min);
+        let (u0, v0) = (low(0), low(1));
+        let third = 10.0 / 3.0;
+        let along = |row: usize| if row == 1 || row == 2 { [0.0, 6.0, 4.0, 10.0] } else { [0.0, third, 2.0 * third, 10.0] };
+        let point = |i: usize, j: usize| -> [f64; 3] {
+            let (u, v) = (u0 + along(j)[i], v0 + third * j as f64);
+            std::array::from_fn(|k| origin[k] + u * u_axis[k] + v * v_axis[k])
+        };
+        let knots = |from: f64| [[from; 4], [from + 10.0; 4]].concat();
+        let trims: std::collections::HashMap<u32, ([f64; 2], Vec<[f64; 2]>)> =
+            of_face(&rec.faces[at]).iter().map(|e| (*e, (rec.edges[*e as usize].interval, ends(*e).map(uv).to_vec()))).collect();
+        rec.faces[at].surface =
+            Surface::Spline { u_knots: knots(u0), v_knots: knots(v0), points: (0..4).map(|i| (0..4).map(|j| point(i, j)).collect()).collect() };
+        for l in &mut rec.faces[at].loops {
+            let Loop::Edges { edges } = l else { continue };
+            for oe in edges {
+                let ([t0, t1], points) = trims[&oe.edge].clone();
+                oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points };
+            }
+        }
+        Body::from_record(rec).unwrap()
+    }
+
+    /// A part that comes in with a surface whose control points step back is cut
+    /// where that surface is not, under each mode that checks, and the cut takes away what the tool
+    /// overlaps: a corner of 3 mm, 1000 - 27 mm³. A cut through that face is still refused, and so
+    /// is a cut with such a body as the tool.
+    #[test]
+    fn a_part_that_came_in_with_a_fold_can_be_cut_away_from_it() {
+        use solidcore_record::Vec3;
+        let part = box_with_a_face_whose_points_step_back();
+        let came = failing_check(&part).unwrap().into_failure().expect("the points that step back fail SMLib's check");
+        assert!(came.tests.iter().all(|t| matches_named_test(&t.name, &[FOLD_TEST])), "only the fold: {came}");
+        let cut = |part: &Body, tool: &Body, mode: Validation| -> Result<Body> {
+            let (cut, deferred) = validating(mode, || crate::boolean(part, tool, crate::BoolOp::Cut));
+            let cut = cut?.expect("a body");
+            if deferred {
+                check_kept(&cut)?;
+            }
+            Ok(cut)
+        };
+        let cube = |min: Vec3, side: f64| crate::box_solid(min, min + Vec3::new(side, side, side)).unwrap();
+        for mode in [Validation::EachFeature, Validation::EachStep] {
+            let away = cut(&part, &cube(Vec3::new(7.0, 7.0, 7.0), 5.0), mode).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let volume = crate::measure(&away).unwrap().volume;
+            assert!((volume - 973.0).abs() < 1e-6, "{mode:?}: {volume}");
+            let kept = failing_check(&away).unwrap().into_failure().expect("the face is as it came");
+            assert!(kept.tests.iter().all(|t| matches_named_test(&t.name, &[FOLD_TEST])), "{kept}");
+            // a second cut takes the first one's result as it is
+            let again = cut(&away, &cube(Vec3::new(7.0, -2.0, -2.0), 5.0), mode).unwrap_or_else(|e| panic!("{mode:?}, again: {e}"));
+            let volume = crate::measure(&again).unwrap().volume;
+            assert!((volume - 946.0).abs() < 1e-6, "{mode:?}, again: {volume}");
+            for (part, tool, what) in [
+                (&part, &cube(Vec3::new(-2.0, 3.0, 3.0), 4.0), "through the face"),
+                (&cube(Vec3::new(-5.0, -5.0, -5.0), 20.0), &part, "with the body as the tool"),
+            ] {
+                let refused = cut(part, tool, mode).map(|_| ()).expect_err(what).to_string();
+                assert!(refused.contains("NonMonotonic"), "{mode:?}, {what}: {refused}");
+            }
+        }
+        // More folds than the part came in with, another fault beside it, a tool that fails its
+        // check, and a result without its history are each refused.
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let detail = |text: &str| format!("{} failed tests:\n{text}", text.lines().count());
+        let fold = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts: SmBSplineSurface Control Net doubles back on itself probably making a self intersecting surface [owner SmBSplineSurface]";
+        let edge = "SmEdge::Test #7 Bad Edge Length: less than edge tolerance (offset=0, tolerance=1e-6) [owner SmEdge]";
+        let made = crate::boolean(&part, &cube(Vec3::new(7.0, 7.0, 7.0), 5.0), crate::BoolOp::Cut).unwrap().unwrap();
+        let takes =
+            |body: &Body, says: &str, part: &str, tool: &str| cut_keeps_untouched_fold(body, &detail(says), &[Ok(report(part)), Ok(report(tool))]);
+        assert!(takes(&made, fold, fold, ""));
+        assert!(!takes(&made, &format!("{fold}\n{fold}"), fold, ""), "one fold more");
+        assert!(!takes(&made, &format!("{fold}\n{edge}"), &format!("{fold}\n{edge}"), ""), "another fault");
+        assert!(!takes(&made, fold, "", fold), "the tool's fold");
+        assert!(!takes(&made, fold, fold, fold), "both fold");
+        assert!(!takes(&made.clone().without_history(), fold, fold, ""), "no history");
     }
 
     /// #38693: cuts of a ball made in turn leave what they leave one by one, to the bit, and run
