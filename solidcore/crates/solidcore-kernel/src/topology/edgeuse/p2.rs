@@ -940,7 +940,8 @@ pub struct EdgeuseSide {
 /// sides (to the larger of the surface's zone tolerance and the edge's tolerance, the edge's
 /// counted up to the contact tolerance, mapped to UV in U and in V, [`zone_reach_3d`];
 /// upstream to twice the surface zone tolerance; not upstream: a periodic side, a seam,
-/// to the edge's own tolerance, docs/booleans.md "Seams and poles";
+/// to the edge's own tolerance, docs/booleans.md "Seams and poles", on the side its UV trim
+/// curve runs along where it has one there;
 /// nor upstream: a sample that close to two opposite sides lies on the nearer, WR-18540).
 /// A sample off every side answers `true` at once. Otherwise the edge use runs along a
 /// side: a degenerate edge (its sample box below twice the zone tolerance) is `true`, and else
@@ -1117,6 +1118,22 @@ pub fn is_edgeuse_side_in_surface(
         // directions)
         let uv_loc_u = uv_domain.point_boundaries(uv_drop_point, tol_2d_u) & (SS_UMIN | SS_UMAX);
         let uv_loc_v = uv_domain.point_boundaries(uv_drop_point, tol_2d_v) & (SS_VMIN | SS_VMAX);
+        // (not upstream, tangency-labs/solidcraft#41283: the two sides of a seam are one place in
+        // space, so a drop beside it says that the edge runs along the seam, not on which side
+        // the face lies; the edge use's trim does. An edge a cut made one with the seam keeps
+        // the cut's own curve, up to its tolerance beyond the seam, where its drop is a whole
+        // period from the trim)
+        let of_trim = |periodic: bool, loc: u32, tol_2d, sides: u32| match guess {
+            Some(at) if periodic && loc != 0 && uv_trim_curve.is_some() => {
+                match uv_domain.point_boundaries(at, tol_2d) & sides {
+                    0 => loc,
+                    side => side,
+                }
+            }
+            _ => loc,
+        };
+        let uv_loc_u = of_trim(periodic_u, uv_loc_u, tol_2d_u, SS_UMIN | SS_UMAX);
+        let uv_loc_v = of_trim(periodic_v, uv_loc_v, tol_2d_v, SS_VMIN | SS_VMAX);
         // (not upstream, WR-18540: a sample within the band of both opposite sides, where the
         // domain is narrower than twice the band, lies on the nearer of the two, and on neither
         // when it is midway; upstream keeps both, and its direction test then holds the edge to
