@@ -773,7 +773,11 @@ impl Stitch<'_> {
                     } else {
                         tol_3d
                     };
-                    vbox.expand_absolute(query_tol);
+                    // (not upstream) and by the rounding of the coordinates: at a tolerance of 0 the
+                    // box is a point, and an edge through it one unit in the last place aside,
+                    // which the test below takes, was not found
+                    let size = brep_bbox.min().length().max(brep_bbox.max().length());
+                    vbox.expand_absolute(query_tol + 16.0 * f64::EPSILON * size);
                     for object in edge_tree.objects_in_box(&vbox)? {
                         let e = object.ok_or_else(|| deref("tree object"))?;
 
