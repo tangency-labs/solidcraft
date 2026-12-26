@@ -270,6 +270,18 @@ The value shows beside the arrow, where you can type it too, and Esc during a pu
 size that holds a parameter's name or a formula has no arrow, so a pull never replaces it. An arrow
 that would lie on another one stands a little further out.
 
+**Circular Pattern** and **Pattern on Path** have a handle too, for a new pattern and in Edit Feature:
+
+| Pattern | Handle | What a drag sets |
+| --- | --- | --- |
+| Circular Pattern | A grip at the end of the arc the copies cover | Total angle, in 5° steps up to 360° |
+| Pattern on Path | A mark on the path, at the second copy for Spacing and at the last copy for Distance | Spacing or Distance, in round steps |
+
+Ctrl (Cmd on a Mac) or Alt drags freely, and Esc during a drag puts the value back. With many
+copies the handle and the value follow at once, and the copies as soon as they are ready. If the
+field holds only a parameter's name, the drag changes that parameter when you click OK. A formula
+has no handle, and neither has a pattern spread evenly along its path. Quantity is typed.
+
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making
 the far end smaller. For example, a 10 × 10 mm square extruded 10 mm with `taper: "5 deg"`
