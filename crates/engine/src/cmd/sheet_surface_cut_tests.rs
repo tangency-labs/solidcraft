@@ -672,6 +672,9 @@ fn a_hole_after_two_boxes_saved_by_0_72_0_opens_as_saved() {
         let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut old, "doc.open", json!({"path": path}));
         assert!((exact_volume(&old) - saved).abs() < 1e-3, "{part} opened as saved: {}", exact_volume(&old));
+        // As it was saved it can be kept whole, the first too, whose two pieces are one body.
+        let kept = crate::cmd::remove_history::freeze_as_saved(&old, old.model.state().body("Plate").unwrap());
+        assert!(kept.is_ok_and(|k| matches!(k.payload, crate::cmd::remove_history::FrozenPayload::Records(_))), "{part} can't be kept");
         let said = old.settle_recheck(true).join(" ");
         assert!(!said.contains("can't be rebuilt"), "{part}: {said:?}");
         assert_eq!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), differs, "{part}: {said:?}");

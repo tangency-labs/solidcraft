@@ -1,1 +1,1 @@
-boolean: a cut across a sheet metal bend whose walls lie in one plane with an older cut's beside it takes its share of the bend, not only of the flat panel (#40692)
+boolean: a cut across a sheet metal bend whose walls lie in one plane with an older cut's beside it takes its share of the bend, not only of the flat panel, and a hole that ends at an older cut there is cut (#40692, #41033)
