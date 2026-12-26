@@ -1306,6 +1306,16 @@ fn curve_derivatives_are_exact_to_the_fourth() {
         );
         assert!(close(d[2], second, 1e-14), "{d:?}");
     }
+    // So its curvature vector there, the part of r'' across (1, 1, 0) over |r'|² = 2, is
+    // (−1/2, 1/2, 0) arriving and (1, −1, 0) leaving.
+    for (below, bend) in [
+        (true, Vec3::new(-0.5, 0.5, 0.)),
+        (false, Vec3::new(1., -1., 0.)),
+    ] {
+        let j = kinked.jet_from(1.0, below).unwrap();
+        assert!(close(j.curvature, bend, 1e-14), "below {below}: {j:?}");
+    }
+    assert_eq!(kinked.jet(1.0), kinked.jet_from(1.0, false));
     // The planes y = 0 and z = 0 meet on the X axis, traced from a straight leader over [0, 1]:
     // at t = 2 the point (2, 0, 0) is the traced point's, which needs no tangent of the leader.
     let plane = |u: [f64; 3], v: [f64; 3]| {

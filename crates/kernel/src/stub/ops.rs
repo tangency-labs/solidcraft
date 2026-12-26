@@ -9,6 +9,7 @@ use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{
     Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
+use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
 
@@ -757,6 +758,16 @@ pub fn blend_edge_middles(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
 /// # Errors
 /// Always, in the stub build.
 pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("blend edges")
+}
+
+/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at: the edge
+/// through the point sought, or the one nearest across it that runs the same way. `None` where
+/// there is no such edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn blend_edges_along(_body: &Body, _sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
     refused("blend edges")
 }
 
@@ -1801,6 +1812,14 @@ pub fn seam_flags(_b: &Body, _mesh: &Mesh) -> Vec<bool> {
 /// Reads exact geometry only (the record, or what the kernel holding the body gives), never a
 /// mesh; each step scans the body's edges once.
 ///
+/// Pairs of distinct faces `(x, y)` that meet along an unsplit seam of one curved surface.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn seam_face_pairs(_b: &Body) -> Vec<(usize, usize)> {
+    unanswered("seam_face_pairs", Vec::new())
+}
+
 /// Unanswered in the stub build (`super::unanswered`).
 #[must_use]
 pub fn whole_edge(_b: &Body, _edge: usize) -> Vec<usize> {
@@ -1881,6 +1900,14 @@ pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Resu
 /// # Errors
 /// Always, in the stub build.
 pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    refused("extend surface")
+}
+
+/// Where the sheet `out`, extended from `body`, now runs through another of its own faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extension_crossings(_body: &Body, _out: &Body) -> Result<Vec<Vec3>> {
     refused("extend surface")
 }
 
@@ -2380,6 +2407,11 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, crate::Ke
 /// Always, in the stub build.
 pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Option<f64>) -> Result<FitSearch> {
     refused("chamfer max why")
+}
+
+/// Whether the chamfer of a distance a refusal named and an angle builds: none does in the stub.
+pub fn chamfer_angle_builds(_body: &Body, _edges: &[Vec3], _distance: f64, _angle: f64, _first: impl Into<FirstFace>) -> bool {
+    false
 }
 
 /// `chamfer_sides_max`, with what the search found when nothing builds.

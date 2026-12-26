@@ -1511,3 +1511,40 @@ fn an_offset_of_a_curve_over_several_faces_stays_on_one_side_of_it() {
         }
     }
 }
+
+#[test]
+fn a_slanted_line_between_opposite_edges_offsets_on_either_side() {
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(50.0, 0.0) }]], 0.0, 40.0).unwrap();
+    let line = (brep::Curve::Line { start: [0.0, 0.0, 10.0], end: [50.0, 0.0, 30.0] }, [0.0, 1.0]);
+    let from = OffsetFrom::Curves(std::slice::from_ref(&line));
+    // The last two picks project into the first 1% of the line and onto its start, respectively.
+    for (x, z, side) in [(25.0, 25.0, 1.0), (25.0, 15.0, -1.0), (0.0, 11.0, 1.0), (0.0, 9.0, -1.0)] {
+        let r = offset_on_face(&body, 0, from, 2.0, Vec3::new(x, 0.0, z), TOL).unwrap();
+        assert_eq!(r.curves.len(), 1);
+        assert!(r.clipped && r.deviation <= TOL);
+        // The source line has equation 5z - 2x - 50 = 0.
+        let norm = 29.0_f64.sqrt();
+        for p in points(&r.curves[0], 16) {
+            assert!(((5.0 * p.z - 2.0 * p.x - 50.0) / norm - side * 2.0).abs() < TOL, "{p:?}");
+            assert!(p.y.abs() < TOL && (-TOL..=50.0 + TOL).contains(&p.x));
+        }
+        // The shift in x is 4/√29. Clipping removes (4/√29)/(5/√29) mm at one end.
+        let (a, b) = ends(&r.curves[0]);
+        assert!((a.dist(b) - (10.0 * norm - 0.8)).abs() < 2.0 * TOL);
+    }
+    assert!(offset_on_face(&body, 0, from, 2.0, Vec3::new(25.0, 0.0, 20.0), TOL).unwrap_err().to_string().contains("lies on the curve"));
+
+    // Steep slanted line where an endpoint-projected pick has tiny perpendicular separation
+    // relative to tangential distance past the start: total distance to the probe can grow
+    // even on the picked side, so signed transverse projection must still choose the right side.
+    let narrow = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(1.0, 0.0) }]], 0.0, 40.0).unwrap();
+    let steep = (brep::Curve::Line { start: [0.0, 0.0, 10.0], end: [1.0, 0.0, 30.0] }, [0.0, 1.0]);
+    let steep_from = OffsetFrom::Curves(std::slice::from_ref(&steep));
+    let r = offset_on_face(&narrow, 0, steep_from, 0.1, Vec3::new(0.0, 0.0, 9.9), TOL).unwrap();
+    assert_eq!(r.curves.len(), 1);
+    let steep_norm = 401.0_f64.sqrt();
+    // Pick (0, 0, 9.9) lies on the side 20x - z + 10 > 0 (since 20*0 - 9.9 + 10 = +0.1 > 0).
+    for p in points(&r.curves[0], 8) {
+        assert!(((20.0 * p.x - p.z + 10.0) / steep_norm - 0.1).abs() < TOL, "{p:?}");
+    }
+}

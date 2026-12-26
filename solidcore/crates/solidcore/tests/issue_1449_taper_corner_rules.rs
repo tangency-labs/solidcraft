@@ -1273,3 +1273,61 @@ fn a_star_drafted_to_its_middle_is_a_pyramid() {
     assert_eq!(faces, 11);
     assert_rel(v, area * height / 3.0, 1e-6);
 }
+
+/// #39691: a 30 x 28 plate with a plain slot 6 wide, its sides running smoothly into its round end,
+/// and 3 mm of plate beside it. Drafted in, that strip closes along the slot's whole side at once,
+/// just as the round touches the plate's side below it. The plate was refused there ("the draft
+/// closes a wall") wherever rounding did not put the round's touch first.
+///
+/// The section at `d` is the plate `[d, 30 - d] x [d, 28 - d]` less the slot grown to the radius
+/// `3 + d` about `(6, 12)`: a half disc below `y = 12` and a strip above it, both cut off at `x = d`
+/// from `d = 1.5` on.
+#[test]
+fn a_strip_beside_a_plain_slot_closes_as_its_round_touches() {
+    let mut k = kernel();
+    let (w, h, c, r0, mid) = (30.0_f64, 28.0_f64, 12.0_f64, 3.0_f64, 6.0_f64);
+    let (height, lean) = (10.0_f64, 2.5_f64);
+    let section = |d: f64| {
+        let r = r0 + d;
+        let from = (d - mid).max(-r);
+        let half = |x: f64| {
+            0.5 * (x * (r * r - x * x).max(0.0).sqrt()
+                + r * r * det::asin((x / r).clamp(-1.0, 1.0)))
+        };
+        (w - 2.0 * d) * (h - 2.0 * d) - (half(r) - half(from)) - (r - from) * (h - d - c)
+    };
+    let mut parts = simpson(section, 0.0, 1.5, 200);
+    parts += simpson(section, 1.5, lean, 20_000);
+    let want = height * parts / lean;
+    let degrees = det::atan(lean / height).to_degrees();
+    for (turn, dx, dy) in [
+        (0.0_f64, 0.0, 0.0),
+        (90.0, 0.0, 0.0),
+        (180.0, 12.5, -40.25),
+        (37.0, 3.0, 8.0),
+        (71.3, -0.7, 21.9),
+    ] {
+        // the slot by the left side, and by the right
+        for x0 in [mid - r0, w - mid - r0] {
+            let (sin, cos) = (det::sin(turn.to_radians()), det::cos(turn.to_radians()));
+            let at = |x: f64, y: f64| p(x * cos - y * sin + dx, x * sin + y * cos + dy);
+            let x1 = x0 + 2.0 * r0;
+            let points = [
+                at(0.0, 0.0),
+                at(w, 0.0),
+                at(w, h),
+                at(x1, h),
+                at(x1, c),
+                at(x0, c),
+                at(x0, h),
+                at(0.0, h),
+            ];
+            let curves = outline(&k, &points, &[(4, at(x0 + r0, c - r0))]);
+            let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+            let corner = OffsetCornerType::CurveExtension;
+            let made = create_taper_extrude_with_corner(&mut k, &refs, height, degrees, 3, corner);
+            let (_, v) = solid(&k, made.unwrap());
+            assert_rel(v, want, 1e-6);
+        }
+    }
+}
