@@ -4074,6 +4074,46 @@ fn drag_placed(h: &mut Harness, object: u64, kind: ObjectKind, by: Vec2) {
     assert_eq!(h.app.session.undo.len(), undo + 1, "{kind:?}: one undo step for the whole drag");
 }
 
+/// The Feature Control Frame tool on a turned part's Ø dimension (#35504): the type list offers
+/// runout there, and Finish adds the frame on the dimension.
+#[test]
+fn the_frame_tool_offers_runout_on_a_diameter_dimension() {
+    use solidcraft_engine::{doc::drawing::gdt::Controls, geom::gdt::Characteristic};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("solid.cylinder", json!({"diameter": 20, "height": 40})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "2:1", "position_mm": [140, 180]})).unwrap()["view"].clone();
+    let dimension = h.app.run("drawing.dimension.add", json!({"view": front, "kind": {"cylinder": {"face": [10, 0, 20]}}})).unwrap();
+    let dimension = solidcraft_engine::doc::ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    h.app.run("drawing.gdt.datum.add", json!({"view": front, "controls": {"edge": [0, -10, 0]}, "at": [0, -60]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+    h.frames(4);
+    let (text, _) = text_of(&mut h, dimension);
+    h.step(&json!({"click": on_screen(text.x, text.y)})).unwrap();
+    h.step(&json!({"click": on_screen(230.0, 200.0)})).unwrap();
+    h.frames(4);
+    let press = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}")).center();
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(4);
+    };
+    press(&mut h, "drawing:gdt:type");
+    h.step(&json!({"text": "runout"})).unwrap();
+    h.frames(4);
+    press(&mut h, "drawing:gdt:type:circular_runout");
+    press(&mut h, "drawing:gdt:datum:0");
+    press(&mut h, "drawing:gdt:datum:0:A");
+    press_finish(&mut h);
+    h.frames(4);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let frames: Vec<_> = drawing.feature_frames.iter().map(|f| (f.controls.clone(), f.characteristic)).collect();
+    assert_eq!(frames, [(Controls::Dimension(dimension), Characteristic::CircularRunout)]);
+}
+
 /// Everything placed on a sheet drags by itself as a note does, by the drag a sketch dimension's
 /// text drags by: a GD&T feature control frame and datum feature (their leaders still end on the
 /// edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
@@ -10798,6 +10838,36 @@ fn a_view_wholly_in_a_dash_gap_keeps_its_empty_view_selection_fallback() {
     let marks = Marks::of(&scene, 1, 0.01);
     assert!(marks.error.is_none());
     assert!(!marks.draws(1, ObjectKind::View), "no visible dash: selection still uses the view box");
+}
+
+/// #36403: a drawing saved with ASME by 0.69.0 keeps its old border. Choosing ASME again in the
+/// frame tool's panel gives its sheets ASME's zones; once they have them, the same choice changes
+/// nothing.
+#[test]
+fn choosing_asme_again_gives_an_older_asme_drawing_its_zones() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/asme-zone-strip-0.69.0.sc");
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    h.app.run("drawing.open", json!({"drawing": "Saved ASME"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+    h.frames(4);
+    let keeps = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().keeps_saved_zones();
+    let choose_asme = |h: &mut Harness| {
+        crate::test_support::click(h, "drawing:gdt:standard");
+        crate::test_support::click(h, "drawing:gdt:standard:asme");
+    };
+    assert!(keeps(&h), "opened with its old border");
+    choose_asme(&mut h);
+    assert!(!keeps(&h), "ASME chosen again");
+    let steps = h.app.session.undo.len();
+    choose_asme(&mut h);
+    assert_eq!(h.app.session.undo.len(), steps, "nothing left to change");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(keeps(&h), "undo brings the old border back");
 }
 
 /// A flanged bush in a component, Part (#33758): a shaft Ø30 x 40 on a flange Ø60 x 8, a Ø12 bore
