@@ -2328,10 +2328,10 @@ fn a_hole_on_a_pattern_copys_face_stays_when_a_size_change_splits_the_face() {
     run(&mut s, "solid.extrude", json!({"name": "Branch", "operation": "join", "distance": 80}));
     run(&mut s, "solid.pattern.circular", json!({"features": ["Branch"], "axis": "Z", "count": 3, "angle": "360 deg"}));
     // The middles of the two end faces, a third of a turn apart.
-    let height = 76.568542494923804;
+    let height = 76.5685424949238;
     for (name, position, direction) in [
         ("First", [56.568542494923804, 0.0, height], [-0.707106781186548, 0.0, -0.707106781186548]),
-        ("Copy", [-28.284271247461902, 48.989794855663561, height], [0.353553390593274, -0.612372435695795, -0.707106781186548]),
+        ("Copy", [-28.284271247461902, 48.98979485566356, height], [0.353553390593274, -0.612372435695795, -0.707106781186548]),
     ] {
         run(&mut s, "solid.hole", json!({"name": name, "position": position, "direction": direction, "diameter": 8, "depth": 15}));
     }
