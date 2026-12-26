@@ -93,6 +93,7 @@
 //!   inside the merge do not maintain) rewritten from its use links by
 //!   [`Brep::refresh_cached_topology`]; nothing else changes.
 
+use crate::boolean::gathered::{Gathered, Held};
 use crate::boolean::merge::MergeOptions;
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Result, SolidError};
@@ -1901,6 +1902,17 @@ pub fn boolean_union_constrained(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Re
 /// [`SolidError::InvalidInput`] for an empty list; otherwise those of tolerance matching,
 /// [`crate::topology::brep::p3::merge_brep`], or the union tail.
 pub fn combine_disjoint_breps(k: &mut Kernel, breps: Vec<Brep>) -> Result<Brep> {
+    combine_disjoint_boxed_breps(k, breps.into_iter().map(|b| (b, None)).collect())
+}
+
+/// [`combine_disjoint_breps`] of B-reps given with their certified boxes
+/// ([`crate::boolean::apart::certified_union_box`]), where they are known. The tolerances of a
+/// B-rep and the ones before it are matched only where [`Gathered`] can't show that this
+/// changes nothing.
+fn combine_disjoint_boxed_breps(
+    k: &mut Kernel,
+    breps: Vec<(Brep, Option<crate::geom::extent3d::Extent3d>)>,
+) -> Result<Brep> {
     use crate::topology::brep::p2::{
         brep_ref, copy_source_ref, seed_brep_attributes, ArenaNotifyState,
     };
@@ -1909,7 +1921,7 @@ pub fn combine_disjoint_breps(k: &mut Kernel, breps: Vec<Brep>) -> Result<Brep> 
     use crate::topology::topology::NotifyRecords;
 
     let mut it = breps.into_iter();
-    let Some(mut target) = it.next() else {
+    let Some((mut target, first_box)) = it.next() else {
         return Err(SolidError::invalid_input(
             "boolean::api_brep::combine_disjoint_breps",
             "combine_disjoint_breps requires at least one B-rep",
@@ -1922,9 +1934,14 @@ pub fn combine_disjoint_breps(k: &mut Kernel, breps: Vec<Brep>) -> Result<Brep> 
         records: NotifyRecords::new(),
         attributes: target.take_attributes(),
     };
-    for mut source in it {
+    // (two B-reps are compared once either way)
+    let mut gathered = match first_box.filter(|_| it.len() > 1) {
+        Some(held) => Held::of(k, &target, &held)?.map(|held| Gathered::new(&target, held)),
+        None => None,
+    };
+    for (mut source, source_box) in it {
         k.check_cancelled("boolean::api_brep::combine_disjoint_breps")?;
-        crate::boolean::operand_tolerances::matched_tolerances(k, &mut target, &mut source)?;
+        gathered = matched_into_group(k, &mut target, gathered, &mut source, source_box)?;
         if !state.records.is_empty() {
             let scheme = KeyScheme {
                 key_of: &notify_ref,
@@ -1971,6 +1988,44 @@ pub fn combine_disjoint_breps(k: &mut Kernel, breps: Vec<Brep>) -> Result<Brep> 
     crate::boolean::apart::finish_side_by_side_tail(k, &mut target)?;
     let _ = crate::topology::brep::validation::update_tolerances_after_boolean(k, &mut target)?;
     Ok(target)
+}
+
+/// Matches the tolerances of `source` and the group `target`
+/// ([`crate::boolean::operand_tolerances::matched_tolerances`]), unless `gathered`, what is known
+/// of the group, shows that nothing would change. What is then known of the group with
+/// `source` in it: `None` once a tolerance was changed.
+fn matched_into_group(
+    k: &mut Kernel,
+    target: &mut Brep,
+    gathered: Option<Gathered>,
+    source: &mut Brep,
+    source_box: Option<crate::geom::extent3d::Extent3d>,
+) -> Result<Option<Gathered>> {
+    use crate::boolean::operand_tolerances::matched_tolerances;
+
+    let (Some(mut gathered), Some(source_box)) = (gathered, source_box) else {
+        matched_tolerances(k, target, source)?;
+        return Ok(None);
+    };
+    let Some(next) = Held::of(k, source, &source_box)? else {
+        matched_tolerances(k, target, source)?;
+        return Ok(None);
+    };
+    let stays = gathered.stays_as_it_is(k, target, source, &next)?;
+    if !stays || cfg!(debug_assertions) {
+        let before = (target.write_stamps(), source.write_stamps());
+        matched_tolerances(k, target, source)?;
+        let same = before == (target.write_stamps(), source.write_stamps());
+        debug_assert!(
+            same || !stays,
+            "a skipped tolerance match changes an operand"
+        );
+        if !same {
+            return Ok(None);
+        }
+    }
+    gathered.add(next);
+    Ok(Some(gathered))
 }
 
 /// Unites `breps` into a single B-rep using certified AABB connected-component decomposition
@@ -2291,8 +2346,8 @@ where
     for group in by_tol.into_values() {
         if group.len() >= 2 {
             let index = group.iter().map(|x| x.index).min().unwrap_or(0);
-            let breps: Vec<Brep> = group.into_iter().map(|item| item.brep).collect();
-            let mut brep = combine_disjoint_breps(k, breps)?;
+            let breps = group.into_iter().map(|item| (item.brep, item.bbox));
+            let mut brep = combine_disjoint_boxed_breps(k, breps.collect())?;
             let bbox = crate::boolean::apart::certified_union_box(k, &mut brep)?;
             merged_groups.push(UnionItem { index, brep, bbox });
         } else if let Some(single) = group.into_iter().next() {
