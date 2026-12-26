@@ -242,8 +242,8 @@ impl ExactSurface {
 
     /// Where the surface, a cylinder, cone, sphere or torus followed on in itself from `from`
     /// toward `to`, meets the plane through `to` square to `normal` before it gets to `to`: a
-    /// point just before the meeting ([`SurfaceEval::meets_plane_before`]). `None` where it does
-    /// not.
+    /// point on the way there, no farther than the meeting ([`SurfaceEval::meets_plane_before`]).
+    /// `None` where it does not.
     pub fn meets_plane_before(
         &self,
         from: Vec3,

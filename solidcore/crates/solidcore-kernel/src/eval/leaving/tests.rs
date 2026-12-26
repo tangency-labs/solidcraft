@@ -64,7 +64,7 @@ fn a_face_is_left_away_from_itself_square_to_its_edge() {
 
 /// From 90° on the cylinder toward an angle past it, the plane through that point square to −x is
 /// met first there up to 180°, where the surface turns back: 170° is reached. 200° is not: its
-/// plane is met at 160°, and the last of 64 places before that is 90° + 110° · 40/64 = 158.75°.
+/// plane is met at 160°; nor 269.5°, met at 90.5°, before the first of the places read.
 /// Just past the turn, at 180.5°, the meeting at 179.5° lies between the last place read and the
 /// point, and the way the surface comes to the point tells it. A point off the cylinder, or a
 /// plane surface, gives none.
@@ -76,8 +76,10 @@ fn a_cylinder_turns_back_through_the_plane_past_a_quarter_turn() {
     let met = |to: Vec3| c.meets_plane_before(from, to, normal, 1e-6);
     assert_eq!(met(on(120.0 * deg, 5.0)), None);
     assert_eq!(met(on(170.0 * deg, 12.0)), None);
-    let before = met(on(200.0 * deg, 5.0)).unwrap();
-    assert!(before.dist(on(158.75 * deg, 5.0)) < 1e-9, "{before:?}");
+    for (to, meeting) in [(200.0, 160.0), (269.5, 90.5)] {
+        let before = met(on(to * deg, 5.0)).unwrap();
+        assert!(before.dist(on(meeting * deg, 5.0)) < 1e-9, "{before:?}");
+    }
     assert!(met(on(180.5 * deg, 5.0)).is_some());
     assert_eq!(met(on(200.0 * deg, 5.0) * 1.01), None, "off the cylinder");
     let flat = SurfaceEval::new(&Surface::Plane {

@@ -311,7 +311,7 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOpti
 }
 
 /// [`extend_surface_noted`] up to a point ([`adapter::extend_up_to_point`]): up to the plane
-/// through it square to the direction the extension leaves the picked edge nearest it in (a law
+/// through it square to the direction the extension leaves the picked edge nearest it in (an Angle
 /// strip's ruling, at `angle` radians), saying how far the new edge passes from the point where a
 /// curved extension does not pass through it.
 ///
@@ -346,6 +346,15 @@ pub fn extend_up_to_curve(
 ) -> Result<(Body, Vec<crate::ExtendNote>)> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     adapter::extend_up_to_curve(body, at, curves, mode, neighbours)
+}
+
+/// Where the sheet `out`, extended from `body`, now runs through another of its own faces
+/// ([`adapter::extension_crossings`]): a point for each pair of faces that did not cross before.
+///
+/// # Errors
+/// The work was stopped.
+pub fn extension_crossings(body: &Body, out: &Body) -> Result<Vec<Vec3>> {
+    adapter::extension_crossings(body, out)
 }
 
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the

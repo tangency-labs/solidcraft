@@ -10,6 +10,9 @@ use std::f64::consts::TAU;
 /// The places read on the way from the edge to the point.
 const PATH_SAMPLES: u32 = 64;
 
+/// Halvings of one step of that way to the place where it meets the plane.
+const HALVINGS: u32 = 48;
+
 /// A ruled strip's ruling off an edge ([`SurfaceEval::leaving_direction`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ruling {
@@ -50,14 +53,14 @@ impl SurfaceEval {
 
     /// Whether the surface, followed on in itself from `from` toward `to`, points on it, meets the
     /// plane through `to` square to `normal` before it gets to `to`, `from` lying behind that
-    /// plane: then the last place read before the meeting, else `None`.
+    /// plane: then a place on the way there up to the meeting, else `None`.
     ///
     /// Only a surface round an axis (a cylinder, a cone, a sphere, a torus) turns back so by its
     /// form; `None` for any other, for a `to` off the surface by more than `within`, and where a
     /// point cannot be evaluated. The way is straight in the surface's parameters, the shorter
     /// way round. It has met the plane before `to` where it comes to `to` from past the plane,
     /// by the derivatives there (exact, however near `to` the meeting is), or where a place read
-    /// between lies past the plane by more than `within`.
+    /// between lies past the plane by more than `within`: then the meeting itself is given.
     #[must_use]
     pub fn meets_plane_before(
         &self,
@@ -86,16 +89,27 @@ impl SurfaceEval {
         } else {
             v1 - v0
         };
-        let mut before = from;
+        let (mut before, mut last) = (from, 0.0);
         for k in 1..PATH_SAMPLES {
             let s = f64::from(k) / f64::from(PATH_SAMPLES);
             let p = self.point([u0 + s * du, v0 + s * dv])?;
             let past = (p - to).dot(normal);
             if past > within {
+                // The meeting lies between the last place short of the plane and this one.
+                let (mut short, mut beyond) = (last, s);
+                for _ in 0..HALVINGS {
+                    let mid = 0.5 * (short + beyond);
+                    let p = self.point([u0 + mid * du, v0 + mid * dv])?;
+                    if (p - to).dot(normal) <= 0.0 {
+                        (short, before) = (mid, p);
+                    } else {
+                        beyond = mid;
+                    }
+                }
                 return Some(before);
             }
             if past <= 0.0 {
-                before = p;
+                (before, last) = (p, s);
             }
         }
         let onward = su * du + sv * dv;

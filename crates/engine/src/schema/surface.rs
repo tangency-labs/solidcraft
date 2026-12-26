@@ -530,7 +530,7 @@ pub struct FairParams {
 }
 
 /// Surface Extend's `edges`: 1 to 10 000 points, all with the handler's message. The handler
-/// skips an item that isn't a point; the contract refuses it.
+/// and the contract both refuse an item that isn't a point.
 fn extend_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D::Error> {
     match Value::deserialize(d)? {
         Value::Array(points) if !points.is_empty() && points.len() <= MAX_PICKS && points.iter().all(|p| params::vec3(p).is_some()) => {
@@ -621,7 +621,7 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two law strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not law; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); a plane; or a point, `{point}`, or a vertex of a body, `{body, vertex}` (any mode: up to the plane through it square to the direction the extension leaves the picked edge nearest it in; the new edge passes through it, or stops level with it where it lies off the extension; refused when it lies behind the edge or on it, or more than a quarter turn round a cylinder, cone, sphere or torus from the edge; the extension follows a vertex as its body changes); or a curve of a sketch, `{sketch, curves?}` (natural, tangent or curvature mode: the new edge is that curve where it lies on the sheet's own extension; the surface is never bent to reach it, so where the curve lies off the extension the new edge is square across from it, and a warning gives the largest gap and where; where the curve ends short of the extension's sides the new edge runs on straight past its end, with a warning; where the curve crosses the picked edge the sheet ends on it, longer on one side and trimmed on the other; refused where it crosses the sheet anywhere else or the extension never reaches it).",
+        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two Angle strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not Angle mode, `law`; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or Angle mode, `law`: an Angle strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); a plane; or a point, `{point}`, or a vertex of a body, `{body, vertex}` (any mode: up to the plane through it square to the direction the extension leaves the picked edge nearest it in; the new edge passes through it, or stops level with it where it lies off the extension; refused when it lies behind the edge or on it, or where an extension that follows a cylinder, cone, sphere or torus turns back before it gets there, more than a quarter turn from the edge: a tangent one, which runs off flat, is built and says how far the point is from it; the extension follows a vertex as its body changes, and an edit that gives the point the vertex was saved with keeps that vertex, wherever it is now); or a curve of a sketch, `{sketch, curves?}` (natural, tangent or curvature mode: the new edge is that curve where it lies on the sheet's own extension; the surface is never bent to reach it, so where the curve lies off the extension the new edge is square across from it, and a warning gives the largest gap and where; where the curve ends short of the extension's sides the new edge runs on straight past its end, with a warning; where the curve crosses the picked edge the sheet ends on it, longer on one side and trimmed on the other; refused where it crosses the sheet anywhere else or the extension never reaches it).",
         "anyOf": [{"const": "bounds"}, {"const": "each_other"}, face, whole, point, vertex, curves, plane]
     })
 }
@@ -852,8 +852,8 @@ pub struct SurfaceTrimParams {
 const LOFT: &str = "surface.loft";
 
 /// What `surface_loft` says about one section before it looks a sketch up: its message, or `None`.
-/// The handler skips an edge point that isn't a point, and ignores a `body` that isn't text and a
-/// key a section doesn't take; the contract refuses those too.
+/// The handler ignores a `body` that isn't text and a key a section doesn't take; the contract
+/// refuses those too.
 fn loft_section_problem(section: &Value, index: usize) -> Option<String> {
     let body = section.get("body");
     let known: &[&str] = if body.is_some_and(Value::is_string) {
@@ -1156,6 +1156,10 @@ pub struct SurfaceLoftParams {
     /// surface's normal, as surface lofts saved before it build.
     #[serde(default)]
     pub faced: Option<bool>,
+    /// Default true: a construction curve is not part of a section. False lofts one, as surface
+    /// lofts saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     /// Ends above g0 through planar sketch sections leave towards the next section's centre,
     /// sampled, as surface lofts saved before #20545 build them. Default: false, each such end
     /// square to its section's plane, meeting the straight extrusion of the section with the
@@ -1558,7 +1562,7 @@ fn patch_crown_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// A patch's `edges`: points on a closed loop of a body's edges, at most 10 000, with the
-/// handler's message for too many. The handler skips an item that isn't a point and reads an
+/// handler's message for too many. The handler refuses an item that isn't a point and reads an
 /// `edges` that isn't a list as left out; the contract refuses both (`null` reads as left out,
 /// as the handler reads it).
 fn patch_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D::Error> {
