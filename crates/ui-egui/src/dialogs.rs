@@ -976,6 +976,7 @@ impl Default for HoleOpts {
             far_depth: "3 mm".into(),
             far_angle: "90 deg".into(),
             pulled: Default::default(),
+            picks_by_name: false,
         }
     }
 }
