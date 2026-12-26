@@ -1994,74 +1994,84 @@ impl Sketch {
         // Another group's guide line, text, or pattern stays that group's.
         members.retain(|c| self.curves.get(*c).is_some_and(|c| !others.contains(c.id.as_str())));
         // A pattern that spans outside the open group (or includes projected/offset/other-group
-        // curves) cannot be split: leave its newly drawn curves out instead of stealing outside
-        // geometry.
+        // curves), or a path-bound text whose path is outside, cannot be split: iterate to a
+        // fixpoint so dropping one cannot leave an overlapping pattern or text partially inside.
         let outside_owned: HashSet<String> = outside.iter().map(|s| (*s).to_string()).collect();
-        let bad_patterns: HashSet<String> = self
-            .patterns
-            .iter()
-            .filter(|p| !p.patterns_groups() && !p.groups.iter().any(|g| g == id))
-            .filter(|p| {
-                let pat_curves: Vec<usize> = p
-                    .entities
-                    .iter()
-                    .filter_map(|eid| self.curve_index(eid))
-                    .chain(p.instances.iter().flat_map(|i| i.curves.iter().filter_map(|cid| self.curve_index(cid))))
-                    .collect();
-                let touches = pat_curves.iter().any(|ci| members.contains(ci));
-                touches
-                    && pat_curves.iter().any(|ci| {
-                        self.curves.get(*ci).is_none_or(|c| {
-                            (!adopt && !was.contains(c.id.as_str()))
-                                || outside_owned.contains(&c.id)
-                                || others.contains(&c.id)
-                                || check.member(self, &c.id).is_err()
+        loop {
+            let before = members.len();
+            let member_set: HashSet<usize> = members.iter().copied().collect();
+            let bad_patterns: HashSet<String> = self
+                .patterns
+                .iter()
+                .filter(|p| !p.patterns_groups() && !p.groups.iter().any(|g| g == id))
+                .filter(|p| {
+                    let pat_curves: Vec<usize> = p
+                        .entities
+                        .iter()
+                        .filter_map(|eid| self.curve_index(eid))
+                        .chain(p.instances.iter().flat_map(|i| i.curves.iter().filter_map(|cid| self.curve_index(cid))))
+                        .collect();
+                    let touches = pat_curves.iter().any(|ci| member_set.contains(ci));
+                    touches
+                        && pat_curves.iter().any(|ci| {
+                            !member_set.contains(ci)
+                                || self.curves.get(*ci).is_none_or(|c| {
+                                    (!adopt && !was.contains(c.id.as_str()))
+                                        || outside_owned.contains(&c.id)
+                                        || others.contains(&c.id)
+                                        || check.member(self, &c.id).is_err()
+                                })
                         })
-                    })
-            })
-            .map(|p| p.id.clone())
-            .collect();
-        if !bad_patterns.is_empty() {
-            let mut dropped_ids: HashSet<String> = HashSet::new();
-            members.retain(|ci| {
-                let drop = self.curves.get(*ci).is_some_and(|c| self.patterns.iter().any(|p| bad_patterns.contains(&p.id) && p.owns_curve(&c.id)));
-                if drop && let Some(c) = self.curves.get(*ci) {
-                    dropped_ids.insert(c.id.clone());
-                    if !outside_owned.contains(&c.id) && !left_out.contains(&c.id) {
-                        left_out.push(c.id.clone());
+                })
+                .map(|p| p.id.clone())
+                .collect();
+            if !bad_patterns.is_empty() {
+                let mut dropped_ids: HashSet<String> = HashSet::new();
+                members.retain(|ci| {
+                    let drop =
+                        self.curves.get(*ci).is_some_and(|c| self.patterns.iter().any(|p| bad_patterns.contains(&p.id) && p.owns_curve(&c.id)));
+                    if drop && let Some(c) = self.curves.get(*ci) {
+                        dropped_ids.insert(c.id.clone());
+                        if !outside_owned.contains(&c.id) && !left_out.contains(&c.id) {
+                            left_out.push(c.id.clone());
+                        }
                     }
-                }
-                !drop
-            });
-            added.retain(|cid| !dropped_ids.contains(cid));
-        }
-        // A text on a path joins the group only when its path is in the group too.
-        let member_set: HashSet<usize> = members.iter().copied().collect();
-        let bad_text_links: HashSet<String> = members
-            .iter()
-            .filter_map(|ci| self.curves.get(*ci).and_then(|c| c.link.as_deref()))
-            .filter(|lid| {
-                self.link(lid)
-                    .filter(|l| l.kind == LinkKind::Text)
-                    .and_then(|l| match &l.source {
-                        LinkSource::Text { style, .. } => style.path.as_deref(),
-                        _ => None,
-                    })
-                    .is_some_and(|path_id| self.curve_index(path_id).is_none_or(|pi| !member_set.contains(&pi)))
-            })
-            .map(str::to_string)
-            .collect();
-        if !bad_text_links.is_empty() {
-            let mut dropped_ids: HashSet<String> = HashSet::new();
-            members.retain(|ci| {
-                let drop = self.curves.get(*ci).and_then(|c| c.link.as_deref()).is_some_and(|lid| bad_text_links.contains(lid));
-                if drop && let Some(c) = self.curves.get(*ci) {
-                    dropped_ids.insert(c.id.clone());
-                    left_out.push(c.id.clone());
-                }
-                !drop
-            });
-            added.retain(|id| !dropped_ids.contains(id));
+                    !drop
+                });
+                added.retain(|cid| !dropped_ids.contains(cid));
+            }
+            let member_set: HashSet<usize> = members.iter().copied().collect();
+            let bad_text_links: HashSet<String> = members
+                .iter()
+                .filter_map(|ci| self.curves.get(*ci).and_then(|c| c.link.as_deref()))
+                .filter(|lid| {
+                    self.link(lid)
+                        .filter(|l| l.kind == LinkKind::Text)
+                        .and_then(|l| match &l.source {
+                            LinkSource::Text { style, .. } => style.path.as_deref(),
+                            _ => None,
+                        })
+                        .is_some_and(|path_id| self.curve_index(path_id).is_none_or(|pi| !member_set.contains(&pi)))
+                })
+                .map(str::to_string)
+                .collect();
+            if !bad_text_links.is_empty() {
+                let mut dropped_ids: HashSet<String> = HashSet::new();
+                members.retain(|ci| {
+                    let drop = self.curves.get(*ci).and_then(|c| c.link.as_deref()).is_some_and(|lid| bad_text_links.contains(lid));
+                    if drop && let Some(c) = self.curves.get(*ci) {
+                        dropped_ids.insert(c.id.clone());
+                        if !left_out.contains(&c.id) {
+                            left_out.push(c.id.clone());
+                        }
+                    }
+                    !drop
+                });
+                added.retain(|id| !dropped_ids.contains(id));
+            }
+            if members.len() == before {
+                break;
+            }
         }
         if members.is_empty() {
             self.groups.remove(index);
@@ -2196,6 +2206,8 @@ impl Sketch {
                 } else {
                     pat.entities.iter().filter(|e| !other_seed_curves.contains(e.as_str()) && self.point_index(e).is_none()).cloned().collect()
                 };
+                let old_ent_curves: Vec<String> =
+                    pat.entities.iter().filter(|e| self.curve_index(e).is_some() || !self.points.iter().any(|p| p.id == **e)).cloned().collect();
                 let old_seed_set: HashSet<&str> = old_seed_curves.iter().map(String::as_str).collect();
                 let mut new_entities: Vec<String> = Vec::with_capacity(pat.entities.len() + seed_group.curves.len());
                 let mut inserted = false;
@@ -2300,11 +2312,18 @@ impl Sketch {
                         .filter(|(_, q)| old_copy_pts_set.contains(q) && self.point_index(q).is_some())
                         .cloned()
                         .collect();
-                    let existing_curve_by_seed: HashMap<String, String> = if old_seed_curves.len() == copy_group.curves.len() {
-                        old_seed_curves.iter().cloned().zip(copy_group.curves.iter().cloned()).collect()
-                    } else {
-                        HashMap::new()
-                    };
+                    let existing_curve_by_seed: HashMap<String, String> = pat
+                        .instances
+                        .get(inst_idx)
+                        .map(|inst| {
+                            old_ent_curves
+                                .iter()
+                                .zip(&inst.curves)
+                                .filter(|(_, copy_cid)| old_copy_curves_set.contains(copy_cid.as_str()))
+                                .map(|(seed_cid, copy_cid)| (seed_cid.clone(), copy_cid.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
 
                     // Map every seed point: reuse copied axis endpoints for members sharing an
                     // axis endpoint (`make_group_on`), and reuse surviving copy member point ids.

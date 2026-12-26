@@ -14519,7 +14519,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }) && let Some(group) = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0))
                     && let Some(member) = crate::sketch_group_tree::a_member(app, &group)
                 {
-                    if let Some(mut d) = app.dialog.take() {
+                    if app.applying.is_none()
+                        && let Some(mut d) = app.dialog.take()
+                    {
                         d.pick(&app.session, member);
                         app.dialog = Some(d);
                     }
