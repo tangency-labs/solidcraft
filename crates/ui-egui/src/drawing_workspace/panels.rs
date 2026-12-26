@@ -362,7 +362,7 @@ fn read_bodies(app: &mut SolveApp, view: u64, from: &ReadFrom) -> Option<Bodies>
 fn bodies_list(ui: &mut egui::Ui, view: u64, list: &mut Bodies, inherited: bool, design: bool) {
     let t = Tokens::get();
     if inherited {
-        ui_kit::text(ui, &format!("ⓘ {}", tr!("ui.drawing_panel.from_parent")), ui_kit::Text::Note("ui.drawing_panel.from_parent"));
+        caption(ui, "ui.drawing_panel.from_parent");
     }
     let hint = if design { "ui.drawing_panel.bodies_in_view_hint_design" } else { "ui.drawing_panel.bodies_in_view_hint" };
     ui_kit::text(ui, tr(hint), ui_kit::Text::Hint(hint));
@@ -756,9 +756,8 @@ fn tolerance_fields(tolerance: Option<&DimensionTolerance>, angle: bool, units: 
 }
 
 /// A number typed in a tolerance field, with or without `suffix`, a minus or a hyphen for below 0.
-fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
-    let typed = typed.trim().trim_end_matches(suffix).trim().replace('\u{2212}', "-");
-    typed.parse::<f64>().ok().filter(|value| value.is_finite())
+pub(super) fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
+    ui_kit::parse_number(typed.trim().trim_end_matches(suffix))
 }
 
 /// The `tolerance` `drawing.dimension.edit` takes for `fields`, in the drawing's units or degrees
@@ -831,8 +830,8 @@ fn reading_choice(kind: &DimensionKind) -> Option<usize> {
 }
 
 /// A length typed in the Offset field: a number of millimetres, with or without its unit.
-fn offset_mm(typed: &str) -> Option<f64> {
-    typed.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|value| value.is_finite())
+pub(super) fn offset_mm(typed: &str) -> Option<f64> {
+    ui_kit::parse_number(typed.trim().trim_end_matches("mm"))
 }
 
 /// A placed dimension's options: how far its line sits from what it measures, whether it reads
@@ -1033,7 +1032,7 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.dimensions"));
         for item in drawing.dimensions.iter().filter(|item| drawing.view(item.view).is_some_and(|view| Some(view.sheet) == sheet)) {
             if let Some(value) = item.override_text.as_deref() {
-                ui.label(format!("{value} · ⓘ {}", tr!("ui.drawing_panel.overridden")));
+                ui.label(format!("{value} · {}", tr!("ui.drawing_panel.overridden")));
             } else if let Some(value) = item.last_good {
                 ui.label(format!("{value:.precision$}", precision = usize::from(item.decimals)));
             }
@@ -1194,8 +1193,8 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
 pub(super) struct PaperChoice {
     size: Option<PaperSize>,
     orientation: usize,
-    short: String,
-    long: String,
+    pub(super) short: String,
+    pub(super) long: String,
 }
 
 impl PaperChoice {
@@ -1214,7 +1213,7 @@ impl PaperChoice {
         let size = if let Some(size) = self.size {
             SheetSize::Standard(size)
         } else {
-            SheetSize::Custom { sides_mm: [self.short.trim().parse().ok()?, self.long.trim().parse().ok()?] }
+            SheetSize::Custom { sides_mm: [ui_kit::parse_number(&self.short)?, ui_kit::parse_number(&self.long)?] }
         };
         let orientation = if self.orientation == 0 { Orientation::Landscape } else { Orientation::Portrait };
         let paper = Paper { size, orientation };

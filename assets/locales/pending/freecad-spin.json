@@ -1,8 +1,4 @@
 {
-  "en": {
-    "nav.freecad_spin.help": "Release both buttons while moving to keep rotating. Click in the view to stop.",
-    "nav.freecad_spin.label": "Keep spinning after a turn"
-  },
   "ar": {
     "nav.freecad_spin.help": "أفلت الزرين أثناء التحريك لمتابعة الدوران. انقر في العرض للتوقف.",
     "nav.freecad_spin.label": "متابعة الدوران بعد الإفلات"

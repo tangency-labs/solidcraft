@@ -87,8 +87,10 @@ use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::native_failure;
 use crate::geom::certified::{above, cross_length, dot, next_down, next_up};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::PointClassType;
 use crate::math::det;
 use crate::nurbs::b_spline_surface::p1::BSplineSurfaceForm;
@@ -113,7 +115,7 @@ use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p4 as fp4;
-use crate::topology::FaceuseId;
+use crate::topology::{topology_traverser, FaceuseId};
 use crate::{Brep, FaceId, Kernel, Point2, Point3, Result, SolidError, Vec3};
 use core::f64::consts::{FRAC_PI_2, PI};
 
@@ -181,9 +183,11 @@ pub fn normal_angle_interval_on_rounds(
 
 /// [`normal_angle_interval`] narrowed by exact arc bounds on cylinders
 /// ([`cylinder_arc_interval`]) and ring tori ([`torus_arc_interval`] and
-/// [`torus_axial_interval`]): a partial ring torus whose bounding ball reaches its minor
-/// circle's spine, or a partial cylinder whose net bound reaches past a right angle, is
-/// bounded to rounding over the face's proved UV box. For callers such as extrude To Next;
+/// [`torus_axial_interval`]), and on a sphere by how far its points reach along the direction
+/// ([`sphere_reach_interval`], the ball round a piece at the pole being far larger): a partial
+/// ring torus whose bounding ball reaches its minor circle's spine, or a partial cylinder whose
+/// net bound reaches past a right angle, is bounded to rounding over the face's proved UV box.
+/// For callers such as extrude To Next;
 /// [`normal_angle_interval`] itself is left as it was so other callers (weld footprints,
 /// overhang reports) do not change.
 ///
@@ -201,10 +205,153 @@ pub fn normal_angle_interval_on_arcs(
     let arc = native_failure(arc_interval(k, b, f, fu, direction))?.flatten();
     let round = native_failure(round_interval(k, b, f, fu, direction))?.flatten();
     let torus = native_failure(torus_uv_interval(k, b, f, fu, direction))?.flatten();
+    let sphere = native_failure(sphere_reach_interval(k, b, f, fu, direction))?.flatten();
     Ok(intersect_intervals(
-        intersect_intervals(base, arc),
+        intersect_intervals(intersect_intervals(base, arc), sphere),
         intersect_intervals(round, torus),
     ))
+}
+
+/// How many pieces of equal parameter [`edges_reach`] boxes an edge in.
+const EDGE_PIECES: u32 = 64;
+
+/// The least and greatest `(p - c) . d` over the edges of face `f` (`d` a unit vector), bounded by the
+/// corners of the certified boxes of each edge's pieces and grown by the zone tolerance of twice the
+/// largest tolerance of the face, its edges and its vertices, as [`proved_face_box`] is. `None` for a
+/// face with no edge, or where a piece has no certified box.
+///
+/// [`proved_face_box`]: crate::query::face::p1::proved_face_box
+fn edges_reach(k: &Kernel, b: &Brep, f: FaceId, c: Point3, d: Vec3) -> Result<Option<[f64; 2]>> {
+    let mut tol = fp2::tolerance(b, f)?;
+    for v in crate::query::face::p2::face_vertices(b, f, false, None)? {
+        tol = tol.max(crate::topology::vertex::tolerance(b, v)?);
+    }
+    let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+    for edge in topology_traverser::face_edges(b, f)? {
+        k.check_cancelled("query::face_normal_angle::edges_reach")?;
+        tol = tol.max(crate::topology::edge::tolerance(b, edge)?);
+        let Some(curve) = crate::topology::edge::curve(b, edge)? else {
+            return Ok(None);
+        };
+        let whole = crate::topology::edge::interval(b, edge)?;
+        // (a box of an interval past the curve's own is of the clamped interval)
+        if !whole.is_contained_by(&curve.natural_interval(), 0.0) {
+            return Ok(None);
+        }
+        let at = |i: u32| whole.evaluate(f64::from(i) / f64::from(EDGE_PIECES));
+        for i in 0..EDGE_PIECES {
+            let piece = Extent1d::from_min_max(at(i), at(i + 1));
+            let Some(bx) = curve.certified_bounding_box(k, &piece)? else {
+                return Ok(None);
+            };
+            for p in bx.corners() {
+                let reach = (p - c).dot(d);
+                least = least.min(reach);
+                most = most.max(reach);
+            }
+        }
+    }
+    let grow = zone_tol3d(k, 2.0 * tol);
+    let (least, most) = (least - grow, most + grow);
+    Ok((least.is_finite() && most.is_finite()).then_some([least, most]))
+}
+
+/// [`interval`] of a face on a sphere: its outward normal at `p` is `sigma (p - c) / r` (`c` the
+/// centre, `r` the radius, `sigma` the face's sense), so the cosine of its angle to `d` is `sigma
+/// (p - c) . d / r`, which the corners of the face's proved box bound over the face. The ball round
+/// that box, which [`closed_form_interval`] reads, holds much more of the sphere: from a cap of half
+/// angle 39 degrees round the pole on it reaches the sphere's centre, and proves nothing.
+///
+/// Along a tilted `d` the box's corners reach far past the face too. Over a sphere `(p - c) . d` has
+/// no least or greatest value but at the two points `c -+ r d`, so over a face without such a point it
+/// has it on the face's edges: where the box leaves the side of the normals open and does not hold the
+/// point, the edges bound that end ([`edges_reach`]).
+/// `None` for a face on no sphere, where the box is not proved, no point gives the sense, or the
+/// bound is the whole `0..=pi`.
+fn sphere_reach_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let len = direction.length();
+    if !(len.is_finite() && above(len, 0.0)) {
+        return Ok(None);
+    }
+    let d = direction / len;
+    let use_ = b.faceuse(fu)?;
+    if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
+        return Ok(None);
+    }
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(None);
+    };
+    let (c, r) = (sphere.base().position.origin(), sphere.radius().abs());
+    let Some(bx) = crate::query::face::p1::proved_bounding_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
+    let corners = bx.corners();
+    let e = gamma(256) * (corners.iter().map(|p| p.length()).fold(0.0, f64::max) + c.length() + r);
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in corners {
+        let reach = (p - c).dot(d);
+        low = low.min(reach);
+        high = high.max(reach);
+    }
+    if !(low.is_finite() && high.is_finite() && e.is_finite() && above(r, 0.0)) {
+        return Ok(None);
+    }
+    if low < 0.0 && high > 0.0 {
+        if let Some([least, most]) = edges_reach(k, b, f, c, d)? {
+            // (the box less than the rounding `e` from the point may hold it)
+            if !bx.contains_point(c - d * r, e) {
+                low = low.max(least);
+            }
+            if !bx.contains_point(c + d * r, e) {
+                high = high.min(most);
+            }
+        }
+    }
+    let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
+    let mut sigma = None;
+    for uv in candidate_uvs(k, b, f, first)? {
+        let p = match qbrep::evaluate_surface_point(k, Some(surface), uv) {
+            Ok(p) => p,
+            Err(SolidError::InvalidInput { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let Some(n) = outward_at(k, b, f, uv, fu)? else {
+            continue;
+        };
+        let sense = n.value.dot((p - c) / r);
+        if sense.is_finite() && above(sense.abs(), n.bound + gamma(8)) {
+            sigma = Some(sense.signum());
+            break;
+        }
+    }
+    let Some(sigma) = sigma else {
+        return Ok(None);
+    };
+    let g = gamma(16);
+    let (cos_lo, cos_hi) = ((low - e) / r, (high + e) / r);
+    let (cos_lo, cos_hi) = if sigma > 0.0 {
+        (cos_lo, cos_hi)
+    } else {
+        (-cos_hi, -cos_lo)
+    };
+    let (cos_lo, cos_hi) = ((cos_lo - g).max(-1.0), (cos_hi + g).min(1.0));
+    if cos_lo.is_nan() || cos_hi.is_nan() || cos_lo > cos_hi {
+        return Ok(None);
+    }
+    let g = gamma(8);
+    let lo = (det::acos(cos_hi) * (1.0 - g) - g).max(0.0);
+    let hi = (det::acos(cos_lo) * (1.0 + g) + g).min(PI);
+    // the whole range proves nothing
+    Ok((lo > 0.0 || hi < PI).then_some([lo, hi]))
 }
 
 /// [`torus_arc_interval`] of face `f` (its use `fu`) from `direction`, where `f` is on an
@@ -2750,6 +2897,60 @@ mod tests {
         for fu in [one.unwrap(), other.unwrap()] {
             assert_eq!(normal_angle_interval(&k, &b, f, fu, up).unwrap(), None);
         }
+    }
+
+    /// A cap round a sphere's pole, too wide for the ball round its box to prove anything, is bounded
+    /// by how far it reaches along the direction (#40855): along the pole its outward normals turn `0`
+    /// to the cap's half angle. From a tilted direction no normal is left out. The whole sphere is
+    /// bounded by nothing.
+    #[test]
+    fn a_cap_round_a_sphere_s_pole_bounds_its_normals_by_its_reach() {
+        use crate::surface::sphere::{Sphere, SphereOptions};
+        let mut k = Kernel::default();
+        let sphere = |k: &Kernel, from: f64| {
+            let mut s = Sphere::new(
+                k,
+                Point3::new(0.5, -1.0, 2.0),
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(0.0, from, 360.0, 90.0),
+                15.0,
+                SphereOptions::default(),
+            )
+            .unwrap();
+            s.make_nurb(k).unwrap();
+            Surface::from(s)
+        };
+        let arcs = normal_angle_interval_on_arcs;
+        for from in [45.0_f64, 20.0] {
+            let cap = sphere(&k, from);
+            let [out, inward] = sheet_intervals_of(&mut k, cap, Vec3::Z, 1e-3, arcs);
+            let half = (90.0 - from).to_radians();
+            assert!(out[0] < 1e-3 && (out[1] - half).abs() < 1e-5, "{out:?}");
+            assert!(
+                (inward[0] - (PI - half)).abs() < 1e-5 && inward[1] > PI - 1e-3,
+                "{inward:?}"
+            );
+            let cap = sphere(&k, from);
+            let (b, f) = sheet_on(&mut k, cap, 1e-6).unwrap();
+            let (one, other) = fp2::faceuses(&b, f).unwrap();
+            for fu in [one.unwrap(), other.unwrap()] {
+                assert_eq!(normal_angle_interval(&k, &b, f, fu, Vec3::Z).unwrap(), None);
+            }
+        }
+        let cap = sphere(&k, 45.0);
+        sheet_intervals_of(&mut k, cap, Vec3::new(0.2, -0.1, 1.0), 0.5, arcs);
+        // 45 degrees off the axis of a cap of 38, the box's corners reach past a right angle and the
+        // normals, 7 to 83 degrees off, do not (a cosine a hair under 1 is an angle well over 0, so the
+        // near end is the looser one)
+        let cap = sphere(&k, 52.0);
+        let tilted = Vec3::new(1.0, 1.0, core::f64::consts::SQRT_2);
+        let [out, _] = sheet_intervals_of(&mut k, cap, tilted, 0.2, arcs);
+        assert!((out[1] - 83.0_f64.to_radians()).abs() < 0.03, "{out:?}");
+        let whole = sphere(&k, -90.0);
+        let (b, f) = sheet_on(&mut k, whole, 1e-6).unwrap();
+        let (one, _) = fp2::faceuses(&b, f).unwrap();
+        assert_eq!(arcs(&k, &b, f, one.unwrap(), Vec3::Z).unwrap(), None);
     }
 
     /// A B-spline sheet on `surface` over the parameter box `bx` (a face on part of the

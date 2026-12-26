@@ -398,6 +398,51 @@ fn rules_and_canvases_follow_a_renamed_parameter() {
     assert_eq!(s.doc.sheet.rules[0].thickness, "gauge");
 }
 
+/// #39394: a change of only the unit of a parameter that a sheet metal rule uses rebuilds the sheet,
+/// and a rule that can't be read any more fails at once, not at the next Compute All.
+#[test]
+fn a_new_unit_alone_rebuilds_the_sheet_metal_of_a_rule() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "0.1", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "0.44", "unit": ""}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "t", "k_factor": "k", "bend_radius": "1 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "S", "body_name": "Sheet"}));
+    // 60 x 40 mm, first 0.1 in thick, then 0.1 mm.
+    assert!(rel(volume(&mut s), 60.0 * 40.0 * 2.54) < 1e-9, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "t", "expression": "0.1", "unit": "mm"}));
+    assert!(rel(volume(&mut s), 60.0 * 40.0 * 0.1) < 1e-9, "{}", volume(&mut s));
+    // A K-factor is no length: the rule, and so the sheet, can't be worked out.
+    let failing = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).count();
+    assert_eq!(failing(&s), 0);
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "0.44", "unit": "mm"}));
+    assert_eq!(failing(&s), 1);
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "0.44", "unit": ""}));
+    assert_eq!(failing(&s), 0);
+}
+
+/// #39394: the same for a plastic rule: a draft of 0.03 is degrees, and 0.03 rad is 1.72 degrees.
+#[test]
+fn a_new_unit_alone_rebuilds_the_plastic_features_of_a_rule() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "taper", "expression": "0.03", "unit": ""}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3, "body_name": "Plate"}));
+    run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "draft": "taper"}));
+    run(&mut s, "plastic.assign_rule", json!({"bodies": ["Plate"], "rule": "Housing"}));
+    run(&mut s, "plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12}));
+    // The plate and a cone frustum: radius 5 at the foot, less the draft at the top.
+    let want = |draft: f64| {
+        let top = 5.0 - 12.0 * draft.det_tan();
+        60.0 * 60.0 * 3.0 + std::f64::consts::PI * 12.0 / 3.0 * (25.0 + 5.0 * top + top * top)
+    };
+    assert!(rel(volume(&mut s), want(0.03f64.to_radians())) < 1e-4, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "taper", "expression": "0.03", "unit": "rad"}));
+    assert!(rel(volume(&mut s), want(0.03)) < 1e-4, "{} {}", volume(&mut s), want(0.03));
+}
+
 /// #9623: outside a rule's own `thickness`, `Thickness` is the rule's thickness, not a design
 /// parameter of that name: renaming that parameter leaves it, and it doesn't count as a user.
 #[test]
@@ -876,6 +921,17 @@ fn csv_import_accepts_a_bom_before_the_header() {
     let mut s = Session::default();
     let csv = "\u{feff}\"NAME\",expression\r\n\r\nA,5";
     let imported = run(&mut s, "parameters.import", json!({"text": csv}));
+    assert_eq!(imported["imported"], json!(["A"]));
+    assert_eq!(row(&run(&mut s, "parameters.list", json!({})), "A")["value"], 5.0);
+}
+
+/// Windows Notepad and others put a byte order mark in front of a `.json` file. The list is still
+/// JSON, not a CSV with odd quoting.
+#[test]
+fn json_import_accepts_a_bom_before_the_list() {
+    let mut s = Session::default();
+    let json = "\u{feff}\r\n[{\"name\":\"A\",\"expression\":\"5\"}]";
+    let imported = run(&mut s, "parameters.import", json!({"text": json}));
     assert_eq!(imported["imported"], json!(["A"]));
     assert_eq!(row(&run(&mut s, "parameters.list", json!({})), "A")["value"], 5.0);
 }

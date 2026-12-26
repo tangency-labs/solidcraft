@@ -1,37 +1,26 @@
 {
-  "en": {
-    "nav.freecad.help": "Middle click recenters. Hold middle to pan. Also hold left or right to orbit, or tap either and move vertically to zoom.",
-    "nav.preset.freecad": "FreeCAD (Middle pan, Middle+button orbit)"
-  },
   "en-GB": {
     "nav.freecad.help": "Middle click recentres. Hold middle to pan. Also hold left or right to orbit, or tap either and move vertically to zoom."
   },
   "ar": {
-    "nav.freecad.help": "انقر بالزر الأوسط لتوسيط العرض، واسحب به للتحريك. اضغط معه على الأيسر أو الأيمن للدوران، أو انقر بأحدهما ثم حرّك الفأرة عموديًا للتكبير والتصغير.",
-    "nav.preset.freecad": "FreeCAD (تحريك بالزر الأوسط، تدوير بالزر الأوسط مع زر آخر)"
+    "nav.freecad.help": "انقر بالزر الأوسط لتوسيط العرض، واسحب به للتحريك. اضغط معه على الأيسر أو الأيمن للدوران، أو انقر بأحدهما ثم حرّك الفأرة عموديًا للتكبير والتصغير."
   },
   "de": {
-    "nav.freecad.help": "Ein Mittelklick zentriert die Ansicht. Ziehe mit der mittleren Taste zum Verschieben. Halte zum Drehen zusätzlich die linke oder rechte Taste gedrückt. Halte zum Zoomen die mittlere Taste gedrückt, klicke links oder rechts und bewege die Maus auf oder ab.",
-    "nav.preset.freecad": "FreeCAD (Mitte verschieben, Mitte + Taste drehen)"
+    "nav.freecad.help": "Ein Mittelklick zentriert die Ansicht. Ziehe mit der mittleren Taste zum Verschieben. Halte zum Drehen zusätzlich die linke oder rechte Taste gedrückt. Halte zum Zoomen die mittlere Taste gedrückt, klicke links oder rechts und bewege die Maus auf oder ab."
   },
   "he": {
-    "nav.freecad.help": "לחיצה אמצעית ממרכזת את התצוגה. גרירה בלחצן האמצעי מזיזה אותה. החזק גם את הלחצן השמאלי או הימני להקפה, או לחץ עליו קצרות והזז את העכבר אנכית לשינוי המרחק.",
-    "nav.preset.freecad": "FreeCAD (הזזה בלחצן האמצעי, סיבוב עם לחצן נוסף באמצע)"
+    "nav.freecad.help": "לחיצה אמצעית ממרכזת את התצוגה. גרירה בלחצן האמצעי מזיזה אותה. החזק גם את הלחצן השמאלי או הימני להקפה, או לחץ עליו קצרות והזז את העכבר אנכית לשינוי המרחק."
   },
   "ja": {
-    "nav.freecad.help": "中クリックでビューを中央に移動し、中ボタンを押したままドラッグするとパンします。さらに左か右のボタンを押し続けると回転します。中ボタンを押したまま左か右のボタンをクリックし、マウスを上下に動かすとズームします。",
-    "nav.preset.freecad": "FreeCAD (中ドラッグでパン、中+ボタンで回転)"
+    "nav.freecad.help": "中クリックでビューを中央に移動し、中ボタンを押したままドラッグするとパンします。さらに左か右のボタンを押し続けると回転します。中ボタンを押したまま左か右のボタンをクリックし、マウスを上下に動かすとズームします。"
   },
   "ko": {
-    "nav.freecad.help": "가운데 버튼을 클릭하면 뷰의 중심이 바뀌고, 누른 채 끌면 이동합니다. 왼쪽이나 오른쪽 버튼을 함께 누르면 회전합니다. 가운데 버튼을 누른 채 왼쪽이나 오른쪽 버튼을 클릭한 다음 마우스를 위아래로 움직이면 확대하거나 축소합니다.",
-    "nav.preset.freecad": "FreeCAD (가운데로 이동, 가운데+버튼으로 회전)"
+    "nav.freecad.help": "가운데 버튼을 클릭하면 뷰의 중심이 바뀌고, 누른 채 끌면 이동합니다. 왼쪽이나 오른쪽 버튼을 함께 누르면 회전합니다. 가운데 버튼을 누른 채 왼쪽이나 오른쪽 버튼을 클릭한 다음 마우스를 위아래로 움직이면 확대하거나 축소합니다."
   },
   "vi": {
-    "nav.freecad.help": "Nhấp nút giữa để đặt lại tâm. Giữ nút giữa để dịch chuyển. Giữ thêm nút trái hoặc phải để xoay, hoặc nhấp một trong hai rồi di chuyển theo chiều dọc để thu phóng.",
-    "nav.preset.freecad": "FreeCAD (Nút giữa dịch chuyển, nút giữa+nút khác xoay)"
+    "nav.freecad.help": "Nhấp nút giữa để đặt lại tâm. Giữ nút giữa để dịch chuyển. Giữ thêm nút trái hoặc phải để xoay, hoặc nhấp một trong hai rồi di chuyển theo chiều dọc để thu phóng."
   },
   "zh": {
-    "nav.freecad.help": "单击中键可重新居中，按住中键拖动可平移。同时按住左键或右键可旋转，轻点左键或右键再上下移动可缩放。",
-    "nav.preset.freecad": "FreeCAD (中键平移，中键+其他键旋转)"
+    "nav.freecad.help": "单击中键可重新居中，按住中键拖动可平移。同时按住左键或右键可旋转，轻点左键或右键再上下移动可缩放。"
   }
 }
