@@ -7718,7 +7718,7 @@ fn an_unchanged_edit_of_an_untrim_of_moved_parts_changes_nothing() {
 #[test]
 fn an_unchanged_edit_of_an_untrim_in_a_turned_part_keeps_its_picks() {
     let mut s = untrim_parts("root");
-    s.execute("occurrence.move", &json!({"occurrence": "PA:1", "space": "world", "axis": [0, 0, 1], "angle": 30})).unwrap();
+    s.execute("occurrence.move", &json!({"occurrence": "PA:1", "space": "world", "axis": [0, 0, 1], "angle": "30 deg"})).unwrap();
     s.execute("component.activate", &json!({"component": "PA"})).unwrap();
     // (4, 4) on A, turned by 30°
     let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
