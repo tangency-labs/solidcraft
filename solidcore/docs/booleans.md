@@ -1409,6 +1409,26 @@ What the port does today:
   them had no vertex to end on (a plate cut by notches whose entry arcs are tangent to its
   side). The touch is taken only along an end that the requested part of the wall holds and
   where its line meets the plane's own patch; else the crossing stays.
+  A plane along a cone's axis that comes within the contact tolerance of the cone's nearer
+  rim from inside, by `lens`, cuts the wall in a hyperbola that dips `lens / sin(a)` below
+  the rim and crosses the rim's plane, so the rim and a line edge of the plane's face, at
+  the lens's two ends; the curve lies within the tolerance of both edges all across the
+  lens, and each edge met it wherever the rounding put the solve: a hexagonal prism whose
+  flats lie 2.4e-10 inside a cone ring's rim of radius 8 had the line edge met at a
+  crossing and the rim 2e-5 further on, or both at the touch, as the revolve's axis origin
+  moved along the axis (#36333). Where the touch lies within the contact tolerance of a
+  side of the plane's domain (a line edge of the plane's face runs through it,
+  `touch_on_a_side`), the section is taken instead of the cone narrowed by `lens` at that rim and
+  not at the far one (`section_touching_a_rim`, `surface/cone/p3.rs`): on the plane exactly,
+  at most `lens` inside the wall, its vertex the touch both edges read, the foot of the axis on
+  the plane at the rim, and its far end on the far rim itself. The branch is trimmed to the plane's domain whole, and a piece that
+  runs through the touch is split there, so each edge meets it at a piece's end. Where the
+  wall's sweep ends within the contact tolerance of the touch, the piece stays whole and
+  ends there; where the plane's patch lies beyond the side, so the branch only grazes it
+  from outside, the section is that one point, a touch (#33610). A plane face that runs on
+  past the rim keeps the exact section in one piece: a vertex there, at an exact tangency
+  with the face's own curve, is one the face narrows to (a chamfer between walls tangent to
+  a round shoulder).
   A plane that leans a hair off a cylinder's axis direction, past the parallel test's angle
   (3.6e-8 rad), is read as a cone's generator is: where a face's wall and the plane meet and
   both ends of the wall's generator under the normal lie within the zone tolerance of the

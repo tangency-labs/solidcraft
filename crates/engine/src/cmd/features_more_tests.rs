@@ -13749,6 +13749,92 @@ fn a_shelled_half_sphere_saved_by_0_67_1_rebuilds_cleanly() {
     assert!((vols[1] - want_solid).abs() < 1e-6 * want_solid, "solid: {} vs {want_solid}", vols[1]);
 }
 
+/// The design of #36333 with the revolve's axis through `(origin, 0, 0)`: a hexagonal prism 16
+/// across its flats and 12 long along X, its corners written to nine decimals as the issue's
+/// sketch has them, less a triangle (0, 8), (0, 9.237604307), (0.71453118, 9.237604307) of the
+/// XY plane turned a whole turn about X, which cuts its six corners at one end as on a nut.
+fn hex_prism_less_cone_ring_design(origin: f64) -> String {
+    r#"{"format":"solidcraft/96","name":"prism","units":"mm","params":[],"features":[{"type":"sketch","id":4,"name":"Sketch4","plane":{"type":"origin","name":"YZ"},"sketch":{"points":[{"id":"origin","pos":[0.0,0.0],"fixed":true},{"id":"p1","pos":[-9.237604307,0],"fixed":true},{"id":"p2","pos":[-4.618802153,8.0],"fixed":true},{"id":"p3","pos":[4.618802153,8.0],"fixed":true},{"id":"p4","pos":[9.237604307,0],"fixed":true},{"id":"p5","pos":[4.618802153,-8.0],"fixed":true},{"id":"p6","pos":[-4.618802153,-8.0],"fixed":true}],"curves":[{"id":"k1","construction":false,"type":"line","a":1,"b":2},{"id":"k2","construction":false,"type":"line","a":2,"b":3},{"id":"k3","construction":false,"type":"line","a":3,"b":4},{"id":"k4","construction":false,"type":"line","a":4,"b":5},{"id":"k5","construction":false,"type":"line","a":5,"b":6},{"id":"k6","construction":false,"type":"line","a":6,"b":1}],"constraints":[]},"component":2},{"type":"extrude","id":5,"name":"Extrude5","sketch":4,"profiles":{"type":"points","points":[[0,0.1]]},"extent":{"distance":"12 mm","convention":"total_distance","direction":"positive"},"operation":"new_body","component":2},{"type":"sketch","id":8,"name":"Sketch8","plane":{"type":"origin","name":"XY"},"sketch":{"points":[{"id":"origin","pos":[0.0,0.0],"fixed":true},{"id":"p1","pos":[0,8.0],"fixed":true},{"id":"p2","pos":[0,9.237604307],"fixed":true},{"id":"p3","pos":[0.71453118,9.237604307],"fixed":true}],"curves":[{"id":"k1","construction":false,"type":"line","a":1,"b":2},{"id":"k2","construction":false,"type":"line","a":2,"b":3},{"id":"k3","construction":false,"type":"line","a":3,"b":1}],"constraints":[]},"component":2},{"type":"revolve","id":9,"name":"Revolve9","sketch":8,"profiles":{"type":"points","points":[[0.07145311800000001,8.7425625842]]},"axis":{"type":"line","origin":[ORIGIN,0,0],"dir":[1.0,0,0]},"angle":"360 deg","convention":"sketch_normal","operation":"cut","component":2}],"components":[{"id":2,"name":"prism","parent":0}],"occurrences":[{"id":3,"component":2,"parent":0,"name":"prism:1","grounded":true,"transform":[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]}]}"#
+        .replace("ORIGIN", &format!("{origin:?}"))
+}
+
+/// #36333: where the revolve's axis origin lies on the X axis changes no geometry, only the
+/// last bits of the ring's frame. The issue's prism has its four slanted flats 2.386e-10 inside
+/// the ring's inner rim, the circle of radius 8 on the end face: one touch per flat
+/// (docs/booleans.md §6). The cut failed in the merge with the origin at +-25 and +-50 and kept
+/// faces that bound no material at +-100. At every origin it is one body, its volume the closed
+/// form 2655.983705552185 of `solidcore-ops`'s `hex_prism_less_cone_ring_volume` (the prism's
+/// 12 A less the ring's part of it, integrated over the cone's radius), equal to 1e-9 relative.
+#[test]
+fn a_nut_chamfer_revolved_about_any_origin_on_the_prisms_axis_cuts_the_same_body() {
+    let want = 2_655.983_705_552_185;
+    for origin in [0.0, 12.0, -12.0, 25.0, -25.0, 50.0, -50.0, 100.0, -100.0] {
+        let doc = solidcraft_doc::Document::from_json(&hex_prism_less_cone_ring_design(origin)).unwrap();
+        let mut s = Session { doc: doc.into(), ..Default::default() };
+        s.refresh();
+        let errors: Vec<_> = s.model.results.iter().filter_map(|f| f.error.clone()).collect();
+        assert!(errors.is_empty(), "origin {origin}: {errors:?}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "origin {origin}: {m}");
+        let v = volume(&mut s);
+        assert!(rel(v, want) < 1e-9, "origin {origin}: {v} vs {want}");
+    }
+}
+
+/// The review of #36376: hexagonal prisms far from the origin, their corners typed to three or
+/// four decimals so that the slanted flats lie 7e-6 or 8e-6 inside the cone's circle, joined
+/// with that cone (the review's script) or chamfered by it. The first version of #36333's fix
+/// refused both by a rounding error in the last digit ("Bad Gap: Vertex/Face gap across Edgeuse
+/// end larger than tol"). The volumes are integrated from these numbers: the prism's, and over
+/// the cone's height the disc's part outside the hexagon, or less the hexagon's outside the disc.
+#[test]
+fn a_cone_joins_or_cuts_a_hex_prism_a_hair_inside_its_rim_far_from_the_origin() {
+    let join = (
+        json!([[1020.0, 261.547], [1000.0, 273.094], [980.0, 261.547], [980.0, 238.453], [1000.0, 226.906], [1020.0, 238.453], [1020.0, 261.547]]),
+        9.096,
+        json!([1000.0, 250.0, 0.0]),
+        json!([[0, 0], [20, 0], [23.096_317_477, 3.096_317_48], [0, 3.096_317_48], [0, 0]]),
+        "join",
+        12_958.145_587_897,
+    );
+    let cut = (
+        json!([
+            [1942.0, -1124.0983],
+            [1920.0, -1111.3966],
+            [1898.0, -1124.0983],
+            [1898.0, -1149.5017],
+            [1920.0, -1162.2034],
+            [1942.0, -1149.5017],
+            [1942.0, -1124.0983]
+        ]),
+        9.567,
+        json!([1920.0, -1136.8, 0.0]),
+        json!([[22, 0], [28.806_824, 0], [28.806_824, 3.929_921_67], [22, 0]]),
+        "cut",
+        15_947.796_293_255,
+    );
+    for (hexagon, height, origin, profile, operation, want) in [join, cut] {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Hexagon"})),
+            ("sketch.line", json!({"points": hexagon})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Hexagon", "distance": height, "operation": "new", "body_name": "N"})),
+            ("sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"})),
+            ("sketch.line", json!({"points": profile})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"sketch": "Profile", "axis": {"origin": origin, "dir": [0, 0, 1]}, "angle": "360 deg", "operation": operation, "targets": ["N"]}),
+            ),
+        ] {
+            run(&mut s, command, params);
+        }
+        let v = volume(&mut s);
+        assert!(rel(v, want) < 1e-9, "{operation}: {v}");
+    }
+}
+
 /// A session that keeps failed features (#34504, Allow acceptance of failed features) keeps a new
 /// fillet that fails, in its failed state with the body as it was before it, and its reply says
 /// why; the design saves and reopens with it failing. Off, the fillet is refused.

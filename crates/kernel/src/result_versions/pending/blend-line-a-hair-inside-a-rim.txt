@@ -1,0 +1,1 @@
+blend: the plane-cone section a hair inside the cone's rim has its vertex at the touch, as the boolean reads it (boolean-line-a-hair-inside-a-rim); and a vertex tolerance the boolean's update raises has room for the rounding of its gap

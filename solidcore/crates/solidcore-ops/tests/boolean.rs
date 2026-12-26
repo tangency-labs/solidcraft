@@ -20173,6 +20173,276 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
     }
 }
 
+/// The hexagonal prism of #36333 less the cone ring that chamfers its six corners: the hexagon
+/// in the plane x = 0, its top and bottom flats at z = +-8 and its four slanted flats at
+/// `8 - delta` from the X axis, extruded 12 along X; the tool the triangle (0, 8), (0, R),
+/// (h, R) of the XY plane (R = 9.237604307, h = 0.71453118, as the issue's sketch writes them)
+/// turned a whole turn about the X axis through `(origin, 0, 0)`. `corners` replaces the
+/// computed hexagon (the issue's sketch, its corners written to nine decimals).
+#[allow(clippy::disallowed_methods)] // the test's corners, not ops computing geometry
+fn hex_prism_less_cone_ring(
+    delta: f64,
+    origin: f64,
+    corners: Option<[[f64; 2]; 6]>,
+) -> (Body, Body) {
+    let (rim, h) = (9.237_604_307, 0.714_531_18);
+    let c = 3f64.sqrt() / 2.0;
+    let d = 8.0 - delta;
+    let (side, top) = (d / c, (d - 4.0) / c);
+    let p = corners.unwrap_or([
+        [-side, 0.0],
+        [-top, 8.0],
+        [top, 8.0],
+        [side, 0.0],
+        [top, -8.0],
+        [-top, -8.0],
+    ]);
+    let hexagon: Vec<Curve> = (0..6)
+        .map(|i| Curve::Line {
+            start: [0.0, p[i][0], p[i][1]],
+            end: [0.0, p[(i + 1) % 6][0], p[(i + 1) % 6][1]],
+        })
+        .collect();
+    let prism = extrude(
+        &hexagon,
+        [1.0, 0.0, 0.0],
+        12.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let triangle = [[0.0, 8.0], [0.0, rim], [h, rim]];
+    let section: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: [triangle[i][0], triangle[i][1], 0.0],
+            end: [triangle[(i + 1) % 3][0], triangle[(i + 1) % 3][1], 0.0],
+        })
+        .collect();
+    let ring = revolve(&section, [origin, 0.0, 0.0], [1.0, 0.0, 0.0], TAU, true).unwrap();
+    (prism, ring)
+}
+
+/// The volume of [`hex_prism_less_cone_ring`]'s cut, in closed form. At `x` in `[0, h]` the
+/// ring takes the hexagon outside the circle of radius `r = 8 + (R - 8) x / h`; the hexagon
+/// lies within `R` of the axis, so it keeps the disc of radius `r` less, for each flat at
+/// distance `d < r`, the circular segment beyond it, `r^2 acos(d / r) - d sqrt(r^2 - d^2)`
+/// (two flats' segments overlap only past a corner, at most `R - r` of `delta / cos 30°` deep:
+/// 1e-16 mm² at `delta` = 1e-8). With `dx = h / (R - 8) dr`, the integral of a segment over `r`
+/// is `F(r) = r^3 / 3 acos(d / r) - 2 d r sqrt(r^2 - d^2) / 3 + d^3 / 3 ln(r + sqrt(r^2 - d^2))`,
+/// so the volume is `(12 - h) A + h / (R - 8) (pi (R^3 - 8^3) / 3 - sum (F(R) - F(max(8, d))))`,
+/// `A` the hexagon's area. For the issue's sketch it is 2655.983705552185 (SolidCraft 0.69.0
+/// built 2655.983705552186 with the axis through the origin).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn hex_prism_less_cone_ring_volume(delta: f64, corners: Option<[[f64; 2]; 6]>) -> f64 {
+    let (rim, h) = (9.237_604_307_f64, 0.714_531_18_f64);
+    let c = 3f64.sqrt() / 2.0;
+    let d = 8.0 - delta;
+    let (side, top) = (d / c, (d - 4.0) / c);
+    let p = corners.unwrap_or([
+        [-side, 0.0],
+        [-top, 8.0],
+        [top, 8.0],
+        [side, 0.0],
+        [top, -8.0],
+        [-top, -8.0],
+    ]);
+    let f = |r: f64, d: f64| {
+        let s = (r * r - d * d).max(0.0).sqrt();
+        r.powi(3) / 3.0 * (d / r).clamp(-1.0, 1.0).acos() - 2.0 * d * r * s / 3.0
+            + d.powi(3) / 3.0 * (r + s).ln()
+    };
+    let (mut area, mut kept) = (0.0, PI * (rim.powi(3) - 512.0) / 3.0);
+    for i in 0..6 {
+        let (a, b) = (p[i], p[(i + 1) % 6]);
+        area += (a[0] * b[1] - b[0] * a[1]) / 2.0;
+        let (nx, ny) = (b[1] - a[1], a[0] - b[0]);
+        let flat = (a[0] * nx + a[1] * ny).abs() / nx.hypot(ny);
+        let from = flat.max(8.0);
+        if from < rim {
+            kept -= f(rim, flat) - f(from, flat);
+        }
+    }
+    (12.0 - h) * area.abs() + h / (rim - 8.0) * kept
+}
+
+/// #36333: a hexagonal prism, 16 across its flats, whose six corners at one end are cut by a
+/// cone ring revolved about the prism's axis, as on a nut. The ring's inner rim, the circle of
+/// radius 8 on the end face, touches the six flats; the issue's sketch, its corners written to
+/// nine decimals, puts the four slanted flats 2.386e-10 inside that circle. A line `delta`
+/// inside a circle of radius `r` crosses it `2 sqrt(2 r delta)` apart (1.24e-4 here) and stays
+/// within `delta` of it between the crossings: one touch at the chord's midpoint
+/// (docs/booleans.md §6, "A line a hair inside a circle"). The cut failed in the merge
+/// (`make_faceuse`) or kept the lens as faces that bound no material depending on where the
+/// revolve's axis origin lay on the X axis and on `delta`. Every inset from 1e-10 outside to
+/// 1e-8 inside, with the axis through the origin and through (50, 0, 0), is one valid solid of
+/// the closed-form volume [`hex_prism_less_cone_ring_volume`].
+#[test]
+fn a_hex_prism_whose_flats_lie_a_hair_inside_a_cone_rings_rim_is_cut() {
+    all_fixes();
+    let sketch = [
+        [-9.237_604_307, 0.0],
+        [-4.618_802_153, 8.0],
+        [4.618_802_153, 8.0],
+        [9.237_604_307, 0.0],
+        [4.618_802_153, -8.0],
+        [-4.618_802_153, -8.0],
+    ];
+    let mut cases: Vec<(f64, Option<[[f64; 2]; 6]>)> =
+        [0.0, 1e-10, -1e-10, 2.4e-10, 5e-10, 1e-9, 1e-8]
+            .into_iter()
+            .map(|delta| (delta, None))
+            .collect();
+    cases.push((2.386e-10, Some(sketch)));
+    let mut failed = Vec::new();
+    for (delta, corners) in cases {
+        for origin in [0.0, 50.0, -50.0] {
+            let what = format!(
+                "delta {delta:e} origin {origin}{}",
+                if corners.is_some() { " (sketch)" } else { "" }
+            );
+            let want = hex_prism_less_cone_ring_volume(delta, corners);
+            let (prism, ring) = hex_prism_less_cone_ring(delta, origin, corners);
+            match boolean(prism, ring, BooleanOp::Subtract) {
+                Ok(Some(cut)) => {
+                    let report = cut.check(CheckLevel::All).unwrap();
+                    let v = cut.volume(1e-12).unwrap();
+                    if !report.is_valid()
+                        || cut.solid_count().unwrap() != 1
+                        || (v - want).abs() > 1e-6
+                        || v.is_nan()
+                    {
+                        failed.push(format!("{what}: {v} vs {want}, {}", report.text));
+                    }
+                }
+                other => failed.push(format!("{what}: {other:?}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// `points` closed into a polygon of lines.
+fn closed_polygon(points: &[[f64; 3]]) -> Vec<Curve> {
+    let next = points.iter().cycle().skip(1);
+    points
+        .iter()
+        .zip(next)
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect()
+}
+
+/// The prism on `corners` about (x, y), `height` high from z = 0, joined with the frustum of a
+/// 45 degree cone from `radius` at z = 0 to `radius + rise` at z = `rise`: checked as it is and
+/// read back from its record, as the app keeps it. What is wrong with it, if anything.
+fn prism_joined_with_cone(
+    corners: &[[f64; 2]],
+    height: f64,
+    [radius, rise]: [f64; 2],
+    [x, y]: [f64; 2],
+    want: f64,
+) -> Option<String> {
+    let up = [0.0, 0.0, 1.0];
+    let outline: Vec<[f64; 3]> = corners.iter().map(|[a, b]| [x + a, y + b, 0.0]).collect();
+    let outline = closed_polygon(&outline);
+    let prism = extrude(&outline, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+    let section = [
+        [0.0, 0.0],
+        [radius, 0.0],
+        [radius + rise, rise],
+        [0.0, rise],
+    ];
+    let section = closed_polygon(&section.map(|[a, h]| [x + a, y, h]));
+    let cone = revolve(&section, [x, y, 0.0], up, TAU, true).unwrap();
+    let joined = match boolean(prism, cone, BooleanOp::Union) {
+        Ok(Some(joined)) => joined,
+        other => return Some(format!("at {x}, {y}: {other:?}")),
+    };
+    let report = joined.check(CheckLevel::All).unwrap();
+    let v = joined.volume(1e-12).unwrap();
+    let (record, _) = joined.to_record().unwrap();
+    let (again, _) = Body::from_record(&record, true).unwrap();
+    let read_back = again.check(CheckLevel::All).unwrap();
+    let right = report.is_valid()
+        && read_back.is_valid()
+        && joined.solid_count().unwrap() == 1
+        && (v - want).abs() <= 1e-5;
+    (!right).then(|| {
+        format!(
+            "at {x}, {y}: {v} for {want}, {}, read back: {}",
+            report.text, read_back.text
+        )
+    })
+}
+
+/// The review's part on tangency-labs/solidcraft#36376: a hexagonal prism, its corners typed to
+/// three decimals so that its slanted flats lie 7e-6 inside the circle of radius 20, joined with
+/// the frustum of a 45 degree cone on that circle, about an axis far from the origin. A guard:
+/// the refusal there (a vertex gap past its half tolerance by the last digit, read off the app's
+/// copy of the body) shows in the engine's
+/// `a_cone_joins_or_cuts_a_hex_prism_a_hair_inside_its_rim_far_from_the_origin`, not on these
+/// bodies, whose roundings fall the other way. The volume is the prism's and, over the cone's
+/// height, the disc's part outside the hexagon, integrated from these numbers.
+#[test]
+fn a_cone_joined_on_a_hex_prism_a_hair_inside_its_rim_builds_far_from_the_origin() {
+    all_fixes();
+    let hexagon = [
+        [20.0, 11.547],
+        [0.0, 23.094],
+        [-20.0, 11.547],
+        [-20.0, -11.547],
+        [0.0, -23.094],
+        [20.0, -11.547],
+    ];
+    let failed: Vec<String> = [
+        [1000.0, 250.0],
+        [0.0, 0.0],
+        [250.0, 1000.0],
+        [-730.5, 410.25],
+        [3000.0, -2000.0],
+        [-5000.0, -5000.0],
+    ]
+    .into_iter()
+    .filter_map(|at| {
+        prism_joined_with_cone(
+            &hexagon,
+            9.096,
+            [20.0, 3.096_317_48],
+            at,
+            12_958.145_587_897,
+        )
+    })
+    .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// #36333: a prism of seven sides whose corner on the cone's seam lies the contact tolerance
+/// (1e-5) outside the cone's far rim, its two flats there 6.8e-6 inside the near one. The flats'
+/// sections with the cone ended up to 1.6e-5 short of where the flats meet the far rim, so the
+/// corner, the rim and the sections had vertices that were neither one nor apart, and the join
+/// was refused ("no radial sector lies between the faces"). The volume is
+/// integrated as above.
+#[test]
+fn a_cone_joined_on_a_prism_whose_corner_lies_the_tolerance_past_its_far_rim_builds() {
+    all_fixes();
+    let corners = [
+        [26.638, 0.0],
+        [16.6085, 20.8264],
+        [-5.9275, 25.9701],
+        [-24.0, 11.5578],
+        [-24.0, -11.5578],
+        [-5.9275, -25.9701],
+        [16.6085, -20.8264],
+    ];
+    let failed: Vec<String> = [[0.0, 0.0], [500.0, 0.0], [-2651.258, 52.0]]
+        .into_iter()
+        .filter_map(|at| {
+            prism_joined_with_cone(&corners, 4.246, [24.0, 2.637_99], at, 8_544.753_005_767)
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// solidcraft#38652: a cylinder of radius 7.006 cut by a crossing one that is a hair thinner and
 /// touches its wall from inside on one side. On the other side the two walls cross in two lines
 /// that pass each other a neck apart (0.079 mm for the first case); the trace that starts at the

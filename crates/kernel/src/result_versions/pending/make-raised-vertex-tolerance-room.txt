@@ -1,0 +1,1 @@
+make: a sweep with holes takes the hole's tube out with the boolean, whose tolerance update raises a vertex's tolerance with room for the rounding of its gap (#36333)
