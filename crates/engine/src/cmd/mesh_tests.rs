@@ -749,3 +749,29 @@ fn a_second_stack_of_slabs_numbers_its_slabs_on() {
     let st = s.model.state();
     assert!(names(&second).iter().all(|n| st.body(n).is_some()), "{second}");
 }
+
+/// The distance to a mesh body is the true one on a very small mesh too (a part modelled in metres
+/// and read as millimetres). The box is 0.001 mm wide. The point is 0.0004 above its top and
+/// 0.0002 inside the plane of its x = 0 side, which ends at the top: it is 0.0004 from the box.
+#[test]
+fn the_distance_to_a_tiny_mesh_is_not_to_the_plane_of_a_side_the_point_lies_past() {
+    let w = 1e-3;
+    let positions: Vec<f64> = (0..8).flat_map(|i| [(i & 1) as f64 * w, (i >> 1 & 1) as f64 * w, (i >> 2) as f64 * w]).collect();
+    // Two outward triangles a side: x = 0 first, the top last.
+    let sides: [[u32; 4]; 6] = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+    let triangles: Vec<u32> = sides.iter().flat_map(|[a, b, c, d]| [*a, *b, *c, *a, *c, *d]).collect();
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "tiny.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let s = Session::new(doc);
+    let st = s.model.state();
+    let (_, distance) = super::nearest_facet(st.body("Mesh").unwrap(), Vec3::new(0.2 * w, 0.5 * w, 1.4 * w)).unwrap();
+    assert!((distance - 0.4 * w).abs() < 1e-12, "{distance}");
+}

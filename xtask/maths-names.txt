@@ -32,9 +32,11 @@ perpendicular_basis cad-geom/src/vector.rs:unit_ortho_vectors
 plane_distance cad-geom/src/constraint.rs:plane_distance
 point_on_circle cad-geom/src/constraint.rs:point_on_circle
 point_on_line cad-geom/src/constraint.rs:point_on_line
+point_triangle_dist cad-geom/src/simplify/nearest.rs:closest_on_triangle
 polygon_area solidcore-ops/src/mid_sheet.rs:polygon_area
 sin_cos_certified cad-geom/src/interval/rounded.rs:sin_cos_certified
 symmetric3 cad-geom/src/eigen.rs:symmetric3
 three_point_circle solidcore-ops/src/sketch_arc.rs:three_point_circle
+triangle_dist cad-geom/src/simplify/nearest.rs:closest_on_triangle
 triple_product cad-geom/src/vector.rs:triple_product
 unit_ortho_vectors cad-geom/src/vector.rs:unit_ortho_vectors

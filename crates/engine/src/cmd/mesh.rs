@@ -547,6 +547,7 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
 /// facets (the faces its triangles are grouped in) are its faces. `None` for a B-rep body, whose
 /// faces are found on its exact geometry, or a mesh with no triangle.
 pub(crate) fn nearest_facet(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> Option<(u32, f64)> {
+    use solidcraft_geom::prelude::*;
     if !b.body.is_mesh() {
         return None;
     }
@@ -554,7 +555,7 @@ pub(crate) fn nearest_facet(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) 
     let mut near: Option<(u32, f64)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         let Some([a, bb, c]) = m.tri(t) else { continue };
-        let d = point_triangle_dist(p, a, bb, c);
+        let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
         if near.is_none_or(|(_, nd)| d < nd) {
             near = Some((*f, d));
         }
@@ -586,17 +587,6 @@ pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<
         return Vec::new();
     }
     cad_geom::retained_triangle::mesh_facet_edges(&b.mesh(), facet)
-}
-
-/// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).
-pub(crate) fn point_triangle_dist(p: cad_values::Vec3, a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3) -> f64 {
-    use solidcraft_geom::prelude::*;
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return f64::INFINITY };
-    let h = (p - a).dot(nn);
-    let q = p - nn * h;
-    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
-    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
 }
 
 #[cfg(test)]
