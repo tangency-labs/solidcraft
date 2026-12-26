@@ -99,7 +99,7 @@ use crate::geom::object::{FaceKey, NotifyOperation, ObjectRef};
 use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch};
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
-use crate::heal::tolerance_defects::collapse_short_edge_onto;
+use crate::heal::tolerance_defects::collapse_short_edge_onto_within;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -583,12 +583,21 @@ fn join_merge_splits(kernel: &mut Kernel, result: &mut Brep, made: &[VertexId]) 
 /// exact one. Where two of those curves meet at a small angle `a` (the corner of two block
 /// sides and a ball, near the wall at which the sides first meet), their crossing is known
 /// along them only to that tolerance over `a`, and the offset finds it twice, with an edge
-/// between the two points that the body check refuses. Only an edge certified to lie within its
-/// tolerance of the vertex that stays, with the edges of the other certified ending there, goes
-/// ([`collapse_short_edge_onto`]); any other stays as it is, for the check to judge.
+/// between the two points that the body check refuses. The two points are one place where they
+/// lie within the edge's tolerance of each other, or where the tolerances of the two vertices
+/// reach each other: an edge with exact trims has a tolerance that says how well they fit, not
+/// how well its ends are known, and can be tighter than it is short. Only an edge certified to
+/// lie that near the vertex that stays, with the edges of the other certified ending there, goes
+/// ([`collapse_short_edge_onto_within`]); any other stays as it is, for the check to judge.
+///
+/// `own` are the ends of the part's own edges ([`ends_of_edges`]). Where an import states its
+/// points coarsely, the tolerances at a hairline step or chamfer can reach each other too, but the
+/// offset made none of its corners twice: an edge of the part goes only where it is shorter than
+/// its own tolerance.
 fn collapse_short_shell_edges(
     kernel: &mut Kernel,
     shell: &mut Brep,
+    own: &[[Vec3; 2]],
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
     let editing = shell.editing_enabled();
@@ -613,12 +622,25 @@ fn collapse_short_shell_edges(
                 else {
                     continue;
                 };
-                let apart = shell.vertex(v)?.point.distance(shell.vertex(w)?.point);
-                if v == w || apart > crate::topology::edge::tolerance(shell, e)? {
+                let (from, to) = (shell.vertex(v)?.point, shell.vertex(w)?.point);
+                let apart = from.distance(to);
+                let mut reach = crate::topology::edge::tolerance(shell, e)?;
+                let both = vertices_reach(shell, v, w)?;
+                // (the cavity is a wall away from the part's own edges)
+                let is_own = |[a, b]: &[Vec3; 2]| {
+                    a.distance(from).max(b.distance(to)) <= both
+                        || a.distance(to).max(b.distance(from)) <= both
+                };
+                if apart > reach && apart <= both && !own.iter().any(is_own) {
+                    reach = both;
+                }
+                if v == w || apart > reach {
                     continue;
                 }
                 for survivor in [v, w] {
-                    if collapse_short_edge_onto(kernel, shell, &mut env, e, survivor)?.is_ok() {
+                    if collapse_short_edge_onto_within(kernel, shell, &mut env, e, survivor, reach)?
+                        .is_ok()
+                    {
                         break;
                     }
                 }
@@ -628,6 +650,22 @@ fn collapse_short_shell_edges(
     );
     shell.set_editing_enabled(editing);
     collapsed?
+}
+
+/// How far apart the tolerances of two vertices let them be one place.
+fn vertices_reach(b: &Brep, v: VertexId, w: VertexId) -> Result<f64> {
+    Ok(crate::topology::vertex::tolerance(b, v)? + crate::topology::vertex::tolerance(b, w)?)
+}
+
+/// The points of the two vertices of each of `b`'s edges.
+fn ends_of_edges(b: &Brep) -> Result<Vec<[Vec3; 2]>> {
+    let mut ends = Vec::new();
+    for e in bp1::edges(b, None)? {
+        if let (Some(v), Some(w)) = crate::topology::edge::start_end_vertices(b, e)? {
+            ends.push([b.vertex(v)?.point, b.vertex(w)?.point]);
+        }
+    }
+    Ok(ends)
 }
 
 /// Not upstream (#2350): refuses the offset surface `offset` of `face` with
@@ -2199,6 +2237,7 @@ impl OffsetExecutive {
             let tolerance = original.tolerance();
             let input_is_manifold = brep_is_manifold_solid(original)?;
             check_shell_radius(radius, tolerance)?;
+            let own_edges = ends_of_edges(original)?;
 
             // cpp:217–251: the helper's scope drops any separately retained
             // executive temporary before querying the result's manifold status.
@@ -2419,7 +2458,7 @@ impl OffsetExecutive {
             {
                 return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
             }
-            collapse_short_shell_edges(kernel, &mut shell, notifications)?;
+            collapse_short_shell_edges(kernel, &mut shell, &own_edges, notifications)?;
             make_shell_edges_exact(kernel, &mut shell, notifications)?;
             // (not upstream, solidcraft#35746) a shell whose difference leaves a face of no
             // area (its domain a point) or an edge with an empty interval is closed and
@@ -4117,7 +4156,7 @@ impl OffsetExecutive {
         }
         let surfaces = &self.local_surfaces;
         let faces = &self.local_faces;
-        let round = self.carries_round;
+        let round = &self.carries_round;
         let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
             let Some(surface) = faces
                 .iter()
@@ -6144,19 +6183,18 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
-/// (not upstream, solidcraft#40070) An inward shell refused after a region of its inset turned
-/// inside out was dropped as lying within a wall is made again with those kept that no wall holds:
-/// they are faces of the hollow, and without them it does not close. That shell, too, is kept only
-/// where it lost no hollow and its wall is nowhere thinner than asked.
+/// (not upstream, solidcraft#35983) An inward shell refused after a face through the end of a
+/// ball's zone was taken as only touching it is made again with that face cut
+/// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
 ///
-/// (not upstream, solidcraft#37404) An inward shell refused after its inset met a region between
-/// walls on the two sides of a face, as where a corner of a slot goes through a side of another
-/// one, is made again with those regions traced (`Kernel::walls_apart`). That shell, too, is kept
-/// only where it lost no hollow and its wall is nowhere thinner than asked; the first refusal
-/// stands otherwise.
-///
-/// Where a shell met both kinds of region, the first of these two ways is tried first, then the
-/// other; the first refusal stands where neither gives such a shell.
+/// (not upstream) An inward shell whose walls did not close, after a region of its inset turned
+/// inside out was dropped as lying within a wall (solidcraft#40070) or it met a region between
+/// walls on the two sides of a face, as where a corner of a slot goes through a side of another one
+/// (solidcraft#37404), is made again: first with the regions kept that no wall holds, as faces of
+/// the hollow, then with those between walls traced (`Kernel::inside_out_regions`,
+/// `Kernel::walls_apart`). Each is one try with no other second try inside it, both together have
+/// one limit of work ([`super::second_try`]), and a shell so made is kept only where it is whole
+/// ([`shell_is_whole`]).
 ///
 /// # Errors
 ///
@@ -6172,32 +6210,131 @@ pub fn shell_brep_simple_reporting(
     }
     kernel.inside_out_regions.keep(false);
     kernel.walls_apart.trace(false);
-    let first = shell_trying_short_walls(kernel, original, options, faces);
+    let first = shell_cutting_zones(kernel, original, options, faces);
     let dropped = kernel.inside_out_regions.keep(false);
     let met = kernel.walls_apart.trace(false);
-    let mut refused = match first {
-        Err(e) if (dropped || met) && !e.is_cancelled() => e,
+    let refused = match first {
+        Err(e) if (dropped || met) && left_open_by_the_merge(&e) => e,
         r => return r,
     };
-    if dropped {
-        kernel.inside_out_regions.keep(true);
-        let again = shell_trying_short_walls(kernel, original, options, faces);
-        kernel.inside_out_regions.keep(false);
-        match kept_where_whole(kernel, original, options, faces, again, refused) {
-            Err(e) if met && !e.is_cancelled() => refused = e,
-            r => return r,
+    let wall = -options.offset.distance;
+    let mut tries = |kernel: &mut Kernel| {
+        for (keep, trace) in [(true, false), (false, true)] {
+            if !(keep && dropped || trace && met) {
+                continue;
+            }
+            kernel.inside_out_regions.keep(keep);
+            kernel.walls_apart.trace(trace);
+            kernel.inset_crossings.set_cut(true);
+            let again = shell_trying_splits(kernel, original, options, faces);
+            kernel.inset_crossings.set_cut(false);
+            kernel.walls_apart.trace(false);
+            kernel.inside_out_regions.keep(false);
+            let whole = again.and_then(|made| {
+                let whole = shell_is_whole(kernel, original, &made.shell, faces, wall)?;
+                Ok(whole.then_some(made))
+            });
+            match whole {
+                Ok(None) => {}
+                Err(e) if !e.is_cancelled() => {}
+                made => return made,
+            }
         }
+        Ok(None)
+    };
+    match super::second_try::within_its_work(kernel, REGION_TRIES_POLLS, &mut tries)? {
+        Some(Some(made)) => Ok(made),
+        _ => Err(refused),
     }
-    kernel.walls_apart.trace(true);
-    let again = shell_trying_short_walls(kernel, original, options, faces);
-    kernel.walls_apart.trace(false);
-    kept_where_whole(kernel, original, options, faces, again, refused)
 }
 
-/// [`shell_brep_simple_reporting`]'s inward shell, with the regions of its inset turned inside out
-/// and those between walls taken as the kernel says: with its short walls taken out, then with them
-/// left to the merge.
-fn shell_trying_short_walls(
+/// The most checks of the kernel the tries with the regions of an inset taken another way may
+/// take, both together ([`super::second_try`]).
+const REGION_TRIES_POLLS: u64 = u64::MAX;
+
+/// Whether a shell was refused because the walls its inset was made with did not close: the merge
+/// failed over them, or the body it built is not sound. A refusal that names a face or a wall
+/// comes before the merge, and what an inset does with the regions of its faces cures none.
+fn left_open_by_the_merge(e: &SolidError) -> bool {
+    !e.is_cancelled()
+        && e.offset_failure()
+            .is_none_or(|why| matches!(why, OffsetFailure::Unsound { .. }))
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the regions of its inset taken as the
+/// kernel says: with a face through the end of a ball's zone taken as only touching it, then with
+/// that face cut where that is refused.
+fn shell_cutting_zones(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    kernel.zone_crossings.set_cut(false);
+    let first = shell_leaving_short_walls(kernel, original, options, faces);
+    let met = kernel.zone_crossings.set_cut(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.zone_crossings.set_cut(true);
+    let again = shell_leaving_short_walls(kernel, original, options, faces);
+    kernel.zone_crossings.set_cut(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// Whether an inward `shell` of `original` with the faces `faces` open lost no hollow behind an open
+/// face ([`crate::offset::wall_room::opening_lost`]), nor one of several pockets behind it
+/// ([`super::cavity::solid_in_shell`]), and its `wall` is nowhere thinner than asked
+/// ([`crate::offset::wall_room::wall_kept`]).
+///
+/// # Errors
+///
+/// Those of the three checks.
+fn shell_is_whole(
+    kernel: &mut Kernel,
+    original: &Brep,
+    shell: &Brep,
+    faces: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    use crate::offset::wall_room;
+    Ok(
+        !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+            && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+            && super::cavity::solid_in_shell(kernel, original, faces, wall, shell)?.is_none(),
+    )
+}
+
+/// The shell `again`, a second try at one that was `refused`, where it lost no hollow and its
+/// wall is nowhere thinner than asked; else that refusal.
+///
+/// # Errors
+///
+/// `refused`; a cancellation.
+fn whole_or_refused(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    again: Result<SimpleShell>,
+    refused: SolidError,
+) -> Result<SimpleShell> {
+    let wall = -options.offset.distance;
+    let kept = again.and_then(|made| {
+        let whole = shell_is_whole(kernel, original, &made.shell, faces, wall)?;
+        Ok(whole.then_some(made))
+    });
+    match kept {
+        Ok(Some(made)) => Ok(made),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Err(refused),
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the faces through the end of a ball's zone
+/// taken as the kernel says: with the short walls of its inset taken out, then left alone.
+fn shell_leaving_short_walls(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
@@ -6213,35 +6350,7 @@ fn shell_trying_short_walls(
     kernel.short_walls.leave_alone(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.short_walls.leave_alone(false);
-    kept_where_whole(kernel, original, options, faces, again, refused)
-}
-
-/// The inward shell made `again` after one was `refused`, where it lost no hollow behind an open
-/// face ([`crate::offset::wall_room::opening_lost`]), nor one of several pockets behind it
-/// ([`super::cavity::solid_in_shell`]), and its wall is nowhere thinner than asked
-/// ([`crate::offset::wall_room::wall_kept`]); the first refusal otherwise.
-fn kept_where_whole(
-    kernel: &mut Kernel,
-    original: &Brep,
-    options: ShellOptions,
-    faces: &[FaceId],
-    again: Result<SimpleShell>,
-    refused: SolidError,
-) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
-    let wall = -options.offset.distance;
-    let kept = again.and_then(|made| {
-        let shell = &made.shell;
-        let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?
-            && super::cavity::solid_in_shell(kernel, original, faces, wall, shell)?.is_none();
-        Ok(whole.then_some(made))
-    });
-    match kept {
-        Ok(Some(made)) => Ok(made),
-        Err(e) if e.is_cancelled() => Err(e),
-        _ => Err(refused),
-    }
+    whole_or_refused(kernel, original, options, faces, again, refused)
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with the short walls of its inset taken as the

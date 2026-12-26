@@ -39,6 +39,7 @@ mod past_opening;
 mod periodic_boundary;
 pub mod reach;
 mod round_end;
+mod second_try;
 mod short_wall;
 mod spline_seams;
 mod spurs;

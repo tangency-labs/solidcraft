@@ -2042,6 +2042,29 @@ fn a_body_that_measures_inside_out_has_no_mass() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A full turn of Surface Revolve is a closed surface body, no solid until it is stitched: it
+/// adds no mass, as Measure and the mass properties say. Stitched, it weighs its 21,991 mm³.
+#[test]
+fn a_closed_surface_body_weighs_nothing_until_stitched() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "Ring", "axis": "y", "body_name": "Skin"}));
+    assert!(s.model.state().body("Skin").is_some_and(|b| b.is_closed_sheet()));
+    let total = |s: &mut Session| run(s, "assembly.bom", json!({"mass": true}))["total_mass_g"].as_f64().unwrap();
+    // The block alone: 1,000 mm³ at 1.29 g/cm³.
+    let surface = total(&mut s);
+    assert!((surface - 1.29).abs() < 1e-6, "{surface}");
+    let p = run(&mut s, "component.properties", json!({}));
+    assert!((p["total"]["mass_g"].as_f64().unwrap() - surface).abs() < 1e-6, "{p}");
+    run(&mut s, "surface.stitch", json!({"bodies": ["Skin"]}));
+    let stitched = total(&mut s);
+    // And the ring: pi (40² - 30²) 10 mm³.
+    assert!((stitched - 29.658581).abs() < 1e-3, "{stitched}");
+}
+
 /// The bill of materials `request` lists for the design `s` holds, as typed rows.
 fn list(s: &Session, request: Request) -> Bom {
     let state = s.model.state();

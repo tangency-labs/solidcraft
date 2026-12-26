@@ -305,11 +305,11 @@ pub struct OffsetExecutive {
     /// (the others keep theirs), for their neighbours' reach
     /// ([`super::reach::local_extension_reach`]).
     pub(super) moved_faces: Vec<FaceId>,
-    /// Not upstream (#36429): whether a local operation carries a torus that stays on round its
-    /// tube ([`super::reach::carries_round`]).
-    pub(super) carries_round: bool,
+    /// Not upstream (#36429, #37284): the tori and other revolved arcs that stay which a local
+    /// operation carries on round their tubes ([`super::reach::carries_round`]).
+    pub(super) carries_round: super::reach::Rounds,
     /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
-    /// a torus as that torus ([`Self::read_tori`]).
+    /// a torus, or another revolved arc, as that ([`Self::read_tori`]).
     reads_tori: bool,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
@@ -495,7 +495,7 @@ impl OffsetExecutive {
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
-            carries_round: false,
+            carries_round: super::reach::Rounds::default(),
             reads_tori: false,
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
@@ -676,7 +676,7 @@ impl OffsetExecutive {
         self.local_faces = faces.to_vec();
         self.local_surfaces = surfaces;
         self.moved_faces = moved.to_vec();
-        self.carries_round = false;
+        self.carries_round = super::reach::Rounds::default();
         self.edge_bounds.clear();
     }
 
@@ -696,6 +696,13 @@ impl OffsetExecutive {
     /// to its rounding as that torus, not as the net.
     pub fn read_tori(&mut self) {
         self.reads_tori = true;
+    }
+
+    /// Not upstream (#37284): the revolved arcs that stay and are not proved tori run on straight
+    /// in a local operation, not round their arcs ([`super::reach::Rounds::run_arcs_straight`]).
+    /// After [`Self::find_carries_round`].
+    pub fn run_arcs_straight(&mut self) {
+        self.carries_round.run_arcs_straight();
     }
 
     /// Not upstream (solidcraft#19904): in a local operation, the faces the move closes
@@ -1188,7 +1195,7 @@ impl OffsetExecutive {
                 &bands,
                 self.tangency_tol_radians,
                 &mut self.edge_bounds,
-                self.carries_round,
+                &self.carries_round,
                 self.reads_tori,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
@@ -1201,7 +1208,15 @@ impl OffsetExecutive {
             // boundary, and the extension reaches at least that far. With nothing moved
             // beside the face (a face given the plane through its own edges), this floor
             // is the only margin (the offset branch's is the offset's size).
-            found.map_or(0.0, |r| (r.reach + r.shift).max(original.tolerance()))
+            // a wall read as its arc (`read_tori`) lies on it within far less than the tolerance
+            let spare = if self.reads_tori {
+                original.tolerance()
+            } else {
+                0.0
+            };
+            found.map_or(0.0, |r| {
+                (r.reach + r.shift + spare).max(original.tolerance())
+            })
         };
         self.extension_reaches.insert(face, reach);
         let (primary, mate) = crate::topology::face::p2::faceuses(original, face)?;
@@ -1555,7 +1570,7 @@ impl OffsetExecutive {
                 "the margin is negative or not finite",
             ));
         }
-        let round = self.carries_round;
+        let round = &self.carries_round;
         match self.extended_surfaces.entry(base_key) {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -3228,6 +3243,13 @@ impl OffsetExecutive {
     /// slight dip leaves the zone under a micron wide, and the merge would find the zone and the
     /// face beside it, or the two sides, to coincide along a part of it.
     ///
+    /// Another face through that point (a pocket's wall cut down there) can cross the zone once
+    /// moved: at an angle `a` to it the ball of radius `r` passes it by `r (1 - cos a)`. Most
+    /// shells build with it taken as only touching, all the same, so it is noted
+    /// ([`crate::kernel::ZoneCrossings`]), and a shell refused so is made again with only the faces
+    /// tangent to the ball, within the body's tolerance, taken so. Sides that share an edge
+    /// elsewhere meet there too and are treated alike.
+    ///
     /// # Errors
     ///
     /// Those of the topology's selection and of the tangency test.
@@ -3238,14 +3260,10 @@ impl OffsetExecutive {
         faceuse: FaceuseId,
     ) -> Result<Vec<[FaceuseId; 2]>> {
         let face = input_faceuse_face(original, faceuse)?;
-        let ball = original
-            .face(face)?
-            .surface
-            .as_ref()
-            .is_some_and(|s| matches!(s.kind(), SurfaceKind::BallPatch(_)));
-        if !ball {
-            return Ok(Vec::new());
-        }
+        let centre = match original.face(face)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::BallPatch(ball)) => ball.centre(),
+            _ => return Ok(Vec::new()),
+        };
         let &[first, second] = face_edges(original, face)?.as_slice() else {
             return Ok(Vec::new());
         };
@@ -3283,14 +3301,35 @@ impl OffsetExecutive {
         if a != b || a[0] == a[1] || before == after {
             return Ok(Vec::new());
         }
-        let mut pairs = vec![[before, after]];
+        // whether two faces that may cross once moved are left uncut
+        let left_uncut = || {
+            kernel.zone_crossings.note();
+            !kernel.zone_crossings.cut()
+        };
+        let mut pairs = Vec::new();
+        let edges_after = face_edges(original, input_faceuse_face(original, after)?)?;
+        let share_an_edge = face_edges(original, input_faceuse_face(original, before)?)?
+            .iter()
+            .any(|e| edges_after.contains(e));
+        if !share_an_edge || left_uncut() {
+            pairs.push([before, after]);
+        }
         for v in a.into_iter().flatten() {
+            let at = vertex::point(original, v)?;
+            let out = at - centre;
+            let reach = out.length();
             for other in self.faceuse_to_faces.all_firsts() {
                 if other == faceuse || other == before || other == after {
                     continue;
                 }
-                let at_v = face_vertices(original, input_faceuse_face(original, other)?)?;
-                if at_v.contains(&v) {
+                let other_face = input_faceuse_face(original, other)?;
+                if !face_vertices(original, other_face)?.contains(&v) {
+                    continue;
+                }
+                let normal = crate::query::pull_side::normal_at(kernel, original, other_face, at)?;
+                let tangent =
+                    normal.is_some_and(|n| reach - n.dot(out).abs() <= original.tolerance());
+                if tangent || left_uncut() {
                     pairs.push([faceuse, other]);
                 }
             }
@@ -6265,7 +6304,7 @@ pub(super) fn extension_of(
     kernel: &Kernel,
     base: &Surface,
     margin: f64,
-    round: bool,
+    round: &super::reach::Rounds,
 ) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());
