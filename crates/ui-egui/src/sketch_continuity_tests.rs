@@ -132,10 +132,10 @@ fn two_fields_measure_the_seam_between_two_bodies() {
     assert!(gap > 0.0 && card.right() <= view.right() - gap + 0.5, "{card:?} at the edge of {view:?}");
     // A face is not taken until a field asks for a body.
     let face = Hit::Face { body: "Side".into(), index: 0, point: Vec3::new(10.0, 0.0, 4.0) };
-    assert!(!takes("inspect.continuity", &face));
+    assert!(!crate::pick_policy::tool_takes(&h.app, "inspect.continuity", &face));
     click_card(&mut h, "continuity_between:0");
     assert_eq!(between().active, Some(0));
-    assert!(takes("inspect.continuity", &face));
+    assert!(crate::pick_policy::tool_takes(&h.app, "inspect.continuity", &face));
     h.step(&json!({"click": {"world": [10, 0, 4]}})).unwrap();
     assert_eq!(between().sides[0], Some(BetweenSide { body: "Side".into(), edge: None }), "{:?}", h.app.status);
     assert_eq!(between().active, Some(1), "the other field is next");
