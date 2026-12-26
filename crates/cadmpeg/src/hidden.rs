@@ -3,10 +3,12 @@
 //! the last of them shown, and each would be read at the cost of the one that is wanted.
 //!
 //! A file says what it hides twice: each object's `Visibility` in `Document.xml`, and its view's in
-//! `GuiDocument.xml`, which a file saved without a window does not have. cadmpeg (0.7.3) reads the
+//! `GuiDocument.xml`, which a file saved without a window does not have. cadmpeg (0.7.13) reads the
 //! view's alone, and a file that has views is taken at their word. Without them there is no telling
 //! whether a hidden object was switched off or never had a window to be shown in, so only a shape
-//! that another one of the file was made from ([`Objects::used_up`]) is taken for hidden.
+//! that another one of the file was made from ([`Objects::used_up`]) is taken for hidden. What each
+//! object says, and what it was made from, are among the file's own records, which cadmpeg lists at
+//! `DecodeDepth::Design` only ([`wants_records`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -77,6 +79,23 @@ fn stated(ir: &CadIr) -> (HashMap<String, bool>, bool) {
     (arena(ir, "gui_properties").filter_map(of).collect(), true)
 }
 
+/// Whether the views of a FreeCAD file put a visibility on something in `ir`: cadmpeg takes none
+/// from anywhere else, but for hiding the bodies of a feature's step.
+fn has_views(ir: &CadIr) -> bool {
+    ir.geometry.bodies.iter().any(|b| b.visible == Some(true))
+        || ir.model.occurrences.iter().any(|o| o.visible.is_some())
+        || ir.model.tessellations.iter().any(|mesh| matches!(mesh.of, Meshed::Definition { visible: Some(_), .. }))
+}
+
+/// Whether [`mark_hidden`] needs the records of a FreeCAD file that `ir`, read at
+/// `DecodeDepth::Geometry`, does not hold: no view says what it hides, and it has a shape that
+/// another one can be made from, or a place that a hidden link may give one.
+pub(crate) fn wants_records(ir: &CadIr, shapes: HiddenShapes) -> bool {
+    let count = ir.geometry.bodies.len() + ir.model.tessellations.len();
+    let several = count > 1 || shapes == HiddenShapes::Include && !ir.model.occurrences.is_empty();
+    ir.native.namespace("fcstd").is_some() && several && !has_views(ir)
+}
+
 /// What [`mark_hidden`] found out about what a FreeCAD file hides.
 #[derive(Default)]
 pub(crate) struct Marked {
@@ -91,18 +110,19 @@ pub(crate) struct Marked {
 /// cadmpeg has put on the shapes and their placements; of a file without them, the hidden shapes
 /// another was made from are marked, unless a shown link, link group or array of links shows them
 /// ([`Objects::shown_by_others`]), and, where those are asked for (`shapes`), the places hidden links
-/// put a shape at.
-pub(crate) fn mark_hidden(ir: &mut CadIr, shapes: HiddenShapes) -> Marked {
+/// put a shape at. `records` is the same file read with its records, where `ir` was read without
+/// them ([`wants_records`]).
+pub(crate) fn mark_hidden(ir: &mut CadIr, records: Option<&CadIr>, shapes: HiddenShapes) -> Marked {
     if ir.native.namespace("fcstd").is_none() {
         return Marked::default();
     }
-    let (visible, window) = stated(ir);
-    if window {
+    let (visible, window) = stated(records.unwrap_or(ir));
+    if window || has_views(ir) {
         show_folders(ir);
         return Marked { held: held(ir), ..Marked::default() };
     }
     let hidden = |object: &str| visible.get(object) == Some(&false);
-    let objects = Objects::of(ir);
+    let objects = Objects::of(ir, records.unwrap_or(ir));
     let used: HashSet<String> = objects.used_up(&hidden).difference(&objects.shown_by_others(&hidden)).cloned().collect();
     for body in &mut ir.geometry.bodies {
         if object_key(body.id.as_str()).is_some_and(|key| used.contains(key)) {
@@ -227,10 +247,11 @@ struct Objects {
 }
 
 impl Objects {
-    fn of(ir: &CadIr) -> Self {
-        let kinds: HashMap<String, String> = arena(ir, "objects").filter_map(|r| Some((r.id().to_string(), text(r, "type_name")?))).collect();
+    /// The objects whose shapes `ir` holds, by the `records` of the file.
+    fn of(ir: &CadIr, records: &CadIr) -> Self {
+        let kinds: HashMap<String, String> = arena(records, "objects").filter_map(|r| Some((r.id().to_string(), text(r, "type_name")?))).collect();
         let mut named: HashMap<String, Vec<(String, Vec<String>)>> = HashMap::new();
-        for property in arena(ir, "properties") {
+        for property in arena(records, "properties") {
             let (Some(name), Some(owner)) = (text(property, "name"), text(property, "owner")) else { continue };
             if !FOLLOWED.contains(&name.as_str()) {
                 continue;
@@ -244,7 +265,7 @@ impl Objects {
             named.entry(owner).or_default().push((name, links.iter().filter_map(object).collect()));
         }
         // An element a link group switches off, the first being the last bit of its list.
-        for property in arena(ir, "properties").filter(|p| text(p, "name").as_deref() == Some("VisibilityList")) {
+        for property in arena(records, "properties").filter(|p| text(p, "name").as_deref() == Some("VisibilityList")) {
             let Some(bits) = property.field("values").and_then(|v| v.pointer("/0/attributes/value")?.as_str().map(str::to_string)) else { continue };
             let elements = text(property, "owner").and_then(|o| named.get_mut(&o)).into_iter().flatten().filter(|(name, _)| name == "ElementList");
             for (_, elements) in elements {

@@ -43,7 +43,7 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64, hidden: HiddenS
 fn restate(name: &str, bytes: &[u8], max_bytes: u64, hidden: HiddenShapes, format: &str, decoded: DecodeResult) -> Result<Restated, String> {
     let (mut ir, report, fidelity) = decoded.into_parts();
     let mut warnings = Vec::new();
-    let (left_out, _) = crate::decode::settle_freecad(name, &mut ir, hidden, false, &mut warnings);
+    let (left_out, _) = crate::decode::settle_freecad(name, &mut ir, bytes, max_bytes, hidden, false, &mut warnings);
     let hidden_places = crate::hidden::hidden_places(&ir);
     restate_swept_surfaces(&mut ir);
     if !report.geometry_transferred() {

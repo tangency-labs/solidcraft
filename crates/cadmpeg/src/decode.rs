@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::io::Cursor;
 
-use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodePolicy, ResourceLimits, View};
+use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDemand, DecodeDepth, DecodePolicy, Product, ResourceLimits, View};
 use cadmpeg_ir::codec::{Codec, DecodeFailure, DecodeOptions, DecodeResult};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::validate::validate_neutral_for_decode;
@@ -74,16 +74,17 @@ pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], lim
     // Both the records and STEP routes validate the model they receive. A FreeCAD
     // file's saved solids must stand on their own if its history cannot rebuild
     // (for example a hole whose profile is a face rather than a sketch).
-    decode_with_fcstd_depth(name, ext, bytes, accepted, limit, DecodeDepth::Geometry)
+    decode_with_fcstd_demand(name, ext, bytes, accepted, limit, DecodeDepth::Geometry.into())
 }
 
-pub(crate) fn decode_with_fcstd_depth(
+/// [`decode`], with what is read of a FreeCAD file.
+pub(crate) fn decode_with_fcstd_demand(
     name: &str,
     ext: &str,
     bytes: &[u8],
     accepted: &[&str],
     limit: u64,
-    fcstd_depth: DecodeDepth,
+    fcstd: DecodeDemand,
 ) -> Result<(String, DecodeResult), ExchangeError> {
     let policy = policy(limit);
     let catalog = InputCatalog::with_builtins();
@@ -95,8 +96,8 @@ pub(crate) fn decode_with_fcstd_depth(
         return Err(ExchangeError::WrongFormat(format!("{name}: {id} files are not supported here")));
     }
 
-    let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
-    let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
+    let demand = if id == "fcstd" { fcstd } else { DecodeDepth::Design.into() };
+    let options = DecodeOptions { demand, policy, strictness: Default::default() };
     let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|error| match error {
         DecodeFailure::Codec(codec) => decode_error(name, &id, codec, bytes, &options.policy),
         other => ExchangeError::Unreadable(format!("{name}: {other}")),
@@ -159,15 +160,26 @@ fn hide_binders(ir: &mut CadIr) -> std::collections::HashSet<String> {
 /// file hides ([`hidden::mark_hidden`]), its binders left out ([`hide_binders`]), its PartDesign
 /// Bodies folded into the document ([`fold_freecad_bodies`]), and its hidden shapes as `hidden`
 /// asks, `meshes` among them where the import reads those ([`hidden::leave_out`]). Another format's
-/// model is left as it is.
+/// model is left as it is. The file's `bytes` are read again, under the caps for `limit`, where `ir`
+/// does not say what a file saved without a window hides; if they cannot be, all its shapes come in,
+/// with a warning.
 pub(crate) fn settle_freecad(
     name: &str,
     ir: &mut CadIr,
+    bytes: &[u8],
+    limit: u64,
     hidden: HiddenShapes,
     meshes: bool,
     warnings: &mut Vec<String>,
 ) -> (LeftOut, HashSet<String>) {
-    let marked = hidden::mark_hidden(ir, hidden);
+    let records = hidden::wants_records(ir, hidden).then(|| {
+        let demand = DecodeDemand::at(DecodeDepth::Design).without(Product::ModelingHistory);
+        decode_with_fcstd_demand(name, "fcstd", bytes, &["fcstd"], limit, demand).map(|(_, decoded)| decoded.into_parts().0)
+    });
+    if let Some(Err(why)) = &records {
+        warnings.push(format!("{name}: which of its shapes the file hides could not be read, so all of them are imported: {why}"));
+    }
+    let marked = hidden::mark_hidden(ir, records.as_ref().and_then(|r| r.as_ref().ok()), hidden);
     let binders = hide_binders(ir);
     fold_freecad_bodies(ir);
     hidden::leave_out(name, ir, &binders, &marked, hidden, meshes, warnings)

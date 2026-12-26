@@ -34,7 +34,7 @@ pub(crate) fn records_of(
     hidden: HiddenShapes,
 ) -> Result<Read, ExchangeError> {
     let mut warnings = Vec::new();
-    let (_, kept) = decode::settle_freecad(name, &mut ir, hidden, true, &mut warnings);
+    let (_, kept) = decode::settle_freecad(name, &mut ir, bytes, limit, hidden, true, &mut warnings);
     // A Creo assembly holds no geometry of its own: its parts are in the files it places.
     let placed_files = externals.is_some() && crate::creo::places_files(&ir);
     if !report.geometry_transferred() && !placed_files {
