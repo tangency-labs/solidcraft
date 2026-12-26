@@ -148,7 +148,9 @@ impl Notices {
         {
             let lifetime = if app.status_sticky_at == Some(*at) { Persistent } else { Lifetime::Timed { ms: crate::notice_host::STATUS_MS } };
             let key = format!("status:{}:{}:{}", app.session.uid, frame.status_revision, at.to_bits());
-            add(&key, Text::User(text.clone()), lifetime, &|n| {
+            let import = crate::prefs::import_limit_notice(app);
+            let offer_settings = import.is_some();
+            add(&key, Text::User(import.unwrap_or_else(|| text.clone())), lifetime, &|n| {
                 if *error {
                     n.severity = Severity::Error;
                 }
@@ -159,6 +161,8 @@ impl Notices {
                         n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, Some(message("kept_body.use_rebuilt_tip")));
                     } else if app.offers_save_sc() {
                         n.respond("save", message("document.save_as_sc"), primary, None);
+                    } else if offer_settings {
+                        n.respond("import_settings", message("prefs.open_import_settings"), primary, None);
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
                     }
@@ -303,6 +307,7 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
         ("wheel_hint", "zoom") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Zoom),
         ("wheel_hint", "never" | "dismiss") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Dismiss),
         ("status", "messages") => app.messages.open = true,
+        ("status", "import_settings") => crate::prefs::open_import_limit(app),
         ("status", "undo") => {
             app.status = None;
             app.status_undo = false;
