@@ -443,6 +443,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
 pub const ANTHROPIC_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "Anthropic", base_url: "https://api.anthropic.com/v1" },
     ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com/anthropic" },
+    ApiPreset { name: "DropRouter", base_url: "https://droprouter.com" },
     ApiPreset { name: "Qwen", base_url: "https://dashscope-intl.aliyuncs.com/apps/anthropic" },
 ];
 
@@ -669,6 +670,9 @@ mod tests {
             assert!(presets(Protocol::Anthropic).iter().any(|p| p.name == name), "Anthropic-compatible preset for {name}");
         }
         assert!(presets(Protocol::Anthropic).iter().any(|p| p.base_url == "https://api.deepseek.com/anthropic"));
+        assert!(
+            presets(Protocol::Anthropic).iter().any(|p| p.name == "DropRouter" && p.base_url == "https://droprouter.com" && key_safe_for(p.base_url))
+        );
         assert!(presets(Protocol::Anthropic).iter().any(|p| p.base_url == "https://dashscope-intl.aliyuncs.com/apps/anthropic"));
     }
 

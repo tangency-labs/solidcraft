@@ -433,8 +433,8 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   For OpenClaw, turn on its chat endpoint (`gateway.http.endpoints.chatCompletions.enabled` in its
   config) and use its gateway token as the key; the models it lists are its agents, such as `openclaw/default`.
 - **Anthropic-compatible API:** a preset (Anthropic, DeepSeek `https://api.deepseek.com/anthropic`,
-  Qwen `https://dashscope-intl.aliyuncs.com/apps/anthropic`) or a custom URL, for an endpoint that
-  speaks the Anthropic Messages API (`{base}/v1/messages`). This covers Anthropic itself and
+  DropRouter `https://droprouter.com`, Qwen `https://dashscope-intl.aliyuncs.com/apps/anthropic`)
+  or a custom URL, for an endpoint that speaks the Anthropic Messages API (`{base}/v1/messages`). This covers Anthropic itself and
   providers that offer an Anthropic-compatible endpoint, such as DeepSeek and Qwen.
 - The **Model** picker lists the endpoint's models, without a key where the endpoint allows that
   (OpenRouter does), once you leave the address and key fields; opening it asks again after a
