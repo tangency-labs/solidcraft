@@ -1317,3 +1317,54 @@ fn a_faces_centroid_is_of_its_exact_area() {
     s.execute("solid.move", &json!({"bodies": ["Plate"], "translate": [200, 0, 0]})).unwrap();
     check(&mut s, 200.0);
 }
+
+/// Two copies stacked on a free-form block and joined (APP-108). A build whose join makes the
+/// copies' walls one face names it after the lower copy, and an edge of the upper copy picked there
+/// is saved with that name. Its saved point finds it where each copy's wall is a face of its own; a
+/// point on another copy's edge, or on none, finds nothing.
+#[test]
+fn an_edge_of_a_stacked_copy_saved_with_the_lower_copys_wall_is_found_at_its_point() {
+    let mut s = crate::session();
+    let ring = json!([[-20, 0], [-14, -11], [0, -16], [13, -11], [20, 0], [13, 11], [0, 16], [-14, 11]]);
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": ring, "periodic": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [5, -5, 5], "length": 30, "width": 10, "height": 10, "operation": "join"}));
+    let first = run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [0, 0, 20], "copy": true}))["created_bodies"][0].clone();
+    let second = run(&mut s, "solid.move", json!({"bodies": [first.clone()], "translate": [0, 0, 20], "copy": true}))["created_bodies"][0].clone();
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": [first, second], "operation": "join"}));
+
+    // The edges where the arm's top (z 15 on each copy) meets the free-form wall.
+    let listed = run(&mut s, "model.edges", json!({"body": "Block"}));
+    let edges = listed["edges"].as_array().cloned().unwrap_or_default();
+    let on_wall = |z: f64| {
+        let hits: Vec<(String, Vec3)> = edges
+            .iter()
+            .filter(|e| e["name"].as_str().is_some_and(|n| n.contains("F2:side")))
+            .map(|e| (e["name"].as_str().unwrap_or_default().to_string(), vec(&e["mid"])))
+            .filter(|(_, mid)| (mid.z - z).abs() < 1e-9)
+            .collect();
+        assert_eq!(hits.len(), 1, "z {z}: {hits:?} of {listed}");
+        hits[0].clone()
+    };
+    let ((_, low), (middle_name, middle), (upper_name, upper)) = (on_wall(15.0), on_wall(35.0), on_wall(55.0));
+    let copies = |name: &str| name.split('|').map(|f| f.split_once('@').map_or("", |(_, at)| at).to_string()).collect::<Vec<_>>();
+    let (one, two) = (copies(&middle_name), copies(&upper_name));
+    assert!(one[0] == one[1] && two[0] == two[1] && one != two, "each copy's wall is its own: {middle_name}, {upper_name}");
+    // The upper edge as that build saved it: its wall named after the lower copy.
+    let saved = upper_name
+        .split('|')
+        .map(|f| if f.starts_with("F2:side") { f.replacen(&format!("@{}", two[0]), &format!("@{}", one[0]), 1) } else { f.to_string() })
+        .collect::<Vec<_>>()
+        .join("|");
+    assert_ne!(saved, upper_name);
+
+    let state = s.model.state();
+    let body = state.body("Block").expect("the joined body");
+    let find = |near: Vec3| solidcraft_doc::naming::find_edge(body, &saved, near);
+    assert!(find(upper).is_ok_and(|p| p.dist(upper) < 1e-9), "{saved}: {:?}", find(upper));
+    for near in [low, middle, upper + Vec3::new(0.0, 0.0, 2.0)] {
+        assert!(find(near).is_err(), "{saved} at {near:?}: {:?}", find(near));
+    }
+}

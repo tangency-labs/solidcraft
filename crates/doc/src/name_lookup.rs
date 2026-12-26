@@ -268,6 +268,10 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         if let Some(hit) = lost_chain_blend_edge(b, name, near) {
             return Ok(hit);
         }
+        // A wall named after one copy of a stack, the edge being another copy's (APP-108).
+        if let Some(i) = stacked_copy_edge(b, &faces, wanted, near) {
+            return Ok(at_pick(i));
+        }
         if loose {
             return resuffixed_edge(b, lookup.faces(), &faces, wanted, near, !numbered)
                 .map(resuffixed)
@@ -2260,6 +2264,59 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
         same_feature && is_revolve && (qualified(lost_name) || other.and_then(|f| faces.faces.get(f)).is_some_and(|n| n.contains(":side:")));
     let replaced = same_feature && !side_migration;
     (bounds_face && !replaced).then_some(edge)
+}
+
+/// The edge a stored edge name `wanted` (without its number) meant when the walls of joined copies
+/// were one face named after one of the copies (`F2:side:s1@F4.1` for the walls of `@F4.1` and
+/// `@F4.1@F5.1`) and each copy's wall is a face of its own now (APP-108): the edge the reference's
+/// point `near` lies on, clear of its ends (see [`exact_edge_through`]), where one of its faces is
+/// the name's other face exactly and the other is the named wall on that face's own copy (see
+/// [`wall_on_copy_of`]). Only the saved point's own edge is taken, never one elsewhere.
+fn stacked_copy_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Option<usize> {
+    let name = crate::persistent_name::EdgeName::parse(wanted).ok()?;
+    let [x, y] = name.faces.as_slice() else { return None };
+    let edge = exact_edge_through(b, near)?;
+    let [f, g] = b.body.topology().edge_face_pair(edge)?;
+    let meant = |kept: &crate::persistent_name::FaceName, wall: &crate::persistent_name::FaceName, f: u32, g: u32| {
+        crate::history_names::matches(faces, f as usize, &kept.to_string()).is_some_and(exactly)
+            && faces
+                .faces
+                .get(g as usize)
+                .and_then(|n| crate::persistent_name::FaceName::parse(n).ok())
+                .is_some_and(|now| wall_on_copy_of(wall, &now, kept))
+    };
+    [(x, y), (y, x)].into_iter().any(|(kept, wall)| meant(kept, wall, f, g) || meant(kept, wall, g, f)).then_some(edge)
+}
+
+/// Whether face `now` is the face `wall` names, on the copy that `kept` is on: the same face of
+/// the same feature, `wall` on an earlier copy of it (or on none). A blend's face is, when the edge
+/// it rounds has one face the same in both names and the other is such a wall beside it.
+fn wall_on_copy_of(wall: &crate::persistent_name::FaceName, now: &crate::persistent_name::FaceName, kept: &crate::persistent_name::FaceName) -> bool {
+    use crate::persistent_name::{Base, FaceName, Rounds, Suffix};
+    let (wall, now) = (wall.stem(), now.stem());
+    let copies = |n: &FaceName| {
+        let copy = |s: &Suffix| match s {
+            Suffix::Copy { feature, instance } => Some((*feature, *instance)),
+            Suffix::Piece(_) | Suffix::Numbered(_) => None,
+        };
+        n.suffixes.iter().filter_map(copy).collect::<Vec<_>>()
+    };
+    let pieces = |n: &FaceName| n.suffixes.iter().filter(|s| !matches!(s, Suffix::Copy { .. })).cloned().collect::<Vec<_>>();
+    if wall.base == now.base {
+        // One face of several copies' walls has the first copy's name, so only an earlier copy's name
+        // can stand for a later one's wall: never the other way (copies moved apart can bring another
+        // copy's edge under the saved point), nor beside a face of no copy (a patterned hole's rim on
+        // a plate).
+        let on = copies(kept);
+        return pieces(&wall) == pieces(&now) && copies(&wall) < copies(&now) && copies(&now) == on;
+    }
+    let (Base::Blend { feature: a, rounds: Rounds::Edge(was) }, Base::Blend { feature: b, rounds: Rounds::Edge(is) }) = (&wall.base, &now.base)
+    else {
+        return false;
+    };
+    let ([p, q], [r, t]) = (was.faces.as_slice(), is.faces.as_slice()) else { return false };
+    let beside = |same: &FaceName, other: &FaceName, face: &FaceName, wall_now: &FaceName| same == face && wall_on_copy_of(other, wall_now, same);
+    a == b && wall.suffixes == now.suffixes && (beside(p, q, r, t) || beside(p, q, t, r) || beside(q, p, r, t) || beside(q, p, t, r))
 }
 
 /// The edge that took the place of a stored edge name's edge once that edge is gone although

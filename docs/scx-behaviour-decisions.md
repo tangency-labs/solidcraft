@@ -1605,3 +1605,10 @@ Each entry says:
 - **Now:** it is one blend, which takes the ear too, as 0.70.0 did. scx differs from main here on purpose.
 - **Decided:** Brett's D161; scx's coordinator and reviewer confirmed 2026-12-25 that it covers a slot, through or blind.
 - **Tests:** engine `a_strip_chamfer_beside_a_slot_saved_by_0_70_0_stays_as_saved` (the ear derived in the test).
+
+### 189. An edge of a stacked copy saved with an earlier copy's wall is found at its saved point (APP-108)
+- **The case:** copies of a body stacked and joined. Main's kernel makes one face of their free-form walls and names it after the first copy; scx keeps a face for each copy, each with its own name. An edge of a later copy saved by main names the first copy's wall.
+- **Now:** the saved point's own edge is taken, where the edge's one face is the other face named and its other face is the named wall on that face's copy. Only an earlier copy's name stands for a later copy's wall. Otherwise the pick is asked for again, as before.
+- **Not taken:** another copy's edge that lies under the saved point after the copies were moved apart, and a face that is no copy (a patterned hole's rim on its plate).
+- **Decided:** this port, 2026-12-26 (picks carry the user's intent).
+- **Tests:** engine `an_edge_of_a_stacked_copy_saved_with_the_lower_copys_wall_is_found_at_its_point`, `a_patterned_holes_edge_saved_on_a_piece_of_its_wall_is_found_when_the_wall_is_whole`.
