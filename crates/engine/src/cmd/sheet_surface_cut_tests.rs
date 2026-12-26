@@ -3337,6 +3337,114 @@ fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
     }
 }
 
+/// A contour flange of a 40 mm line and a quarter arc of radius 20, 60 wide, T 2, K 0.5 and
+/// R 2, laid flat. The arc is a roll: its inner radius is 20 - 2 = 18 and its neutral one 19, so
+/// the flat is 40 + 19 π/2 long, and the roll lies from x = 40 to that end.
+fn rolled_end_laid_flat() -> Session {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.5, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, -20], "start": [40, 0], "end": [60, -20], "clockwise": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let contour = json!({"type": "contour", "sketch": "Section", "curves": ["l1", "a1"], "distance": 60, "body_name": "Plate"});
+    run(&mut s, "sheet.flange", contour);
+    run(&mut s, "sheet.unfold", json!({}));
+    s
+}
+
+/// The flat length of [`rolled_end_laid_flat`].
+const ROLLED_END: f64 = 40.0 + 19.0 * PI / 2.0;
+
+/// A cut through a sheet laid flat that stays on an unrolled roll, clear of the flat panel beside
+/// it, is kept: a hole of the flat, or a notch out over its end, and folded again. It was refused
+/// as reaching a bend or a seam; one across the tangent line at x = 40 was already kept. Each is
+/// 20 wide, and takes its length up to the end of the sheet.
+#[test]
+fn a_cut_within_a_roll_laid_flat_is_kept() {
+    let flat_area = 60.0 * ROLLED_END;
+    // From, to, the length it takes, and the cut-outs it leaves in the flat: over the end it is a
+    // notch of the outline.
+    for (x0, x1, length, holes) in [(50.0, 60.0, 10.0, 1), (60.0, 75.0, ROLLED_END - 60.0, 0), (30.0, 55.0, 25.0, 1)] {
+        let mut s = rolled_end_laid_flat();
+        let v0 = exact_volume(&s);
+        assert!((v0 - flat_area * T).abs() < 1e-6 * v0, "{v0}");
+        engrave(&mut s, "Notch", T, [x0, 20.0], [x1, 40.0], T, true);
+        let want = v0 - length * 20.0 * T;
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{x0}: {} vs {want}", exact_volume(&s));
+        let (area, cutouts) = flat_outline(&mut s);
+        let outline = if holes == 0 { flat_area - length * 20.0 } else { flat_area };
+        assert!((area - outline).abs() < 1e-6 * outline && cutouts == holes, "{x0}: {area} vs {outline}, {cutouts}");
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{x0}, refolded: {} vs {want}", exact_volume(&s));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    }
+}
+
+/// Text cut through a sheet laid flat stays lettering in the flat DXF on a roll, wholly (x from
+/// about 49 to 55) or across the tangent line at x = 40 (from about 38 to 44). An H has 12
+/// straight edges, all on layer TEXT and none on CUT.
+#[test]
+fn text_cut_on_a_roll_laid_flat_stays_lettering() {
+    for x in [48, 37] {
+        let mut s = rolled_end_laid_flat();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": T, "name": "Mark"}));
+        run(&mut s, "sketch.text", json!({"text": "H", "at": [x, 25], "height": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Mark", "distance": T, "operation": "cut", "direction": "negative"}));
+        let out = run(&mut s, "sheet.export_dxf", json!({}));
+        let codes: Vec<&str> = out["dxf"].as_str().unwrap_or_default().lines().map(str::trim).collect();
+        let (mut entity, mut text, mut cut) = ("", 0, 0);
+        for pair in codes.chunks(2) {
+            match pair {
+                ["0", kind] => entity = kind,
+                ["8", "TEXT"] if entity == "LINE" => text += 1,
+                ["8", "CUT"] if entity == "LINE" => cut += 1,
+                _ => {}
+            }
+        }
+        assert_eq!((text, cut), (12, 0), "at {x}");
+    }
+}
+
+/// A pocket on the roll of a sheet laid flat has nowhere in the sheet: still refused, and the
+/// sheet stays as it was.
+#[test]
+fn a_pocket_within_a_roll_laid_flat_is_refused() {
+    let mut s = rolled_end_laid_flat();
+    let v = exact_volume(&s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": T, "name": "Pocket"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 20], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let p = json!({"sketch": "Pocket", "distance": 1, "operation": "cut", "direction": "negative"});
+    let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.ends_with("can't be kept in the sheet yet: it reaches a bend or a seam"), "{e}");
+    assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "the sheet changed");
+}
+
+/// `sheet-cut-on-a-roll-laid-flat-0.69.0.sc` was saved by the released SolidCraft 0.69.0
+/// (`solidcraft-cli run`, headless) from [`rolled_end_laid_flat`] (its body `S`), a box cut 10
+/// long and 20 wide at x = 50 on the roll, and a refold. That release refused the cut, so the
+/// sheet was saved whole. Opened now, it is shown as saved, the rebuild says the sheet came out
+/// differently and keeps it, and Undo shows the cut, 10 · 20 · 2 mm³.
+#[test]
+fn a_cut_on_a_roll_laid_flat_that_0_69_0_refused_says_it_came_out_differently() {
+    let whole = 60.0 * ROLLED_END * T;
+    let volume =
+        |s: &Session| s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-on-a-roll-laid-flat-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&s) - whole).abs() < 1e-6 * whole, "shown as 0.69.0 saved it: {} vs {whole}", volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&s) - whole).abs() < 1e-6 * whole, "kept as saved: {} vs {whole}", volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    let cut = whole - 10.0 * 20.0 * T;
+    assert!((volume(&s) - cut).abs() < 1e-6 * cut, "rebuilt: {} vs {cut}", volume(&s));
+}
+
 /// A circle of radius 1 at y = 4, or of radius 0.75 at y = 4.25, touches the bend/web line at
 /// y = 5. Tangency must complete just as the neighbouring crossing and disjoint cuts do, and
 /// leave a body that can be cut again. A circle of radius 1.1 at y = 3.89 stops 0.01 short.
