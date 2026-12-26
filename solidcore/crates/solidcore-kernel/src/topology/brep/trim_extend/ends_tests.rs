@@ -1,8 +1,10 @@
-//! Tests of a moved edge that ends past its own ends, square to itself or on its neighbour. Every
-//! sheet lies in z = 0; where a corner should be is worked out in each test's comment.
+//! Tests of a moved edge that ends square to itself or on its neighbour. Every sheet lies in z = 0;
+//! where a corner should be is worked out in each test's comment.
 
 use super::super::{extend_trim, extend_trim_through, TrimExtension};
 use super::*;
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::CPoint;
 use crate::primitive::api_curves::create_arc;
 use crate::primitive::api_trim_ops::create_planar_faces;
@@ -91,22 +93,6 @@ fn assert_area(k: &Kernel, out: &TrimExtension, want: f64) {
     assert!((got - want).abs() < 1e-4 * want, "{got}, not {want}");
 }
 
-/// The middle of the edge `old` became.
-fn middle_of_new(k: &Kernel, out: &TrimExtension, old: EdgeId) -> Point3 {
-    let new = out
-        .edges
-        .iter()
-        .find(|(o, _)| *o == old)
-        .expect("the edge's new one")
-        .1;
-    let e = out.brep.edge(new).expect("edge");
-    e.curve
-        .as_ref()
-        .expect("curve")
-        .evaluate_point(k, e.interval.evaluate(0.5))
-        .expect("point")
-}
-
 fn refusal(r: Result<TrimExtension>) -> ExtendRefusal {
     match r {
         Err(SolidError::ExtendRefused {
@@ -118,94 +104,115 @@ fn refusal(r: Result<TrimExtension>) -> ExtendRefusal {
     }
 }
 
-/// The sheet over the arc (0, 0)-(20, 5)-(40, 0), its sides straight up to y = 25: the arc's
-/// circle has radius (20^2 + 5^2) / 10 = 42.5 about (20, -37.5).
-fn over_an_arc(k: &mut Kernel) -> (Brep, FaceId) {
-    let mut curves = sides(&[[40.0, 0.0], [40.0, 25.0], [0.0, 25.0], [0.0, 0.0]]);
-    curves.push(arc([20.0, -37.5], 42.5, [40.0, 0.0], [0.0, 0.0]));
-    planar(k, &curves)
-}
-
-/// An arc curving into the sheet, moved out `d`, is the circle of radius 42.5 - d, running on to
-/// the sides x = 0 and x = 40 at y = -37.5 + sqrt((42.5 - d)^2 - 20^2). The area is
-/// 40 (25 + 37.5) less that under the circle, 20 sqrt(R^2 - 400) + R^2 asin(20 / R).
+/// An offset is refused as too long from where it folds: the arc (0, 0)-(20, 5)-(40, 0) curving into
+/// the sheet above it, of radius (20^2 + 5^2) / 10 = 42.5, from there; the cubic Bezier (0, 0),
+/// (10, 4), (30, 4), (40, 0) from its tightest bend, at its ends: C' = (30, 12) and C'' = (60, -24)
+/// at the start, so the radius there is |C'|^3 / |C' x C''| = 1044^(3/2) / 1440 = 23.43.
 #[test]
-fn an_arc_curving_in_runs_on_along_its_circle_to_straight_sides() {
+fn an_offset_that_folds_is_refused() {
     let mut k = Kernel::default();
-    let (b, f) = over_an_arc(&mut k);
-    let e = edge_between(&b, [0.0, 0.0], [40.0, 0.0]);
-    for d in [0.01, 1.0, 10.0, 20.0] {
-        let out = extend_trim(&mut k, &b, f, e, d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
-        let r = 42.5 - d;
-        let root = det::sqrt(r * r - 400.0);
-        let y = -37.5 + root;
-        assert_corners(&out.brep, &[[0.0, y], [40.0, y], [40.0, 25.0], [0.0, 25.0]]);
-        assert_eq!((out.edges.len(), out.added.len()), (4, 0));
-        let top = middle_of_new(&k, &out, e);
-        assert!((top - at([20.0, 5.0 - d])).length() < 1e-6, "{d}: {top:?}");
-        assert_area(&k, &out, 2500.0 - 20.0 * root - r * r * det::asin(20.0 / r));
-    }
-    // past 22.5 the circle is narrower than the sheet, and at 42.5 it is gone
-    assert_eq!(
-        refusal(extend_trim(&mut k, &b, f, e, 23.0)),
-        ExtendRefusal::NeverMeets
-    );
-    for d in [42.5, 50.0, 90.0] {
-        assert_eq!(
-            refusal(extend_trim(&mut k, &b, f, e, d)),
-            ExtendRefusal::Folds,
-            "{d}"
-        );
+    let round = arc([20.0, -37.5], 42.5, [40.0, 0.0], [0.0, 0.0]);
+    let bow = bezier(&[[0.0, 0.0], [10.0, 4.0], [30.0, 4.0], [40.0, 0.0]]);
+    for (side, far) in [(round, [42.5, 50.0, 90.0]), (bow, [24.0, 30.0, 40.0])] {
+        let mut curves = sides(&[[40.0, 0.0], [40.0, 25.0], [0.0, 25.0], [0.0, 0.0]]);
+        curves.push(side);
+        let (b, f) = planar(&mut k, &curves);
+        let e = edge_between(&b, [0.0, 0.0], [40.0, 0.0]);
+        for d in far {
+            let out = extend_trim(&mut k, &b, f, e, d);
+            assert_eq!(refusal(out), ExtendRefusal::Folds, "{d}");
+        }
     }
 }
 
-/// An arc curving out between sides that lean out past its own normals: the circle about
-/// (20, -30) through (40, 20) and (0, 20) has radius sqrt(2900) = 53.85, its normal at (40, 20)
-/// along (20, 50), the side from (30, 0) along (10, 20). Moved out 5, the circle meets the side
-/// at (40 + s, 20 + 2 s) with (20 + s)^2 + (50 + 2 s)^2 = R^2: 5 s^2 + 240 s + 2900 - R^2 = 0.
+/// An L whose step's top dips, the arc (20, 10)-(40, 10) of radius 50 / 3 about (30, 70 / 3), its end
+/// normals along (3, 4) / 5 and (-3, 4) / 5. Moved out `d` it ends at (20 + 0.6 d, 10 + 0.8 d) and runs
+/// on from there at 3 in 4 to the wall x = 20, at y = 10 + 1.25 d, as it does to the side x = 40. The
+/// sheet grows by the ring between the arcs and a triangle at each end, legs `d` and 0.75 d. The wall,
+/// 15 high, is gone at 12 and passed after that.
 #[test]
-fn an_arc_curving_out_runs_on_to_sides_that_lean_out() {
+fn a_curved_side_at_an_inside_corner_runs_on_straight_to_its_neighbour() {
     let mut k = Kernel::default();
-    let r0 = det::sqrt(2900.0);
-    let mut curves = sides(&[[0.0, 20.0], [10.0, 0.0], [30.0, 0.0], [40.0, 20.0]]);
-    curves.push(arc([20.0, -30.0], r0, [40.0, 20.0], [0.0, 20.0]));
+    let (centre, radius) = ([30.0, 70.0 / 3.0], 50.0 / 3.0);
+    let base = [[0.0, 0.0], [40.0, 0.0], [20.0, 25.0], [0.0, 25.0]];
+    let mut curves = sides(&[
+        [20.0, 10.0],
+        [20.0, 25.0],
+        [0.0, 25.0],
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 10.0],
+    ]);
+    curves.push(arc(centre, radius, [20.0, 10.0], [40.0, 10.0]));
     let (b, f) = planar(&mut k, &curves);
-    let e = edge_between(&b, [40.0, 20.0], [0.0, 20.0]);
-    let out = extend_trim(&mut k, &b, f, e, 5.0).expect("extended");
-    let r = r0 + 5.0;
-    let s = (-240.0 + det::sqrt(240.0 * 240.0 - 20.0 * (2900.0 - r * r))) / 10.0;
-    let y = 20.0 + 2.0 * s;
+    let e = edge_between(&b, [20.0, 10.0], [40.0, 10.0]);
+    let before = area(&k, &b, f);
+    let out = extend_trim(&mut k, &b, f, e, 4.0).expect("cut back");
+    let top = [[20.0, 15.0], [22.4, 13.2], [37.6, 13.2], [40.0, 15.0]];
+    assert_corners(&out.brep, &[&base[..], &top].concat());
+    assert_eq!((out.edges.len(), out.added.len()), (6, 2));
+    assert_eq!(out.run_on, out.added);
+    let ring = det::asin(0.6) * (radius * radius - (radius - 4.0) * (radius - 4.0));
+    assert_area(&k, &out, before + ring + 12.0);
+    let out = extend_trim(&mut k, &b, f, e, 12.0).expect("gone");
+    let top = [[27.2, 19.6], [32.8, 19.6], [40.0, 25.0]];
+    assert_corners(&out.brep, &[&base[..], &top].concat());
+    assert_eq!((out.edges.len(), out.run_on.len()), (5, 2));
+    assert_eq!(
+        refusal(extend_trim(&mut k, &b, f, e, 12.5)),
+        ExtendRefusal::CrossesOutline
+    );
+
+    // the wall an arc, of radius 25 about (45, 10): the line on from (22.4, 13.2), y = 15 - 0.75 u at
+    // x = 20 + u, meets it where 1.5625 u^2 - 57.5 u + 25 = 0
+    let mut curves = sides(&[
+        [25.0, 25.0],
+        [0.0, 25.0],
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 10.0],
+    ]);
+    curves.push(arc(centre, radius, [20.0, 10.0], [40.0, 10.0]));
+    curves.push(arc([45.0, 10.0], 25.0, [25.0, 25.0], [20.0, 10.0]));
+    let (b, f) = planar(&mut k, &curves);
+    let e = edge_between(&b, [20.0, 10.0], [40.0, 10.0]);
+    let out = extend_trim(&mut k, &b, f, e, 4.0).expect("cut back on an arc");
+    let u = (57.5 - det::sqrt(3150.0)) / 3.125;
     assert_corners(
         &out.brep,
-        &[[10.0, 0.0], [30.0, 0.0], [40.0 + s, y], [-s, y]],
+        &[
+            [25.0, 25.0],
+            [0.0, 25.0],
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 15.0],
+            [37.6, 13.2],
+            [22.4, 13.2],
+            [20.0 + u, 15.0 - 0.75 * u],
+        ],
     );
 }
 
-/// A spline curving in, the cubic Bezier (0, 0), (10, 4), (30, 4), (40, 0): its end tangent is
-/// (10, 4) / sqrt 116. Moved out 1, its start is at (4, -10) / sqrt 116 and runs on straight
-/// back along that tangent to x = 0, 0.4 * 4 / sqrt 116 lower: y = -11.6 / sqrt 116.
+/// A deep dip, the arc (20, 10)-(40, 10) of radius 12.5 about (30, 17.5), beside a side that leans in
+/// along (-2, 1): that side carried on passes sqrt 5 under the centre. Moved out 5 the arc still meets
+/// it; moved out 11, 1.5 of its radius left, it does not, and the side runs on into the other one.
 #[test]
-fn a_spline_curving_in_runs_on_straight() {
+fn a_neighbour_that_passes_under_the_moved_edge_is_refused() {
     let mut k = Kernel::default();
-    let net = [[0.0, 0.0], [10.0, 4.0], [30.0, 4.0], [40.0, 0.0]]
-        .map(|[x, y]| CPoint::new(x, y, 0.0, 1.0));
-    let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-    let bow = BSplineCurve::from_data(3, 3, 7, 3, &net, &knots).expect("cubic");
-    let mut curves = sides(&[[40.0, 0.0], [40.0, 25.0], [0.0, 25.0], [0.0, 0.0]]);
-    curves.push(Curve::from(bow));
+    let mut curves = sides(&[
+        [20.0, 10.0],
+        [20.0, 0.0],
+        [50.0, 0.0],
+        [50.0, 5.0],
+        [40.0, 10.0],
+    ]);
+    curves.push(arc([30.0, 17.5], 12.5, [20.0, 10.0], [40.0, 10.0]));
     let (b, f) = planar(&mut k, &curves);
-    let e = edge_between(&b, [0.0, 0.0], [40.0, 0.0]);
-    let out = extend_trim(&mut k, &b, f, e, 1.0).expect("extended");
-    let y = -11.6 / det::sqrt(116.0);
-    assert_corners(&out.brep, &[[0.0, y], [40.0, y], [40.0, 25.0], [0.0, 25.0]]);
-    // its middle, y = 3, moves straight down
-    let middle = middle_of_new(&k, &out, e);
-    assert!((middle - at([20.0, 2.0])).length() < 1e-4, "{middle:?}");
-    // its tightest bend is at its ends: C' = (30, 12) and C'' = (60, -24) at the start, so the
-    // radius there is |C'|^3 / |C' x C''| = 1044^(3/2) / 1440 = 23.43
+    let e = edge_between(&b, [20.0, 10.0], [40.0, 10.0]);
+    assert!(extend_trim(&mut k, &b, f, e, 5.0).is_ok());
     assert_eq!(
-        refusal(extend_trim(&mut k, &b, f, e, 24.0)),
-        ExtendRefusal::Folds
+        refusal(extend_trim(&mut k, &b, f, e, 11.0)),
+        ExtendRefusal::CrossesOutline
     );
 }
 
@@ -455,9 +462,10 @@ fn a_side_that_would_cross_its_own_neighbour_again_is_refused() {
     );
 }
 
-/// The arc curving in drawn as two halves that meet at (20, 5): each moves out 1 with a square end
-/// there, and the second takes the first's away, so both give the whole arc's outline, its corners
-/// at y = -37.5 + sqrt(41.5^2 - 20^2) and (20, 4) between them.
+/// The arc (0, 0)-(20, 5)-(40, 0) curving into the sheet, of radius 42.5 about (20, -37.5), drawn as
+/// two halves that meet at (20, 5): each moves out 1 with a square end there, and the second takes the
+/// first's away, so both give the whole arc's outline. Its ends move 1 along their normals, (20, -37.5)
+/// / 42.5 at the left one, and run on from there at 20 in 37.5 to the sides, at y = -42.5 / 37.5.
 #[test]
 fn an_arc_drawn_in_two_extends_half_by_half() {
     let mut k = Kernel::default();
@@ -465,26 +473,20 @@ fn an_arc_drawn_in_two_extends_half_by_half() {
     curves.push(arc([20.0, -37.5], 42.5, [40.0, 0.0], [20.0, 5.0]));
     curves.push(arc([20.0, -37.5], 42.5, [20.0, 5.0], [0.0, 0.0]));
     let (b, f) = planar(&mut k, &curves);
-    let y = -37.5 + det::sqrt(41.5 * 41.5 - 400.0);
+    let (x, y) = (20.0 / 42.5, -37.5 / 42.5);
+    let left = [[0.0, -42.5 / 37.5], [x, y], [20.0, 4.0]];
+    let top = [[40.0, 25.0], [0.0, 25.0]];
     let e = edge_between(&b, [0.0, 0.0], [20.0, 5.0]);
     let one = extend_trim(&mut k, &b, f, e, 1.0).expect("the left half");
     assert_corners(
         &one.brep,
-        &[
-            [0.0, y],
-            [20.0, 4.0],
-            [20.0, 5.0],
-            [40.0, 0.0],
-            [40.0, 25.0],
-            [0.0, 25.0],
-        ],
+        &[&left[..], &top, &[[20.0, 5.0], [40.0, 0.0]]].concat(),
     );
+    assert_eq!((one.added.len(), one.run_on.len()), (2, 1));
     let e = edge_between(&one.brep, [20.0, 5.0], [40.0, 0.0]);
     let two = extend_trim(&mut k, &one.brep, one.face, e, 1.0).expect("the right half");
-    assert_corners(
-        &two.brep,
-        &[[0.0, y], [20.0, 4.0], [40.0, y], [40.0, 25.0], [0.0, 25.0]],
-    );
+    let right = [[40.0 - x, y], [40.0, -42.5 / 37.5]];
+    assert_corners(&two.brep, &[&left[..], &top, &right].concat());
 }
 
 /// A quarter round of radius 3 between the sides beside it, moved out alone: a little way (1), the

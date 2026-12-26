@@ -1,5 +1,5 @@
 //! Surface Extend on a flat sheet at a side whose neighbours, carried on, miss the moved side
-//! itself (#37026): it runs on past its ends, ends square to itself, or ends on its neighbour.
+//! (#37026): it ends square to itself or on its neighbour. And up to a target, with a curved side.
 //! Areas are measured on meshes where a side is curved, so those are compared to 1e-4.
 
 use cad_geom::det::DetMath;
@@ -35,19 +35,6 @@ fn assert_area(b: &Body, want: f64) {
     assert!((got - want).abs() < 1e-4 * want, "{got}, not {want}");
 }
 
-/// The arc side moved out 1 is the circle of radius 41.5, met by the straight sides at
-/// y = −37.5 + √(41.5² − 20²); the area is 40 · 62.5 less that under the circle,
-/// 20 √(R² − 400) + R² asin(20 / R).
-#[test]
-fn an_arc_side_that_curves_in_extends() {
-    let out = extended(&over_an_arc(), &[Vec3::new(20.0, 5.0, 0.0)], ExtendLimit::Distance(1.0)).unwrap();
-    assert_eq!((out.face_count(), out.edge_count()), (1, 4));
-    let root = (41.5_f64 * 41.5 - 400.0).sqrt();
-    assert_area(&out, 2500.0 - 20.0 * root - 41.5 * 41.5 * (20.0_f64 / 41.5).det_asin());
-    let low = measure(&out).unwrap().bbox.min.y;
-    assert!((low - (root - 37.5)).abs() < 1e-6, "{low}");
-}
-
 /// Up to the plane y = −3, a face on it and a block one of whose faces it is, the sheet is the
 /// rectangle 40 by 28.
 #[test]
@@ -66,14 +53,64 @@ fn an_arc_side_that_curves_in_extends_up_to_a_target() {
     }
 }
 
-/// Past 22.5 the circle is narrower than the sheet; from 42.5 it has shrunk to nothing.
+/// From 42.5 the circle has shrunk to nothing.
 #[test]
 fn an_arc_side_moved_too_far_says_why() {
-    let s = over_an_arc();
-    for (d, says) in [(30.0, "passes beside the moved edge"), (45.0, "folds over itself")] {
-        let e = extended(&s, &[Vec3::new(20.0, 5.0, 0.0)], ExtendLimit::Distance(d)).unwrap_err().to_string();
-        assert!(e.contains(says), "{d}: {e}");
+    let e = extended(&over_an_arc(), &[Vec3::new(20.0, 5.0, 0.0)], ExtendLimit::Distance(45.0)).unwrap_err().to_string();
+    assert!(e.contains("folds over itself"), "{e}");
+}
+
+/// The arc side up to slanted lines. Moved out d < 42.5 its ends run on straight to the sides, to
+/// y = −17 d / 15 there, never below −48.17. The line from (0, −61) to (40, −1) cuts the moved arc off
+/// at the right and leaves the straight piece at x = 0 short of it: refused. The one from (0, −20) to
+/// (40, −4) is reached all along: 40 (25 + 12) = 1480 in area.
+#[test]
+fn an_arc_side_that_curves_in_reaches_a_slanted_target_all_along_or_is_refused() {
+    let at = [Vec3::new(20.0, 5.0, 0.0)];
+    for (left, right, area) in [(-61.0, -1.0, None), (-20.0, -4.0, Some(1480.0))] {
+        let slope = (right - left) / 40.0;
+        let plane = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, left, 0.0), Vec3::new(-slope, 1.0, 0.0)).unwrap());
+        let wall = upright(&[[-10.0, left - 10.0 * slope], [50.0, right + 10.0 * slope]]);
+        let face = SplitTool::Face { body: &wall, face: 0 };
+        for limit in [ExtendLimit::UpTo(&plane), ExtendLimit::UpTo(&face), ExtendLimit::UpToBody(&wall)] {
+            let out = extended(&over_an_arc(), &at, limit);
+            match area {
+                Some(area) => assert_flat_area(&out.unwrap(), area),
+                None => assert_refused(out),
+            }
+        }
     }
+}
+
+/// A step whose top bulges, the arc (20, 10)-(40, 10) of radius 50 / 3 about (30, −10 / 3), beside a wall
+/// that climbs from (20, 10) along (−0.96, 0.28) to (−4, 17). Moved out d it ends at (20 − 0.6 d, 10 + 0.8 d)
+/// and runs on straight, along (−0.8, −0.6), to the wall at (20 − 1.2 d, 10 + 0.35 d). Up to y = 18, over
+/// the wall's top: past 10 out the arc is over the line and cut off whole, and what is left of the side
+/// is the lower part of that straight piece, never on the line: refused. Up to y = 14 it is reached all
+/// along from 80 / 7 out: 44 by 14 under a plane or a face's surface, which cut the sheet's corner above
+/// the line off too; a body that turns up along the wall there leaves that corner, 3 high and 72 / 7 long.
+#[test]
+fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
+    let s = sheet(vec![
+        line([-4.0, 0.0], [40.0, 0.0]),
+        line([40.0, 0.0], [40.0, 10.0]),
+        arc_through([40.0, 10.0], [30.0, 40.0 / 3.0], [20.0, 10.0]),
+        line([20.0, 10.0], [-4.0, 17.0]),
+        line([-4.0, 17.0], [-4.0, 0.0]),
+    ]);
+    let at = [Vec3::new(30.0, 40.0 / 3.0, 0.0)];
+    let (high, low) = (falling(18.0, 0.0), falling(14.0, 0.0));
+    let (over, under) = (upright(&[[-30.0, 18.0], [60.0, 18.0]]), upright(&[[-30.0, 14.0], [60.0, 14.0]]));
+    let face = |body| SplitTool::Face { body, face: 0 };
+    for limit in [ExtendLimit::UpTo(&high), ExtendLimit::UpTo(&face(&over)), ExtendLimit::UpToBody(&over)] {
+        assert_refused(extended(&s, &at, limit));
+    }
+    for limit in [ExtendLimit::UpTo(&low), ExtendLimit::UpTo(&face(&under))] {
+        assert_flat_area(&extended(&s, &at, limit).unwrap(), 616.0);
+    }
+    let x = 20.0 - 96.0 / 7.0;
+    let bent = upright(&[[x - 28.8, 22.4], [x, 14.0], [60.0, 14.0]]);
+    assert_area(&extended(&s, &at, ExtendLimit::UpToBody(&bent)).unwrap(), 616.0 + 108.0 / 7.0);
 }
 
 /// An L on an arc curving out below (the circle of radius 42.5 about (20, 37.5) through (0, 0),

@@ -1,1 +1,1 @@
-offset: Surface Extend builds a flat sheet's side whose neighbours miss the moved side itself (a side curving in, or at a rounded or an inside corner), refused before (#37026)
+offset: Surface Extend builds a flat sheet's side at a rounded or an inside corner, whose neighbour carried on misses the moved side, refused before (#37026)

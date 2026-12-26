@@ -71,8 +71,8 @@
 //!
 //! Refused rather than built: edges between two faces, edges of holes, and a trimmed edge whose
 //! trim cannot grow, with solidcore's reason (an edge next to it carried along its tangent never
-//! meets the moved edge, which on a plane also runs on past its ends, ends square to itself at a
-//! rounded corner or on a neighbour at an inside one; the moved edge folds over itself, the distance past its radius of
+//! meets the moved edge, which on a plane also ends square to itself at a rounded corner, or on a
+//! neighbour at an inside one; the moved edge folds over itself, the distance past its radius of
 //! curvature across the surface; the surface cannot be continued where the moved edge runs).
 //!
 //! A fourth mode, law, builds the extension from the picked edges themselves, not from the
@@ -727,7 +727,8 @@ fn edges_from(now: &Body, was: &BTreeSet<usize>) -> Result<BTreeSet<usize>> {
 
 /// The moved sides of `long` (`body` with its faces `grown` continued) with an end on `body`, the
 /// surface as it was: the edges grown past, moved out, told by where they come from and not by where
-/// they lie ([`continued`]). Such a side ends on the side beside it (at an inside corner). Neither a
+/// they lie ([`continued`]), each with the straight edges that carry it on past its ends. Such a side
+/// ends on the side beside it (at an inside corner). Neither a
 /// corner the extension added ([`added_corners`]) nor an edge apart from the surface
 /// ([`keeps_far_edge`]) tells whether a cut keeps part of it, so it is followed through the cut: it
 /// is cut off where no edge kept comes from it ([`edges_from`]). An end that stays where the side
@@ -743,12 +744,12 @@ fn sides_ending_on(body: &Body, long: &Body, grown: &GrownPast) -> Result<BTreeS
     let mut out = BTreeSet::new();
     for e in grown.values().flatten().copied().collect::<BTreeSet<_>>() {
         let old = record_edge(before, e)?.vertices.iter().map(|v| at(before, *v)).collect::<Result<Vec<_>>>()?;
-        for side in edges_from(long, &BTreeSet::from([e]))? {
-            for v in record_edge(r, side)?.vertices {
-                let p = at(r, v)?;
-                if old.iter().all(|o| p.dist(*o) > same) && !body.faces_within(p, on)?.is_empty() {
-                    out.insert(side);
-                }
+        // (the moved edge, and the straight ones that carry it on past its ends)
+        let side = edges_from(long, &BTreeSet::from([e]))?;
+        for v in side.iter().map(|s| Ok(record_edge(r, *s)?.vertices)).collect::<Result<Vec<_>>>()?.concat() {
+            let p = at(r, v)?;
+            if old.iter().all(|o| p.dist(*o) > same) && !body.faces_within(p, on)?.is_empty() {
+                out.extend(&side);
             }
         }
     }
@@ -1980,7 +1981,6 @@ fn reason(why: ExtendRefusal) -> &'static str {
         ExtendRefusal::LeavesSurface => "the moved edge's offset leaves the surface",
         ExtendRefusal::PastContinuation => "the grown trim runs past the surface's continuation",
         ExtendRefusal::CrossesOutline => "the grown trim crosses the face's own outline",
-        ExtendRefusal::NeverMeets => "a neighbouring side carried on along its tangent passes beside the moved edge",
         ExtendRefusal::PastPole => "it would run past a pole of its surface",
         ExtendRefusal::PastApex => "it would run past the apex of its cone",
         ExtendRefusal::OverATurn => "it would wrap round its surface past a full turn",
@@ -2505,7 +2505,7 @@ fn stops_off_the_body() -> KernelError {
 
 /// How near a point must be to an edge to lie on it: ten times the larger tolerance of `a` and
 /// `b`, and at least a ten-millionth of `a`'s size.
-fn on_tolerance(a: &Body, b: &Body) -> f64 {
+pub(crate) fn on_tolerance(a: &Body, b: &Body) -> f64 {
     (10.0 * a.tolerance().max(b.tolerance())).max(1e-7 * a.size())
 }
 

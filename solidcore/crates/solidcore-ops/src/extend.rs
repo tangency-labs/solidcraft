@@ -694,7 +694,9 @@ fn trim_grown(
     };
     let mut r = made.brep;
     copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(made.face))?;
-    for (from, to) in made.edges {
+    // (the straight edges that carry the moved edge on are the picked edge moved out, as it is)
+    let run_on = made.run_on.into_iter().map(|to| (picked, to));
+    for (from, to) in made.edges.into_iter().chain(run_on) {
         copy_attributes(b, EntityRef::Edge(from), &mut r, EntityRef::Edge(to))?;
     }
     finish(k, r, Expect::FACES)

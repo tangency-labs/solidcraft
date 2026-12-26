@@ -214,11 +214,6 @@ pub enum ExtendRefusal {
     /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
     /// distance.
     CrossesOutline,
-    /// A neighbour of a plane face's moved edge, carried on along its end tangent, passes beside
-    /// the edge's offset and its continuation (an arc that curves into the face shrinks as it
-    /// moves out: [`crate::topology::brep::trim_extend::extend_trim`]). A shorter distance may
-    /// meet it. Names no distance.
-    NeverMeets,
 }
 
 /// An extended surface and its certified bounds.
