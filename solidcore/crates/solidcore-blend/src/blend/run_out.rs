@@ -3303,9 +3303,6 @@ pub fn plan_chamfer_cut(
 pub struct SizedChamferCut {
     /// The cut.
     pub run: RunOut,
-    /// The chamfer's two ends at the edge's middle, and from the middle to the edge's end.
-    across: [Point3; 2],
-    half: Vec3,
     /// The surfaces of the edge's two faces.
     walls: [Implicit; 2],
     /// Whether the executives have offsets for this chamfer
@@ -3321,16 +3318,88 @@ const ALONG: [f64; 7] = [0.0, -0.5, 0.5, -0.875, 0.875, -0.97, 0.97];
 /// Where across it a chamfer's face is read, as parts of the way from one end to the other.
 const ACROSS: [f64; 5] = [0.5, 0.25, 0.75, 0.05, 0.95];
 
-impl SizedChamferCut {
+/// A chamfer asked of an edge beside a round face ([`plan_sized_chamfer_cut`]).
+pub struct SizedChamfer {
+    /// Its cut, where nothing else of the part is in the way of it.
+    pub cut: Option<SizedChamferCut>,
+    /// Where it lies; `None` where the faces' curves have no chamfer of that size.
+    pub across: Option<AcrossChamfer>,
+}
+
+/// Where a chamfer's face lies, at the middle of its edge.
+pub struct AcrossChamfer {
+    /// The middle of the edge, which the chamfer takes off.
+    pub edge: Point3,
+    /// Its ends, on the curves of the edge's faces, which can go on past the faces.
+    pub ends: [Point3; 2],
+    /// From the edge's middle to its end.
+    half: Vec3,
+    /// The face's unit normal.
+    normal: Vec3,
+    /// The distance within which a point is on the face.
+    near: f64,
+}
+
+impl AcrossChamfer {
     /// Points of the chamfer's face, across it at places all along the edge.
-    pub fn on_chamfer(&self) -> impl Iterator<Item = Point3> + '_ {
-        let [p, q] = self.across;
+    pub fn points(&self) -> impl Iterator<Item = Point3> + '_ {
+        let [p, q] = self.ends;
         ALONG.into_iter().flat_map(move |along| {
             ACROSS
                 .into_iter()
                 .map(move |part| p + (q - p) * part + self.half * along)
         })
     }
+
+    /// The faces of `b` on the plane of the chamfer's face: the flat ones, and those whose edges all
+    /// run in that plane.
+    ///
+    /// # Errors
+    /// The kernel's errors from the topology walk and the curves; a cancel.
+    pub fn faces_on_its_plane(&self, k: &Kernel, b: &Brep) -> Result<Vec<FaceId>> {
+        let mut faces = Vec::new();
+        let [p, _] = self.ends;
+        let on = |x: Point3| (x - p).dot(self.normal).abs() <= self.near;
+        'faces: for &f in b.face_list() {
+            k.check_cancelled("plan_sized_chamfer_cut")?;
+            match implicit_on(b, f)? {
+                Some(Implicit::Plane { origin, normal }) => {
+                    if normal.cross(self.normal).length() <= 1e-6
+                        && on(origin_beside(p, origin, normal))
+                    {
+                        faces.push(f);
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    let edges = crate::topology::face::edges(b, f, None, false, None)?;
+                    if edges.is_empty() {
+                        continue;
+                    }
+                    for e in edges {
+                        let Some(curve) = edge::curve(b, e)? else {
+                            continue 'faces;
+                        };
+                        let interval = edge::interval(b, e)?;
+                        for i in 0..=READ_ALONG {
+                            let t = interval.evaluate(f64::from(i) / f64::from(READ_ALONG));
+                            let read = curve.evaluate(k, t, 0, true, true)?;
+                            if !read.first().is_some_and(|x| on(*x)) {
+                                continue 'faces;
+                            }
+                        }
+                    }
+                    faces.push(f);
+                }
+            }
+        }
+        Ok(faces)
+    }
+}
+
+/// The point of the plane through `origin` square to the unit `normal` straight across from `p`.
+fn origin_beside(p: Point3, origin: Point3, normal: Vec3) -> Point3 {
+    p + normal * (origin - p).dot(normal)
 }
 
 /// The plane, cylinder or other analytic surface `f` is on, where its surface is of that kind.
@@ -3403,9 +3472,9 @@ pub fn beside_a_round_face(b: &Brep, edge: EdgeId) -> Result<bool> {
     Ok(round && faces.len() == 2)
 }
 
-/// The cut that makes a chamfer of `size`, the first size along `first`, on the convex straight
-/// `edge` with a round face beside it (solidcraft#40686). `None` where the size has no chamfer
-/// there, or where this is not such an edge.
+/// The chamfer of `size`, the first size along `first`, on the convex straight `edge` with a round
+/// face beside it: where it lies, and the cut that makes it (solidcraft#40686). `None` where this
+/// is not such an edge.
 ///
 /// The faces beside the edge are each a circle or a line in the section square to it, the same all
 /// along ([`edge_section`]), so the chamfer is one plane, through its two ends on those circles
@@ -3423,7 +3492,7 @@ pub fn plan_sized_chamfer_cut(
     edge: EdgeId,
     first: FaceId,
     size: ChamferSize,
-) -> Result<Option<SizedChamferCut>> {
+) -> Result<Option<SizedChamfer>> {
     let (Some(s), Some(t)) = (edge::start_vertex(b, edge)?, edge::end_vertex(b, edge)?) else {
         return Ok(None);
     };
@@ -3474,9 +3543,6 @@ pub fn plan_sized_chamfer_cut(
     {
         return Ok(None);
     }
-    let Some(cut) = chamfer_section::cut(section.wedge, section.bends, size)? else {
-        return Ok(None);
-    };
     let faces = edge::faces(b, edge, None)?;
     let &[f, g] = faces.as_slice() else {
         return Ok(None);
@@ -3499,9 +3565,26 @@ pub fn plan_sized_chamfer_cut(
     } else {
         end
     };
-    let [p, q] = cut.feet;
+    let Some([p, q]) = chamfer_section::ends(section.wedge, section.bends, size) else {
+        return Ok(Some(SizedChamfer {
+            cut: None,
+            across: None,
+        }));
+    };
     let line = [q[0] - p[0], q[1] - p[1]];
     let chord = det::hypot(line[0], line[1]);
+    let at = |v: [f64; 2]| section.at + x * v[0] + y * v[1];
+    let within = (chord * 1e-6).max(tolerance);
+    let across = Some(AcrossChamfer {
+        edge: section.at,
+        ends: [at(p), at(q)],
+        half: (end - start) * 0.5,
+        normal: (x * -line[1] + y * line[0]) * (1.0 / chord),
+        near: within,
+    });
+    let Some(cut) = chamfer_section::cut(section.wedge, section.bends, size)? else {
+        return Ok(Some(SizedChamfer { cut: None, across }));
+    };
     let reach = cut
         .feet
         .iter()
@@ -3518,7 +3601,6 @@ pub fn plan_sized_chamfer_cut(
         [far[0] + n[0], far[1] + n[1]],
         [near[0] + n[0], near[1] + n[1]],
     ];
-    let at = |v: [f64; 2]| section.at + x * v[0] + y * v[1];
     let on = |part: f64| at([p[0] + line[0] * part, p[1] + line[1] * part]);
     let run = RunOut {
         origin,
@@ -3548,12 +3630,9 @@ pub fn plan_sized_chamfer_cut(
     };
     let sized = SizedChamferCut {
         run,
-        across: [on(0.0), on(1.0)],
-        half: (end - start) * 0.5,
         walls,
         held: cut.held,
     };
-    let near = (chord * 1e-6).max(tolerance);
     let (axis, middle) = (x.cross(y), section.at);
     let place = AtEdge {
         ends: [
@@ -3563,12 +3642,16 @@ pub fn plan_sized_chamfer_cut(
         sides: [(sides[0], section.into[0]), (sides[1], section.into[1])],
         taken: |p: Point3| {
             let v = [(p - middle).dot(x), (p - middle).dot(y)];
-            cut.takes(section.wedge, section.bends, v, near)
+            cut.takes(section.wedge, section.bends, v, within)
                 .then(|| (p - origin).dot(axis))
         },
-        near,
+        near: within,
     };
-    Ok((!in_the_way(k, b, edge, &sized, &place)?).then_some(sized))
+    let clear = !in_the_way(k, b, edge, &sized, &place)?;
+    Ok(Some(SizedChamfer {
+        cut: clear.then_some(sized),
+        across,
+    }))
 }
 
 /// Where a chamfer takes material off an edge ([`in_the_way`]).
