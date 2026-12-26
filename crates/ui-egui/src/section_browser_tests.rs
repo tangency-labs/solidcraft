@@ -1792,8 +1792,9 @@ fn a_cut_face_shown_alone_is_picked_from_both_sides() {
             h.app.cam.yaw += std::f64::consts::PI;
         }
         h.app.session.selection.clear();
-        h.app.viewport.hover = None;
         h.frames(2);
+        // The pointer still rests on the face from the last click.
+        h.app.viewport.hover = None;
         let dark = crate::viewport::build_highlight(&h.app).merged().trans.len();
         h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
         let [point] = cut_faces(&h)[..] else { panic!("one cut face, behind {behind}: {:?}", h.app.session.selection) };
