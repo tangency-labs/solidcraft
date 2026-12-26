@@ -2281,6 +2281,16 @@ mod tests {
         let m = marks(&h);
         assert!(m.len() == 1 && near(m[0].0, -r, r), "the mark dragged along the rim: {m:?}, {:?}", h.app.status);
         assert_eq!(picked(&h), 1, "a drag picks nothing");
+        // The rim cleared takes its marks with it: picked again, it has none.
+        crate::dialogs::clear_input(h.app.dialog.as_mut().unwrap(), 0);
+        h.settle();
+        assert!(picked(&h) == 0 && marks(&h).is_empty(), "no rim, no marks: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+        h.settle();
+        assert!(picked(&h) == 1 && marks(&h).is_empty(), "the rim picked again starts unmarked: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [-r, r, 10]}})).unwrap();
+        h.settle();
+        assert_eq!(marks(&h).len(), 1, "and can be marked again");
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
         assert!(h.app.dialog.is_none(), "the fill is made: {:?}", h.app.status);
