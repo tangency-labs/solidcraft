@@ -3709,6 +3709,59 @@ fn check_rounded_thread_offset(distance: f64) {
 }
 
 #[cfg(feature = "solidcore")]
+/// The faces of a threaded hole with a rounded end and the sleeve's end face, 0.08 out: the thread's
+/// end passes the seam of its round on the way. The sleeve's own rim, away from the thread, has a
+/// round of 1. Made with Keep Edges it was taken for one of the thread's faces, and the move refused;
+/// the sleeve is the same either way, and its round stays as made (2π(7 · π/2 + 1) mm²).
+#[test]
+fn a_threads_rounded_end_moves_on_a_part_whose_other_round_keeps_edges() {
+    use solidcraft_kernel::api::record::brep::Surface;
+
+    let moved = |overflow: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 7.85, "body_name": "Rod"}));
+        run(&mut s, "solid.fillet", json!({"body": "Rod", "edges": [[5, 0, 7.85]], "radius": 2}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 2.925], "designation": "Custom 10x2.5x60", "modeled": true}));
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 7.85, "body_name": "Sleeve"}));
+        run(&mut s, "solid.fillet", json!({"body": "Sleeve", "edges": [[8, 0, 7.85]], "radius": 1, "overflow": overflow}));
+        run(&mut s, "solid.combine", json!({"target": "Sleeve", "tools": ["Rod"], "operation": "cut"}));
+        // all but the bottom, the sleeve's side and its rim's round
+        let (picks, rim): (Vec<_>, Vec<_>) = {
+            let state = s.model.state();
+            let sleeve = state.body("Sleeve").unwrap();
+            let faces = &sleeve.body.record().faces;
+            let names = solidcraft_doc::naming::face_names(sleeve);
+            let stays = |surface: &Surface, name: &str| match surface {
+                Surface::Plane { origin, .. } => origin[2] < 1.0,
+                Surface::Cylinder { radius, .. } => *radius > 6.0,
+                _ => name.starts_with("F5:"),
+            };
+            let (stay, go): (Vec<_>, Vec<_>) = faces.iter().zip(names.iter()).partition(|(face, name)| stays(&face.surface, name));
+            (
+                go.into_iter().map(|(_, name)| name.clone()).collect(),
+                stay.into_iter().map(|(_, name)| name.clone()).filter(|n| n.starts_with("F5:")).collect(),
+            )
+        };
+        assert_eq!((picks.len(), rim.len()), (17, 1), "{picks:?}, {rim:?}");
+        let before = exact_volume(&s, "Sleeve");
+        run(&mut s, "solid.offset_face", json!({"body": "Sleeve", "faces": picks, "distance": "0.08"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{overflow}: {:?}", s.model.results);
+        let state = s.model.state();
+        let sleeve = state.body("Sleeve").unwrap();
+        assert!(sleeve.body.validity().is_empty(), "{overflow}");
+        let round = solidcraft_doc::naming::face_names(sleeve).iter().position(|n| *n == rim[0]).unwrap();
+        let area = sleeve.body.face_area(round).unwrap().unwrap();
+        let made = 2.0 * std::f64::consts::PI * (7.0 * std::f64::consts::FRAC_PI_2 + 1.0);
+        assert!((area - made).abs() < 1e-6 * made, "{overflow}: a round of {area}, not {made}");
+        [before, exact_volume(&s, "Sleeve")]
+    };
+    let (kept, past) = (moved("keep_edges"), moved("roll_past"));
+    assert!((kept[0] - past[0]).abs() < 1e-9 * past[0] && (kept[1] - past[1]).abs() < 1e-9 * past[1], "{kept:?}, {past:?}");
+    // the end face's ring of radius 7, 0.08 thick, and what the thread's own faces give
+    assert!((past[1] - 1159.6025).abs() < 1e-3, "{past:?}");
+}
+
+#[cfg(feature = "solidcore")]
 /// A rounded, threaded tool cuts through a sleeve flush with its top. The R2 tool
 /// round meets that plane on a circle of radius 5 - 2, also after both move.
 #[test]
