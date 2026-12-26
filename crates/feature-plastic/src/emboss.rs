@@ -640,7 +640,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
     }
     guard("cylinder emboss", || {
         let faces = brep_face_count(body)?;
-        if faces > 50_000 || body.edge_count() > 200_000 {
+        if faces > 50_000 || body.edge_count() > MAX_TARGET_EDGES {
             return Err(fail("target exceeds face work limit"));
         }
         let tol = (body.size() * 1e-8).max(1e-8);
@@ -2829,6 +2829,8 @@ impl Wrap {
 /// them a profile is refused as too detailed rather than built slowly.
 const MAX_SPANS: usize = 512;
 const MAX_TOTAL_SPANS: usize = 50_000;
+/// The most edges a target may have, and so the most one face's span reads.
+const MAX_TARGET_EDGES: usize = 200_000;
 
 /// Bounds on the size of a segment's derivatives 1 to 4 in its own parameter over [0, 1]: a
 /// line's and an arc's exactly, a polynomial Bézier's from its derivatives' control points (a
@@ -3027,15 +3029,25 @@ fn newell(ring: &[Vec3]) -> Option<Vec3> {
     s.normalized()
 }
 
+/// Face `face`'s distinct edges, each past the `max_edges`th an error when it is reached.
+fn face_edges(body: &Body, face: usize, max_edges: usize) -> impl Iterator<Item = Result<u32>> {
+    let mut edges: Vec<u32> = body.topology().face_edge_loops(face).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+        .into_iter()
+        .enumerate()
+        .map(move |(read, e)| if read < max_edges { Ok(e) } else { Err(fail("target boundary work limit or nonfinite geometry")) })
+}
+
 /// The span along `axis` from `o` of face `face`'s edges, from their exact bounds (a line's
 /// ends, a circle's extreme heights, a spline's control points); `None` for any other curve.
+/// A face with more edges than a target may have is refused.
 fn face_axial_bounds(body: &Body, face: usize, o: Vec3, axis: Vec3) -> Result<Option<(f64, f64)>> {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    let mut count = 0usize;
     let mut add = |z0: f64, z1: f64| -> Result<()> {
-        count = count.saturating_add(1);
-        if count > 100_000 || !z0.is_finite() || !z1.is_finite() {
+        if !z0.is_finite() || !z1.is_finite() {
             return Err(fail("target boundary work limit or nonfinite geometry"));
         }
         lo = lo.min(z0);
@@ -3043,10 +3055,8 @@ fn face_axial_bounds(body: &Body, face: usize, o: Vec3, axis: Vec3) -> Result<Op
         Ok(())
     };
     let height = |p: Vec3| (p - o).dot(axis);
-    let mut edges: Vec<u32> = body.topology().face_edge_loops(face).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect();
-    edges.sort_unstable();
-    edges.dedup();
-    for e in edges {
+    for e in face_edges(body, face, MAX_TARGET_EDGES) {
+        let e = e?;
         let edge = body.edge_exact(e as usize).ok_or_else(|| fail("edge"))?;
         match &edge.curve {
             Curve::Line { .. } => {
@@ -4872,5 +4882,55 @@ mod tests {
         let err = emboss_cylinder(&cyl, &pl, &[too_wide], 1.0).unwrap_err().to_string();
         assert!(err.contains("full turn"), "{err}");
         assert!(!err.contains("closed manifold"), "{err}");
+    }
+
+    /// A box `[0, 10] x [0, 10] x [0, 5]`.
+    fn square_block() -> Body {
+        let p = [Vec2::new(0., 0.), Vec2::new(10., 0.), Vec2::new(10., 10.), Vec2::new(0., 10.)];
+        let segs = (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect();
+        solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0., 5.).unwrap().remove(0)
+    }
+
+    /// One straight edge held as a spline of very many points: each is one comparison, so the
+    /// span of the faces on it is read however many there are.
+    #[test]
+    fn a_span_is_read_from_an_edge_of_very_many_points() {
+        use solidcraft_kernel::api::record::brep::Curve as Record;
+        let block = square_block();
+        let mut record = block.record().clone();
+        let ends: Vec<_> = record.vertices.iter().map(|v| v.point).collect();
+        let edge = record.edges.iter_mut().find(|e| matches!(e.curve, Record::Line { .. })).unwrap();
+        let ([t0, t1], [a, b]) = (edge.interval, edge.vertices.map(|v| Vec3::from(ends[v as usize])));
+        let last: u32 = 100_000;
+        let along = |k: u32| f64::from(k) / f64::from(last);
+        let mut knots = vec![t0];
+        knots.extend((0..=last).map(|k| t0 + (t1 - t0) * along(k)));
+        knots.push(t1);
+        edge.curve = Record::Spline {
+            knots,
+            points: (0..=last)
+                .map(|k| {
+                    let p = a + (b - a) * along(k);
+                    [p.x, p.y, p.z]
+                })
+                .collect(),
+        };
+        let dense = Body::from_record(record).unwrap();
+        assert_eq!(dense.face_count(), 6);
+        for face in 0..6 {
+            let span = |body: &Body| face_axial_bounds(body, face, Vec3::ZERO, Vec3::Z).unwrap().unwrap();
+            let (got, want) = (span(&dense), span(&block));
+            assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9, "{got:?} {want:?}");
+        }
+    }
+
+    #[test]
+    fn a_face_with_more_edges_than_the_limit_is_refused() {
+        let block = square_block();
+        let four = |f: &usize| block.topology().face_edge_loops(*f).is_some_and(|l| l.iter().map(Vec::len).sum::<usize>() == 4);
+        let face = (0..block.face_count()).find(four).unwrap();
+        let at = |limit| face_edges(&block, face, limit).collect::<Result<Vec<_>>>();
+        assert_eq!(at(4).unwrap().len(), 4);
+        assert!(at(3).unwrap_err().to_string().contains("work limit"));
     }
 }
