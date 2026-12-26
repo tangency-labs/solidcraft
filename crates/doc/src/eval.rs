@@ -14429,6 +14429,7 @@ impl Model {
         }
         self.poses = poses;
         self.component_keys = component_keys;
+        note_loose_letters(doc, &mut out);
         self.results = out;
         if self.stamped_records.as_ref() != Some(&doc.body_components) {
             self.stamped_records = Some(doc.body_components.clone());
@@ -15161,6 +15162,7 @@ impl Model {
                 r.warning = with_retained_notes(doc, r.warning.take(), f, &r.state);
             }
         }
+        note_loose_letters(doc, &mut self.results);
         self.refingerprint(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
@@ -38831,13 +38833,146 @@ fn retained_outline_notes(doc: &Document, f: &Feature, st: &ModelState) -> Vec<S
         .collect()
 }
 
-/// `warning` without the retained-outline notes it holds. They are never kept in a cached result,
-/// since they follow the sketches' names and links as they are now.
+/// The start and end of the note a Combine carries when a text has letters no feature uses.
+const LOOSE_LETTERS_START: &str = "letters left as separate bodies: ";
+const LOOSE_LETTERS_OF: &str = " of the text ";
+const LOOSE_LETTERS_END: &str = " (extrude the text with the operation Join, and new letters join too)";
+/// The most bodies [`loose_letters_note`] names; it counts the rest.
+const MAX_LOOSE_LETTERS_NAMED: usize = 8;
+
+/// A note for a Combine that joins the letter bodies of an extruded text when the text has more
+/// letters than were picked (#33885). An Extrude with New Body makes a body of each letter and the
+/// Combine holds the names of those there were, so the letters of a longer text stay loose bodies
+/// that no feature uses, and nothing failed.
+///
+/// Only bodies made after every picked one count, when two or more are picked and no feature of
+/// the timeline names or changed them: letters left apart in the middle of a word, or used
+/// elsewhere, are meant. One Combine says it, the last of those that pick the most letters. `st`
+/// is the state after the whole timeline: a later Join of all bodies takes letters it never names.
+/// `active` is the timeline's features that take part: a suppressed or rolled back one uses nothing.
+fn loose_letters_note(active: &[&Feature], f: &Feature, st: &ModelState) -> Option<String> {
+    use solidcraft_sketch::LinkSource;
+    use std::collections::HashSet;
+    fn joined(g: &Feature) -> Option<impl Iterator<Item = &str>> {
+        match &g.kind {
+            FeatureKind::Combine { target, tools, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } => {
+                Some(std::iter::once(target).chain(tools).map(|b| b.0.as_str()))
+            }
+            _ => None,
+        }
+    }
+    let mine: HashSet<&str> = joined(f)?.collect();
+    for g in active.iter().take_while(|g| g.id != f.id) {
+        let FeatureKind::Extrude { sketch, operation: Operation::NewBody, .. } = &g.kind else { continue };
+        let Some(made) = st.feature_bodies.get(&g.id).filter(|made| made.iter().any(|b| mine.contains(b.as_str()))) else { continue };
+        // Every outline of the sketch is a text's: a body made of anything else is no letter.
+        let Some(ss) = st.sketch(sketch.0) else { continue };
+        let texts: Vec<&str> = ss
+            .sketch
+            .links
+            .iter()
+            .filter_map(|l| match &l.source {
+                LinkSource::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let lettered = |c: &solidcraft_sketch::Curve| {
+            c.link.as_deref().and_then(|id| ss.sketch.link(id)).is_some_and(|l| matches!(l.source, LinkSource::Text { .. }))
+        };
+        if texts.is_empty() || !ss.sketch.curves.iter().filter(|c| !c.construction && !c.centerline).all(lettered) {
+            continue;
+        }
+        let picks = |h: &Feature| joined(h).map_or(0, |names| names.collect::<HashSet<_>>().iter().filter(|n| made.iter().any(|b| b == *n)).count());
+        if active.iter().max_by_key(|h| picks(h)).is_none_or(|h| h.id != f.id) {
+            continue;
+        }
+        // A feature that takes the extrude itself (a Combine whose tools are the feature's bodies,
+        // a Pattern of it) follows its letters.
+        if active.iter().any(|h| h.id != g.id && h.kind.referenced_features().contains(&g.id)) {
+            continue;
+        }
+        let used: HashSet<String> = active.iter().filter(|h| h.id != g.id).flat_map(|h| h.kind.input_bodies()).collect();
+        let Some(last) = made.iter().rposition(|b| used.contains(b)) else { continue };
+        if made.iter().filter(|b| used.contains(*b)).count() < 2 {
+            continue;
+        }
+        let loose: Vec<&str> = made
+            .iter()
+            .skip(last + 1)
+            .filter(|b| st.body(b).is_some_and(|body| body.feature == g.id && !body.envelope))
+            .filter(|b| !st.feature_bodies.iter().any(|(id, changed)| *id != g.id && changed.contains(b)))
+            .map(String::as_str)
+            .collect();
+        if loose.is_empty() {
+            continue;
+        }
+        let mut names = loose.iter().take(MAX_LOOSE_LETTERS_NAMED).map(|b| format!("`{b}`")).collect::<Vec<_>>().join(", ");
+        if let Some(more) = loose.len().checked_sub(MAX_LOOSE_LETTERS_NAMED).filter(|n| *n > 0) {
+            names.push_str(&format!(", \u{2026} (+{more})"));
+        }
+        let mut of = format!("\"{}\"", texts.first()?.chars().take(20).collect::<String>().replace(['\n', '\r'], " "));
+        if texts.len() > 1 {
+            of.push_str(", \u{2026}");
+        }
+        return Some(format!("{LOOSE_LETTERS_START}{names}{LOOSE_LETTERS_OF}{of}{LOOSE_LETTERS_END}"));
+    }
+    None
+}
+
+/// The loose-letter note of a Combine's warning, read back from its English wording so the
+/// interface can say it in its own language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LooseLettersText<'a> {
+    pub before: &'a str,
+    /// The bodies, backtick-quoted, and how many more there are.
+    pub bodies: &'a str,
+    /// The text they are letters of, in quotes.
+    pub text: &'a str,
+    pub after: &'a str,
+}
+
+/// The [`LooseLettersText`] in `warning`, when it holds the note.
+pub fn loose_letters_parts(warning: &str) -> Option<LooseLettersText<'_>> {
+    let start = warning.match_indices(LOOSE_LETTERS_START).map(|(i, _)| i).find(|&i| i == 0 || warning[..i].ends_with("; "))?;
+    let (bodies, rest) = warning[start + LOOSE_LETTERS_START.len()..].split_once(LOOSE_LETTERS_OF)?;
+    let (text, after) = rest.split_once(LOOSE_LETTERS_END)?;
+    Some(LooseLettersText { before: &warning[..start], bodies, text, after })
+}
+
+/// Give each Combine the loose-letter note it has now, in place of any it held. It depends on the
+/// features after the Combine too, so it is worked out over all `results` once they are complete:
+/// a Combine taken over as it was gains or loses its note with a change further on.
+pub(crate) fn note_loose_letters(doc: &Document, results: &mut [FeatureResult]) {
+    let Some(last) = results.iter().rev().find(|r| !r.skipped).map(|r| r.state.clone()) else { return };
+    let active: Vec<&Feature> = doc.features.iter().zip(results.iter()).filter(|(_, r)| !r.skipped).map(|(f, _)| f).collect();
+    for (f, r) in doc.features.iter().zip(results.iter_mut()) {
+        if !matches!(f.kind, FeatureKind::Combine { .. }) || r.skipped || r.error.is_some() {
+            continue;
+        }
+        r.warning = without_loose_letters(r.warning.take());
+        if let Some(note) = loose_letters_note(&active, f, &last) {
+            append_warning(&mut r.warning, note);
+        }
+    }
+}
+
+fn without_loose_letters(warning: Option<String>) -> Option<String> {
+    Some(without_notes(warning?, LOOSE_LETTERS_START, LOOSE_LETTERS_END)).filter(|kept| !kept.is_empty())
+}
+
+/// `warning` without the notes worked out again for every result: the retained-outline notes and
+/// the loose letters of a text. They are never kept in a cached result, since they follow the
+/// sketches' names and links, and the timeline, as they are now.
 pub(crate) fn without_retained_notes(warning: Option<String>) -> Option<String> {
-    let mut s = warning?;
-    while let Some(a) = s.match_indices(RETAINED_NOTE_START).map(|(i, _)| i).find(|&i| i == 0 || s[..i].ends_with("; ")) {
-        let Some(rel) = s[a..].find(RETAINED_NOTE_END) else { break };
-        let b = a + rel + RETAINED_NOTE_END.len();
+    let kept = without_notes(without_loose_letters(warning)?, RETAINED_NOTE_START, RETAINED_NOTE_END);
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// `s` without its notes that begin with `start` and end with `end`.
+fn without_notes(mut s: String, start: &str, end: &str) -> String {
+    while let Some(a) = s.match_indices(start).map(|(i, _)| i).find(|&i| i == 0 || s[..i].ends_with("; ")) {
+        let Some(rel) = s[a..].find(end) else { break };
+        let b = a + rel + end.len();
         let (from, to) = if a >= 2 {
             (a - 2, b)
         } else if s[b..].starts_with("; ") {
@@ -38847,7 +38982,7 @@ pub(crate) fn without_retained_notes(warning: Option<String>) -> Option<String> 
         };
         s.replace_range(from..to, "");
     }
-    (!s.is_empty()).then_some(s)
+    s
 }
 
 /// `warning` without the size note a Cell Grid's result carried up to 0.64.0 ("120 cells: cutting
@@ -38865,7 +39000,8 @@ pub(crate) fn without_slow_cut_note(warning: Option<String>) -> Option<String> {
 }
 
 /// `warning` with the retained-outline notes the feature has now (replacing any it held), read
-/// from `st`, the state after it: a saved model or a rename cannot leave an old one.
+/// from `st`, the state after it: a saved model or a rename cannot leave an old one. The loose
+/// letters follow once every result is there ([`note_loose_letters`]).
 pub(crate) fn with_retained_notes(doc: &Document, warning: Option<String>, f: &Feature, st: &ModelState) -> Option<String> {
     let mut warning = without_retained_notes(warning);
     for note in retained_outline_notes(doc, f, st) {

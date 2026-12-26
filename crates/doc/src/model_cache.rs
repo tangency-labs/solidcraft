@@ -2644,6 +2644,8 @@ impl Model {
             model.component_keys = pass1_component_keys;
         }
         model.leave_out_repaired_imports(doc);
+        // Last, with the bodies each feature made filled in above.
+        crate::eval::note_loose_letters(doc, &mut model.results);
         Ok(model)
     }
 }

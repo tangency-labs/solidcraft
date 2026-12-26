@@ -668,6 +668,10 @@ impl LocaleNames for Locale {
             return format!("{out}{rest}");
         }
 
+        if let Some(note) = solidcraft_engine::doc::loose_letters_parts(text) {
+            let message = tr!(self, "diagnostic.loose_letters", bodies = note.bodies, text = note.text);
+            return format!("{}{message}{}", note.before, note.after);
+        }
         if let Some(before) = text.strip_suffix(solidcraft_engine::doc::WHOLE_PROFILE_TOO_MANY_CURVES) {
             return format!("{before}{}", tr!(self, "diagnostic.whole_profile_too_many_curves"));
         }
@@ -1105,6 +1109,23 @@ mod tests {
         assert_eq!(Locale::for_language("de").diagnostic(english), german);
         let prefix = "Turn: ";
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
+    }
+
+    #[test]
+    fn the_loose_letters_of_a_text_are_named_in_the_interface_language() {
+        install();
+        let before = "Combine Join keeps the 3 separate pieces of `Body1` in one body; ";
+        for (bodies, text) in [("`Body1 (4)`, `Body1 (5)`", "\"KLMNO\""), ("`Body1 (4)`, \u{2026} (+3)", "\"A of the text B\", \u{2026}")] {
+            let english = format!(
+                "letters left as separate bodies: {bodies} of the text {text} (extrude the text with the operation Join, and new letters join too)"
+            );
+            assert_eq!(Locale::for_language("en").diagnostic(&english), english);
+            for language in ["ar", "de", "es", "fr", "he", "ja", "vi", "zh"] {
+                let said = Locale::for_language(language).diagnostic(&format!("{before}{english}"));
+                assert!(said.starts_with(before) && !said.contains("letters left"), "{language}: {said}");
+                assert!(said.contains(bodies) && said.contains(text), "{language}: {said}");
+            }
+        }
     }
 
     #[test]
