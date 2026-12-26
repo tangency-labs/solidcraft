@@ -154,6 +154,8 @@ impl std::io::Write for ByteCount {
 /// Exact Deflate-compressed byte length of `bytes` as [`PackageWriter`] stores `entry`.
 /// Checks cancellation in 1 MiB chunks so a cancelled save does not stall here.
 pub(super) fn deflated_len(bytes: &[u8], entry: &str) -> Result<usize> {
+    #[cfg(test)]
+    tries::PACKED.with(|n| n.set(n.get() + 1));
     use std::io::Write as _;
     let level = deflate_level(entry, bytes.len());
     if deflate::in_pieces(bytes.len()) {
@@ -168,6 +170,21 @@ pub(super) fn deflated_len(bytes: &[u8], entry: &str) -> Result<usize> {
     }
     let counter = encoder.finish().map_err(invalid)?;
     Ok(counter.0)
+}
+
+/// How many caches a save made up to find one that fits, and how many parts it packed only to know
+/// their size, on this test's thread.
+#[cfg(test)]
+pub(super) mod tries {
+    use std::cell::Cell;
+    thread_local! {
+        pub static MADE: Cell<usize> = const { Cell::new(0) };
+        pub static PACKED: Cell<usize> = const { Cell::new(0) };
+    }
+    /// The counts since the last call.
+    pub fn take() -> (usize, usize) {
+        (MADE.take(), PACKED.take())
+    }
 }
 
 /// Which size limit prevented keeping a model cache candidate.
@@ -748,6 +765,8 @@ impl Encoded {
     /// here): its manifest and payload. Refused when it holds too many bodies or its payload is
     /// too large.
     fn cache(&self, records: &Value, bodies: &[usize], document: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        #[cfg(test)]
+        tries::MADE.with(|n| n.set(n.get() + 1));
         if bodies.is_empty() || bodies.len() > MAX_RECORDS {
             return Err(invalid("cached body count"));
         }
