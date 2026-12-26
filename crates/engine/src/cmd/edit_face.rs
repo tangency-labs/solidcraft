@@ -464,8 +464,7 @@ pub(super) fn picked_face(
     // names, an occurrence included) is already on that body: it is never looked for again among
     // the placed bodies, where another occurrence can have a face at the same point.
     let under = match face {
-        RebuildFace::Point(at) => crate::frames::picked_nth(*at, 0)
-            .and_then(|bodies| bodies.into_iter().next())
+        RebuildFace::Point(at) => super::net_edits::taken_to(body, *at, 0)
             .and_then(|under| world.bodies.iter().find(|b| b.name == under))
             .map(|b| (b.definition_name().to_owned(), *at, b.name.clone())),
         RebuildFace::Name(_) => None,
@@ -475,14 +474,8 @@ pub(super) fn picked_face(
     } else {
         match face {
             RebuildFace::Point(at) => {
-                let picked = crate::frames::picked_world(*at, 0);
-                let seen = picked.unwrap_or(*at);
-                let b = super::net_edits::picked_body(s, cmd, &world.bodies, body, seen)?;
-                let own = match picked {
-                    Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
-                    None => *at,
-                };
-                (b.definition_name().to_owned(), own, b.name.clone())
+                let (shown, model_name, at) = super::net_edits::picked_body(s, cmd, &world, &model, body, *at, 0)?;
+                (model_name, at, shown)
             }
             RebuildFace::Name(name) => {
                 let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;

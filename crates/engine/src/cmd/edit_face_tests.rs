@@ -294,6 +294,74 @@ fn a_named_occurrence_keeps_the_pick_where_another_occurrence_coincides() {
     assert!(pick.x.abs() < 1e-9 && pick.y.abs() < 1e-9 && (pick.z - 15.0).abs() < 1e-9, "picked on the copy: {pick:?}");
 }
 
+/// As above whichever placement is hidden, and in Form mode: at (0, 0, 5) `Panel` is picked at
+/// (0, 0, 5) of its own frame and the copy, 10 lower, at (0, 0, 15). The Form's cage lies on the
+/// placement named, which starts at z = 0 or at z = -10.
+#[test]
+fn a_named_occurrence_keeps_the_pick_whichever_is_hidden() {
+    let (first, copy) = ("Panel", "Panel (Part:2)");
+    let cases: [&[&str]; 3] = [&[first], &[copy], &[first, copy]];
+    for hidden in cases {
+        for (name, own, lowest) in [(first, 5.0, 0.0), (copy, 15.0, -10.0)] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part"}));
+            panel(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, 0, -10]}));
+            run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+            let opened = run(&mut s, "form.edit_face", json!({"face": [0, 0, 5], "body": name}));
+            let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+            let low = points.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+            assert!((low - lowest).abs() < 1e-9, "{name} named, {hidden:?} hidden: the cage starts at {low}");
+            let face = s.forms_prototype.as_ref().and_then(|f| f.edit_face.as_ref()).unwrap().face;
+            assert!(near(face, [0.0, 0.0, own]), "{name} named, {hidden:?} hidden: {face:?}");
+            run(&mut s, "form.prototype.close", json!({}));
+
+            run(&mut s, "surface.edit_face", json!({"face": [0, 0, 5], "body": name, "moves": [{"at": [1, 1], "by": [0.0, 4.0, 3.0]}]}));
+            let pick = s.doc.features.iter().find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::EditFace { face, .. } => Some([face.0.x, face.0.y, face.0.z]),
+                _ => None,
+            });
+            let pick = pick.expect("the Edit Face");
+            assert!(near(pick, [0.0, 0.0, own]), "{name} named, {hidden:?} hidden: {pick:?}");
+        }
+    }
+}
+
+/// A hidden body given by name has its face edited, on the model and in Form mode, as one on a
+/// moved part already did: a 10 cube's top raised by 2 makes 10 x 10 x 12 = 1200 mm^3. Without the
+/// name the pick is one on screen, and is refused.
+#[test]
+fn a_face_of_a_hidden_body_given_by_name_is_edited() {
+    for in_form in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        run(&mut s, "browser.visibility", json!({"items": ["Box"], "visible": false}));
+        let top = [5, 5, 10];
+        if in_form {
+            let e = s.execute("form.edit_face", &json!({"face": top, "freeform": true})).unwrap_err().to_string();
+            assert!(e.contains("no face of a shown body"), "{e}");
+            let opened = run(&mut s, "form.edit_face", json!({"face": top, "body": "Box", "freeform": true}));
+            let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+            let ids: Vec<usize> = (0..points.len()).collect();
+            let raised: Vec<[f64; 3]> = points.iter().map(|&p| moved([0.0, 0.0, 2.0], p)).collect();
+            run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
+            run(&mut s, "form.prototype.commit", json!({}));
+        } else {
+            let points = edit_points(&mut s, "Box", [5.0, 5.0, 10.0]);
+            let moves: Vec<Value> = points.into_iter().map(|(at, _)| json!({"at": at, "by": [0, 0, 2]})).collect();
+            let mut asked = json!({"face": top, "freeform": true, "moves": moves});
+            let e = refused(&mut s, asked.clone());
+            assert!(e.contains("no face of a shown body"), "{e}");
+            asked["body"] = json!("Box");
+            run(&mut s, "surface.edit_face", asked);
+        }
+        let v = volume(&s, "Box");
+        assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "in Form mode {in_form}: {v}");
+        assert!(!s.body_visible("Box"), "in Form mode {in_form}: still hidden");
+    }
+}
+
 fn volume(s: &Session, name: &str) -> f64 {
     solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume
 }
@@ -1204,40 +1272,6 @@ fn a_move_by_an_expression_is_limited_only_where_it_goes() {
         let x = s.forms_prototype.as_ref().unwrap().control_positions()[0].x;
         assert!(x < 99_999.5, "{points}: {x}");
         assert!(s.execute("form.edit_face.move", &json!({"vertices": [0], "by": ["9 mm", 0, 0], "points": points})).is_err());
-    }
-}
-
-/// A hidden body given by name has its face edited, on the model and in Form mode, as one on a
-/// moved part already did: a 10 cube's top raised by 2 makes 10 x 10 x 12 = 1200 mm^3. Without the
-/// name the pick is one on screen, and is refused.
-#[test]
-fn a_face_of_a_hidden_body_given_by_name_is_edited() {
-    for in_form in [false, true] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Box"}));
-        run(&mut s, "browser.visibility", json!({"items": ["Box"], "visible": false}));
-        let top = [5, 5, 10];
-        if in_form {
-            let e = s.execute("form.edit_face", &json!({"face": top, "freeform": true})).unwrap_err().to_string();
-            assert!(e.contains("no face of a shown body"), "{e}");
-            let opened = run(&mut s, "form.edit_face", json!({"face": top, "body": "Box", "freeform": true}));
-            let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
-            let ids: Vec<usize> = (0..points.len()).collect();
-            let raised: Vec<[f64; 3]> = points.iter().map(|&p| moved([0.0, 0.0, 2.0], p)).collect();
-            run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
-            run(&mut s, "form.prototype.commit", json!({}));
-        } else {
-            let points = edit_points(&mut s, "Box", [5.0, 5.0, 10.0]);
-            let moves: Vec<Value> = points.into_iter().map(|(at, _)| json!({"at": at, "by": [0, 0, 2]})).collect();
-            let mut asked = json!({"face": top, "freeform": true, "moves": moves});
-            let e = refused(&mut s, asked.clone());
-            assert!(e.contains("no face of a shown body"), "{e}");
-            asked["body"] = json!("Box");
-            run(&mut s, "surface.edit_face", asked);
-        }
-        let v = volume(&s, "Box");
-        assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "in Form mode {in_form}: {v}");
-        assert!(!s.body_visible("Box"), "in Form mode {in_form}: still hidden");
     }
 }
 

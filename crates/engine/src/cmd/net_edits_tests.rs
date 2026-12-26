@@ -597,6 +597,94 @@ fn a_hidden_body_given_by_name_takes_its_pick() {
     assert_eq!(count(&mut s, "Shadow", LENS_WALL), shadow, "the shown one is left alone");
 }
 
+/// A bar 10 high between two walls 10 apart, its part placed again `dy` along Y: the bodies `Bar`
+/// and `Bar (Part:2)`. The wall of curve `s1` goes through (20, 0) and that of `s2`, the same curve
+/// 10 further along Y, through (20, 10).
+fn two_bars(s: &mut Session, dy: f64) {
+    run(s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Section"}));
+    run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0], [30, 5]]}));
+    run(s, "sketch.spline.fit_point", json!({"points": [[0, 10], [10, 15], [20, 10], [30, 15]]}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [0, 10]]}));
+    run(s, "sketch.line", json!({"points": [[30, 5], [30, 15]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Section", "distance": 10, "body_name": "Bar"}));
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, dy, 0]}));
+}
+
+/// The rebuild of the bar's walls at `faces`, picked on `body`.
+fn bar_walls(faces: &[[f64; 3]], body: &str) -> Value {
+    json!({"faces": faces, "body": body, "degree": {"u": 3, "v": 1}, "spans": {"u": 3, "v": 1}, "tolerance": 1e-6})
+}
+
+/// The picks a rebuild keeps, in its body's own frame.
+fn kept_picks(s: &Session, id: u64) -> Vec<[f64; 3]> {
+    match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::SurfaceRebuild { faces, .. } => faces.iter().map(|f| [f.0.x, f.0.y, f.0.z]).collect(),
+        other => panic!("not a rebuild: {other:?}"),
+    }
+}
+
+fn same_points(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
+    a.len() == b.len() && a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9)
+}
+
+/// T15e: where two placements of a part meet, a name picks the wall of the placement it names,
+/// whichever of them is hidden. The second bar stands 10 further along Y, so at (20, 10, 5) the
+/// first one's `s2` meets the second one's `s1`: (20, 10, 5) and (20, 0, 5) in the bar's own frame.
+/// The rebuild edited with nothing changed, both placements hidden by then, stays as it was.
+#[test]
+fn a_named_placement_keeps_its_pick_where_another_one_meets_it() {
+    let (first, second) = ("Bar", "Bar (Part:2)");
+    let at = [20.0, 10.0, 5.0];
+    let cases: [&[&str]; 4] = [&[], &[first], &[second], &[first, second]];
+    for hidden in cases {
+        for (name, wall, own) in [(first, ":s2", [20.0, 10.0, 5.0]), (second, ":s1", [20.0, 0.0, 5.0])] {
+            let mut s = Session::default();
+            two_bars(&mut s, 10.0);
+            if !hidden.is_empty() {
+                run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+            }
+            let r = run(&mut s, "surface.rebuild", bar_walls(&[at], name));
+            let face = r["faces"][0]["face_name"].as_str().unwrap_or_default();
+            assert!(face.ends_with(wall), "{name} named, {hidden:?} hidden: {r}");
+            let id = r["feature"].as_u64().unwrap();
+            assert!(same_points(&kept_picks(&s, id), &[own]), "{name} named, {hidden:?} hidden: {:?}", kept_picks(&s, id));
+
+            let kept = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap();
+            run(&mut s, "browser.visibility", json!({"items": [first, second], "visible": false}));
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.rebuild", "params": bar_walls(&[at], name)}));
+            let edited = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap();
+            assert_eq!(edited, kept, "{name} named, {hidden:?} hidden: nothing was changed");
+        }
+    }
+}
+
+/// T15f: where the placement named has no face at a pick, another placement of the part that has
+/// one there takes it, as before. The second bar stands 100 along Y: its `s2` at (20, 110, 5) is
+/// (20, 10, 5) in the bar's own frame. A point on neither is refused by the bar's name.
+#[test]
+fn a_pick_off_the_named_placement_is_another_placement_s() {
+    let cases: [&[&str]; 3] = [&[], &["Bar"], &["Bar", "Bar (Part:2)"]];
+    for hidden in cases {
+        let mut s = Session::default();
+        two_bars(&mut s, 100.0);
+        if !hidden.is_empty() {
+            run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        }
+        let off = refused(&mut s, bar_walls(&[[20.0, 50.0, 5.0]], "Bar"));
+        assert!(off.contains("no face of `Bar` at [20, 50, 5]"), "{hidden:?} hidden: {off}");
+        let r = run(&mut s, "surface.rebuild", bar_walls(&[[20.0, 0.0, 5.0], [20.0, 110.0, 5.0]], "Bar"));
+        let picks = kept_picks(&s, r["feature"].as_u64().unwrap());
+        assert!(same_points(&picks, &[[20.0, 0.0, 5.0], [20.0, 10.0, 5.0]]), "{hidden:?} hidden: {picks:?}");
+        run(&mut s, "edit.undo", json!({}));
+        let r = run(&mut s, "surface.rebuild", bar_walls(&[[20.0, 10.0, 5.0]], "Bar (Part:2)"));
+        let picks = kept_picks(&s, r["feature"].as_u64().unwrap());
+        assert!(same_points(&picks, &[[20.0, 10.0, 5.0]]), "{hidden:?} hidden: {picks:?}");
+    }
+}
+
 /// T15b: the body a point picks is decided on the exact faces, not the display meshes. A point
 /// exactly on the lens's curved wall lies off the wall's display triangles (by `sag`); a copy of
 /// the lens moved half that out along the wall's normal has its mesh nearer the point than the

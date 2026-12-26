@@ -122,26 +122,44 @@ pub(crate) fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::Mod
         .map(|(_, b)| b)
 }
 
-/// The one of `bodies` a face is picked on at `at` ([`face_near`]): a shown one, so a hidden body
-/// never takes a pick meant for what is on screen. With `body` named, only the bodies of that name
-/// count, and the hidden ones too where no shown one is there: the pick isn't made on screen, as
-/// when a saved feature is edited while its body is hidden.
-pub(super) fn picked_body<'a>(
+/// The model name of the body `frames` took the command's `nth` pick seen at `at` to, in whose frame
+/// `at` is; `None` where it took it to none, or to another than the `body` named. A name stands for
+/// one placement of a part placed more than once, and only `frames` knows which: the command is
+/// given the part's own name for each of them.
+pub(super) fn taken_to(body: Option<&str>, at: Vec3, nth: usize) -> Option<String> {
+    crate::frames::picked_nth(at, nth)?.into_iter().next().filter(|own| body.is_none_or(|n| n == own))
+}
+
+/// The body the command's `nth` pick seen at `at` is on, as shown in `world`, its name in `model`,
+/// and the pick in that body's frame. With `body` named it is the placement of that name, hidden or
+/// not, where that one has a face there ([`taken_to`]): another placement can have a face at the
+/// same point. Else it is the shown body with a face there ([`face_near`]), so a hidden body never
+/// takes a pick meant for what is on screen; with `body` named only the bodies of that name count,
+/// and the hidden ones too where no shown one is there.
+pub(super) fn picked_body(
     s: &Session,
     cmd: &str,
-    bodies: &'a [solidcraft_doc::ModelBody],
+    world: &solidcraft_doc::ModelState,
+    model: &solidcraft_doc::ModelState,
     body: Option<&str>,
     at: Vec3,
-) -> Result<&'a solidcraft_doc::ModelBody> {
-    let scoped = || bodies.iter().filter(|b| body.is_none_or(|n| b.name == n || b.definition_name() == n));
+    nth: usize,
+) -> Result<(String, String, Vec3)> {
+    let named = body.and_then(|_| taken_to(body, at, nth));
+    if let Some(own) = named.filter(|own| face_near(model.body(own).into_iter(), at).is_some()) {
+        return Ok((own.clone(), own, at));
+    }
+    let picked = crate::frames::picked_world(at, nth);
+    let seen = picked.unwrap_or(at);
+    let scoped = || world.bodies.iter().filter(|b| body.is_none_or(|n| b.name == n || b.definition_name() == n));
     let shown = || scoped().filter(|b| s.body_visible(&b.name));
-    if let Some(b) = face_near(shown(), at) {
-        return Ok(b);
-    }
-    match body {
-        Some(name) => face_near(scoped(), at).ok_or_else(|| no_face_near(cmd, scoped(), Some(name), at)),
-        None => Err(no_face_near(cmd, shown(), None, at)),
-    }
+    let b = match (face_near(shown(), seen), body) {
+        (Some(b), _) => b,
+        (None, Some(name)) => face_near(scoped(), seen).ok_or_else(|| no_face_near(cmd, scoped(), Some(name), seen))?,
+        (None, None) => return Err(no_face_near(cmd, shown(), None, seen)),
+    };
+    let own = picked.and_then(|seen| crate::frames::in_body_frame(s, &b.name, seen)).unwrap_or(at);
+    Ok((b.name.clone(), b.definition_name().to_owned(), own))
 }
 
 /// Why no face of `bodies` was found at `at` ([`face_near`]): a mesh body is there, which has no
@@ -180,10 +198,8 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         given => expr(p, "tolerance").ok_or_else(|| bad(cmd, format!("`tolerance` {}", expr_problem(given))))?,
     };
     super::features::typed(&tolerance).map_err(|e| bad(cmd, format!("tolerance: {e}")))?;
-    // The faces, all on one body. The body is the one `picked_body` finds where the point was
-    // picked, a shown one unless `body` names a hidden one, and the point is read in that body's
-    // frame: `frames` took it into the frame of the body under it, which can be a hidden one in
-    // another frame. A name is looked up in the model, where `model.faces` lists it.
+    // The faces, all on one body: the one `picked_body` finds for a point, which is then read in that
+    // body's frame. A name is looked up in the model, where `model.faces` lists it.
     let world = s.world_state()?;
     let model = s.model.state();
     let scoped = |b: &solidcraft_doc::ModelBody| body.is_none_or(|n| b.name == n || b.definition_name() == n);
@@ -199,14 +215,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
             RebuildFace::Point(at) => {
                 // the same point given earlier in this call was another pick seen there
                 let nth = faces.iter().take(i).filter(|f| matches!(f, RebuildFace::Point(p) if p == at)).count();
-                let picked = crate::frames::picked_world(*at, nth);
-                let seen = picked.unwrap_or(*at);
-                let b = picked_body(s, cmd, &world.bodies, body, seen)?;
-                let own = match picked {
-                    Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
-                    None => *at,
-                };
-                (b.name.clone(), b.definition_name().to_owned(), own)
+                picked_body(s, cmd, &world, &model, body, *at, nth)?
             }
             RebuildFace::Name(name) => {
                 let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;
