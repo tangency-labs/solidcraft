@@ -364,10 +364,8 @@ crate::dialog_descriptor::dialog_descriptors! {
         ; custom {
             /// Pick a plane or planar face; the sketch starts on it at once.
             Sketch,
-            /// Parting Draft (#12626): the parting plane, the angle and the method
-            /// (enlarge at the parting line, or shrink at the far ends); the body is the only one
-            /// unless one is picked.
-            PartingDraft { angle: String, enlarge: bool, split: bool, pos_name: String, neg_name: String },
+            /// Parting Draft (#12626). An empty second angle keeps both sides linked.
+            PartingDraft { angle: String, angle2: String, enlarge: bool, split: bool, pos_name: String, neg_name: String },
             ScaleInk { strokes: Vec<Value>, factor: String },
             EditInk(crate::brush_3d::EditStroke),
             Extrude {
@@ -1700,7 +1698,14 @@ impl Dialog {
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
             "solid.parting_draft" => {
                 let mut d = Dialog::new(
-                    Kind::PartingDraft { angle: "3 deg".into(), enlarge: true, split: false, pos_name: String::new(), neg_name: String::new() },
+                    Kind::PartingDraft {
+                        angle: "3 deg".into(),
+                        angle2: String::new(),
+                        enlarge: true,
+                        split: false,
+                        pos_name: String::new(),
+                        neg_name: String::new(),
+                    },
                     vec![
                         SelInput::new("Parting plane", PLANES | PLANAR_FACES, false).tip("ui.parting_draft.plane_tip"),
                         SelInput::new("Body", BODIES, false).tip("ui.parting_draft.body_tip"),
@@ -7630,6 +7635,26 @@ pub(crate) fn parting_draft_core_note(app: &SolveApp, d: &Dialog) -> Option<Stri
     (!cores.is_empty()).then(|| tr!("parting_draft.may_need_core", features = &refused_feature_list(&cores)).to_string())
 }
 
+/// Keep the reason and the advice together at the angle requested on this side.
+pub(crate) fn refused_group_text(
+    group: &solidcraft_engine::doc::RefusedGroup,
+    head: solidcraft_engine::doc::RefusedHead,
+    index: usize,
+) -> (String, String) {
+    use solidcraft_engine::doc::RefusedHead;
+    let mut reason = solidcraft_ui_text::tr_by_id(refused_why_ids(group.why).0).to_string();
+    let head = match head {
+        _ if group.why == solidcraft_engine::doc::RefusedWhy::KeptTangent => RefusedHead::Keep,
+        RefusedHead::Parting { positive_groups, positive, negative } => {
+            let degrees = if index < positive_groups { positive } else { negative };
+            reason = format!("{} · {reason}", refused_angle(degrees));
+            RefusedHead::Draft { degrees }
+        }
+        other => other,
+    };
+    (reason, refused_advice(group, &head))
+}
+
 /// The faces behind `error`, when it is the preview's refusal of faces: one row per face, named
 /// by the feature that made it and what kind of face it is, repeats numbered ("TopRound · round 2").
 fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
@@ -7660,12 +7685,13 @@ fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
                     }
                 })
                 .collect();
+            let (reason, advice) = refused_group_text(group, refused.head, g);
             RefusedRows {
                 heading_id: format!("refused_reason_{g}"),
                 advice_id: format!("refused_advice_{g}"),
                 rows_id: format!("refused_rows_{g}"),
-                reason: solidcraft_ui_text::tr_by_id(refused_why_ids(group.why).0).to_string(),
-                advice: refused_advice(group, &refused.head),
+                reason,
+                advice,
                 rows,
                 faces: group.faces.iter().map(|f| (f.face, f.name.clone())).collect(),
             }
@@ -12442,7 +12468,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             ("solid.draft", json!({"body": body, "faces": face_points(0), "neutral": neutral}))
         }
-        Kind::PartingDraft { angle, enlarge, split, pos_name, neg_name } => {
+        Kind::PartingDraft { angle, angle2, enlarge, split, pos_name, neg_name } => {
             // An explicit plane kept from the feature being edited, until another is picked.
             let plane = match d.extra.get("plane") {
                 Some(saved) => saved.clone(),
@@ -12453,6 +12479,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             };
             let mut p = json!({"plane": plane, "angle": angle, "method": if *enlarge { "enlarge" } else { "shrink" }});
+            put(&mut p, &[("angle2", angle2)]);
             let target = sels(d, 1).body_names().first().cloned();
             if let Some(body) = &target {
                 p["body"] = json!(body);
@@ -15010,6 +15037,27 @@ const FIXED_OFFER: &str = "fixed_offer";
 /// refusal that "Use fixed plane" answers.
 const FIXED_PLANE_REMEDY: &str = "\"fixed\": true to the face pick";
 
+/// Whether a command's refusal names a fixed plane as the way out.
+pub(crate) fn names_fixed_plane(error: &str) -> bool {
+    error.contains(FIXED_PLANE_REMEDY)
+}
+
+/// The way out offered under the refusal of a face that can't keep an attachment, the same in
+/// Create Sketch, Offset Plane, Plane at Angle, Canvas, and Decal: what is wrong, what a fixed
+/// plane does there (`explanation`), and "Use fixed plane". Returns whether that was clicked.
+pub(crate) fn fixed_plane_offer(host: &mut impl tool_body::ToolBody, explanation: &str) -> bool {
+    use crate::tool_form::Field;
+    use tool_body::render;
+    render(
+        host,
+        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
+    );
+    render(host, [Field::hint("fixed_plane_explanation", explanation)]);
+    let mut use_fixed = false;
+    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
+    use_fixed
+}
+
 /// The commands whose Plane pick (the first input) can be a face taken as a fixed plane.
 fn takes_fixed_face(kind: &Kind) -> bool {
     matches!(kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. })
@@ -15045,15 +15093,14 @@ pub(crate) fn fixed_plane_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl t
     } else {
         tr!("ui.offset_plane_use_fixed_plane_explained")
     };
-    let explained = || Field::hint("fixed_plane_explanation", explanation);
     if plane_face_fixed(d) {
         d.extra.remove(FIXED_OFFER);
-        render(host, [explained()]);
+        render(host, [Field::hint("fixed_plane_explanation", explanation)]);
         return;
     }
     // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
     d.extra.remove(FIXED_FACE);
-    let names_remedy = |error: Option<&String>| error.is_some_and(|error| error.contains(FIXED_PLANE_REMEDY));
+    let names_remedy = |error: Option<&String>| error.is_some_and(|error| names_fixed_plane(error));
     // OK's refusal is for the picks as they are (a new pick clears it).
     let refused_ok = names_remedy(d.error.as_ref());
     let refused = refused_ok || names_remedy(app.preview.error.as_ref());
@@ -15068,14 +15115,7 @@ pub(crate) fn fixed_plane_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl t
         host.request_repaint();
         return;
     }
-    render(
-        host,
-        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
-    );
-    render(host, [explained()]);
-    let mut use_fixed = false;
-    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
-    if use_fixed {
+    if fixed_plane_offer(host, explanation) {
         d.extra.insert(FIXED_FACE.into(), face);
         d.error = None;
     }
@@ -16019,10 +16059,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::PartingDraft { plane, angle, method, split, body, exclude, .. } => {
+        FeatureKind::PartingDraft { plane, angle, angle2, method, split, body, exclude, .. } => {
             let mut d = start("solid.parting_draft")?;
             d.kind = Kind::PartingDraft {
                 angle: shown_expr(angle, ValueKind::Angle),
+                angle2: angle2.as_ref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
                 enlarge: method.is_enlarge(),
                 split: *split,
                 pos_name: f.body_names.first().cloned().unwrap_or_default(),

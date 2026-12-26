@@ -1682,6 +1682,8 @@ struct SourceProperties {
     /// Names of the browser body groups from the top of the body's component folder down to the
     /// group holding it (empty when ungrouped), carried into the linked component (#26207).
     folder: Vec<String>,
+    /// The design leaves this body out of the mass (`body.mass`), so the link does too (#37781).
+    massless: bool,
 }
 
 struct LruNode<K, V> {
@@ -3532,6 +3534,51 @@ fn settle_pending_import_checks(part: &mut Session) {
     part.settle_import_checks();
 }
 
+/// What a body kept as records says is wrong with it: what its own import said of it (a repair the
+/// import made aside) and, when that is not already that it needs repair, SMLib's refusal of it, or
+/// with `checked` the check it fails. So a flaw is never hidden behind records taken as they are.
+pub(super) fn record_issues(
+    model: &solidcraft_doc::Model,
+    name: &str,
+    body: &solidcraft_kernel::Body,
+    checked: bool,
+) -> Vec<solidcraft_kernel::ImportIssue> {
+    let mut issues: Vec<solidcraft_kernel::ImportIssue> = solidcraft_doc::import_defects::kernel_body_import_issues(model, body)
+        .into_iter()
+        .filter(|issue| issue.kind != solidcraft_kernel::IssueKind::Repaired)
+        .cloned()
+        .collect();
+    if !issues.iter().any(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
+        let kind_word = if body.is_surface() { "surface" } else { "solid" };
+        if let Some(refusal) = body.smlib_refusal() {
+            let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
+            issues.push(solidcraft_kernel::ImportIssue {
+                kind: solidcraft_kernel::IssueKind::NeedsRepair,
+                item: None,
+                part: name.to_string(),
+                paths: Vec::new(),
+                faces: usize::from(refusal.face.is_some()),
+                times: 1,
+                detail: format!("{kind_word} '{name}': needs repair before it can be modelled: {}{at}", refusal.why),
+            });
+        } else if checked
+            && !body.is_mesh()
+            && let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body)
+        {
+            issues.push(solidcraft_kernel::ImportIssue {
+                kind: solidcraft_kernel::IssueKind::NeedsRepair,
+                item: None,
+                part: name.to_string(),
+                paths: Vec::new(),
+                faces: 0,
+                times: 1,
+                detail: format!("{kind_word} '{name}': needs repair before it can be modelled: SMLib's check fails it: {check}"),
+            });
+        }
+    }
+    issues
+}
+
 /// The solid bodies of `part`, the design saved as `shown`, as an Import feature.
 ///
 /// With `structure`, a design that places components also gives its structure
@@ -3639,39 +3686,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> = record_bodies
         .iter()
         .map(|(body_name, body)| {
-            let mut issues: Vec<solidcraft_kernel::ImportIssue> = solidcraft_doc::import_defects::kernel_body_import_issues(&part.model, body)
-                .into_iter()
-                .filter(|issue| issue.kind != solidcraft_kernel::IssueKind::Repaired)
-                .cloned()
-                .collect();
-            if !issues.iter().any(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
-                let kind_word = if body.is_surface() { "surface" } else { "solid" };
-                if let Some(refusal) = body.smlib_refusal() {
-                    let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
-                    issues.push(solidcraft_kernel::ImportIssue {
-                        kind: solidcraft_kernel::IssueKind::NeedsRepair,
-                        item: None,
-                        part: body_name.clone(),
-                        paths: Vec::new(),
-                        faces: usize::from(refusal.face.is_some()),
-                        times: 1,
-                        detail: format!("{kind_word} '{body_name}': needs repair before it can be modelled: {}{at}", refusal.why),
-                    });
-                } else if has_repair
-                    && !body.is_mesh()
-                    && let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body)
-                {
-                    issues.push(solidcraft_kernel::ImportIssue {
-                        kind: solidcraft_kernel::IssueKind::NeedsRepair,
-                        item: None,
-                        part: body_name.clone(),
-                        paths: Vec::new(),
-                        faces: 0,
-                        times: 1,
-                        detail: format!("{kind_word} '{body_name}': needs repair before it can be modelled: SMLib's check fails it: {check}"),
-                    });
-                }
-            }
+            let issues = record_issues(&part.model, body_name, body, has_repair);
             solidcraft_kernel::NativeRecordBody { name: body_name.clone(), body, issues }
         })
         .collect();
@@ -3783,7 +3798,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 None => Vec::new(),
             };
             let folder = part.doc.model_body_group_path(source);
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder }
+            let massless = !part.doc.adds_mass(key);
+            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4264,6 +4280,29 @@ fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
     made_body_slots(s, feature).into_iter().filter(|(name, _)| alive.contains(name.as_str())).collect()
 }
 
+/// Record that `body.mass` set `bodies` in this design, on the links that brought them in: Update
+/// Links then keeps the choice, also one that is what the linked design says today.
+pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
+    let chosen: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let state = s.model.state();
+    let makers: std::collections::HashSet<u64> = state.bodies.iter().filter(|b| chosen.contains(b.name.as_str())).map(|b| b.feature).collect();
+    let mut set: Vec<(u64, usize)> = Vec::new();
+    for (component, link) in s.doc.links.iter().filter(|(_, link)| makers.contains(&link.feature)) {
+        let slots = linked_body_slots(s, link.feature).into_iter().filter(|(name, _)| chosen.contains(name.as_str()));
+        set.extend(slots.map(|(_, slot)| (*component, slot)));
+    }
+    for (component, slot) in set {
+        let Some(link) = s.doc_mut().links.get_mut(&component) else { continue };
+        // A link saved before it kept what it inherits has no entries yet.
+        if link.inherited.len() <= slot {
+            link.inherited.resize(slot + 1, LinkedBodyProperties::default());
+        }
+        if let Some(body) = link.inherited.get_mut(slot) {
+            body.mass_set_here = true;
+        }
+    }
+}
+
 /// Every body the link feature `feature` made, a later feature's removals included, each with the
 /// slot of the linked body it came from. (Those still in the model when the feature has no result.)
 fn made_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
@@ -4466,7 +4505,7 @@ fn prune_removed_hidden_bodies(
 /// values are kept independently for material and appearance, so overriding one does not
 /// stop updates of the other. Session::execute makes this part of the command's undo step.
 fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperties]) -> Result<bool> {
-    inherit_properties_after(s, component, sources, &mut false)
+    inherit_properties_after(s, component, sources, true, &mut false)
 }
 
 /// [`inherit_properties`] for the links of one update, one after the other. `settled` tells
@@ -4474,7 +4513,11 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
 /// materials, so the consolidation this one starts with has nothing left to do (it finds no copy
 /// to merge, and prunes only the copies the links hold, which are referenced by being held).
 /// It is set once this link has ended the same way.
-fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], settled: &mut bool) -> Result<bool> {
+///
+/// Without `take_mass` the bodies left out of the mass stay as they are, and a link without a record
+/// of them stays so, for Update Links to read: opening a design ([`settle_old_links`]) has no undo
+/// step, so it must not change what the design weighs.
+fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], take_mass: bool, settled: &mut bool) -> Result<bool> {
     if !s.doc.links.contains_key(&component) {
         return Ok(false);
     }
@@ -4556,9 +4599,32 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         let (faces, face_changed) = inherit_faces(s, name, source, old);
         next.faces = Some(faces);
         changed |= face_changed;
+        // Left out of the mass as the source body is, unless `body.mass` set it here. An earlier
+        // version kept no record of that: a body it left out was left out by hand, whatever the
+        // source says now.
+        if take_mass {
+            let left_out_here = !s.doc.adds_mass(name);
+            let took = old.and_then(|old| old.massless).unwrap_or(false);
+            next.mass_set_here |= left_out_here != took;
+            if !next.mass_set_here && left_out_here != source.massless {
+                changed = true;
+                let doc = s.doc_mut();
+                if source.massless {
+                    doc.massless_bodies.insert(name.clone());
+                } else {
+                    doc.massless_bodies.remove(name);
+                }
+            }
+            next.massless = Some(source.massless);
+        }
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
         }
+    }
+    // A body a later feature removed is not visited above: without this record, a link of an
+    // earlier version would have its design evaluated at every update.
+    for left in inherited.iter_mut().filter(|p| take_mass && p.faces.is_some()) {
+        left.massless = left.massless.or(Some(false));
     }
     if !appearance_changes.is_empty() {
         let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
@@ -6244,7 +6310,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             settled_skip[slot] = true;
             continue;
         }
-        let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some()));
+        let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded));
         // An older link may have the same bodies without a record of the source's suppressions.
         let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
         let kept_faces = s
@@ -6505,7 +6571,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 let kept_faces = s
                     .doc
                     .feature(link.feature)
-                    .filter(|_| link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some())))
+                    .filter(|_| {
+                        link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded))
+                    })
                     .filter(|_| !holds_unsettled_expressions(&s.doc, comp, &link))
                     .map(|f| digest(f.link_faces.as_slice()));
                 if let Some((known, properties, metadata, body_names)) = kept_faces.and_then(|faces| {
@@ -6891,8 +6959,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 }
             }
             PostRefreshEntry::Inherit { comp, cname, properties, changed } => {
-                let changed =
-                    inherit_properties_after(s, comp, &properties, &mut settled)? || changed || tree_changed.get(&comp).copied().unwrap_or(false);
+                let changed = inherit_properties_after(s, comp, &properties, !only_if_unchanged, &mut settled)?
+                    || changed
+                    || tree_changed.get(&comp).copied().unwrap_or(false);
                 if changed {
                     updated.push(cname);
                 } else {
