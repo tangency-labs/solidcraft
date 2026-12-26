@@ -1487,11 +1487,9 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
     }
 }
 
-/// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner: the edge is there
-/// to see, but the wall beside it takes the room (#24682).
+/// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner (#24682).
 fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
-    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
-    sk.closes_corner_at(p).then(|| DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z)))
+    sk.closes_corner_at(p).then(|| crate::sheet_surface_features::closes_a_corner(p))
 }
 
 /// The free edge of sheet `sk` along the edge of its body (as `st` has it) that the model's edge

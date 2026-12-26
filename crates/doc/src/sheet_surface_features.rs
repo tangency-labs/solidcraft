@@ -927,7 +927,7 @@ impl SurfaceSheet {
         if taken.is_some_and(|e| closed.iter().any(|(d, i, band)| *d <= nearest + 1e-6 && *i == e.panel && on_it(e, band))) {
             return Ok(());
         }
-        err("that edge is closed at a corner by the panel beside it; pick a free edge of the sheet")
+        Err(closes_a_corner(p))
     }
 
     /// Panel `i`'s straight rips cut alike all along, between flat panels (see [`lap_band`]): the
@@ -5407,6 +5407,13 @@ fn area(r: &[Region2]) -> f64 {
 /// `r` with its outer loop counter-clockwise and its holes clockwise.
 fn ccw_region(r: Region2) -> Region2 {
     Region2 { outer: r.outer.ccw(), holes: r.holes.iter().map(|h| h.ccw().reversed()).collect() }
+}
+
+/// Why nothing bends on the edge at `p`, where it closes a corner: the edge is there to see, but
+/// the wall beside it takes the room (#24682).
+pub(crate) fn closes_a_corner(p: Vec3) -> DocError {
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z))
 }
 
 /// The point `p` (the body's coordinates) in the chart of a flat panel lying at `place`, `t`

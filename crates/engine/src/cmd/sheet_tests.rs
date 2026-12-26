@@ -17019,9 +17019,9 @@ fn refuses_closed_corner(s: &mut Session, point: [f64; 3]) {
     let p = end_flange(point);
     let (v0, n0) = (volume(s), s.doc.features.len());
     let preview = s.preview(&[("sheet.flange".to_string(), p.clone())]).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(preview.contains("closed at a corner"), "preview at {point:?}: {preview:?}");
+    assert!(preview.contains("closes a corner"), "preview at {point:?}: {preview:?}");
     let e = s.execute("sheet.flange", &p).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("closed at a corner"), "{point:?}: {e:?}");
+    assert!(e.contains("closes a corner"), "{point:?}: {e:?}");
     assert_eq!(s.doc.features.len(), n0);
     assert!((volume(s) - v0).abs() < 1e-6, "{} vs {v0}", volume(s));
 }
@@ -17070,9 +17070,14 @@ fn without_open_picks(s: &Session) -> Session {
 }
 
 /// The edges beside a closed corner that are free build as they do without the check for closed
-/// corners: the flanges' far faces stand where 0.69.1 has them, and so does the covered wall's
-/// volume. The covering wall's far edge ends at a mitred corner, where a bend cuts no relief into
-/// the wall since #34871, so that body holds 0.914 mm³ more than 0.69.1's.
+/// corners. On the covered wall's end the flange and the body's volume are 0.69.1's.
+///
+/// On the covering wall's far edge, by hand: the wall runs from the mitre, half the 1 mm gap off
+/// it, at y = -(201 - 1/√2), to 202, over the covered wall. The flange ends at that wall's inner
+/// face, y = 201 (#34234; 0.69.1 kept 1/√2 off it), so it is 402 - 1/√2 long and its middle is at
+/// 1/(2√2). Its section is a leg of 13 mm and a bend from radius 1 to 2, 13 + 3π/4, and the whole
+/// wall, 403 - 1/√2, is 2 mm lower: 282783.779 + (13 + 3π/4)(402 - 1/√2) - 2 (403 - 1/√2) =
+/// 288141.525 mm³.
 #[test]
 fn an_edge_flange_picked_beside_a_closed_corner_builds_as_before() {
     // The covered wall's own end.
@@ -17084,10 +17089,10 @@ fn an_edge_flange_picked_beside_a_closed_corner_builds_as_before() {
     // The covering wall's far edge.
     let mut s = walled_box_overlapped(SHORT_WALL, LONG_WALL);
     run(&mut s, "sheet.flange", end_flange([-302.0, 0.0, 21.0]));
-    assert!((volume(&mut s) - 288_131.580_482).abs() < 1e-3, "{}", volume(&mut s));
+    assert!((volume(&mut s) - 288_141.524_737).abs() < 1e-3, "{}", volume(&mut s));
     let mut read_as_before = without_open_picks(&s);
     assert!((volume(&mut s) - volume(&mut read_as_before)).abs() < 1e-6, "{} vs {}", volume(&mut s), volume(&mut read_as_before));
-    assert_at(face_centroid(&mut s, "Body1", "F6:far:"), [-316.0, 0.0, 20.5]);
+    assert_at(face_centroid(&mut s, "Body1", "F6:far:"), [-316.0, 0.353_6, 20.5]);
 }
 
 /// A flange on the covered wall's end, then the corner turned round: that end now covers. The
@@ -17102,7 +17107,7 @@ fn an_edge_flange_whose_end_a_later_corner_change_closes_is_refused() {
         Err(e) => e.to_string(),
         Ok(_) => s.model.result(flange).and_then(|r| r.error.clone()).unwrap_or_default(),
     };
-    assert!(why.contains("closed at a corner"), "{why:?}");
+    assert!(why.contains("closes a corner"), "{why:?}");
 }
 
 /// The box with its short wall covering, and a 15 high flange picked on that wall's end at
@@ -17157,13 +17162,13 @@ fn an_edge_picked_while_editing_such_a_flange_is_a_new_pick() {
     let closed = json!([[-302, -200.293, 11.5]]);
     for (id, p) in [("timeline.redefine", params(closed.clone())), ("timeline.edit", json!({"feature": "EdgeFlange3", "set": {"edges": closed}}))] {
         let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(e.contains("closed at a corner"), "{id}: {e:?}");
+        assert!(e.contains("closes a corner"), "{id}: {e:?}");
         on_the_long_wall(&mut s, 15.0, 283_037.546_504);
     }
     // With the short wall's far edge as well.
     run(&mut s, "timeline.redefine", params(json!([[-302, 202, 11.5], [-302, 0, 21]])));
-    // 0.914 mm³ more than 0.69.1's: no relief at the far edge's mitred corner since #34871.
-    on_the_long_wall(&mut s, 15.0, 288_385.348_177);
+    // The far edge's flange adds what it does in `an_edge_flange_picked_beside_a_closed_corner_builds_as_before`.
+    on_the_long_wall(&mut s, 15.0, 288_395.292_433);
 }
 
 /// A flange moved to another sheet at the same place is a new pick there (#34762): on an edge a
@@ -17224,7 +17229,7 @@ fn a_flange_moved_to_another_sheet_is_a_new_pick_there() {
         ("timeline.edit", json!({"feature": id, "set": {"body": "B", "edges": [[-300, 202, 11.5]]}})),
     ] {
         let e = s.execute(command, &p).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(e.contains("closed at a corner"), "{p}: {e:?}");
+        assert!(e.contains("closes a corner"), "{p}: {e:?}");
     }
     flange["body"] = json!("A");
     flange["height"] = json!(18);
@@ -17243,7 +17248,7 @@ fn an_edge_flange_on_a_body_that_is_no_sheet_says_so_beside_a_closed_corner() {
     let mut p = end_flange([-302.0, 202.0, 11.5]);
     p["body"] = json!("Block");
     let e = s.execute("sheet.flange", &p).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("not a sheet metal body") && !e.contains("closed at a corner"), "{e:?}");
+    assert!(e.contains("not a sheet metal body") && !e.contains("closes a corner"), "{e:?}");
 }
 
 /// The corner of `notched_corner` without its notch, its front wall `front` high and its side
