@@ -242,6 +242,12 @@ impl<'a> Worlds<'a> {
     pub(crate) fn has(&self, occurrence: u64) -> bool {
         self.index.at.contains_key(&occurrence)
     }
+
+    /// The outermost occurrence of `group` that `occurrence` is inside, or `occurrence` itself
+    /// when it is inside none of them.
+    pub(crate) fn outermost(&self, occurrence: u64, group: &[u64]) -> u64 {
+        self.index.chain(occurrence).iter().map(|o| o.id).find(|id| group.contains(id)).unwrap_or(occurrence)
+    }
 }
 
 /// A design's occurrences by id, and each component's first: what a walk of many placements
@@ -1086,7 +1092,8 @@ pub(crate) fn expand(doc: &Document, st: &ModelState) -> Option<Expanded> {
         j.suppressed = true;
         errors.push((j.id, j.name.clone(), why));
     }
-    // With nothing fixed among the joined occurrences, the first joint's A side is held: the
+    // With nothing fixed among the joined occurrences, the first joint's A side is held (or the
+    // joined part it sits in): the
     // design's own occurrence there, which for a copy is the subassembly's occurrence.
     let anchor = assembly.joints.iter().find(|j| !j.suppressed).map(|j| {
         let body = copies.bodies.binary_search_by(|b| b.id.cmp(&j.a.occurrence)).ok().and_then(|at| copies.bodies.get(at));

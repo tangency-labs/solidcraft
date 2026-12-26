@@ -2658,7 +2658,8 @@ impl Solution {
 /// are, where the joints it solves no longer say it ([`placed::expand`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Start {
-    /// The occurrence to hold when nothing joined is fixed. `None`: the first joint's A side.
+    /// The occurrence to hold when nothing joined is fixed, or the joined one it sits in. `None`:
+    /// the first joint's A side.
     pub(crate) anchor: Option<u64>,
     /// Whether a joint has a datum plane or axis side. `None`: as the joints solved have.
     pub(crate) datum: Option<bool>,
@@ -4955,8 +4956,9 @@ impl<'a> OccurrenceIndex<'a> {
 }
 
 /// Lay out the joint graph: the spanning tree out from the fixed occurrences (the root, grounded
-/// ones; with neither involved, the first joint's A side) and the joints left over, which close
-/// loops. Joints whose origins can't be resolved go to `sol.errors`; `sol.fixed` is set.
+/// ones; with neither involved, the first joint's A side or the joined part it sits in) and the
+/// joints left over, which close loops. Joints whose origins can't be resolved go to `sol.errors`;
+/// `sol.fixed` is set.
 ///
 /// Candidates are taken in FIFO order from a `VecDeque`: a parent popped earlier at depth `D-1`
 /// enqueues its children first, so its edge reaches an occurrence before any parent popped later
@@ -5043,7 +5045,8 @@ fn build<'a>(
             }
         }
     }
-    // Fixed: the root, grounded occurrences; with neither involved, the first joint's A side.
+    // Fixed: the root, grounded occurrences; with neither involved, the first joint's A side or the
+    // joined part it sits in.
     let mut placed: BTreeMap<u64, Mat> = BTreeMap::new();
     let mut dof: BTreeMap<u64, usize> = BTreeMap::new();
     placed.insert(0, IDENTITY);
@@ -5057,7 +5060,9 @@ fn build<'a>(
     }
     // The joints group the occurrences they join. A group no fixed occurrence (the root, a
     // grounded or held part) reaches keeps one of its own where the design has it, as the whole
-    // design was kept when nothing joined was fixed: the first joint's A side, or, in a design
+    // design was kept when nothing joined was fixed: the first joint's A side (the outermost
+    // part of the group it sits in, if it sits in one: a part held inside its container would push
+    // the container away and go along with it, further at every solve), or, in a design
     // of linked flexible subassemblies, the anchor, the design's own occurrence there (`start`)
     // — never a copy, which would hold that copy still and swing its subassembly about it, and
     // never a component-pattern copy, which its pattern places from its seed. The group the
@@ -5071,11 +5076,11 @@ fn build<'a>(
         driven_seeds.entry(image).or_insert(source);
     }
     let keep_first = !joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).any(|o| placed.contains_key(&o));
-    let mut joined: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut joined: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
     for j in &joints {
-        joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+        joined.entry(j.a.occurrence).or_default().push((j.b.occurrence, j.id));
         if j.a.occurrence != j.b.occurrence {
-            joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+            joined.entry(j.b.occurrence).or_default().push((j.a.occurrence, j.id));
         }
     }
     let mut afloat: BTreeSet<u64> = BTreeSet::new();
@@ -5091,7 +5096,7 @@ fn build<'a>(
                 continue;
             }
             group.push(occ);
-            walk.extend(joined.get(&occ).into_iter().flatten().copied());
+            walk.extend(joined.get(&occ).into_iter().flatten().map(|&(other, _)| other));
         }
         if group.iter().any(|occ| placed.contains_key(occ)) {
             continue;
@@ -5105,13 +5110,26 @@ fn build<'a>(
         // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
         // this one, so the search starts at `from`: starting at the first joint made the groups of
         // a large design quadratic.
-        let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
+        let first = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
             joints
                 .iter()
                 .skip(nth / 2)
                 .flat_map(|j| [j.a.occurrence, j.b.occurrence])
                 .skip(nth % 2)
                 .find(|occ| group.contains(occ) && worlds.has(*occ))
+        });
+        // The container is looked for among what the joints that can be solved lead to: one that
+        // only a joint left out joins to `first` would place nothing on `first`'s side.
+        let hold = first.map(|first| {
+            let mut seen = BTreeSet::from([first]);
+            let mut reached = vec![first];
+            let mut at = 0;
+            while let Some(occ) = reached.get(at).copied() {
+                at += 1;
+                let next = joined.get(&occ).into_iter().flatten().filter(|(_, joint)| frames.contains_key(joint));
+                reached.extend(next.map(|&(other, _)| other).filter(|&other| seen.insert(other)));
+            }
+            worlds.outermost(first, &reached)
         });
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));

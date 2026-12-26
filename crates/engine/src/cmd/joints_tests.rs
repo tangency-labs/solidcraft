@@ -9541,3 +9541,242 @@ fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
     }
     assert_eq!(s.doc.to_json(), before, "nothing changed");
 }
+
+/// The box of the body `solid.box` made in `part`, in the world (`shown_box` has the parts inside
+/// `part` too).
+fn own_box(s: &mut Session, part: &str) -> [Vec3; 2] {
+    let world = s.world_state().unwrap();
+    let b = world.bodies.iter().find(|b| b.name == format!("{part}Box")).unwrap().body.exact_bounds().unwrap();
+    [b.min, b.max]
+}
+
+fn own_box_at(s: &mut Session, part: &str, min: [f64; 3], max: [f64; 3]) -> bool {
+    let [lo, hi] = own_box(s, part);
+    near(lo, Vec3::from(min)) && near(hi, Vec3::from(max))
+}
+
+/// `Gate` with `Bolt` inside it and `Latch` inside that, a box each, nothing of them grounded or
+/// joined to the grounded `Frame`; the joints of `joints` (first part, second part) in order.
+fn gate(kind: &str, joints: &[(&str, &str)]) -> Session {
+    gate_in("root", kind, joints)
+}
+
+/// `gate`, with the gate inside `parent` (the root or the frame).
+fn gate_in(parent: &str, kind: &str, joints: &[(&str, &str)]) -> Session {
+    let mut s = Session::default();
+    for (name, parent) in [("Frame", "root"), ("Gate", parent), ("Bolt", "Gate"), ("Latch", "Bolt")] {
+        run(&mut s, "component.create", json!({"name": name, "parent": parent}));
+    }
+    for (name, corner, size) in [("Gate", [0, 0, 0], [60, 30, 8]), ("Bolt", [20, 12, 8], [25, 6, 6]), ("Latch", [30, 13, 14], [4, 4, 4])] {
+        run(&mut s, "component.activate", json!({"component": name}));
+        let params =
+            json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": "new", "body_name": format!("{name}Box")});
+        run(&mut s, "solid.box", params);
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for (i, (a, b)) in joints.iter().enumerate() {
+        // The same point and axes on both parts, so the joints hold the parts as they are drawn.
+        let side = |part: &str| json!({"occurrence": occ(&s, part), "point": [32, 15, 8], "z": [0, 0, 1], "x": [1, 0, 0]});
+        let params = json!({"type": kind, "name": format!("J{i}"), "flip": true, "a": side(a), "b": side(b)});
+        let r = run(&mut s, "joint.create", params);
+        assert_eq!((r["errors"].clone(), r["conflicts"].clone()), (json!([]), json!([])), "{r}");
+    }
+    s
+}
+
+/// A part jointed to the component it sits in, moved and captured, is put back on its joint and
+/// leaves the component where it is, whichever was picked first: rebuilding and opening the design
+/// move nothing. Held inside its container, the part pushed the container away, further at every
+/// rebuild and opening (#39892).
+#[test]
+fn a_captured_part_jointed_to_its_container_leaves_the_container_where_it_is() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-39892-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at_home = |s: &mut Session, when: &str| {
+        for (part, min, max) in [("Gate", [0.0, 0.0, 0.0], [60.0, 30.0, 8.0]), ("Bolt", [20.0, 12.0, 8.0], [45.0, 18.0, 14.0])] {
+            assert!(own_box_at(s, part, min, max), "{when}: {part} at {:?}", own_box(s, part));
+        }
+    };
+    for (kind, pair) in [("slider", ("Bolt", "Gate")), ("slider", ("Gate", "Bolt")), ("revolute", ("Bolt", "Gate"))] {
+        let what = format!("{kind} {pair:?}");
+        let mut s = gate(kind, &[pair]);
+        at_home(&mut s, &format!("{what}, joined"));
+        let bolt = occ(&s, "Bolt");
+        run(&mut s, "occurrence.move", json!({"occurrence": bolt, "translate": [10, 0, 0], "capture": false}));
+        let captured = run(&mut s, "component.capture_position", json!({}));
+        assert_eq!(captured["captured"], 1, "{what}: {captured}");
+        at_home(&mut s, &format!("{what}, captured"));
+        // A sketch after the capture that reads where the gate is.
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"body": "GateBox"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "timeline.compute_all", json!({}));
+        at_home(&mut s, &format!("{what}, rebuilt"));
+        let path = dir.join("gate.sc");
+        let mut saved = run(&mut s, "file.save_as", json!({"path": path}));
+        for opening in 1..=2 {
+            assert!(saved.get("cache_not_saved").is_none(), "{what}, opening {opening}: {saved}");
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", json!({"path": path}));
+            at_home(&mut opened, &format!("{what}, opening {opening}"));
+            run(&mut opened, "timeline.compute_all", json!({}));
+            at_home(&mut opened, &format!("{what}, opening {opening}, rebuilt"));
+            saved = run(&mut opened, "file.save", json!({}));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A design an earlier build saved with the container already pushed away opens where it was
+/// saved, and stays there (#39892).
+#[test]
+fn a_container_pushed_away_before_opens_where_it_was_saved() {
+    let mut s = gate("slider", &[("Bolt", "Gate")]);
+    let (bolt, gate) = (occ(&s, "Bolt"), occ(&s, "Gate"));
+    run(&mut s, "occurrence.move", json!({"occurrence": bolt, "translate": [10, 0, 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    doc.occurrences.iter_mut().find(|o| o.id == gate).unwrap().transform[3][0] = -50.0;
+    let mut opened = Session::new(doc);
+    for when in ["opened", "rebuilt", "rebuilt again"] {
+        assert!(own_box_at(&mut opened, "Gate", [-50.0, 0.0, 0.0], [10.0, 30.0, 8.0]), "{when}: {:?}", own_box(&mut opened, "Gate"));
+        assert!(own_box_at(&mut opened, "Bolt", [-30.0, 12.0, 8.0], [-5.0, 18.0, 14.0]), "{when}: {:?}", own_box(&mut opened, "Bolt"));
+        run(&mut opened, "timeline.compute_all", json!({}));
+    }
+}
+
+/// With joints down a chain of parts inside each other, the outermost one of the joined parts is
+/// held, whichever joint and side comes first (#39892).
+#[test]
+fn joints_down_nested_parts_hold_the_outermost_one() {
+    for joints in [[("Latch", "Bolt"), ("Bolt", "Gate")], [("Bolt", "Gate"), ("Latch", "Bolt")], [("Latch", "Gate"), ("Bolt", "Latch")]] {
+        let mut s = gate("slider", &joints);
+        let latch = occ(&s, "Latch");
+        run(&mut s, "occurrence.move", json!({"occurrence": latch, "translate": [0, 7, 0], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        for when in ["captured", "rebuilt"] {
+            for (part, min, max) in [
+                ("Gate", [0.0, 0.0, 0.0], [60.0, 30.0, 8.0]),
+                ("Bolt", [20.0, 12.0, 8.0], [45.0, 18.0, 14.0]),
+                ("Latch", [30.0, 13.0, 14.0], [34.0, 17.0, 18.0]),
+            ] {
+                assert!(own_box_at(&mut s, part, min, max), "{joints:?}, {when}: {part} at {:?}", own_box(&mut s, part));
+            }
+            run(&mut s, "timeline.compute_all", json!({}));
+        }
+    }
+}
+
+/// `keep_joints` takes the part the solver holds as held: the gate the first joint's bolt sits
+/// in, so the arm between them moves with the bolt on it and the gate stays. A grounded frame the
+/// gate is inside, which no joint reaches, is not that part (#39892).
+#[test]
+fn keep_joints_leaves_the_container_of_the_first_joints_part() {
+    for parent in ["root", "Frame"] {
+        let mut s = gate_in(parent, "rigid", &[]);
+        let frame = occ(&s, "Frame");
+        run(&mut s, "occurrence.ground", json!({"occurrence": frame, "grounded": true}));
+        run(&mut s, "component.create", json!({"name": "Arm", "parent": "root", "grounded": false}));
+        run(&mut s, "component.activate", json!({"component": "Arm"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [30, 40, 0], "operation": "new", "body_name": "ArmBox"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        for (name, a, b) in [("First", "Bolt", "Arm"), ("Second", "Arm", "Gate")] {
+            let side = |part: &str| json!({"occurrence": occ(&s, part), "point": [32, 15, 8], "z": [0, 0, 1], "x": [1, 0, 0]});
+            let params = json!({"type": "rigid", "name": name, "flip": true, "a": side(a), "b": side(b)});
+            run(&mut s, "joint.create", params);
+        }
+        let arm = occ(&s, "Arm");
+        run(&mut s, "occurrence.move", json!({"occurrence": arm, "translate": [10, 0, 0], "keep_joints": true}));
+        for (part, min, max) in [
+            ("Gate", [0.0, 0.0, 0.0], [60.0, 30.0, 8.0]),
+            ("Arm", [40.0, 40.0, 0.0], [45.0, 45.0, 5.0]),
+            ("Bolt", [30.0, 12.0, 8.0], [55.0, 18.0, 14.0]),
+        ] {
+            assert!(own_box_at(&mut s, part, min, max), "gate in {parent}: {part} at {:?}", own_box(&mut s, part));
+        }
+    }
+}
+
+/// A joint to the container that lost its origin joins nothing: the part the first joint holds is
+/// held itself, so what is joined to it is still placed (#39892).
+#[test]
+fn a_lost_joint_to_the_container_does_not_choose_the_part_to_hold() {
+    let mut s = gate("revolute", &[]);
+    part(&mut s, "Arm", [100.0, 0.0, 0.0]);
+    run(&mut s, "component.create", json!({"name": "Pin", "parent": "Gate"}));
+    run(&mut s, "component.activate", json!({"component": "Pin"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PinSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [80, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = |part: &str| json!({"occurrence": part, "point": [80, 0, 30], "z": [0, 1, 0], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "name": "Turn", "flip": false, "a": at("Pin"), "b": at("Arm")}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Seat", "a": {"occurrence": "Pin", "circle": [85, 0, 20]}, "b": {"occurrence": "Gate", "face": [30, 5, 8]}}),
+    );
+    // The circle the second joint is made from goes.
+    run(&mut s, "sketch.edit", json!({"sketch": "PinSketch"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["c1"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [80, 0], "radius": 5, "id": "c2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let seat = run(&mut s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0].clone();
+    assert!(!seat["errors"].as_array().is_none_or(Vec::is_empty), "{seat}");
+    let (gate, pin, arm) = (shown_box(&mut s, "Gate"), shown_box(&mut s, "Pin"), shown_box(&mut s, "Arm"));
+    let r = run(&mut s, "joint.drive", json!({"joint": "Turn", "value": 40}));
+    assert_eq!(r["moved"], true, "{r}");
+    let same = |a: [Vec3; 2], b: [Vec3; 2]| near(a[0], b[0]) && near(a[1], b[1]);
+    assert!(same(shown_box(&mut s, "Gate"), gate) && same(shown_box(&mut s, "Pin"), pin), "the pin and the gate stay");
+    assert!(!same(shown_box(&mut s, "Arm"), arm), "the arm turns");
+}
+
+/// The same joint in a linked design made flexible: driven here the inner part moves as it does
+/// in its own design, the container stays, and saving and opening move nothing (#39892).
+#[test]
+fn a_flexible_subassembly_holds_the_container_of_its_first_joints_part() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-39892-flexible-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (unit, host) = (dir.join("unit.sc"), dir.join("host.sc"));
+    let boxes = |s: &Session, up: f64| -> Vec<[i64; 6]> {
+        let mut out: Vec<[i64; 6]> = s
+            .world_state()
+            .unwrap()
+            .bodies
+            .iter()
+            .map(|b| {
+                let x = b.body.exact_bounds().unwrap();
+                [x.min.x, x.min.y, x.min.z - up, x.max.x, x.max.y, x.max.z - up].map(|v| (v * 1e3).round() as i64)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let mut source = gate("slider", &[("Bolt", "Gate")]);
+    run(&mut source, "file.save_as", json!({"path": unit}));
+    let home = boxes(&source, 0.0);
+    let gate_box = [0, 0, 0, 60_000, 30_000, 8_000];
+    assert!(home.contains(&gate_box), "{home:?}");
+    run(&mut source, "joint.drive", json!({"joint": "J0", "value": 10}));
+    let driven = boxes(&source, 0.0);
+    assert!(driven != home && driven.contains(&gate_box), "the bolt moves on the gate: {driven:?}");
+
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": unit, "translate": [0, 0, 50], "structure": true}))["component"].clone();
+    run(&mut s, "component.link_mode", json!({"component": top, "flexible": true}));
+    assert_eq!(boxes(&s, 50.0), home, "made flexible, nothing moves");
+    let r = run(&mut s, "joint.drive", json!({"joint": "J0", "value": 10}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert_eq!(boxes(&s, 50.0), driven, "driven as in its own design");
+    run(&mut s, "file.save_as", json!({"path": host}));
+    for opening in 1..=2 {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": host}));
+        assert_eq!(boxes(&opened, 50.0), driven, "opening {opening}");
+        run(&mut opened, "timeline.compute_all", json!({}));
+        assert_eq!(boxes(&opened, 50.0), driven, "opening {opening}, rebuilt");
+        run(&mut opened, "file.save", json!({}));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

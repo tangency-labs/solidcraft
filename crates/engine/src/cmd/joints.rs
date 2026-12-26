@@ -4925,19 +4925,35 @@ fn add_shift(j: &mut Joint, local: Vec3) {
 /// part carries) are left as they are and follow the part. A joint end inside the occurrence (its
 /// `inside` path) is the occurrence's. Returns the joints as they were, for [`restore_joints`].
 /// Nothing changes when a joint toward the fixed set is not a plain rigid joint. The fixed set is
-/// the solver's: the root and grounded parts, or with none involved the first joint's side a.
+/// the solver's: the root and grounded parts, or with none involved the first joint's side a (the
+/// outermost part joined to it that it sits in, if there is one).
 pub(super) fn shift_joints_of(s: &mut Session, occurrence: u64, world: Vec3, cmd: &str) -> Result<Vec<Joint>> {
     let node = |o: &JointOrigin| if o.occurrence == occurrence || o.inside.contains(&occurrence) { occurrence } else { o.occurrence };
     let live: Vec<&Joint> = s.doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
     let mut fixed: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded && o.id != occurrence).map(|o| o.id).collect();
     fixed.insert(0);
     // As the solver fixes them: the root and the grounded parts; with no joint on any of them, the
-    // first joint's side a (when that is `occurrence`, everything is carried and nothing is shifted).
+    // first joint's side a or the joined part it sits in (when that is `occurrence`, everything is
+    // carried and nothing is shifted).
     let anchored: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
     if !live.iter().any(|j| anchored.contains(&j.a.occurrence) || anchored.contains(&j.b.occurrence))
         && let Some(first) = live.first()
     {
-        let seed = node(&first.a);
+        // The one the solve held among the parts the joints join to that side: the side itself or
+        // the part it sits in. `fixed` has the grounded parts no joint reaches too.
+        let mut group = BTreeSet::from([first.a.occurrence]);
+        let mut open = vec![first.a.occurrence];
+        while let Some(at) = open.pop() {
+            for j in &live {
+                let (a, b) = (j.a.occurrence, j.b.occurrence);
+                let next = if a == at { b } else { a };
+                if (a == at || b == at) && group.insert(next) {
+                    open.push(next);
+                }
+            }
+        }
+        let held = joints::solve(&s.doc, &s.model.state()).fixed.into_iter().find(|id| group.contains(id));
+        let seed = held.filter(|&id| id != first.a.occurrence).unwrap_or_else(|| node(&first.a));
         if seed == occurrence {
             return Ok(Vec::new());
         }
