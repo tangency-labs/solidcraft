@@ -4245,14 +4245,52 @@ fn blend_impl_tried(
             Ok(None)
         }
     };
-    let made = or_size_carried_past(|| match over() {
-        Ok(Some(made)) => Ok(made),
-        Err(e) => Err(e),
-        Ok(None) => held_or_one_offset(
+    let by_executives = |body: &Body, order: Option<&crate::Order>| {
+        held_or_one_offset(
             body,
             || build(body, order, sizes),
             || round_the_rim(body, order, sizes),
-        ),
+        )
+    };
+    // (not upstream, solidcraft#41488) an equal chamfer beside a round face, at the size asked
+    // wherever it fits: the faces' offsets cross twice, and past the middle of a face the
+    // executives build at the crossing nearer the edge, the chamfer's mirror image. Which face
+    // is the first is all one, its two sizes being the same
+    let sized = match sizes {
+        &[size, ref others @ ..]
+            if kind == Blend::Chamfer
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && options.turn != Turn::Swept
+                && size_ok(size)
+                && others.iter().all(|&s| s == size)
+                && !matches!(rim_chamfers(), RimChamfers::Only | RimChamfers::Asked) =>
+        {
+            Some(sized_cut::Asked {
+                body,
+                order,
+                edges,
+                along: Along::Facing([0.0, 0.0, 1.0]),
+                size: ChamferSize::Distances([size; 2]),
+                contract: options.contract,
+            })
+        }
+        _ => None,
+    };
+    let made = or_size_carried_past(|| match over() {
+        Ok(Some(made)) => Ok(made),
+        Err(e) => Err(e),
+        Ok(None) => match sized {
+            Some(asked) => {
+                sized_cut::at_the_size_asked(asked, by_executives, |made| Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                })
+            }
+            None => by_executives(body, order),
+        },
     });
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
@@ -13238,7 +13276,7 @@ fn chamfer_sides_tried(
             size: side_size(distance, second),
             contract,
         };
-        sized_cut::at_the_size_asked(asked, executives)
+        sized_cut::at_the_size_asked(asked, executives, |_| ())
     } else {
         executives(body, order)
     };
