@@ -2446,6 +2446,31 @@ fn map_local_with_input(
             return None;
         }
     }
+    // Faces given by name alone pick no place, so `near` goes with the body the names are on: where
+    // the active component is placed for one of its own, else where that body's one placement is.
+    // The command refuses names of no one face itself.
+    if id == "solid.fillet"
+        && body.is_none()
+        && obj.get("near").is_some_and(|near| !near.is_null())
+        && let Some([Value::String(name), Value::String(_)]) = obj.get("between_faces").and_then(Value::as_array).map(Vec::as_slice)
+    {
+        let live = s.model.state();
+        let state = input.unwrap_or(&live);
+        if let Some(owner) = solidcraft_doc::naming::locate_one(state, None, name).ok().and_then(|hit| state.bodies.get(hit.body)) {
+            m.first = if s.doc.model_body_component(owner) == s.active_component {
+                Some(m.f.active)
+            } else {
+                let name = owner.definition_name();
+                let mut placements = m.f.bodies(s).iter().filter(|(_, own, _)| own == name).map(|(.., frame)| *frame);
+                let placed = placements.next();
+                if placements.next().is_some() {
+                    refuse(format!("`{name}` is placed more than once: name the placement `near` is on with `body`"));
+                    return None;
+                }
+                placed
+            };
+        }
+    }
     if id == "solid.vertex_chamfer"
         && obj.get("body").is_none_or(Value::is_null)
         && let Some(verts) = obj.get("vertices").and_then(Value::as_array)

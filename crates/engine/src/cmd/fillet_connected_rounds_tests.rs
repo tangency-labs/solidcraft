@@ -322,10 +322,15 @@ fn on_kernel<R>(kernel: &std::sync::Arc<WebKernel>, f: impl FnOnce() -> R) -> R 
 /// the walls `F2:side` and `F3:side` share no edge.
 fn two_bosses() -> Session {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner":[-30,-30,-10],"length":100,"width":60,"height":10,"body_name":"Block"}));
-    run(&mut s, "solid.cylinder", json!({"radius":15,"height":30,"operation":"join","targets":["Block"]}));
-    run(&mut s, "solid.cylinder", json!({"base":[40,0,0],"radius":15,"height":30,"operation":"join","targets":["Block"]}));
+    add_two_bosses(&mut s);
     s
+}
+
+/// [`two_bosses`], in the active component of `s`.
+fn add_two_bosses(s: &mut Session) {
+    run(s, "solid.box", json!({"corner":[-30,-30,-10],"length":100,"width":60,"height":10,"body_name":"Block"}));
+    run(s, "solid.cylinder", json!({"radius":15,"height":30,"operation":"join","targets":["Block"]}));
+    run(s, "solid.cylinder", json!({"base":[40,0,0],"radius":15,"height":30,"operation":"join","targets":["Block"]}));
 }
 
 /// The volume of [`two_bosses`] with a flat web `width` wide between the axes: the plate, the two
@@ -487,6 +492,63 @@ fn between_faces_asks_the_kernel_only_for_a_round_across_a_gap() {
         let FeatureKind::Fillet { style, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
         assert_eq!(*style, solidcraft_doc::FilletStyle::AcrossChamfer);
         assert!(kernel.asked.lock().unwrap().is_empty(), "{:?}", kernel.asked);
+    });
+}
+
+/// Faces given by name pick no place, so the point near the round goes with the body they are on,
+/// wherever its component stands: as with picked faces, and as with the body named. Of two
+/// placements neither is taken for the other.
+#[test]
+fn between_faces_apart_reads_the_point_on_the_body_of_the_named_faces() {
+    let kernel = std::sync::Arc::new(WebKernel::default());
+    on_kernel(&kernel, || {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+        add_two_bosses(&mut s);
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence":part["occurrence"],"translate":[0,100,0]}));
+        run(&mut s, "component.capture_position", json!({}));
+        let walls: Vec<String> =
+            solidcraft_doc::naming::face_names(s.model.state().body("Block").unwrap()).iter().filter(|n| n.ends_with(":side")).cloned().collect();
+        assert_eq!(walls.len(), 2, "{walls:?}");
+        let near = Vec3::new(20., -15., 15.);
+        for args in [
+            json!({"between_faces":walls}),
+            json!({"between_faces":walls,"body":"Block"}),
+            json!({"between_faces":[walls[0],[40,85,15]]}),
+            json!({"between_faces":[[0,85,15],[40,85,15]]}),
+        ] {
+            let mut p = args.clone();
+            p["radius"] = json!(10);
+            p["near"] = json!([20, 85, 15]);
+            run(&mut s, "solid.fillet", p);
+            assert_eq!(last_error(&s), None, "{args}");
+            assert_eq!(kernel.asked.lock().unwrap().last().unwrap().3, Some(near), "{args}");
+            let FeatureKind::Fillet { style, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
+            assert_eq!(*style, solidcraft_doc::FilletStyle::AcrossGap { near: Some(solidcraft_doc::Position(near)) }, "{args}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[0,300,0]}));
+        let before = s.doc.to_json();
+        let named = json!({"between_faces":walls,"radius":10,"near":[20,85,15]});
+        let err = s.execute("solid.fillet", &named).unwrap_err().to_string();
+        assert!(err.contains("`body`"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+        // Without a point the placements are alike, and the body named says which one is meant.
+        let far = json!({"between_faces":walls,"radius":10,"near":[20,385,15],"body":"Block (Part:2)"});
+        for (args, near) in [(json!({"between_faces":walls,"radius":10}), None), (far, Some(near))] {
+            run(&mut s, "solid.fillet", args);
+            assert_eq!(kernel.asked.lock().unwrap().last().unwrap().3, near);
+            run(&mut s, "edit.undo", json!({}));
+        }
+        // In the component itself its active placement is the one.
+        let copy = s.doc.occurrences.iter().map(|o| o.id).find(|id| json!(id) != part["occurrence"]).unwrap();
+        for (occurrence, y) in [(part["occurrence"].clone(), 85), (json!(copy), 385)] {
+            run(&mut s, "component.activate", json!({"component":part["component"],"occurrence":occurrence}));
+            run(&mut s, "solid.fillet", json!({"between_faces":walls,"radius":10,"near":[20,y,15]}));
+            assert_eq!(kernel.asked.lock().unwrap().last().unwrap().3, Some(near), "{occurrence}");
+            run(&mut s, "edit.undo", json!({}));
+        }
     });
 }
 
