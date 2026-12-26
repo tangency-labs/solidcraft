@@ -771,3 +771,31 @@ fn holes_in_a_lip_on_a_long_plate(id: &str, blend: &serde_json::Value) {
 fn a_shallow_hole_in_a_lip_on_a_long_plate_does_not_change_its_foot_s_round() {
     holes_in_a_lip_on_a_long_plate("solid.fillet", &json!({"edges": [[2, 0, 0]], "radius": 10}));
 }
+
+/// #39498: the opening the round has over a hole that leans by 0.3 degrees runs along the hole's axis,
+/// not straight out of the wall (0.195 mm³ apart here), however shallow the hole is.
+#[test]
+fn the_opening_over_a_hole_that_leans_a_little_runs_along_its_axis() {
+    let axis = [0.0, -0.999_986_292_247_427, -0.005_235_963_831_42];
+    for deep in [0.262, 0.06] {
+        let part = |hole_first: bool| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+            let section = json!([[-60, -22], [3.963_051, -22], [3.963_051, 6.663_187], [0, 6.663_187], [0, 0], [-60, 0]]);
+            run(&mut s, "sketch.line", json!({"points": section, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 600, "operation": "new", "body_name": "B"}));
+            let base = [308.892_169, -axis[1] * deep, 1.882_538 - axis[2] * deep];
+            let hole = json!({"base": base, "axis": axis, "radius": 1.350_005, "height": 60, "operation": "cut", "targets": ["B"]});
+            let round = json!({"edges": [[18, 0, 0]], "radius": 10.447_371});
+            let steps =
+                if hole_first { [("solid.cylinder", hole), ("solid.fillet", round)] } else { [("solid.fillet", round), ("solid.cylinder", hole)] };
+            for (id, params) in steps {
+                run(&mut s, id, params);
+            }
+            volume(&mut s)
+        };
+        let (after, before) = (part(true), part(false));
+        assert!((after - before).abs() < 1e-3, "{deep} deep: {after} against {before}");
+    }
+}

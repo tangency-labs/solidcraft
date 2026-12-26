@@ -29,9 +29,11 @@ use crate::prism::profile::{Loop2, Region2, Seg2};
 use crate::prism::section::plane_section_regions;
 use crate::query::api_queries::{face_get_boundary_loops, face_internal_point};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::surface::cone::Cone;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face_p4;
@@ -585,6 +587,10 @@ pub struct Raised {
     /// counterbore) is there as it is on the face where its edges are lines and circular arcs, and
     /// is left out where they are not.
     pub open: Vec<Region2>,
+    /// The mouths of those of these holes that lean a little ([`BORE_ASIDE`]), each with the two
+    /// directions of the plane square to the hole's axis it is drawn in, from the slab's origin: a
+    /// blend that covers one is open over it along that axis, their cross product.
+    pub open_aside: Vec<([Vec3; 2], Region2)>,
     /// The bores under those mouths, as they are [`BORE_BELOW`] of the reach further down, each
     /// [`WIDER`] wider where that holds it whole.
     pub open_wider: Vec<Region2>,
@@ -852,6 +858,20 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         let mut under = under_mouths.iter().filter(|h| {
             halfway.iter().any(|o| still(h, o, shallow)) && mouth.holds(middle(h)) == Some(true)
         });
+        // the axis tells a small lean however shallow the hole is, up to the angle `still` lets by
+        // over half the depth
+        let leans = hole_axis(k, b, c, rim)?.filter(|a| {
+            let aside = a.cross(up).length();
+            aside > SQUARE && aside <= 2.0 * BORE_ASIDE
+        });
+        let outer = match leans {
+            None => None,
+            Some(axis) => aside_outline(k, b, c, rim, axis, tol)?,
+        };
+        if let Some(aside) = outer {
+            out.open_aside.push(aside);
+            continue;
+        }
         let column = match (under.next(), under.next()) {
             (None, _) => None,
             (Some(hole), None) if same_outline(mouth, hole, tol) => Some(hole.reversed()),
@@ -940,8 +960,160 @@ fn same_outline(mouth: &Loop2, hole: &Loop2, tol: f64) -> bool {
         })
 }
 
+/// The axis of the hole with the mouth `rim` in the face of `c`, a unit vector out of the face: that
+/// of the cylinders and cones beside its edges, or the direction all its flat walls run along. `None`
+/// where they have no one such direction, or a wall is any other surface.
+fn hole_axis(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+) -> Result<Option<Vec3>> {
+    let mut axis: Option<Vec3> = None;
+    let mut flat: Vec<Vec3> = Vec::new();
+    for &(e, _) in rim {
+        for wall in edge::faces(b, e, None)?
+            .into_iter()
+            .filter(|&f| f != c.face)
+        {
+            let here = match wall_support(k, b, wall)? {
+                Some(AnalyticSupport::Plane { placement, .. }) => {
+                    flat.push(placement.z_axis());
+                    continue;
+                }
+                Some(
+                    AnalyticSupport::Cylinder { placement, .. }
+                    | AnalyticSupport::Cone { placement, .. },
+                ) => placement.z_axis(),
+                _ => return Ok(None),
+            };
+            if axis.is_some_and(|a| a.cross(here).length() > SQUARE) {
+                return Ok(None);
+            }
+            axis = Some(here);
+        }
+    }
+    let first = flat.first().copied();
+    let crossed = first.and_then(|n| {
+        let across = flat.iter().map(|m| n.cross(*m));
+        across.max_by(|a, b| a.length().total_cmp(&b.length()))
+    });
+    let Some(Ok(axis)) = axis.or(crossed).map(Vec3::unitize) else {
+        return Ok(None);
+    };
+    if flat.iter().any(|n| n.dot(axis).abs() > SQUARE) {
+        return Ok(None);
+    }
+    let out = axis.dot(c.along.cross(c.across)) < 0.0;
+    Ok(Some(if out { -axis } else { axis }))
+}
+
+/// What the surface of `wall` is, where it is a plane, a cylinder or a cone: as the face says, or as
+/// the net of one that says nothing shows (a boolean may leave a drilled wall as its exact net alone).
+fn wall_support(k: &Kernel, b: &Brep, wall: FaceId) -> Result<Option<AnalyticSupport>> {
+    let Some(surface) = b.face(wall)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let named = AnalyticSupport::of(surface);
+    let made;
+    let net = match surface.kind() {
+        SurfaceKind::BSpline(net) => net,
+        SurfaceKind::SurfOfExtrusion(extrusion) => {
+            made = extrusion.base_with_nurb(k)?;
+            &made
+        }
+        _ => return Ok(named),
+    };
+    // what the readers can't tell is none
+    let cylinder = Cone::is_nurb_surface_cylinder(k, net, 1.0).ok().flatten();
+    let read = cylinder.or_else(|| Cone::is_nurb_surface_cone(k, net, 1.0).ok().flatten());
+    Ok(read.and_then(|c| AnalyticSupport::of(&Surface::from(c))))
+}
+
+/// The opening along `axis` over the hole with the mouth `rim` in the face of `c`: the two directions of
+/// the plane square to the axis, from the slab's origin, and the outline in it. Where a wall beside the
+/// mouth is a cone and another a cylinder (a countersink that leans: part of its rim lies on each), the
+/// whole circle of the widest such cylinder, where it holds the mouth. `None` where the outline is not
+/// of lines and arcs.
+fn aside_outline(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+    axis: Vec3,
+    tol: f64,
+) -> Result<Option<([Vec3; 2], Region2)>> {
+    let Ok(along) = (c.along - axis * axis.dot(c.along)).unitize() else {
+        return Ok(None);
+    };
+    let aside = CarriedFace {
+        along,
+        across: axis.cross(along),
+        ..*c
+    };
+    let mut cone = false;
+    let mut circle: Option<(Point2, f64)> = None;
+    let mut points = Vec::new();
+    let flat = |p: Point3| {
+        let d = p - c.origin;
+        Point2::new(d.dot(aside.along), d.dot(aside.across))
+    };
+    for &(e, _) in rim {
+        if let Some((middle, radius)) = wall_circle(k, b, &aside, e)? {
+            if circle.is_none_or(|(_, widest)| radius > widest) {
+                circle = Some((flat(middle), radius));
+            }
+        }
+        if let Some(curve) = b.edge(e)?.curve.as_ref() {
+            let span = edge::interval(b, e)?;
+            for part in [0.0, 0.25, 0.5, 0.75] {
+                points.push(flat(curve.evaluate_point(k, span.evaluate(part))?));
+            }
+        }
+        for wall in edge::faces(b, e, None)? {
+            let here = wall_support(k, b, wall)?;
+            cone = cone || matches!(here, Some(AnalyticSupport::Cone { .. }));
+        }
+    }
+    let outer = if cone {
+        circle
+            .filter(|(center, radius)| {
+                points.iter().all(|p| {
+                    crate::math::det::hypot(p.x - center.x, p.y - center.y) <= radius + 10.0 * tol
+                })
+            })
+            .map(|(center, radius)| Loop2 {
+                segs: vec![Seg2::Arc {
+                    center,
+                    radius,
+                    start: 0.0,
+                    sweep: TAU,
+                }],
+            })
+    } else {
+        mouth_outline(k, b, &aside, rim, tol)?
+    };
+    let holes = Vec::new();
+    Ok(outer.map(|outer| ([aside.along, aside.across], Region2 { outer, holes })))
+}
+
+/// The circle, as its middle and radius, that the edge `e` of the face of `c` lies on seen along the
+/// normal of `c`'s frame, where the wall beside it is a cylinder about that direction.
+fn wall_circle(k: &Kernel, b: &Brep, c: &CarriedFace, e: EdgeId) -> Result<Option<(Point3, f64)>> {
+    let up = c.along.cross(c.across);
+    for wall in edge::faces(b, e, None)? {
+        if let Some(AnalyticSupport::Cylinder { placement, radius }) = wall_support(k, b, wall)? {
+            if placement.z_axis().cross(up).length() <= SQUARE {
+                return Ok(Some((placement.origin(), radius)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The loop `rim` of the face of `c` in the frame of its slab, turning to the left, each edge as the
-/// line or the circular arc it is within `tol`; `None` where one is neither.
+/// line or the circular arc it is within `tol`, or the arc its wall is ([`wall_circle`]); `None` where
+/// one is neither. In a frame turned from the face's, the loop as it is seen along that frame's normal.
 fn mouth_outline(
     k: &Kernel,
     b: &Brep,
@@ -973,10 +1145,16 @@ fn mouth_outline(
             });
             continue;
         }
-        let Some((place, radius, ..)) = curve.is_arc(k, 32, tol)? else {
+        let arc = match wall_circle(k, b, c, e)? {
+            None => curve
+                .is_arc(k, 32, tol)?
+                .map(|(place, radius, ..)| (place.origin(), radius)),
+            circle => circle,
+        };
+        let Some((middle, radius)) = arc else {
             return Ok(None);
         };
-        let center = flat(place.origin());
+        let center = flat(middle);
         let angle = |p: Point2| crate::math::det::atan2(p.y - center.y, p.x - center.x);
         let start = angle(point(0)?);
         let (mut sweep, mut last) = (0.0, start);

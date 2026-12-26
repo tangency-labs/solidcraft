@@ -362,9 +362,10 @@ pub enum OverHoles<B> {
 /// face carried on instead ([`carry_on`]) the blend runs on past the face's end and is cut off
 /// square there (solidcraft#39498). So the holes are closed with thin lids under their faces,
 /// `blend` made on that body, and what it adds, less the holes' own columns straight out of their
-/// faces, joined to `body`: the blend as it is without the holes, less the holes. A hole at an
-/// angle to its face, one no deeper than the kernel reads it, or one wider at a mouth that is not
-/// made of lines and arcs, has no such column, and is refused where the blend builds. Where a face ends so near the contact line that the blend is as good as
+/// faces, joined to `body`: the blend as it is without the holes, less the holes. The column of one
+/// that leans a little runs along its axis. A hole at a greater angle, one no deeper than the kernel
+/// reads it, or one wider at a mouth that is not made of lines and arcs, has no such column, and is
+/// refused where the blend builds. Where a face ends so near the contact line that the blend is as good as
 /// level with it there ([`Raised::ledge`]), what can't be built this way is left to [`carry_on`],
 /// whose blend then has no ledge. Else only the faces that hold the whole contact line are carried
 /// on for it: the blend then still rolls on over the end of the other. `found`: the edge's faces, as [`super::carried_faces`] gives them;
@@ -433,7 +434,8 @@ fn over_holes<O: CarryOnOps>(
     let Ok(rounded) = blend(&closed) else {
         return Ok(OverHoles::No);
     };
-    if faces.iter().any(|(_, r)| r.open.len() != r.lids.len()) {
+    let open = |r: &Raised| r.open.len() + r.open_aside.len() == r.lids.len();
+    if !faces.iter().all(|(_, r)| open(r)) {
         return Ok(OverHoles::Refused);
     }
     let what = "taking the material the blend adds without the holes";
@@ -448,10 +450,17 @@ fn over_holes<O: CarryOnOps>(
         [bounds.max.x, bounds.max.y, bounds.max.z],
         size,
     );
-    for (c, raised) in faces.iter().filter(|(_, r)| !r.open.is_empty()) {
-        let columns = ops
-            .extrude(&plane(c), &raised.open, room.below, room.room)
-            .map_err(failed(what))?;
+    for (c, raised) in faces {
+        let mut columns = Vec::new();
+        if !raised.open.is_empty() {
+            let square = ops.extrude(&plane(c), &raised.open, room.below, room.room);
+            columns = square.map_err(failed(what))?;
+        }
+        for (plane, outline) in &raised.open_aside {
+            let one = std::slice::from_ref(outline);
+            let leaning = ops.extrude(plane, one, room.below, room.room);
+            columns.extend(leaning.map_err(failed(what))?);
+        }
         for column in &columns {
             added = ops
                 .boolean(&added, column, CarryOnBool::Cut)
