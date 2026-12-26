@@ -475,8 +475,20 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 /// step runs as `engine.execute` runs it; the first failure stops the batch and, with
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
-/// can send the steps one by one instead.
+/// can send the steps one by one instead. A dry run (`discard`) leaves the user's library picks as
+/// they were: its client puts back only the design.
 fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
+    let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
+    let outcome = checked_batch(app, q);
+    if let Some(held) = held {
+        held.put_back(&mut app.preferences);
+        crate::library_picks::sync(&mut app.session, &app.preferences);
+    }
+    outcome
+}
+
+/// [`batch`], its picks held.
+fn checked_batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let steps = &q.commands;
     if steps.len() > MAX_BATCH {
         return err(format!("engine.batch: commands must be an array of at most {MAX_BATCH} steps"));
@@ -1781,7 +1793,9 @@ fn ui_triad(app: &SolveApp) -> Outcome {
 
 /// `ui.confirm {accept?}`: the Delete confirmation.
 fn ui_confirm(app: &mut SolveApp, q: params::Confirm) -> Outcome {
-    let Some(a) = q.accept else { return ok(json!({"pending": app.menu.confirm.as_ref().map(|c| c.report.clone())})) };
+    let Some(a) = q.accept else {
+        return ok(json!({"pending": app.menu.confirm.as_ref().filter(|c| c.session == app.session.uid).map(|c| c.report.clone())}));
+    };
     if crate::delete::confirm(app, a) { ok(json!({"accepted": a})) } else { err("nothing is waiting for a confirmation") }
 }
 
@@ -2726,10 +2740,13 @@ pub(crate) struct BackgroundSavedEvent {
     pub(crate) disk: Option<Value>,
 }
 
-/// Window-wide read-only configuration and shared collectors passed to background-tab tool
-/// execution without borrowing the foreground tab's session, camera, or UI state.
+/// Window-wide configuration and shared collectors passed to background-tab tool execution
+/// without borrowing the foreground tab's session, camera, or UI state. All of the configuration
+/// is only read, except the user's libraries and library picks ([`crate::library_picks::keep`]).
 pub(crate) struct BackgroundContext<'a> {
-    pub(crate) preferences: &'a crate::prefs::Prefs,
+    pub(crate) preferences: &'a mut crate::prefs::Prefs,
+    /// The user's libraries, which each command reads and a library write updates.
+    pub(crate) library_places: &'a mut crate::library_places::Places,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,
     pub(crate) viewport_dark: bool,
@@ -2749,6 +2766,9 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,
+    /// A look was starred, or its star taken away: the Render library lists its favourites again
+    /// once the pass ends.
+    pub(crate) starred_look: bool,
     /// While an agent's batch runs on this tab: the answers of the readings it starts with,
     /// computed ahead on a copy ([`crate::control_job::ReadAnswers`]), which those steps take
     /// rather than computing them on the window thread.
@@ -3077,6 +3097,8 @@ fn execute_background(
     session.view_up_axis = cam.up;
     crate::print_face_ui::sync(session, bg.preferences);
     crate::dialogs_library::sync(session, bg.preferences);
+    crate::library_picks::sync(session, bg.preferences);
+    crate::library_places::give(session, bg.library_places);
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
@@ -3088,6 +3110,18 @@ fn execute_background(
     let result = match bg.read_answers.as_ref().and_then(|answers| answers.take(session, id, &params)) {
         Some(reply) => Ok(reply),
         None => session.execute(id, &params).map_err(|e| e.to_string()),
+    };
+    // The user's libraries and library picks, as the window's own commands keep them.
+    let result = match result {
+        Ok(v) if crate::library_places::writes(id) => {
+            crate::library_places::adopt(session, bg.library_places);
+            Ok(v)
+        }
+        Ok(v) if crate::library_picks::takes(id) => crate::library_picks::keep(bg.preferences, id, &v).map(|starred_look| {
+            bg.starred_look |= starred_look;
+            v
+        }),
+        result => result,
     };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
     // A line of the log, as the shown design's commands have.
@@ -3190,9 +3224,14 @@ fn batch_background(
         }
     }
     let answers = bg.read_answers.clone();
-    ok(batch_on(session, &q, answers.as_deref(), |session, id, params| {
+    let held = q.discard.then(|| crate::library_picks::Held::of(bg.preferences));
+    let reply = batch_on(session, &q, answers.as_deref(), |session, id, params| {
         execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)
-    }))
+    });
+    if let Some(held) = held {
+        held.put_back(bg.preferences);
+    }
+    ok(reply)
 }
 
 /// The steps of a batch run on `session`, each by `run`, as the window runs them: a background
