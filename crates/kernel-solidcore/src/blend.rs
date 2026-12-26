@@ -4862,6 +4862,20 @@ mod tests {
         assert!(volumes.windows(2).all(|w| matches!(w, [a, b] if b > a)), "{volumes:?}");
     }
 
+    /// The same round at sizes between those: joining what it adds to the body left the body open
+    /// to the outside, and the round came from the fallback that records no face history. Joined
+    /// the other way round it builds (#29354).
+    #[test]
+    fn a_g2_round_at_the_boss_foot_keeps_its_history_where_the_first_join_leaks() {
+        let body = boss_on_rounded_plate();
+        for r in [6.8, 6.85] {
+            let round = fillet_g2(&body, &[BOSS_EDGE], r).unwrap_or_else(|e| panic!("G2 {r}: {e}"));
+            assert!(round.history().is_some(), "G2 {r}: no face history");
+            let valid = crate::validity(&round);
+            assert!(valid.ok(), "G2 {r}: {valid:?}");
+        }
+    }
+
     /// A search where every candidate is refused as too large keeps the smallest size it tried
     /// and that candidate's own refusal, and builds nothing: the caller can describe the
     /// smallest candidate's failure instead of repeating the first refusal's estimate.
@@ -5168,8 +5182,8 @@ mod tests {
     /// #38239: a ball of radius 25 with a bore of radius 15 along y, its axis 8 above the centre, both
     /// rims chamfered 5. The wall between the rims is `2 sqrt(625 - 23^2) = 2 sqrt 96` where it is
     /// narrowest, and the chamfer's estimate a quarter of that, 4.89898.
-    /// The search names the size it named before (4.896, the first row of the issue with #37488),
-    /// in a few chamfers where halving from 5 takes 12.
+    /// Sizes go by whole thousandths, and the last one under that is 4.898: the search names it, in
+    /// a few chamfers where halving from 5 takes 12.
     #[test]
     fn the_largest_chamfer_of_a_bored_ball_s_rims_is_found_in_a_few_chamfers() {
         let ball = crate::sphere(Vec3::ZERO, 25.0).unwrap();
@@ -5185,7 +5199,7 @@ mod tests {
         let estimate = chamfer_estimate(&body, &rims).expect("a rim between a ball and a bore");
         assert!((estimate - 0.5 * 96.0_f64.sqrt()).abs() < 1e-6, "{estimate}");
         let search = chamfer_max_why(&body, &rims, 5.0, None).unwrap();
-        assert_eq!(search.found.map(|f| f.0), Some(4896.0 * 0.001));
+        assert_eq!(search.found.map(|f| f.0), Some(4898.0 * 0.001));
         assert!(search.tried <= 5, "{} chamfers", search.tried);
         // no estimate for an edge between other faces
         let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
