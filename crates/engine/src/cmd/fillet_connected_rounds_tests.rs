@@ -164,6 +164,40 @@ fn between_faces_refuses_invalid_pairs_without_changing_the_design() {
     }
 }
 
+/// #38226: a block cut by four slanted planes through one point, and two neighbouring edges rounded
+/// there. The two edges are pieces of one curve that bends at the point. Rounding put the end of a
+/// piece on one side of the bend or the other, by the size of the sketches the planes were cut
+/// with, and at every third size the fillet was refused. The sketches only have to reach past the
+/// block, so their size may change nothing.
+///
+/// The block inside the four planes has 4991.786206 mm³, and the rounds of 0.298 mm take 0.078407
+/// off: the integral is worked out at `uneven_corner` in solidcore's blend tests.
+#[test]
+fn two_rounds_at_an_uneven_four_plane_corner_build_at_every_size_of_its_sketches() {
+    let planes = [
+        ([-0.937_243_386_695_957_5, -0.348_675_829_524_634_4, 0.0], [0.030_623_081_735_515_05, -0.082_315_085_837_727_86, 0.996_135_760_581_130_6]),
+        ([-0.675_117_652_329_947_9, 0.737_710_075_512_392_3, 0.0], [-0.194_740_781_356_677_97, -0.178_217_627_068_605_2, 0.964_528_125_810_038_8]),
+        ([-0.699_047_282_091_671_6, 0.715_075_448_746_666_8, 0.0], [0.183_241_366_417_257_02, 0.179_134_075_131_879_15, 0.966_609_323_749_871]),
+        ([-0.546_843_821_307_226_4, -0.837_234_635_629_767_9, 0.0], [-0.094_254_674_567_275_17, 0.061_562_893_152_010_45, 0.993_642_826_426_564_2]),
+    ];
+    for half in [40.0, 48.5, 50.2, 60.0, 67.2, 79.1] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-10, -20, -10], "length": 20, "width": 24, "height": 20, "operation": "new", "body_name": "A"}));
+        for (i, (x, y)) in planes.iter().enumerate() {
+            let name = format!("P{i}");
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": x, "y_dir": y}, "name": name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-half, -half], "p1": [half, half]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": name, "distance": 80, "operation": "cut", "targets": ["A"]}));
+        }
+        let edges = json!([[-1.299_636_905_085_343_8, -0.953_849_855_369_586_4, 5.0], [-1.062_725_476_158_241_6, -0.865_713_422_317_516_1, 5.0]]);
+        run(&mut s, "solid.fillet", json!({"body": "A", "edges": edges, "radius": 0.298}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{half}: {:?}", s.model.results);
+        let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - 4_991.707_800).abs() < 1e-3, "{half}: {got}");
+    }
+}
+
 /// Refs #9582: replay the reported two vertical edges, rather than a different round.
 #[test]
 fn reported_two_edge_round_on_a_74_by_50_by_45_block() {

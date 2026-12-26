@@ -292,16 +292,30 @@ pub(crate) fn classify(
     }))
 }
 
+/// How far inside an edge's interval, as a share of it, [`leaving`] reads the edge's direction:
+/// far past the rounding of the interval's ends, and too short for a curve to turn.
+const JUST_INSIDE: f64 = 1.0e-9;
+
 /// The tangent of the edge of `eu` where it leaves `vertex`, pointing away from it: the
 /// curve's first derivative at the end of the edge's interval at `vertex` (its start when
 /// `vertex` is its start vertex), negated at the interval's end.
+///
+/// It is read [`JUST_INSIDE`] the interval. An edge split off at a bend keeps the whole curve,
+/// so the vertex is at the bend, and rounding can put the interval's end on either side of it.
+/// At the end itself the direction can be that of the piece past the vertex, which is another
+/// edge's (tangency-labs/solidcraft#38226).
 fn leaving(k: &Kernel, target: &Brep, eu: EdgeuseId, vertex: VertexId) -> Result<Vec3> {
     let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, eu))?;
     let curve = edge::curve(target, e)?.ok_or_else(|| edge_without_curve(OP_CLASSIFY, e))?;
     let ivl = edge::interval(target, e)?;
     let at_start = edge::start_vertex(target, e)? == Some(vertex);
-    let t = if at_start { ivl.min() } else { ivl.max() };
-    let derivs = curve.evaluate(k, t, 1, !at_start, true)?;
+    let share = if at_start {
+        JUST_INSIDE
+    } else {
+        1.0 - JUST_INSIDE
+    };
+    // (the piece that starts at a bend is the one "from the left" there)
+    let derivs = curve.evaluate(k, ivl.evaluate(share), 1, at_start, true)?;
     let d = derivs.get(1).copied().ok_or_else(|| {
         missing_defect(
             OP_CLASSIFY,
