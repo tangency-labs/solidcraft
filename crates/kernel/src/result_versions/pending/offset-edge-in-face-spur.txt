@@ -1,1 +1,0 @@
-offset: a spur of a face pair's curve on an edge of one body and in a face of the other, ending where no other curve does, is dropped from the intersection loop (#30859)

@@ -1,0 +1,78 @@
+# Windows Clippy: does the workspace compile, and pass its lints, for Windows? Linux Clippy never
+# sees code under `#[cfg(windows)]`, and the Windows jobs in ci.yml (D3D12 shaders, app build and
+# startup) run only in the merge queue and nightly: an `unsafe` line inside
+# `#[cfg(target_os = "windows")]` passed every pull request check, and broke all three Windows
+# builds of 0.69.1.
+#
+# A Linux runner cross-checks it: `cargo xwin clippy` for x86_64-pc-windows-msvc, with Microsoft's
+# headers and import libraries (cargo-xwin downloads them) for the build scripts that compile C.
+# The libraries and binaries that ship, not the test targets; nothing is linked or run.
+#
+# ci.yml calls it (workflow_call) for every approved pull request, merge group and batch that
+# changes code, and its required `ci` check fails with it. The `release` branch, which can hold
+# commits that never landed on main, runs it on every push, beside release.yml.
+name: Windows check
+
+on:
+  workflow_call:
+  push:
+    branches: [release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  clippy:
+    name: Windows Clippy
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
+    env:
+      # On the target/ disk, so that only a cold disk downloads the SDK (about 1 GB unpacked).
+      XWIN_CACHE_DIR: ${{ github.workspace }}/target/xwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/merge-main
+      - name: Size parallel compiles to the job's memory
+        run: scripts/ci/build-jobs.sh
+      # What the build scripts call for this target: clang (cargo-xwin runs it as
+      # clang-cl) and llvm-lib for C code, llvm-rc for the app's icon and version resource.
+      - name: Install clang, llvm-lib and llvm-rc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18
+          for tool in clang llvm-lib llvm-rc; do test -x "/usr/lib/llvm-18/bin/$tool"; done
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      # target/ from main's last build (ci.yml, WARM_TARGET); only main commits it.
+      - name: Mount the build directory
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
+        continue-on-error: true
+        with:
+          key: ${{ github.repository }}-target-v1-windows-check
+          path: ${{ github.workspace }}/target
+          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      - name: Mark what changed since the build directory's tree
+        run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
+      # The registry and git checkouts only: target/ is on the disk above.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> target/not-cached"
+          key: windows-check
+          cache-targets: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-xwin@0.23.1
+      - name: Clippy for Windows
+        run: cargo xwin clippy --workspace --profile ci --locked --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Seal the build directory
+        if: success() && github.ref == 'refs/heads/main'
+        run: python3 -I scripts/ci/warm_target.py seal --target target

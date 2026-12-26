@@ -7,7 +7,7 @@
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::Measures;
 use solidcraft_kernel_api::OpKind;
-use solidcraft_kernel_api::pull_side::{FaceFacts, Pull};
+use solidcraft_kernel_api::pull_side::{FaceFacts, NormalsPast, Pull};
 use solidcraft_kernel_api::record::{Plane, Vec3};
 
 pub use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, TopoCounts};
@@ -136,6 +136,20 @@ pub fn box_levels(b: &Body, plane: &Plane) -> Result<[f64; 2]> {
     }
 }
 
+/// Whether a solid's exact box is strictly behind the plane, clear of the half-space,
+/// edge-fitting and model tolerances. A mesh or surface never authorizes skipping a cut.
+///
+/// # Errors
+/// A body with no exact box or no available measurement backend.
+pub fn box_clear_behind_plane(b: &Body, plane: &Plane) -> Result<bool> {
+    if b.is_mesh() || b.is_surface() {
+        return Ok(false);
+    }
+    let bounds = b.exact_bounds()?;
+    let clearance = [b.planar_edges_tolerance(), b.tolerance()];
+    Ok(bounds.half_space_side(box_levels(b, plane)?, Some(clearance)) == Some(false))
+}
+
 /// Whether some of `b` lies more than `tol` past `plane` (along its normal).
 ///
 /// # Errors
@@ -174,6 +188,21 @@ pub fn pull_side_facts(b: &Body, pull: &Pull) -> Result<Vec<FaceFacts>> {
         Which::Solidcore => Solidcore.pull_side_facts(b, pull),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("pull_side_facts")),
+    }
+}
+
+/// Whether each face of `b` in `faces` (its face order) has an outward normal that turns more
+/// than `angle` (radians) from `pull`'s direction anywhere on it, in order ([`NormalsPast`]).
+///
+/// # Errors
+/// A body the kernel cannot read exactly (a mesh body), a pull with no direction, an angle
+/// outside a half turn, a face the body doesn't have.
+pub fn normals_past(b: &Body, faces: &[usize], pull: &Pull, angle: f64) -> Result<Vec<NormalsPast>> {
+    match which(OpKind::Measure) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.normals_past(b, faces, pull, angle),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("normals_past")),
     }
 }
 

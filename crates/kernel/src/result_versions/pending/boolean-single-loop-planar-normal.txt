@@ -1,1 +1,0 @@
-boolean: single-loop 2D planar region booleans use the certified chord area normal (#32151)

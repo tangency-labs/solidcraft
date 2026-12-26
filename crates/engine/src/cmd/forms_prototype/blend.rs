@@ -54,6 +54,8 @@ fn definition(object: &Object, file: &str) -> Definition {
         matching: None,
         profile: None,
         pipe: None,
+        frozen: Default::default(),
+        result: None,
     }
 }
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {

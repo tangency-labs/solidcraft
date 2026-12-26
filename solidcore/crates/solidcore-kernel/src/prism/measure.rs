@@ -13,9 +13,10 @@
 //!   axis along it; an extrusion along it; or a net ruled along it (degree one across, each
 //!   pair of rows a translation along the direction within its hull's bound). Each wall stands
 //!   on cap edges at both levels (its support read in the frame is the cap's), its other edges
-//!   lines along the direction.
+//!   straight segments along the direction (lines, or degree-one two-point splines).
 //! - **The section:** the caps' loops matched one to one; a convex straight outline or a circle
-//!   with separated round holes (the profiles the separation proof covers).
+//!   with separated round holes, or a convex outline of lines and arcs with no holes (the
+//!   profiles the separation proof covers). The paired-riser query separately admits simple line/arc outlines.
 //! - **The volume:** the section's area interval, widened by the strip the corridor allows,
 //!   times the height's interval.
 //!
@@ -39,6 +40,7 @@ use crate::eval::Frame;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
+use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::NOW;
 use crate::query::api_queries::{brep_is_manifold_solid, face_get_boundary_loops, get_faces};
@@ -140,6 +142,18 @@ fn net_of(s: &Surface) -> Option<Net> {
     let SurfaceKind::BSpline(b) = s.kind() else {
         return None;
     };
+    net(b)
+}
+
+/// [`net_of`] of a spline surface, or of the one an extrusion is written as.
+fn net_of_extruded(s: &Surface) -> Option<Net> {
+    match s.kind() {
+        SurfaceKind::SurfOfExtrusion(x) => net(&x.base),
+        _ => net_of(s),
+    }
+}
+
+fn net(b: &BSplineSurface) -> Option<Net> {
     let nurb = b.gw_nurb()?;
     let rows = nurb
         .rows()
@@ -440,7 +454,8 @@ fn cap_loop(
 }
 
 /// Does the wall `surface` carry the cap boundary `cap` (read in the frame at level `level`)
-/// between the cap levels `levels`, its own heights `wall_levels`?
+/// between the cap levels `levels`, its own heights `wall_levels`? An extrusion is read where
+/// `extruded` ([`section_extruded`]).
 #[allow(clippy::too_many_arguments)]
 fn wall_supports_cap(
     k: &Kernel,
@@ -451,6 +466,7 @@ fn wall_supports_cap(
     frame: &Frame,
     levels: (f64, f64),
     tol: f64,
+    extruded: bool,
     work: &mut usize,
 ) -> Option<bool> {
     let spans = |ha: f64, hb: f64| {
@@ -496,7 +512,12 @@ fn wall_supports_cap(
         }
         return Some(on_circle(to_local(frame, o), radius));
     }
-    let (points, u_knots, v_knots) = net_of(surface)?;
+    let net = if extruded {
+        net_of_extruded(surface)
+    } else {
+        net_of(surface)
+    };
+    let (points, u_knots, v_knots) = net?;
     let (rows, cols) = (points.len(), points.first()?.len());
     *work = work.checked_sub(rows.checked_mul(cols)?.checked_mul(4)?)?;
     for transpose in [false, true] {
@@ -600,6 +621,7 @@ struct Certificate {
     volume: Interval,
     lo: f64,
     hi: f64,
+    lean: f64,
 }
 
 struct FaceInfo {
@@ -607,7 +629,21 @@ struct FaceInfo {
     walk: Walk,
 }
 
+type MaterialCheck = fn(&[CapLoop], f64, &mut usize) -> Option<()>;
+
 fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Option<Certificate> {
+    certificate_with_material(k, b, size, frame, tol, separated_material, false)
+}
+
+fn certificate_with_material(
+    k: &Kernel,
+    b: &Brep,
+    size: f64,
+    frame: &Frame,
+    tol: f64,
+    material: MaterialCheck,
+    extruded: bool,
+) -> Option<Certificate> {
     if !brep_is_manifold_solid(b).ok()? {
         return None;
     }
@@ -709,6 +745,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
     let mut controls = 262_144usize;
     // the cap reading, the support reading and their <= 8 tol comparison, beside the walls'
     let mut corridor = tol * 16.0;
+    let mut lean: f64 = 0.0;
     let top_edges: BTreeSet<EdgeId> = face_edges(&faces.get(top.0)?.walk).collect();
     let bottom_edges: BTreeSet<EdgeId> = face_edges(&faces.get(bottom.0)?.walk).collect();
     for &wall in &walls {
@@ -718,6 +755,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
         if variation > tol * 8.0 {
             return None;
         }
+        lean = lean.max(variation / height_);
         corridor = corridor.max(tol * 16.0 + variation);
         if corridor > tol * 24.0 {
             return None;
@@ -742,6 +780,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
                     frame,
                     (bottom.1, top.1),
                     tol,
+                    extruded,
                     &mut work,
                 )? {
                     return None;
@@ -753,7 +792,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
                 }
                 continue;
             }
-            if !matches!(run.curve.kind(), crate::curve::curve::CurveKind::Line(_)) {
+            if !straight_run(run.curve) {
                 return None;
             }
             let (p, q) = (
@@ -767,6 +806,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
             if delta.cross(d).length() > corridor || delta.dot(d).abs() < height_ - tol * 8.0 {
                 return None;
             }
+            lean = lean.max(delta.cross(d).length() / delta.dot(d).abs());
         }
         if upper == 0 || upper != lower_count {
             return None;
@@ -788,7 +828,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
     if count > 8192 || area.lo <= 0.0 {
         return None;
     }
-    separated_material(&loops, corridor * 16.0, &mut pair_work)?;
+    material(&loops, corridor * 16.0, &mut pair_work)?;
     // each boundary's corridor adds at most a two-sided strip and four end discs
     #[allow(clippy::cast_precision_loss)]
     let strip = 2.0 * length * corridor + 4.0 * PI * count as f64 * corridor * corridor;
@@ -799,7 +839,9 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
     let lo = (area.lo - strip) * (height_ - h_error);
     let hi = (area.hi + strip) * (height_ + h_error);
     let volume = Interval::enclosing((lo + hi) * 0.5, (hi - lo) * 0.5)?;
-    if volume.lo <= 0.0 || volume.hi - volume.lo > 0.001 {
+    // (the enclosure's width grows with the body: the corridor's strip times its height, a few
+    // parts in 1e8 of its volume; past a thousandth of a mm^3 it is held to a millionth of it)
+    if volume.lo <= 0.0 || volume.hi - volume.lo > 0.001_f64.max(volume.lo * 1e-6) {
         return None;
     }
     Some(Certificate {
@@ -807,6 +849,7 @@ fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Opti
         volume,
         lo: bottom.1,
         hi: top.1,
+        lean,
     })
 }
 
@@ -819,6 +862,14 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
         return None;
     }
     let outer_circle = circle(&outer.segments, clearance);
+    // A convex outline of lines and arcs with no holes (a rounded rectangle): one turn, every
+    // joint tangent or turning left, so the outline is simple.
+    if outer_circle.is_none()
+        && loops.len() == 1
+        && outer.segments.iter().any(|s| matches!(s, Seg2::Arc { .. }))
+    {
+        return convex_outline(&outer.segments, clearance, work);
+    }
     if outer_circle.is_none() {
         *work = work.checked_sub(outer.segments.len().checked_mul(outer.segments.len())?)?;
         for s in &outer.segments {
@@ -886,6 +937,171 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
     Some(())
 }
 
+/// One simple line/arc outer loop of winding one, with separated circular holes inside it.
+fn paired_riser_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Option<()> {
+    let mut outers = loops.iter().filter(|l| l.area.lo > 0.0);
+    let outer = outers.next()?;
+    if outers.next().is_some() {
+        return None;
+    }
+    let outer_circle = circle(&outer.segments, clearance);
+    if outer_circle.is_none() {
+        *work = work.checked_sub(outer.segments.len().checked_mul(outer.segments.len())?)?;
+        if super::profile::loop_crosses(&outer.segments, &[], clearance) {
+            return None;
+        }
+        let direction = |s: &Seg2, end: bool| -> Option<Vec2> {
+            match *s {
+                Seg2::Line { a, b } => Some(b - a),
+                Seg2::Arc { start, sweep, .. } => {
+                    let angle = start + if end { sweep } else { 0.0 };
+                    Some(Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum())
+                }
+                _ => None,
+            }
+        };
+        let mut turn = 0.0;
+        let mut angular_error = 0.0;
+        let next = outer.segments.iter().cycle().skip(1);
+        for (i, (s, nx)) in outer.segments.iter().zip(next).enumerate() {
+            let length = match *s {
+                Seg2::Line { a, b } => a.distance(b),
+                Seg2::Arc { radius, sweep, .. } => {
+                    turn += sweep;
+                    radius * sweep.abs()
+                }
+                _ => return None,
+            };
+            if length <= clearance {
+                return None;
+            }
+            let x = direction(s, true)?;
+            let y = direction(nx, false)?;
+            turn += det::atan2(cross2(x, y), x.dot(y));
+            angular_error += clearance * 8.0 / length + 256.0 * f64::EPSILON;
+            for (j, t) in outer.segments.iter().enumerate() {
+                if i != j && s.start().distance(t.start()) <= clearance {
+                    return None;
+                }
+            }
+        }
+        if angular_error > 1e-3 || (turn - TAU).abs() > angular_error {
+            return None;
+        }
+    }
+    let mut holes: Vec<(Point2, f64)> = Vec::new();
+    for lp in loops {
+        if std::ptr::eq(lp, outer) {
+            continue;
+        }
+        if lp.area.hi >= 0.0 {
+            return None;
+        }
+        let (center, radius) = circle(&lp.segments, clearance)?;
+        if let Some((c, r)) = outer_circle {
+            if center.distance(c) + radius + clearance >= r {
+                return None;
+            }
+        } else {
+            *work = work.checked_sub(outer.segments.len())?;
+            // A disk is inside a simple outline when its centre and boundary
+            // are inside and its expanded boundary does not meet the outline.
+            // This also works at a re-entrant tread, where supporting half-planes do not.
+            let expanded = Seg2::Arc {
+                center,
+                radius: radius + clearance,
+                start: 0.0,
+                sweep: TAU,
+            };
+            let outline = Loop2 {
+                segs: outer.segments.clone(),
+            };
+            if super::profile::loops_meet(&outer.segments, &[expanded], clearance)
+                || !outline.holds(center)?
+                || !outline.holds(expanded.start())?
+            {
+                return None;
+            }
+        }
+        *work = work.checked_sub(holes.len())?;
+        if holes
+            .iter()
+            .any(|(c, r)| center.distance(*c) <= radius + r + clearance)
+        {
+            return None;
+        }
+        holes.push((center, radius));
+    }
+    Some(())
+}
+
+/// Whether `run`'s curve is a straight segment exactly: a line, or a B-spline of degree one with
+/// two control points (the segment between them, whatever their weights).
+fn straight_run(curve: &crate::curve::curve::Curve) -> bool {
+    match curve.kind() {
+        crate::curve::curve::CurveKind::Line(_) => true,
+        crate::curve::curve::CurveKind::BSpline(c) => {
+            c.degree().ok() == Some(1) && c.number_control_points().ok() == Some(2)
+        }
+        _ => false,
+    }
+}
+
+/// [`separated_material`] for an outline of lines and arcs with no holes: every arc turning
+/// counter-clockwise with more than `clearance` of radius, every line longer than `clearance`,
+/// each joint running on tangent or turning left, and the turning adding up to one whole turn
+/// within its error, so the outline is a simple convex curve (a closed curve that never turns
+/// right and turns once is convex); no two joints within `clearance` of each other.
+fn convex_outline(segments: &[Seg2], clearance: f64, work: &mut usize) -> Option<()> {
+    *work = work.checked_sub(segments.len().checked_mul(segments.len())?)?;
+    let tangents = |s: &Seg2| -> Option<(Vec2, Vec2, f64)> {
+        match *s {
+            Seg2::Line { a, b } => {
+                let d = b - a;
+                let len = d.length();
+                (len > clearance).then(|| (d * (1.0 / len), d * (1.0 / len), 0.0))
+            }
+            Seg2::Arc {
+                radius,
+                start,
+                sweep,
+                ..
+            } if radius > clearance && sweep > 0.0 && sweep.is_finite() => {
+                let (s0, c0) = det::sin_cos(start);
+                let (s1, c1) = det::sin_cos(start + sweep);
+                Some((Vec2::new(-s0, c0), Vec2::new(-s1, c1), sweep))
+            }
+            _ => None,
+        }
+    };
+    let mut turn = 0.0;
+    let mut angular_error = 0.0;
+    let next = segments.iter().cycle().skip(1);
+    for (i, (s, nx)) in segments.iter().zip(next).enumerate() {
+        let (_, out, sweep) = tangents(s)?;
+        let (into, _, _) = tangents(nx)?;
+        let scale = match *s {
+            Seg2::Arc { radius, .. } => radius,
+            _ => (s.end() - s.start()).length(),
+        };
+        angular_error += clearance * 8.0 / scale + 256.0 * f64::EPSILON;
+        let corner = det::atan2(cross2(out, into), out.dot(into));
+        if corner < -angular_error {
+            return None;
+        }
+        turn += sweep + corner;
+        for (j, t) in segments.iter().enumerate() {
+            if i != j && s.start().distance(t.start()) <= clearance {
+                return None;
+            }
+        }
+    }
+    if angular_error > 1e-3 || (turn - TAU).abs() > angular_error {
+        return None;
+    }
+    Some(())
+}
+
 /// A uniform prism along a frame's normal: its levels above the frame and its section in the
 /// frame's coordinates.
 #[derive(Clone, Debug, PartialEq)]
@@ -900,6 +1116,11 @@ pub struct PrismSection {
     pub tolerance: f64,
     /// An enclosure of its volume.
     pub volume: Interval,
+    /// The most its walls are measured to run sideways for each unit of height: 0 for walls that
+    /// run exactly along the normal. [`Self::region`] is the top cap's, so a wall continued to
+    /// another level along its own direction is off the region there by this times the distance
+    /// from [`Self::hi`].
+    pub lean: f64,
 }
 
 /// A whole bound on how far face `f` of `b` strays across the direction `d`: the face lies
@@ -1612,6 +1833,31 @@ pub(crate) fn body_size(b: &Brep) -> Option<f64> {
 /// budget run out: never a guess.
 #[must_use]
 pub fn section(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
+    section_with_material(k, b, frame, separated_material, false)
+}
+
+/// A uniform prism section with a simple line/arc outline for the paired-riser construction.
+/// This does not widen the shared section or equivalence certificate.
+#[must_use]
+pub fn section_for_paired_riser(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
+    section_with_material(k, b, frame, paired_riser_material, false)
+}
+
+/// [`section`], its curved walls read as extrusions too, as a drawn profile's arcs are extruded:
+/// [`section`] proves none of those a prism, and what is built from its answer (a shell's walls,
+/// a sheet's) is built another way where it does, so it goes on answering as it did.
+#[must_use]
+pub fn section_extruded(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
+    section_with_material(k, b, frame, separated_material, true)
+}
+
+fn section_with_material(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    material: MaterialCheck,
+    extruded: bool,
+) -> Option<PrismSection> {
     if !super::profile::frame_is_orthonormal(frame) {
         return None;
     }
@@ -1638,7 +1884,7 @@ pub fn section(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
         x_axis: frame.x_axis,
         y_axis: frame.y_axis,
     };
-    let c = certificate(k, b, size, &local, tol)?;
+    let c = certificate_with_material(k, b, size, &local, tol, material, extruded)?;
     let shift = to_local(frame, origin);
     let level = height(frame, origin);
     let (o, _, _, _) = axes(frame);
@@ -1693,6 +1939,7 @@ pub fn section(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
         },
         tolerance,
         volume: c.volume,
+        lean: c.lean,
     })
 }
 
@@ -1822,6 +2069,81 @@ mod tests {
             area: Interval::enclosing(800.0, 1e-8).unwrap(),
         };
         assert!(separated_material(&[doubled], 1e-6, &mut 16_000_000).is_none());
+    }
+
+    #[test]
+    fn stepped_line_and_arc_sections_have_paired_riser_material() {
+        let p = |x: f64, y: f64| Point2::new(x, y);
+        let corners = [
+            p(0.0, 0.0),
+            p(20.0, 0.0),
+            p(20.0, 3.0),
+            p(12.0, 3.0),
+            p(12.0, 4.5),
+            p(0.0, 4.5),
+        ];
+        let planar = CapLoop {
+            segments: corners
+                .iter()
+                .zip(corners.iter().cycle().skip(1))
+                .map(|(a, b)| Seg2::Line { a: *a, b: *b })
+                .collect(),
+            area: Interval::enclosing(78.0, 1e-8).unwrap(),
+        };
+        let radial = CapLoop {
+            segments: vec![
+                Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: 11.0,
+                    start: 0.0,
+                    sweep: PI / 2.0,
+                },
+                Seg2::Line {
+                    a: p(0.0, 11.0),
+                    b: p(0.0, 12.5),
+                },
+                Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: 12.5,
+                    start: PI / 2.0,
+                    sweep: PI / 2.0,
+                },
+                Seg2::Line {
+                    a: p(-12.5, 0.0),
+                    b: p(11.0, 0.0),
+                },
+            ],
+            area: Interval::enclosing(277.25 * PI / 4.0, 1e-8).unwrap(),
+        };
+        for outer in [planar, radial] {
+            // Each outline has a re-entrant step: it is outside the shared certificate.
+            assert!(
+                separated_material(std::slice::from_ref(&outer), 1e-6, &mut 16_000_000).is_none()
+            );
+            assert!(
+                paired_riser_material(std::slice::from_ref(&outer), 1e-6, &mut 16_000_000)
+                    .is_some()
+            );
+            for (center, radius, accepted) in [
+                (p(5.0, 1.5), 1.0, true),
+                (p(5.0, 1.5), 30.0, false),
+                (p(5.0, 1.5), 1.5, false),
+            ] {
+                let hole = CapLoop {
+                    segments: vec![Seg2::Arc {
+                        center,
+                        radius,
+                        start: 0.0,
+                        sweep: -TAU,
+                    }],
+                    area: Interval::enclosing(-PI * radius * radius, 1e-8).unwrap(),
+                };
+                assert_eq!(
+                    paired_riser_material(&[outer.clone(), hole], 1e-6, &mut 16_000_000).is_some(),
+                    accepted
+                );
+            }
+        }
     }
 }
 

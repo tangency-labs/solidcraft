@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::features::FeatureResult;
-use super::types::{AngleExpr, FeatureCommon, IdOrName, LengthExpr, PointExpr3, ProfilesParam, StringList, feature_common, present};
+use super::types::{AngleExpr, FeatureCommon, FeatureRefList, IdOrName, LengthExpr, PointExpr3, ProfilesParam, StringList, feature_common, present};
 
 /// What happens to slots the edges cross.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -71,6 +71,10 @@ pub struct LivingHingeParams {
     /// The plate to cut. Default: the bodies of the active component (or `participants`).
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created bodies are dynamically targeted alongside `targets`
+    /// (by feature id or name).
+    #[serde(default)]
+    pub target_features: Option<FeatureRefList>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

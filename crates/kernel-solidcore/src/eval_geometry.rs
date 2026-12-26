@@ -10,6 +10,7 @@ use solidcraft_geom::{
     prelude::*,
     tess::{EvalCurve, EvalSurface},
 };
+use solidcraft_kernel_api::body_values::BoundaryEdge;
 
 /// An exact edge and its oriented original parameter interval.
 #[derive(Clone, Debug)]
@@ -104,11 +105,6 @@ pub fn trimmed_guides(body: &Body, points: &[Vec3], tolerance: f64) -> Result<Ve
     Ok(covered)
 }
 
-#[derive(Clone, Debug)]
-pub struct BoundaryEdge {
-    pub edge: usize,
-    pub neighbor: Option<usize>,
-}
 fn invalid(why: impl std::fmt::Display) -> KernelError {
     KernelError::Invalid(why.to_string())
 }

@@ -235,6 +235,43 @@ impl Vec3Geom for Vec3 {
 /// The squared length under which a line's direction is taken as no direction.
 const NO_DIRECTION_SQ: f64 = 1.0e-24;
 
+/// The two points at distance `offset` from `point` along each coordinate axis.
+#[must_use]
+pub fn axis_offset_points(point: Vec3, offset: f64) -> [Vec3; 6] {
+    let x = Vec3::X * offset;
+    let y = Vec3::Y * offset;
+    let z = Vec3::Z * offset;
+    [
+        point - x,
+        point + x,
+        point - y,
+        point + y,
+        point - z,
+        point + z,
+    ]
+}
+
+/// A point's distance to a polyline: the nearest of its segments' own distances.
+#[must_use]
+pub fn polyline_distance(point: Vec3, points: &[Vec3]) -> f64 {
+    points
+        .windows(2)
+        .map(|w| {
+            let [a, b] = w else { return f64::INFINITY };
+            point.dist_to_segment(*a, *b)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// How far a point set has moved from a polyline: the farthest any of its points lies from
+/// the polyline (one way - the moving set's own extent against where it went).
+#[must_use]
+pub fn moved_distance(from: &[Vec3], to: &[Vec3]) -> f64 {
+    from.iter()
+        .map(|p| polyline_distance(*p, to))
+        .fold(0.0, f64::max)
+}
+
 /// The distance of `point` from the line through `line_point` along `line_dir` (not necessarily
 /// a unit vector): its distance from its foot on the line. A direction whose squared length is
 /// below `1e-24` is no direction, and the line's start is the foot. Numbers that are not finite
@@ -249,6 +286,52 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     };
     let foot = line_point + line_dir * param;
     foot.distance(point)
+}
+
+/// The point of the line through `through` along `axis` nearest the line of the ray from
+/// `origin` along `direction`, no farther than `reach` from `through`: where a pointer's ray
+/// through the view crosses an axis line drawn through a point. `axis` and `direction` need not
+/// be unit. `None` for an axis or a direction of no length ([`Vec3Geom::normalized`]), for an
+/// axis whose direction is within `end_on` of the ray's (the absolute cosine of the angle
+/// between them is `end_on` or more: the axis is seen end on, as a dot), and for numbers that
+/// are not finite.
+///
+/// With unit `a` and `d`, `c = a·d` and `w = through - origin`, the squared distance
+/// `|w + s·a - t·d|²` is least where `s = (c·(d·w) - a·w) / (1 - c²)`; `s` is held to
+/// `[-reach, reach]`.
+#[must_use]
+pub fn axis_line_nearest_ray(
+    through: Vec3,
+    axis: Vec3,
+    origin: Vec3,
+    direction: Vec3,
+    end_on: f64,
+    reach: f64,
+) -> Option<Vec3> {
+    let a = axis.normalized()?;
+    let d = direction.normalized()?;
+    let c = a.dot(d);
+    // Also refuses a cosine that is not finite, and an `end_on` that is not a number.
+    if !c.is_finite() || end_on.is_nan() || c.abs() >= end_on {
+        return None;
+    }
+    let w = through - origin;
+    let s = (c * d.dot(w) - a.dot(w)) / (1.0 - c * c);
+    (s.is_finite() && reach.is_finite()).then(|| through + a * s.clamp(-reach.abs(), reach.abs()))
+}
+
+/// The key of the point of `points` nearest `to` (each given with its key): of points equally
+/// near, the first; points whose distance is not finite are passed over. None when none is left.
+#[must_use]
+pub fn nearest_point<K>(points: impl IntoIterator<Item = (K, Vec3)>, to: Vec3) -> Option<K> {
+    let mut best: Option<(f64, K)> = None;
+    for (key, p) in points {
+        let away = p.dist(to);
+        if away.is_finite() && best.as_ref().is_none_or(|(least, _)| away < *least) {
+            best = Some((away, key));
+        }
+    }
+    best.map(|(_, key)| key)
 }
 
 /// The point of the runs of points `lines` nearest `to`: each run is a line through its points
@@ -358,6 +441,62 @@ pub fn span_along(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3) -> [f64; 
     [low, high]
 }
 
+/// Where the line through `p` along `dir` (any length but zero) meets the straight lines `lines`
+/// furthest from `p` each way, `p` itself being the nearest either end can be: the stretch of that
+/// line the lines span through `p`, so that what starts past its end starts clear of them all. A
+/// line along `dir` meets it nowhere. None when `dir` has no length or a number is not finite.
+#[must_use]
+pub fn span_through(lines: &[[Vec2; 2]], p: Vec2, dir: Vec2) -> Option<[Vec2; 2]> {
+    let length = det::hypot(dir.x, dir.y);
+    if !(length > 0.0 && length.is_finite() && p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let (ux, uy) = (dir.x / length, dir.y / length);
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
+    for [a, b] in lines {
+        let (ex, ey) = (b.x - a.x, b.y - a.y);
+        let across = ux * ey - uy * ex;
+        if across.abs() <= 1e-12 * det::hypot(ex, ey) {
+            continue;
+        }
+        let (wx, wy) = (a.x - p.x, a.y - p.y);
+        // p + t u = a + s e, solved for t along the line and s along the piece.
+        let t = (wx * ey - wy * ex) / across;
+        let s = (wx * uy - wy * ux) / across;
+        if t.is_finite() && (-1e-9..=1.0 + 1e-9).contains(&s) {
+            low = low.min(t);
+            high = high.max(t);
+        }
+    }
+    Some([
+        Vec2::new(p.x + ux * low, p.y + uy * low),
+        Vec2::new(p.x + ux * high, p.y + uy * high),
+    ])
+}
+
+/// How far `points` reach along `dir` (any length but zero) from the middle of `a` and `b`, as
+/// `[low, high]`: never above 0 and never below it. None when `dir` has no length or a number is not
+/// finite.
+#[must_use]
+pub fn reach_from_middle(points: &[Vec2], a: Vec2, b: Vec2, dir: Vec2) -> Option<[f64; 2]> {
+    let length = det::hypot(dir.x, dir.y);
+    if !(length > 0.0 && length.is_finite()) {
+        return None;
+    }
+    let (ux, uy) = (dir.x / length, dir.y / length);
+    let (mx, my) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
+    for p in points {
+        let d = (p.x - mx) * ux + (p.y - my) * uy;
+        if !d.is_finite() {
+            return None;
+        }
+        low = low.min(d);
+        high = high.max(d);
+    }
+    Some([low, high])
+}
+
 /// The unit direction text set along the line from `a` to `b` on paper runs in, so that it reads
 /// from below or from the right: the line's own direction, or the opposite one when that points
 /// left (beyond [`EPS`]) or straight down. `None` when the ends are not [`EPS`] apart.
@@ -371,6 +510,17 @@ pub fn reading_way(a: Vec2, b: Vec2) -> Option<Vec2> {
             along
         },
     )
+}
+
+/// The point `length` from `from` towards `to`: where an arrow of a fixed length drawn from
+/// `from` at `to` ends (a widget's arrow on the screen, its length in pixels). `from` itself when
+/// `to` is not [`EPS`] away from it or a number is not finite.
+#[must_use]
+pub fn point_toward(from: Vec2, to: Vec2, length: f64) -> Vec2 {
+    match (to - from).normalized() {
+        Some(way) if length.is_finite() => from + way * length,
+        _ => from,
+    }
 }
 
 /// The unit directions leaving a run of points at its two ends, `(first, last)`, along its end
@@ -388,9 +538,63 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
     (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
 }
 
+/// `dir`, or its reverse when `to` lies behind `from` along it (by more than [`EPS`]): the way of
+/// `dir` that points from `from` toward `to`. A `to` level with `from` keeps `dir`.
+#[must_use]
+pub fn toward(dir: Vec3, from: Vec3, to: Vec3) -> Vec3 {
+    if (to - from).dot(dir) < -EPS {
+        dir * -1.0
+    } else {
+        dir
+    }
+}
+
+/// Whether a face whose unit normal is `normal` is seen side on along the unit direction `view`:
+/// the cosine between them is at most `tol` either way.
+#[must_use]
+pub fn side_on(normal: Vec3, view: Vec3, tol: f64) -> bool {
+    normal.dot(view).abs() <= tol
+}
+
+/// How far the points `points`, seen along the line from `start` to `end`, run along the stretch
+/// between the two: the part of their span along the line that lies between `start` and `end`.
+/// Negative when their span misses it. `None` when the stretch has no length or there are no points.
+#[must_use]
+pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
+    let along = (end - start).normalized()?;
+    let length = (end - start).len();
+    let at = points.iter().map(|p| (*p - start).dot(along));
+    let (low, high) = at.fold(None, |span: Option<(f64, f64)>, at| {
+        Some(span.map_or((at, at), |(l, h)| (l.min(at), h.max(at))))
+    })?;
+    Some(high.min(length) - low.max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
+    /// of the line is level with the ray, (1, 2, 7). Held to a reach of 2 it stops at (1, 2, 5).
+    /// A ray along Z sees the line end on; so does one within the cosine limit of it.
+    #[test]
+    fn an_axis_line_meets_the_ray_where_the_two_pass_nearest() {
+        let v = Vec3::new;
+        let (through, z) = (v(1., 2., 3.), v(0., 0., 2.));
+        let near = |o, d, reach| axis_line_nearest_ray(through, z, o, d, 0.999, reach);
+        assert_eq!(
+            near(v(5., 10., 7.), v(0., -3., 0.), 1e6),
+            Some(v(1., 2., 7.))
+        );
+        assert_eq!(
+            near(v(5., 10., 7.), v(0., -3., 0.), 2.),
+            Some(v(1., 2., 5.))
+        );
+        assert_eq!(near(v(5., 10., 7.), v(0., 0., -1.), 1e6), None);
+        assert_eq!(near(v(5., 10., 7.), v(0.01, 0., 1.), 1e6), None);
+        assert_eq!(near(v(5., 10., 7.), v(0., 0., 0.), 1e6), None);
+        assert_eq!(near(v(f64::NAN, 10., 7.), v(0., -1., 0.), 1e6), None);
+    }
 
     #[test]
     fn a_polyline_breaks_only_where_it_enters_the_padded_rectangle() {
@@ -563,5 +767,309 @@ mod tests {
         let no_length = [vec![point, point], vec![point], Vec::new()];
         assert_eq!(nearest_on_polylines(&no_length, Vec2::new(4.0, 7.0)), None);
         assert_eq!(nearest_on_polylines(&[], Vec2::new(4.0, 7.0)), None);
+    }
+
+    /// `toward` keeps a direction that points from one point to the other, reverses one that points
+    /// away, and keeps it for points level along it (within EPS).
+    #[test]
+    fn a_direction_turns_toward_the_other_point() {
+        let v = Vec3::new;
+        let dir = v(0., 1., 0.);
+        assert_eq!(toward(dir, v(0., 0., 0.), v(5., 3., 0.)), dir);
+        assert_eq!(toward(dir, v(0., 0., 0.), v(5., -3., 0.)), v(0., -1., 0.));
+        assert_eq!(
+            toward(dir, v(0., 0., 0.), v(5., -1e-10, 0.)),
+            dir,
+            "level within EPS"
+        );
+        assert_eq!(toward(dir, v(0., 2., 0.), v(9., 2., 4.)), dir);
+    }
+
+    /// A face is side on along a view square to its normal, and within the tolerance either way;
+    /// one tipped past it, or facing the view, is not.
+    #[test]
+    fn a_face_square_to_the_view_is_side_on() {
+        let v = Vec3::new;
+        let view = v(0., 0., 1.);
+        assert!(side_on(v(1., 0., 0.), view, 1e-6));
+        assert!(side_on(v(1., 0., 1e-7), view, 1e-6));
+        assert!(side_on(v(1., 0., -1e-7), view, 1e-6));
+        assert!(!side_on(v(1., 0., 1e-5), view, 1e-6));
+        assert!(!side_on(v(0., 0., -1.), view, 1e-6));
+    }
+
+    /// Points run along a stretch only as far as the stretch reaches: a span inside it, one past
+    /// each end, one that misses it (negative), and none for no points or a stretch of no length.
+    #[test]
+    fn points_run_along_a_stretch_only_inside_it() {
+        let v = Vec3::new;
+        let (a, b) = (v(0., 0., 0.), v(10., 0., 0.));
+        assert_eq!(run_along(a, b, &[v(2., 5., 0.), v(6., -1., 3.)]), Some(4.));
+        assert_eq!(
+            run_along(a, b, &[v(-3., 0., 0.), v(14., 0., 0.)]),
+            Some(10.)
+        );
+        assert_eq!(
+            run_along(b, a, &[v(8., 0., 0.), v(20., 0., 0.)]),
+            Some(2.),
+            "measured from start"
+        );
+        assert_eq!(
+            run_along(a, b, &[v(12., 0., 0.), v(15., 0., 0.)]),
+            Some(-2.)
+        );
+        assert_eq!(run_along(a, b, &[]), None);
+        assert_eq!(run_along(a, a, &[v(1., 0., 0.)]), None);
+    }
+
+    /// A 100 by 60 rectangle: a vertical line through (40, 20) leaves it at y 0 and y 60, the
+    /// stretch between them; a point outside reaches back to the far side; a horizontal line meets
+    /// the two upright sides only, not the sides it runs along.
+    #[test]
+    fn a_line_through_a_point_spans_the_lines_it_meets() {
+        let p = Vec2::new;
+        let rectangle = [
+            [p(0., 0.), p(100., 0.)],
+            [p(100., 0.), p(100., 60.)],
+            [p(100., 60.), p(0., 60.)],
+            [p(0., 60.), p(0., 0.)],
+        ];
+        assert_eq!(
+            span_through(&rectangle, p(40., 20.), p(0., 3.)),
+            Some([p(40., 0.), p(40., 60.)])
+        );
+        assert_eq!(
+            span_through(&rectangle, p(40., 80.), p(0., -1.)),
+            Some([p(40., 80.), p(40., 0.)])
+        );
+        assert_eq!(
+            span_through(&rectangle, p(40., 20.), p(1., 0.)),
+            Some([p(0., 20.), p(100., 20.)])
+        );
+        assert_eq!(
+            span_through(&rectangle, p(140., 20.), p(0., 1.)),
+            Some([p(140., 20.), p(140., 20.)]),
+            "it meets nothing"
+        );
+        assert_eq!(span_through(&rectangle, p(40., 20.), p(0., 0.)), None);
+        assert_eq!(span_through(&rectangle, p(f64::NAN, 20.), p(0., 1.)), None);
+    }
+
+    /// From the middle of (0, 10) and (0, 30), points reach 20 below and 40 above along y; along
+    /// x, 5 either way, scaled to a unit direction whatever the direction's length.
+    #[test]
+    fn points_reach_from_the_middle_each_way() {
+        let p = Vec2::new;
+        let points = [p(-5., 0.), p(5., 60.), p(0., 20.)];
+        assert_eq!(
+            reach_from_middle(&points, p(0., 10.), p(0., 30.), p(0., 2.)),
+            Some([-20., 40.])
+        );
+        assert_eq!(
+            reach_from_middle(&points, p(0., 10.), p(0., 30.), p(-1., 0.)),
+            Some([-5., 5.])
+        );
+        assert_eq!(
+            reach_from_middle(&[], p(0., 10.), p(0., 30.), p(0., 1.)),
+            Some([0., 0.])
+        );
+        assert_eq!(
+            reach_from_middle(&points, p(0., 10.), p(0., 30.), p(0., 0.)),
+            None
+        );
+    }
+
+    #[test]
+    fn point_toward_stops_at_its_length_and_stays_put_without_a_direction() {
+        let p = |x, y| Vec2::new(x, y);
+        assert_eq!(point_toward(p(1.0, 1.0), p(4.0, 5.0), 10.0), p(7.0, 9.0));
+        assert_eq!(point_toward(p(1.0, 1.0), p(1.0, 1.0), 10.0), p(1.0, 1.0));
+        assert_eq!(
+            point_toward(p(1.0, 1.0), p(f64::NAN, 5.0), 10.0),
+            p(1.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn nearest_point_takes_the_first_of_the_nearest_and_skips_what_is_not_finite() {
+        let pts = [
+            (0, Vec3::new(3.0, 0.0, 0.0)),
+            (1, Vec3::new(f64::NAN, 0.0, 0.0)),
+            (2, Vec3::new(0.0, 1.0, 0.0)),
+            (3, Vec3::new(0.0, -1.0, 0.0)),
+        ];
+        assert_eq!(nearest_point(pts, Vec3::ZERO), Some(2));
+        assert_eq!(nearest_point(Vec::<(usize, Vec3)>::new(), Vec3::ZERO), None);
+    }
+}
+
+/// How far the points of a cylinder's chart (x along the axis in mm, y the angle round it in
+/// radians) lie from the straight line through the first and the last of them, in mm on the
+/// cylinder of radius `radius`: the chart unrolled, its angles made lengths. A helix on the
+/// cylinder is straight there. `None` for fewer than two points, or ends at one place.
+#[must_use]
+pub fn off_unrolled_chord(points: &[Vec2], radius: f64) -> Option<f64> {
+    let (a, b) = (points.first()?, points.last()?);
+    let (dx, dy) = (b.x - a.x, (b.y - a.y) * radius);
+    let len = det::hypot(dx, dy);
+    if points.len() < 2 || !(len.is_finite() && len > 0.0) {
+        return None;
+    }
+    Some(
+        points
+            .iter()
+            .map(|p| ((p.x - a.x) * dy - (p.y - a.y) * radius * dx).abs() / len)
+            .fold(0.0, f64::max),
+    )
+}
+
+#[cfg(test)]
+mod off_unrolled_chord_tests {
+    use super::*;
+
+    /// A helix is straight on the unrolled cylinder; a point 1e-4 rad off it on a cylinder of
+    /// radius 150 lies about 0.015 mm off the line (less by the line's slant).
+    #[test]
+    fn a_helix_is_straight_and_a_point_off_it_is_measured_in_mm() {
+        let helix: Vec<Vec2> = (0..=16)
+            .map(|i| Vec2::new(10.0 + 9.0 * f64::from(i), 0.038 * f64::from(i)))
+            .collect();
+        assert!(off_unrolled_chord(&helix, 150.0).unwrap() < 1e-9);
+        let mut bent = helix.clone();
+        bent[8].y += 1e-4;
+        let off = off_unrolled_chord(&bent, 150.0).unwrap();
+        assert!(
+            (off - 0.015 * 144.0 / det::hypot(144.0, 0.608 * 150.0)).abs() < 1e-6,
+            "{off}"
+        );
+        assert!(off_unrolled_chord(&helix[..1], 150.0).is_none());
+        assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
+    }
+}
+
+/// How far inside the straight edge from `a` to `b` a segment parallel to it lies: the segment
+/// from `origin`, `length` along the unit `dir` (either way along the edge). Inside is the edge's
+/// left, seen from `a` toward `b`. The segment has a side of its own, its left along `dir` where
+/// `faces_left`, else its right: that side must face the edge. `None` unless it does, and unless
+/// the segment is parallel to the edge (the sine of the angle between them at most 1e-6), lies more
+/// than [`EPS`] inside it, and runs beside more than [`EPS`] of it, measured along the edge.
+/// SolidCraft's sheet metal measures with it how much flat a panel keeps between an edge and a bend
+/// parallel to it, whose flat is on that side.
+#[must_use]
+pub fn parallel_inside(
+    a: Vec2,
+    b: Vec2,
+    origin: Vec2,
+    dir: Vec2,
+    length: f64,
+    faces_left: bool,
+) -> Option<f64> {
+    let d = (b - a).normalized()?;
+    if !(dir.cross(d).abs() <= 1e-6 && length.is_finite()) {
+        return None;
+    }
+    // The segment lies left of the edge, so its left faces the edge where the two run opposite ways.
+    if (dir.dot(d) < 0.0) != faces_left {
+        return None;
+    }
+    let inside = d.cross(origin - a);
+    let (s0, s1) = ((origin - a).dot(d), (origin + dir * length - a).dot(d));
+    let beside = s0.max(s1).min(a.dist(b)) - s0.min(s1).max(0.0);
+    (inside > EPS && beside > EPS).then_some(inside)
+}
+
+#[cfg(test)]
+mod parallel_inside_tests {
+    use super::*;
+
+    /// An edge along x from 0 to 10, its inside up (+y). A line 3 up beside part of it is 3 inside,
+    /// whichever way it runs; one below, one past its end, one slanted and one on it are not.
+    #[test]
+    fn a_parallel_line_beside_the_edge_is_measured_inside_it() {
+        let p = Vec2::new;
+        let (a, b) = (p(0.0, 0.0), p(10.0, 0.0));
+        assert_eq!(
+            parallel_inside(a, b, p(-5.0, 3.0), p(1.0, 0.0), 8.0, false),
+            Some(3.0)
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(12.0, 3.0), p(-1.0, 0.0), 4.0, true),
+            Some(3.0)
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, -3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(11.0, 3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(-4.0, 3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        let slant = p(1.0, 1e-3).normalized().unwrap_or_else(|| p(1.0, 0.0));
+        assert_eq!(parallel_inside(a, b, p(2.0, 3.0), slant, 4.0, false), None);
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, 0.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, a, p(2.0, 3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, 3.0), p(1.0, 0.0), f64::NAN, false),
+            None
+        );
+    }
+
+    /// The same line 3 inside, by the side that faces the edge: its right where it runs the edge's
+    /// way, its left where it runs back. Turned away from the edge, it is not measured.
+    #[test]
+    fn a_parallel_line_counts_only_by_the_side_that_faces_the_edge() {
+        let p = Vec2::new;
+        let (a, b) = (p(0.0, 0.0), p(10.0, 0.0));
+        let inside = |origin, dir, left| parallel_inside(a, b, origin, dir, 4.0, left);
+        assert_eq!(inside(p(2.0, 3.0), p(1.0, 0.0), false), Some(3.0));
+        assert_eq!(inside(p(2.0, 3.0), p(1.0, 0.0), true), None);
+        assert_eq!(inside(p(6.0, 3.0), p(-1.0, 0.0), true), Some(3.0));
+        assert_eq!(inside(p(6.0, 3.0), p(-1.0, 0.0), false), None);
+    }
+}
+
+/// Stack nonnegative layer thicknesses upward from zero, retaining each layer's two faces.
+/// Refuse nonfinite values or a total exceeding `limit` before returning any bands.
+pub fn stacked_bands(thicknesses: &[f64], limit: f64) -> Option<Vec<(f64, f64)>> {
+    if !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let mut z = 0.0;
+    let mut bands = Vec::with_capacity(thicknesses.len());
+    for &t in thicknesses {
+        if !t.is_finite() || t < 0.0 {
+            return None;
+        }
+        let top = z + t;
+        if !top.is_finite() || top > limit {
+            return None;
+        }
+        bands.push((z, top));
+        z = top;
+    }
+    Some(bands)
+}
+
+#[cfg(test)]
+mod stacked_band_tests {
+    #[test]
+    fn bands_accumulate_and_refuse_invalid_dimensions() {
+        assert_eq!(
+            super::stacked_bands(&[0.25, 0.0175, 1.0], 2.0),
+            Some(vec![(0.0, 0.25), (0.25, 0.2675), (0.2675, 1.2675)])
+        );
+        for values in [&[1.0, 2.0][..], &[-1.0], &[f64::NAN], &[f64::INFINITY]] {
+            assert!(super::stacked_bands(values, 2.0).is_none());
+        }
     }
 }

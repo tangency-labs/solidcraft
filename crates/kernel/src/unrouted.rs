@@ -8,7 +8,7 @@
 
 #![allow(clippy::wildcard_imports)]
 
-use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
 
@@ -16,9 +16,15 @@ use crate::which;
 
 /// [`solidcraft_kernel_solidcore::loft_along_centerline`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
-pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Body> {
+pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_along_centerline(sections, centerline)
+    solidcraft_kernel_solidcore::loft_along_centerline(sections, centerline, homogeneous_spacing)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_along_centerline`], marking the Loft operation's family used.
+pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_along_centerline(sections, centerline, homogeneous_spacing)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_blend`], marking the Loft operation's family used.
@@ -70,9 +76,24 @@ pub fn loft_sheet_space_with_rails_joined(
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
+    homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit)
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing, steady)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_space_connected`], marking the Loft operation's family used.
+pub fn loft_sheet_space_connected(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SpaceLoftPoint>],
+    faced: bool,
+    homogeneous_spacing: bool,
+    steady: bool,
+) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides`], marking the Loft operation's family used.
@@ -82,9 +103,17 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
+    homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit)
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing, steady)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_relimited`], marking the Loft operation's family used.
+pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_relimited(body, sections, keep)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_square_ends`], marking the Loft operation's family used.
@@ -95,9 +124,12 @@ pub fn loft_sheet_square_ends(
     faced: bool,
     continuity: [crate::Continuity; 2],
     crown: [f64; 2],
+    homogeneous_spacing: bool,
+    control_point_ends: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, continuity, crown)
+    solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, continuity, crown, homogeneous_spacing, control_point_ends, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_join`], marking the Loft operation's family used.
@@ -114,11 +146,23 @@ pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Re
     solidcraft_kernel_solidcore::boundary_patch(boundaries, crown, samples)
 }
 
+/// [`solidcraft_kernel_solidcore::crown_loop_sheet`], marking the Loft operation's family used.
+pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown, orders)
+}
+
 /// [`solidcraft_kernel_solidcore::boundary_surface`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
     let _ = which(OpKind::Loft);
     solidcraft_kernel_solidcore::boundary_surface(u, v)
+}
+
+/// [`solidcraft_kernel_solidcore::boundary_surface_noted`], marking the Loft operation's family used.
+pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::boundary_surface_noted(u, v)
 }
 
 /// [`solidcraft_kernel_solidcore::patch_region`], marking the Loft operation's family used.
@@ -156,11 +200,18 @@ pub fn extrude_sheet_tapered(
     solidcraft_kernel_solidcore::extrude_sheet_tapered(plane, regions, corners, start, end, taper)
 }
 
-/// [`solidcraft_kernel_solidcore::sweep_helix_mesh`], marking the Sweep operation's family used.
-#[allow(clippy::too_many_arguments)]
-pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64, stations: usize) -> Result<Mesh> {
-    let _ = which(OpKind::Sweep);
-    solidcraft_kernel_solidcore::sweep_helix_mesh(plane, polygon, axis_origin, axis, pitch, turns, stations)
+/// [`solidcraft_kernel_solidcore::split_body_not_continued`]: why Split Body by a face leaves the
+/// body whole where the face's surface ends inside it and can't be continued past that edge.
+pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<String>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::split_body_not_continued(body, sheet, face)
+}
+
+/// [`solidcraft_kernel_solidcore::touch_on_plane`]: where a plane crosses a place at which a
+/// body touches itself.
+pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::touch_on_plane(body, plane)
 }
 
 /// [`solidcraft_kernel_solidcore::split_sheet_where_it_cuts`], marking the Split operation's family used.
@@ -219,15 +270,31 @@ pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3
 
 /// [`solidcraft_kernel_solidcore::untrim`], marking the Split operation's family used. Asked
 /// first of the kernel holding the body (the face named by its id), adopted over `[body]`; else
-/// solidcore's.
+/// solidcore's. A held kernel is asked for a kept or span outer boundary (its `outer`), never
+/// for a full one ([`solidcraft_kernel_api::op_values::UntrimOuter::Full`]), which solidcore's runs.
 #[allow(clippy::too_many_arguments)]
-pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_place: bool) -> Result<Body> {
-    let ask = |k: &dyn solidcraft_kernel_api::HeldKernel, h: &dyn solidcraft_kernel_api::HeldBody| {
-        let id = *solidcraft_kernel_solidcore::adopt::face_ids(body, k.backend().0, &[face])?.first()?;
-        k.untrim(h, id, holes, outer, in_place)
+pub fn untrim(
+    body: &Body,
+    face: usize,
+    holes: UntrimHoles,
+    outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
+    in_place: bool,
+) -> Result<Body> {
+    use solidcraft_kernel_api::op_values::UntrimOuter;
+    let outer = outer.into();
+    let held_outer = match outer {
+        UntrimOuter::Kept => Some(false),
+        UntrimOuter::Span => Some(true),
+        UntrimOuter::Full => None,
     };
-    if let Some(made) = crate::modelling::held_as(body, OpKind::Split, ask, |made| solidcraft_kernel_solidcore::adopt::made_from(made, body)) {
-        return made;
+    if let Some(held_outer) = held_outer {
+        let ask = |k: &dyn solidcraft_kernel_api::HeldKernel, h: &dyn solidcraft_kernel_api::HeldBody| {
+            let id = *solidcraft_kernel_solidcore::adopt::face_ids(body, k.backend().0, &[face])?.first()?;
+            k.untrim(h, id, holes, held_outer, in_place)
+        };
+        if let Some(made) = crate::modelling::held_as(body, OpKind::Split, ask, |made| solidcraft_kernel_solidcore::adopt::made_from(made, body)) {
+            return made;
+        }
     }
     let _ = which(OpKind::Split);
     crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::untrim(body, face, holes, outer, in_place))
@@ -257,6 +324,17 @@ pub fn half_space(body: &Body, plane: &Plane, positive: bool) -> Result<(Option<
         return solidcraft_kernel_solidcore::half_space_with(body, plane, positive, |body, tool| crate::boolean(body, tool, BoolOp::Intersect));
     }
     solidcraft_kernel_solidcore::half_space(body, plane, positive)
+}
+
+/// [`solidcraft_kernel_solidcore::half_space_part`], marking the Boolean operation's family
+/// used. For a body another kernel holds, the intersection with the box is the router's boolean
+/// ([`crate::boolean`]), which that kernel makes; the box is solidcore's.
+pub fn half_space_part(body: &Body, plane: &Plane, positive: bool) -> Result<Option<Body>> {
+    let _ = which(OpKind::Boolean);
+    if body.held_body().is_some() {
+        return solidcraft_kernel_solidcore::half_space_part_with(body, plane, positive, |body, tool| crate::boolean(body, tool, BoolOp::Intersect));
+    }
+    solidcraft_kernel_solidcore::half_space_part(body, plane, positive)
 }
 
 /// [`solidcraft_kernel_solidcore::half_space_body_sized`], marking the Boolean operation's family
@@ -298,11 +376,40 @@ pub fn planar_regions_boolean_with_history(a: &[Region2], b: &[Region2], op: Boo
     solidcraft_kernel_solidcore::planar_regions_boolean_with_history(a, b, op, tolerance)
 }
 
+/// [`solidcraft_kernel_solidcore::inset_face`], marking the OffsetFaces operation's family used.
+pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolerance: f64) -> Result<Body> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::inset_face(body, face, distance, keep, tolerance)
+}
+
 /// [`solidcraft_kernel_solidcore::offset_on_face`], marking the OffsetFaces operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
     let _ = which(OpKind::OffsetFaces);
     solidcraft_kernel_solidcore::offset_on_face(body, face, from, distance, toward, tolerance)
+}
+
+/// [`solidcraft_kernel_solidcore::offset_surface`], marking the OffsetFaces operation's family
+/// used: the faces picked by index moved along their normals and stitched
+/// ([`crate::surfaces::offset_faces`]), so a feature built on it (Frame Trim's cope to a surface
+/// body, a weld's face copy, Midsurface's sheets) is rebuilt by an `offset-` pending file. Only
+/// the mark is added: solidcore's runs, as it did when this name was its re-export.
+pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_surface(body, faces, distance, tolerance)
+}
+
+/// [`solidcraft_kernel_solidcore::offset_surface_with`], marking the OffsetFaces operation's
+/// family used, as [`offset_surface`] does.
+pub fn offset_surface_with(
+    body: &Body,
+    faces: &[usize],
+    distance: f64,
+    tolerance: f64,
+    corners: OffsetCorners,
+) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_surface_with(body, faces, distance, tolerance, corners)
 }
 
 /// [`solidcraft_kernel_solidcore::offset_tool`], marking the OffsetFaces operation's family used.
@@ -339,10 +446,13 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     solidcraft_kernel_solidcore::fair_faces(body, faces, opts)
 }
 
-/// [`solidcraft_kernel_solidcore::match_surface`], marking the OffsetFaces operation's family used.
+/// [`solidcraft_kernel_solidcore::match_surface`], marking the OffsetFaces operation's family used,
+/// and the split family's too: a match cuts the face's holes again with Surface Trim's
+/// dropped-curve cut (#34058), so a change to that cut must rebuild a saved match as well.
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
     let _ = which(OpKind::OffsetFaces);
+    crate::result_versions::mark_family(crate::result_versions::Family::Split);
     solidcraft_kernel_solidcore::match_surface(body, faces, target, target_pick, order)
 }
 
@@ -398,5 +508,28 @@ mod tests {
         assert!(take_used().has(Family::Boolean));
         let _ = mesh_body(&[v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]);
         assert!(take_used().has(Family::Exchange));
+    }
+
+    /// The offset of faces picked by index marks the offset family whichever entry is called
+    /// (#33587: Frame Trim's cope offsets a surface body's faces through [`offset_surface`]), and
+    /// gives what solidcore's own gives: the six faces of a 10 mm cube moved 1 out apart (each a
+    /// plane moved along its normal, none meeting another), so six faces in six sheets.
+    #[test]
+    fn the_offset_of_faces_by_index_marks_the_offset_family() {
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let cube = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).expect("a cube");
+        let all: Vec<usize> = (0..cube.face_count()).collect();
+        let _ = take_used();
+        let moved = offset_surface(&cube, &all, 1.0, 0.01).expect("offset");
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
+        let (with, kept_apart) = offset_surface_with(&cube, &all, 1.0, 0.01, OffsetCorners::Apart).expect("offset");
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
+        let direct = solidcraft_kernel_solidcore::offset_surface(&cube, &all, 1.0, 0.01).expect("offset");
+        assert!(take_used().is_empty(), "solidcore's own marks nothing");
+        assert!(kept_apart.is_empty());
+        for b in [&moved, &with] {
+            assert_eq!((b.face_count(), b.shell_count()), (6, 6));
+            assert_eq!((b.face_count(), b.shell_count()), (direct.face_count(), direct.shell_count()));
+        }
     }
 }

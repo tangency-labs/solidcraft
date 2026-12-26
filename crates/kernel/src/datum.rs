@@ -28,6 +28,15 @@ fn unbuilt(what: &str) -> KernelError {
     KernelError::Failed(format!("{what}: {NO_KERNEL}"))
 }
 
+/// The record curves of path segments, each with its interval, in order.
+///
+/// # Errors
+/// Always, in the stub build: the curves are a kernel's.
+#[cfg(not(feature = "solidcore"))]
+pub fn record_curves(segs: &[crate::PathSeg]) -> Result<Vec<(Curve, [f64; 2])>> {
+    Err(unbuilt("record_curves"))
+}
+
 /// The record of an exact body: a mesh body has no exact edges.
 #[cfg(feature = "solidcore")]
 fn exact_record(b: &Body) -> Result<&solidcraft_kernel_api::record::brep::Brep> {

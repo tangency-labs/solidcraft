@@ -5,7 +5,7 @@
 // The refused checks answer without reading their arguments.
 #![allow(unused_variables)]
 
-use solidcraft_kernel_api::CheckFailure;
+use solidcraft_kernel_api::Checked;
 use solidcraft_kernel_api::validation::{Recorded, Validation};
 
 use super::NO_KERNEL;
@@ -46,11 +46,29 @@ pub fn kept_check_intact(body: &Body) -> bool {
     true
 }
 
+/// The sweeps among a feature's tools that may fold back through themselves: the stub sweeps
+/// nothing, so there are none.
+#[derive(Debug)]
+pub struct NotedFolds;
+
+impl NotedFolds {
+    /// Why one of them is refused: never.
+    #[must_use]
+    pub fn refusal(&self) -> Option<KernelError> {
+        None
+    }
+}
+
+/// The sweeps with a fold noted among `bodies`: none.
+pub fn noted_folds<'a>(bodies: impl IntoIterator<Item = &'a Body>) -> NotedFolds {
+    NotedFolds
+}
+
 /// What a body's full check fails: refused.
 ///
 /// # Errors
 /// Always: no kernel.
-pub fn failing_check(body: &Body) -> Result<Option<CheckFailure>> {
+pub fn failing_check(body: &Body) -> Result<Checked> {
     unchecked("a body's check")
 }
 

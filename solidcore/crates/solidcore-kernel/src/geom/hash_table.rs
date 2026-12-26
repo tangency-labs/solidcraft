@@ -650,9 +650,13 @@ impl<T: Copy + PartialEq> ObjsInVoxels<T> {
         let dx = self.bbox.x_length() / self.x_cnt as f64;
         let dy = self.bbox.y_length() / self.y_cnt as f64;
         let dz = self.bbox.z_length() / self.z_cnt as f64;
-        let mut ix = ulong_from_f64((p.x - self.bbox.min.x) / dx);
-        let mut iy = ulong_from_f64((p.y - self.bbox.min.y) / dy);
-        let mut iz = ulong_from_f64((p.z - self.bbox.min.z) / dz);
+        // not upstream (SCX catalogue 148): a point before the box maps to the first voxel.
+        // Upstream converted the negative cell number to unsigned, which wraps it past the
+        // last voxel, so the clamp below put the point in the last one, across the box.
+        let cell = |v: f64| ulong_from_f64(v.max(0.0));
+        let mut ix = cell((p.x - self.bbox.min.x) / dx);
+        let mut iy = cell((p.y - self.bbox.min.y) / dy);
+        let mut iz = cell((p.z - self.bbox.min.z) / dz);
         if ix >= self.x_cnt as u64 {
             ix = self.x_cnt as u64 - 1;
         }
@@ -1057,8 +1061,15 @@ mod tests {
             h.extent,
             Extent3d::from_bounds(0.5, 0.5, 0.0, 0.75, 1.0, 1.0)
         );
-        // below the box: the unsigned conversion wraps, then clamps high
-        let h = v.map_point_to_voxel(Vec3::new(-2.0, 0.1, 0.1)).unwrap();
+        // before the box: the nearest voxel, the first along that axis (SCX catalogue 148:
+        // it was the last, ix 3, across the box); past it: the last
+        for x in [-0.1, -0.3, -2.0] {
+            let h = v.map_point_to_voxel(Vec3::new(x, 0.1, 0.1)).unwrap();
+            assert_eq!((h.ix, h.iy, h.iz, h.index), (0, 0, 0, 0), "x {x}");
+        }
+        let h = v.map_point_to_voxel(Vec3::new(0.6, -5.0, 3.0)).unwrap();
+        assert_eq!((h.ix, h.iy, h.iz), (2, 0, 0));
+        let h = v.map_point_to_voxel(Vec3::new(9.0, 0.1, 0.1)).unwrap();
         assert_eq!(h.ix, 3);
         assert_eq!(v.map_voxel_index_to_indices(6).unwrap(), (2, 1, 0));
         let u: ObjsInVoxels<u32> = ObjsInVoxels::new(2, 2, 2, None, 0).unwrap();

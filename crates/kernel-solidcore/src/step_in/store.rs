@@ -30,15 +30,9 @@ use super::checks::{Ended, HealedBody, ImportChecks};
 use super::{FileMaterial, ImportIssue, ImportReport, ImportedBody, StepImport, StepNode};
 use crate::{KernelError, Result};
 
-/// Where converted imports are kept, and who computed them.
-pub trait ImportStore: Send + Sync {
-    /// Who computes what this store keeps: an entry is found only by the same identity.
-    fn identity(&self) -> &str;
-    /// The bytes kept under `key` (64 lowercase hex digits), if any.
-    fn read(&self, key: &str) -> Option<Vec<u8>>;
-    /// Keep `bytes` under `key`; a failure is only an import read again next time.
-    fn write(&self, key: &str, bytes: &[u8]);
-}
+/// Where converted imports are kept, and who computed them: kernel-api's trait, so a build with
+/// no kernel names it too.
+pub use solidcraft_kernel_api::import::ImportStore;
 
 static STORE: RwLock<Option<Arc<dyn ImportStore>>> = RwLock::new(None);
 
@@ -67,11 +61,12 @@ pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) 
     f()
 }
 
-/// The installed store, with the key of `text` read selecting `body_index` and healing or not
-/// (`heal`) under this thread's rigor.
-pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<(Arc<dyn ImportStore>, String)> {
+/// The installed store, with the key of `text` read selecting `body_index`, healing or not
+/// (`heal`), and reading closed-shell surface models as surfaces or solids
+/// (`closed_surface_models`) under this thread's rigor.
+pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool) -> Option<(Arc<dyn ImportStore>, String)> {
     let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
-    let key = key(store.identity(), text, body_index, heal, &format!("{:?}", crate::rigor::rigor()));
+    let key = key(store.identity(), text, body_index, heal, closed_surface_models, &format!("{:?}", crate::rigor::rigor()));
     Some((store, key))
 }
 
@@ -80,9 +75,9 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
 const MAGIC: &[u8; 8] = b"SCSTEPI4";
 
-fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, rigor: &str) -> String {
+fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
-    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor]);
+    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor, closed_surface_models]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
 
@@ -346,6 +341,9 @@ struct KeptBody {
     closed: bool,
     file_faces: usize,
     refused: Option<String>,
+    /// What the body's notes say of how it was imported.
+    #[serde(default)]
+    import_note: Option<String>,
     hidden: bool,
     layer: Option<String>,
     #[serde(default)]
@@ -455,6 +453,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             closed: b.closed,
             file_faces: b.file_faces,
             refused: b.refused.clone(),
+            import_note: b.body.import_note.as_deref().map(str::to_owned),
             hidden: b.hidden,
             layer: b.layer.clone(),
             material: b.material.clone(),
@@ -581,6 +580,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     for b in kept.bodies {
         let body = shared(next_decoded()?, b.share)?;
         b.measure.seed(&body)?;
+        let body = match b.import_note {
+            Some(note) => body.with_import_note(note),
+            None => body,
+        };
         b.known.seed(&body);
         bodies.push(ImportedBody {
             source_item: b.source_item,
@@ -707,6 +710,10 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
     for (b, brep) in kept.bodies.into_iter().zip(body_breps) {
         let body = shared(&brep, b.share)?;
         b.measure.seed(&body)?;
+        let body = match b.import_note {
+            Some(note) => body.with_import_note(note),
+            None => body,
+        };
         bodies.push(ImportedBody {
             source_item: b.source_item,
             face_origin: b.face_origin,

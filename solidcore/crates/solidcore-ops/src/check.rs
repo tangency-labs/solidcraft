@@ -23,7 +23,7 @@ use solidcore::SolidError;
 
 use crate::body::Body;
 use crate::order::Order;
-use crate::session::{measure_body_mapped, read_body};
+use crate::session::{measure_body_mapped, measure_body_taken, read_body};
 use crate::{Error, Result};
 
 /// How many of solidcore's tests to run.
@@ -80,6 +80,39 @@ impl std::fmt::Display for CheckReport {
         }
     }
 }
+
+/// An edge of a body that runs through the inside of one of its faces ([`Body::first_crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crossing {
+    /// The edge's index in the body's record.
+    pub edge: Option<usize>,
+    /// The face's index in the body's record.
+    pub face: Option<usize>,
+    /// A point where the edge passes through the face, in mm.
+    pub at: [f64; 3],
+}
+
+/// A face of a body that passes through another ([`Body::faces_through_others`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceCrossing {
+    /// The face asked about, by its index in the body's record.
+    pub face: usize,
+    /// The face it passes through, by its index in the body's record.
+    pub through: usize,
+    /// A point where they cross, inside both, in mm.
+    pub at: [f64; 3],
+}
+
+/// What [`Body::faces_through_others`] finds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FacesThrough {
+    /// The crossings, one for each curve in which two faces cross.
+    pub crossings: Vec<FaceCrossing>,
+    /// The pairs of faces (by record index) whose intersection could not be computed.
+    pub unread: Vec<(usize, usize)>,
+}
+
+impl crate::session::Answer for FacesThrough {}
 
 /// Why [`Body::check`] could not run.
 enum Refusal {
@@ -149,6 +182,133 @@ impl Body {
                 if c.failures().next().is_some() {
                     let originals = self.lock().edge_list().to_vec();
                     owners = EdgeOwners::of(b, map, &originals, c);
+                }
+            }
+            Ok(checked)
+        })?;
+        report(checked, &owners)
+    }
+
+    /// Whether a UV trim of the body reads as having a span of one point by its face's surface
+    /// at the middle of the trim
+    /// ([`solidcore::topology::brep::validation::has_trim_pole_at_middle`]), which the check's
+    /// own test no longer takes on its own.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body.
+    pub fn has_trim_pole_at_middle(&self) -> Result<bool> {
+        read_body("trim poles", self, |k, b| {
+            solidcore::topology::brep::validation::has_trim_pole_at_middle(k, b)
+        })
+    }
+
+    /// The first edge of the body that runs through the inside of one of its faces
+    /// ([`solidcore::topology::brep::validation::crossing::first_crossing`]): two of its faces
+    /// cross. Not part of [`Body::check`], which runs after every feature: this costs a
+    /// curve/surface solve for each edge lying against a face it does not bound, so it is asked
+    /// for on its own (a check on request, a certified export). The edge and the face are given
+    /// as indices in the record `order` is the [`Order`] of (`None` for one it does not name).
+    ///
+    /// # Errors
+    /// Those of the session's call on the body.
+    pub fn first_crossing(&self, order: &Order) -> Result<Option<Crossing>> {
+        read_body("crossing faces", self, |k, b| {
+            let found = solidcore::topology::brep::validation::crossing::first_crossing(k, b)?;
+            Ok(found.map(|c| Crossing {
+                edge: order.edges.iter().position(|e| *e == c.edge),
+                face: order.faces.iter().position(|f| *f == c.face),
+                at: [c.at.x, c.at.y, c.at.z],
+            }))
+        })
+    }
+
+    /// Where each of the record faces `faces` passes through another face of the body, a sheet's
+    /// included ([`solidcore::topology::brep::validation::crossing::faces_through_others`]): one
+    /// for each curve in which two of them cross. Faces that share an edge, touch, or end on one
+    /// another do not cross. It costs a surface/surface solve for each pair whose boxes meet, so
+    /// it is asked for the faces an operation changed, not after every feature for all.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the record's faces; those of the session's call on
+    /// the body, a stop among them.
+    pub fn faces_through_others(&self, order: &Order, faces: &[usize]) -> Result<FacesThrough> {
+        let ids = faces
+            .iter()
+            .map(|&f| crate::order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("faces through others", self, |k, b| {
+            let found =
+                solidcore::topology::brep::validation::crossing::faces_through_others(k, b, &ids)?;
+            let index = |f: FaceId| order.faces.iter().position(|x| *x == f);
+            Ok(FacesThrough {
+                crossings: found
+                    .crossings
+                    .iter()
+                    .filter_map(|c| {
+                        Some(FaceCrossing {
+                            face: index(c.face)?,
+                            through: index(c.through)?,
+                            at: [c.at.x, c.at.y, c.at.z],
+                        })
+                    })
+                    .collect(),
+                unread: found
+                    .unread
+                    .iter()
+                    .filter_map(|(f, g)| Some((index(*f)?, index(*g)?)))
+                    .collect(),
+            })
+        })
+    }
+
+    /// Whether the body passes through itself at one of `count` planes between each two neighbours
+    /// of `planes`, each a point and a normal
+    /// ([`solidcore::topology::brep::validation::slices::crosses_between`]). It finds walls that
+    /// pass through each other where no edge does, which [`Body::first_crossing`] does not.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body and of cutting it.
+    pub fn crosses_between(&self, planes: &[([f64; 3], [f64; 3])], count: u32) -> Result<bool> {
+        let planes: Vec<_> = planes
+            .iter()
+            .map(|(p, n)| ((*p).into(), (*n).into()))
+            .collect();
+        read_body("crossing slices", self, |k, b| {
+            solidcore::topology::brep::validation::slices::crosses_between(k, b, &planes, count)
+        })
+    }
+
+    /// [`Body::check_scoped`] of a body nobody else reads, which it takes: the check runs on the
+    /// body's own B-rep rather than on a copy of it (the copy [`Body::check_scoped`] makes so
+    /// that the body it was asked about keeps nothing of the check). For a caller that made
+    /// this body as a copy to check: the same tests on the same B-rep, so the same report, with
+    /// one copy of the body fewer. A test reported on an edge names it by its index in this
+    /// body's edge order, as [`Body::check_scoped`] names the body's own.
+    ///
+    /// # Errors
+    /// Those of [`Body::check`].
+    pub fn check_scoped_taken(
+        self,
+        level: CheckLevel,
+        scope: ValidityScope,
+    ) -> Result<CheckReport> {
+        let lv = kernel_level(level);
+        let guard = self.lock();
+        let unknown = guard.naming() == NamingScheme::Unknown;
+        let trusted_record = guard.trusted_record();
+        drop(guard);
+        let mut owners = EdgeOwners::default();
+        let checked = measure_body_taken("check", self, |k, b| {
+            if trusted_record {
+                b.set_validate_only(true);
+            }
+            if !unknown && lv.code() > 0 {
+                take_blend_gaps_side_by_side(k, b, lv, scope);
+            }
+            let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
+            if let Ok(c) = &checked {
+                if c.failures().next().is_some() {
+                    owners = EdgeOwners::own(b, c);
                 }
             }
             Ok(checked)
@@ -428,6 +588,20 @@ impl EdgeOwners {
                     continue;
                 };
                 owners.insert(key, index);
+            }
+        }
+        Self(owners)
+    }
+
+    /// [`EdgeOwners::of`] for a check that ran on the body itself ([`Body::check_scoped_taken`]):
+    /// each edge is its own original, named by its own index.
+    fn own(b: &Brep, check: &BrepCheck) -> Self {
+        let mut owners = BTreeMap::new();
+        for r in check.failures() {
+            for key in [r.owner, r.other, r.reporter].into_iter().flatten() {
+                if let Some(e) = edge_of_report_key(b, key) {
+                    owners.insert(key, e.index());
+                }
             }
         }
         Self(owners)

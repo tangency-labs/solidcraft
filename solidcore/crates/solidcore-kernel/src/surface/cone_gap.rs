@@ -189,62 +189,6 @@ pub fn same_natural_side(su: Vec3, sv: Vec3, tu: Vec3, tv: Vec3) -> bool {
     su.cross(sv).dot(tu.cross(tv)) > 0.0
 }
 
-/// A C1 cubic pcurve over `[t0, t1]` through samples taken at equal steps of the curve's
-/// parameter: each the point's surface parameters `uv`, the surface's partial derivatives
-/// `su`, `sv` there and the curve's derivative `dp`. The parameter rates solve
-/// `dp = su du + sv dv` in the least squares. `None` with fewer than two samples, or where the
-/// surface's derivatives are degenerate. Returns the knots and the control points.
-#[must_use]
-pub fn hermite_pcurve(
-    samples: &[([f64; 2], Vec3, Vec3, Vec3)],
-    t0: f64,
-    t1: f64,
-) -> Option<(Vec<f64>, Vec<[f64; 2]>)> {
-    let spans = u32::try_from(samples.len().checked_sub(1)?)
-        .ok()
-        .filter(|n| *n > 0)?;
-    let h = (t1 - t0) / f64::from(spans);
-    if h.is_nan() || h <= 0.0 {
-        return None;
-    }
-    let rated: Vec<([f64; 2], [f64; 2])> = samples
-        .iter()
-        .map(|(uv, su, sv, dp)| {
-            let (a, b, c) = (su.dot(*su), su.dot(*sv), sv.dot(*sv));
-            let det = a * c - b * b;
-            if det.is_nan() || det <= f64::EPSILON * a * c {
-                return None;
-            }
-            let (r, q) = (su.dot(*dp), sv.dot(*dp));
-            Some((*uv, [(c * r - b * q) / det, (a * q - b * r) / det]))
-        })
-        .collect::<Option<_>>()?;
-    let mut knots = vec![t0; 4];
-    let mut points: Vec<[f64; 2]> = Vec::new();
-    for (i, w) in rated.windows(2).enumerate() {
-        let &[(p0, d0), (p1, d1)] = w else {
-            return None;
-        };
-        if points.is_empty() {
-            points.push(p0);
-        }
-        points.push([p0[0] + d0[0] * h / 3.0, p0[1] + d0[1] * h / 3.0]);
-        points.push([p1[0] - d1[0] * h / 3.0, p1[1] - d1[1] * h / 3.0]);
-        points.push(p1);
-        let next = u32::try_from(i + 1).ok()?;
-        if next == spans {
-            knots.extend([t1; 4]);
-        } else {
-            knots.extend([t0 + h * f64::from(next); 3]);
-        }
-    }
-    points
-        .iter()
-        .flatten()
-        .all(|c| c.is_finite())
-        .then_some((knots, points))
-}
-
 /// The arc of a quadric's plane section from `a` to `b` (both on the surface and on the plane
 /// with normal `n`), exactly, as a rational quadratic: the surface given by its implicit form
 /// `f` (zero on it), that form's gradient and a test that a point lies on it within a distance.
@@ -459,26 +403,5 @@ mod tests {
             ..a
         };
         assert!(a.meeting(&tilted, 1e-9).is_none());
-    }
-
-    #[test]
-    fn a_hermite_pcurve_runs_through_its_samples() {
-        // The line u = t, v = 2 t on the plane z = 0 (su = x, sv = y), sampled at t = 0, 0.5, 1.
-        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-        let dp = Vec3::new(1.0, 2.0, 0.0);
-        let samples = [
-            ([0.0, 0.0], x, y, dp),
-            ([0.5, 1.0], x, y, dp),
-            ([1.0, 2.0], x, y, dp),
-        ];
-        let (knots, points) = hermite_pcurve(&samples, 0.0, 1.0).expect("a pcurve");
-        assert_eq!(
-            knots,
-            vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0]
-        );
-        assert_eq!(points.len(), 7);
-        for p in &points {
-            assert!((p[1] - 2.0 * p[0]).abs() < 1e-12, "{p:?}");
-        }
     }
 }

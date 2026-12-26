@@ -1,1 +1,0 @@
-boolean: joining a ring to a domed floor keeps the cut closed where a hole grazes the bore at its seam (tangency-labs/solidcore#3651)

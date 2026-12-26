@@ -1,1 +1,0 @@
-offset: a ring's corner with two flat faces, or with a flat face and a second ring, gets a proved extension reach and builds where it was refused (ReachUncertified), a ring whose middle is at the flat face's height included (#16449 DM-2.3a)
