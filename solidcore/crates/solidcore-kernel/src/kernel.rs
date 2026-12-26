@@ -3375,7 +3375,7 @@ pub struct Kernel {
     /// `Relaxed`: a kernel runs on one thread at a time (it is `Send`, not shared), so the
     /// count orders nothing between threads; a copy of the kernel (`cache_kernel`) takes its
     /// own count, never this one.
-    pub blend_operation_scopes: Arc<core::sync::atomic::AtomicU32>,
+    pub blend_operation_scopes: Arc<AtomicU32>,
     /// Not upstream (the SolidCraft fork's `SmWorkCounters`): counts of the work done by
     /// the steps of a boolean or a blend whose cost once grew with the square of the body's
     /// size, for tests and profiling. They change no result.
@@ -3596,7 +3596,7 @@ impl Kernel {
             // returns, so the certificates the parent finished serve the copy's workers too)
             certificates: Arc::clone(&k.certificates),
             // (inside the caller's operation: a scope opened on the copy keeps its memo)
-            blend_operation_scopes: Arc::new(core::sync::atomic::AtomicU32::new(
+            blend_operation_scopes: Arc::new(AtomicU32::new(
                 k.blend_operation_scopes.load(Ordering::Relaxed),
             )),
             // (building cache trees does none of the counted work)
