@@ -390,7 +390,7 @@ fn round_on_a_round(k: &mut Kernel) -> Outcome {
 /// spans; the net stays at 0.33 of its bound. 44 spans since a span on a blend by its definition is
 /// cut into at most four pieces and then halved (#41207), where it was cut into up to
 /// 64: each span is proved to the same tolerance, and the net stays at 0.36 of its bound. The case
-/// took 3,880 definition evaluations and 3,527 station solves before that, and takes 1,884 and
+/// took 3,025 definition evaluations and 2,723 station solves before that, and takes 1,884 and
 /// 1,542; the count gate is about 5% over these.
 #[test]
 fn round_on_a_definition_is_its_definition() {
