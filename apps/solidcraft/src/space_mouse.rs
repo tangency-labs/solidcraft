@@ -3538,7 +3538,10 @@ mod tests {
         frame(&mut mouse, &mut app);
         // The first page goes out on the connection that is already there, and fresh again on a new one.
         for first in [drivers.take_display(false), drivers.take_display(true)] {
-            assert!(line(&first, "set_commands").contains(r#"{"id":"view.top","label":"Top"}"#), "the long job is in the catalogue: {first:?}");
+            assert!(
+                line(&first, "set_commands").contains(r#"{"id":"view.top","label":"Top","icon":"view_top"}"#),
+                "the long job is in the catalogue: {first:?}"
+            );
             assert!(line(&first, "set_environments").contains(r#""keys":{"1":"sketch.line"},"long_keys":{"2":"view.top"}"#), "{first:?}");
             assert_eq!(line(&first, "set_unavailable").trim_end(), r#"{"type":"set_unavailable","commands":["sketch.line"]}"#);
         }
