@@ -6338,12 +6338,18 @@ pub(crate) fn placed_world_axis(frame: &solidcraft_engine::doc::Mat, axis: &Axis
     Some(json!({"origin": pt(solidcraft_engine::doc::apply_point(frame, Vec3::ZERO)), "dir": pt(solidcraft_engine::doc::apply_vector(frame, dir))}))
 }
 
-/// The axis of the revolve `id` as it is saved, `{type: world, axis}`, its component's own X, Y or Z,
-/// where the window `d` leaves that one alone (#37646).
+/// The axis of the revolve `id` where the window `d` leaves it alone (#37646): its component's own X,
+/// Y or Z as it is saved, `{type: world, axis}`, or the saved line where the component is now, which a
+/// parameter changed since the window opened may have moved.
 fn revolve_axis_as_saved(s: &Session, d: &Dialog, id: u64) -> Option<Value> {
-    let (FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. }) = &s.doc.feature(id)?.kind else { return None };
-    let AxisRef::World { axis } = axis else { return None };
-    sels(d, 1).is_empty().then(|| json!({"type": "world", "axis": axis.to_ascii_uppercase()}))
+    let feature = s.doc.feature(id)?;
+    let (FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. }) = &feature.kind else { return None };
+    match axis {
+        _ if !sels(d, 1).is_empty() => None,
+        AxisRef::World { axis } => Some(json!({"type": "world", "axis": axis.to_ascii_uppercase()})),
+        AxisRef::Line { origin, dir } => Some(line_axis_value(s, &feature_frame(s, feature.component), origin, dir.0)),
+        _ => None,
+    }
 }
 
 /// Edit Feature shows the design as it was at the feature (`shown`), while OK runs on all of it
