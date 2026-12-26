@@ -71,17 +71,13 @@
 //! those seams turned away ([`seams_out_of_the_band`]) and the seams put back on what they
 //! built, which must still be a valid solid.
 
-use solidcore::blend::chain_seams::{seams_back, TurnedSeam};
+use solidcore::blend::chain_seams::{seam_turns_out_of_band, seams_back, turn_seams, TurnedSeam};
 use solidcore::blend::round_into_wall::{
     any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
     plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn, WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
-use solidcore::query::api_queries::edge_closest_point;
-use solidcore::surface::surface::{Surface, SurfaceKind};
-use solidcore::topology::brep::seam_turn::{cone_seam_in_vertex_gap, turn_seam};
-use solidcore::topology::face::p4::edges as face_edges;
-use solidcore::topology::{edge, vertex, EdgeId, FaceId};
+use solidcore::topology::{edge, EdgeId};
 use solidcore::{EntityRef, Vec3};
 
 use super::{
@@ -580,13 +576,12 @@ struct SeamsAway {
 }
 
 /// (tangency-labs/solidcraft#41015) A copy of `body` with the seam of each cylinder standing on
-/// a face of the picked `edges` (through `order`) turned to the middle of the widest gap between
-/// that cylinder's vertices ([`cone_seam_in_vertex_gap`]), where the seam ends on that face
-/// within `size` of a picked edge: in the band the blend takes, where the wall will meet it. `None`
-/// where there is no such seam.
+/// a face of the picked `edges` (through `order`) turned away, where it ends on that face within
+/// `size` of one of them ([`seam_turns_out_of_band`]): in the band the blend takes, where the wall
+/// will meet it. `None` where there is no such seam.
 ///
 /// # Errors
-/// Those of the copy, the topology walks, the closest points and the turns.
+/// Those of the copy, of reading the seams and of the turns.
 fn seams_out_of_the_band(
     body: &Body,
     order: Option<&crate::Order>,
@@ -607,68 +602,12 @@ fn seams_out_of_the_band(
         let Some(picked) = picked else {
             return Ok(Ok::<_, Error>(None));
         };
-        let expect = blend_expect(k, b, options.contract)?;
-        let near = size + vertex::corner::xsect_tol_3d_of_brep(k, b);
-        let mut beside: Vec<FaceId> = Vec::new();
-        for &e in &picked {
-            for f in edge::faces(b, e, None)? {
-                if !beside.contains(&f) {
-                    beside.push(f);
-                }
-            }
-        }
-        let mut walls: Vec<FaceId> = Vec::new();
-        for &f in &beside {
-            for foot in face_edges(b, f, None, false, None)? {
-                for w in edge::faces(b, foot, None)? {
-                    if beside.contains(&w) || walls.contains(&w) {
-                        continue;
-                    }
-                    let cylinder = matches!(
-                        b.face(w)?.surface.as_ref().map(Surface::kind),
-                        Some(SurfaceKind::Cone(c)) if c.is_cylinder()
-                    );
-                    if !cylinder {
-                        continue;
-                    }
-                    let (start, end) = edge::start_end_vertices(b, foot)?;
-                    for v in [start, end].into_iter().flatten() {
-                        let mut seam = false;
-                        for x in vertex::edges(b, v, None)? {
-                            seam |= edge::faces(b, x, None)?.as_slice() == [w]
-                                && edge::is_seam(k, b, x)?;
-                        }
-                        if !seam || walls.contains(&w) {
-                            continue;
-                        }
-                        let p = vertex::point(b, v)?;
-                        for &e in &picked {
-                            if edge_closest_point(k, b, e, p)?.closest.distance <= near {
-                                walls.push(w);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut turned = Vec::new();
-        for w in walls {
-            let Some(was) = b.face(w)?.surface.clone() else {
-                continue;
-            };
-            let Some(placed) = cone_seam_in_vertex_gap(k, b, &[w], &was)? else {
-                continue;
-            };
-            turn_seam(k, b, w, placed.clone())?;
-            turned.push(TurnedSeam {
-                was,
-                turned: placed,
-            });
-        }
-        if turned.is_empty() {
+        let turns = seam_turns_out_of_band(k, b, &picked, size)?;
+        if turns.is_empty() {
             return Ok(Ok(None));
         }
+        let expect = blend_expect(k, b, options.contract)?;
+        let turned = turn_seams(k, b, turns)?;
         let now: Option<Vec<usize>> = picked
             .iter()
             .map(|e| b.edge_list().iter().position(|x| x == e))

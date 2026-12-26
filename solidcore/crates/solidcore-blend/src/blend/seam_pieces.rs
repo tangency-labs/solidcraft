@@ -751,7 +751,13 @@ fn pieces(
             }
             // a seam standing on a corner of the chain, for a blend refused with it left
             if band_seams_asked() {
-                if let Some(f) = seam_at_corner(k, b, e, at, edges, tol_deg)? {
+                // a check that fails says no, as a band's does: this is asked of every blend, those
+                // that build too
+                let stands = match seam_at_corner(k, b, e, at, edges, tol_deg) {
+                    Err(c) if c.is_cancelled() => return Err(c),
+                    stands => stands.unwrap_or(None),
+                };
+                if let Some(f) = stands {
                     if taken_where_refused() && !out.faces.contains(&f) {
                         out.faces.push(f);
                     }
