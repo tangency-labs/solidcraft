@@ -3,15 +3,16 @@
 //! `2 asin(d / 2R)` from it), a line on a plane (the parallel line, as along the plane); a
 //! generator of a cone, whose geodesics leave the plane square to it, against the two equations
 //! the polish solves; a distance past what the face reaches, refused; the chord search on a
-//! made-up geodesic, and on one that runs off; a point on the face though the geodesic it is
-//! searched along leaves it.
+//! made-up geodesic, and on one that runs off; a spline face curved both ways, against the two
+//! equations again; a point on the face though the geodesic it is searched along leaves it.
 
 use super::*;
 use crate::curve::geodesic_across::geodesic_offset_across;
 use crate::curve::geodesic_offset::{
     geodesic_end, geodesic_end_measured, geodesic_offset_measured, station_params, Side,
 };
-use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_curve::{BSplineCurve, KnotType};
+use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::primitive::api_primitives::{create_cone, create_cylinder, create_plane, create_sphere};
 use crate::topology::Brep;
@@ -204,6 +205,97 @@ fn a_generator_of_a_cone_offsets_onto_the_plane_square_to_it() {
             "the geodesic stays square to the generator: {moved}"
         );
     }
+}
+
+/// A spline face curved both ways, with no closed form: the bicubic of 4 x 4 control points 10
+/// apart in x and y, their heights below, so x = 30 u, y = 30 v and z = `height(u, v)`, the sum of the
+/// Bernstein products. Its curvature changes sign along the offset: `z_uu z_vv - z_uv^2` goes from
+/// 1713 to -773. The source is its line x = 9 from y = 6 to 24 (a cubic, so given exactly by four of
+/// its points), offset 12 to the side x grows on. Every point is on the face, 12 from its source
+/// point and square to the source there, also between the points the fit goes through. The ends of
+/// the geodesics 12 long are up to 0.28 nearer and 0.64 out of square (both integrated apart
+/// from this code), so the polish moves the guess that far.
+#[test]
+fn a_spline_face_curved_both_ways_offsets_square_and_as_far() {
+    let heights = [
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 20.0, 20.0],
+        [20.0, 20.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ];
+    let mut net = Vec::new();
+    for (i, row) in heights.iter().enumerate() {
+        for (j, &z) in row.iter().enumerate() {
+            net.push(Vec3::new(10.0 * i as f64, 10.0 * j as f64, z));
+        }
+    }
+    let surface: Surface = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+        u_degree: 3,
+        v_degree: 3,
+        control_points: &net,
+        form: BSplineSurfaceForm::default(),
+        u_multiplicities: &[4, 4],
+        v_multiplicities: &[4, 4],
+        u_knots: &[0.0, 1.0],
+        v_knots: &[0.0, 1.0],
+        knot_type: KnotType::default(),
+        weights: None,
+        uv_domain: None,
+    })
+    .unwrap()
+    .into();
+    let face = (surface, Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0));
+    let basis = |t: f64| {
+        let r = 1.0 - t;
+        [r * r * r, 3.0 * t * r * r, 3.0 * t * t * r, t * t * t]
+    };
+    let height = |u: f64, v: f64| -> f64 {
+        let over = |row: &[f64; 4]| row.iter().zip(basis(v)).map(|(z, b)| z * b).sum::<f64>();
+        heights
+            .iter()
+            .zip(basis(u))
+            .map(|(row, b)| over(row) * b)
+            .sum()
+    };
+    let source = through(4, |t| {
+        let v = 0.2 + 0.6 * t;
+        Vec3::new(9.0, 30.0 * v, height(0.3, v))
+    });
+    let k = Kernel::default();
+    let tol = 1e-4;
+    let along = |side: Side, t: f64| {
+        geodesic_end(&k, &face.0, &face.1, &source, t, 12.0, side, 1e-6)
+            .unwrap()
+            .0
+    };
+    let side = if along(Side::Left, 0.5).x > 9.0 {
+        Side::Left
+    } else {
+        Side::Right
+    };
+    let o = straight(&k, &face, &source, 12.0, side, tol).unwrap();
+    let (mut nearer, mut out) = (0.0_f64, 0.0_f64);
+    for i in 0..=50 {
+        let t = f64::from(i) / 50.0;
+        let c = source.evaluate(&k, t, 1, false, true).unwrap();
+        let (p, dir) = (c[0], c[1].unitize().unwrap());
+        assert!(
+            (p.z - height(0.3, 0.2 + 0.6 * t)).abs() < 1e-9,
+            "{t}: {p:?}"
+        );
+        let q = o.curve.evaluate_point(&k, t).unwrap();
+        assert!(q.x > 9.0, "{t}: {q:?}");
+        assert!((q.distance(p) - 12.0).abs() <= 2.0 * tol, "{t}: {q:?}");
+        assert!((q - p).dot(dir).abs() <= 2.0 * tol, "{t}: {q:?}");
+        // on the face: its height over (x, y), at most 0.65 up a unit across there
+        let off = (q.z - height(q.x / 30.0, q.y / 30.0)).abs();
+        assert!(off <= 2.0 * tol, "{t}: {q:?} {off}");
+        let g = along(side, t);
+        nearer = nearer.max(12.0 - g.distance(p));
+        out = out.max((g - p).dot(dir).abs());
+    }
+    assert!((nearer - 0.28).abs() < 0.01, "{nearer}");
+    assert!((out - 0.64).abs() < 0.01, "{out}");
 }
 
 /// A cylinder R10 offset 25 in a straight line from a ruling: the chord grows to 2R = 20 on the
@@ -466,10 +558,12 @@ fn a_polish_step_past_the_side_is_no_point_off_the_face() {
 }
 
 /// The lines x = 17 + `past` on the plane 20 x 10, offset 3 to the side x grows on: the line x =
-/// 20 + `past`, beside the plane's side x = 20. At the tolerance 0.01 the settling is 0.001, but a
-/// line 5e-4 past the side is off the plane all the same, by either measure; one 5e-5 past it is
-/// within what the geodesics read as on it. Where another plane goes on from the side, the line is
-/// on the faces, given to the settling.
+/// 20 + `past`, beside the plane's side x = 20. The plane's parameter runs from 0 to 1 over those 20,
+/// and the geodesics read one up to 1e-4 past the box as on it (`EFF_ZERO_DEG`): 20 x 1e-4 = 0.002.
+/// At the tolerance 0.1 the settling is 0.01, but a line 0.005 past the side (2.5e-4 in the
+/// parameter) is off the plane all the same, by either measure; one 0.001 past it (5e-5) is read as
+/// on it, and given on the side. Where another plane goes on from the side, the line is on the
+/// faces, past it or given on it.
 #[test]
 fn a_point_within_the_settling_past_the_side_is_off_the_face() {
     let mut k = Kernel::default();
@@ -489,16 +583,19 @@ fn a_point_within_the_settling_past_the_side_is_off_the_face() {
         Side::Right
     };
     let anywhere = |_: usize, _: Point3| true;
-    let tol = 1e-2;
+    let tol = 0.1;
+    // the hand values above hold for the parameter as it is
+    let width = plane.1.u_interval().length();
+    assert!((20.0 / width * crate::math::EFF_ZERO_DEG - 2e-3).abs() < 1e-12);
     for measure in [Measure::Surface, Measure::Straight] {
-        for (past, on) in [(5e-5, true), (5e-4, false)] {
+        for (past, on) in [(1e-3, true), (5e-3, false)] {
             let curve = line(17.0 + past);
             let r =
                 geodesic_end_measured(&k, &plane.0, &plane.1, &curve, 0.5, 3.0, side, tol, measure);
             if on {
                 let (q, _) = r.unwrap();
                 assert!(
-                    q.distance(Vec3::new(20.0, 5.0, 0.0)) <= 1e-4,
+                    q.distance(Vec3::new(20.0, 5.0, 0.0)) <= 1e-3 + 1e-9,
                     "{measure:?} {q:?}"
                 );
             } else {
@@ -522,7 +619,9 @@ fn a_point_within_the_settling_past_the_side_is_off_the_face() {
             )
             .unwrap();
             assert!(
-                o.ends.iter().all(|e| (e.point.x - 20.0).abs() <= 1e-3),
+                o.ends
+                    .iter()
+                    .all(|e| (e.point.x - 20.0).abs() <= past + 1e-9),
                 "{measure:?} {past}: {:?}",
                 o.ends
             );

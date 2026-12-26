@@ -1733,6 +1733,71 @@ fn offset_curve_across_smooth_edges_is_an_option_an_edit_keeps() {
     assert!(s.execute("surface.offset_curve", &p).is_err());
 }
 
+/// A distance on a parameter (#34047) and a straight measure leave the reach of an offset curve as it
+/// is. In the design 0.72.0 saved (above) the strip's lower offset, a line 20 long on the plane, is
+/// given the distance `D` = 4 and then the straight measure, the same line on a plane. It stays cut at
+/// the plane's edge, by the edits and when `D` turns 6, and the strip up to the offset 8 is
+/// 20 (8 - 6) = 40.
+#[test]
+fn an_offset_curve_saved_by_0_72_0_stays_cut_when_a_parameter_drives_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-curve-lofts-0.72.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({ "path": path }));
+    s.settle_recheck(true);
+    let ids = |s: &Session| sketch_wires(s, "C").iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+    let was = ids(&s);
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "4 mm"}));
+    let is = |s: &mut Session, d: f64| {
+        assert_eq!((reaches(s, "C"), ids(s)), (vec![None, None], was.clone()));
+        let long = link_length(&sketch_wires(s, "C"), "j1");
+        assert!((long - 20.0).abs() < 1e-6, "{long}");
+        let strip = area(s, "Strip");
+        assert!((strip - 20.0 * (8.0 - d)).abs() < 1e-4, "{strip}");
+    };
+    change_offsets(&mut s, "C", &[("j1", json!({"distance": "D"}))]);
+    is(&mut s, 4.0);
+    change_offsets(&mut s, "C", &[("j1", json!({"distance": "D", "measure": "straight"}))]);
+    is(&mut s, 4.0);
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+    is(&mut s, 6.0);
+}
+
+/// Four offsets of one edge by one parameter, along the face and straight, running on across the
+/// smooth edge and cut at the face's own: the sheet of `offset_curve_runs_on_across_a_smooth_edge`,
+/// its bottom edge offset `D` up. On the cylinder the plane square to the bottom arc holds the
+/// ruling there, so both measures give the arc `D` up. Those that run on are 20 + 5 π long and those
+/// cut 20, at z = `D`, for `D` = 5 and for 7, under the same ids.
+#[test]
+fn offset_curves_on_a_parameter_run_on_or_stop_by_either_measure() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "5 mm"}));
+    tangent_sheet(&mut s, &[arc()]);
+    let mut made = Vec::new();
+    for measure in ["surface", "straight"] {
+        for on in [true, false] {
+            let r = run(
+                &mut s,
+                "surface.offset_curve",
+                json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [10, 0, 0]}, "distance": "D", "measure": measure, "across_smooth_edges": on, "tolerance": 1e-4}),
+            );
+            made.push((r["link"].as_str().unwrap().to_string(), if on { 20.0 + 5.0 * std::f64::consts::PI } else { 20.0 }));
+        }
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let ids = |s: &Session| sketch_wires(s, "C").iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+    let was = ids(&s);
+    for d in [5, 7] {
+        change(&mut s, "D", d);
+        let wires = sketch_wires(&s, "C");
+        for (link, long) in &made {
+            let got = link_length(&wires, link);
+            assert!((got - long).abs() < 2e-3, "{link} at {d}: {got}, not {long}");
+        }
+        assert!(wires.iter().flat_map(|w| &w.pts).all(|p| (p.z - f64::from(d)).abs() < 1e-3), "{d}");
+        assert_eq!(ids(&s), was);
+    }
+}
+
 /// From a drawn curve the cut is the release's too: the line x = 15 on the sheet's plane offset 3
 /// toward the smooth edge at x = 20 is at x = 18, and flipped at x = 12; offset 8 it would be on the
 /// quarter cylinder, so without the option to run on there it is refused.
