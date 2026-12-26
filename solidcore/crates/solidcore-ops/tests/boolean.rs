@@ -21352,6 +21352,69 @@ fn clean_body_boolean_failure_keeps_mains_error_unchanged() {
     );
 }
 
+/// #31840: Viviani's window must retain a regular intersection curve when translated.
+/// Integrating the sphere inside the tangent half-radius cylinder gives
+/// R^3 * (2*pi/3 - 8/9), hence pi/1500 - 1/1125 for R = 0.1.
+#[test]
+fn viviani_window_small_far_from_origin() {
+    all_fixes();
+    let expected = PI / 1500.0 - 1.0 / 1125.0;
+    let mut failures = Vec::new();
+    for center in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+        let a = make_sphere(center, 0.1).unwrap();
+        // Match solid.cylinder's full-circle seam and the issue's base coordinates.
+        let seam = 0.6131;
+        let circle = Curve::Arc {
+            center: [center[0] + 0.05, center[1], center[2] - 0.15],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 0.05,
+            start: seam,
+            end: seam + TAU,
+        };
+        let b = extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            0.3,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        // The application imports operand records before the boolean and validates
+        // the decoded result afterwards. Exercise both sides of that conversion.
+        let (ra, _) = a.to_record().unwrap();
+        let (rb, _) = b.to_record().unwrap();
+        let (a, _) = Body::from_record(&ra, true).unwrap();
+        let (b, _) = Body::from_record(&rb, true).unwrap();
+        let result = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(result.is_manifold_solid().unwrap(), "center={center:?}");
+        let actual = volume(&result);
+        // Allow 1e-8 relative integration error, including world-coordinate
+        // rounding at the distant placement.
+        assert!(
+            (actual - expected).abs() < expected * 1e-8,
+            "center={center:?}: volume={actual:.16e}, expected={expected:.16e}"
+        );
+        let native = result.check(CheckLevel::All).unwrap();
+        let (record, _) = result.to_record().unwrap();
+        let (decoded, _) = Body::from_record(&record, true).unwrap();
+        let check = decoded.check(CheckLevel::All).unwrap();
+        eprintln!(
+            "center={center:?} volume={actual:.16e} native={} decoded={}",
+            native.text, check.text
+        );
+        if !native.is_valid() || !check.is_valid() {
+            failures.push(format!(
+                "center={center:?}: native={} decoded={}",
+                native.text, check.text
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// #33617: cutting a `31 x 29 x 10` block with a cylinder of radius `25`, height `12`,
 /// centered at `(18.5, 4, -1)` whose axis is tilted about `x` by `-t` (`(0, sin t, cos t)`):
 /// untilted (`t = 0`), the cylinder grazes the `y = 29` wall along `x = 18.5`. Tilted by

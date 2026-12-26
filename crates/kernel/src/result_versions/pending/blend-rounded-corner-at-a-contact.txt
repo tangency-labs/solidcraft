@@ -1,0 +1,1 @@
+blend: an intersection curve that turns a rounded corner beside a tangent contact is split there into two edges, for a fillet or chamfer that meets one (#31840)

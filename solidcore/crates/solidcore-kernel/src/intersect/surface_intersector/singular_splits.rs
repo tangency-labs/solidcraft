@@ -16,6 +16,7 @@
 //! | `uv_curve_in_domain` (private)     | (solidcore's: the moved UV curves proved in their domains) |
 //! | `runs_along_a_side` (private)      | (solidcore's: a piece along a side of its domain) |
 //! | `null_lines` (private), `branch_lines` (private) | (solidcore's: the branches at the singular point) |
+//! | `end_on_branch`, `replace_end_stretch` (private) | (solidcore's, #31840: a rounded corner's pieces end on their branches) |
 //! | `piece_branch`, `end_leg`, `end_span`, `put_control_point`, `turn_end`, `curve_move`, `shift_end_leg`, `uv_leg_move`, `leave_along_branch` (private) | (solidcore's: each piece leaves it along its branch) |
 //!
 //! Deviations: the curve arrays are `Vec`s whose UV curves are never `NULL` (the fork's
@@ -61,9 +62,11 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::{HookTurns, Kernel, NodeEnds};
 use crate::math::EFF_ZERO;
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::piece_moves_at_most;
+use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::knots::Side;
-use crate::nurbs::math::NOW;
+use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::nurbs_crv::{is_clamped, nonempty_spans};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
@@ -73,6 +76,12 @@ use super::tangent_curves::node_reach;
 use super::tangent_tracer::{SolveMode, TangentTracer, TcPt};
 
 const OP: &str = "intersect::surface_intersector::split_curves_at_singular_points";
+
+/// The sine of the surfaces' normals under which they are parallel to numerical precision.
+const PARALLEL_SINE: f64 = 1.0e-6;
+
+/// The sine of the surfaces' normals above which the surfaces cross.
+const CROSSING_SINE: f64 = 1.0e-3;
 
 /// `sm_SingularSine`: `|n1 x n2|` (the sine of the angle between the unit surface
 /// normals) at the parameter `t` the 3D and UV curves share; `-1` when an evaluation
@@ -786,6 +795,172 @@ fn leave_along_branch(
     Ok(moved)
 }
 
+/// Not the fork's (#31840): the clamped non-rational cubic B-spline `c` with everything between
+/// its start (`start`) or its end and its inner knot `joint` replaced by one cubic span over the
+/// same parameters: from the end point, which stays, leaving it at the velocity `v` (per unit of
+/// parameter, pointing into the curve; the first two coordinates on a UV curve), to the curve's
+/// point at `joint`, which it reaches at the velocity the rest of the curve has there. The rest
+/// is unchanged. Returns the curve and a bound on how far the replaced stretch moves, the
+/// largest distance between two control points of the old and the new stretch (each stretch lies
+/// in the hull of its own). `None` for any other curve, or where `joint` is not inside it.
+fn replace_end_stretch(
+    c: &Curve,
+    start: bool,
+    joint: f64,
+    v: [f64; 3],
+) -> Option<(BSplineCurve, f64)> {
+    const P: usize = 3;
+    let CurveKind::BSpline(b) = c.kind() else {
+        return None;
+    };
+    let nurb = b.nurb.as_ref()?;
+    let (&lo, &hi) = (nurb.knots().first()?, nurb.knots().last()?);
+    if nurb.degree() != P
+        || nurb.cpts().iter().any(|q| q.w != NOW)
+        || !is_clamped(nurb.knots(), P)
+        || !(lo < joint && joint < hi)
+    {
+        return None;
+    }
+    // the joint held P times (exact: knot insertion), so its point is a control point
+    let held = nurb.knots().iter().filter(|&&u| u == joint).count();
+    let refined = match P.checked_sub(held)? {
+        0 => nurb.clone(),
+        missing => nurb.refine(&vec![joint; missing]).ok()?,
+    };
+    let (u, q) = (refined.knots(), refined.cpts());
+    let first = u.iter().position(|&x| x == joint)?;
+    let at_joint = first.checked_sub(1)?;
+    let point = *q.get(at_joint)?;
+    // `from + (dx, dy, dz) s`, a UV curve's third coordinate as it is
+    let planar = b.dim() == 2;
+    let along = |from: &CPoint, d: [f64; 3], s: f64| {
+        let z = if planar { from.z } else { from.z + d[2] * s };
+        CPoint::new(from.x + d[0] * s, from.y + d[1] * s, z, NOW)
+    };
+    let slope = |a: &CPoint, b: &CPoint, span: f64| {
+        let dz = if planar { 0.0 } else { b.z - a.z };
+        [(b.x - a.x) / span, (b.y - a.y) / span, dz / span]
+    };
+    let (old, new, points, knots) = if start {
+        // (a third of the span's length along the end velocities: the cubic Hermite span)
+        let third = (joint - lo) / 3.0;
+        let after = (*u.get(first + P)? - joint) / 3.0;
+        let arriving = slope(&point, q.get(at_joint + 1)?, after);
+        let end = q.first()?;
+        let span = [
+            *end,
+            along(end, v, third),
+            along(&point, arriving, -third),
+            point,
+        ];
+        let mut points = span.to_vec();
+        points.extend_from_slice(q.get(at_joint + 1..)?);
+        let mut knots = vec![lo; P + 1];
+        knots.extend_from_slice(u.get(first..)?);
+        (q.get(..=at_joint)?, span, points, knots)
+    } else {
+        let third = (hi - joint) / 3.0;
+        let before = (joint - *u.get(at_joint)?) / 3.0;
+        let leaving = slope(q.get(at_joint.checked_sub(1)?)?, &point, before);
+        let end = q.last()?;
+        let span = [
+            point,
+            along(&point, leaving, third),
+            along(end, v, third),
+            *end,
+        ];
+        let mut points = q.get(..at_joint)?.to_vec();
+        points.extend_from_slice(&span);
+        let mut knots = u.get(..first + P)?.to_vec();
+        knots.extend([hi; P + 1]);
+        (q.get(at_joint..)?, span, points, knots)
+    };
+    let mut worst = 0.0_f64;
+    for a in old {
+        for b in &new {
+            let part = |x: f64, y: f64| Ivl::from(x) - Ivl::from(y);
+            let (dx, dy) = (part(a.x, b.x), part(a.y, b.y));
+            let dz = if planar {
+                Ivl::from(0.0)
+            } else {
+                part(a.z, b.z)
+            };
+            worst = worst.max((dx * dx + dy * dy + dz * dz).sqrt().hi);
+        }
+    }
+    if !worst.is_finite() {
+        return None;
+    }
+    let nurb = NlCurve::new(points, P, knots).ok()?;
+    Some((BSplineCurve::from_nurb(nurb, b.dim(), false), worst))
+}
+
+/// Not the fork's (#31840): ends a piece cut from a trace that turned a rounded corner at the
+/// singular point `node` on the branch it runs along there ([`piece_branch`]), and returns a
+/// bound on its 3D curve's move; `None`, with the piece unchanged, where it cannot.
+///
+/// Where the operands' coordinates are rounded so that the surfaces miss their contact by a
+/// `d` far below the tolerance, the intersection is not two branches crossing but, near the
+/// contact, a hyperbola between them, whose corner is about `sqrt(2 r d)` from it (`r` the
+/// radius of the difference of the surfaces' curvatures): 7.6e-7 at `r = 0.1`, `d = 2.9e-12`.
+/// A marcher follows it round the corner in steps smaller than the tolerance, and a piece that
+/// only has its end moved onto the point keeps those steps: control points on each other and
+/// a radius of curvature of the corner's size. The piece's stretch from the point to its first
+/// knot at least `reach` away is replaced by one span ([`replace_end_stretch`]) that leaves
+/// the point along the branch. At a distance `s` from the point the hyperbola is within
+/// `r d / s` of the branch, so the span is as near the intersection as the corner is.
+///
+/// The span leaves the point at its chord's length over its parameters; the UV curves leave
+/// it at that velocity's drop into their surface's parameters.
+fn end_on_branch(
+    k: &Kernel,
+    tracer: &TangentTracer<'_>,
+    lines: [Vec3; 2],
+    node: &TcPt,
+    reach: f64,
+    start: bool,
+    pieces: [&mut Curve; 3],
+) -> Result<Option<f64>> {
+    let [c3, uv1, uv2] = pieces;
+    let Some((_, dir)) = piece_branch(k, c3, lines, node, reach, start)? else {
+        return Ok(None);
+    };
+    let (mut knots, _) = c3.knots(k, None)?;
+    if !start {
+        knots.reverse();
+    }
+    let (Some(&end), Some(&other)) = (knots.first(), knots.last()) else {
+        return Ok(None);
+    };
+    let mut joint = None;
+    for &t in &knots {
+        let chord = c3.evaluate_point(k, t)?.distance(node.p);
+        if chord >= reach && t != other {
+            joint = Some((t, chord));
+            break;
+        }
+    }
+    let Some((joint, chord)) = joint else {
+        return Ok(None);
+    };
+    let velocity = dir * (chord / (joint - end).abs());
+    let Some([du1, dv1, du2, dv2]) = tracer.drop_dir(k, &node.x, velocity)? else {
+        return Ok(None);
+    };
+    let (Some((new_3, moved)), Some((new_uv1, _)), Some((new_uv2, _))) = (
+        replace_end_stretch(c3, start, joint, [velocity.x, velocity.y, velocity.z]),
+        replace_end_stretch(uv1, start, joint, [du1, dv1, 0.0]),
+        replace_end_stretch(uv2, start, joint, [du2, dv2, 0.0]),
+    ) else {
+        return Ok(None);
+    };
+    *c3 = Curve::from(new_3);
+    *uv1 = Curve::from(new_uv1);
+    *uv2 = Curve::from(new_uv2);
+    Ok(Some(moved))
+}
+
 /// How many times [`uv_curve_in_domain`] halves a Bézier piece at most. A halving brings
 /// the piece's control polygon four times nearer its curve (de Casteljau: the polygon's
 /// distance from the curve is of its second differences, which a halving quarters), so
@@ -1082,6 +1257,9 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
 /// refined by golden section, and the curve is split where `s < 1e-6`, the angle rises
 /// above `1e-3` again both between the previous split (or the start) and the point and
 /// after it, and the point lies more than `10 * tol_3d` from both ends. Not the fork's
+/// (#31840): it is split too where `1e-6 <= s < 1e-3` and the point is within `tol_3d` of the
+/// singular point: a trace that turns a rounded corner there, whose pieces then end on their
+/// branches ([`end_on_branch`]). Not the fork's
 /// (#19957): the split is at the singular point itself ([`singular_point`], solved in
 /// `uv_domains` by the tangent tracer of model size `size`), where both pieces' 3D and UV
 /// curves are made to end ([`move_end`]); a minimum where no such point solves is no
@@ -1212,9 +1390,9 @@ pub(crate) fn split_curves_at_singular_points(
             let rise_after = rise(kk + 1..ss.len());
             // parallel to numerical precision, a true crossing on both sides, away from
             // the curve ends
-            if (0.0..1.0e-6).contains(&s_star)
-                && rise_before > 1.0e-3
-                && rise_after > 1.0e-3
+            if (0.0..CROSSING_SINE).contains(&s_star)
+                && rise_before > CROSSING_SINE
+                && rise_after > CROSSING_SINE
                 && p.distance(start) > 10.0 * tol_3d
                 && p.distance(end) > 10.0 * tol_3d
             {
@@ -1223,7 +1401,14 @@ pub(crate) fn split_curves_at_singular_points(
                 else {
                     continue;
                 };
-                splits.push((t_star, node));
+                // (#31840) the sine at a rounded corner grows as the corner's size over the
+                // surfaces' radius: such a trace passes the point where it comes within the
+                // tolerance of it
+                let corner = s_star >= PARALLEL_SINE;
+                if corner && node.p.distance(p) > tol_3d {
+                    continue;
+                }
+                splits.push((t_star, node, corner));
                 last_split_index = kk;
             }
         }
@@ -1256,8 +1441,8 @@ pub(crate) fn split_curves_at_singular_points(
         // how far the moves onto the singular points may have moved the lead's 3D curve
         let mut lead_moved = 0.0_f64;
         // the singular point the lead now ends at, with its branches (none: the curve's end)
-        let mut lead_end: Option<([Vec3; 2], TcPt)> = None;
-        for &(split, node) in splits.iter().rev() {
+        let mut lead_end: Option<([Vec3; 2], TcPt, bool)> = None;
+        for &(split, node, corner) in splits.iter().rev() {
             let (Some(c3), Some(uv1), Some(uv2)) = (
                 curves_3d.get_mut(ii),
                 uv1_curves.get_mut(ii),
@@ -1305,9 +1490,12 @@ pub(crate) fn split_curves_at_singular_points(
                     (Some((lead_i, _)), Some((tail_i, _))) if lead_i != tail_i
                 );
                 if turned {
-                    lines = Some((found, node));
+                    lines = Some((found, node, corner));
                 }
             }
+            // a rounded corner is where the trace turns from one branch onto the other: any
+            // other curve there is left whole, as before (#31840)
+            ended &= !corner || lines.is_some();
             tails.push((tail_3, tail_uv1, tail_uv2, tail_moved, lines, lead_end));
             lead_end = lines;
         }
@@ -1318,22 +1506,30 @@ pub(crate) fn split_curves_at_singular_points(
         if ended {
             let turn = |pieces: [&mut Curve; 3],
                         start: bool,
-                        at: Option<([Vec3; 2], TcPt)>|
-             -> Result<f64> {
-                let Some((lines, node)) = at else {
-                    return Ok(0.0);
+                        at: Option<([Vec3; 2], TcPt, bool)>|
+             -> Result<Option<f64>> {
+                let Some((lines, node, corner)) = at else {
+                    return Ok(Some(0.0));
                 };
-                leave_along_branch(
+                if corner {
+                    return end_on_branch(k, &tracer, lines, &node, reach, start, pieces);
+                }
+                let moved = leave_along_branch(
                     k, &tracer, lines, &node, reach, tol_3d, start, pieces, uv_domains,
-                )
+                )?;
+                Ok(Some(moved))
             };
             if let (Some(c3), Some(uv1), Some(uv2)) = (
                 curves_3d.get_mut(ii),
                 uv1_curves.get_mut(ii),
                 uv2_curves.get_mut(ii),
             ) {
-                let turned = turn([c3, uv1, uv2], false, lead_end)?;
-                lead_moved = (Ivl::from(lead_moved) + Ivl::from(turned)).hi;
+                match turn([c3, uv1, uv2], false, lead_end)? {
+                    Some(turned) => {
+                        lead_moved = (Ivl::from(lead_moved) + Ivl::from(turned)).hi;
+                    }
+                    None => ended = false,
+                }
             }
             for (tail_3, tail_uv1, tail_uv2, moved, start_at, end_at) in &mut tails {
                 let first = turn(
@@ -1346,7 +1542,12 @@ pub(crate) fn split_curves_at_singular_points(
                     false,
                     *end_at,
                 )?;
-                *moved = (Ivl::from(*moved) + Ivl::from(first) + Ivl::from(last)).hi;
+                match (first, last) {
+                    (Some(first), Some(last)) => {
+                        *moved = (Ivl::from(*moved) + Ivl::from(first) + Ivl::from(last)).hi;
+                    }
+                    _ => ended = false,
+                }
             }
         }
         // every moved UV curve is proved inside its domain, or the parents go back: holding
@@ -1575,9 +1776,8 @@ pub(crate) fn end_curves_at_singular_points(
 mod tests {
     use super::*;
     use crate::kernel::ContactReadings;
-    use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::crv_basic::Curve as Nurb;
-    use crate::nurbs::math::{CPoint, NOW, NOZ};
+    use crate::nurbs::math::NOZ;
 
     /// A cubic with one interior knot, at 1; rational (one weight 2) when asked.
     fn parent(rational: bool) -> Curve {
@@ -2997,6 +3197,77 @@ mod tests {
                     off.abs() < 1e-9 && d.z.abs() < 1e-9,
                     "piece {piece} end {end} {what}: {d:?}"
                 );
+            }
+        }
+    }
+
+    /// #31840: a trace that turns a rounded corner beside a branch point is split there and
+    /// each piece ends on its own branch, with none of the corner's small steps left. On the
+    /// surfaces of `plane_and_two_saddles` the trace runs along y = 0 towards the branch point
+    /// `(1, 0, 0)`, turns at `(1 - 1e-6, 1e-6)` and goes up x = 1. The normals' sine at the turn
+    /// is the length of the gradient `(2xy, x² - 1)` of the patch, 2.8e-6: over the 1e-6 of
+    /// parallel normals, though the turn is 1.4e-6 from the point, within the tolerance 5e-6.
+    /// The curve was left whole, with control points 1e-6 apart.
+    #[test]
+    fn a_rounded_corner_at_a_branch_point_is_split_onto_the_branches() {
+        let (h, e, m) = (1e-5, 1e-6, 8e-7);
+        let line = |a: (f64, f64), b: (f64, f64), t: f64| {
+            (a.0 + (b.0 - a.0) * t / 3.0, a.1 + (b.1 - a.1) * t / 3.0)
+        };
+        let (from, near) = ((-0.5, 0.0), (0.998, 0.0));
+        let (into, out) = ((1.0 - h, 0.0), (1.0, h));
+        let (past, to) = ((1.0, 0.002), (1.0, 0.8));
+        let xyz = [
+            from,
+            line(from, near, 1.0),
+            line(from, near, 2.0),
+            near,
+            line(near, into, 1.0),
+            line(near, into, 2.0),
+            into,
+            (1.0 - h + 3e-6, 0.0),
+            (1.0 - e - m, e - m),
+            (1.0 - e, e),
+            (1.0 - e + m, e + m),
+            (1.0, h - 3e-6),
+            out,
+            line(out, past, 1.0),
+            line(out, past, 2.0),
+            past,
+            line(past, to, 1.0),
+            line(past, to, 2.0),
+            to,
+        ]
+        .map(|(x, y)| (x, y, 0.0));
+        // the knots are about the arc length, each inner one held three times
+        let mut u = vec![0.0; 4];
+        for t in [1.498, 1.499_99, 1.5, 1.500_01, 1.502] {
+            u.extend([t; 3]);
+        }
+        u.extend([2.3; 4]);
+        let [curves_3d, uv1_curves, uv2_curves] = split_on_plane_and_two_saddles(&xyz, u);
+        assert_eq!(curves_3d.len(), 2);
+        // (the lead's end and the tail's start, at the branch point)
+        for (piece, end, along_x) in [(0, 1, true), (1, 0, false)] {
+            let points = cpts_of(&curves_3d[piece]);
+            let at = points[if end == 0 { 0 } else { points.len() - 1 }];
+            assert!(
+                (at.x - 1.0).abs() < 1e-9 && at.y.abs() < 1e-9 && at.z.abs() < 1e-9,
+                "piece {piece}: {at:?}"
+            );
+            for w in points.windows(2) {
+                let d = Vec3::new(w[1].x - w[0].x, w[1].y - w[0].y, w[1].z - w[0].z);
+                let leg = d.length();
+                assert!(leg > 1e-4, "piece {piece}: a leg of {leg:e}");
+            }
+            for (curves, what) in [
+                (&curves_3d, "3D"),
+                (&uv1_curves, "uv1"),
+                (&uv2_curves, "uv2"),
+            ] {
+                let d = end_legs(&curves[piece])[end];
+                let off = if along_x { d.y } else { d.x };
+                assert!(off.abs() < 1e-6, "piece {piece} {what}: {d:?}");
             }
         }
     }

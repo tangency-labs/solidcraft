@@ -4481,4 +4481,32 @@ mod tests {
             assert!(failed.is_empty(), "move {i}: {failed:?}");
         }
     }
+
+    /// #31840: a small sphere moved far from the origin keeps its STEP intervals aligned with
+    /// its polar converter and generator circle, whose angles are measured again on the moved
+    /// NURB: rounded there by up to 1.5e-11 (half the spacing of doubles at 2e5), 1.5e-10 of
+    /// the radius 0.1, more than the parameter zero. A radius of 10 moves them by less.
+    #[test]
+    fn a_small_sphere_moved_far_keeps_matching_generator_and_polar_domains() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+
+        let k = Kernel::default();
+        for radius in [0.1, 10.0] {
+            let placement = Axis2Placement::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            );
+            let mut s = Sphere::create_canonical(&k, &placement, radius).expect("sphere");
+            let mut there = Axis2Placement::IDENTITY;
+            there.translate(Vec3::new(1.0e5, -2.0e5, 5.0e4));
+            s.transform(&k, &there, None).unwrap();
+            let mut reports = AssertArray::new();
+            let valid = Surface::from(s)
+                .assert_valid(&k, Some(&mut reports), 2, ObjectKey(1))
+                .unwrap();
+            let failed: Vec<_> = reports.reports().iter().filter(|r| !r.ok).collect();
+            assert!(valid && failed.is_empty(), "r={radius}: {failed:?}");
+        }
+    }
 }

@@ -2737,6 +2737,7 @@ mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod ball_post_rim_round_saved;
 mod ball_seam_on_loose_edge;
+mod ball_split_by_touching_sheet_saved;
 mod balls_off_their_seam_saved;
 mod barrel_join;
 mod bent_rod_saved;
