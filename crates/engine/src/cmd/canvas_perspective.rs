@@ -181,20 +181,27 @@ pub(crate) fn shown_picture(canvas: &Canvas, limits: image::Limits) -> image::Im
 pub fn straightened_view(canvas: &Canvas, longest: u32) -> Option<RgbaImage> {
     let flat = canvas.straightened()?;
     let photo = turned_picture(canvas.bytes(), canvas.orientation, image::Limits::default()).ok()?;
+    Some(laid_flat(&photo.into_rgba8(), &flat, longest))
+}
+
+/// `photo` laid flat, at most `longest` pixels on a side.
+pub(super) fn laid_flat(photo: &RgbaImage, flat: &Straightened, longest: u32) -> RgbaImage {
     let [w, h] = flat.pixels;
     if w.max(h) <= longest {
-        return Some(lay_out(&photo.into_rgba8(), &flat, flat.pixels));
+        return lay_out(photo, flat, flat.pixels);
     }
-    // Both pictures smaller by the same factor, so that no pixels are skipped between them.
-    let smaller = |v: u32| ((u64::from(v) * u64::from(longest) / u64::from(w.max(h))) as u32).max(1);
-    let photo = photo.thumbnail_exact(smaller(photo.width()), smaller(photo.height()));
-    Some(lay_out(&photo.into_rgba8(), &flat, [smaller(w), smaller(h)]))
+    // Both pictures smaller by the same factor, so that no pixels are skipped between them and the
+    // large picture, up to 40 megapixels, is never made.
+    let share = f64::from(longest) / f64::from(w.max(h));
+    let smaller = |v: u32| ((f64::from(v) * share).round() as u32).max(1);
+    let photo = image::imageops::thumbnail(photo, smaller(photo.width()), smaller(photo.height()));
+    lay_out(&photo, flat, [smaller(w), smaller(h)])
 }
 
 /// The picture `flat` describes, `w` x `h` pixels, from `photo`, which may be smaller than the one
 /// it was worked out for. Each pixel looks up its place in the photo and blends the four pixels
 /// nearest to it; outside the photo the picture is transparent.
-pub(super) fn lay_out(photo: &RgbaImage, flat: &Straightened, [w, h]: [u32; 2]) -> RgbaImage {
+fn lay_out(photo: &RgbaImage, flat: &Straightened, [w, h]: [u32; 2]) -> RgbaImage {
     let copy = photo.dimensions().into();
     RgbaImage::from_fn(w, h, |x, y| flat.sample([x, y], [w, h], copy).map_or(Rgba([0; 4]), |p| blend(photo, p.x, p.y)))
 }
@@ -326,7 +333,11 @@ mod tests {
             assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(0)), "{plate:?} on {table:?}: {r}");
             let got = traced(&s, &r);
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.3), "{plate:?} on {table:?}: {got:?}, not {want:?}");
-            // Picked by a point on it, too.
+            // At the picture's full size, too, 1628 pixels wide, and picked by a point on it.
+            let r = s.execute("canvas.to_sketch", &json!({"resolution": 2000})).unwrap();
+            assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(0)), "{plate:?} on {table:?}: {r}");
+            let got = traced(&s, &r);
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.3), "{plate:?} on {table:?}: {got:?}, not {want:?}");
             let r = s.execute("canvas.to_sketch", &json!({"at": [x, y]})).unwrap();
             let got = traced(&s, &r);
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.3), "{plate:?} on {table:?}: {got:?}, not {want:?}");

@@ -465,7 +465,7 @@ fn load_canvas(canvas: &Canvas, resolution: u32) -> Option<Loaded> {
             let edge = edge_ink(photo.width() as usize, photo.height() as usize, |x, y| {
                 photo.get_pixel_checked(x as u32, y as u32).map_or(0.0, |px| ink_of(px, 0.0))
             });
-            load(super::canvas_perspective::lay_out(&photo, &flat, flat.pixels), Some(edge), resolution)
+            load(super::canvas_perspective::laid_flat(&photo, &flat, resolution), Some(edge), resolution)
         }
         None => load(photo, None, resolution),
     }
