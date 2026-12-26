@@ -10993,3 +10993,23 @@ fn parameters_import_from_a_csv_saved_on_a_mac() {
     let names = doc.import_params("name,unit,expression,comment\rwidth,mm,12 mm,\rheight,mm,width * 2,\r").unwrap();
     assert_eq!(names, ["width", "height"]);
 }
+
+/// A loop that makes many model parameters from names gathered once gives them the names
+/// `new_model_param` gives one by one: past gaps, and past numbers only their own expressions, or
+/// the design's, still refer to (#37434).
+#[test]
+fn model_parameters_made_in_a_loop_get_the_names_of_one_by_one() {
+    let mut doc = Document::new("Names");
+    for (name, value) in [("d2", "4 mm"), ("w", "20 mm"), ("d7", "w / 2")] {
+        doc.set_param(name, value, None, None).unwrap();
+    }
+    doc.params.push(Param { name: "left".into(), expr: "d4 + d11".into(), unit: "mm".into(), comment: String::new(), model: false });
+    let made = ["1 mm", "d9 * 2", "w", "d30", "d2 + d3", "5 mm", "6 mm", "d13", "7 mm", "8 mm", "9 mm"];
+    let mut one_by_one = doc.clone();
+    let expected: Vec<String> = made.iter().map(|e| one_by_one.new_model_param(e, "mm").unwrap()).collect();
+    let mut names = doc.new_d_names();
+    let looped: Vec<String> = made.iter().map(|e| doc.new_model_param_from(&mut names, e, "mm").unwrap()).collect();
+    assert_eq!(looped, expected);
+    assert_eq!(doc.params, one_by_one.params);
+    assert!(!looped.iter().any(|n| ["d2", "d4", "d7", "d11"].contains(&n.as_str())), "{looped:?}");
+}

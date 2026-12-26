@@ -570,6 +570,14 @@ impl Document {
         numbers_after("d", self.taken_names().chain(self.driven_names()).chain(referenced.iter().map(String::as_str)))
     }
 
+    /// The names of [`Self::free_d_names`] for a loop that makes one parameter after another.
+    pub fn new_d_names(&self) -> NewDNames {
+        let taken = self.d_numbers();
+        // Past the highest number there can be, no name is left there: then the gaps serve.
+        let next = taken.iter().max().and_then(|highest| highest.checked_add(1)).unwrap_or(1);
+        NewDNames { taken, next }
+    }
+
     /// The names of the sketches' named driven dimensions (read-only parameters).
     fn driven_names(&self) -> impl Iterator<Item = &str> {
         self.features
@@ -3414,6 +3422,31 @@ pub(crate) fn numbers_after<'a>(base: &str, names: impl Iterator<Item = &'a str>
         .filter(|digits| !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()))
         .filter_map(|digits| digits.parse().ok())
         .collect()
+}
+
+/// The `dN` names a loop gives the parameters it makes ([`Document::new_model_param_from`]): the
+/// numbers taken when it started, and those it takes and its expressions refer to on the way.
+pub struct NewDNames {
+    taken: std::collections::HashSet<u64>,
+    next: u64,
+}
+
+impl NewDNames {
+    /// The next name, for a parameter with the expression `expr`.
+    pub(crate) fn take(&mut self, expr: &str) -> String {
+        while !self.taken.insert(self.next) {
+            self.next = self.next.checked_add(1).unwrap_or(1);
+        }
+        let name = format!("d{}", self.next);
+        let referenced = expr::references(expr);
+        for n in numbers_after("d", referenced.iter().map(String::as_str)) {
+            self.taken.insert(n);
+            if n >= self.next {
+                self.next = n.checked_add(1).unwrap_or(1);
+            }
+        }
+        name
+    }
 }
 
 #[cfg(test)]

@@ -546,8 +546,9 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
             param.expr = expr.replace("{old}", &param.expr);
         }
     }
+    let mut d_names = doc.new_d_names();
     for (id, expr) in to_param {
-        let name = doc.new_model_param(&expr, "mm")?;
+        let name = doc.new_model_param_from(&mut d_names, &expr, "mm")?;
         if let Some(c) = sketch.wire_constraints.iter_mut().find(|c| c.id == id) {
             c.param = Some(name);
         }

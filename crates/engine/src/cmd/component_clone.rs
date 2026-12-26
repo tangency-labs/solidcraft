@@ -1274,6 +1274,7 @@ fn build_to(
         }
     }
     // Constraint dimensions own independent generated parameters; public user parameters stay shared.
+    let mut d_names = scratch.doc.new_d_names();
     let mut used_driven: BTreeSet<String> = scratch.doc.driven_params().into_iter().map(|d| d.name).collect();
     for f in &feats {
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
@@ -1285,7 +1286,7 @@ fn build_to(
                     if scratch.doc.params.len() >= solidcraft_doc::MAX_PARAMS {
                         return Err(bad(CMD, "too many copied parameters"));
                     }
-                    let new = scratch.doc_mut().new_model_param(&p.expr, &p.unit)?;
+                    let new = scratch.doc_mut().new_model_param_from(&mut d_names, &p.expr, &p.unit)?;
                     parameters.insert(name.clone(), new);
                 }
             }
