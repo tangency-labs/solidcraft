@@ -823,6 +823,94 @@ fn a_ctrl_or_shift_click_holds_bodies_while_move_computes() {
     assert_eq!(d.active, 1);
 }
 
+#[test]
+fn move_handle_increments_keep_distance_and_rotation_independent_of_zoom() {
+    let (h, _) = part_harness();
+    let mut d = move_dialog(FREE);
+    let steps = increments(&h.app, &d);
+    assert_eq!(steps.travel(2.0), 2.0);
+    assert_eq!(steps.rotation(), 5f64.to_radians());
+    d.extra.insert("move_steps".into(), json!(2));
+    d.extra.insert("move_step_distance".into(), json!("0.125 in"));
+    d.extra.insert("move_step_angle".into(), json!("7.5 deg"));
+    let fixed = increments(&h.app, &d);
+    for zoom_step in [0.1, 10.0] {
+        assert!((fixed.travel(zoom_step) - 3.175).abs() < 1e-10);
+        assert!((fixed.rotation().to_degrees() - 7.5).abs() < 1e-10);
+    }
+    d.extra.insert("move_steps".into(), json!(1));
+    let free = increments(&h.app, &d);
+    assert_eq!((free.travel(2.0), free.rotation()), (0.0, 0.0));
+    assert_eq!(increments(&h.app, &move_dialog(FREE)), Increments::Automatic);
+}
+
+#[test]
+fn move_handle_increments_ignore_hidden_fields_and_refuse_invalid_steps() {
+    let (h, _) = part_harness();
+    let mut d = move_dialog(FREE);
+    d.extra.insert("move_steps".into(), json!(2));
+    d.extra.insert("move_step_angle".into(), json!("15 deg"));
+    for length in ["0 mm", "-5 mm", "bad(", "1e300 mm"] {
+        d.extra.insert("move_step_distance".into(), json!(length));
+        assert!(read_steps(&h.app, &d).is_none());
+        assert_eq!(increments(&h.app, &d), Increments::Automatic);
+    }
+    d.kind = kind(ROTATE, &h.app.session.doc);
+    assert!((increments(&h.app, &d).rotation().to_degrees() - 15.0).abs() < 1e-10);
+    d.extra.insert("move_step_angle".into(), json!("361 deg"));
+    assert!(read_steps(&h.app, &d).is_none());
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.extra.insert("move_step_distance".into(), json!("0.125 mm"));
+    assert_eq!(increments(&h.app, &d).travel(5.0), 0.125);
+}
+
+#[test]
+fn move_handle_increments_preserve_small_angle_steps_in_the_command() {
+    let (h, _) = turning_box();
+    for step in ["0.0001 deg", "0.00014 deg", "0.000123456789012345 deg", "7.5 deg", "30 deg"] {
+        let mut d = move_dialog(FREE);
+        d.extra.insert("move_steps".into(), json!(2));
+        d.extra.insert("move_step_distance".into(), json!("1 mm"));
+        d.extra.insert("move_step_angle".into(), json!(step));
+        let angle = read_steps(&h.app, &d).unwrap().rotation();
+        let change = Change::Rotate { axis: 0, angle };
+        let ring = gizmo::Drag { handle: gizmo::Handle::Ring(0), change, started: true, done: true };
+        drag(&h.app, &mut d, ring, solidcraft_engine::view::GridDrawContext::default());
+        assert_eq!(params(&h.app, &d).unwrap()["angle"], step);
+        // Rotate converts the snapped degrees back to radians before writing the field.
+        assert_eq!(step_degrees(-angle.to_degrees().to_radians()), format!("-{step}"));
+    }
+    assert_eq!(step_degrees(-0.0), "0 deg");
+}
+
+#[test]
+fn move_handle_increments_snap_real_arrow_and_ring_drags() {
+    fn fixed(h: &mut crate::scenario::Harness) {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("move_steps".into(), json!(2));
+        d.extra.insert("move_step_distance".into(), json!("2.5 mm"));
+        d.extra.insert("move_step_angle".into(), json!("7.5 deg"));
+        h.frames(2);
+    }
+    let mut h = move_triad_fixture();
+    fixed(&mut h);
+    let start = h.at(&json!({"gizmo":"x"})).unwrap();
+    let end = h.at(&json!({"gizmo":"x","by":[8.,0.,0.]})).unwrap();
+    h.frame_with(vec![pointer_at(start)]);
+    h.frame_with(vec![pointer_button(start, true)]);
+    h.frame_with(vec![pointer_at(end)]);
+    h.frame_with(vec![pointer_button(end, false)]);
+    assert!((whole_move(&h)[3][0] - 7.5).abs() < 1e-8);
+    let (mut h, _) = turning_box();
+    fixed(&mut h);
+    turn_ring(&mut h, 1, 23.);
+    assert_eq!(shown_angles(&h), ["0 deg", "22.5 deg", "0 deg"]);
+    let (mut h, _) = turning_box();
+    h.app.dialog.as_mut().unwrap().extra.insert("move_steps".into(), json!(1));
+    turn_ring(&mut h, 1, 23.);
+    assert!((ang(&h.app, &shown_angles(&h)[1]).unwrap().to_degrees() - 23.).abs() < 0.01);
+}
+
 /// #8265: input queued while the window is busy arrives together, so one frame can carry the
 /// button let go and the mouse already moving on. The drag must end where the button was
 /// released, not jump the value to where the mouse has since got to.

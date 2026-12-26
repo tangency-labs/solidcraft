@@ -819,7 +819,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let (mut dragged, mut released) = (false, false);
         let triad_id = egui::Id::unique("sc_move_triad");
         if let Some(t) = crate::dialogs_move::triad(app, &d) {
-            if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height(), grid_ctx)) {
+            let steps = crate::dialogs_move::increments(app, &d);
+            let step = steps.travel(snap_step(app.cam.half_height(), grid_ctx));
+            if let Some(g) = crate::gizmo::show_move(ui, painter, proj, triad_id, &t, step, steps.rotation()) {
                 dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
                 released = dragged && g.done;
                 crate::dialogs_move::drag(app, &mut d, g, grid_ctx);
@@ -1075,6 +1077,7 @@ fn move_rotation(app: &SolveApp, d: &Dialog, proj: &Proj) -> Option<MoveRotation
 /// Member's line.
 fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<(Pos2, bool)> {
     let r = move_rotation(app, d, proj)?;
+    let steps = crate::dialogs_move::increments(app, d);
     let points: Vec<_> = (0..=64).filter_map(|i| proj.to_screen(r.point(i as f64 / 64.0 * std::f64::consts::TAU))).collect();
     painter.add(egui::Shape::line(points, Stroke::new(1.8, Tokens::get().manipulator)));
     let (angle, name) = match &mut d.kind {
@@ -1102,6 +1105,7 @@ fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         offset,
         (offset - span, offset + span),
         name,
+        steps,
         angle,
     )?;
     Some((end, *angle != before))
@@ -4613,6 +4617,7 @@ fn draw_revolve(
                         if symmetric { 0.0 } else { -other_angle * (1.0 - handed) },
                         (range.0 - other_angle, range.1 - other_angle),
                         "revolve",
+                        crate::dialogs_move::Increments::Automatic,
                         angle,
                     ) {
                         box_at = end + vec2(14.0, -12.0);
@@ -4633,6 +4638,7 @@ fn draw_revolve(
                             0.0,
                             range,
                             "revolve2",
+                            crate::dialogs_move::Increments::Automatic,
                             angle,
                         )
                     {
@@ -4657,6 +4663,7 @@ fn draw_revolve(
                         0.0,
                         (range.0 - first_angle, range.1 - first_angle),
                         "revolve2",
+                        crate::dialogs_move::Increments::Automatic,
                         &mut value,
                     ) {
                         handles.push(egui::Rect::from_center_size(end, vec2(20.0, 20.0)));
@@ -4853,6 +4860,7 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
             0.0,
             (-std::f64::consts::TAU, std::f64::consts::TAU),
             "angle_plane",
+            crate::dialogs_move::Increments::Automatic,
             angle,
         );
     }
@@ -5112,6 +5120,7 @@ fn rotation_handle(
     offset: f64,
     range: (f64, f64),
     name: &str,
+    steps: crate::dialogs_move::Increments,
     value: &mut String,
 ) -> Option<Pos2> {
     let end = proj.to_screen(centre + (e1 * boundary.det_cos() + e2 * boundary.det_sin()) * radius)?;
@@ -5145,14 +5154,19 @@ fn rotation_handle(
                 .min_by(|a, b| (a - boundary).abs().total_cmp(&(b - boundary).abs()))
                 .unwrap_or_else(|| raw.clamp(bounds.0, bounds.1));
             let mut angle = (boundary_angle.clamp(bounds.0, bounds.1) * scale + offset).to_degrees();
-            if !crate::tool_modifiers::manipulator_free() {
-                angle = (angle / 5.0).round() * 5.0;
+            let increment = steps.rotation().to_degrees();
+            if increment > 0.0 && !crate::tool_modifiers::manipulator_free() {
+                angle = (angle / increment).round() * increment;
             }
-            if angle.abs() < 0.05 {
-                angle = 0.0;
+            if steps == crate::dialogs_move::Increments::Automatic {
+                if angle.abs() < 0.05 {
+                    angle = 0.0;
+                }
+                let text = format!("{angle:.1}");
+                *value = format!("{} deg", text.trim_end_matches('0').trim_end_matches('.'));
+            } else {
+                *value = crate::dialogs_move::step_degrees(angle.to_radians());
             }
-            let text = format!("{angle:.1}");
-            *value = format!("{} deg", text.trim_end_matches('0').trim_end_matches('.'));
         }
     }
     Some(end)

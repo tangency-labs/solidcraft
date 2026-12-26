@@ -2585,6 +2585,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 }
                 extra_options(host, "move_options", &mut d.extra, &choices);
             }
+            crate::dialogs_move::increment_rows(app, d, host);
         }
         Kind::Primitive { cmd, fields, operation, at, .. } => {
             let from_sketch =
