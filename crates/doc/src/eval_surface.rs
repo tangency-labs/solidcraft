@@ -2175,12 +2175,18 @@ fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
 
 /// Points on the edges picked at `picks`, where the edges are now (#33103). A pick whose edge
 /// was named when it was picked (`names`, one a pick, empty for none) is that edge wherever a
-/// change before the feature has moved it: the pick itself while it still lies on the edge, else
-/// the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
+/// change before the feature has moved it: the pick itself while it still lies on the edge and
+/// off its ends, else the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
 /// point it was, and the edge nearest that, as before names were kept.
 fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) -> Vec<Vec3> {
-    let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::naming::find_edge(b, name, at).ok());
+    let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::name_lookup::locate_edge_off_corners(b, name, at).ok());
     picks.iter().enumerate().map(|(i, p)| names.get(i).filter(|n| !n.is_empty()).and_then(|n| now(n, p.0)).unwrap_or(p.0)).collect()
+}
+
+/// The picks of an extension of `sheet`, the model before it, where their edges are now
+/// (`names`, its `Feature::edge_names`), as evaluating it finds them: what its Edit window shows.
+pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[crate::Position]) -> Vec<crate::Position> {
+    followed(&[sheet], names, picks).into_iter().map(crate::Position).collect()
 }
 
 /// The names of the edges of `bodies` picked at `picks`, one a pick: empty for a pick that lies

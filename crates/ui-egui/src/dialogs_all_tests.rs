@@ -3080,6 +3080,32 @@ fn surface_extend_editor_from_the_root_keeps_its_picks_on_a_moved_sheet() {
     }
 }
 
+/// The window filled its Edges with the point picked before a parameter raised the sheet (#38231),
+/// which lay on no edge or on another one. It shows the edge the extension follows, so OK without
+/// a change leaves the sheet as it was.
+#[test]
+fn surface_extend_editor_keeps_the_edge_a_parameter_moved() {
+    for rise in ["8 mm", "10 mm", "20 mm"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "z0", "expression": "0 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": "z0", "name": "S"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 20, "body_name": "Sheet"})).unwrap();
+        let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[20, 0, 20]], "distance": 5})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("parameters.change", json!({"name": "z0", "expression": rise})).unwrap();
+        let shown = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["bbox"].clone();
+        let before = shown(&mut h);
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("{rise}: edit extend: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{rise}: {name} {sent}: {e:?}"));
+        }
+        assert_eq!(shown(&mut h), before, "{rise}: OK without a change moved the extension");
+    }
+}
+
 /// Edit Feature of a Draft in a turned component sends its pull direction in the same world
 /// frame as its fixed neutral plane, so OK without a change keeps the faces and areas.
 #[test]

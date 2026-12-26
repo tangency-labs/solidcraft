@@ -6413,6 +6413,27 @@ mod tests {
         }
     }
 
+    /// The sheet rises by half its height, so the old pick on its right edge is now the corner the
+    /// right and bottom edges share (#38231): the right edge keeps growing, not the bottom one.
+    #[test]
+    fn an_extension_whose_old_pick_lands_on_a_corner_keeps_its_edge() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "z0", "expression": "0 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "z0", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 20, "body_name": "Sheet"}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[40, 0, 10]], "distance": 5}));
+        let r = run(&mut s, "parameters.change", json!({"name": "z0", "expression": "10 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let bbox = &m["bodies"][0]["bbox"];
+        for (end, axis, want) in [("max", 0, 45.0), ("min", 2, 10.0), ("max", 2, 30.0)] {
+            let got = bbox[end][axis].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-6, "{end} {axis}: {got}, not {want}");
+        }
+    }
+
     #[test]
     fn a_patch_on_picked_edges_follows_them_through_a_parameter_change() {
         let mut s = Session::default();

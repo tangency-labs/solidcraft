@@ -134,6 +134,26 @@ impl BodyEdges {
     }
 }
 
+/// The point a pick of the edge `name` at `near` stands for on `b` ([`locate_edge`]), but never a
+/// corner of that edge: a change can leave the old point where two edges meet, and there it picks
+/// either (#38231), so the edge's middle stands for it.
+pub(crate) fn locate_edge_off_corners(b: &ModelBody, name: &str, near: Vec3) -> Result<Vec3, String> {
+    let hit = locate_edge(b, name, near)?;
+    let reach = pick_reach(b);
+    // Only a free edge: at a seam's end the point stands for the free edge it meets there.
+    let free = b.body.topology().edge_uses(hit.edge).into_iter().flatten().count() == 1;
+    let corner = hit.on_point
+        && free
+        && b.mesh().edges.get(hit.edge).and_then(|line| Some((*line.first()?, *line.last()?))).is_some_and(|(first, last)| {
+            // A closed edge's ends are its seam, which no other edge of it meets.
+            first.dist(last) > reach && (first.dist(near) < reach || last.dist(near) < reach)
+        });
+    if !corner {
+        return Ok(hit.point);
+    }
+    LookupEdges::of(b).middle(hit.edge).ok_or_else(|| "edge".into())
+}
+
 /// The edge of a body a stored edge name finds: the edge with that name; else the one edge
 /// between the faces it names exactly (see [`exactly`]). A numbered name (`~k`) was one of
 /// several edges between its faces, told apart only by where they lay, so the one edge left
