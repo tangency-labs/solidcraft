@@ -9116,6 +9116,101 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
     assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
 }
 
+/// solidcore#3780: two parts of a ball of radius 6, their cuts apart, joined to the whole ball,
+/// written to STEP and read back: 4/3 pi 6^3 = 288 pi = 904.778684 mm3 both times. The seam comes
+/// back in two arcs, and the second had no place on the sphere's parameters.
+#[test]
+fn a_ball_joined_of_two_parts_comes_back_from_its_step_file() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_joined_with_its_seam_in_two_arcs.json")).unwrap();
+    let mut s = crate::session();
+    for c in script["commands"].as_array().unwrap() {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
+    }
+    let path = std::env::temp_dir().join(format!("solidcraft-ball-two-arcs-{}.step", std::process::id()));
+    let file = json!({"path": path.to_string_lossy()});
+    s.execute("file.export_step", &file).unwrap();
+    let mut back = crate::session();
+    let read = back.execute("file.insert_step", &file);
+    std::fs::remove_file(&path).unwrap();
+    read.unwrap();
+    for (name, session) in [("joined", &s), ("read back", &back)] {
+        let state = session.model.state();
+        assert_eq!(state.bodies.len(), 1, "{name}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{name}: {:?}", body.validity());
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - 288.0 * std::f64::consts::PI).abs() < 1e-6, "{name}: {volume}");
+    }
+}
+
+/// #38714: a ball of radius 6 less a wedge of 150 degrees, joined to the same ball less a wedge of
+/// 90 degrees elsewhere. The wedges do not overlap, so the join is the whole ball, 4/3 pi 6^3 =
+/// 288 pi. It came out as a body without a volume, with no message: it is the ball or refused.
+#[test]
+fn a_join_of_two_ball_pieces_is_the_whole_ball_or_refused() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/ball_pieces_joined_without_a_volume.json")).unwrap();
+    let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
+    let mut s = crate::session();
+    for c in pieces {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let ball = 288.0 * std::f64::consts::PI;
+    for (name, part) in [("A", 210.0 / 360.0), ("B", 0.75)] {
+        assert!((volume(&s, name) - ball * part).abs() < 1e-6 * ball, "{name}");
+    }
+    assert_eq!(join["command"], "solid.combine");
+    let made = s.execute("solid.combine", &join["params"]);
+    if made.is_err() || s.model.results.iter().any(|r| r.error.is_some()) {
+        return;
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let volume = solidcraft_kernel::measure(&state.bodies[0].body).map(|m| m.volume);
+    assert!(volume.as_ref().is_ok_and(|v| (v - ball).abs() < 1e-6 * ball), "{volume:?}");
+}
+
+/// Two balls of radius 6 with one centre, the first turned about z, y and z, a quarter cut out of
+/// each along z from the two angles given. The quarters do not overlap, so the join is the whole
+/// ball, 288 pi. solidcore#3780: with the seam put in by the union stored as a curve of its own,
+/// these were refused.
+#[test]
+fn ball_parts_joined_with_an_edge_through_the_seam_still_build() {
+    for ([a, b, c], first, second) in [
+        ([270, 50, 40], 0, 135),
+        ([30, 90, 200], 0, 120),
+        ([210, 30, 40], 0, 100),
+        ([60, 30, 200], 0, 135),
+        ([120, 50, 200], 0, 135),
+        ([300, 30, 40], 0, 120),
+        ([60, 30, 200], 0, 160),
+        ([100, 90, 300], 90, 180),
+    ] {
+        let want = 288.0 * std::f64::consts::PI;
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{a} {b} {c}, {first} {second}: {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": 6, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [([0, 0, 1], a), ([0, 1, 0], b), ([0, 0, 1], c)] {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for (body, tool, angle) in [("A", "QA", first), ("B", "QB", second)] {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        assert!(state.bodies[0].body.validity().is_empty(), "{a} {b} {c}, {first} {second}: {:?}", state.bodies[0].body.validity());
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{a} {b} {c}, {first} {second}: {got} expected {want}");
+    }
+}
+
 /// #29866: a block that leans over a cone's tip and takes 1e-5 to 2e-5 mm of it, at 17 and at 20
 /// degrees. The section is an ellipse with one side nearer the apex. Read with the reach of a
 /// section square to the axis, that side was taken onto the apex, and both were refused ("relating

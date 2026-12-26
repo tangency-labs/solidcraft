@@ -2870,3 +2870,65 @@ fn a_foot_is_where_the_point_lies_off_the_surface_along_its_normal() {
         Some(false)
     );
 }
+
+/// A meridian arc measured from a start of its own is the same arc measured from the sphere's
+/// equator: every point stays where it was, and the angle is the latitude (or runs on past the
+/// pole), whichever way the circle runs. A circle beside the poles, off the centre or of another
+/// radius is no meridian.
+#[test]
+fn a_meridian_is_measured_from_the_equator() {
+    let on = tilted();
+    let sphere = Surface::Sphere {
+        frame: on.clone(),
+        radius: 6.0,
+    };
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let (o, x, y) = (v(on.origin), v(on.x_axis), v(on.y_axis));
+    let z = x.cross(y);
+    let arr = |a: Vec3| [a.x, a.y, a.z];
+    let circle = |centre: Vec3, a: Vec3, b: Vec3, radius: f64| Curve::Circle {
+        frame: Frame {
+            origin: arr(centre),
+            x_axis: arr(a),
+            y_axis: arr(b),
+        },
+        radius,
+    };
+    let out = x * det::cos(0.7) + y * det::sin(0.7);
+    for start in [-1.2, 0.3, 1.27, 2.9] {
+        let (s, c) = det::sin_cos(start);
+        let (at, along) = (out * c + z * s, z * c - out * s);
+        for way in [1.0, -1.0] {
+            let own = circle(o, at, along * way, 6.0);
+            let range = [0.0, 1.9];
+            let (label, [t0, t1]) = form::on_meridian(&own, range, &sphere, 1e-6).unwrap();
+            assert!((t1 - t0 - 1.9).abs() < 1e-14);
+            let (own, label) = (
+                CurveEval::new(&own).unwrap(),
+                CurveEval::new(&label).unwrap(),
+            );
+            for k in 0..=8 {
+                let t = 1.9 * f64::from(k) / 8.0;
+                let p = label.point(t0 + t).unwrap();
+                assert!(p.dist(own.point(t).unwrap()) < 1e-13 * 6.0);
+                assert!(((p - o).dot(z) - 6.0 * det::sin(t0 + t)).abs() < 1e-13 * 6.0);
+            }
+        }
+    }
+    let lean = (z + out * 1e-6).normalized().unwrap();
+    for off in [
+        circle(o, x, (y + z * 1e-6).normalized().unwrap(), 6.0),
+        circle(
+            o,
+            (x * -det::sin(0.7) + y * det::cos(0.7) + z * 1e-6)
+                .normalized()
+                .unwrap(),
+            lean,
+            6.0,
+        ),
+        circle(o + out * 1e-3, out, z, 6.0),
+        circle(o, out, z, 6.001),
+    ] {
+        assert!(form::on_meridian(&off, [0.0, 1.0], &sphere, 1e-6).is_none());
+    }
+}

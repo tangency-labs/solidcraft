@@ -1,0 +1,1 @@
+exchange: an arc along a sphere face's meridian is measured from the sphere's equator, so it has an exact pcurve wherever it starts, and a ball whose seam comes in several arcs is read (tangency-labs/solidcore#3780)

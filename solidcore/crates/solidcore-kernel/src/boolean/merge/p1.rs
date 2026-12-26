@@ -60,6 +60,9 @@
 //! Not upstream (WR-599, the fork's tangency-labs/smlib@16bf1cb): after each face merge
 //! `boolean_post_process` runs `HasSeamProblem` on the merged face and `SplitAtSeam` when a
 //! seam is crossed or missing.
+//! Not upstream (solidcore#3780): those seams are stored as the iso curves they are (an
+//! arc as an arc, any other as a B-spline) once the cleanup is done (`topology::brep::seam_turn::store_exact_iso_edges`), so the result
+//! has a B-rep record; upstream leaves them as curves on the surface.
 //! Not upstream (WR-586, #483): the temporary origin shift's failed boxes and translations
 //! propagate, a failed second translation restores the first operand, and inverse
 //! transforms attempt all surviving operands before returning their first error. A
@@ -1510,7 +1513,10 @@ pub fn boolean_post_process_with_notifications(
             }
         }
     }
-    Ok(())
+    // Not upstream (solidcore#3780): a seam put in above is a curve on its surface, which seam
+    // insertion needs and the B-rep record cannot carry. Every merge is done: it is stored as
+    // the iso curve it is.
+    crate::topology::brep::seam_turn::store_exact_iso_edges(k, brep, notifications)
 }
 
 /// Not upstream (#3090, #16532): where `v` should stand when it lies more than the B-rep's

@@ -13340,6 +13340,22 @@ fn a_small_cylinder_far_from_the_origin_reads_back_from_step_valid() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// solidcore#3780: a ball joined of two parts, as we write it: one sphere face closed by its seam,
+/// a meridian in two exact arcs (rational quadratics that go on from one another in one
+/// parameter). The second is a circle from a point no quarter of the sphere starts at, so its
+/// form's quarters lay beside the sphere's, it had no straight pcurve there, and a face of seam
+/// edges alone was refused. Read, it is the ball of radius 6: 288 pi mm3.
+#[test]
+fn a_sphere_closed_by_a_seam_in_two_arcs_is_the_whole_ball() {
+    let s = one_solid(&p21::parse(include_str!("../tests/fixtures/ball-seam-in-two-arcs.step")).unwrap());
+    assert_eq!(counts(&s.brep), [2, 1, 1, 2, 3]);
+    let (volume, check) = volume_and_check(&s);
+    assert!((volume - 288.0 * PI).abs() < 1e-9 * 288.0 * PI, "{volume}");
+    assert!(check.is_valid(), "{check:?}");
+    // The two arcs lie within the file's own tolerance: nothing was raised to take them.
+    assert!(s.brep.edges.iter().all(|e| e.tolerance <= s.brep.tolerance), "{:?}", s.brep.edges.iter().map(|e| e.tolerance).collect::<Vec<_>>());
+}
+
 /// A solid read from `w`'s closed shell of `faces`: the body, its faces and volume.
 fn read_shell(mut w: W, faces: &[u64]) -> (solidcore_ops::body::Body, usize, f64) {
     let shell = closed_shell(&mut w, faces);

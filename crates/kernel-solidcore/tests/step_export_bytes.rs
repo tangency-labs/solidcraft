@@ -182,6 +182,21 @@ const NO_READ_BACK: &[&str] = &[];
 /// 0.21407085951831023 -> 0.2140708595187045 (3.9e-13 mm, 1.8e-12 relative). It is the widest edge
 /// tolerance, three times a measured gap, so the change is rounding in that measurement. Every
 /// point, curve, surface and face is the same text.
+///
+/// `dome.step` and `tiny_rounds_coarse_tolerance.step` each have one arc along a sphere's meridian,
+/// whose circle is now measured from the sphere's equator (solidcore#3780). That writes one more
+/// DIRECTION, the circle's reference direction, and numbers the lines after it one higher. The
+/// circle's centre, axis and radius, and every point and surface, are the same text.
+/// In `ball_through_hole_and_flat_axes_turned.step` and `ball_through_hole_beside_flat_axes_turned.step`
+/// (2 lines each), `ball_through_hole_seams_in_two_and_three_edges.step` and
+/// `ball_two_flats_seam_runs_on_to_a_pole.step` (1 line each) such an arc was measured from the
+/// equator already, and its axis and reference direction are now worked out from the sphere's frame:
+/// `DIRECTION` lines alone, by at most 1.1e-16 a number, on top of the change below (#29354).
+/// `ball_two_holes_one_touching_the_seam.step` has one too. Its reference direction, worked out from
+/// the sphere's frame, is (1, 0, 0) where it was (1, 0, -0). That is a direction the file already
+/// has, so the export has one DIRECTION less and the lines after it are numbered one lower. Every
+/// other line is the same text.
+///
 /// A circle or ellipse edge now keeps the Y axis the body holds when it is read and written, where
 /// it was made again from the axis and X (#29354). Measured as the exports' text just before and
 /// just after, twelve rows move, in `DIRECTION` lines alone and by at most 3.4e-16 a number:
@@ -196,6 +211,7 @@ const NO_READ_BACK: &[&str] = &[];
 /// same text after that renumbering.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
+    ("solidcore/crates/solidcore-step/tests/fixtures/ball-seam-in-two-arcs.step", "cd62af0b1f0f6132"),
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "a163efa94dec6023"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
@@ -229,7 +245,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/cylinder_placed.step", "898478a133dce315"),
     ("tests/step-conformance/cylinder_seam.step", "b60a283129af5519"),
     ("tests/step-conformance/cylinder_twice.step", "ab4a283074f75fd2"),
-    ("tests/step-conformance/dome.step", "29849c064c61dc14"),
+    ("tests/step-conformance/dome.step", "f14c4bac32009f2d"),
     ("tests/step-conformance/dome_nurbs.step", "df9b43d1a59d00af"),
     ("tests/step-conformance/far_cylinder.step", "c7182d0fc34571b0"),
     ("tests/step-conformance/grooved_shaft.step", "75ca9b64939ad7e6"),
@@ -239,11 +255,11 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/torus_ring_nurbs.step", "07abc558d865feb7"),
     ("tests/step-conformance/washer.step", "3c03e85536ca0fb7"),
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
-    ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "4e6b84db7b3a8dc4"),
-    ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "181beb71c36cec65"),
-    ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "59b990ca76b7ea8a"),
-    ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "ac641b8da17808d7"),
-    ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "5b50e1879221c959"),
+    ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "8fa9511808789055"),
+    ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "70d1d86a6bbc4119"),
+    ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "e02234a4dded18ac"),
+    ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "18c3e31df9171ff2"),
+    ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "2f0c71cd65267387"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "7614453f81959c23"),
@@ -281,7 +297,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/swept_tube_last_wall.step", "859cd35314121f80"),
     ("tests/step-regressions/thin_plate_spline_round.step", "3d6cea157efd7d9c"),
     ("tests/step-regressions/thread_crest_band.step", "31553eedc077cfad"),
-    ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "e5d0198ee2d623fa"),
+    ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "9bcf972684b247cc"),
     ("tests/step-regressions/tiny_rounds_stepped_bar.step", "24875908e23e31b1"),
     ("tests/step-regressions/torus_patch_and_rest.step", "5e60327182b61bc7"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6193a62e16430f82"),

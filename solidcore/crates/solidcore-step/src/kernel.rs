@@ -939,18 +939,18 @@ pub(crate) mod form {
     pub(crate) fn tube_on_grid(cv: &Curve, interval: [f64; 2], frame: &Frame, torus: &Surface, tol: f64) -> Option<bool> {
         k::form::tube_on_grid(&curve_in(cv)?, interval, &c::frame(frame), &surface_in(torus)?, tol)
     }
-    /// An edge's label, interval and NURBS form on the first of `frames` (or `tori`) it lies on
+    /// An edge's label, interval and NURBS form on the first of `frames` (or `rounds`) it lies on
     /// ([`k::form::edge_on`]).
     pub(crate) fn edge_on<'a>(
         cv: &Curve,
         interval: [f64; 2],
         frames: impl IntoIterator<Item = &'a Frame>,
-        tori: &[Surface],
+        rounds: &[Surface],
         tol: f64,
     ) -> Option<(Curve, [f64; 2], Option<(Curve, [f64; 2])>)> {
         let frames: Vec<k::Frame> = frames.into_iter().map(c::frame).collect();
-        let tori: Vec<k::Surface> = tori.iter().map(surface_in).collect::<Option<_>>()?;
-        let (label, i, form) = k::form::edge_on(&curve_in(cv)?, interval, &frames, &tori, tol)?;
+        let rounds: Vec<k::Surface> = rounds.iter().map(surface_in).collect::<Option<_>>()?;
+        let (label, i, form) = k::form::edge_on(&curve_in(cv)?, interval, &frames, &rounds, tol)?;
         let form = match form {
             Some((f, fi)) => Some((curve_out(f)?, fi)),
             None => None,

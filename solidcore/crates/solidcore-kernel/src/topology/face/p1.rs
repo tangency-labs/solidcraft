@@ -3497,7 +3497,6 @@ pub(crate) fn store_imported_seam_curve(
     e: EdgeId,
     env: &mut crate::topology::edge::NotifyEnv<'_>,
 ) -> Result<()> {
-    let interval = b.edge(e)?.interval;
     let no_form = || {
         SolidError::topology(
             OP,
@@ -3506,23 +3505,70 @@ pub(crate) fn store_imported_seam_curve(
             },
         )
     };
-    let curve = crate::topology::brep::p5::exact_bspline_of_edge(k, b, e, interval, 0.0)?
-        .ok_or_else(no_form)?;
+    let stored = exact_iso_form(k, b, e, 0.0, false)?.ok_or_else(no_form)?;
+    store_iso_form(b, e, stored, env)
+}
+
+/// An edge's curve on a surface as the iso curve it is, and the edge uses' UV trims as they
+/// were with it ([`exact_iso_form`]).
+#[derive(Clone)]
+pub(crate) struct IsoForm {
+    pub(crate) curve: Curve,
+    pub(crate) trims: Vec<(EdgeuseId, Curve)>,
+}
+
+/// The B-spline an edge's curve is on the edge's own interval, where it is one: a B-spline
+/// kind, or a curve on a surface along a constant-u or constant-v UV line
+/// ([`crate::topology::brep::p5::exact_bspline_of_edge`], a procedural blend's only while its
+/// net's bound is within `tolerance`), with the UV trims of its uses, made where missing.
+/// `None` for any other curve. The edge is not edited. With `keep_conic` a circle or an ellipse
+/// is kept as one, its NURBS mapped onto the interval: its drop onto its own surface is exact at
+/// the seam, where the drop of the bare B-spline can change sides.
+///
+/// # Errors
+/// Those of the iso curve, its parameterisation and the trims.
+pub(crate) fn exact_iso_form(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    tolerance: f64,
+    keep_conic: bool,
+) -> Result<Option<IsoForm>> {
+    let interval = b.edge(e)?.interval;
+    let Some(mut curve) =
+        crate::topology::brep::p5::exact_bspline_of_edge(k, b, e, interval, tolerance)?
+    else {
+        return Ok(None);
+    };
     // An exact iso curve may still be an analytic Line or Ellipse with a NURBS
     // base. Store that base explicitly: exporting the analytic kind can omit the
     // form (Line) or convert the edge interval to its analytic parameter.
-    let mut curve = Curve::from(
-        crate::curve::from_parameters::b_spline_part(k, &curve)?
-            .ok_or_else(no_form)?
-            .into_owned(),
-    );
+    if !(keep_conic && matches!(curve.kind(), CurveKind::Ellipse(_))) {
+        let Some(base) = crate::curve::from_parameters::b_spline_part(k, &curve)? else {
+            return Ok(None);
+        };
+        curve = Curve::from(base.into_owned());
+    }
     curve.edit_parameterization_exactly(k, &interval)?;
     let mut trims = Vec::new();
     for eu in crate::topology::edge::edgeuses(b, e, None, None)? {
         trims.push((eu, get_or_create_uv_trim_curve(k, b, eu)?));
     }
-    crate::topology::edge::replace_3d_curve(b, e, Some(curve), env)?;
-    for (eu, trim) in trims {
+    Ok(Some(IsoForm { curve, trims }))
+}
+
+/// Gives edge `e` the curve and trims of `form` ([`exact_iso_form`] of the same edge).
+///
+/// # Errors
+/// Those of the notified replacement and of the trims' binding.
+pub(crate) fn store_iso_form(
+    b: &mut Brep,
+    e: EdgeId,
+    form: IsoForm,
+    env: &mut crate::topology::edge::NotifyEnv<'_>,
+) -> Result<()> {
+    crate::topology::edge::replace_3d_curve(b, e, Some(form.curve), env)?;
+    for (eu, trim) in form.trims {
         eu1::set_uv_trim_curve(
             b,
             eu,

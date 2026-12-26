@@ -770,7 +770,12 @@ const UNSTABLE: [(&str, &str); 1] = [(
 /// printed, not failed on. Any other problem fails the test, of these designs too, and so does a
 /// line here whose problem is gone. It is kept here and not in `tests/KNOWN_FAILING_TESTS`, which
 /// lists whole tests: there, one design that fails hid every design that failed after it.
-const KNOWN: [(&str, &str, &str); 2] = [
+const KNOWN: [(&str, &str, &str); 3] = [
+    (
+        "regressions/ball_pieces_joined_without_a_volume",
+        "does not load: step 19 (solid.combine): ",
+        "#38714: two parts of a ball whose join came out as a body without a volume; the join is refused now, and its own test takes the whole ball or the refusal",
+    ),
     (
         "regressions/fuzz_seed_158_shell",
         "does not load: step 8 (solid.shell): ",

@@ -1621,26 +1621,27 @@ impl<'t> Assembly<'t> {
         self.turn_frames()?;
         // Each edge's label and NURBS form: a circle about a revolved face's axis labelled on that
         // face's frame, so its form lies on the face's quarter grid.
-        // A circle round a torus face's tube is labelled from its tube start likewise.
+        // A circle round a torus face's tube is labelled from its tube start likewise, and one
+        // along a sphere face's meridian from its equator.
         let mut frames: Vec<Vec<brep::Frame>> = vec![Vec::new(); self.edges.len()];
-        let mut tori: Vec<Vec<BSurface>> = vec![Vec::new(); self.edges.len()];
+        let mut rounds: Vec<Vec<BSurface>> = vec![Vec::new(); self.edges.len()];
         for f in &self.faces {
             let Some(frame) = crate::kernel::form::frame_of(&f.surface) else { continue };
-            let torus = matches!(f.surface, BSurface::Torus { .. });
+            let round = matches!(f.surface, BSurface::Torus { .. } | BSurface::Sphere { .. });
             for l in &f.loops {
                 if let Bound::Edges(es) = l {
                     for (e, _) in es {
                         if let Some(slot) = frames.get_mut(*e as usize) {
                             slot.push(frame.clone());
                         }
-                        if torus && let Some(slot) = tori.get_mut(*e as usize) {
+                        if round && let Some(slot) = rounds.get_mut(*e as usize) {
                             slot.push(f.surface.clone());
                         }
                     }
                 }
             }
         }
-        for ((edge, fr), tr) in self.edges.iter_mut().zip(&frames).zip(&tori) {
+        for ((edge, fr), tr) in self.edges.iter_mut().zip(&frames).zip(&rounds) {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
