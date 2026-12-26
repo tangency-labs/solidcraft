@@ -159,6 +159,12 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
     solidcraft_kernel_solidcore::boundary_surface(u, v)
 }
 
+/// [`solidcraft_kernel_solidcore::boundary_surface_noted`], marking the Loft operation's family used.
+pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::boundary_surface_noted(u, v)
+}
+
 /// [`solidcraft_kernel_solidcore::patch_region`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {

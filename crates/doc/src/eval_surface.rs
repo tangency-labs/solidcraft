@@ -905,7 +905,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let us = network_sources(doc, vals, st, f, u, ("U", 0))?;
             let vs = network_sources(doc, vals, st, f, v, ("V", u.iter().map(|c| c.edges.len()).sum()))?;
-            let made = kernel::boundary_surface(&network_curves(&us), &network_curves(&vs))?;
+            let (made, notes) = kernel::boundary_surface_noted(&network_curves(&us), &network_curves(&vs))?;
+            for note in &notes {
+                append_warning(warning, boundary_notice(note));
+            }
             if *operation == crate::Operation::Join {
                 // Into the body of the first curve picked on a body's edges.
                 let target = u
@@ -2287,6 +2290,21 @@ fn network_sources(
         out.push((label, source, c.continuity, strength));
     }
     Ok(out)
+}
+
+/// What Boundary Surface says of a side whose tangent, at its full length, turns the surface back
+/// over itself (#37172): the strength it was built with there, or that Stitch will refuse it.
+pub fn boundary_notice(note: &kernel::BoundaryNote) -> String {
+    match note {
+        kernel::BoundaryNote::Eased { label, strength } => format!(
+            "Boundary Surface: the tangent across {label} is shortened to strength {strength:.4}, \
+             because at full length the surface would turn back over itself there"
+        ),
+        kernel::BoundaryNote::TurnsBack { label } => format!(
+            "Boundary Surface: the surface turns back over itself near {label}, so Stitch refuses it: \
+             try another tangent strength or continuity there"
+        ),
+    }
 }
 
 /// The kernel's curves over resolved sources (borrowing their bodies).

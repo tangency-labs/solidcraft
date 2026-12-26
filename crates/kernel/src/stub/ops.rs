@@ -2517,6 +2517,14 @@ pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Bo
     refused("boundary surface")
 }
 
+/// [`boundary_surface`], with what the caller may want to say about it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn boundary_surface_noted(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
+    refused("boundary surface")
+}
+
 /// Per record edge, which of its ends run on into another piece of one edge, as the solidcore
 /// build's `RunningOn`: none known, in the stub build, which reads no geometry. It is never
 /// complete, so a caller keeps none of it and asks again.
