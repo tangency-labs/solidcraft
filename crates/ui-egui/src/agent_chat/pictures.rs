@@ -558,10 +558,12 @@ impl AnswerPictures {
         self.asked.insert(real);
     }
 
-    /// Look once more for each file that could not be read.
+    /// Look once more for each file that could not be read, or is being looked for: that look may
+    /// have come too early.
     pub(super) fn retry(&mut self) {
         for file in self.answers.values_mut().flat_map(|answer| &mut answer.files) {
-            if !file.retried && file.picture().is_some_and(|picture| picture.look() == Look::Unreadable) {
+            let pending = file.found.as_ref().is_some_and(|found| found.get().is_none());
+            if !file.retried && (pending || file.picture().is_some_and(|picture| picture.look() == Look::Unreadable)) {
                 file.again();
                 file.retried = true;
                 self.waiting = true;
@@ -672,6 +674,30 @@ mod tests {
         assert!(pictures.file(4, "/more.png", "").is_some(), "another answer has its own");
         pictures.keep(4..9);
         assert!(pictures.gallery(3, 0).is_none() && pictures.gallery(4, 0).is_some());
+    }
+
+    /// A look that ends as unreadable after the retry was asked for is not the last one.
+    #[test]
+    fn a_file_still_looked_for_is_looked_for_again() {
+        let path = std::env::temp_dir().join(format!("sc-retried-{}.png", std::process::id()));
+        let mut pictures = AnswerPictures::default();
+        let file = |pictures: &mut AnswerPictures| pictures.file(0, &path.to_string_lossy(), "").and_then(|(_, found)| found);
+        assert!(file(&mut pictures).is_none());
+        let early = Arc::new(OnceLock::new());
+        pictures.answers.get_mut(&0).unwrap().files[0].found = Some(Arc::clone(&early));
+        pictures.waiting = false;
+        pictures.retry();
+        assert!(early.set(Found::Picture(Picture::missing("", ""))).is_ok());
+        assert!(pictures.waiting() && pictures.open() && file(&mut pictures).is_none(), "the early look does not count");
+
+        image::DynamicImage::new_rgb8(12, 5).save(&path).unwrap();
+        pictures.find(&egui::Context::default(), vec![std::env::temp_dir()]);
+        let began = std::time::Instant::now();
+        while file(&mut pictures).is_none() && began.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(matches!(file(&mut pictures), Some(Found::Picture(picture)) if picture.look() == Look::Sized([12, 5])));
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// At most [`WORKERS`] pictures are in work at once, and one that breaks its decoder stops none
