@@ -3105,13 +3105,7 @@ fn step_export_with_pmi_writes_an_angle_between_two_model_edges() {
     assert!((limits[0] + 0.25f64.to_radians()).abs() < 1e-12 && (limits[1] - 0.5f64.to_radians()).abs() < 1e-12, "{limits:?}");
 }
 
-/// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
-/// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
-/// two side edges as a linear distance between those very edges, and the vertex-to-vertex height
-/// as a linear distance between the two corners' `VERTEX_POINT`s. Then the Ø gets the class H7 and the 80 becomes basic: the class is a
-/// limits-and-fits tolerance and the 80 is qualified as theoretical, with no tolerance.
-#[test]
-fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
+fn model_with_dimensioned_bore() -> (Session, u64) {
     let mut s = model_fixture();
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
     run(
@@ -3119,6 +3113,53 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
         "sketch.dimension",
         json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.1, "minus": 0.05}}),
     );
+    (s, plane)
+}
+
+/// #41641: the diameter and its two limits still refer to the bore after an Edition 2 export.
+#[test]
+fn step_edition_two_keeps_the_bore_diameter_and_limits_on_its_cylinder() {
+    use solidcraft_kernel::api::record::step::{p21, protocol};
+    use solidcraft_kernel::{Ap242Edition, PmiItem, PmiMeasured, PmiSize};
+
+    let (mut s, _) = model_with_dimensioned_bore();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bore.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true, "ap242_edition": 2}));
+    assert_eq!(reply["ap242_edition"], 2);
+    assert_eq!(reply["pmi"]["dimensions"], 1);
+    assert!(reply["pmi"].get("not_written").is_none(), "{reply}");
+
+    let text = std::fs::read_to_string(path).unwrap();
+    let ex = p21::parse(&text).unwrap();
+    assert_eq!(protocol::declared(&ex.schemas).protocol, protocol::Protocol::Ap242(Some(Ap242Edition::Second)));
+    let read = solidcraft_kernel::step_import(&text).unwrap();
+    assert_eq!((read.report.parts, read.report.solids), (1, 1));
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let annotations = solidcraft_kernel::step_read_pmi(&text, &read.bodies).unwrap();
+    assert!(annotations.not_read.is_empty(), "{:?}", annotations.not_read);
+    let [dimension] = annotations.pmi.dimensions.as_slice() else { panic!("expected one bore dimension") };
+    assert!((dimension.value - 12.0).abs() < 1e-9);
+    assert_eq!(dimension.deviations, Some([0.1, -0.05]));
+    let PmiMeasured::Size { size: PmiSize::Diameter, items } = &dimension.measured else { panic!("{dimension:?}") };
+    assert!(!items.is_empty());
+    for item in items {
+        let PmiItem::Face(f) = item else { panic!("{item:?}") };
+        let face = ex.get(read.bodies[f.body].face_origin[f.face]).unwrap();
+        let surface = ex.get(face.params()[2].as_ref_id().unwrap()).unwrap();
+        assert_eq!(surface.name(), "CYLINDRICAL_SURFACE");
+        assert_eq!(surface.params()[2].as_f64(), Some(6.0));
+    }
+}
+
+/// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
+/// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
+/// two side edges as a linear distance between those very edges, and the vertex-to-vertex height
+/// as a linear distance between the two corners' `VERTEX_POINT`s. Then the Ø gets the class H7 and the 80 becomes basic: the class is a
+/// limits-and-fits tolerance and the 80 is qualified as theoretical, with no tolerance.
+#[test]
+fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
+    let (mut s, plane) = model_with_dimensioned_bore();
     run(
         &mut s,
         "sketch.dimension",

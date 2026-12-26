@@ -611,7 +611,7 @@
     "step_export.edition_1": "Edycja 1 (2014)",
     "step_export.edition_3": "Edycja 3 (2022)",
     "step_export.edition_4": "Edycja 4 (2025)",
-    "step_export.edition_help": "Edycja normy STEP AP242, którą deklaruje plik. Wybierz 3 lub 4, gdy wymaga tego odbiorca. Moduł zapisu SolidCraft zapisuje wtedy ten sam model i PMI.",
+    "step_export.edition_help": "Edycja normy STEP AP242, którą deklaruje plik. Wybierz 2, 3 lub 4, gdy wymaga tego odbiorca. Moduł zapisu SolidCraft zapisuje wtedy ten sam model i PMI.",
     "step_export.named_selections": "Eksportuj nazwane zaznaczenia jako nazwy ścian STEP",
     "step_export.named_selections_help": "Używa zaznaczeń zawierających tylko ściany i zapisuje wszystkie umieszczone bryły w płaskim pliku STEP modułem zapisu SolidCraft. Każda ściana może mieć tylko jedną nazwę.",
     "step_export.pmi": "Uwzględnij GD&T i wymiary",

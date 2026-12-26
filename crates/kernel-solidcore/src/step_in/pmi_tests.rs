@@ -259,7 +259,7 @@ fn bodies_and_pmi_read_back_the_same_from_every_edition() {
     };
     let (first, geometry, annotations) = read(crate::Ap242Edition::First);
     assert_eq!((geometry.len(), annotations.pmi.datums.is_empty()), (3, false));
-    for edition in [crate::Ap242Edition::Third, crate::Ap242Edition::Fourth] {
+    for edition in [crate::Ap242Edition::Second, crate::Ap242Edition::Third, crate::Ap242Edition::Fourth] {
         let (text, bodies, pmi) = read(edition);
         assert!(text.contains(&edition.schema()) && !first.contains(&edition.schema()));
         assert_eq!((bodies, pmi), (geometry.clone(), annotations.clone()), "{edition:?}");
