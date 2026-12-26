@@ -712,3 +712,33 @@ fn a_countersink_over_a_wall_s_top_does_not_change_the_round_at_its_foot() {
     let (after, before) = (countersunk_over_the_top("solid.fillet", &round, false), countersunk_over_the_top("solid.fillet", &round, true));
     assert!((after - before).abs() < 1e-3, "{after} against {before}");
 }
+
+/// #39498: a wall with a round top, 24 high in the middle and with one straight edge, its foot, is no
+/// low wall: a hole at an angle to it stays as it is and its foot is rounded by 3.4. The same with
+/// the round face as the floor. The round made before the hole gives the same part.
+#[test]
+fn a_face_with_one_straight_edge_is_as_long_as_its_arc() {
+    for floor in [false, true] {
+        // across and up change places for the floor
+        let at = |[x, y, z]: [f64; 3]| if floor { [x, z, y] } else { [x, y, z] };
+        let part = |hole_first: bool| {
+            let mut s = Session::default();
+            let [length, width, height] = at([27.712_812_921, 48.0, 11.0]);
+            let plate =
+                json!({"corner": at([0.0, -40.0, -11.0]), "length": length, "width": width, "height": height, "operation": "new", "body_name": "P"});
+            run(&mut s, "solid.box", plate);
+            let disc = json!({"base": at([13.856_406_461, 8.0, 8.0]), "radius": 16, "height": 8, "axis": at([0.0, -1.0, 0.0]), "operation": "join", "targets": ["P"]});
+            run(&mut s, "solid.cylinder", disc);
+            let hole = json!({"base": at([20.0, 56.381_557_247, 24.521_208_6]), "radius": 1.2, "height": 120, "axis": at([0.0, -0.939_692_621, -0.342_020_143]), "operation": "cut", "targets": ["P"]});
+            let round = json!({"edges": [[2.217_025_034, 0, 0]], "radius": 3.4});
+            let steps = [("solid.cylinder", hole), ("solid.fillet", round)];
+            for (id, params) in if hole_first { steps.to_vec() } else { steps.into_iter().rev().collect() } {
+                run(&mut s, id, params);
+            }
+            volume(&mut s)
+        };
+        let (after, before) = (part(true), part(false));
+        assert!((after - before).abs() < 1e-3, "floor {floor}: {after} against {before}");
+        assert!((after - 19_702.311).abs() < 1e-2, "floor {floor}: {after}");
+    }
+}
