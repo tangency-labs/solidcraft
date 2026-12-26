@@ -57,6 +57,11 @@
 //! - **UB-290** (unconditional, the fork's tangency-labs/smlib@8d0fbff): [`is_topological`]
 //!   refuses an edge with one face on both sides whose primary edge use and its radial
 //!   are in two loop uses, which `SmBrep::DeleteEdge` would merge into itself.
+//! - **A taken-in seam beside the seam** (not upstream, tangency-labs/solidcraft#40674).
+//!   [`is_topological_unless_on_seam`] keeps an edge whose trims run along a seam only where
+//!   its curve lies on that seam, for the edges of a face merged into a face on another
+//!   surface whose seam test finds a near miss: `IsTopological` reads the trims alone, which
+//!   are made on the seam for an edge within the tolerance of it.
 //! - **A plane on either side** (not upstream, tangency-labs/solidcore#3540).
 //!   `SmEdge::IsTopological` covers "within a much tighter tolerance" where a face is a plane,
 //!   "for cases where there are small polygons", but tests only the face of the edge's first
@@ -154,7 +159,7 @@ use crate::geom::context::Context;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::tol::{are_same_to_tol, scaled_zero2};
+use crate::geom::tol::{are_same_to_tol, scaled_zero2, seam_near_miss_floor};
 use crate::heal::gap::{EdgeEdgeGap, EdgeFaceGap, VertexEdgeGap};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -2164,7 +2169,13 @@ pub fn is_topological(
     e: EdgeId,
     approx_tol_3d_gain: f64,
 ) -> Result<Topological> {
-    is_topological_with(k, b, e, CoverTolerance::Gain(approx_tol_3d_gain))
+    is_topological_with(
+        k,
+        b,
+        e,
+        CoverTolerance::Gain(approx_tol_3d_gain),
+        AlongSeam::Trims,
+    )
 }
 
 /// Not upstream (#15418): [`is_topological`] where two faces on different surfaces merge only
@@ -2180,7 +2191,113 @@ pub fn is_topological(
 ///
 /// Those of [`is_topological`].
 pub fn is_topological_without_growth(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Topological> {
-    is_topological_with(k, b, e, CoverTolerance::NoGrowth)
+    is_topological_with(k, b, e, CoverTolerance::NoGrowth, AlongSeam::Trims)
+}
+
+/// Not upstream (tangency-labs/solidcraft#40674): [`is_topological_without_growth`] for an
+/// edge of a face that has given up its surface to the face it was merged into, where the
+/// merged face's seam test finds a near miss (`SmFace::Test #36`, "Face Near missing Seam":
+/// `has_near_misses`, which the caller asks). A seam edge of that face is a seam of the merged
+/// face only where it lies on the kept surface's seam; elsewhere it is an operand edge left
+/// inside the face (a slit) like any other, to be removed, and the seam completed in its
+/// place. `IsTopological` cannot tell the two apart: it finds an edge "along a seam" from its
+/// UV trims alone, and the trims of an edge within the tolerance of a seam are made on the
+/// seam. So here the edge's curve says: it is kept where its end vertices and points along
+/// it are on a seam ([`curve_lies_on_seam`]), whatever its trims, by the floor that test
+/// holds a vertex to (`seam_near_miss_floor`, which grows with the distance from the origin).
+/// Both read that distance where the body lies in the model while a boolean has it moved
+/// about the origin (`Kernel::size_in_model`); the offset construction moves its bodies
+/// itself and both read it at the moved place there. The caller asks only where the seam
+/// test of its merge reports a near miss, so an edge that test passes is not looked at
+/// here. Two cylinders of one radius stacked with their axes 1e-7 apart are one cylinder (the
+/// cover of #15418); the upper one's seam was kept as the merged face's, 1e-7 beside its
+/// seam, and the seam test refused the union.
+///
+/// # Errors
+///
+/// Those of [`is_topological`] and of the edge's evaluation.
+pub fn is_topological_unless_on_seam(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Topological> {
+    is_topological_with(k, b, e, CoverTolerance::NoGrowth, AlongSeam::Curve)
+}
+
+/// Which edges the seam test of [`is_topological_with`] (its cheap test 4) keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlongSeam {
+    /// Upstream's: an edge whose UV trims run along a seam.
+    Trims,
+    /// [`is_topological_unless_on_seam`]: an edge whose curve lies on a seam, whatever its
+    /// trims.
+    Curve,
+}
+
+/// Not upstream (tangency-labs/solidcraft#40674): whether the edge of `eu` lies on a seam of
+/// `surface`: each of its end vertices (`ends`, a vertex's point and its tolerance) and each
+/// point of its curve at the normalised parameters `samples` drops onto a seam of the surface
+/// and lies beside it by less than the near miss the face's seam test holds a vertex there to
+/// (`has_near_misses`): `seam_near_miss_floor` at the point's size in the model, bounded by
+/// the vertex's own tolerance at an end and by `vertex_tol`, the larger of the two, between
+/// them. The ends are where the seam test measures an edge that runs along the seam, each at
+/// its own size: an edge leaning away from the seam is farthest off it at one end, and on a
+/// long edge the floor at the end nearer the origin is the smaller one. Beside the seam is
+/// across it within the surface: the part of the point's distance from its drop that is not
+/// along the surface's normal there. A point off the surface along that normal is on the seam
+/// still (the edge then has a gap to the face, which its tolerance covers, and no sliver
+/// beside the seam). The drop alone does not say: on the domain's far side of the seam it
+/// ends on the seam, not at the point's foot a hair inside the other end of the period. A
+/// point that cannot be evaluated, or whose drop, surface point or normal there fails, proves
+/// nothing and counts as on the seam, so the edge stays, as upstream; an unported callee and
+/// a cancellation propagate.
+fn curve_lies_on_seam(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    surface: &Surface,
+    samples: &[f64],
+    ends: &[(Vec3, f64)],
+    vertex_tol: f64,
+) -> Result<bool> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let mut places: Vec<(Result<Vec3>, f64)> = ends
+        .iter()
+        .map(|&(point, tolerance)| (Ok(point), tolerance))
+        .collect();
+    for &t in samples {
+        let point = eu3::normalized_evaluate(k, b, eu, t, false, false, true).map(|at| at.point);
+        places.push((point, vertex_tol));
+    }
+    for (point, tolerance) in places {
+        let beside = point.and_then(|point| -> Result<Option<(bool, Vec3, f64)>> {
+            let near_miss = seam_near_miss_floor(k.size_in_model(point), || Ok(tolerance))?;
+            let dropped =
+                surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+            if !dropped.success {
+                return Ok(None);
+            }
+            let uv = dropped.result_uv;
+            let on_seam = surface.is_on_seam(k, uv, Some(near_miss))?.on_seam;
+            let off = point - surface.evaluate_point(k, uv)?;
+            let normal = surface.evaluate_normal(k, uv, Side::Right, Side::Right)?;
+            Ok(Some((on_seam, off - normal * off.dot(normal), near_miss)))
+        });
+        let (on_seam, across, near_miss) = match beside {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(err) => {
+                failed(err)?;
+                continue;
+            }
+        };
+        if !on_seam {
+            return Ok(false);
+        }
+        // Written to keep: a NaN distance proves nothing.
+        if across.length() >= near_miss {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// How [`is_topological_with`] sizes its cover tolerance from half the smaller face tolerance.
@@ -2218,6 +2335,7 @@ fn is_topological_with(
     b: &mut Brep,
     e: EdgeId,
     gain: CoverTolerance,
+    along_seam: AlongSeam,
 ) -> Result<Topological> {
     let mut out = Topological {
         is_topological: false,
@@ -2355,7 +2473,30 @@ fn is_topological_with(
         }
     }
 
-    if closed_u.iter().chain(closed_v.iter()).any(|&c| c) {
+    if along_seam == AlongSeam::Curve {
+        // (#40674: the edge's curve says whether it runs along a seam, not its trims)
+        let mut vertex_tol: f64 = 0.0;
+        let mut ends = Vec::new();
+        let (start, end) = start_end_vertices(b, e)?;
+        for v in [start, end].into_iter().flatten() {
+            let tolerance = crate::topology::vertex::tolerance(b, v)?;
+            vertex_tol = vertex_tol.max(tolerance);
+            ends.push((crate::topology::vertex::point(b, v)?, tolerance));
+        }
+        for ii in 0..2usize {
+            if ii == 1 && same_surf {
+                continue;
+            }
+            let closed = closed_u.get(ii).copied().unwrap_or(false)
+                || closed_v.get(ii).copied().unwrap_or(false);
+            if let (true, Some(&eu), Some(surface)) = (closed, [eu_a, eu_c].get(ii), surfs.get(ii))
+            {
+                if curve_lies_on_seam(k, b, eu, surface, &samples, &ends, vertex_tol)? {
+                    return Ok(out);
+                }
+            }
+        }
+    } else if closed_u.iter().chain(closed_v.iter()).any(|&c| c) {
         for ii in 0..2usize {
             // skip testing the same surface twice
             if ii == 1 && same_surf {

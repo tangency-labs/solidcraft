@@ -580,6 +580,12 @@ pub struct Caches {
     /// quantization rounding proportional to `S`; parallel-cylinder tangent membership
     /// accounts for that rounding rather than testing solely against shifted magnitude.
     pub(crate) origin_shift_scale: Cell<f64>,
+    /// Not upstream (tangency-labs/solidcraft#40674): where the origin of the frame a boolean
+    /// has moved its operands to lies in the model (the centre they were moved from;
+    /// `TemporaryBrepTransform::inverse_placement`), zero when they were not moved. What is
+    /// decided inside the boolean by a point's size is decided by its size in the model
+    /// ([`Kernel::size_in_model`]), as the check of the result reads it.
+    pub(crate) origin_shift_back: Cell<[f64; 3]>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -670,6 +676,7 @@ impl Default for Caches {
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             origin_shift_scale: Cell::new(0.0),
+            origin_shift_back: Cell::new([0.0; 3]),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
@@ -694,6 +701,7 @@ impl Caches {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
+            origin_shift_back: Cell::new(self.origin_shift_back.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
@@ -3763,6 +3771,15 @@ impl Kernel {
     #[must_use]
     pub(crate) fn origin_shift_scale(&self) -> f64 {
         self.caches.origin_shift_scale.get()
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40674): the size (largest coordinate) of
+    /// `point` where it lies in the model: `point` itself, or, while a boolean has its
+    /// operands moved to the origin, the point moved back.
+    #[must_use]
+    pub(crate) fn size_in_model(&self, point: crate::geom::vector3d::Vec3) -> f64 {
+        let [x, y, z] = self.caches.origin_shift_back.get();
+        (point + crate::geom::vector3d::Vec3::new(x, y, z)).max_dimension()
     }
 
     /// What the profiler recorded since the last call (feature `profile`;

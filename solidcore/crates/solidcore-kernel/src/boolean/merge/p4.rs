@@ -5192,6 +5192,13 @@ fn manifold_boolean_transformed(
                 .other
                 .as_deref()
                 .map(|k| k.caches.origin_shift_scale.replace(shift_scale));
+            // (#40674) and where that frame's origin lies in the model
+            let back = inverse_shift.map_or([0.0; 3], |xfm| xfm.origin().to_array());
+            let back_primary = kernels.primary.caches.origin_shift_back.replace(back);
+            let back_other = kernels
+                .other
+                .as_deref()
+                .map(|k| k.caches.origin_shift_back.replace(back));
             let out = manifold_boolean_translated(
                 kernels,
                 primary,
@@ -5207,6 +5214,10 @@ fn manifold_boolean_transformed(
             kernels.primary.caches.origin_shift_scale.set(prev_primary);
             if let (Some(k), Some(prev)) = (kernels.other.as_deref(), prev_other) {
                 k.caches.origin_shift_scale.set(prev);
+            }
+            kernels.primary.caches.origin_shift_back.set(back_primary);
+            if let (Some(k), Some(back)) = (kernels.other.as_deref(), back_other) {
+                k.caches.origin_shift_back.set(back);
             }
             out
         },

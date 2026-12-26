@@ -2960,7 +2960,8 @@ pub fn split_at_seam_notified<O: LoopObject>(
 /// and
 /// `SmBrep::RemoveTopologicalEdgesAndVertices`
 /// ([`crate::topology::brep::p5::remove_topological_edges_and_vertices`]) after each one
-/// (#16866).
+/// (#16866). Returns the seam problem `HasSeamProblem` found, before any split (#40674: a
+/// near miss is left as it is here).
 ///
 /// # Errors
 ///
@@ -2971,7 +2972,7 @@ pub fn complete_merged_face_seam(
     b: &mut Brep,
     env: Option<&mut crate::topology::edge::NotifyEnv<'_>>,
     f: FaceId,
-) -> Result<()> {
+) -> Result<SeamProblem> {
     use crate::topology::brep::p1::HealLoopHandle;
     let check = crate::topology::face::p4::has_seam_problem_in_brep_mut::<HealLoopHandle>(
         k,
@@ -2981,7 +2982,7 @@ pub fn complete_merged_face_seam(
     )?;
     let problem = check.problem;
     if problem.crossed == SurfParamType::Neither && problem.missing == SurfParamType::Neither {
-        return Ok(());
+        return Ok(problem);
     }
     let (mut class_u, mut class_v) = (check.class_u, check.class_v);
     split_at_seam_notified(
@@ -2995,7 +2996,7 @@ pub fn complete_merged_face_seam(
         None,
         &|o: HealLoopHandle| o.as_topology(),
     )?;
-    Ok(())
+    Ok(problem)
 }
 
 /// Test-only fault injection for [`complete_imported_face_seams`], compiled out of every
