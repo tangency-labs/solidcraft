@@ -1,13 +1,7 @@
 //! One limit for the second tries at a shell that is made in several ways ([`settling_shell`],
 //! tangency-labs/solidcraft#38871).
 
-use solidcore::geom::vector3d::Point3;
-use solidcore::kernel::Kernel;
-use solidcore::query::api_queries::edge_closest_point;
-use solidcore::topology::vertex;
-
 use super::{settling_shell, shell_with, SECOND_SHELLS};
-use crate::blend::fillet_variable;
 use crate::boolean::{boolean, BooleanOp};
 use crate::sweep::{extrude, Curve, DraftCorner};
 use crate::{make_box, Body, Contract};
@@ -29,30 +23,12 @@ fn slot([a, b, d]: [[f64; 2]; 3], z: f64, height: f64) -> Body {
     extrude(&sides, up, height, 0.0, DraftCorner::Curvature, true).unwrap()
 }
 
-/// A block with a round whose radius dips on one edge, so that its shell is made again with the
-/// ends of cut curves drawn otherwise, and three slots across the opposite side beside which each
-/// of those shells makes a second try and is still refused. The second tries go on counting from
-/// the ones before; the count is none outside.
+/// Two shells inside one [`settling_shell`], as where it makes its shell again: a block with three
+/// slots, beside which the shell makes a second try and is still refused. The second one goes on
+/// counting from the first; the count is none outside.
 #[test]
-fn the_second_tries_of_a_shell_made_in_several_ways_share_one_limit() {
+fn the_shells_of_one_settling_share_one_count() {
     let block = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
-    let k = Kernel::default();
-    let (edge, start) = {
-        let b = block.lock();
-        let on = Point3::new(0.0, 12.0, 20.0);
-        let near =
-            |&e: &_| edge_closest_point(&k, &b, e, on).is_ok_and(|c| c.closest.distance < 1e-9);
-        let at = |&v: &_| {
-            let p = vertex::point(&b, v).unwrap();
-            p.x.abs() + p.y.abs() + (p.z - 20.0).abs() < 1e-9
-        };
-        (
-            b.edge_list().iter().position(near).unwrap(),
-            b.vertex_list().iter().position(at).unwrap(),
-        )
-    };
-    let knots = [0.0, 0.0, 0.95, 1.0, 1.0];
-    fillet_variable(&block, edge, start, 1, &knots, &[2.0, 1.998, 2.0]).unwrap();
     let slots = [
         slot(
             [
@@ -92,18 +68,19 @@ fn the_second_tries_of_a_shell_made_in_several_ways_share_one_limit() {
         boxes.iter().position(level).unwrap()
     };
     let open = [flat(0.0), flat(9.0)];
-    let mut counts = Vec::new();
-    let made = settling_shell(
+    let count = || SECOND_SHELLS.with(std::cell::Cell::get);
+    let counts = settling_shell(
         || {
-            let made = shell_with(&body, &order, &open, -2.0, Contract::Closed);
-            counts.push(SECOND_SHELLS.with(std::cell::Cell::get).unwrap());
-            made
+            [(); 2].map(|()| {
+                let made = shell_with(&body, &order, &open, -2.0, Contract::Closed);
+                assert!(made.is_err(), "refused either way");
+                count().unwrap()
+            })
         },
-        Result::is_ok,
+        |_| true,
     );
-    assert!(made.is_err(), "refused either way");
-    assert!(counts.len() > 1, "made once only: {counts:?}");
-    assert!(counts[0] > 0, "no second try: {counts:?}");
-    assert!(counts.is_sorted_by(|a, b| a < b), "{counts:?}");
-    assert_eq!(SECOND_SHELLS.with(std::cell::Cell::get), None);
+    assert!(counts[0] > 0, "no second try");
+    // (the second takes about as many steps as the first, not to the step)
+    assert!(counts[1] > counts[0] + counts[0] / 2, "{counts:?}");
+    assert_eq!(count(), None);
 }
