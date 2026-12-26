@@ -625,6 +625,31 @@ pub fn angle_between_deg(a: Vec3, b: Vec3) -> f64 {
     det::atan2(a.cross(b).length(), a.dot(b)).to_degrees()
 }
 
+/// The cosine of the angle between two unit directions.
+#[must_use]
+pub fn cosine_between(a: Vec3, b: Vec3) -> f64 {
+    a.dot(b)
+}
+
+/// How far `to` lies from `from` along the unit direction `dir`, either way.
+#[must_use]
+pub fn distance_along(from: Vec3, dir: Vec3, to: Vec3) -> f64 {
+    (to - from).dot(dir).abs()
+}
+
+/// How far point `p` lies from the line where two planes meet, each given by a point and a unit
+/// normal; `None` for parallel planes.
+///
+/// With `a` and `b` how far `p` lies from each plane and `c` the cosine between the normals `m` and
+/// `n`, the line's nearest point is `p + x m + y n` with `x + c y = -a` and `c x + y = -b`.
+#[must_use]
+pub fn distance_to_meeting_line(p: Vec3, one: (Vec3, Vec3), two: (Vec3, Vec3)) -> Option<f64> {
+    let (a, b) = ((p - one.0).dot(one.1), (p - two.0).dot(two.1));
+    let c = one.1.dot(two.1);
+    let sine = one.1.cross(two.1).length();
+    (sine > 1e-6).then(|| (a * a + b * b - 2.0 * a * b * c).max(0.0).sqrt() / sine)
+}
+
 /// How far point `p` lies from the line through `origin` along `dir`.
 #[must_use]
 pub fn distance_to_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {

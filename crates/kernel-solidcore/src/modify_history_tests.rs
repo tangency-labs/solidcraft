@@ -611,6 +611,44 @@ fn a_face_moved_over_a_flush_piece_in_a_closed_hollow_builds() {
     r.history().unwrap().check(&r, &[&b]).unwrap();
 }
 
+/// #39345: two boxes in one body, whole faces on each other at x = 8.427. Their sizes and the notch cut into
+/// the taller one are those of part 3387 of a set of random boxes. Where only the taller one's face lies, it moves by
+/// 0.25 and adds what lies beside the lower box. Where both lie, the point does not tell which is meant,
+/// and the two give different bodies: refused. Of two boxes of one size each face goes into the other box,
+/// and either way nothing is added.
+#[test]
+fn a_face_picked_where_two_solids_touch_moves_only_where_it_does_not_matter_which() {
+    let block = |lo: [f64; 3], hi: [f64; 3]| box_solid(lo.into(), hi.into()).unwrap();
+    let beside = |a: &Body, b: &Body| {
+        let both = solidcore_record::brep::part::compound(&[a.record(), b.record()]).unwrap();
+        Body::from_record(both.brep).unwrap()
+    };
+    let (x, y) = (8.427, 3.068);
+    let low = block([0.0; 3], [x, y, 4.927]);
+    let notch = block([x, 0.0, 2.082], [17.986, 1.377, 4.36]);
+    let cut = |b: &Body| boolean(b, &notch, BoolOp::Cut).unwrap().unwrap();
+    let steps = cut(&beside(&block([x, 0.0, 0.0], [17.508, y, 11.507]), &low));
+    let same = cut(&beside(&block([x, 0.0, 0.0], [17.508, y, 4.927]), &low));
+    let moved = |b: &Body, z: f64| crate::offset_faces(b, &[Vec3::new(x, 2.0, z)], 0.25);
+    let grew = |b: &Body, r: &Body| r.measured_volume().unwrap() - b.measured_volume().unwrap();
+    let one = moved(&steps, 9.0).unwrap();
+    assert!((grew(&steps, &one) - 0.25 * y * (11.507 - 4.927)).abs() < 1e-6, "{}", grew(&steps, &one));
+    let two = moved(&steps, 1.0).unwrap_err().to_string();
+    assert!(two.contains("two faces of the body lie on each other at the picked point"), "{two}");
+    // Transform Face, with the lower box listed first: its face would go into the taller box, and the taller box's
+    // face into its own
+    let turned = beside(&low, &block([x, 0.0, 0.0], [17.508, y, 11.507]));
+    // the lower box's top goes up along the taller box: the two stay two solids, as the kernel's own move has them
+    let up = crate::offset_faces(&turned, &[Vec3::new(4.0, 2.0, 4.927)], 0.25).unwrap();
+    assert!((grew(&turned, &up) - 0.25 * x * y).abs() < 1e-6, "{}", grew(&turned, &up));
+    assert_eq!(up.material_region_count(), 2);
+    let by = Vec3::new(0.25, 0.0, 0.0);
+    let two = crate::transform_face(&turned, Vec3::new(x, 2.0, 1.0), by, Vec3::ZERO, Vec3::Z, 0.0).unwrap_err().to_string();
+    assert!(two.contains("two faces of the body lie on each other at the picked point"), "{two}");
+    let either = moved(&same, 1.0).unwrap();
+    assert!(grew(&same, &either).abs() < 1e-6, "{}", grew(&same, &either));
+}
+
 /// #37519 with #38507: a round beside a face moved over a separate piece. In the hollow of the test
 /// above, the post has an edge along the move rounded by 1, away from the flush piece: the kernel's
 /// move refuses, the swept space makes the body, and no round is told of. A block with an edge
@@ -675,6 +713,82 @@ fn a_face_moved_partly_over_or_along_a_separate_piece_leaves_that_piece() {
         let r = crate::offset_faces(&b, &[Vec3::from(at)], by).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{what}: {} not {want}", r.measured_volume().unwrap());
         r.history().unwrap().check(&r, &[&b]).unwrap();
+    }
+}
+
+/// #39890: a 9.356 chamfer round the top of a block opens its box-shaped cavity, at the front just
+/// above the floor, and leaves what was over the cavity as a separate piece. The floor moved up ends
+/// on the chamfer: past the front wall's end, at 0.062 up, the space over it is outside the part.
+/// The space the whole floor swept, joined to the body, filled that too: 0.338^2 / 2 for each mm.
+///
+/// By hand: at each height the block's section less what of the cavity's is in it, both rectangles
+/// with sides straight in the height, so Simpson's rule on each piece between the heights where the
+/// chamfer passes a wall is exact.
+#[test]
+fn a_cavitys_floor_moved_up_past_a_chamfers_edge_ends_on_the_chamfer() {
+    let (size, lo) = (Vec3::new(36.078, 33.949, 25.895), Vec3::new(1.693, 0.928, 17.405));
+    let hi = lo + Vec3::new(32.06, 31.719, 7.396);
+    let d = 9.356;
+    let block = boolean(&box_solid(Vec3::ZERO, size).unwrap(), &box_solid(lo, hi).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let (x, y, z) = (size.x, size.y, size.z);
+    let rim = [Vec3::new(x, y / 2.0, z), Vec3::new(x / 2.0, 0.0, z), Vec3::new(0.0, y / 2.0, z), Vec3::new(x / 2.0, y, z)];
+    let b = crate::chamfer(&block, &rim, d).unwrap();
+    assert_eq!(b.shell_count(), 2);
+    for by in [0.0, -0.4, 0.05, 0.4, 3.0] {
+        let floor = Vec3::new(17.723, 16.7875, lo.z);
+        let r = if by == 0.0 { b.clone() } else { crate::offset_faces(&b, &[floor], by).unwrap() };
+        let (from, start) = (lo.z + by, z - d);
+        let area = |h: f64| {
+            let i = f64::max(h - start, 0.0);
+            let open = |lo: f64, hi: f64, size: f64| f64::max(hi.min(size - i) - lo.max(i), 0.0);
+            let cavity = if h > from && h < hi.z { open(lo.x, hi.x, x) * open(lo.y, hi.y, y) } else { 0.0 };
+            (x - 2.0 * i) * (y - 2.0 * i) - cavity
+        };
+        let mut heights = vec![0.0, start, from, hi.z, z];
+        heights.extend([lo.x, lo.y, x - hi.x, y - hi.y].map(|wall| start + wall));
+        heights.sort_by(f64::total_cmp);
+        let mut want = 0.0;
+        for piece in heights.windows(2) {
+            // just inside the ends, where the section jumps
+            let (p, q) = (piece[0] + 1e-12, piece[1] - 1e-12);
+            want += (piece[1] - piece[0]) / 6.0 * (area(p) + 4.0 * area(p.midpoint(q)) + area(q));
+        }
+        let got = r.measured_volume().unwrap();
+        assert!((got - want).abs() < 1e-6, "{by}: {got} not {want}");
+        if by != 0.0 {
+            r.history().unwrap().check(&r, &[&b]).unwrap();
+        }
+    }
+}
+
+/// #39890: a round cavity beside a corner where two chamfers meet, opened by both. The edge the
+/// chamfers cut on its wall is lowest between its ends, so its floor can pass that place and still
+/// be under both ends and the middle. The floor moved short of the edge is the block drawn with the
+/// higher floor; moved past its lowest point it is that too, or refused, with no wedge left outside
+/// the chamfers.
+#[test]
+fn a_round_cavitys_floor_moved_past_the_lowest_point_of_its_edge_leaves_no_wedge() {
+    let (x, y, z) = (53.679, 28.6171, 30.4274);
+    let (axis, r, floor) = (Vec3::new(4.9337, 4.8723, 0.0), 4.5848, 22.3589);
+    let rim = [Vec3::new(x / 2.0, 0.0, z), Vec3::new(0.0, y / 2.0, z), Vec3::new(x / 2.0, y, z), Vec3::new(x, y / 2.0, z)];
+    let block = crate::chamfer(&box_solid(Vec3::ZERO, Vec3::new(x, y, z)).unwrap(), &rim, 7.0351).unwrap();
+    let hollow = box_solid(Vec3::new(32.2074, 17.1703, 1.5), Vec3::new(36.2074, 21.1703, 4.5)).unwrap();
+    let block = boolean(&block, &hollow, BoolOp::Cut).unwrap().unwrap();
+    let drawn = |from: f64| {
+        let cavity = crate::cylinder(axis + Vec3::Z * from, Vec3::Z, r, 31.4274 - from).unwrap();
+        boolean(&block, &cavity, BoolOp::Cut).unwrap().unwrap()
+    };
+    let volume = |b: &Body| b.measured_volume().unwrap();
+    let b = drawn(floor);
+    assert_eq!(b.shell_count(), 2);
+    let moved = |by: f64| crate::offset_faces(&b, &[Vec3::new(6.9969, 7.1647, floor)], by);
+    let short = volume(&moved(1.0).unwrap());
+    assert!((short - volume(&drawn(floor + 1.0))).abs() < 1e-6, "{short}");
+    let want = volume(&drawn(floor + 1.8209));
+    assert!((want - 42903.3181).abs() < 1e-3, "{want}");
+    match moved(1.8209) {
+        Ok(past) => assert!((volume(&past) - want).abs() < 1e-6, "{} not {want}", volume(&past)),
+        Err(e) => assert!(e.to_string().contains("the face can't be moved by this amount"), "{e}"),
     }
 }
 
@@ -854,6 +968,93 @@ fn two_floors_offset_together_past_a_bore_count_it_once() {
     let want = 60000.0 - 3000.0 - 900.0 - 40.0 * std::f64::consts::PI;
     assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{} not {want}", r.measured_volume().unwrap());
     r.history().unwrap().check(&r, &[&b]).unwrap();
+}
+
+/// #39274: a 10 cube and a second one below and beside it that share an edge, one body. A face of
+/// either moved `d` along its normal changes the volume by 100 `d`, and both cubes stay, or the move
+/// is refused. The lower one came out as a hollow of the upper one: 1000 + 100 `d` - 1000.
+#[test]
+fn a_face_moved_beside_a_piece_that_shares_an_edge_keeps_the_piece() {
+    let cube = |at: Vec3| box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let top = Vec3::new(5.0, 5.0, 10.0);
+    for beside in [Vec3::new(10.0, 0.0, -10.0), Vec3::new(-10.0, 0.0, -10.0), Vec3::new(0.0, 10.0, -10.0)] {
+        let b = boolean(&cube(Vec3::ZERO), &cube(beside), BoolOp::Union).unwrap().unwrap();
+        assert_eq!((b.material_region_count(), b.shell_count()), (2, 2));
+        let end = beside + Vec3::new(if beside.x < 0.0 { 0.0 } else { 10.0 }, 5.0, 5.0);
+        for (at, out) in [(top, Vec3::Z), (end, Vec3::X * if beside.x < 0.0 { -1.0 } else { 1.0 })] {
+            for d in [0.2, 1.0, 1.5, 3.0, -0.2, -1.0, -3.0] {
+                let offset = crate::offset_faces(&b, &[at], d);
+                let moved = crate::transform_face(&b, at, out * d, at, Vec3::Z, 0.0);
+                for r in [offset, moved] {
+                    // the kernel refuses some of the moves that leave the lower cube the larger one
+                    let larger = if at == top { d > 0.0 } else { d < 0.0 };
+                    let r = match r {
+                        Err(_) if !larger => continue,
+                        r => r.unwrap(),
+                    };
+                    let got = volume(&r);
+                    assert!((got - 2000.0 - 100.0 * d).abs() < 1e-6, "{beside:?} {at:?} {d}: {got}");
+                    assert_eq!((r.material_region_count(), r.shell_count()), (2, 2), "{beside:?} {at:?} {d}");
+                    r.history().unwrap().check(&r, &[&b]).unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// #39274: a lid of three pieces of which the kernel gave back only the plate whose top moved (made
+/// here by moving the plate alone): the whole lid with the plate's 12 x 1.3 top 10 higher is built
+/// instead, and where the space the top swept is not known, the move is refused. A piece that the
+/// face moved over whole is not lost.
+#[test]
+fn a_move_that_gives_back_one_piece_of_three_is_not_the_body() {
+    let slab = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 2.0)).unwrap();
+    let plate = box_solid(Vec3::new(10.0, 10.0, 2.5), Vec3::new(22.0, 11.3, 18.5)).unwrap();
+    let post = box_solid(Vec3::new(10.0, 20.0, 2.5), Vec3::new(22.0, 23.0, 32.5)).unwrap();
+    let b = crate::union_all(&[&slab, &plate, &post]).unwrap();
+    assert_eq!(b.material_region_count(), 3);
+    let at = Vec3::new(16.0, 10.6, 18.5);
+    let top = b.face_at_point(at).unwrap().unwrap();
+    let was = 2400.0 + 12.0 * 1.3 * 16.0 + 1080.0;
+    let own = b.lumps().unwrap().into_iter().find(|p| (volume(p) - 12.0 * 1.3 * 16.0).abs() < 1e-6).unwrap();
+    let alone = crate::offset_faces(&own, &[at], 10.0).unwrap();
+    let alone = crate::record::after(alone, &own, &crate::record::counts(&[&b]));
+    assert_eq!(alone.face_count(), 6);
+
+    let whole = crate::swept_face::settled("offset faces", &b, &[top], Some(10.0), &alone).unwrap().unwrap();
+    assert!((volume(&whole) - was - 156.0).abs() < 1e-6, "{} not {}", volume(&whole), was + 156.0);
+    assert_eq!(whole.material_region_count(), 3);
+    whole.history().unwrap().check(&whole, &[&b]).unwrap();
+    let e = crate::swept_face::settled("offset faces", &b, &[top], None, &alone).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("a separate piece of the body would be lost"), "{e}");
+
+    let lost = |space: &solidcraft_geom::Aabb3, r: &Body| crate::swept_face::loses_a_piece(&b, &[top], Some(space), r).unwrap();
+    let swept = solidcraft_geom::Aabb3 { min: Vec3::new(10.0, 10.0, 18.5), max: Vec3::new(22.0, 11.3, 28.5) };
+    // Clear of the slab all round: a face's box is a little larger than the face.
+    let all = solidcraft_geom::Aabb3 { min: Vec3::new(-1.0, -1.0, -1.0), max: Vec3::new(41.0, 31.0, 33.5) };
+    assert!(lost(&swept, &alone) && !lost(&all, &alone) && !lost(&swept, &whole));
+    let right = crate::offset_faces(&b, &[at], 10.0).unwrap();
+    assert!((volume(&right) - was - 156.0).abs() < 1e-6 && !lost(&swept, &right));
+}
+
+/// #39274: a lost piece is not lost sight of for being small. The top of a 100 x 100 x 2 slab goes 10
+/// up, and what came back is the slab alone, without the 0.1 cube beside it: 0.001 of 120 000.001,
+/// less than two volumes that count as the same may differ by (0.01). The cube is there again.
+#[test]
+fn a_tiny_piece_lost_by_a_large_move_is_missed() {
+    let slab = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 2.0)).unwrap();
+    let speck = box_solid(Vec3::new(200.0, 0.0, 0.0), Vec3::new(200.1, 0.1, 0.1)).unwrap();
+    let b = crate::union_all(&[&slab, &speck]).unwrap();
+    assert_eq!(b.material_region_count(), 2);
+    let at = Vec3::new(50.0, 50.0, 2.0);
+    let top = b.face_at_point(at).unwrap().unwrap();
+    let own = b.lumps().unwrap().into_iter().find(|p| volume(p) > 1.0).unwrap();
+    let alone = crate::offset_faces(&own, &[at], 10.0).unwrap();
+    let alone = crate::record::after(alone, &own, &crate::record::counts(&[&b]));
+    let whole = crate::swept_face::settled("offset faces", &b, &[top], Some(10.0), &alone).unwrap().unwrap();
+    assert_eq!((whole.material_region_count(), whole.face_count()), (2, 12));
+    assert!((volume(&whole) - 120_000.001).abs() < 1e-6, "{}", volume(&whole));
+    whole.history().unwrap().check(&whole, &[&b]).unwrap();
 }
 
 /// `n` x `n` cells of 45 x 45, each a 2 thick plate over a 40 x 40 x 4 pad whose four lower edges
@@ -1161,9 +1362,9 @@ fn thicken_offsets_the_surface() {
 }
 
 /// tangency-labs/solidcraft#37149: a floor and a wall whose seam is not square to their side
-/// edges, thickened into the corner, is built from the moved sheet. Its two sides and its walls
-/// are named from the sheet as a square corner's are: the faces on the sheet are its own, the
-/// faces 3 off it their offsets, and a side wall stands on its edge.
+/// edges, thickened into the corner. Its two sides and its walls are named from the sheet as a
+/// square corner's are: the faces on the sheet are its own, the faces 3 off it their offsets, and
+/// a side wall stands on its edge.
 #[test]
 fn thicken_a_skewed_corner_keeps_the_sides_of_the_sheet() {
     let outer = Loop2::polygon(&[Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 50.0), Vec2::new(0.0, 40.0)]);

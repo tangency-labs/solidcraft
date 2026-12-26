@@ -73,13 +73,21 @@ fn horizontal_history_scrollbar_is_grabbable_in_the_lane_below_chips() {
     let [_, toggle_y] = h.at(&json!({"handle":"timeline:components"})).unwrap();
     assert!((toggle_y - f64::from(strip.center().y)).abs() < 0.5, "toggle y {toggle_y} != strip center {}", strip.center().y);
     let [before_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
-    // Two points of inset plus three inside the four-point target, beyond the old two-point target.
-    let bar_y = strip.bottom() - 5.0;
+    // The host's two-point inset, then the chips' 6..34: one point under them is well above the
+    // two-point idle bar.
+    let t = solidcraft_theme::Tokens::get();
+    let bar_y = strip.top() + t.space_2 + 6.0 + 28.0 + 1.0;
     h.step(&json!({"drag":[[before_x, bar_y], [before_x + 120.0, bar_y]]})).unwrap();
     h.frames(2);
     let [after_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
     assert!(after_x < before_x - 20.0, "dragging the scrollbar lane scrolled the strip ({before_x} -> {after_x})");
     assert!(h.app.session.selection.is_empty(), "dragging the scrollbar must not select a feature");
+    // The bar also reaches past the host's content clip, to one point short of the card's edge.
+    let low_y = strip.bottom() - t.space_2 * 0.75;
+    h.step(&json!({"drag":[[before_x + 120.0, low_y], [before_x, low_y]]})).unwrap();
+    h.frames(2);
+    let [back_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
+    assert!(back_x > after_x + 20.0, "dragging at the bar's lower edge scrolled the strip back ({after_x} -> {back_x})");
 }
 
 #[test]
