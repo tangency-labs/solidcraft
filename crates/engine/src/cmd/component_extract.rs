@@ -518,6 +518,30 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
     d.named_selections = selections;
 }
 
+/// What the Split Bodies of the design record of the piece of a linked body that keeps its name
+/// (`Feature::name_kept_by`) names the body's feature and its face as the history that now builds the
+/// body does. `s` is the design before. One split at a time: a later one may cut a piece of an earlier.
+fn rename_kept_pieces(next: &mut Session, s: &Session, ids: &BTreeSet<u64>) {
+    let splits: Vec<u64> =
+        next.doc.features.iter().filter(|f| !ids.contains(&f.id) && matches!(f.kind, FeatureKind::Split { .. })).map(|f| f.id).collect();
+    for id in splits {
+        let Some(f) = next.doc.feature(id) else { continue };
+        let (FeatureKind::Split { body, .. }, Some(record)) = (&f.kind, &f.name_kept_by) else { continue };
+        let (was, now) = (s.model.state_before(id), next.model.state_before(id));
+        let Some(now) = now.body(body.as_ref()).filter(|b| ids.contains(&b.feature)) else { continue };
+        let renamed_piece = |piece: &String| {
+            let face = renamed(&was, &[now], piece, Vec3::ZERO)?;
+            Some(solidcraft_doc::naming::strip_piece(&face).to_string())
+        };
+        let record: Vec<(u64, String)> =
+            record.iter().map(|(_, piece)| (now.feature, renamed_piece(piece).unwrap_or_else(|| piece.clone()))).collect();
+        if let Some(f) = next.doc_mut().feature_mut(id) {
+            f.name_kept_by = Some(record);
+        }
+        next.refresh();
+    }
+}
+
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
 /// the same faces of the linked bodies (Import feature `import`).
 pub(super) fn rename_joint_faces(s: &mut Session, old: &ModelState, import: u64, own: &BTreeSet<u64>) {
@@ -2125,6 +2149,7 @@ fn bring_history(
     rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
     next.refresh();
+    rename_kept_pieces(&mut next, s, &ids);
     number_the_only_part(&mut next, s, comp, &new_ids);
     out.warnings.extend(before.check(&next, cmd, &name, HistoryChange::BroughtIn).map_err(text)?);
     out.features = next.doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| f.name.clone()).collect();

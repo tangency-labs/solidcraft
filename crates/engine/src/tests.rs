@@ -2790,6 +2790,7 @@ mod sphere_lens;
 mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
+mod split_copies;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
@@ -3433,7 +3434,7 @@ fn a_profile_arc_almost_straight_revolves_into_a_body_that_splits() {
     // the sketch's y runs along -Z
     run(&mut s, "solid.split_body", json!({"body": "B", "plane": {"origin": [0, 0, -10], "normal": [0, 0, 1]}}));
     let part = |s: &Session, b: &str| s.model.state().body(b).unwrap().measure().unwrap().volume;
-    let (low, high) = (part(&s, "B"), part(&s, "B (1)"));
+    let (high, low) = (part(&s, "B"), part(&s, "B (1)"));
     let cylinder = PI * 400.0 * 10.0;
     assert!(rel(low, cylinder) < 1e-6 && rel(high, whole - cylinder) < 1e-6, "split: {low} + {high}, want {cylinder} + {}", whole - cylinder);
 }
@@ -8728,6 +8729,161 @@ fn split_body_pieces_are_shown_where_the_body_was() {
         assert!(p.min.x >= before.min.x - 1e-6 && p.max.x <= before.max.x + 1e-6, "{p:?} outside {before:?}");
     }
     assert!((a.min.x.min(b.min.x) - before.min.x).abs() < 1e-6 && (a.max.x.max(b.max.x) - before.max.x).abs() < 1e-6);
+}
+
+/// #39553: the issue's 20 x 10 x 10 bar split 2 mm from either end, with the plane's normal either
+/// way and by a trim plane too: the 1800 mm³ piece keeps `Body1` and the 200 mm³ offcut is
+/// `Body1 (1)`. Of two equal pieces the one on the plane's positive side keeps it, as before, and
+/// `keep_name_at` can still give it to the offcut.
+#[test]
+fn the_largest_piece_of_a_split_body_keeps_its_name() {
+    let bar = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body1"}));
+        s
+    };
+    for (x, side) in [(2, 1), (2, -1), (18, 1), (18, -1)] {
+        let plane = json!({"origin": [x, 0, 0], "normal": [side, 0, 0]});
+        for tool in [json!({"body": "Body1", "plane": plane}), json!({"body": "Body1", "trim_planes": [plane]})] {
+            let mut s = bar();
+            run(&mut s, "solid.split_body", tool.clone());
+            let (kept, offcut) = (named_body_volume(&mut s, "Body1"), named_body_volume(&mut s, "Body1 (1)"));
+            assert!((kept - 1800.0).abs() < 1e-6 && (offcut - 200.0).abs() < 1e-6, "{tool}: {kept} {offcut}");
+        }
+    }
+    for side in [1.0, -1.0] {
+        let mut s = bar();
+        run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [side, 0, 0]}}));
+        let bounds = s.model.state().body("Body1").unwrap().body.exact_bounds().unwrap();
+        assert!(((bounds.min.x + bounds.max.x) / 2.0 - (10.0 + 5.0 * side)).abs() < 1e-6, "{side}: {bounds:?}");
+    }
+    let mut s = bar();
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [18, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [19, 5, 5]}));
+    assert!((named_body_volume(&mut s, "Body1") - 200.0).abs() < 1e-6);
+}
+
+/// #39553: the name stays on the piece it was given to when an edit makes the other larger. The bar
+/// split at x = 18 and then made 60 long has pieces of 1800 and 4200 mm³: the first keeps `Body1`,
+/// evaluated from the features alone and copied with its component too.
+#[test]
+fn the_piece_a_split_gave_the_name_keeps_it_when_an_edit_makes_the_other_larger() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body1", "name": "Bar"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [18, 0, 0], "normal": [1, 0, 0]}, "name": "Split"}));
+    let record = kept_record(&s, "Split");
+    assert_eq!(record.as_ref().map(Vec::len), Some(1), "{record:?}");
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"length": 60}}));
+    let mut fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut fresh] {
+        let (kept, other) = (named_body_volume(s, "Body1"), named_body_volume(s, "Body1 (1)"));
+        assert!((kept - 1800.0).abs() < 1e-6 && (other - 4200.0).abs() < 1e-6, "{kept} {other}");
+        assert_eq!(kept_record(s, "Split"), record);
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copied = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, -40, 0]}))["component"].as_u64().unwrap();
+    let bar = s.doc.features.iter().find(|f| f.component == copied).unwrap().id;
+    let state = s.model.state();
+    let kept: Vec<f64> = state.bodies.iter().filter(|b| b.feature == bar).map(|b| b.volume().unwrap()).collect();
+    assert!(kept.len() == 1 && (kept[0] - 1800.0).abs() < 1e-6, "the copy: {kept:?}");
+}
+
+/// #39553: a split saved before then has no record: its offcut keeps `Body1`, and stays there when
+/// the design is evaluated, edited and saved again.
+#[test]
+fn a_split_saved_before_the_largest_piece_kept_the_name_opens_with_its_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body1", "name": "Bar"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [18, 0, 0], "normal": [1, 0, 0]}, "name": "Split"}));
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in file["features"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("name_kept_by");
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    let volumes = |s: &mut Session| (named_body_volume(s, "Body1"), named_body_volume(s, "Body1 (1)"));
+    let (offcut, rest) = volumes(&mut old);
+    assert!((offcut - 200.0).abs() < 1e-6 && (rest - 1800.0).abs() < 1e-6, "{offcut} {rest}");
+    run(&mut old, "timeline.edit", json!({"feature": "Bar", "set": {"length": 21}}));
+    let (offcut, rest) = volumes(&mut old);
+    assert!((offcut - 300.0).abs() < 1e-6 && (rest - 1800.0).abs() < 1e-6, "{offcut} {rest}");
+    assert_eq!(kept_record(&old, "Split"), None);
+}
+
+/// #39553: a U cut across its legs is three pieces, two of them on one side of the plane. The base
+/// is 30 x 10 x 10 with legs 4 and 10 wide that end at z = 40 and z = 70: above z = 12 they are
+/// 4 x 10 x 28 = 1120 and 10 x 10 x 58 = 5800 mm³, below it 3000 + 14 x 10 x 2 = 3280 mm³. The wide
+/// leg keeps `U`, not the thin one as before, and still does cut down to z = 22 (1000 mm³), when it is the
+/// smallest.
+#[test]
+fn a_leg_of_a_u_split_across_keeps_the_name_when_it_becomes_the_smallest() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "U"}));
+    for (name, x, length, height) in [("Thin", 26, 4, 35), ("Wide", 0, 10, 65)] {
+        let leg = json!({"length": length, "width": 10, "height": height, "corner": [x, 0, 5], "operation": "join", "targets": ["U"], "name": name});
+        run(&mut s, "solid.box", leg);
+    }
+    run(&mut s, "solid.split_body", json!({"body": "U", "plane": {"origin": [0, 0, 12], "normal": [0, 0, 1]}, "name": "Split"}));
+    let volumes = |s: &mut Session| ["U", "U (1)", "U (2)"].map(|name| named_body_volume(s, name));
+    let check = |s: &mut Session, wide: f64| {
+        let found = volumes(s);
+        let mut others = [found[1], found[2]];
+        others.sort_by(f64::total_cmp);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(found[0], wide) && near(others[0], 1120.0) && near(others[1], 3280.0), "{found:?}, {:?}", kept_record(s, "Split"));
+    };
+    check(&mut s, 5800.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Wide", "set": {"height": 17}}));
+    check(&mut s, 1000.0);
+    check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), 1000.0);
+}
+
+/// #2588, #39553: where a whole solid cuts, the part inside it keeps the name, whatever its size. A
+/// bar 6 x 6 through a 20 mm cube leaves 720 mm³ inside, and 5780 of 8000 mm³ made 17 x 17. With the
+/// bar's side x = 8 as the tool, extended, the larger piece has the name: 12 x 20 x 20 = 4800 mm³.
+#[test]
+fn the_part_inside_a_solid_that_splits_a_body_keeps_its_name() {
+    let cube_and_bar = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+        let bar = json!({"length": 6, "width": 6, "height": 30, "corner": [2, 2, -5], "operation": "new", "body_name": "Bar", "name": "Bar"});
+        run(&mut s, "solid.box", bar);
+        s
+    };
+    let check = |s: &mut Session, kept: f64| {
+        let (cube, other) = (named_body_volume(s, "Cube"), named_body_volume(s, "Cube (1)"));
+        assert!((cube - kept).abs() < 1e-6 && (other - (8000.0 - kept)).abs() < 1e-6, "{cube} {other}, not {kept}");
+    };
+    let mut s = cube_and_bar();
+    let whole = json!({"body": "Cube", "tool": {"body": "Bar", "point": [8, 5, 10]}, "tool_sheet": "body", "name": "Split"});
+    run(&mut s, "solid.split_body", whole.clone());
+    check(&mut s, 720.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"length": 17, "width": 17}}));
+    check(&mut s, 5780.0);
+    check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), 5780.0);
+    let mut s = cube_and_bar();
+    let mut named = whole;
+    named["keep_name_at"] = json!([15, 15, 10]);
+    run(&mut s, "solid.split_body", named);
+    check(&mut s, 7280.0);
+    let mut s = cube_and_bar();
+    run(&mut s, "solid.split_body", json!({"body": "Cube", "tool": {"body": "Bar", "point": [8, 5, 10]}}));
+    check(&mut s, 4800.0);
+}
+
+/// #39553: the pieces of a body in a placed component stay where they are shown when the piece on
+/// the plane's negative side, the larger, keeps the name.
+#[test]
+fn the_largest_piece_of_a_placed_split_body_keeps_the_name_in_its_place() {
+    let mut s = Session::default();
+    let (_, occurrence) = block_in_component(&mut s);
+    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [37, 0, 0], "normal": [1, 0, 0]}}));
+    let world = s.world_state().unwrap();
+    for (name, from, to) in [("Block", 30.0, 37.0), ("Block (1)", 37.0, 40.0)] {
+        let bounds = world.body(name).unwrap().body.exact_bounds().unwrap();
+        assert!((bounds.min.x - from).abs() < 1e-6 && (bounds.max.x - to).abs() < 1e-6, "{name}: {bounds:?}");
+    }
 }
 
 #[test]

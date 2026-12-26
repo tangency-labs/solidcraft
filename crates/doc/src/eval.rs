@@ -2779,15 +2779,18 @@ impl ModelState {
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
         // An explicitly named split piece already owns the original body slot. Other cuts
         // order their pieces by face names or, in older designs, the saved shell order.
+        // One that chose the piece by its size or its record says so already.
+        let split_chose = matches!(f.kind, FeatureKind::Split { .. }) && self.name_kept_by.contains_key(&f.id);
         let mut kept_by = None;
         if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
             if !f.shell_piece_order {
-                kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin);
+                kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin, split_chose);
             } else {
                 crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
             }
         }
         match kept_by {
+            None if split_chose => None,
             None => self.name_kept_by.remove(&f.id),
             Some(kept_by) => self.name_kept_by.insert(f.id, kept_by),
         };
@@ -9196,6 +9199,8 @@ struct ModelChange {
     /// An Endplate Connector's mating faces.
     mating: Option<Arc<crate::end_plate_mating::MatingReport>>,
     plane_trim_pieces: Option<Vec<(String, PlaneTrimPiece)>>,
+    /// The piece a Split Body gave the body's name.
+    name_kept_by: Option<Vec<(u64, String)>>,
     /// A body Pattern's sources it left out.
     pattern_left_out: Option<Vec<usize>>,
     /// An in-place Move's record.
@@ -9725,6 +9730,7 @@ impl ModelState {
             && others_same(&self.living_hinges, &before.living_hinges, feature)
             && others_same(&self.mating, &before.mating, feature)
             && others_same(&self.plane_trim_pieces, &before.plane_trim_pieces, feature)
+            && others_same(&self.name_kept_by, &before.name_kept_by, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.moved, &before.moved, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
@@ -9802,6 +9808,7 @@ impl ModelState {
             living_hinge: self.living_hinges.get(&feature).cloned(),
             mating: self.mating.get(&feature).cloned(),
             plane_trim_pieces: self.plane_trim_pieces.get(&feature).cloned(),
+            name_kept_by: self.name_kept_by.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             moved: self.moved.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
@@ -9972,6 +9979,10 @@ impl ModelState {
         next.plane_trim_pieces.remove(&feature);
         if let Some(pieces) = &change.plane_trim_pieces {
             next.plane_trim_pieces.insert(feature, pieces.clone());
+        }
+        next.name_kept_by.remove(&feature);
+        if let Some(kept_by) = &change.name_kept_by {
+            next.name_kept_by.insert(feature, kept_by.clone());
         }
         next.pattern_left_out.remove(&feature);
         if let Some(l) = &change.pattern_left_out {
@@ -16556,14 +16567,15 @@ pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
 }
 
 /// Whether feature `f` gives a body's name to the largest of the pieces it first splits the body
-/// into (#29302): a cut (a Combine's too) or a hole ([`crate::Feature::name_kept_by`]).
+/// into (#29302): a cut (a Combine's too), a hole or a Split Body (#39553)
+/// ([`crate::Feature::name_kept_by`]).
 pub fn names_pieces_by_size(f: &Feature) -> bool {
     feature_operation(f) == Some(Operation::Cut)
-        || matches!(&f.kind, FeatureKind::Combine { operation: Operation::Cut, .. } | FeatureKind::Hole { .. })
+        || matches!(&f.kind, FeatureKind::Combine { operation: Operation::Cut, .. } | FeatureKind::Hole { .. } | FeatureKind::Split { .. })
 }
 
 /// Whether feature `f` made now saves which piece keeps a body's name
-/// ([`crate::Feature::name_kept_by`]): a cut or a hole ([`names_pieces_by_size`]), and a join, a
+/// ([`crate::Feature::name_kept_by`]): a cut, a hole or a split ([`names_pieces_by_size`]), and a join, a
 /// pattern, or a mirror, which can keep pieces that only touch as bodies of their own (#37253).
 pub fn records_kept_piece(f: &Feature) -> bool {
     names_pieces_by_size(f)
@@ -39723,11 +39735,9 @@ fn eval_feature_kind(
                     }
                 } else {
                     let (mut parts, mut pieces) = plane_trim::preview_pieces(cells)?;
-                    if let Some(point) = keep_name_at {
-                        let first = put_named_split_piece_first(&mut parts, point.0)?;
-                        if let Some(ordered) = pieces.get_mut(..=first) {
-                            ordered.rotate_right(1);
-                        }
+                    let first = put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref())?;
+                    if let Some(ordered) = pieces.get_mut(..=first) {
+                        ordered.rotate_right(1);
                     }
                     let names = finish_split(doc, st, f, &mb, i, parts)?;
                     st.plane_trim_pieces.insert(f.id, names.into_iter().zip(pieces).collect());
@@ -39745,6 +39755,9 @@ fn eval_feature_kind(
                     .ok_or_else(|| DocError::Invalid(format!("the component holding `{body}` has a singular placement")))?;
                 Ok(kernel::transform_matrix(&tb.body, crate::mat_mul(&inverse, &source))?)
             };
+            // A whole solid says which piece is meant, the part inside it: that one keeps the name
+            // (#2588), however large the rest is.
+            let by_solid = std::cell::Cell::new(false);
             // Each named body cuts the pieces it crosses, whole and as it is: a surface body as its
             // sheet, a solid by its boundary (#2588).
             let split_with_whole_bodies = |names: &[crate::BodyName], first_side: Option<usize>| -> Result<Vec<Traced>> {
@@ -39774,6 +39787,7 @@ fn eval_feature_kind(
                     let mut next = Vec::with_capacity(pieces.len() + 1);
                     let mut cut = false;
                     if !mb.is_surface() && !tool.body.is_surface() {
+                        by_solid.set(true);
                         // The part inside the solid, then the rest. The cut faces are the tool's,
                         // named after it as a combine's are.
                         let own = tool.traced();
@@ -39973,8 +39987,9 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("the tool does not split the body".into()));
             }
             let mut parts = if split_sheets.is_some() { parts } else { split_side_lumps(&mb.body, parts) };
-            if let Some(point) = keep_name_at
-                && put_named_split_piece_first(&mut parts, point.0)? != 0
+            let as_ordered = by_solid.get() && keep_name_at.is_none();
+            if !as_ordered
+                && put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref())? != 0
                 && let Some((_, sheets, _)) = &mut split_sheets
             {
                 sheets.swap(0, 1);
@@ -44851,6 +44866,27 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
     }
     sides.extend(further);
     sides
+}
+
+/// Put the piece of `source` that keeps its name first, preserving the order of the others, and give
+/// the place it had: the piece at the saved `point` or, without one, the piece
+/// [`crate::lineage::kept_split_piece`] finds, which is noted in `st` for the session to store.
+fn put_name_keeping_piece_first(
+    st: &mut ModelState,
+    f: &Feature,
+    source: &ModelBody,
+    parts: &mut [Traced],
+    point: Option<&crate::Position>,
+) -> Result<usize> {
+    if let Some(point) = point {
+        return put_named_split_piece_first(parts, point.0);
+    }
+    let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
+    if let Some(ordered) = parts.get_mut(..=at) {
+        ordered.rotate_right(1);
+    }
+    st.name_kept_by.insert(f.id, vec![record]);
+    Ok(at)
 }
 
 /// Put the piece at the saved point first, preserving the order of the other pieces. Inspect

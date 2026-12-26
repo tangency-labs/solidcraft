@@ -678,8 +678,30 @@ enum ExternalBodyChange {
 #[derive(Clone)]
 struct FrozenBodyInfo {
     import_id: u64,
+    /// The feature that made the body in the source.
+    maker: u64,
     source_cut_idx: usize,
     face_map: BTreeMap<String, Option<String>>,
+}
+
+/// What the copy of a Split Body records of the piece that keeps the name of the body `maker` made
+/// ([`Feature::name_kept_by`]). A body that came in from outside (`base`) is made by the import that
+/// stands in for it in the copy, and has that import's faces.
+fn copied_split_piece(
+    maker: u64,
+    piece: &str,
+    base: Option<&FrozenBodyInfo>,
+    features: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+) -> Option<(u64, String)> {
+    let Some(base) = base.filter(|base| base.maker == maker) else {
+        return Some((*features.get(&maker)?, solidcraft_doc::remap_topology(piece, features, bodies)));
+    };
+    // A record names a face without the number of its piece. Only the piece that keeps the name has
+    // faces of that name, so any one of them tells it.
+    let of_import = base.face_map.iter().filter(|(name, _)| solidcraft_doc::naming::strip_piece(name) == piece).find_map(|(_, now)| now.clone());
+    let piece = of_import.or_else(|| solidcraft_doc::remap_topology_faces(piece, features, bodies, &base.face_map).ok())?;
+    Some((base.import_id, piece))
 }
 
 fn is_external_entry(f: &Feature, selected: &BTreeSet<u64>, body_name: &str, origin: &Source<'_>, source: &Document) -> bool {
@@ -1115,7 +1137,7 @@ fn build_to(
             &mut frozen,
             "Paste New of a reassigned mesh body is not supported yet",
         )?;
-        frozen_info_by_body.insert(body.name.clone(), FrozenBodyInfo { import_id, source_cut_idx: cut_idx, face_map });
+        frozen_info_by_body.insert(body.name.clone(), FrozenBodyInfo { import_id, maker: base.feature, source_cut_idx: cut_idx, face_map });
         live_in_scratch.insert(body.name.clone());
         if let Some(id) = entry_id {
             initial_entry_feature.insert(body.name.clone(), id);
@@ -1159,7 +1181,8 @@ fn build_to(
                         &mut frozen,
                         "Paste New of a mesh body modified outside the component is not supported yet",
                     )?;
-                    frozen_info_by_body.insert(body_name.clone(), FrozenBodyInfo { import_id, source_cut_idx: src_idx, face_map });
+                    frozen_info_by_body
+                        .insert(body_name.clone(), FrozenBodyInfo { import_id, maker: snap.feature, source_cut_idx: src_idx, face_map });
                     externally_removed.remove(&body_name);
                     live_in_scratch.insert(body_name);
                 }
@@ -1228,7 +1251,8 @@ fn build_to(
                         &mut frozen,
                         "Paste New of a mesh body modified outside the component is not supported yet",
                     )?;
-                    frozen_info_by_body.insert(b_key.to_string(), FrozenBodyInfo { import_id, source_cut_idx: cut_idx, face_map });
+                    frozen_info_by_body
+                        .insert(b_key.to_string(), FrozenBodyInfo { import_id, maker: entered_body.feature, source_cut_idx: cut_idx, face_map });
                     externally_removed.remove(b_key);
                     live_in_scratch.insert(b_key.to_string());
                 }
@@ -1433,9 +1457,18 @@ fn build_to(
         // record names its bodies' features and faces after the original.
         // The copy of a join's record (#37253) names the copies of its features, so its pieces are
         // named as the original's.
-        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match solidcraft_doc::names_pieces_by_size(old) {
-            true => Vec::new(),
-            false => {
+        // So does the copy of a split's (#39553), which names the body's own faces or a place.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match &old.kind {
+            FeatureKind::Split { body, .. } => {
+                // The body's maker now, which the record names too unless the body's history was
+                // removed since. Of a component copied from another design only the record tells it.
+                let now = origin.model.state_before(old.id).body(body.as_ref()).map(|b| b.feature);
+                let base = frozen_info.get(body.as_ref());
+                let copied = |(id, piece): &(u64, String)| copied_split_piece(now.unwrap_or(*id), piece, base, &features, &bodies);
+                record.iter().filter_map(copied).collect()
+            }
+            _ if solidcraft_doc::names_pieces_by_size(old) => Vec::new(),
+            _ => {
                 let faces = |face: &str| solidcraft_doc::remap_topology(face, &features, &BTreeMap::new());
                 record.iter().filter_map(|(id, face)| Some((*features.get(id)?, faces(face)))).collect()
             }

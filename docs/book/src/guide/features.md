@@ -649,6 +649,11 @@ or with a solid.
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.
 
+The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
+name stays on that piece when a later change of size makes another piece larger, and in a copy of the
+split. When a whole solid cuts, the part inside the solid keeps the name instead, whatever its size.
+Pieces of an open surface have no volume, so there the side of the tool decides.
+
 A solid leaves two pieces: the part inside it, and the rest. The solid itself stays as it was. A
 surface cuts as it is, without being extended, so it must reach all the way through the body.
 To cut with several bodies at once, add the rest under **Other bodies**; each of them must cut
