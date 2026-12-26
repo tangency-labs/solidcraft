@@ -204,6 +204,27 @@ pub(crate) const EDGE_GROWTH_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE
 /// Test #59), and the reader gives such an edge [`pcurve::SURFACE_GAP_MARGIN`] times its gap.
 pub(crate) const REFUSED_GAP_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO / pcurve::SURFACE_GAP_MARGIN;
 
+/// An edge's record tolerance over its gap once the kernel attaches a trim to it: twice the
+/// trim's distance as the kernel holds it (`trim_raise_distance`), which is half the record's.
+const TRIMMED_GAP_FACTOR: f64 = 4.0;
+/// How much more than its loosest edge needs a body's tolerance is given
+/// ([`Assembly::tolerance_for_loose_edges`]): the kernel's bound on a trim's distance may lie a
+/// hundredth above the gap.
+const LOOSE_EDGE_MARGIN: f64 = 1.02;
+
+/// Whether a surface's nearest point is in closed form: a plane, cylinder, cone, sphere or torus.
+fn nearest_in_closed_form(surface: &BSurface) -> bool {
+    matches!(
+        surface,
+        BSurface::Plane { .. }
+            | BSurface::PlaneThrough { .. }
+            | BSurface::Cylinder { .. }
+            | BSurface::Cone { .. }
+            | BSurface::Sphere { .. }
+            | BSurface::Torus { .. }
+    )
+}
+
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
 pub struct Solid {
@@ -509,6 +530,10 @@ pub struct Assembly<'t> {
     /// Edges whose tolerance was raised to cover the gap their curve has to a face's surface,
     /// each with its largest gap (mm).
     pub(crate) raised_edges: BTreeMap<u32, f64>,
+    /// The farthest any edge lies from one of its faces' surfaces (mm): to the nearest point where
+    /// that is in closed form ([`Assembly::measure_edges`]), and else as its pcurve has it, where that
+    /// is more than the fit's slack.
+    off_a_face: f64,
     /// Line edges whose LINE is held by points so far from the edge that a move would round the
     /// line into the edge's tolerance, held from the edge's own start instead ([`anchored_line`]).
     pub(crate) anchored_edges: HashSet<u32>,
@@ -554,6 +579,7 @@ impl<'t> Assembly<'t> {
             points_unfolded: 0,
             poles_made_exact: 0,
             raised_edges: BTreeMap::new(),
+            off_a_face: 0.0,
             anchored_edges: HashSet::new(),
             anchor_lines: false,
             cone_simplification: true,
@@ -1017,15 +1043,7 @@ impl<'t> Assembly<'t> {
         if matches!(surface, BSurface::Spline { .. } | BSurface::RationalSpline { .. }) {
             return self.measure_boundary_edges(surface, edge_loops, form_box, loop_count);
         }
-        if !matches!(
-            surface,
-            BSurface::Plane { .. }
-                | BSurface::PlaneThrough { .. }
-                | BSurface::Cylinder { .. }
-                | BSurface::Cone { .. }
-                | BSurface::Sphere { .. }
-                | BSurface::Torus { .. }
-        ) {
+        if !nearest_in_closed_form(surface) {
             return Ok(());
         }
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
@@ -1086,6 +1104,7 @@ impl<'t> Assembly<'t> {
                     }
                 }
                 self.cover_edge(e, gap, pcurve::SURFACE_GAP_MARGIN)?;
+                self.off_a_face = self.off_a_face.max(gap);
                 let allowance = (pcurve::SURFACE_GAP_MARGIN * off_form).min(self.tol);
                 if let Some(x) = self.edges.get_mut(e as usize) {
                     x.pcurve_tolerance = x.pcurve_tolerance.max(allowance);
@@ -1170,6 +1189,27 @@ impl<'t> Assembly<'t> {
         Ok(())
     }
 
+    /// The body's tolerance: the file's, or a little more where an edge lies so far off its face
+    /// that the check takes it as read and refuses it once the kernel attaches a trim, which
+    /// raises it ([`TRIMMED_GAP_FACTOR`]; tangency-labs/solidcraft#38418). That is from a quarter to
+    /// a third of `LARGE_SMALL_SIZE_RATIO` times the file's tolerance, so the body's grows by about a
+    /// third at most. From [`REFUSED_GAP_RATIO`] on the note asks for a better file, and the body
+    /// keeps the file's. So it does where the raised edge would pass [`MAX_TOLERANCE`], the most a
+    /// record may hold: a coarser body can't help there, and steps that work at the file's tolerance
+    /// were refused. In a file that states 0.001 mm the range starts at that very gap, 0.25 mm.
+    ///
+    /// The kernel's trim is raised to the edge's distance from the face ([`Self::off_a_face`]), not to
+    /// its gap from the pcurve at the same parameter, which on a cylinder's rim is about half as much
+    /// again. A cylinder whose rim that gap alone puts in the range is taken at the file's tolerance,
+    /// and refused in some cuts at a coarser one.
+    fn tolerance_for_loose_edges(&self) -> f64 {
+        let widest = self.raised_edges.values().fold(0.0, |a: f64, &gap| a.max(gap));
+        if widest >= REFUSED_GAP_RATIO * self.tol || TRIMMED_GAP_FACTOR * self.off_a_face > MAX_TOLERANCE {
+            return self.tol;
+        }
+        self.tol.max(LOOSE_EDGE_MARGIN * TRIMMED_GAP_FACTOR * self.off_a_face / solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO)
+    }
+
     /// What the body's notes say of the edges off their faces' surfaces: how many, the largest gap
     /// and where that edge runs. From a gap of [`REFUSED_GAP_RATIO`] times the body's tolerance on,
     /// the tolerance the reader gives the edge is one the check refuses: the faces themselves have
@@ -1245,7 +1285,9 @@ impl<'t> Assembly<'t> {
     /// margin of 1.5 left the zone at 0.75 of the gap), or with [`EDGE_GAP_MARGIN`] where that
     /// margin would pass [`MAX_TOLERANCE`]. Only an edge whose gap its tolerance did not cover is
     /// named in the body's note.
-    fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>], producers: bool) -> R<()> {
+    ///
+    /// `measured`: [`Self::measure_edges`] has the edges' distances from this face, the nearest.
+    fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>], producers: bool, measured: bool) -> R<()> {
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
         // The surface the record's face evaluates as (its spline, its NURBS form or its plane),
         // made once for all the face's pcurves, over its natural box or, on a plane, the box the
@@ -1324,6 +1366,8 @@ impl<'t> Assembly<'t> {
                 self.cover_edge(e, gap, margin)?;
                 if !noted {
                     self.raised_edges.remove(&e);
+                } else if !measured {
+                    self.off_a_face = self.off_a_face.max(gap);
                 }
             }
         }
@@ -2128,6 +2172,16 @@ impl<'t> Assembly<'t> {
             }
             disagreement(&e, &face_origin)
         })?;
+        let loose = self.tolerance_for_loose_edges();
+        if loose > brep.tolerance {
+            brep.tolerance = loose;
+            for edge in &mut brep.edges {
+                edge.tolerance = edge.tolerance.max(loose);
+            }
+            for vertex in &mut brep.vertices {
+                vertex.tolerance = vertex.tolerance.max(loose);
+            }
+        }
         let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
         Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
     }
@@ -2823,7 +2877,7 @@ impl<'t> Assembly<'t> {
         // On a surface that closes on itself a pcurve may run past the seam by its fit's
         // rounding while the uses beside it end on it: put on the range ([`onto_seam`]).
         onto_seam(&surface, &edge_loops, &mut pcs);
-        self.raise_edges(&surface, &edge_loops, &pcs, took_given)?;
+        self.raise_edges(&surface, &edge_loops, &pcs, took_given, nearest_in_closed_form(&label))?;
         // Signed areas of the loops that close in (u, v).
         let periods = natural_periods(&surface);
         // Each use starts near where the one before it ends, along a bounded direction that
