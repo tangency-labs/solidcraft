@@ -1475,9 +1475,12 @@ impl FilletSession<'_> {
         }
         let on_tol = 10.0 * tol;
         // not the fork's: an edge-contact concave round that stays under its cliff face
-        // (`n_edge · n_cliff >= 0`) keeps holes on the face it overflowed; one curling past the
-        // cliff face's plane is left to the merge, which refuses it just as without a hole
-        {
+        // (`n_edge · n_cliff >= 0`) keeps holes on the face it overflowed when the caller asked
+        // for it ([`with_overflowed_fill_holes`]), after any exact over-holes route refused; one
+        // curling past the cliff face's plane is left to the merge, which refuses it just as
+        // without a hole. When off, note if any skipped face holds an inner loop so callers only
+        // retry when a hole is actually present.
+        if super::overflowed_fill_holes() {
             let target = &*self.objects.target;
             let pseudo = self.objects.pseudo.brep();
             let sheet_ref = self
@@ -1524,6 +1527,29 @@ impl FilletSession<'_> {
                 } else {
                     *overflowed = false;
                 }
+            }
+        } else {
+            let mut skipped_any = false;
+            for (((overflowed, &adds), blended_faces), (_, rail_faces)) in edge_overflowed
+                .iter_mut()
+                .zip(&concave)
+                .zip(&solver_blended_faces)
+                .zip(&rail_rounds)
+            {
+                if *overflowed && adds && !skipped_any {
+                    for &f in blended_faces {
+                        if !rail_faces.contains(&f)
+                            && face::p2::loops(self.objects.target, f, false, None)?.len() > 1
+                        {
+                            skipped_any = true;
+                            break;
+                        }
+                    }
+                }
+                *overflowed = false;
+            }
+            if skipped_any {
+                super::note_overflowed_fill_holes_skipped();
             }
         }
         // not the fork's: support faces of concave rounds that overflowed a face of their blended
@@ -2427,7 +2453,7 @@ impl FilletSession<'_> {
                     rim = true;
                 }
             }
-            if !rim {
+            if !rim && !overflowed_fill_supports.is_empty() {
                 let adj = edge::faces(self.objects.target, e, None)?;
                 if let [a, b] = adj.as_slice() {
                     if copied_caps.contains(a) != copied_caps.contains(b) {

@@ -546,6 +546,51 @@ fn a_sloping_floor_step_with_a_wall_hole_keeps_the_unholed_foot_round() {
     assert!((got - ref_vol).abs() < 0.1, "got: {got} vs ref {ref_vol}");
 }
 
+/// Regression from PR #40119 review: when a low step's wall leans by up to ~1°, `blend_over_holes`
+/// (#39689) carries the hole on along its own axis and builds the exact part (same volume and
+/// face count as cutting the hole after the round). The overflowed-fill hole fallback must run
+/// only after `blend_over_holes` refuses (e.g. a wall leaning 5° where `blend_over_holes` refuses
+/// the leaning bore).
+#[test]
+fn a_slightly_leaning_wall_with_a_hole_keeps_the_exact_over_holes_round() {
+    let build = |s: &mut Session, top_y: f64| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [28, 0], [28, 15], [top_y, 15], [15, 10], [0, 10], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+    };
+    let hole = json!({"base": [15, -20, 12], "radius": 1, "height": 60, "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+    let foot = json!({"edges": [[28, 15, 10]], "body": "P", "radius": 5.5});
+
+    // 1° leaning wall (top_y = 14.9127): exact match to hole-made-last (10509.162 mm³, 9 faces).
+    let mut reference = Session::default();
+    build(&mut reference, 14.9127);
+    run(&mut reference, "solid.fillet", foot.clone());
+    run(&mut reference, "solid.cylinder", hole.clone());
+    let ref_vol = volume(&mut reference);
+    let ref_faces = run(&mut reference, "inspect.measure", json!({}))["bodies"][0]["faces"].as_u64().unwrap();
+    assert!((ref_vol - 10_509.162).abs() < 1e-2, "ref_vol: {ref_vol}");
+    assert_eq!(ref_faces, 9, "ref_faces: {ref_faces}");
+
+    let mut s = Session::default();
+    build(&mut s, 14.9127);
+    run(&mut s, "solid.cylinder", hole.clone());
+    run(&mut s, "solid.fillet", foot.clone());
+    let got_vol = volume(&mut s);
+    let got_faces = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["faces"].as_u64().unwrap();
+    assert!((got_vol - ref_vol).abs() < 1e-4, "1 deg lean: got {got_vol} vs ref {ref_vol}");
+    assert_eq!(got_faces, ref_faces, "1 deg lean face count: {got_faces} vs {ref_faces}");
+
+    // 5° leaning wall (top_y = 14.5625): `blend_over_holes` refuses, so the overflowed-fill hole
+    // fallback builds it cleanly with the hole open.
+    let mut steep = Session::default();
+    build(&mut steep, 14.5625);
+    run(&mut steep, "solid.cylinder", hole);
+    run(&mut steep, "solid.fillet", foot);
+    let steep_vol = volume(&mut steep);
+    assert!(steep_vol > 10_400.0 && steep_vol < 10_600.0, "5 deg lean vol: {steep_vol}");
+}
+
 /// Both long edges of a low step, rounded in one Fillet with a hole or slot beside the wall. The two
 /// rounds meet on the wall, and the part is the plain step's section all along it, less the hole's
 /// column up to that section. Rounding one side first gave another volume here, with no message.

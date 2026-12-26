@@ -3004,8 +3004,17 @@ fn low_step_with_wall_hole_keeps_hole_across_foot_then_top_rounds() {
             .unwrap()
             .unwrap();
         let f = edge_at(&b, [3.0, 9.052, 10.0]);
-        blend(&b, Blend::Round, &[f], &[7.085], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("{name} step 1: {e:?}"));
+        if name == "blind_straddling" {
+            // Without `with_overflowed_fill_holes`, the direct blend leaves the round to a
+            // caller's exact over-holes route (`blend_over_holes`) and notes the skipped hole.
+            let skipped = overflowed_fill_holes_skipped();
+            assert!(blend(&b, Blend::Round, &[f], &[7.085], &[], Corners::Filled).is_err());
+            assert!(overflowed_fill_holes_skipped() > skipped);
+        }
+        with_overflowed_fill_holes(|| {
+            blend(&b, Blend::Round, &[f], &[7.085], &[], Corners::Filled)
+        })
+        .unwrap_or_else(|e| panic!("{name} step 1: {e:?}"));
         assert!(
             b.check(CheckLevel::All).unwrap().is_valid(),
             "{name} step 1"
@@ -3055,7 +3064,10 @@ fn low_step_with_wall_hole_keeps_hole_across_foot_then_top_rounds() {
         .unwrap()
         .unwrap();
     let f = edge_at(&b_floor, [3.0, 9.052, 10.0]);
-    blend(&b_floor, Blend::Round, &[f], &[7.085], &[], Corners::Filled).unwrap();
+    with_overflowed_fill_holes(|| {
+        blend(&b_floor, Blend::Round, &[f], &[7.085], &[], Corners::Filled)
+    })
+    .unwrap();
     assert!(b_floor.check(CheckLevel::All).unwrap().is_valid());
     assert!(
         rel(volume(&b_floor), volume(&ref_floor)) < 1e-7,
@@ -3144,14 +3156,16 @@ fn overhanging_step_with_wall_hole_keeps_same_round_as_without_hole() {
         .unwrap();
         let f_h = edge_at(&holed, [20.3, 9.052, 10.0]);
         assert!(
-            blend(
-                &holed,
-                Blend::Round,
-                &[f_h],
-                &[r_foot],
-                &[],
-                Corners::Filled
-            )
+            with_overflowed_fill_holes(|| {
+                blend(
+                    &holed,
+                    Blend::Round,
+                    &[f_h],
+                    &[r_foot],
+                    &[],
+                    Corners::Filled,
+                )
+            })
             .is_err(),
             "holed h={h} r={r_foot} must also refuse edge-contact (matching unholed)"
         );
@@ -3188,7 +3202,8 @@ fn overhanging_step_with_wall_hole_keeps_same_round_as_without_hole() {
         .unwrap()
         .unwrap();
     let f = edge_at(&b, [20.3, 9.052, 10.0]);
-    blend(&b, Blend::Round, &[f], &[4.2], &[], Corners::Filled).unwrap();
+    with_overflowed_fill_holes(|| blend(&b, Blend::Round, &[f], &[4.2], &[], Corners::Filled))
+        .unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert!(
         rel(volume(&b), volume(&ref_holed)) < 1e-7,
@@ -3273,14 +3288,16 @@ fn overhanging_step_with_wall_hole_keeps_same_round_as_without_hole() {
     .unwrap();
     let e_hf = edge_at(&holed_fall, [28.3, 14.6, 10.0]);
     assert!(
-        blend(
-            &holed_fall,
-            Blend::Round,
-            &[e_hf],
-            &[4.592],
-            &[],
-            Corners::Filled
-        )
+        with_overflowed_fill_holes(|| {
+            blend(
+                &holed_fall,
+                Blend::Round,
+                &[e_hf],
+                &[4.592],
+                &[],
+                Corners::Filled,
+            )
+        })
         .is_err(),
         "holed falling-floor r=4.592 must also refuse edge-contact (matching unholed)"
     );
@@ -3298,7 +3315,10 @@ fn overhanging_step_with_wall_hole_keeps_same_round_as_without_hole() {
             .unwrap()
             .unwrap();
         let e_gs = edge_at(&got_s, [28.3, 14.6, 10.0]);
-        blend(&got_s, Blend::Round, &[e_gs], &[r_ok], &[], Corners::Filled).unwrap();
+        with_overflowed_fill_holes(|| {
+            blend(&got_s, Blend::Round, &[e_gs], &[r_ok], &[], Corners::Filled)
+        })
+        .unwrap();
         assert!(got_s.check(CheckLevel::All).unwrap().is_valid());
         assert!(
             rel(volume(&got_s), volume(&ref_hs)) < 1e-7,
