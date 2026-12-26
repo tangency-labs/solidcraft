@@ -49,6 +49,7 @@ mod spurs;
 mod step_gaps;
 pub mod tube_pinch;
 mod vertex;
+mod wide_seams;
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use p2::{

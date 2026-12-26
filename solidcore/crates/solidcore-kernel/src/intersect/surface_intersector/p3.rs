@@ -320,6 +320,7 @@ impl TsectPnt {
             curve_parameter: 0.0,
             tangent_plane_angle_rad: 0.0,
             deviation: 0.0,
+            start_gap: 0.0,
             user_doubles: [0.0; MAX_USER_DOUBLES],
             user_pointer: [None, None],
             corner: false,
@@ -706,10 +707,14 @@ pub(crate) fn push_touching_curve(
     let c1 = BSplineCurve::create_degenerate_curve(2, Vec3::from(tsp.uv_pos(SrfIndex::Second)))?;
     out.uv_curves[1].push(Curve::from(c1));
 
-    // deviation and type
-    let dist = tsp
-        .srf_pos(SrfIndex::First)
-        .distance(tsp.srf_pos(SrfIndex::Second));
+    // deviation and type: the two surfaces' points apart, and (#34749 review) at least the
+    // emitted point's distance from each of them, so it lies within its deviation of both
+    // surfaces wherever the caller put it (a degenerate contact emits a midpoint)
+    let (first, second) = (tsp.srf_pos(SrfIndex::First), tsp.srf_pos(SrfIndex::Second));
+    let dist = first
+        .distance(second)
+        .max(point.distance(first))
+        .max(point.distance(second));
     out.deviations.push(dist);
     out.curve_types.push(TsectCurveType::Touching);
     Ok(())
@@ -1151,10 +1156,47 @@ impl SurfaceIntersector<'_> {
 
                     // For single intersection points
                     if sol.solution_type == SolutionType::SingleValue {
+                        // (not upstream, #34749) the curve's parameter names a point of the
+                        // boundary only where the curve is the boundary's iso curve: the
+                        // boundary's own parameter is used for this surface's UV, while the
+                        // solution keeps the curve's, which names the curve's point (a
+                        // touching point's `curve_point` in `use_boundary_point`)
+                        let this_t = self
+                            .boundary_parameter(
+                                k,
+                                this,
+                                &tgt_curve,
+                                par(&sol.start, 0),
+                                &bsc_ivl,
+                                this_uv,
+                            )
+                            // a surface that cannot be evaluated there (a collapsed pole)
+                            // keeps the curve's parameter, as before, and reaches the
+                            // singular-start check below; a cancelled or unported
+                            // evaluation stops the solve
+                            ;
+                        let solver_t = par(&sol.start, 0);
+                        let other_uv = Point2::new(par(&sol.start, 1), par(&sol.start, 2));
+                        // the boundary's parameter is taken only where its point is also
+                        // nearer the other surface's point than the solver's was: the
+                        // solution's deviation, kept for the start point, then still bounds
+                        // the gap between the two (#34749 review)
+                        let this_t = match ignored(this_t)?.flatten() {
+                            Some(t)
+                                if ignored(self.nearer_other(
+                                    k,
+                                    [this, other],
+                                    other_uv,
+                                    [this_uv(t), this_uv(solver_t)],
+                                ))? == Some(true) =>
+                            {
+                                t
+                            }
+                            _ => solver_t,
+                        };
                         let mut uvs = [Point2::new(0.0, 0.0); 2];
-                        *at_mut(&mut uvs, other) =
-                            Point2::new(par(&sol.start, 1), par(&sol.start, 2));
-                        *at_mut(&mut uvs, this) = this_uv(par(&sol.start, 0));
+                        *at_mut(&mut uvs, other) = other_uv;
+                        *at_mut(&mut uvs, this) = this_uv(this_t);
 
                         // skip start points which are on surface singularities
                         if surface_is_singularity(k, self.surface(this), *at(&uvs, this))?
@@ -1223,6 +1265,17 @@ impl SurfaceIntersector<'_> {
                         {
                             continue;
                         }
+                        // the start point's own gap between the two surfaces, measured at the
+                        // UVs it keeps: `use_boundary_point` stores the
+                        // larger of it and the solution's value as its deviation, so the
+                        // deviation bounds the gap whichever parameter was taken; a gap that
+                        // cannot be measured gives no bound, and the point is not taken
+                        // (#34749 review)
+                        let Some(gap) = ignored(self.gap_at(k, [this, other], uvs))? else {
+                            continue;
+                        };
+                        tsp.deviation = gap;
+                        tsp.start_gap = gap;
 
                         self.use_boundary_point(
                             k,
@@ -1309,6 +1362,27 @@ impl SurfaceIntersector<'_> {
                             }
                             t = par(&sol.start, 0);
                             uv = Point2::new(par(&sol.start, 1), par(&sol.start, 2));
+                            // (#34749 review) this surface's UV of the start is the boundary's own
+                            // parameter where it is nearer the other surface's point, as for a
+                            // single-value solution above: a start met by both kinds of solution is
+                            // then the same point
+                            let t = match ignored(
+                                self.boundary_parameter(k, this, &tgt_curve, t, &bsc_ivl, this_uv),
+                            )?
+                            .flatten()
+                            {
+                                Some(bt)
+                                    if ignored(self.nearer_other(
+                                        k,
+                                        [this, other],
+                                        uv,
+                                        [this_uv(bt), this_uv(t)],
+                                    ))? == Some(true) =>
+                                {
+                                    bt
+                                }
+                                _ => t,
+                            };
 
                             let mut uvs = [Point2::new(0.0, 0.0); 2];
                             *at_mut(&mut uvs, this) = this_uv(t);
@@ -1328,6 +1402,14 @@ impl SurfaceIntersector<'_> {
                             if ignored(self.compute_point_values(k, uvs, &mut tsp, None, None))?
                                 .is_some()
                             {
+                                // (#34749 review) the gap between the two surfaces at the UVs
+                                // kept, as the single-value branch measures it: the deviation
+                                // then bounds that gap, not only the midpoint's distance; a gap
+                                // that cannot be measured keeps the values computed above
+                                if let Some(gap) = ignored(self.gap_at(k, [this, other], uvs))? {
+                                    tsp.deviation = tsp.deviation.max(gap);
+                                    tsp.start_gap = tsp.deviation;
+                                }
                                 self.use_boundary_point(
                                     k,
                                     tgt,
@@ -1533,6 +1615,118 @@ impl SurfaceIntersector<'_> {
         Ok(!pieces.is_empty())
     }
 
+    /// (#34749) Whether surface `this`'s point at `moved` lies nearer surface `other`'s point
+    /// at `other_uv` than its point at `was` does.
+    ///
+    /// # Errors
+    ///
+    /// Those of the three evaluations.
+    fn nearer_other(
+        &self,
+        k: &Kernel,
+        [this, other]: [SrfIndex; 2],
+        other_uv: Point2,
+        [moved, was]: [Point2; 2],
+    ) -> Result<bool> {
+        let there = self.surface(other).evaluate_point(k, other_uv)?;
+        let surface = self.surface(this);
+        Ok((surface.evaluate_point(k, moved)? - there).length()
+            < (surface.evaluate_point(k, was)? - there).length())
+    }
+
+    /// (#34749) The distance between surface `this`'s point and surface `other`'s point at
+    /// their UVs in `uvs`: the gap the two evaluations measure there. No allowance is added for
+    /// their rounding: the surface evaluators give no error bound, so an allowance would be an
+    /// estimate stored as a bound, one taken at the points' size would grow with the distance
+    /// from the origin, and it pushed every start whose two points coincide past the rounding
+    /// the cylinder-start order asks of a seed (`p5::grazes_multiple_sides`), which the start's
+    /// own solution value meets (#34749 review).
+    /// Pinned by `a_coincident_boundary_start_keeps_its_measured_gap`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the two evaluations.
+    fn gap_at(&self, k: &Kernel, [this, other]: [SrfIndex; 2], uvs: [Point2; 2]) -> Result<f64> {
+        let p = self.surface(this).evaluate_point(k, *at(&uvs, this))?;
+        let q = self.surface(other).evaluate_point(k, *at(&uvs, other))?;
+        Ok((p - q).length())
+    }
+
+    /// The parameter along this surface's boundary of the point at `t` on the boundary
+    /// curve `curve`, where the surface at `uv_at(t)` is not that point; `None` where it is
+    /// (within a hundredth of the tolerance), or where no better parameter is found.
+    ///
+    /// Not upstream (#34749). A boundary curve that approximates its iso curve (an offset
+    /// surface's, `iso_boundary_curves`) lies within the tolerance of the boundary in space,
+    /// not in parameter: its `t` names a point of the boundary up to micrometres along it
+    /// from the one the curve is at (5.6 um on a 1 mm offset of the dome of #34749, where a
+    /// unit of `u` spans 171 mm). The start point then lies off the intersection, and its
+    /// trace stalls where it starts, a point curve in place of the section. An exact iso
+    /// curve (a B-spline's) is the boundary itself, so its points are kept as they are.
+    ///
+    /// Newton steps along the boundary on the surface itself, from `t`, bounded by the
+    /// curve's interval `ivl` and by eight steps; the answer is taken only where it is
+    /// nearer the curve's point than `uv_at(t)` is.
+    ///
+    /// Pinned by `a_plane_meeting_an_offset_wall_on_its_boundary_traces_one_curve`, and by the
+    /// dome of #34749 shelled with its small end open at 0.5 and 1 mm, which `main` refuses.
+    fn boundary_parameter(
+        &self,
+        k: &Kernel,
+        this: SrfIndex,
+        curve: &Curve,
+        t: f64,
+        ivl: &Extent1d,
+        uv_at: impl Fn(f64) -> Point2,
+    ) -> Result<Option<f64>> {
+        let target = curve.evaluate_point(k, t)?;
+        let surface = self.surface(this);
+        let start_gap = (surface.evaluate_point(k, uv_at(t))? - target).length();
+        if start_gap <= self.this_approx_tol_3d / 100.0 {
+            return Ok(None);
+        }
+        // the boundary's direction is the coordinate `uv_at` varies
+        let along_u = (uv_at(t + 1.0).x - uv_at(t).x).abs() > 0.5;
+        let (du, dv) = if along_u { (1, 0) } else { (0, 1) };
+        let mut s = t;
+        let mut gap = start_gap;
+        for _ in 0..8 {
+            let d = surface.evaluate(k, uv_at(s), du, dv, EvaluateFlags::default())?;
+            let point = d.first().and_then(|row| row.first()).copied();
+            let tangent = if along_u {
+                d.get(1).and_then(|row| row.first()).copied()
+            } else {
+                d.first().and_then(|row| row.get(1)).copied()
+            };
+            let (Some(point), Some(tangent)) = (point, tangent) else {
+                break;
+            };
+            let speed = tangent.dot(tangent);
+            if speed.is_nan() || speed <= EFF_ZERO {
+                break;
+            }
+            let step = -(point - target).dot(tangent) / speed;
+            let next = s + step;
+            let next = if next < ivl.min() {
+                ivl.min()
+            } else if next > ivl.max() {
+                ivl.max()
+            } else {
+                next
+            };
+            let next_gap = (surface.evaluate_point(k, uv_at(next))? - target).length();
+            if next_gap.is_nan() || next_gap >= gap {
+                break;
+            }
+            s = next;
+            gap = next_gap;
+            if gap <= self.this_approx_tol_3d / 100.0 {
+                break;
+            }
+        }
+        Ok((gap < start_gap).then_some(s))
+    }
+
     /// The tail of a boundary point solution (single value or small range): the
     /// degenerate classification and the start point lists.
     #[allow(clippy::too_many_arguments)]
@@ -1571,6 +1765,10 @@ impl SurfaceIntersector<'_> {
             return Ok(());
         }
 
+        // (#34749) at least the start point's measured gap, where its caller measured one, on a
+        // degenerate contact queued below as on a start point (#34749 review)
+        tsp.deviation = sol.start.solution_value.max(tsp.deviation);
+        tsp.start_gap = tsp.deviation;
         // when a degenerate point not on an output curve yet: classify it at the end
         if is_degenerate && !self.is_point_on_curve(k, tsp.crv_pos(), &out.curves_3d, None)? {
             work.degenerate.push(DegeneratePoint {
@@ -1584,7 +1782,6 @@ impl SurfaceIntersector<'_> {
 
         // when the point is not on an output curve already
         if !self.is_point_on_curve(k, tsp.crv_pos(), &out.curves_3d, None)? {
-            tsp.deviation = sol.start.solution_value;
             if other_domain
                 .is_point_on_boundary(*at(&uvs, other), EFF_ZERO * 100.0)
                 .0
@@ -5862,6 +6059,59 @@ mod tests {
         assert_eq!(out.curve_types, [TsectCurveType::Tangent]);
     }
 
+    /// (#34749 review) A boundary start on both surfaces keeps the gap its two points measure as
+    /// its deviation, with no allowance added at the points' size: two planes that meet along a
+    /// line, at the origin and 1e5 mm from it, give starts whose deviation is within the rounding
+    /// the cylinder-start order asks of a seed (`γ(16)` of the points' size) of the measured
+    /// distance, so such a start keeps its place in that order. Before, each carried `16
+    /// EFF_ZERO` of its points' size more (1.6e-11 at the origin, 1.6e-6 at 1e5), past that
+    /// rounding at either place.
+    #[test]
+    fn a_coincident_boundary_start_keeps_its_measured_gap() {
+        let k = Kernel::default();
+        let boundary = SolveModes {
+            point_test_enabled: false,
+            process_boundary_curves: true,
+        };
+        for shift in [0.0, 1.0e5] {
+            let a = plane([shift, shift, shift], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+            let b = plane(
+                [shift, shift + 0.5, shift - 0.5],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            );
+            let all = Extent3d::from_bounds(
+                shift - 10.0,
+                shift - 10.0,
+                shift - 10.0,
+                shift + 10.0,
+                shift + 10.0,
+                shift + 10.0,
+            );
+            let mut caches: Vec<_> = [(&a, SrfIndex::First), (&b, SrfIndex::Second)]
+                .map(|(s, i)| surface_cache::<SrfIndex>(&k, s, Some(i)).expect("cache"))
+                .to_vec();
+            let mut si = intersector(&k, &a, &b);
+            let mut out = TsectCurves::default();
+            read_caches(&mut caches, |caches| {
+                si.find_boundary_start_points_under(&k, caches, [boundary; 2], &all, &mut out, None)
+            })
+            .expect("boundary start points");
+            assert!(!si.start_points().is_empty(), "{shift}: no start found");
+            for &id in si.start_points() {
+                let p = si.point(id).expect("start");
+                let (on_a, on_b) = (p.srf_pos(SrfIndex::First), p.srf_pos(SrfIndex::Second));
+                let rounding = gamma(16) * on_a.max_dimension().max(on_b.max_dimension());
+                assert!(
+                    p.deviation <= on_a.distance(on_b) + rounding,
+                    "{shift}: deviation {:e} past the measured {:e} by more than {rounding:e}",
+                    p.deviation,
+                    on_a.distance(on_b)
+                );
+            }
+        }
+    }
+
     #[test]
     fn find_boundary_start_points_with_a_far_box_finds_nothing() {
         let k = &Kernel::default();
@@ -6086,6 +6336,141 @@ mod tests {
     /// along a curve that approaches that boundary quartically (`z = 25 - (y - 15)^4 / 2000`).
     /// The trace must step cleanly through the tangency without stalling short and leaving an
     /// open gap (#30927).
+    /// #34749: a plane meets a 1 mm offset of a wall right on the offset's u boundary, as a
+    /// shell's mitre meets an offset loft face of the #25995 dome. The offset's boundary iso
+    /// curve is an approximation whose parameter is not the surface's own, so the start point
+    /// found on it lay 2.8 µm off the section and the trace stalled into two point curves (no
+    /// curve for the mitre). The start is now moved onto the surface along that boundary, and
+    /// the section comes out as the one straight curve worked out by hand from the wall's
+    /// straight extension span (rows 0 to 3 of the net below, taken from the dome).
+    #[test]
+    fn a_plane_meeting_an_offset_wall_on_its_boundary_traces_one_curve() {
+        use crate::geom::extent2d::SS_NONE;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::offset_surface::OffsetSurface;
+
+        let k = Kernel::default();
+        // The dome's mitre plane, x = 0, as its face carries it.
+        let (lo, hi) = (-2.2410014084630787, 52.27944537364399);
+        let corner = |y: f64, z: f64| CPoint::new(0.0, y, z, NOW);
+        let plane_net = vec![
+            vec![
+                corner(-27.26022339105355, -34.757282625766386),
+                corner(-27.26022339105355, 19.76316415634068),
+            ],
+            vec![
+                corner(27.260223391053515, -34.757282625766386),
+                corner(27.260223391053515, 19.76316415634068),
+            ],
+        ];
+        let plane = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(plane_net, 1, 1, vec![lo, lo, hi, hi], vec![lo, lo, hi, hi])
+                .expect("plane"),
+            false,
+        ));
+        let plane_domain = Extent2d::from_bounds(lo, lo, hi, hi);
+        // The loft wall near its start: the profile's first eight control points (a straight
+        // extension span, then the curve), straight up in z.
+        let profile = [
+            [-1.8058008582268825, -17.67290898083131],
+            [-1.2038672388179217, -18.11527265388754],
+            [-0.6019336194089608, -18.55763632694377],
+            [0.0, -19.0],
+            [8.493925919625877, -25.242223639481388],
+            [21.496786238770262, -28.318872137854356],
+            [38.85785753922731, -37.175124649719336],
+            [51.75791777556748, -42.32186796156097],
+        ];
+        let heights = [
+            -14.758998591537456,
+            -15.505999061024971,
+            -16.252999530512486,
+            -17.0,
+        ];
+        let net = profile
+            .iter()
+            .map(|&[x, y]| heights.iter().map(|&z| CPoint::new(x, y, z, 1.0)).collect())
+            .collect();
+        let u0 = -0.01053391053658101;
+        let u_knots = vec![
+            u0,
+            u0,
+            u0,
+            u0,
+            0.0,
+            0.0,
+            0.0,
+            0.1486447223691217,
+            0.2218024632301313,
+            0.2938863946321207,
+            0.3647822323979031,
+            0.4347005761928173,
+        ];
+        let v0 = 2.2529995305124855;
+        let v_knots = vec![v0, v0, v0, v0, 3.0, 3.0, 3.0, 4.0];
+        let base = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(net, 3, 3, u_knots, v_knots).expect("wall"),
+            false,
+        ));
+        let offset =
+            Surface::from(OffsetSurface::new(&k, 1.0, base, true, SS_NONE).expect("offset"));
+        let offset_domain = Extent2d::from_bounds(u0, v0, 0.2, 3.0);
+
+        let found = plane
+            .global_surface_intersect(
+                &k,
+                &plane_domain,
+                &offset,
+                &offset_domain,
+                [true, true],
+                Some(2.5e-6),
+                Some(20.0_f64.to_radians()),
+            )
+            .expect("ssi");
+        // By hand: the extension span is the line from row 0 to row 3; its 1 mm offset (to the
+        // side the surface's normal faces) crosses x = 0 at one height y, for every z from -17
+        // to the wall's top, -14.759.
+        let [a, b] = [profile[0], profile[3]];
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = (dx * dx + dy * dy).sqrt();
+        let normal = offset
+            .evaluate_point(&k, Point2::new(0.0, v0))
+            .expect("point")
+            - Vec3::new(b[0], b[1], heights[0]);
+        let (nx, ny) = (normal.x, normal.y);
+        assert!(
+            (nx * nx + ny * ny - 1.0).abs() < 1e-9,
+            "the offset is 1 mm off the wall: {normal:?}"
+        );
+        let t = -(b[0] + nx) / (dx / len);
+        let y = b[1] + ny + t * dy / len;
+        assert_eq!(
+            found.curves_3d.len(),
+            1,
+            "one section curve, not point curves: {:?}",
+            found.curves_3d.len()
+        );
+        let curve = found.curves_3d.first().expect("curve");
+        let iv = curve.natural_interval();
+        let ends = [
+            curve.evaluate_point(&k, iv.min()).expect("start"),
+            curve.evaluate_point(&k, iv.max()).expect("end"),
+        ];
+        let mut z = [ends[0].z, ends[1].z];
+        z.sort_by(f64::total_cmp);
+        assert!(
+            (z[0] + 17.0).abs() < 1e-6 && (z[1] - heights[0]).abs() < 1e-6,
+            "from z = -17 to the top: {ends:?}"
+        );
+        for p in ends {
+            assert!(
+                p.x.abs() < 1e-6 && (p.y - y).abs() < 1e-6,
+                "on the plane and the offset line (y = {y}): {p:?}"
+            );
+        }
+    }
+
     #[test]
     fn grazing_plane_torus_intersection_traces_across_tangent_boundary() {
         use crate::surface::torus::{Torus, TorusOptions};

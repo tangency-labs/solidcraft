@@ -18,6 +18,38 @@ use crate::history::BodyHistory;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude};
 
+/// #34749 review: a shell's cusp heal is taken only where it keeps the result's numbering, and
+/// equal counts do not show that. A cube's record keeps its own numbering; the same record with
+/// two edges swapped, or with two vertices swapped, has every count equal and is refused.
+#[test]
+fn a_cusp_heal_that_renumbers_edges_or_vertices_with_equal_counts_is_not_taken() {
+    let cube = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let record = cube.kernel_record().as_ref().clone();
+    assert!(crate::offset_backend::records_keep_numbering_for_tests(&record, &record));
+    let mut edges = record.clone();
+    edges.edges.swap(0, 1);
+    assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &edges), "two edges swapped");
+    let mut vertices = record.clone();
+    vertices.vertices.swap(0, 1);
+    assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &vertices), "two vertices swapped");
+}
+
+/// #34749 review: a wall refused for its shape is drawn once more (#36869). Where that second
+/// drawing fails inside the kernel, the failure is the answer; before, the first refusal hid it.
+/// An internal failure of the first drawing still lets the second one try.
+#[test]
+fn an_internal_failure_of_a_walls_second_drawing_is_its_answer() {
+    use crate::KernelError::{Failed, Internal, Stopped};
+    use crate::offset_backend::answers;
+    let [refused, inside, stopped] = [Failed("the walls fold".into()), Internal("index".into()), Stopped("shell".into())];
+    assert!(answers(Some(&inside), true), "lost behind the first refusal");
+    assert!(!answers(Some(&inside), false), "the second drawing was not tried");
+    for redrawn in [false, true] {
+        assert!(answers(None, redrawn) && answers(Some(&stopped), redrawn), "redrawn {redrawn}");
+        assert!(!answers(Some(&refused), redrawn), "redrawn {redrawn}");
+    }
+}
+
 const TOL: f64 = 0.05;
 
 const fn face(face: usize) -> FaceOrigin {
@@ -1473,6 +1505,20 @@ mod smlib {
         let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], 8.8).unwrap_err();
         assert!(e.to_string().contains("no room"), "{e}");
         assert!(e.to_string().contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body"), "{e}");
+    }
+
+    /// (#34749 review) A stop while the shell's cusp heal runs reaches the shell as its own stop
+    /// (`KernelError::Stopped`), the one kind the second try with mated edges and the search for a
+    /// thinner wall pass on at once, not as the heal's `Heal(Stopped)`, which the second try's
+    /// catch-all replaced with the first wall's refusal and the search took for a wall that fails.
+    /// The stop is set before the call, so the heal's run is refused at its start.
+    #[test]
+    fn a_stop_in_the_cusp_heal_reaches_the_shell_as_a_stop() {
+        let b = ell();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let e = stop.within(|| offset_backend::cusps_healed("shell", &b, "SmBSplineCurve::Test #13 Bad CurveCusp")).unwrap_err();
+        assert!(matches!(e, crate::KernelError::Stopped(_)), "{e:?}");
     }
 
     /// A hole's wall is stored as two halves; a pick on the line between them opens the whole

@@ -462,6 +462,17 @@ records the growth on the
 body, and the general intersection curve carries no δ, so the bound is the two tolerances' sum
 (§10).
 
+An inward or outward shell raises a tolerance at two places after its faces are cut, each with a
+proof of the gap and of the clearance. A gap between the ends of two offset edges at one corner is
+taken by the corner's vertex where its ball reaches no other vertex or edge of the body
+(`tolerance_gap` in `offset_executive/step_gaps.rs`); the copies of that vertex which the
+neighbouring offset faces hold until they are merged are told by the corner of the input body they
+come from, not by how near they lie. A bridge over a sharp place of a trim
+(`heal/curve_cusps/bridges.rs`) raises the edge's tolerance to the gap proved between the trim's
+image and the edge's curve, and its two vertices' with it, where no other vertex or edge of the
+shell lies within that tube (`raise_is_clear`). Without a caller that proves the clearance, a
+bridge has to keep within the edge's own tolerance.
+
 ## 9. Invariants
 
 A reviewer can check each of these on a change to the topology, the check, the healer or a

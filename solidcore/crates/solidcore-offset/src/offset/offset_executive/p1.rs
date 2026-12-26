@@ -261,6 +261,9 @@ pub struct OffsetExecutive {
 
     /// (not upstream, solidcraft#37182) Which gaps in the offset faces' loops are closed.
     pub(super) loop_gaps: super::step_gaps::LoopGaps,
+    /// (not upstream, #34749) Whether a corner's tolerance was grown over a short gap in a loop
+    /// instead of a bridge across it (`close_loop_gap`).
+    pub(super) corner_grown_over_gap: bool,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -590,6 +593,7 @@ impl OffsetExecutive {
             shell_cavity: false,
 
             loop_gaps: super::step_gaps::LoopGaps::default(),
+            corner_grown_over_gap: false,
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
@@ -6102,7 +6106,7 @@ fn rim_vertex_move_fits(
 /// An enclosure of `curve`'s true point at `t`: the evaluated point widened on each
 /// coordinate by the curve's bound on its evaluation error ([`Curve::point_error_bound`]);
 /// `None` for a kind without that bound.
-fn curve_point_enclosure(k: &Kernel, curve: &Curve, t: f64) -> Result<Option<[Ivl; 3]>> {
+pub(super) fn curve_point_enclosure(k: &Kernel, curve: &Curve, t: f64) -> Result<Option<[Ivl; 3]>> {
     let Some(error) = curve
         .point_error_bound(t)
         .filter(|e| e.is_finite() && *e >= 0.0)
@@ -6118,7 +6122,7 @@ fn point_intervals(p: Vec3) -> [Ivl; 3] {
     [p.x, p.y, p.z].map(Ivl::from)
 }
 
-fn point_gap_upper(point: Vec3, other: [Ivl; 3]) -> f64 {
+pub(super) fn point_gap_upper(point: Vec3, other: [Ivl; 3]) -> f64 {
     let [x, y, z] = point_intervals(point);
     let [a, b, c] = other;
     let square = |d: Ivl| {
