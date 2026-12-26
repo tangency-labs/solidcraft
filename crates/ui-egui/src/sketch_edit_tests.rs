@@ -385,7 +385,7 @@ mod entry_turn_with_navigation {
     /// the view to navigate on.
     fn turning(middle: &str) -> (Harness, Camera, Pos2) {
         let mut h = Harness::new();
-        h.app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), middle.to_owned());
+        h.app.preferences.navigation.nav_button_map.insert(NavButton::Middle.id().to_owned(), middle.to_owned());
         h.call("ui.view", json!({"view": "iso"}));
         h.settle();
         // As the plane's click starts it, without the step's settling frames: the turn has
@@ -1375,7 +1375,7 @@ mod remembered_sketch_views {
 fn sketch_mode_belongs_to_one_tile_and_focus_never_finishes_it() {
     use serde_json::json;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     app.run("tab.view.layout", json!({"layout":"side_by_side"})).unwrap();
     let owner = app.docs.views.active().id;
     let other = app.docs.views.ids().find(|id| *id != owner).unwrap();
@@ -1400,7 +1400,7 @@ fn sketch_camera_round_trip_changes_only_its_owner_even_with_linked_cameras() {
     use serde_json::json;
     for choice in [SketchExitView::Keep, SketchExitView::Previous, SketchExitView::UnlessRotated] {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.preferences.look_at_anim = false;
+        app.preferences.navigation.look_at_anim = false;
         app.preferences.sketch_exit_view = choice;
         app.run("tab.view.layout", json!({"layout":"side_by_side"})).unwrap();
         let owner = app.docs.views.active().id;
@@ -1447,7 +1447,7 @@ fn model_sketch_fallback_preserves_render_and_sheet_ground_views() {
 fn moving_a_sketching_view_to_another_window_keeps_its_owner_and_camera_return() {
     use serde_json::json;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     app.preferences.sketch_exit_view = crate::prefs::SketchExitView::Previous;
     let owner = app.docs.views.active().id;
     crate::documents::view_duplicate(&mut app, owner).unwrap();
@@ -1485,7 +1485,7 @@ fn starting_a_sketch_in_another_window_changes_only_the_destination_camera() {
     use serde_json::json;
     use solidcraft_viewport::{Camera, ViewSpec};
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     app.preferences.sketch_exit_view = crate::prefs::SketchExitView::Previous;
     let caller = app.docs.views.active().id;
     let owner = crate::documents::view_duplicate(&mut app, caller).unwrap();
@@ -1605,7 +1605,7 @@ fn model_sketch_fallback_parks_one_card_in_a_full_sheet_or_render_layout() {
 fn refused_new_edit_finishes_and_notifies_the_original_window_exactly_once() {
     use serde_json::json;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     app.preferences.sketch_exit_view = crate::prefs::SketchExitView::Previous;
     let caller = app.docs.views.active().id;
     let owner = crate::documents::view_duplicate(&mut app, caller).unwrap();
@@ -1635,7 +1635,7 @@ fn refused_new_edit_finishes_and_notifies_the_original_window_exactly_once() {
 fn a_finished_sketch_notice_survives_its_dialog_commit_then_dismisses_on_the_next_edit() {
     use serde_json::json;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     let first = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
     app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();

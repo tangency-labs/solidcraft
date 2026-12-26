@@ -288,7 +288,7 @@ fn cursor_orbit_pivots_under_the_pen_hold_start() {
     h.call("ui.view", serde_json::json!({"view": "top"}));
     h.call("ui.camera", serde_json::json!({"target": [20, 20, 0], "distance": 200}));
     h.settle();
-    h.app.preferences.orbit_around = crate::prefs::OrbitAround::Cursor;
+    h.app.preferences.navigation.orbit_around = crate::prefs::OrbitAround::Cursor;
     let [x, y] = h.at(&serde_json::json!({"world": [30, 25, 20]})).unwrap();
     let from = pos2(x as f32, y as f32);
     h.frame_with_input(vec![Event::PointerMoved(from)], stream(vec![pen(Phase::Down, from, 2)]));

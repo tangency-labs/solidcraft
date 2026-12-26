@@ -1573,7 +1573,7 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
 fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
     let mut h = Harness::new();
     h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let outer = h.app.run("component.create", json!({"name":"Assembly"})).unwrap()["occurrence"].as_u64().unwrap();
     let inner = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
@@ -1618,7 +1618,7 @@ fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
 fn left_from_a_body_stops_on_its_folder_and_closes_it() {
     let mut h = Harness::new();
     h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,0,0]})).unwrap();
@@ -1648,7 +1648,7 @@ fn left_from_a_body_stops_on_its_folder_and_closes_it() {
 fn ctrl_with_an_arrow_key_never_unpicks_the_row_it_lands_on() {
     let mut h = Harness::new();
     h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
     h.app.run("component.activate", json!({"component":0})).unwrap();

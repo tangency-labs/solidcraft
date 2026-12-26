@@ -134,7 +134,7 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
 #[test]
 fn freecad_gesture_dragging_a_free_part_moves_it_without_orbiting() {
     let (mut h, _, free) = two_parts();
-    h.app.preferences.nav = crate::prefs::FREECAD_GESTURE_NAV.to_owned();
+    h.app.preferences.navigation.nav = crate::prefs::FREECAD_GESTURE_NAV.to_owned();
     let cam = h.app.cam;
     let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
     press_and_move(&mut h, a, b, Default::default());

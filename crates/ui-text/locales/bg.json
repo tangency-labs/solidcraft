@@ -1,4 +1,10 @@
 {
+  "nav.free_orbit.snap_help": "Мишката и 3D мишката се въртят през двата полюса и запазват наклона. Задръжте Shift по време на плъзгане за орбита, за да прихванете посоката на изгледа и наклона.",
+  "nav.free_orbit_upright.help": "Страничното плъзгане на мишката завърта модела около вертикалната ос на света; плъзгането нагоре и надолу го накланя през върха без ограничение.",
+  "nav.free_orbit_upright.label": "Завъртане около вертикалната ос",
+  "nav.touchpad.help": "Задръжте Shift и движете показалеца, за да панорамирате; задръжте Alt/Option и го движете, за да орбитирате. Не е необходим бутон на мишката. Вертикалното превъртане мащабира.",
+  "nav.touchpad.label": "Тъчпад",
+  "nav.touchpad.scroll": "Тъчпадът използва вертикално превъртане за мащабиране. Вашата настройка за панорамиране с два пръста се запазва за други предварителни настройки.",
   "prefs.anti_aliasing_amd_dx12": "Anti-aliasing uses 1× because the startup check drew nothing with multisampling and passed at 1×. You can choose another setting above; restart to apply it if the check passes.",
   "prefs.appearance.colour": "Цвят",
   "prefs.bodies_folders": "Bodies folders",
@@ -41,6 +47,7 @@
   "prefs.layout": "Layout",
   "prefs.left_click": "Left click",
   "prefs.live_preview": "Визуализация в реално време",
+  "prefs.middle_double_click": "Двукратно кликване с среден бутон",
   "prefs.mouse_heading": "Mouse",
   "prefs.mouse_mapping": "Mouse mapping",
   "prefs.navigation": "Navigation",

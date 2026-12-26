@@ -1508,7 +1508,7 @@ fn offset_accepts_circles_and_slot_caps_before_and_after_opening() {
         for preselect in [false, true] {
             let mut h = Harness::new();
             h.app.home.open = false;
-            h.app.preferences.look_at_anim = false;
+            h.app.preferences.navigation.look_at_anim = false;
             h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
             let (command, params, at, count) = if slot {
                 ("sketch.slot.center_to_center", json!({"p0": [-40, 0], "p1": [-20, 0], "width": 10}), [-45, 0], 4)

@@ -7664,6 +7664,7 @@ dependencies = [
  "solidcraft-ui-kit-macros",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
+ "solidcraft-viewport",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "solidcraft-window-gpu",

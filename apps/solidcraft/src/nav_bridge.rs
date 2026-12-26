@@ -1423,7 +1423,7 @@ mod tests {
     fn a_view_message_shows_the_standard_view() {
         let mut bridge = NavBridge::inactive();
         let (mut app, ctx) = connected_app(&bridge);
-        app.preferences.look_at_anim = false;
+        app.preferences.navigation.look_at_anim = false;
         feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), "{\"t\":\"view\",\"name\":\"top\"}\n");
         bridge.tick_at(&mut app, &ctx, Instant::now());
         let mut top = solidcraft_viewport::Camera::default();

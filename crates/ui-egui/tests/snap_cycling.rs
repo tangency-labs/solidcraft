@@ -16,7 +16,7 @@ fn step(h: &mut Harness, value: Value) {
 /// round (9, 8) with radius 5, whose lowest point is (9, 3).
 fn fixture(tool: &'static str) -> Harness {
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     for (command, params) in [
         ("sketch.create", json!({"plane":"XY"})),
         ("sketch.line", json!({"points":[[-30,0],[40,0]], "infer": false})),
@@ -208,7 +208,7 @@ fn press_quietly(h: &mut Harness) {
 #[test]
 fn on_a_tilted_plane_the_nearest_on_screen_comes_first() {
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     // From (20, 20): 2 mm up the view, which sees the plane at 30° and so halves it, and 1.3 mm across.
     let up = h.app.run("sketch.point", json!({"point":[20,22]})).unwrap();

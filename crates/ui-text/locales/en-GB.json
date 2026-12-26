@@ -1,4 +1,7 @@
 {
+  "nav.catia.help": "Middle drag pans; hold middle and hold left or right to orbit; press and release that side button with middle still held to zoom; Shift+middle orbits and Ctrl+middle zooms; middle double-click fits, a middle click centres the view",
+  "nav.catia_edge_roll.help": "Start a two-button turn near the edge to roll. Move into the centre circle to orbit for the rest of the turn.",
+  "nav.freecad-gesture.help": "Left drag orbits, right drag pans, and both buttons tilt. The wheel or two-finger scroll zooms. In a sketch, hold Alt while left dragging to orbit. Middle click sets the rotation centre.",
   "policy.set_by_organization": "Set by your organisation",
   "prefs.appearance.colour": "Colour",
   "prefs.appearance.colour_vision_help": "Changes the colours that carry a meaning: sketch states, axes, bends, analyses and icons.",
@@ -12,5 +15,6 @@
   "prefs.trackpad_zoom_modifier.help": "Hold only this key to zoom at the pointer with vertical scroll. Off keeps the existing scroll behaviour.",
   "prefs.viewport_background_colour": "Colour",
   "prefs.viewport_material_finish_help": "Bodies are lit by a soft studio: metal and glossy appearances reflect it, other bodies get a satin sheen. Off: flat shading in their colour, as before",
+  "radial.customize": "Customise…",
   "ui.colour_vision": "Colour vision"
 }
