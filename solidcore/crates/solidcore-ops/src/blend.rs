@@ -142,6 +142,7 @@ mod rim_cone;
 mod rim_round;
 mod room;
 mod round_into_wall;
+mod strip_under_round;
 mod taken_whole;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
@@ -4253,6 +4254,13 @@ fn blend_impl_tried(
             || round_the_rim(body, order, sizes),
         ),
     });
+    // (not upstream, #40562) rounds refused where one rolls right across a flat strip whose own
+    // short edge is rounded too: built with the strip taken out first ([`strip_under_round`])
+    let made = strip_under_round::or_without_strips(
+        made,
+        one_radius(kind, sizes) && corners == Corners::Filled && setbacks.is_empty(),
+        || strip_under_round::rounds_without_strips(body, order, edges, sizes, edge_turns, options),
+    );
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
         Err(refused)

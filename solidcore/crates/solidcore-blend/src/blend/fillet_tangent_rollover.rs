@@ -372,7 +372,7 @@ pub(crate) fn contact_beside_rolled_rail(
 /// is the same in every such section, so a round between two of them has the same section at
 /// every point of its edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Profile {
+pub(crate) enum Profile {
     /// A plane: the points `q` with `n . q = h`.
     Line {
         /// The surface's unit normal.
@@ -608,7 +608,7 @@ pub(crate) fn prismatic_support_contains_point(
 ///
 /// Those of the evaluations, the drop and the planarity test; [`SolidError::Unported`] and a
 /// cancellation from reading the quadric.
-fn prismatic_profile(
+pub(crate) fn prismatic_profile(
     k: &Kernel,
     target: &Brep,
     face: FaceId,
