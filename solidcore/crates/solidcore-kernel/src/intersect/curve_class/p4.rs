@@ -89,7 +89,8 @@
 //!   two directions. Where the edges leave the vertex tangent to each other that turn is
 //!   nothing or everything by the last digits, and a curve arriving opposite the tip of a
 //!   crescent was read as inside its face. Such a sector is read from where its edges have
-//!   parted instead (`cusp_is_sliver`); where they do not say, upstream's reading stands.
+//!   parted instead (`cusp_is_sliver`); unless the face lies between them there, upstream's
+//!   reading stands.
 //! - **Recursion.** None.
 
 use super::p1::{missing_defect, EVAL_1ST};
@@ -638,33 +639,32 @@ fn vertexuse_compute_uv_sector<O: ClassObject, G: ClassGeometry<O>>(
 const CUSP_ANG_RAD: f64 = 1e-3;
 
 /// solidcore-native (#41230): whether the sector whose two edges leave the vertex along one
-/// direction is the sliver between them (`Some(true)`) or all the turn but that sliver
-/// (`Some(false)`). The bounding directions agree there to rounding, so the turn from the first
-/// to the second is nothing or everything by their last digits. The edges are compared where
-/// they have parted instead, at equal distances from the vertex: the face lies between them
-/// when each edge is on the other's face side, and round the outside when neither is.
+/// direction is the sliver between them. The bounding directions agree there to rounding, so
+/// the turn from the first to the second is nothing or everything by their last digits. The
+/// edges are compared where they have parted instead, at equal distances from the vertex: the
+/// face lies between them when each edge is on the other's face side.
 ///
-/// `None` (the caller keeps the turn the directions give) for a sector that is no cusp, for
-/// one edge used both ways, and where the edges do not part, or the two sides disagree, within
-/// the part looked at.
+/// `false` (the caller keeps the turn the directions give) for a sector that is no cusp, for
+/// one edge used both ways, and where the edges do not part within the part looked at, or not
+/// with the face between them.
 fn cusp_is_sliver<O: ClassObject, G: ClassGeometry<O>>(
     k: &Kernel,
     geometry: &G,
     sector: &UvSectorIo<O>,
-) -> Result<Option<bool>> {
+) -> Result<bool> {
     let (Some(beg), Some(end)) = (sector.beg_edgeuse, sector.end_edgeuse) else {
-        return Ok(None);
+        return Ok(false);
     };
     let (beg_dir, end_dir) = (sector.beg_edge_uv_tan, sector.end_edge_uv_tan);
     let across = beg_dir.x * end_dir.y - beg_dir.y * end_dir.x;
     // written so that a direction that was never set (NaN) is no cusp
     let cusp = beg_dir.dot(end_dir) > 0.0 && across.abs() < CUSP_ANG_RAD;
     if sector.vertex_on_pole || !cusp {
-        return Ok(None);
+        return Ok(false);
     }
     let (beg_edge, end_edge) = (edgeuse_edge(geometry, beg)?, edgeuse_edge(geometry, end)?);
     if beg_edge == end_edge {
-        return Ok(None);
+        return Ok(false);
     }
 
     // an edge's speed at the vertex, with its sign away from the vertex, and its length by it
@@ -678,7 +678,7 @@ fn cusp_is_sliver<O: ClassObject, G: ClassGeometry<O>>(
     let (end_speed, end_len) = arm(end_edge, sector.end_edge_param)?;
     let reach = beg_len.min(end_len);
     if !(reach > 0.0 && reach.is_finite()) {
-        return Ok(None);
+        return Ok(false);
     }
 
     for fraction in [0.01, 0.02, 0.04, 0.08, 0.16] {
@@ -701,13 +701,9 @@ fn cusp_is_sliver<O: ClassObject, G: ClassGeometry<O>>(
         if is_degenerate_vec3(k, gap, None) || !parted(beg_side) || !parted(end_side) {
             continue;
         }
-        return Ok(match (beg_side > 0.0, end_side > 0.0) {
-            (true, true) => Some(true),
-            (false, false) => Some(false),
-            _ => None,
-        });
+        return Ok(beg_side > 0.0 && end_side > 0.0);
     }
-    Ok(None)
+    Ok(false)
 }
 
 // ---- seam sides (v1.0.1) -------------------------------------------------------------------
@@ -2187,10 +2183,7 @@ impl<O: ClassObject> CurveClassification<O> {
             // for every VertexSector - check arrival/departure SectorIvl-AngRad containment
             for ((sector, ivl_rad), sliver) in sectors.iter().zip(&sector_ivl_rad).zip(&slivers) {
                 // a direction the tangency test below does not catch is outside a sliver
-                let holds = |ang_rad: f64| match sliver {
-                    Some(sliver) => !sliver,
-                    None => ivl_rad.contains_value(ang_rad),
-                };
+                let holds = |ang_rad: f64| !sliver && ivl_rad.contains_value(ang_rad);
                 let vertex_uv = sector.beg_edge_uv_point;
                 let beg_pn = Self::directional_pn(k, c, vertex_uv, sector.beg_edge_uv_tan)?;
                 let end_pn = Self::directional_pn(k, c, vertex_uv, sector.end_edge_uv_tan)?;
