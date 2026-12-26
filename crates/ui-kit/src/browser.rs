@@ -310,6 +310,8 @@ pub struct RowOut {
     /// The eye's area, within the rows' clip (a host's own target for it).
     pub eye_rect: Option<Rect>,
     pub radio_at: Option<Pos2>,
+    pub grounding_clicked: bool,
+    pub grounding_at: Option<Pos2>,
     /// The row's widget response (tooltips, a host's own drags).
     pub response: Option<egui::Response>,
     /// The press under way began on the fold arrow, eye, radio or an action, not on the row.
@@ -954,7 +956,8 @@ impl Rows<'_> {
             self.rename(id, rename, name);
         }
         let editing = self.state.editor.as_ref().is_some_and(|e| e.id == id);
-        if self.claim(id, &out) {
+        let claimed = self.claim(id, &out);
+        if claimed {
             if out.fold {
                 self.done.events.push(Event::Fold { id, open: !open.unwrap_or(false) });
             }
@@ -982,6 +985,7 @@ impl Rows<'_> {
             }
         }
         if let (NodeMenu::Items(items), Some(response)) = (menu, out.resp.as_ref())
+            && !out.grounding_clicked
             && Menu::context_active(response)
         {
             let entries = items()
@@ -1043,6 +1047,8 @@ impl Rows<'_> {
             eye_at: out.eye_at,
             eye_rect: out.eye_rect,
             radio_at: out.radio_at,
+            grounding_clicked: claimed && out.grounding_clicked,
+            grounding_at: out.grounding_at,
             response: out.resp.clone(),
             on_control: out.on_control,
             events,
@@ -1067,6 +1073,7 @@ impl Rows<'_> {
             || out.fold
             || out.eye
             || out.radio
+            || out.grounding_clicked
             || out.action
             || out.actions.iter().any(egui::Response::clicked);
         if !acts {
