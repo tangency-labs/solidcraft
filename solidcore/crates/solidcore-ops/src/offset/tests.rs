@@ -60,6 +60,7 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
 /// block has the volume `V + S d + pi / 4 L d^2 + 4 / 3 pi d^3`: `V` = 18 000, the area `S` =
 /// 4 500, and `L` = 340, the length of its twelve square edges.
 #[test]
+#[allow(clippy::disallowed_methods)] // the block's turns, not ops geometry
 fn a_turned_block_grown_with_round_edges_writes_its_record() {
     all_fixes();
     let (s, c) = (0.5, 0.75_f64.sqrt());
