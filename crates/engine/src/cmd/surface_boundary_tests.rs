@@ -692,6 +692,102 @@ fn g2_between_cut_edges_that_cross_knot_lines_builds() {
     assert!(face > 0.0 && total > face, "the surface can be measured: {face} of {total}");
 }
 
+/// Two flat spline sheets, `Left` at z = 0 and `Right` at z = 300, lofted between fit point
+/// splines and cut along one bent curve: the cubic with control points (0, -80), (80, -1), (80, 1),
+/// (0, 80), `Left` kept on the side of smaller x and `Right` on the other. With `t` from the
+/// curve's middle, `x = 240 (1/4 - t²)` and `y = 154 t³ + 121.5 t`: it passes (60, 0) with
+/// `y' = 121.5` and `x'' = -480`, so with radius `121.5² / 480 = 30.8`, bent towards -x.
+fn sheets_cut_along_a_bend(s: &mut Session) {
+    for (side, z) in [("Left", 0.0), ("Right", 300.0)] {
+        let mut drawn = Vec::new();
+        for (k, offset) in [-60.0, 60.0].into_iter().enumerate() {
+            let name = format!("{side} {k}");
+            run(s, "sketch.create", json!({"plane": "XZ", "offset": offset, "name": name}));
+            // a sketch point (u, v) of an XZ sketch is the model's (u, offset, -v)
+            let points = [[-200.0, -z], [-50.0, -z], [80.0, -z], [200.0, -z]];
+            let curve = first(&run(s, "sketch.spline.fit_point", json!({"points": points}))["curves"]);
+            run(s, "sketch.finish", json!({}));
+            drawn.push(json!({"sketch": name, "curves": [curve]}));
+        }
+        run(s, "surface.loft", json!({"sections": drawn, "body_name": side}));
+    }
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    let cut = first(&run(s, "sketch.spline.control_point", json!({"points": [[0, -80], [80, -1], [80, 1], [0, 80]]}))["curves"]);
+    run(s, "sketch.finish", json!({}));
+    for (side, keep) in [("Left", [-100, 0, 0]), ("Right", [150, 0, 300])] {
+        run(s, "surface.trim", json!({"body": side, "curves": {"sketch": "Cut", "curves": [cut]}, "keep": keep}));
+    }
+}
+
+/// #37172: Boundary Surface between the two sheets of [`sheets_cut_along_a_bend`]. The step from
+/// one edge to the other is 300 mm, square to both sheets, so the tangent across each edge was
+/// 300 mm long. With G1 the surface is one cubic across, and the row of its net beside `Right` was
+/// the edge moved by 300 / 3 = 100 mm towards the centre of its bend, 30.8 mm away: there it ran
+/// backwards, at 1 - 100 / 30.8 = -2.3 of the edge's speed, and forwards again at the ends. With
+/// G2 (three spans) the second row was moved by 300 (1/3 + 2/3) / 3 = 100 mm too. Stitch refused
+/// both ("Control Net doubles back on itself"). The tangent there is shorter now, the result says
+/// so, and the three sheets stitch into one. `Left`'s rows move away from the centre: its
+/// tangent stays.
+///
+/// A strength the user gave is kept, however near 1: that surface still turns back, the result
+/// says so, and Stitch refuses it.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_boundary_surface_beside_a_tight_bend_stitches_to_both_sheets() {
+    for continuity in ["g1", "g2"] {
+        let boundary = |strength: Value| {
+            json!({"u": [
+                {"body": "Left", "edges": [[60, 0, 0]], "continuity": continuity},
+                {"body": "Right", "edges": [[60, 0, 300]], "continuity": continuity, "strength": strength},
+            ], "body_name": "Mid"})
+        };
+        let mut s = Session::default();
+        sheets_cut_along_a_bend(&mut s);
+        let made = run(&mut s, "surface.boundary", boundary(Value::Null));
+        let warning = made["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("the tangent across U2 is shortened to strength 0."), "{continuity}: {made}");
+        assert!(!warning.contains("U1"), "{continuity}: {made}");
+        let mid = first(&made["created_bodies"]);
+        let stitched = run(&mut s, "surface.stitch", json!({"bodies": ["Left", "Right", mid]}));
+        let bodies: Vec<&Value> = ["created_bodies", "changed_bodies"].iter().filter_map(|k| stitched[*k].as_array()).flatten().collect();
+        assert_eq!(bodies.len(), 1, "{continuity}: one sheet: {stitched}");
+        let faces = run(&mut s, "model.faces", json!({"body": bodies[0]}));
+        assert_eq!(faces["faces"].as_array().map(Vec::len), Some(3), "{continuity}: {faces}");
+
+        let mut s = Session::default();
+        sheets_cut_along_a_bend(&mut s);
+        let made = run(&mut s, "surface.boundary", boundary(json!(0.999999)));
+        let warning = made["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("turns back over itself near U2"), "{continuity}: {made}");
+        let mid = first(&made["created_bodies"]);
+        let refused = s.execute("surface.stitch", &json!({"bodies": ["Left", "Right", mid]}));
+        assert!(refused.is_err(), "{continuity}: {refused:?}");
+    }
+}
+
+/// `boundary-beside-a-bend-0.71.0.sc`: the two sheets of [`sheets_cut_along_a_bend`] and the G1
+/// surface `Mid` between them, saved by SolidCraft 0.71.0, whose surface turns back over itself
+/// beside `Right`. The design opens as saved, the note says Mid came out differently, and Undo
+/// shows the new surface, which Stitch takes.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_folded_boundary_surface_saved_by_0_71_0_opens_as_saved_and_rebuilds_without_the_fold() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-beside-a-bend-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let area = |s: &mut Session| run(s, "model.faces", json!({"body": "Mid"}))["faces"][0]["area"].as_f64().unwrap_or(f64::NAN);
+    let saved = 50_408.133_949_979_21;
+    let shown = area(&mut s);
+    assert!((shown - saved).abs() < 1e-6 * saved, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Mid came out differently"), "{said}");
+    let kept = area(&mut s);
+    assert!((kept - saved).abs() < 1e-6 * saved, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    run(&mut s, "surface.stitch", json!({"bodies": ["Left", "Right", "Mid"]}));
+}
+
 /// #37172: two lofted sheets through the same splines, each cut by its own slanted plane, joined
 /// with G1 on both cut edges. A surface here either measures, or is refused because an edge
 /// would need a tolerance past the kernel's limit; it is never made and then unusable.
