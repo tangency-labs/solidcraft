@@ -909,8 +909,8 @@ fn inch_extrude_secondary_lengths_and_unchanged_edit_keep_their_physical_sizes()
 }
 
 /// The Cone dialog (#5641) shows its three sizes in the design's units with a full cone by
-/// default, makes what the bare numbers make, and its Edit shows the kept radii; a top radius
-/// typed there makes a frustum, and the operation is sent as chosen.
+/// default, makes what the bare numbers make, and its Edit shows the typed diameters (#37527); a top
+/// diameter typed there makes a frustum, and the operation is sent as chosen.
 #[test]
 fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     let sizes: &[(&str, &str)] = &[("diameter", "20"), ("top_diameter", "0"), ("height", "20")];
@@ -930,14 +930,14 @@ fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     // (The round base is measured on its facets: within a micrometre or so of 20 mm across.)
     let got = size(&mut h.app.session);
     assert!(got.iter().all(|g| (g - 20.0).abs() < 1e-3), "{got:?}");
-    // Edit shows the radii it keeps; a top radius makes a frustum.
+    // Edit shows the diameters that were typed; a top diameter makes a frustum.
     let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
     h.app.edit_feature(id);
     h.frames(3);
     let shown = fields(&h);
-    assert_eq!(shown, vec![("radius", "(20 mm) / 2".to_string()), ("top_radius", "(0 mm) / 2".to_string()), ("height", "20 mm".to_string())]);
+    assert_eq!(shown, want);
     assert_shown(&h, &shown);
-    type_into(&mut h, "top_radius", "4");
+    type_into(&mut h, "top_diameter", "8");
     h.frames(2);
     ok(&mut h);
     let frustum = std::f64::consts::PI * 20.0 * (100.0 + 40.0 + 16.0) / 3.0;
@@ -952,6 +952,31 @@ fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     }
     let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     assert_eq!(params["operation"], json!("cut"));
+}
+
+/// A cone's two sizes are both diameters or both radii (#37527). One made with a radius and a top
+/// diameter opens on Radius with plain numbers; the Size row switches both and the cone stays as it is.
+#[test]
+fn a_cones_size_row_switches_both_of_its_sizes() {
+    let mut h = design("mm");
+    h.app.run("solid.cone", json!({"radius": 75, "top_diameter": 50, "height": 350})).unwrap();
+    let before = volume(&mut h.app.session);
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let sizes = |h: &Harness| fields(h).into_iter().take(2).collect::<Vec<_>>();
+    assert_eq!(sizes(&h), [("radius", "75".to_string()), ("top_radius", "25 mm".to_string())]);
+    size_choice(&mut h, "Diameter");
+    assert_eq!(sizes(&h), [("diameter", "150".to_string()), ("top_diameter", "50 mm".to_string())]);
+    size_choice(&mut h, "Radius");
+    assert_eq!(sizes(&h), [("radius", "75".to_string()), ("top_radius", "25 mm".to_string())]);
+    size_choice(&mut h, "Diameter");
+    ok(&mut h);
+    let after = volume(&mut h.app.session);
+    assert!((after - before).abs() <= 1e-9 * before, "the cone is unchanged: {after} mm³, was {before} mm³");
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert_eq!(sizes(&h), [("diameter", "150 mm".to_string()), ("top_diameter", "50 mm".to_string())]);
 }
 
 /// The Wedge dialog (#28992) shows its seven sizes in the design's units with a right-triangular
@@ -1459,6 +1484,43 @@ fn a_sketch_point_places_the_box_sphere_and_torus() {
 }
 
 #[test]
+fn a_click_along_a_sketch_line_places_the_box_sphere_torus_and_wedge() {
+    // #37017: the place on the line or arc that is clicked, and its middle when the click is near
+    // it (here 20 mm up, on an offset plane).
+    let mut h = design("mm");
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Path"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 10], [40, 10]]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [20, 20], "start": [35, 20], "end": [5, 20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(3);
+    let place = |h: &Harness, key: &str| {
+        let sent = sent(h)[key].as_array().unwrap_or_else(|| panic!("nothing placed")).clone();
+        [0, 1, 2].map(|i: usize| sent[i].as_str().unwrap().trim_end_matches(" mm").parse::<f64>().unwrap())
+    };
+    for (cmd, key) in [("solid.sphere", "center"), ("solid.torus", "center"), ("solid.box", "corner"), ("solid.wedge", "corner")] {
+        h.app.start(cmd);
+        h.frames(3);
+        h.step(&json!({"click": {"world": [9, 10, 20]}})).unwrap();
+        h.frames(2);
+        assert_within(place(&h, key), [9.0, 10.0, 20.0], 0.5);
+        assert!((place(&h, key)[1] - 10.0).abs() < 1e-6 && (place(&h, key)[2] - 20.0).abs() < 1e-6, "{cmd}: on the line");
+        // Clicked again elsewhere, it moves; near the middle it takes the middle.
+        h.step(&json!({"click": {"world": [20, 10, 20]}})).unwrap();
+        h.frames(2);
+        assert_within(place(&h, key), [20.0, 10.0, 20.0], 1e-6);
+        // Along the arc, on the arc and not on the chords it is drawn with.
+        let (x, y) = (20.0 + 15.0 * 0.6, 20.0 + 15.0 * 0.8);
+        h.step(&json!({"click": {"world": [x, y, 20]}})).unwrap();
+        h.frames(2);
+        let at = place(&h, key);
+        assert_within(at, [x, y, 20.0], 0.5);
+        assert!(((at[0] - 20.0).det_hypot(at[1] - 20.0) - 15.0).abs() < 1e-5, "{cmd}: on the arc, {at:?}");
+        h.app.dialog = None;
+        h.frames(1);
+    }
+}
+
+#[test]
 fn a_point_selected_in_the_open_sketch_still_places_the_sphere_when_the_sketch_ends() {
     // Starting the sphere finishes the sketch; the point picked in it is then the finished
     // sketch's, and still where the sphere goes.
@@ -1900,4 +1962,29 @@ fn a_coil_height_measure_switch_keeps_each_measures_own_height() {
     choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
     assert_eq!(height(&h), Some(json!("26 mm")), "and Overall's own again");
     assert_eq!(sent(&h)["height_measure"], "overall");
+}
+
+/// #38118: features saved by 0.70.0 with `1 100 mm` (100 mm) and the like open in their dialogs, and
+/// OK without a change keeps the text and the part, for a box, a hole and a Tab and Slot.
+#[test]
+fn ok_keeps_the_values_a_saved_design_has_with_a_thousands_separator() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/thousands-separator-0.70.0.sc");
+    let mut h = design("mm");
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    h.frames(3);
+    let before = volume(&mut h.app.session);
+    for (name, texts) in [("Block", &["1 100 mm"][..]), ("Hole", &["1 050 mm"]), ("Joints", &["1 020 mm", "1 007"])] {
+        let id = h.app.session.doc.features.iter().find(|f| f.name == name).unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(3);
+        assert!(h.app.dialog.is_some(), "{name} opens in its dialog");
+        ok(&mut h);
+        assert!(h.app.dialog.is_none(), "{name}: OK closes the dialog");
+        let kept = serde_json::to_string(&h.app.session.doc.feature(id).unwrap().kind).unwrap();
+        for text in texts {
+            assert!(kept.contains(text), "{name} keeps `{text}`: {kept}");
+        }
+        let after = volume(&mut h.app.session);
+        assert!((after - before).abs() <= 1e-9 * before, "{name}: {after} mm³, was {before} mm³");
+    }
 }

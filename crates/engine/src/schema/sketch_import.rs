@@ -107,7 +107,7 @@ pub struct InsertDrawingKeys {
     /// scale: they keep their shape and move and turn as one. The group's origin goes where `at`
     /// puts the file's origin (with `align` "center", the drawing's middle; with `size_from`
     /// "viewbox" as well, the sheet's middle) and its axis runs along `angle`, about as long as
-    /// the drawing is large. Text stays outside the group (groups of text are not supported yet).
+    /// the drawing is large. Text in the drawing joins the group too.
     /// The reply's `group` gives the group. Default: false.
     #[serde(default)]
     pub group: Option<bool>,

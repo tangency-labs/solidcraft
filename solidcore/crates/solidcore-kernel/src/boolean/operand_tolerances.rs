@@ -29,11 +29,15 @@ use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::p2::{cover_widest_tolerance, widest_tolerance};
+use crate::topology::brep::p2::{
+    cover_widest_tolerance, create_missing_uv_trim_curves, widest_tolerance,
+};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
-use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
+use crate::topology::brep::validation::{
+    check_brep, tolerance_too_wide, update_tolerances_after_boolean, CheckLevel,
+};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::{edge, vertex, Brep, EdgeId};
 
@@ -782,41 +786,63 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
     Ok(())
 }
 
-/// The widest face, edge or vertex tolerance the operands of a boolean bring to it, each within
-/// what its own body's tolerance allows ([`LARGE_SMALL_SIZE_RATIO`] times it).
+/// The coarser operand's tolerance in a boolean, for the check of the result's.
 ///
-/// The kernel's result has its first operand's tolerance, and keeps each entity's. An imported
-/// part read at 0.003 mm can have an edge 0.08 mm off its face, which its tolerance allows; cut
-/// from a box at the default 0.00002 mm, that edge is past what the box's tolerance allows, and
-/// the check refused a sound result (`SmBrep` tests #59 and #82). The part cut by the box, with
-/// the part's tolerance, was made (tangency-labs/solidcraft#32173).
+/// The kernel's result has its first operand's tolerance, and keeps each entity's or measures it
+/// again. An imported part read at 0.003 mm can have an edge 0.08 mm off its face, which its
+/// tolerance allows ([`LARGE_SMALL_SIZE_RATIO`] times it); cut from a box at the default
+/// 0.00002 mm, that edge is past what the box's tolerance allows, and the check refused a sound
+/// result (`SmBrep` tests #59 and #82), where the part cut by the box, with the part's tolerance,
+/// was made (tangency-labs/solidcraft#32173).
 #[derive(Debug, Clone, Copy)]
-pub struct CarriedTolerance(f64);
+pub struct CoarserTolerance(f64);
 
-impl CarriedTolerance {
-    /// What `operands` bring, as they go into the boolean.
-    ///
-    /// # Errors
-    /// Those of the entity walks.
-    pub fn of(operands: [&Brep; 2]) -> Result<Self> {
-        let mut most = 0.0_f64;
-        for b in operands {
-            let widest = widest_tolerance(b)?;
-            if widest < LARGE_SMALL_SIZE_RATIO * b.tolerance() {
-                most = most.max(widest);
-            }
-        }
-        Ok(Self(most))
+impl CoarserTolerance {
+    /// How far past what the coarser operand's tolerance allows an entity may have come, as a
+    /// share of it. An edge's trims, made in the boolean where the operand had none, raise its
+    /// tolerance by what their proved distance is above the edge's gap: about 1.5e-5 of it.
+    /// Without this a result was refused or made by whether the operand had been measured before,
+    /// which makes its trims (tangency-labs/solidcraft#38238).
+    const HAIR: f64 = 1e-3;
+
+    /// The most an edge's trims raise its tolerance by, once it covers the edge's gaps: to twice
+    /// the gap, and a hair. An imported part's bowed edges, 0.00415 mm off their faces, came out
+    /// of a boolean at that, and the check's trims made it 0.0083, past the result's limit; a part
+    /// measured before had them at 0.0083 already and was covered (tangency-labs/solidcraft#38238).
+    const TRIMS_RAISE: f64 = 2.0 * (1.0 + Self::HAIR);
+
+    /// That of `operands` as they go into the boolean, after [`matched_tolerances`].
+    #[must_use]
+    pub fn of(operands: [&Brep; 2]) -> Self {
+        let [a, b] = operands.map(Brep::tolerance);
+        Self(a.max(b))
     }
 
-    /// Raises the tolerance of the result `r` to cover its widest entity's
-    /// ([`cover_widest_tolerance`]) where an operand brought one that wide. A wider one the
-    /// boolean itself made is left for the check to refuse.
+    /// Raises the tolerance of the result `r` just enough to cover its widest entity's
+    /// ([`cover_widest_tolerance`]), where the coarser operand's allows that one, but for a hair
+    /// ([`Self::HAIR`]): the check then says the same whichever operand came first. A wider one is
+    /// left for it to refuse, and a result the check takes as it is ([`tolerance_too_wide`]) keeps
+    /// its tolerance.
+    ///
+    /// An edge without trims is judged with them: they are made here where the raise they bring
+    /// can matter, else the check makes them, after this.
     ///
     /// # Errors
-    /// Those of [`cover_widest_tolerance`].
+    /// Those of [`cover_widest_tolerance`] and [`tolerance_too_wide`]; a cancellation or an
+    /// unported step in making the trims. Trims that fail otherwise are left to the check.
     pub fn cover(self, k: &Kernel, r: &mut Brep) -> Result<()> {
-        if self.0 >= LARGE_SMALL_SIZE_RATIO * r.tolerance() && widest_tolerance(r)? <= self.0 {
+        let mut widest = widest_tolerance(r)?;
+        let limit = LARGE_SMALL_SIZE_RATIO * r.tolerance();
+        if self.0 > r.tolerance() && widest < limit && Self::TRIMS_RAISE * widest >= limit {
+            match create_missing_uv_trim_curves(k, r) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(()) | Err(_) => widest = widest_tolerance(r)?,
+            }
+        }
+        if widest >= LARGE_SMALL_SIZE_RATIO * r.tolerance()
+            && widest < LARGE_SMALL_SIZE_RATIO * self.0 * (1.0 + Self::HAIR)
+            && tolerance_too_wide(k, r)?
+        {
             cover_widest_tolerance(k, r)?;
         }
         Ok(())
@@ -827,31 +853,57 @@ impl CarriedTolerance {
 mod tests {
     use super::*;
 
-    /// A result keeps a tolerance wider than any an operand brought, for the check to refuse; one
-    /// an operand brought is covered, by a thousandth of it. An operand whose own tolerance does
-    /// not allow its widest entity brings only what it does allow of the other.
+    /// A result's widest tolerance is covered, by a thousandth of it, where the coarser operand's
+    /// tolerance allows it, whichever operand that is; between operands as fine as the result, or
+    /// past what the coarser allows, it stays for the check to refuse.
     #[test]
-    fn only_a_tolerance_an_operand_brought_is_covered() {
+    fn a_tolerance_the_coarser_operand_allows_is_covered() {
         use crate::primitive::api_primitives::create_box;
 
         let mut k = Kernel::default();
         let plain = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let mut coarse = brep_copy(&mut k, &plain).unwrap();
+        crate::topology::brep::p2::set_tolerance(&k, &mut coarse, 1e-3, true, true).unwrap();
         let mut wide = brep_copy(&mut k, &plain).unwrap();
         let e = wide.edges().ids().next().unwrap();
         edge::set_tolerance(&mut wide, e, 0.04, true, true).unwrap();
         let before = wide.tolerance();
-        let brought = CarriedTolerance::of([&wide, &plain]).unwrap();
-        assert_eq!(brought.0.to_bits(), plain.tolerance().to_bits());
-        CarriedTolerance(0.039).cover(&k, &mut wide).unwrap();
+        CoarserTolerance::of([&plain, &plain])
+            .cover(&k, &mut wide)
+            .unwrap();
+        CoarserTolerance(3.9e-5).cover(&k, &mut wide).unwrap();
         assert_eq!(wide.tolerance().to_bits(), before.to_bits());
-        CarriedTolerance(0.04).cover(&k, &mut wide).unwrap();
-        assert!(
-            wide.tolerance() > 4e-5 && wide.tolerance() < 5e-5,
-            "{}",
-            wide.tolerance()
-        );
-        let brought = CarriedTolerance::of([&plain, &wide]).unwrap();
-        assert_eq!(brought.0.to_bits(), 0.04_f64.to_bits());
+        // A vertex past the limit whose ball reaches nothing else is not refused: left as it is.
+        let mut excused = brep_copy(&mut k, &plain).unwrap();
+        let v = excused.vertices().ids().next().unwrap();
+        vertex::set_tolerance(&mut excused, v, 0.015, true, false).unwrap();
+        CoarserTolerance::of([&plain, &coarse])
+            .cover(&k, &mut excused)
+            .unwrap();
+        assert_eq!(excused.tolerance().to_bits(), before.to_bits());
+        for operands in [[&plain, &coarse], [&coarse, &plain]] {
+            let mut r = brep_copy(&mut k, &wide).unwrap();
+            CoarserTolerance::of(operands).cover(&k, &mut r).unwrap();
+            assert!(
+                r.tolerance() > 4e-5 && r.tolerance() < 5e-5,
+                "{}",
+                r.tolerance()
+            );
+        }
+        // An edge that came in just under its own body's limit, and is a hair past it once its
+        // trims are made: covered, though neither operand is coarser than the result.
+        let mut raised = brep_copy(&mut k, &wide).unwrap();
+        CoarserTolerance(4e-5 / (1.0 + 2e-5))
+            .cover(&k, &mut raised)
+            .unwrap();
+        assert!(raised.tolerance() > 4e-5, "{}", raised.tolerance());
+        let mut own = brep_copy(&mut k, &plain).unwrap();
+        let limit = LARGE_SMALL_SIZE_RATIO * own.tolerance();
+        edge::set_tolerance(&mut own, e, limit * (1.0 + 2e-5), true, true).unwrap();
+        CoarserTolerance::of([&plain, &plain])
+            .cover(&k, &mut own)
+            .unwrap();
+        assert!(own.tolerance() > before, "{}", own.tolerance());
     }
 
     /// Parallel supports inside the native coincidence reach must not shrink

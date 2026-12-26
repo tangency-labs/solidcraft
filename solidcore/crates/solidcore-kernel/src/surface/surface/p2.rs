@@ -1131,6 +1131,7 @@ impl Surface {
                 radius: s.radius,
                 inside_out: s.inside_out,
                 latitude_from_axis: s.latitude_from_axis,
+                poles_in: s.poles_in,
             })),
             SurfaceKind::Torus(s) => SurfaceKind::Torus(Box::new(Torus {
                 base: s.base().clone_for_evaluation(depth + 1)?,
@@ -1222,10 +1223,21 @@ impl Surface {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         self.check_evaluation_copy_depth(0)?;
+        Ok(self.snapshot_copy_checked())
+    }
+
+    /// [`Surface::snapshot_copy`] of a surface whose nesting the caller has checked
+    /// ([`Surface::check_evaluation_copy_depth`]).
+    pub(crate) fn snapshot_copy_checked(&self) -> Self {
         let mut copy = self.clone_exact_bounded();
-        copy.cache_slot = CacheSlot::default();
+        copy.start_cache_again();
         copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        copy
+    }
+
+    /// Gives this surface an empty cache slot, as a snapshot's surfaces have.
+    pub(crate) fn start_cache_again(&mut self) {
+        self.cache_slot = CacheSlot::default();
     }
 
     /// Exact recursive copy after the caller has validated the complete geometry graph.
@@ -3988,6 +4000,7 @@ impl Surface {
                     crate::surface::plane::p2::PlaneOwner::NoFace,
                     other_uv_domain,
                     approx_tol_3d,
+                    &mut Vec::new(),
                 )
                 .map(|x| {
                     (
@@ -4688,6 +4701,38 @@ impl Surface {
         }
     }
 
+    /// (not upstream, solidcraft#33860) `analytic`, a surface proved on this B-spline's own net,
+    /// in this one's place on its face: with this one's owner, that owner's tolerance and,
+    /// where it has one, its exact round's definition. `None` where this surface is no
+    /// B-spline or keeps a definition of another kind, which is read on the net.
+    pub fn in_its_place(&self, analytic: Self) -> Option<Self> {
+        if !matches!(self.kind(), SurfaceKind::BSpline(_))
+            || !matches!(
+                self.definition.as_deref(),
+                None | Some(KeptDefinition::Round(_))
+            )
+        {
+            return None;
+        }
+        let mut placed = self.carry_definition(analytic);
+        placed.set_owner(self.owner());
+        placed.set_owner_zone_tol_3d(self.owner_zone_tol_3d());
+        Some(placed)
+    }
+
+    /// (not upstream, solidcraft#33860) Marks a cone of no angle, as the recogniser reads a
+    /// cylinder's net, as the cylinder it is. Whether it was one not marked yet.
+    pub fn name_cylinder(&mut self) -> bool {
+        self.take_made_kind_for_edit();
+        match &mut self.kind {
+            SurfaceKind::Cone(c) if c.semi_angle_deg == 0.0 && !c.cylinder => {
+                c.cylinder = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// An exact round's definition carried onto `continuation`, this surface's own NURBS
     /// net continued Natural (`surface::extend`'s analytic kinds): the analytic class
     /// continued, still on S (#2487). A corner's face (#2488), whose net continued leaves its
@@ -4989,6 +5034,47 @@ impl Surface {
         context: Option<SurfaceIntersectContext<'_, O>>,
         out: &mut SurfaceIntersection,
     ) -> Result<()> {
+        use crate::surface::plane::spline_section::add_lost_crossings;
+        self.find_surface_intersection_into(
+            k,
+            uv_domain,
+            other,
+            other_uv_domain,
+            use_surface_edges,
+            approx_tol_3d,
+            ang_tol_rad,
+            context,
+            out,
+        )?;
+        // A spline wall that runs along a plane meets it in rulings. A crossing of the two that
+        // was lost beside a touch is added, and everything found stays as it is.
+        let added = match (self.kind(), other.kind()) {
+            (SurfaceKind::BSpline(s), SurfaceKind::Plane(p)) => {
+                add_lost_crossings(k, s, uv_domain, p, other_uv_domain, approx_tol_3d, out)
+            }
+            (SurfaceKind::Plane(p), SurfaceKind::BSpline(s)) => {
+                add_lost_crossings(k, s, other_uv_domain, p, uv_domain, approx_tol_3d, out)
+            }
+            _ => Ok(()),
+        };
+        native_failure(added)?;
+        Ok(())
+    }
+
+    /// [`Self::global_surface_intersect_into`] before the crossings it lost are added.
+    #[allow(clippy::too_many_arguments)]
+    fn find_surface_intersection_into<O: SolutionObject + Copy + PartialEq>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        other: &Self,
+        other_uv_domain: &Extent2d,
+        use_surface_edges: [bool; 2],
+        approx_tol_3d: Option<f64>,
+        ang_tol_rad: Option<f64>,
+        context: Option<SurfaceIntersectContext<'_, O>>,
+        out: &mut SurfaceIntersection,
+    ) -> Result<()> {
         // A two-row spline loft can have a plane section at a single parameter.
         // Test the control net in either order. If constructing the section fails,
         // the general intersector still needs to classify the surface pair.
@@ -5108,6 +5194,14 @@ impl Surface {
                 }
                 return Ok(());
             }
+        }
+        // (not upstream, #36877) two walls read back from records, tangent
+        // along one ruling
+        if let Some(r) =
+            crate::surface::surf_of_extrusion::p2::tangent_ruling(k, self, other, approx_tol_3d)?
+        {
+            *out = SurfaceIntersection::from(r);
+            return Ok(());
         }
         match self.kind_with_nurb(k)? {
             SurfaceKind::Plane(p) => crate::surface::plane::p2::global_surface_intersect_into(
@@ -5974,6 +6068,14 @@ pub trait SurfaceEvaluate {
         guess_uv: Point2,
         guess_t: f64,
     ) -> Result<Option<(f64, Point2)>>;
+
+    /// `GetSingularities()`: the `SS_*` sides of the natural domain that are poles, singular
+    /// or approximately singular ([`Surface::get_singularities`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::get_singularities`].
+    fn pole_sides(&self, k: &Kernel) -> Result<u32>;
 }
 
 impl SurfaceEvaluate for Surface {
@@ -6133,6 +6235,11 @@ impl SurfaceEvaluate for Surface {
             )?
             .map(|s| (s.t, s.uv)))
     }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        let found = self.get_singularities(k, false, false)?;
+        Ok(found.singular | found.approx_singular)
+    }
 }
 
 impl SurfaceEvaluate for BSplineSurface {
@@ -6259,6 +6366,11 @@ impl SurfaceEvaluate for BSplineSurface {
 
     fn is_kind_of(&self, t: i64) -> Result<bool> {
         Self::is_kind_of(self, t)
+    }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        // the SmSurface body, on a Surface holding a copy
+        Surface::from(self.clone_exact()).pole_sides(k)
     }
 }
 
@@ -6887,6 +6999,18 @@ impl<'s> SurfaceEval<'s> {
         let surface = self
             .surface
             .ok_or_else(|| SolidError::surface(OP_EVAL, SurfaceFailure::NoSurfaceGiven))?;
+        // A plane is affine. Use the same clamped position and tangents as
+        // Plane::evaluate without allocating its rows at each solver step.
+        // Leave the unused triangle intact. Preparation failures take the
+        // ordinary path below, including its partial-output error handling.
+        if let Ok(Some([point, du, dv])) = surface.plane_first_partials(k, self.uv) {
+            self.pvv[0] = [point, dv, Vec3::ZERO];
+            self.pvv[1][0] = du;
+            self.pvv[1][1] = Vec3::ZERO;
+            self.pvv[2][0] = Vec3::ZERO;
+            self.uv_set = true;
+            return Ok(());
+        }
         let flags = EvaluateFlags {
             u_side: if self.u_from_left {
                 Side::Left
@@ -10477,6 +10601,50 @@ mod tests {
             e.surface_failure(),
             Some(&SurfaceFailure::UnknownSurfaceType { code: 12345 })
         );
+    }
+
+    #[test]
+    fn plane_stepper_matches_derivative_rows_bit_for_bit() {
+        let k = Kernel::default();
+        let plane = Plane::new(
+            Point3::new(-15.0, 4.2, 100.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            crate::math::Vec2::new(3.5, 7.2),
+            &Extent2d::from_bounds(-2.0, -1.0, 4.0, 5.0),
+        );
+        let surface = Surface::from(plane);
+        let mut ev = SurfaceEval::new(&k, Some(&surface));
+        let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        for (u, v) in [
+            (-2.0, -1.0),
+            (0.25, 3.125),
+            (4.0, 5.0),
+            (9.0, -8.0),
+            (-0.0, 0.0),
+        ] {
+            let uv = Point2::new(u, v);
+            let flags = EvaluateFlags {
+                u_side: Side::Left,
+                v_side: Side::Left,
+                only_upper_half: true,
+                non_zero_tangents: true,
+            };
+            let (status, rows) = eval_second_derivatives_with_output(&k, &surface, uv, flags);
+            status.unwrap();
+            ev.set_uv(uv);
+            ev.eval().unwrap();
+            ev.eval().unwrap();
+            for (i, row) in ev.values().iter().enumerate() {
+                for (j, &value) in row.iter().enumerate() {
+                    if i + j <= 2 {
+                        assert_eq!(bits(value), bits(rows[i][j]));
+                    } else {
+                        assert!(!value.is_initialized());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

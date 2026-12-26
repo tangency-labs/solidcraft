@@ -114,6 +114,22 @@ fn a_solid_test_of_an_operand_moves_no_random_draw() {
     assert!(unmoved.unwrap());
 }
 
+/// A boolean that fails part way leaves its kernel's context saying that one is under way. The
+/// next call on that kernel starts without it: with it left on, a slide's union came out with
+/// another trim point in some runs, by which kernel it was handed.
+#[test]
+fn a_boolean_that_failed_is_not_under_way_in_the_next_call() {
+    all_fixes();
+    for _ in 0..20 {
+        let failed: Result<()> = run("fails", |k| {
+            k.context.set_doing_boolean(true);
+            Err(SolidError::invalid_input("test", "failed part way"))
+        });
+        assert!(failed.is_err());
+        assert!(run("next", |k| Ok(!k.context.doing_boolean())).unwrap());
+    }
+}
+
 /// A call that fails with a kernel error leaves the kernel's own words for the thread to
 /// take, once: the typed error keeps only the kernel's kind. A call that ends well leaves none.
 #[test]
@@ -1197,4 +1213,327 @@ fn a_call_not_kept_takes_back_the_rings_it_counted() {
     });
     assert_eq!(r, Ok(()));
     assert_eq!(rings, 1, "the kept call's ring");
+}
+
+/// #36862: an operation refused after a crossing was added is done once more with none added, and
+/// its answer then is the answer, a refusal too. A result, a refusal without such a crossing
+/// and stopped work are final.
+#[test]
+fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
+    let runs = |crossing: bool, answers: [Result<u8>; 2]| {
+        let mut answers = answers.into_iter();
+        let mut ran = 0;
+        let answer = settling_crossings(|| {
+            ran += 1;
+            if crossing && ran == 1 {
+                CONTACTS.with(|c| c.borrow().crossings().note());
+            }
+            answers.next().unwrap()
+        });
+        (answer, ran)
+    };
+    let refused = || Err(Error::Empty);
+    assert!(matches!(runs(true, [refused(), Ok(2)]), (Ok(2), 2)));
+    assert!(matches!(
+        runs(true, [refused(), Err(Error::Argument)]),
+        (Err(Error::Argument), 2)
+    ));
+    assert!(matches!(
+        runs(true, [refused(), Err(Error::Cancelled)]),
+        (Err(Error::Cancelled), 2)
+    ));
+    assert!(matches!(runs(true, [Ok(1), Ok(2)]), (Ok(1), 1)));
+    assert!(matches!(
+        runs(true, [Err(Error::Cancelled), Ok(2)]),
+        (Err(Error::Cancelled), 1)
+    ));
+    assert!(matches!(
+        runs(false, [refused(), Ok(2)]),
+        (Err(Error::Empty), 1)
+    ));
+}
+
+/// #38047, review: with a crossing added to where a wall and a plane meet, the answer without it is
+/// taken where it is not wrong at a dip deeper than 30 tolerances, and else the one with it. Where
+/// both are wrong the refusal is as before, and where nothing tells whether an answer is wrong the
+/// one with it is taken.
+#[test]
+fn an_answer_without_a_walls_added_crossing_comes_first() {
+    use solidcore::kernel::Dip;
+    let note = |ran: u8, tolerances: f64| {
+        CONTACTS.with(|c| {
+            let c = c.borrow();
+            if ran == 1 {
+                c.crossings().note_wall();
+                c.crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances,
+                }]);
+            }
+        });
+    };
+    let run = |tolerances: f64, wrong: &[u8], refused: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                note(ran, tolerances);
+                ran
+            },
+            |r| !refused.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(5000.0, &[], &[]), 2);
+    assert_eq!(run(5000.0, &[2], &[]), 1);
+    assert_eq!(run(50.0, &[2], &[]), 1);
+    assert_eq!(run(20.0, &[2], &[]), 2);
+    assert_eq!(run(5000.0, &[], &[2]), 1);
+    assert_eq!(run(5000.0, &[], &[1]), 2);
+    assert_eq!(run(5000.0, &[1, 2], &[]), 102);
+    let mut ran = 0_u8;
+    let plain = settling_contacts(
+        || {
+            ran += 1;
+            note(ran, 5000.0);
+            ran
+        },
+        |_| true,
+    );
+    assert_eq!(plain, 1);
+}
+
+/// #36862: an answer that stands but is wrong at a dip beside an added crossing is made again
+/// without, and refused where that one is wrong at a dip far from thin. A dip within 100 tolerances
+/// is held against neither.
+#[test]
+fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
+    use solidcore::kernel::Dip;
+    let run = |tolerances: f64, wrong: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    if ran == 1 {
+                        c.crossings().note();
+                        c.crossings().note_dips(&[Dip {
+                            at: [0.0; 3],
+                            middle: [0.0; 3],
+                            tolerances,
+                        }]);
+                    }
+                });
+                ran
+            },
+            |_| true,
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(5000.0, &[]), 1);
+    assert_eq!(run(5000.0, &[1]), 2);
+    assert_eq!(run(5000.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1, 2]), 2);
+    assert_eq!(run(50.0, &[1, 2]), 1);
+    // a second try holds the answer without the crossing as strictly as the one with it
+    let own = set_thread_second_try(true);
+    assert_eq!(run(5000.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1]), 2);
+    assert_eq!(run(50.0, &[1, 2]), 1);
+    // and against the dips of a curve that no crossing was added to
+    let answer = settling_contacts_held(
+        || {
+            CONTACTS.with(|c| {
+                c.borrow().crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances: 500.0,
+                }]);
+            });
+            1_u8
+        },
+        |_| true,
+        |r, dips| (!dips.is_empty()).then_some(100 + r),
+    );
+    assert_eq!(answer, 101);
+    set_thread_second_try(own);
+}
+
+/// #35484: work tried again because the body check refused it does not settle for the answer
+/// without the added crossings, which nothing holds against the dips here: its refusal stands.
+#[test]
+fn a_second_try_does_not_leave_the_crossings_out() {
+    let mut ran = 0;
+    let mut attempt = || {
+        ran += 1;
+        if ran % 2 == 1 {
+            CONTACTS.with(|c| c.borrow().crossings().note());
+            return Err(Error::Empty);
+        }
+        Ok(ran)
+    };
+    assert!(matches!(
+        settling_contacts(&mut attempt, Result::is_ok),
+        Ok(2)
+    ));
+    assert!(matches!(settling_crossings(&mut attempt), Ok(4)));
+    let own = set_thread_second_try(true);
+    let contacts = settling_contacts(&mut attempt, Result::is_ok);
+    ran = 0;
+    let crossings = settling_crossings(|| -> Result<u8> {
+        ran += 1;
+        CONTACTS.with(|c| c.borrow().crossings().note());
+        Err(Error::Empty)
+    });
+    set_thread_second_try(own);
+    assert!(matches!(contacts, Err(Error::Empty)));
+    assert!(matches!(crossings, Err(Error::Empty)));
+    assert_eq!(ran, 1);
+}
+
+/// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
+/// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
+/// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut
+/// without the split. Held against the dip alone the operation is refused, and with the splits
+/// alone the wrong body is kept.
+///
+/// The cut is a real one, of a pocket whose wall stops 0.00002 short of a block's side; the crossing
+/// and its dip are noted by the test, the pocket having no curved side, and the full check tells
+/// the wrong body. The block has 4.5 · 6 · 2.8 = 75.6. The pocket is 3.375 - 0.45 = 2.925 long,
+/// (5.99998 + 5.999974) / 2 - 1.8 = 4.199977 wide on average and 2.8 - 1.12 = 1.68 deep:
+/// 20.638686978. That leaves 54.961313022.
+#[test]
+fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split() {
+    use crate::boolean::boolean;
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use crate::{BooleanOp, CheckLevel};
+    use solidcore::kernel::Dip;
+    all_fixes();
+    // a prism as the app makes it: a profile extruded from its foot, read back
+    let made = |profile: [[f64; 2]; 4], z: f64, top: f64| {
+        let p = profile.map(|[x, y]| [x, y, z]);
+        let lines: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let body = extrude(&lines, up, top - z, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    let valid = |cut: &Body| {
+        let (record, _) = cut.to_record().unwrap();
+        let read = Body::from_record(&record, true).unwrap().0;
+        read.check(CheckLevel::All).unwrap().is_valid()
+    };
+    // for each run, whether an edge is split only strictly within the tolerance
+    let runs = std::cell::RefCell::new(Vec::new());
+    let cut = || {
+        CONTACTS.with(|c| {
+            let c = c.borrow();
+            let mut runs = runs.borrow_mut();
+            runs.push(c.is_strict());
+            // (the second run is the one with crossings left out)
+            if runs.len() != 2 {
+                c.crossings().note();
+                c.crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances: 5000.0,
+                }]);
+            }
+        });
+        certifying(false, || {
+            let block = made([[0.0, 0.0], [4.5, 0.0], [4.5, 6.0], [0.0, 6.0]], 0.0, 2.8);
+            let wall = [[3.375, 5.999974], [0.45, 5.99998]];
+            let pocket = made([[0.45, 1.8], [3.375, 1.8], wall[0], wall[1]], 1.12, 2.8);
+            boolean(block, pocket, BooleanOp::Subtract)
+        })
+    };
+    let wrong = |r: &Result<Option<Body>>, dips: &[[f64; 3]]| {
+        let body = r.as_ref().ok()?.as_ref()?;
+        (!dips.is_empty() && !valid(body)).then_some(Err(Error::Empty))
+    };
+
+    let body = settling_splits_held(cut, Result::is_ok, |_| true, wrong)
+        .unwrap()
+        .unwrap();
+    assert_eq!(runs.take(), [false, false, true]);
+    assert!(valid(&body));
+    let got = body.volume(1e-8).unwrap();
+    assert!((got - 54.961_313_022).abs() < 1e-10, "{got}");
+
+    let held = settling_contacts_held(cut, Result::is_ok, wrong);
+    assert!(matches!(held, Err(Error::Empty)));
+    assert_eq!(runs.take(), [false, false]);
+
+    let split = settling_splits(cut, Result::is_ok, |_| true);
+    assert!(!valid(&split.unwrap().unwrap()));
+    assert_eq!(runs.take(), [false]);
+}
+
+/// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
+/// taken as on it there from the start, and is not first tried as off it again.
+#[test]
+fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
+    let tried = std::cell::RefCell::new(Vec::new());
+    let refused = settling_latitudes(
+        || {
+            settling_poles(
+                || {
+                    let poles = CONTACTS.with(|c| c.borrow().poles().reading());
+                    tried.borrow_mut().push((ball_reading(), poles));
+                    // (so that every reading runs)
+                    CONTACTS.with(|c| c.borrow().kept_short().note());
+                    false
+                },
+                |&built| built,
+            )
+        },
+        |&built| built,
+    );
+    assert!(!refused);
+    let later = BallReading::OTHERS.map(|b| (b, PoleReading::ByDerivatives));
+    let first = (BallReading::USUAL, PoleReading::ByDistance);
+    assert_eq!(tried.take(), [&[first], &later[..]].concat());
+    assert!(!TRYING_AGAIN.with(Cell::get));
+}
+
+/// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
+/// reach a pole only by a latitude with which some face was kept short of one: by the other it
+/// would do the same again. An answer that stands ends it, and one inside another tells it.
+#[test]
+fn balls_are_not_read_again_where_that_changes_nothing() {
+    let usual = BallReading::USUAL;
+    let [axis, poles, both] = BallReading::OTHERS;
+    // which latitudes keep a face short, and what runs then
+    for (short, stands_by, ran) in [
+        (vec![], None, vec![usual, axis]),
+        (vec![usual], None, vec![usual, axis, poles]),
+        (vec![axis], None, vec![usual, axis, both]),
+        (vec![usual, axis], None, vec![usual, axis, poles, both]),
+        (vec![usual, axis], Some(poles), vec![usual, axis, poles]),
+        (vec![usual], Some(usual), vec![usual]),
+    ] {
+        let runs = std::cell::RefCell::new(Vec::new());
+        let attempt = || {
+            let reading = ball_reading();
+            runs.borrow_mut().push(reading);
+            if short.contains(&reading) {
+                CONTACTS.with(|c| c.borrow().kept_short().note());
+            }
+            Some(reading) == stands_by
+        };
+        let own = KeptShort::default();
+        let readings = ContactReadings::default().with_kept_short(own.clone());
+        let stood = with_readings(readings, || settling_latitudes(attempt, |r| *r));
+        assert_eq!(runs.take(), ran, "{short:?}");
+        assert_eq!(stood, stands_by.is_some());
+        assert_eq!(own.any(), !short.is_empty());
+    }
 }
