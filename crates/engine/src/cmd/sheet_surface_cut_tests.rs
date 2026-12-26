@@ -3510,6 +3510,39 @@ fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
     }
 }
 
+/// Holes straight down through a bend that meet older cuts there (#41632). The first: the last of
+/// three holes runs from the bend onto the flat, where both edges of its rim show the one place at
+/// which its wall stops leaning. The second: a hole across the strip, 0.189 wide, between two
+/// slots, whose walls the slots part, so that no part's outline closes alone. The hole takes every
+/// fibre of the sheet (a line square to it through its thickness) that it meets. The volumes are
+/// what is left of those fibres, integrated over the bend and the flats apart from the kernel.
+#[test]
+fn a_hole_through_a_bend_that_meets_older_cuts_there_is_cut() {
+    let hole = |x: f64, y: f64, r: f64| ("solid.cylinder", json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": "Z", "operation": "cut"}));
+    let slot = |x: f64, length: f64, width: f64| {
+        ("solid.box", json!({"corner": [x, -5, -10], "length": length, "width": width, "height": 16, "operation": "cut"}))
+    };
+    let holes = [hole(253.947, 3.11, 4.102), hole(239.558, 8.302, 5.91), hole(245.548, 8.95, 3.988)];
+    let slots = [slot(6.173, 3.661, 18.0), slot(16.971, 5.088, 18.0), slot(8.53, 8.252, 17.5), hole(15.861, 2.393, 2.059)];
+    for (size, (t, k, radius), cuts, want) in
+        [([400.0, 240.0], (1.0, 0.44, 10.0), &holes[..], 105_410.991), ([100.0, 60.0], (2.0, 0.33, 3.0), &slots[..], 16_587.250)]
+    {
+        let mut s = session();
+        rule(&mut s, "Q", t, k, radius, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": size}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[size[0] / 2.0, 0, t]], "height": 30}));
+        for (command, params) in cuts {
+            run(&mut s, command, params.clone());
+        }
+        // The outlines' curves in the bend are fitted through points, not held exactly.
+        assert!((exact_volume(&s) - want).abs() < 0.05, "{} vs {want}", exact_volume(&s));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    }
+}
+
 /// #38758: two holes inside a bend of radius 10, whose outlines are right but which lost the whole
 /// bend as they were cut from the flat, in 0.70.0 too. Refused, or cut right, at 8319.935 mm³
 /// (integrated apart from the kernel). `sheet-cut-loses-a-bend-0.70.0.sc` is that part saved by the

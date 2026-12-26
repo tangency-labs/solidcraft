@@ -58,7 +58,9 @@ use crate::sheet::FlatWork;
 use crate::sheet_surface::{Piece, holds_clear};
 use crate::sheet_surface_convert::{COUNTERSINK_IN_BEND, reaches_bend};
 use crate::sheet_surface_fold::face_to_face;
-use crate::sheet_surface_shadow::{Carrier, Fibers, Folded, Slab, around, components, reached, same_surface, shadow, walls as made, within};
+use crate::sheet_surface_shadow::{
+    Carrier, Fibers, Folded, OPEN_OUTLINE, Slab, around, components, reached, same_surface, shadow, walls as made, within,
+};
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -2736,7 +2738,22 @@ fn onto_panels(
             Some(fold) => face_to_face(&sk.sheet, fold, &dev, &pieces, t, &mut FlatWork::new()).map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
-        for group in components(&qb, walls).map_err(|e| e.to_string())?.into_iter().filter(|_| flat.is_none()) {
+        let mut groups = if flat.is_none() { components(&qb, walls).map_err(|e| e.to_string())? } else { Vec::new() }.into_iter();
+        // The groups whose outline stays open read alone, and why. Two older cuts with a strip
+        // between them narrower than this cut part its walls: one group crosses the strip, from the
+        // one older cut to the other, and only with the rest does its outline close along their
+        // edges (#41632). So they are read again as one, once, after the others.
+        let mut open: Vec<(Vec<usize>, String)> = Vec::new();
+        let mut together = false;
+        loop {
+            let group = match groups.next() {
+                Some(group) => group,
+                None if !together && open.len() > 1 => {
+                    together = true;
+                    open.iter().flat_map(|(group, _)| group.iter().copied()).collect()
+                }
+                None => break,
+            };
             let reach = reached(&qb, &folded, &group, sag).map_err(|e| e.to_string())?;
             let piece = |k: &usize| pieces.get(*k).map(|p| p.0);
             let mut panels = reach.iter().map(|k| match piece(k) {
@@ -2810,7 +2827,14 @@ fn onto_panels(
                     continue;
                 }
             }
-            let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
+            let through = match shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag) {
+                Err(why) if !together && why.ends_with(OPEN_OUTLINE) => {
+                    open.push((group, why));
+                    continue;
+                }
+                Err(why) => return Err(open.into_iter().next().map_or(why, |(_, alone)| alone)),
+                Ok(through) => through,
+            };
             // A wall that lands on a panel's face merges with it, so the shadow includes that
             // panel even though the panel is still there (#34075). The bend the shadow squared
             // through is not a panel face, and stays.
@@ -2825,6 +2849,9 @@ fn onto_panels(
             crossing.extend(group.iter().copied());
             taken.claimed.extend(group);
             taken.shadowed = true;
+        }
+        if !together && let Some((_, why)) = open.into_iter().next() {
+            return Err(why);
         }
         drop(folded);
         taken.stretches = stretches(sk, &dev, fold.as_ref(), &pieces, &across, t);
