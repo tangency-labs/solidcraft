@@ -143,27 +143,50 @@ impl<'de> Deserialize<'de> for FilletTrimParam {
     }
 }
 
+/// Which surface a two-sided Surface Chamfer's first distance is along, as the handler spells it
+/// (any case).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ChamferReferenceParam {
+    Upward,
+    First,
+    Second,
+}
+
+impl<'de> Deserialize<'de> for ChamferReferenceParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)?.as_str().map(str::to_ascii_lowercase).as_deref() {
+            Some("upward") => Ok(ChamferReferenceParam::Upward),
+            Some("first") => Ok(ChamferReferenceParam::First),
+            Some("second") => Ok(ChamferReferenceParam::Second),
+            _ => Err(D::Error::custom(whole("`reference` must be upward, first or second"))),
+        }
+    }
+}
+
 /// Bevel the seam between two surface bodies, or between a surface body and a face of a solid
 /// body (`surface.chamfer`, #769): each is cut where the other meets it, keeping the side its
 /// point is on; the kept pieces are sewn into `a`'s body (`b`'s is then gone, with `trim` both)
 /// and the seam is bevelled `distance` back along each surface, or `distance` along the
 /// reference surface and `distance2` along the other, or `distance` along the reference surface
-/// at `angle` to it. The reference surface is not `a` by default: it is whichever of the two
+/// at `angle` to it. `reference` names the reference surface: `a` (first) or `b` (second), at
+/// every seam. It is not `a` by default (upward): it is whichever of the two
 /// faces has its normal, at the middle of the seam on the sewn body, pointing most upward (along
 /// the design's +Z when the chamfer is made: a part tilted afterwards keeps it as it is, and so
 /// does an edit that leaves both surfaces picked where they were);
-/// `flip` takes the one pointing most downward (-Z) instead. A surface may have several faces, as
+/// `flip` takes the one pointing most downward (-Z) instead (with `reference` first or second, the
+/// other surface). A surface may have several faces, as
 /// for `surface.fillet`: the seam is bevelled across them, the bevels meeting in a mitre at a
 /// sharp edge of one surface. With a solid (`a` or `b`, not both) the solid is left as it was, as for `surface.fillet`: only the
 /// surface is cut back and sewn to the bevel (or the bevel alone, with `trim` none). Where they
-/// meet along more than one seam, every seam is bevelled, each with its own bevel and its
-/// reference surface chosen at that seam, so the reference may be `a` at one seam and `b` at
+/// meet along more than one seam, every seam is bevelled, each with its own bevel and, by default,
+/// its reference surface chosen at that seam, so the reference may be `a` at one seam and `b` at
 /// another; under the same `trim` (with `none`, one body per seam, as for `surface.fillet`); if
 /// any seam's bevel does not fit, nothing is made and the refusal names that seam by a point on
 /// it. A seam across several faces must keep one reference surface along its whole length: where
-/// the rule would pick `a` at some of its edges and `b` at others, a bevel by `distance2` or
-/// `angle` is refused, naming the seam (`distance` alone builds it); seams that touch at a point
-/// count as one seam here. Each surface must be kept in
+/// the default rule would pick `a` at some of its edges and `b` at others, a bevel by `distance2` or
+/// `angle` is refused, naming the seam (`distance` alone, or `reference` first or second, builds
+/// it); seams that touch at a point count as one seam here. Each surface must be kept in
 /// one piece, as for `surface.fillet`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -171,14 +194,15 @@ pub struct SurfaceChamferParams {
     /// Copy unambiguous source face appearances to the retained faces and bevel. Defaults to true on creation.
     #[serde(default)]
     pub transfer_appearance: Option<bool>,
-    /// One of the two faces (not necessarily the reference surface: see `flip`). Its body keeps
+    /// One of the two faces (not necessarily the reference surface: see `reference`). Its body keeps
     /// the result with `trim` both or first.
     pub a: FilletFace,
     /// The other of the two faces.
     pub b: FilletFace,
     /// A length (> 0). Alone: how far back along each of the two surfaces the bevel reaches.
-    /// With `distance2` or `angle`: how far back along the reference surface (the one facing most
-    /// upward, along the design's +Z when the chamfer is made; most downward with `flip`).
+    /// With `distance2` or `angle`: how far back along the reference surface (by default the one
+    /// facing most upward, along the design's +Z when the chamfer is made; most downward with
+    /// `flip`; see `reference`).
     pub distance: LengthExpr,
     /// A length (> 0): how far back along the other surface (not the reference surface) the
     /// bevel reaches. Not with `angle`.
@@ -189,8 +213,14 @@ pub struct SurfaceChamferParams {
     /// Not with `distance2`.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
-    /// Default false: the reference surface (for `distance` with `distance2` or `angle`) is the
-    /// face whose normal at the middle of the seam points most upward, along the design's +Z when
+    /// Which surface is the reference, for `distance` with `distance2` or `angle`. `upward` (the
+    /// default): the one facing most upward, as `flip` describes. `first`: `a`; `second`: `b`; each
+    /// at every seam and along all of it, whichever way the surfaces face, also where one of them is
+    /// a solid's face. No effect on an equal bevel (`distance` alone).
+    #[serde(default)]
+    pub reference: Option<ChamferReferenceParam>,
+    /// Default false: with `reference` upward, the reference surface (for `distance` with
+    /// `distance2` or `angle`) is the face whose normal at the middle of the seam points most upward, along the design's +Z when
     /// the chamfer is made (a part tilted afterwards keeps it); where there are
     /// several seams, chosen at each seam on its own, so it may be `a` at one and `b` at
     /// another; a seam across several faces whose edges would not all choose the same surface is
@@ -198,7 +228,7 @@ pub struct SurfaceChamferParams {
     /// pointing most downward (-Z). Where both lean alike in a tilted part, `a` is the reference, so
     /// there the order of the two decides (with a solid the surface is, in either order; on a seam
     /// across several faces, the one its other edges have); in a part that is not tilted, the seam's
-    /// first face is. True always swaps the two. No
+    /// first face is. True always swaps the two, also with `reference` first or second. No
     /// effect on an equal bevel (`distance` alone). It does not change what `a`, `b` or `trim`
     /// first mean.
     #[serde(default)]

@@ -173,7 +173,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          (ui.camera's reply; fields left out keep the default view: view.apply's camera, or the home view framing the model, for a \
          view both assembled and exploded); fps? (1…50, default 20); grid?, axes? (default true: the ground grid and the origin's \
          axes) - draws the study as it plays, the joint as it is driven or the view as it explodes, with the headless renderer → \
-         path, format, frames, width, height, fps (GIF), bytes, renderer, stopped_at, stopped_by_loop, stopped_by_contact (the \
+         path, format, frames, width, height, fps (GIF), bytes, renderer, unmoved?: [{joint, name, reason}] (driven joints that can move nothing, so the frames stand still), stopped_at, stopped_by_loop, stopped_by_contact (the \
          design is not changed, nor its placements)",
         ),
     CommandSpec::new("motion.trace", "Motion Trace", crate::checked!("motion.trace", trace))

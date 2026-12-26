@@ -559,6 +559,7 @@ fn surface_loft_contract_and_reply() {
             "continuity",
             "crown",
             "faced",
+            "keep_between",
             "leave",
             "name",
             "participants",
@@ -577,6 +578,7 @@ fn surface_loft_contract_and_reply() {
         loft(json!({"continuity": ["g0", "G1"], "crown": [0.5, -0.9]})),
         loft(json!({"crown": null, "body_name": "Skin", "name": "Loft"})),
         loft(json!({"rails": [{"sketch": "A", "curves": "a"}], "rail_fit": "stretch"})),
+        loft(json!({"keep_between": [0, 1]})),
         loft_of(json!({"sketch": 1, "profiles": [0]})),
         loft_of(json!({"body": "Box", "edges": [[0, 0, 10], {"x": 1, "y": 0, "z": 10}]})),
     ] {

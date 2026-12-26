@@ -2020,6 +2020,9 @@ pub struct Session {
     /// design matches it). A row is taken off only by building it without problems (#28994). The
     /// session's only, never saved.
     pub(crate) row_failures: std::collections::BTreeMap<u64, crate::schema::config::RowProblems>,
+    /// The designs each configuration row's last build answers for, by row id: a row none of them
+    /// matches is `unchecked` ([`Session::unchecked_rows`]). The session's only, never saved.
+    pub(crate) row_checks: std::collections::BTreeMap<u64, cmd::config::RowCheck>,
     /// The sketches the last value edit left in their stored shape instead of refusing it, as
     /// `<name>: <why>`: a configuration switched to anyway (#28994). Empty after any other edit.
     pub(crate) kept_sketches: Vec<String>,
@@ -2683,6 +2686,8 @@ pub struct CombReading {
     /// Each comb's teeth as (foot, tip), in world coordinates.
     pub teeth: Vec<Vec<[Vec3; 2]>>,
     curves: Vec<(String, f64)>,
+    /// Where two of the curves meet end to end.
+    joins: Vec<schema::sketch_inspect::CurveJoin>,
     pub issues: Vec<CombIssue>,
     notice: std::sync::atomic::AtomicBool,
 }
@@ -3216,6 +3221,7 @@ impl Session {
             study_model_baseline: None,
             row_models: Vec::new(),
             row_failures: std::collections::BTreeMap::new(),
+            row_checks: std::collections::BTreeMap::new(),
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
@@ -3305,6 +3311,7 @@ impl Session {
         };
         session.sync_capture_position_state();
         session.saved = session.doc.clone();
+        session.assume_rows_checked();
         session
     }
 
@@ -4794,6 +4801,8 @@ impl Session {
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
+        // Welds sized by expressions take the parameters' values before their beads are laid.
+        self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
         self.model.set_background_checks(false);
@@ -5476,7 +5485,13 @@ impl Session {
             if layout.is_some() || f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty())
             {
                 let made: Vec<String> = made.iter().map(|n| n.to_string()).collect();
-                let names = f.pattern_pins(&made, left_out, layout).map_or(made, |(names, _)| names);
+                let by_slot = f.pattern_pins(&made, left_out, layout).map(|(names, _)| names);
+                // A saved model of an older build has no slots for the copies of a Pattern of
+                // features (#31067): its names are read in order until this build's model has them.
+                if by_slot.is_none() && f.pattern_names_in_order && !f.pins_every_body_name() {
+                    continue;
+                }
+                let names = by_slot.unwrap_or(made);
                 if f.pattern_names_in_order || names != f.body_names {
                     pins.push((f.id, names));
                 }
@@ -5837,13 +5852,17 @@ impl Session {
     }
 
     /// A fingerprint of what each configuration row's last rebuild left wrong (`config.table`'s
-    /// `failures`, `warnings` and `sketches`): it changes when they do, without the design's
+    /// `failures`, `warnings`, `sketches` and `unchecked`): it changes when they do, without the design's
     /// revision changing, as after `config.rebuild_all` (#28994). For a view that keeps the
     /// table until something it shows changes.
     pub fn config_problems_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.row_failures.hash(&mut hasher);
+        for (id, check) in &self.row_checks {
+            id.hash(&mut hasher);
+            check.hash_into(&mut hasher);
+        }
         hasher.finish()
     }
 
@@ -5932,6 +5951,12 @@ impl Session {
                     && let Some(look) = self.doc.appearances.bodies.get(&source).cloned()
                 {
                     self.doc_mut().appearances.bodies.insert(copy.clone(), look);
+                    changed = true;
+                }
+                if self.doc.identification_body(&copy).is_none()
+                    && let Some(tint) = self.doc.identification_body(&source)
+                {
+                    self.doc_mut().identification.bodies.insert(copy.clone(), tint);
                     changed = true;
                 }
                 if !self.doc.edgeless_bodies.contains(&copy) && self.doc.edgeless_bodies.contains(&source) {
@@ -6399,7 +6424,19 @@ impl Session {
     }
 
     fn execute_registered(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
-        self.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params))
+        // Switching rows changes the design only to the row, and a save only what it writes down:
+        // the rows checked before stay checked.
+        let switches = spec.id == "config.activate";
+        let keeps = switches || matches!(spec.id, "file.save" | "file.save_as");
+        let run = |session: &mut Self| session.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params));
+        // A command refused or cancelled applies nothing: not what it found in rows either.
+        let found = (self.row_checks.clone(), self.row_failures.clone());
+        let replacements = self.replacements;
+        let out = if keeps { self.keeping_row_checks(switches, run) } else { run(self) };
+        if out.is_err() && self.replacements == replacements {
+            (self.row_checks, self.row_failures) = found;
+        }
+        out
     }
 
     fn execute_registered_inner(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
@@ -7505,6 +7542,7 @@ impl Session {
             study_model_baseline: None,
             row_models: self.row_models.clone(),
             row_failures: self.row_failures.clone(),
+            row_checks: self.row_checks.clone(),
             kept_sketches: self.kept_sketches.clone(),
             drag_preview: None,
             play_preview: None,
@@ -7802,6 +7840,7 @@ impl Session {
             study_model_baseline: None,
             row_models: Vec::new(),
             row_failures: std::collections::BTreeMap::new(),
+            row_checks: std::collections::BTreeMap::new(),
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
@@ -8789,6 +8828,7 @@ impl Session {
         self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;
         self.row_failures = computed.row_failures;
+        self.row_checks = computed.row_checks;
         self.kept_sketches = computed.kept_sketches;
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
@@ -9653,6 +9693,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         massless_bodies,
         user_materials,
         appearances,
+        identification,
         body_components,
         body_offsets,
         browser_groups,
@@ -9732,6 +9773,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *massless_bodies == b.massless_bodies
         && *user_materials == b.user_materials
         && *appearances == b.appearances
+        && *identification == b.identification
         && *body_components == b.body_components
         && *body_offsets == b.body_offsets
         && *browser_groups == b.browser_groups

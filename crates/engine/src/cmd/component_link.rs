@@ -3334,6 +3334,7 @@ fn evaluate_parsed_design(
         }
     }
     record_failing_feature_warnings(&part, &shown, &mut load_warnings);
+    record_left_out_welds(&part, &shown, &mut load_warnings);
     // A failing feature of its own, or of a design it links and reads as it opens (saved without
     // that design's bodies): the notes of those reads come up with the design's own. Without
     // `allow_failing_features` a design with either is refused, so a default read skips the notes.
@@ -3380,6 +3381,19 @@ fn record_failing_feature_warnings(part: &Session, shown: &str, warnings: &mut V
         if let Some(err) = r.error.as_deref() {
             warnings.push(format!("{shown}: {FAILING_FEATURE_NOTE} `{}` ({err})", r.name));
         }
+    }
+}
+
+/// A link does not bring the design's welds yet (#36843): say so, or their beads are missing
+/// without a word. A weld converted to a body comes in as that body.
+fn record_left_out_welds(part: &Session, shown: &str, warnings: &mut Vec<String>) {
+    let converted = part.converted_welds();
+    let left_out: Vec<String> = part.doc.welds.iter().filter(|w| !w.suppressed && !converted.contains(&w.id)).map(|w| w.name()).collect();
+    if !left_out.is_empty() {
+        warnings.push(format!(
+            "{shown}: a linked design doesn't bring its welds yet: {} left out (weld.to_bodies in that design makes their beads bodies, which do come in)",
+            left_out.join(", ")
+        ));
     }
 }
 
@@ -7967,6 +7981,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     }
     doc.materials.retain(|name, _| !stale.contains(name.as_str()));
     doc.appearances.bodies.retain(|name, _| !stale.contains(name.as_str()));
+    doc.identification.bodies.retain(|name, _| !stale.contains(name.as_str()));
     doc.appearances.faces.retain(|face| !stale.contains(face.body.as_str()));
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
     doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
@@ -13343,6 +13358,9 @@ mod tests {
             let mut s = Session::default();
             let comp = run(&mut s, "component.insert_design", json!({"path": part}))["component"].as_u64().unwrap();
             assert_eq!(s.doc.links[&comp].source_names, vec!["PartA", "PartB", "PartC", "PartD"]);
+            for body in ["PartA", "PartC"] {
+                run(&mut s, "appearance.identification_color", json!({"body":body,"color":"#ff0000"}));
+            }
 
             if clear_source_names {
                 s.doc_mut().links.get_mut(&comp).unwrap().source_names.clear();
@@ -13384,6 +13402,8 @@ mod tests {
             assert!(!s.doc.materials.contains_key("PartB"));
             assert!(!s.doc.appearances.bodies.contains_key("PartA"));
             assert!(!s.doc.appearances.bodies.contains_key("PartB"));
+            assert!(s.doc.identification_body("PartA").is_none());
+            assert_eq!(s.doc.identification_body("PartC").unwrap().color, [255, 0, 0]);
 
             let parent_props = run(&mut s, "component.properties", json!({"component": comp}));
             assert_close_f64(parent_props["total"]["mass_g"].as_f64().unwrap(), child_props["total"]["mass_g"].as_f64().unwrap(), "total mass_g");

@@ -100,6 +100,28 @@ and click **Apply**. The window stays open with the selection cleared, ready for
 To move the same part again, select it again. **Done** applies the last move and closes the
 window. **Cancel** discards the current preview and keeps moves and copies already applied.
 
+**Identification Color** lets you mark machining steps. Right-click the stock body in the
+Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
+right-click the feature that cut the pocket and give it a red colour. Setting a colour turns on
+**Component Colors** (Solid › Inspect). After later edits, only faces that the model still
+traces back to the pocket cut keep its red colour.
+
+You can also colour a component or the design root. A feature's colour takes priority over
+the body's, and a body's over its component's. For a single colour across a body or component,
+select **Show one color** after choosing the colour. Clear the checkbox to see individual colours again.
+
+The design saves these colours. Turn off **Component Colors** to see the usual appearances.
+Identification colours leave physical materials, renders and exports unchanged.
+
+**Extract to File** saves the marks on the bodies, features and subcomponents that move
+to the new file. The assembly's root colour stays in the assembly. After extraction or
+**Insert Design**, open the linked part itself to see its saved marks. In the assembly,
+you can give the linked component or its bodies their own identification colours.
+
+Scripts use `appearance.identification_color` with either a `body` name, a `feature` id or a `component`
+id (0 for the design root). Set `color` to `[255, 0, 0]` or `"#ff0000"` for red, or omit it
+to clear the colour. For a body or component, add `"uniform": true` to show one colour.
+
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
 torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
