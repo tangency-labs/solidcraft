@@ -2803,7 +2803,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 true,
                 vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)],
             ));
+            let options = fields.pop();
             enter |= render(host, fields);
+            crate::viewport::section_show::row(app, &mut d.extra, host);
+            enter |= render(host, options);
             (*flip, *slice) = (keep == 1, keep == 2);
             if planes {
                 d.extra.remove("planes_hidden");

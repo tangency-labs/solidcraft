@@ -106,10 +106,12 @@ impl Depth {
         if body.is_mesh() {
             return Some(*point);
         }
+        let section = viewport::section_planes(app);
+        let kept = viewport::section_show::kept(app, &section);
         body.planar_face(*face)
             .and_then(|plane| points::line_plane_point(&plane, *origin, *direction))
             .or_else(|| body.fire_ray(*origin, *direction).ok().flatten().map(|hit| hit.point))
-            .filter(|&point| crate::view_pick::section_keeps(&viewport::section_planes(app), point))
+            .filter(|&point| kept(point))
     }
 }
 
@@ -1242,6 +1244,23 @@ mod tests {
         let pasted = ink_wire(&world, *pasted, id).unwrap();
         assert_eq!(pasted.fit, [Vec3::new(100.0, 0.0, 0.0), Vec3::new(110.0, 0.0, 0.0)]);
         assert_eq!(pasted.ink_color, Some([12, 34, 56]));
+    }
+
+    /// While a section shows only its cut faces the model is hidden (#40154): the brush takes no
+    /// depth from it, and keeps none it took before.
+    #[test]
+    fn brush_takes_no_depth_from_a_model_hidden_behind_its_cut_faces() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        h.app.run("inspect.section", json!({"plane":{"origin":[15,0,0],"normal":[1,0,0]}})).unwrap();
+        let proj = projection(&mut h, [5.0, 5.0, 10.0]);
+        let pos = proj.to_screen(Vec3::new(5.0, 5.0, 10.0)).unwrap();
+        let Some(Hit::Face { body, index, point }) = depth_at(&h.app, &proj, pos, &h.ctx, None) else { panic!("the top face the section keeps") };
+        let depth = Depth::Face { point, body, face: index, ray: proj.ray(pos) };
+        assert!(depth.resolve(&h.app).is_some_and(|at| (at.z - 10.0).abs() < 1e-6));
+        h.app.run("inspect.section", json!({"show_as":"face"})).unwrap();
+        assert!(depth_at(&h.app, &proj, pos, &h.ctx, None).is_none());
+        assert!(depth.resolve(&h.app).is_none());
     }
 
     #[test]

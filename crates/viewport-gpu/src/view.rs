@@ -1516,6 +1516,20 @@ impl GpuScene {
         push_tri(&mut self.glass, p, n, c, value);
         push_tri(&mut self.cut_glass, p, n, c, value);
     }
+    /// A vertex of a closed body a section shows only the cut face of: into `cut_glass` alone.
+    pub fn cut_tri(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex) {
+        push_tri(&mut self.cut_glass, p, n, c, NO_VALUE);
+    }
+    /// Leave of a preview's bodies only what a section's cut faces are drawn from: no faces, edges
+    /// or ghosts. What is drawn through everything (a cut's tool, a new plane) marks what a tool
+    /// does and stays.
+    pub fn keep_cut_faces(&mut self) {
+        // The closed bodies of `glass` are in `cut_glass` already.
+        self.cut_glass.append(&mut self.tris);
+        for list in [&mut self.open_tris, &mut self.glass, &mut self.ghost, &mut self.lines, &mut self.hidden] {
+            list.clear();
+        }
+    }
     pub fn glass_tri(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex) {
         for v in p.iter().chain(&n) {
             self.glass.extend_from_slice(&v.to_le_bytes());

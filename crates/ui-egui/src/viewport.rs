@@ -77,6 +77,9 @@ mod navigator_controls;
 #[path = "viewport_drag_layer.rs"]
 mod drag_layer;
 
+#[path = "viewport_section_show.rs"]
+pub(crate) mod section_show;
+
 #[path = "viewport_joint_motions.rs"]
 pub(crate) mod joint_motions;
 
@@ -1516,6 +1519,7 @@ fn base_scene_key_with_names(
     for c in section_planes(app) {
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
     }
+    section_show::key(app).hash(&mut h);
     app.cam.up.hash(&mut h);
     // What an Isolate hid may be drawn see-through or as edges.
     let hidden = &app.session.visibility.hidden_bodies;
@@ -1706,7 +1710,9 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     // Crossing the ground plane toggles ground shadow visibility even when no grid is shown.
     (app.cam.pitch > 0.0).hash(&mut h);
     // The ground shadow lies under the bodies where a joint drag draws them.
-    if ground_shadow_shown(app) {
+    let shadow = ground_shadow_shown(app);
+    shadow.hash(&mut h);
+    if shadow {
         joint_motions::key(app).hash(&mut h);
     }
     // The grid this scene draws follows the view when the preference says so (#1470): turning it
@@ -4512,10 +4518,12 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     if let Ok(mut b) = app.viewport.blocks.lock() {
         *b = made;
     }
-    sc.ground_ao = ground_ao(app, ground_bounds(app, &st));
+    sc.ground_ao = if section_show::faces_only(app) { None } else { ground_ao(app, ground_bounds(app, &st)) };
     section_outlines(&mut sc, app, &st);
     continuity_seams(&mut sc, app);
-    isocurves(&mut sc, app);
+    if !section_show::faces_only(app) {
+        isocurves(&mut sc, app);
+    }
     control_nets(&mut sc, app);
     crate::edit_in_place::draw_context(app, &mut sc);
     let mut block_of = std::collections::HashMap::with_capacity(sc.blocks.len() * 8);
@@ -4531,10 +4539,12 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
 /// planes' cuts meet, in the view's text colour (#4146), and the cut solid bodies' hatches by
 /// part on their palette entries.
 fn section_outlines(sc: &mut GpuScene, app: &SolveApp, st: &solidcraft_engine::doc::ModelState) {
-    let planes = section_planes(app);
+    let planes = section_show::drawn(app);
     if planes.is_empty() {
         return;
     }
+    // Outlines alone lie on the whole model: each plane's own, over it.
+    let over = section_show::show(app) == solidcraft_engine::SectionShow::Outline;
     let s = &app.session;
     let active_bodies = active_body_names(app);
     let col = sc.color(c4(Tokens::view().text.gamma_multiply(0.9)));
@@ -4555,6 +4565,10 @@ fn section_outlines(sc: &mut GpuScene, app: &SolveApp, st: &solidcraft_engine::d
         let mut segments = Vec::new();
         for (i, cut) in planes.iter().enumerate() {
             let own = index.segments(&mesh, cut.origin, cut.normal);
+            if over {
+                own.into_iter().for_each(|(a, c)| sc.line(a.to_f32(), c.to_f32(), col, 1.8, true));
+                continue;
+            }
             let creases = solidcraft_engine::view::section_creases(&own, &planes, i, index.nudge());
             for (a, c) in own.into_iter().filter_map(|(a, c)| solidcraft_engine::view::outline_part(a, c, &planes, i)).chain(creases) {
                 sc.line(a.to_f32(), c.to_f32(), col, 1.8, false);
@@ -4931,7 +4945,17 @@ fn body_scene(
     let mut thread_markings = solidcraft_engine::cosmetic_threads::Markings::new(&st.threads);
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
     let mut bead_pictures = BeadPictures::new();
+    let faces_only = section_show::faces_only(app);
     for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
+        // Section Analysis shows only the cut faces: nothing else of the body is drawn.
+        if faces_only {
+            let color = c4(resolved.component.or(resolved.body).unwrap_or(tk.body));
+            set_palette_color(&mut arena, &mut sc.palette, slots.body, color);
+            if !faded && !wire_ghost(app, b) && b.is_closed() {
+                section_show::cut_face(&mut sc, &b.mesh(), slots.body);
+            }
+            continue;
+        }
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
         let wire = wire_ghost(app, b);
@@ -5443,7 +5467,8 @@ pub(crate) fn sketch_scene_held(app: &SolveApp) -> bool {
 /// The camera changes only silhouette classification, never the body's mesh or GPU blocks.
 fn refresh_wireframe(app: &mut SolveApp, proj: &Proj, model_key: u64) {
     let mut outlines = std::mem::take(&mut app.viewport.wireframe);
-    if app.ui.visual_style != 2 {
+    // A body of which the section shows only the cut faces has no silhouette either.
+    if app.ui.visual_style != 2 || section_show::faces_only(app) {
         if outlines.model().is_some() {
             outlines.set_model(None, 0);
         }
@@ -6035,9 +6060,11 @@ fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::M
 }
 
 /// Whether the view includes ground-shadow data. Projected shadows handle their visible side on the GPU.
+/// A model of which a section shows only the cut faces casts none.
 fn ground_shadow_shown(app: &SolveApp) -> bool {
     app.ui.ground_shadow
         && app.ui.visual_style != 2
+        && !section_show::faces_only(app)
         && (app.cam.pitch > 0.0 || app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected)
 }
 
@@ -7668,7 +7695,7 @@ fn surface_under_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, options: &Pick
     let chained = crate::dialogs_move::chained(app);
     let (o, d) = proj.ray(pos);
     let section = section_planes(app);
-    let kept = |p: Vec3| crate::view_pick::section_keeps(&section, p);
+    let kept = section_show::kept(app, &section);
     let walk_eps = 1e-6 * (1.0 + scene_radius(app));
     let ends = if picking_member_ends(app) { member_ends(app, &st) } else { None };
     let tree = (options.use_body_tree() && chained.is_none() && bounds.len() == st.bodies.len()).then(|| body_tree(app, &bounds));
@@ -8352,7 +8379,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // picked, and where the cut crosses a body its cap hides what lies behind it (#6328), as
     // `view.pick` answers.
     let section = section_planes(app);
-    let kept = |p: Vec3| crate::view_pick::section_keeps(&section, p);
+    let kept = section_show::kept(app, &section);
     let walk_eps = 1e-6 * (1.0 + scene_radius(app));
     // Nearest face along the ray (hides what is behind it); with `all`, every body's nearest.
     let mut bestf: Option<(f64, Hit)> = None;
@@ -8924,13 +8951,13 @@ pub fn active_view(app: &SolveApp) -> solidcraft_engine::sketch::SketchView {
     crate::sketch_view::active_sketch(app).and_then(|s| st.sketch(s)).map(|ss| ss.sketch.view.clone()).unwrap_or_default()
 }
 
-/// The section cut shown now, the half-spaces it hides (a slice is two,
-/// [`solidcraft_engine::section_cuts`]): the open Section Analysis dialog's preview, else the
+/// The section cut shown now, the half-spaces it hides (a slice is two, and it hides nothing
+/// while it draws only outlines, [`solidcraft_engine::SectionState::cuts`]): the open Section Analysis dialog's preview, else the
 /// session's (or a sketch's Slice).
 pub fn section_planes(app: &SolveApp) -> Vec<SectionPlane> {
     if let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. })) {
         let state = section_preview_state(app, d);
-        return solidcraft_engine::section_cuts(&state.planes, &state.slices);
+        return state.cuts();
     }
     match slice_plane(app) {
         Some((origin, normal)) => vec![SectionPlane { id: 0, origin, normal }],
@@ -8948,7 +8975,7 @@ fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcra
     // A replacement may preview its last complete plane while waiting for a valid pick.
     // Without a preview the planes already on show stay as they are.
     let Some((_, mut p)) = crate::dialogs::preview_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
-        return app.session.section_state();
+        return section_show::over(d, app.session.section_state());
     };
     // Save also keeps the cut as a saved section of the design, which copies the whole design
     // (`doc_mut`) in the scratch session. The preview is the cut alone: Save runs the dialog's
@@ -9033,7 +9060,7 @@ impl SectionPreview {
 /// Slice (Sketch Palette): the plane of the sketch being edited, when Slice is on in it. It
 /// stands in for a Section Analysis until it is turned off or the sketch closes: with the
 /// section first, turning Slice on did nothing (#10705).
-fn slice_plane(app: &SolveApp) -> Option<(Vec3, Vec3)> {
+pub(crate) fn slice_plane(app: &SolveApp) -> Option<(Vec3, Vec3)> {
     let id = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(id).filter(|ss| ss.sketch.view.slice)?;
@@ -9928,6 +9955,7 @@ fn trim_preview_covered(app: &SolveApp, (o, d): (Vec3, Vec3), depth: f64, feedba
     let bounds = body_bounds(app, &st);
     let active = active_body_names(app);
     let section = section_planes(app);
+    let kept = section_show::kept(app, &section);
     let replaced = app.preview.effective_replaced();
     let step = 1e-6 * (1.0 + scene_radius(app));
     let limit = depth - step;
@@ -9950,7 +9978,7 @@ fn trim_preview_covered(app: &SolveApp, (o, d): (Vec3, Vec3), depth: f64, feedba
         }
         let hit = first_kept_mesh_face(&mesh, index.as_deref(), &place, (o, d), limit, step, |t, ti| {
             let class = mesh.tri_face.get(ti).and_then(|face| classes.get(*face as usize)).copied().unwrap_or(TriClass::Opaque);
-            class == TriClass::Opaque && crate::view_pick::section_keeps(&section, o + d * t)
+            class == TriClass::Opaque && kept(o + d * t)
         });
         if hit.is_some() {
             return true;
@@ -11808,7 +11836,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let carry_name = |name: &str| if !dragging && live_set.contains(name) { live_mat } else { None };
     let carry = |b: &solidcraft_engine::doc::ModelBody| carry_name(&b.name);
     let previewing_joint = app.preview.active && !app.preview.rolled_back && app.preview.interaction.is_some();
-    let replaced = |name: &str| moving(name) || (!previewing_joint && effective_replaced.contains(name) && carry_name(name).is_none());
+    // While a section shows only its cut faces, no body is there to light.
+    let model_hidden = section_show::faces_only(app);
+    let body_there = |name: &str| !model_hidden && body_shown(app, name);
+    let replaced =
+        |name: &str| model_hidden || moving(name) || (!previewing_joint && effective_replaced.contains(name) && carry_name(name).is_none());
     // A moved body the preview draws as a layer moved on the GPU is drawn by that layer, in its
     // own look and outlined as picked: lighting it here copied and moved its every triangle
     // again at each change of the move, seconds a keystroke on a large assembly (#17804).
@@ -12114,7 +12146,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // A face a refused-faces list rings is tinted through the body (below), not over it as well.
     let listed = app.preview.refused.is_some() && app.ui.visual_style != 2;
     for (body, face, from_list) in &app.viewport.refused_ring {
-        let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) else { continue };
+        let Some(b) = st.body(body).filter(|_| body_there(body)) else { continue };
         ring(&mut sc, &shown(b), &drawn_mesh(app, b), *face, t.error, 1.0, 3.0, !(listed && *from_list));
     }
     // The member ends an open Endplate Connector editor would fit: the same ring in the
@@ -12122,7 +12154,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // design: on a body the preview stands in for (its member's other end has a plate now) the
     // face is found again by its point, on the body as the model has it.
     for (body, face, at) in crate::dialogs_end_plate::lit_ends(app) {
-        let Some(b) = st.body(&body).filter(|_| crate::viewport::body_shown(app, &body)) else { continue };
+        let Some(b) = st.body(&body).filter(|_| body_there(&body)) else { continue };
         let face = if app.preview.effective_replaced().contains(&body) {
             (0..b.body.face_count()).find(|i| {
                 b.body
@@ -12151,7 +12183,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // whose only edges are its end circles (seen edge-on from some views), still reads as one.
     // Only for that list's rings (Repair Part's ring is as it was), and not in wireframe.
     for (body, face, _) in app.viewport.refused_ring.iter().filter(|(_, _, from_list)| listed && *from_list) {
-        if let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) {
+        if let Some(b) = st.body(body).filter(|_| body_there(body)) {
             let fill = sc.color(c4(t.error.gamma_multiply(0.35)));
             mesh_faces(&shown(b), |index| index as usize == *face, |_, p, n| sc.xray_tri(p, n, fill));
         }
@@ -12163,7 +12195,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         for item in &input.items {
             if let Sel::Face { body, index, .. } = item
                 && through_face != Some((body.as_str(), *index))
-                && body_shown(app, body)
+                && body_there(body)
             {
                 faces.entry(body).or_default().insert(*index);
             }
@@ -12268,7 +12300,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let k = (strength * 2.25).min(1.0);
         let rim = Color32::from_rgb(blend(edge.r(), cap.r(), k), blend(edge.g(), cap.g(), k), blend(edge.b(), cap.b(), k));
         let outline = EdgeColours::new(&mut feedback, rim, rim);
-        for b in st.bodies.iter().filter(|b| crate::viewport::body_shown(app, &b.name) && !app.preview.effective_replaced().contains(&b.name)) {
+        for b in st.bodies.iter().filter(|b| body_there(&b.name) && !app.preview.effective_replaced().contains(&b.name)) {
             let Some(Ok(face)) = s.doc.print_face(&st, b) else { continue };
             let (r, g, bl) = body_rgb(app, &b.name);
             face_tris(&mut feedback, &shown(b), face.index, [mix(r, cap.r()), mix(g, cap.g()), mix(bl, cap.b()), 255], true);
@@ -12320,7 +12352,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 // A live preview stands in for the body: its old faces would fight with it.
                 // Lit, not flat: an imported mesh (STL, OBJ) is one face, and a flat fill would
                 // paint the whole part as a single silhouette.
-                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {
+                if let Some(b) = by_name.get(body).filter(|_| body_there(body) && !replaced(body)) {
                     if let Some(colour) = weld_colour(x) {
                         face_tris(&mut feedback, &shown(b), *index, c4(colour), true);
                         hidden_face_outline(&mut feedback, &drawn(b), *index, colour);
@@ -12383,7 +12415,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 // As a face: lit over a live preview, the old body fought with it in slivers. A body
                 // Move/Copy moves is outlined by its preview while one draws it.
                 if let Some(b) = by_name.get(name)
-                    && crate::viewport::body_shown(app, name)
+                    && body_there(name)
                     && !replaced(name)
                     && !(moved && effective_replaced.contains(name.as_str()))
                 {
@@ -12429,7 +12461,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             Sel::Edge { body, index, point } => {
                 if let Some(b) = by_name.get(body)
-                    && crate::viewport::body_shown(app, body)
+                    && body_there(body)
                     && !moving(body)
                 {
                     let m = drawn(b);
@@ -12526,7 +12558,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // selection on the body the preview stands in for, whose faces would fight with it), and after
     // the selection, so a whole selected body's fill doesn't cover it.
     for (body, index) in &kept_faces {
-        if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body)) {
+        if let Some(b) = by_name.get(body).filter(|_| body_there(body)) {
             face_tris(&mut feedback, &shown(b), *index, c4(t.sel_face_kept), true);
             hidden_face_outline(&mut feedback, &drawn(b), *index, t.sel_face_kept);
         }
@@ -12535,13 +12567,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     for (x, colour) in align_lit {
         match x {
             Sel::Face { body, index, .. } => {
-                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {
+                if let Some(b) = by_name.get(body).filter(|_| body_there(body) && !replaced(body)) {
                     face_tris(&mut feedback, &shown(b), *index, c4(*colour), true);
                     hidden_face_outline(&mut feedback, &drawn(b), *index, *colour);
                 }
             }
             Sel::Edge { body, index, point } => {
-                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !moving(body)) {
+                if let Some(b) = by_name.get(body).filter(|_| body_there(body) && !moving(body)) {
                     let m = drawn(b);
                     edge_normals_of(&m);
                     if let Some(e) = edge_of(&m, *index, *point) {
@@ -12687,14 +12719,17 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             selected_faces.entry(body.as_str()).or_default().insert(*index);
         }
     }
-    for b in st.bodies.iter().filter(|b| crate::viewport::body_shown(app, &b.name) || dragged.contains(&b.name)) {
+    for b in st.bodies.iter().filter(|b| body_there(&b.name) || !model_hidden && dragged.contains(&b.name)) {
         let hover_edge = brush_outline.filter(|(name, _)| *name == b.name).map_or(hover_edge, |(_, edge)| edge);
         // A body the preview stands in for is not lit, its old faces fighting with the preview,
         // but outlined by what the preview draws for it where it says (a combine's result, or a
         // tool it ghosts).
         let stood_in = !previewing_joint && effective_replaced.contains(b.name.as_str());
-        let stand_ins: Vec<&std::sync::Arc<solidcraft_engine::geom::Mesh>> =
-            if stood_in { app.preview.outlines.iter().filter(|(name, _)| *name == b.name).map(|(_, m)| m).collect() } else { Vec::new() };
+        let stand_ins: Vec<&std::sync::Arc<solidcraft_engine::geom::Mesh>> = if stood_in && !model_hidden {
+            app.preview.outlines.iter().filter(|(name, _)| *name == b.name).map(|(_, m)| m).collect()
+        } else {
+            Vec::new()
+        };
         if stood_in && stand_ins.is_empty() {
             // A body Move/Copy moves has no outline in the preview: its row in the Selection list
             // lights its edges where it stands, as picking outlines it (#35555).
@@ -12807,7 +12842,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let edge_width = crate::prefs::hover_edge_width(&app.preferences);
     for x in &hovered {
         if let Sel::Edge { body, index, .. } = x
-            && crate::viewport::body_shown(app, body)
+            && body_there(body)
             && !moving(body)
             && let Some(b) = st.body(body)
         {
@@ -16667,6 +16702,7 @@ fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
     for c in section_planes(app) {
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
     }
+    section_show::faces_only(app).hash(&mut h);
     joint_motions::key(app).hash(&mut h);
     h.finish()
 }
@@ -16736,7 +16772,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     // A section hides the material its planes point at: removed material does not hide the
     // point, as when picking a vertex behind a section (#6328).
     let section = section_planes(app);
-    let kept = |p: Vec3| crate::view_pick::section_keeps(&section, p);
+    let kept = section_show::kept(app, &section);
     let walk_eps = 1e-6 * (1.0 + scene_radius(app));
     // Bodies whose box the ray misses, or that lie completely behind the camera or behind the
     // origin along the ray, cannot cover the origin: prune them at the BVH level and test the
@@ -24118,6 +24154,12 @@ mod tests {
         app.run("browser.opacity", json!({"percent":30,"bodies":["Front"]})).unwrap();
         assert!(!covered(app), "the preview shows through a translucent model face");
         app.run("browser.opacity", json!({"percent":100,"bodies":["Front"]})).unwrap();
+        app.run("inspect.section", json!({"plane":{"origin":[0,8,0],"normal":[0,1,0]}})).unwrap();
+        assert!(covered(app), "the section keeps the front face there");
+        app.run("inspect.section", json!({"show_as":"face"})).unwrap();
+        assert!(!covered(app), "a model hidden behind its cut faces covers nothing");
+        app.run("inspect.section", json!({"show_as":"model"})).unwrap();
+        assert!(covered(app));
         app.run("browser.visibility", json!({"items":["Back"],"visible":true,"isolate":true})).unwrap();
         use solidcraft_engine::schema::view_navigation::IsolateShow;
         for show in [IsolateShow::Hidden, IsolateShow::Transparent, IsolateShow::Wireframe] {

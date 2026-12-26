@@ -162,7 +162,7 @@ pub mod render_surface;
 pub mod render_texture_resources;
 pub mod saved_radii;
 pub mod saved_sections;
-pub use saved_sections::{SavedSection, SavedSectionPlane};
+pub use saved_sections::{SavedSection, SavedSectionPlane, SectionShow};
 pub mod shaft_spline;
 pub mod sheet;
 mod sheet_hardware;

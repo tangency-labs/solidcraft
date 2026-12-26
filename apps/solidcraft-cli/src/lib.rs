@@ -2380,7 +2380,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         viewport_height_px: h,
         ladder: solidcraft_engine::view::GridLadder::DEFAULT,
     };
-    let mut scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
+    let mut scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section_drawn(), guides).map_err(|e| e.to_string())?;
     scene.supersample = supersample;
     let transparent = args.iter().any(|a| a == "--transparent");
     let (png, labels) = if label_bodies {

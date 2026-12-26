@@ -241,7 +241,7 @@ pub(super) fn export_with_budget(
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
-    let cuts = s.section_cuts();
+    let cuts = s.section_drawn();
     let mut ctx = RenderCtx {
         section: &cuts,
         guides,
@@ -648,10 +648,11 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
 }
 
 /// The session a frame is drawn from: a scratch copy of `s` that hatches the section's cuts (given
-/// to the scene from `s`) as `s` does, since a scratch copy leaves the section out.
+/// to the scene from `s`) and shows them as `s` does, since a scratch copy leaves the section out.
 fn frame_session(s: &Session) -> Session {
     let mut t = s.scratch();
     t.section_hatch = s.section_hatch;
+    t.section_show = s.section_show;
     t
 }
 

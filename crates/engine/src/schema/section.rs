@@ -10,6 +10,26 @@ pub enum Plane {
     Id(u64),
     Explicit { origin: Option<Point3>, normal: AxisDir },
 }
+/// What a section draws of the model it cuts.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowAs {
+    /// The model cut open, with its cut faces and their outlines.
+    Model,
+    /// The cut faces and their outlines alone; the model is hidden.
+    Face,
+    /// The whole model, uncut, with the outlines drawn over it.
+    Outline,
+}
+impl From<solidcraft_doc::SectionShow> for ShowAs {
+    fn from(show: solidcraft_doc::SectionShow) -> Self {
+        match show {
+            solidcraft_doc::SectionShow::Model => ShowAs::Model,
+            solidcraft_doc::SectionShow::Face => ShowAs::Face,
+            solidcraft_doc::SectionShow::Outline => ShowAs::Outline,
+        }
+    }
+}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
@@ -26,6 +46,9 @@ pub struct SectionParams {
     /// design units or an expression; without it the normal side alone is hidden.
     pub slice: Option<LengthExpr>,
     pub hatch: Option<bool>,
+    /// What the section draws of the model: `model` (default), `face` or `outline`; kept with
+    /// `add` and `replace`, and given alone it changes the section on show.
+    pub show_as: Option<ShowAs>,
     pub clear: Option<bool>,
     /// Add the plane to the section instead of replacing it (at most 6 planes).
     pub add: Option<bool>,
@@ -71,6 +94,8 @@ pub struct SectionResult {
     pub planes: Vec<SectionPlaneState>,
     /// While the Analysis folder is hidden: the ids that come back with it.
     pub folder: Option<Vec<u64>>,
+    /// What the section draws of the model.
+    pub show_as: ShowAs,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -152,6 +177,8 @@ pub struct SectionShown {
     pub planes: Vec<SectionPlaneState>,
     /// Whether the cut faces are hatched.
     pub hatch: bool,
+    /// What the section draws of the model.
+    pub show_as: ShowAs,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -171,6 +198,8 @@ pub struct SectionEntry {
     pub name: String,
     pub planes: Vec<SectionPlaneState>,
     pub hatch: bool,
+    /// What it draws of the model.
+    pub show_as: ShowAs,
 }
 
 /// What `inspect.section.list` returns.

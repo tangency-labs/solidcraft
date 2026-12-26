@@ -397,7 +397,7 @@ impl Headless {
                 // Bodies this picture hides, isolates or fades: drawn from a copy, the design
                 // and its undo history stay as they are.
                 let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
-                let section = s.section.clone();
+                let section = s.section_drawn();
                 let s = shown.as_ref().unwrap_or(s);
                 let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &section, guides).map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).

@@ -1093,6 +1093,15 @@ fn view_dxf_exports_the_view_as_the_section_cuts_it() {
     let cut = export(&mut s, top, "omit");
     assert!((width(&cut) - 20.).abs() < 1e-3, "{}", width(&cut));
     assert!((width(&run(&mut s, CMD, json!({"camera":top,"section":[]}))) - 40.).abs() < 1e-3);
+    // What the section shows of the model goes for the export too (#40154): the outlines lie on
+    // the whole model, and the cut face alone is the sliver at the plane. A slice leaves its slab.
+    for (show, left) in [("outline", 40.), ("face", crate::SLICE_MIN_MM), ("model", 20.)] {
+        run(&mut s, "inspect.section", json!({"show_as":show}));
+        let v = export(&mut s, top, "omit");
+        assert!((width(&v) - left).abs() < 1e-3, "{show}: {}", width(&v));
+    }
+    run(&mut s, "inspect.section", json!({"plane":"YZ","at":20,"slice":10}));
+    assert!((width(&export(&mut s, top, "omit")) - 10.).abs() < 1e-3);
     run(&mut s, "inspect.section", json!({"clear":true}));
     // Cut across y at 12, the side toward -y left out: from above, 40 by 18 of the plate is left.
     let height = |v: &Value| {
@@ -1118,6 +1127,55 @@ fn view_dxf_exports_the_view_as_the_section_cuts_it() {
     assert!(refused(&mut s, json!([{"origin":[0,0,0],"normal":[0,0,0]}])).contains("normal that isn't zero"));
     assert!(refused(&mut s, json!([{"origin":[0,0,-1],"normal":[0,0,1]}])).contains("cuts away every visible body"));
     assert!(refused(&mut s, json!([{"origin":[0,0,0]}])).contains("each with an origin and a normal"));
+}
+
+/// #40154: a section that shows its cut faces alone is exported as those, each bounded by the
+/// other planes, however many there are: what the planes keep of the body itself is not drawn.
+#[test]
+fn view_dxf_draws_only_the_cut_faces_a_section_shows() {
+    let mut s = sample();
+    let top = camera(StandardView::Top);
+    let thin = crate::SLICE_MIN_MM + 1e-3;
+    // The view is centred on (20, 15): the model's x and y from there.
+    let ends = |v: &Value| lines(v).into_iter().flat_map(|(a, b)| [(a.x + 20., a.y + 15.), (b.x + 20., b.y + 15.)]).collect::<Vec<_>>();
+    let reaches = |v: &Value, x: f64, y: f64| ends(v).iter().any(|e| (e.0 - x).abs() < thin && (e.1 - y).abs() < thin);
+    let across_x = json!({"origin":[20,0,0],"normal":[1,0,0]});
+    run(&mut s, "inspect.section", json!({"plane":across_x,"show_as":"face"}));
+    let alone = export(&mut s, top, "omit");
+
+    // A second plane at y = 12: the face at x = 20 from there to 30, and the one at y = 12 up to
+    // x = 20. The corner they keep, 20 by 18, is not drawn.
+    run(&mut s, "inspect.section", json!({"plane":{"origin":[0,12,0],"normal":[0,-1,0]},"add":true}));
+    let two = export(&mut s, top, "omit");
+    assert!(ends(&two).iter().all(|(x, y)| (x - 20.).abs() < thin || (y - 12.).abs() < thin), "{:?}", ends(&two));
+    assert!(reaches(&two, 20., 30.) && reaches(&two, 0., 12.) && reaches(&two, 20., 12.), "{:?}", ends(&two));
+    assert!(!reaches(&two, 0., 30.) && !reaches(&two, 20., 0.), "{:?}", ends(&two));
+    assert_eq!(two["stats"]["bodies"], 1, "one body, drawn as two faces");
+
+    // A plane that misses the plate adds no face of its own, and two such planes leave none.
+    let beside = json!({"origin":[0,-5,0],"normal":[0,-1,0]});
+    run(&mut s, "inspect.section", json!({"plane":across_x,"show_as":"face"}));
+    run(&mut s, "inspect.section", json!({"plane":beside,"add":true}));
+    let missed = export(&mut s, top, "omit");
+    assert_eq!(missed["visible"], alone["visible"]);
+    assert!(ends(&missed).iter().all(|(x, _)| (x - 20.).abs() < thin) && reaches(&missed, 20., 0.) && reaches(&missed, 20., 30.));
+    run(&mut s, "inspect.section", json!({"plane":beside,"show_as":"face"}));
+    run(&mut s, "inspect.section", json!({"plane":{"origin":[50,0,0],"normal":[1,0,0]},"add":true}));
+    let none = s.execute(CMD, &json!({"camera":top})).unwrap_err().to_string();
+    assert!(none.contains("cuts no visible body"), "{none}");
+    // A `section` of the export's own cuts the model open.
+    let own = run(&mut s, CMD, json!({"camera":top,"section":[across_x]}));
+    assert!(reaches(&own, 0., 0.) && reaches(&own, 20., 30.));
+
+    // A slice shows its two walls, not the slab between them; one of no thickness is one face.
+    run(&mut s, "inspect.section", json!({"plane":across_x,"slice":10,"show_as":"face"}));
+    let slab = export(&mut s, top, "omit");
+    assert!(ends(&slab).iter().all(|(x, _)| (x - 15.).abs() < thin || (x - 25.).abs() < thin), "{:?}", ends(&slab));
+    assert!(reaches(&slab, 15., 30.) && reaches(&slab, 25., 30.));
+    run(&mut s, "inspect.section", json!({"plane":across_x,"slice":0,"show_as":"face"}));
+    let cut = export(&mut s, top, "omit");
+    assert_eq!(cut["visible"], alone["visible"]);
+    assert!(ends(&cut).iter().all(|(x, _)| (x - 20.).abs() < thin));
 }
 
 /// #28635: `sectioned` cuts the shown bodies side by side. The bodies it leaves, their lines, the
@@ -1281,6 +1339,22 @@ mod sectioned_side_by_side {
         let world = s.world_state().unwrap();
         let (same, meshes) = sectioned(world.clone(), &[], |b| visible(&s, b), ModelBody::section).unwrap();
         assert!(Arc::ptr_eq(&world, &same) && meshes == 0);
+    }
+
+    /// A mesh body has no exact face to show where only cut faces are drawn (#40154): it is left
+    /// out, and the reply says so.
+    #[test]
+    fn a_mesh_is_left_out_where_only_cut_faces_are_drawn() {
+        let mut s = row(1);
+        let at = |x: f64| json!({"plane":{"origin":[x,0,0],"normal":[1,0,0]},"show_as":"face"});
+        run(&mut s, "inspect.section", at(5.));
+        let v = export(&mut s, camera(StandardView::Top), "omit");
+        assert!(v["param_warnings"][0].as_str().unwrap().contains("1 mesh body is left out"), "{}", v["param_warnings"]);
+        let cut = |x: f64| (x + 15.).abs() < crate::SLICE_MIN_MM + 1e-3;
+        assert!(!lines(&v).is_empty() && lines(&v).iter().all(|(a, b)| cut(a.x) && cut(b.x)), "{:?}", lines(&v));
+        run(&mut s, "inspect.section", at(-25.));
+        let none = s.execute(CMD, &json!({"camera":camera(StandardView::Top)})).unwrap_err().to_string();
+        assert!(none.contains("cuts no visible body"), "{none}");
     }
 
     #[test]

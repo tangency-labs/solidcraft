@@ -105,6 +105,8 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     // one shown every body is fired at.
     let off = s.disabled_bodies();
     let cuts = s.section_cuts();
+    // Only the cut faces show: nothing else of a body answers or covers.
+    let faces_only = s.section_show == crate::SectionShow::Face && !cuts.is_empty();
     let nearest = !all && cuts.is_empty() && !shown.iter().any(|b| off.contains(&b.name));
     let bodies: Vec<&solidcraft_kernel::Body> = shown.iter().map(|b| &b.body).collect();
     let fired = solidcraft_kernel::fire_rays_at(&bodies, &inputs.iter().map(|&(_, o, d)| (o, d)).collect::<Vec<_>>(), nearest);
@@ -139,6 +141,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 first
             } else {
                 match kept_material_from(&b.body, b.is_closed(), o, d, first, &cuts) {
+                    Ok(Some(Shown::Face { .. })) if faces_only => continue,
                     Ok(Some(k)) => k,
                     Ok(None) => continue,
                     Err(e) => {
@@ -987,5 +990,27 @@ pub(crate) mod tests {
         run(&mut s, "inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "add": true}));
         let r = run(&mut s, "view.pick", json!({"rays": [down(5.0), down(25.0)]}));
         assert_eq!(r["hits"], json!([null, null]), "{r}");
+    }
+
+    /// The Show choice decides what a ray meets (#40154): cut faces alone answer only where the
+    /// cut crosses a body, and outlines leave the model to be picked as if there were no section.
+    #[test]
+    fn the_show_choice_picks_what_it_shows() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 36, "height": 30, "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 30, "base": [30, 18, 0], "operation": "cut"}));
+        // From the front, along Y: through the block's left half, and through its hole.
+        let rays = json!({"rays": [{"origin": [10, -50, 15], "dir": [0, 1, 0]}, {"origin": [30, -50, 15], "dir": [0, 1, 0]}]});
+        let whole = run(&mut s, "view.pick", rays.clone());
+        run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 18, "flip": true}));
+        let open = run(&mut s, "view.pick", rays.clone());
+        assert_eq!(open["hits"][0]["section_cap"], true, "{open}");
+        assert!((xyz(&open["hits"][1]["point"])[1] - 26.0).abs() < 1e-6, "the hole's far wall: {open}");
+        run(&mut s, "inspect.section", json!({"show_as": "face"}));
+        let faces = run(&mut s, "view.pick", rays.clone());
+        assert_eq!(faces["hits"][0], open["hits"][0], "the cut face");
+        assert!(faces["hits"][1]["body"].is_null(), "nothing in the hole: {faces}");
+        run(&mut s, "inspect.section", json!({"show_as": "outline"}));
+        assert_eq!(run(&mut s, "view.pick", rays)["hits"], whole["hits"]);
     }
 }

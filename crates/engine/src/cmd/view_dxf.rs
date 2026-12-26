@@ -7,7 +7,7 @@ mod arcs;
 #[path = "view_dxf_sketch.rs"]
 pub(super) mod sketch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -82,18 +82,23 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::vfs::check(path).map_err(|e| crate::EngineError::Other(e.to_string()))?;
     }
     let planes = section_planes(s, p)?;
+    let faces = cut_face_planes(s, p)?;
     let started = web_time::Instant::now();
     Stage::new("dxf_meshes", 1).check().map_err(|e| bad(CMD, refused(e)))?;
-    let (world, uncut_meshes) = sectioned(s.world_state()?, &planes, |b| s.body_visible(&b.name), ModelBody::section)?;
-    let meshes = mesh_lines::prepare(
-        s,
-        &world,
-        CMD,
-        tolerance,
-        mesh_lines::Ask { tangent_joins, ..Default::default() },
-        |b| s.body_visible(&b.name),
-        refused,
-    )?;
+    let visible = |b: &ModelBody| s.body_visible(&b.name);
+    let (world, uncut_meshes) = if faces.is_empty() {
+        sectioned(s.world_state()?, &planes, visible, ModelBody::section)?
+    } else {
+        cut_faces(s.world_state()?, &faces, visible, ModelBody::section)?
+    };
+    let ask = mesh_lines::Ask { tangent_joins, ..Default::default() };
+    let meshes = mesh_lines::prepare(s, &world, CMD, tolerance, ask, visible, refused)?;
+    // A body's cut faces are a piece each.
+    let bodies = if faces.is_empty() {
+        meshes.placements.len()
+    } else {
+        world.bodies.iter().filter(|b| visible(b)).map(|b| b.name.as_str()).collect::<BTreeSet<_>>().len()
+    };
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     // The sketch runs (up to 4,000,000 points) go once the lines are made, not through writing.
     let view = View::from_camera(&cam);
@@ -173,7 +178,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let text = solidcraft_io::write_dxf_file(&file)?;
     writing.check().map_err(|e| bad(CMD, refused(e)))?;
     let stats = ViewDxfStats {
-        bodies: meshes.placements.len(),
+        bodies,
         shared_meshes: meshes.meshes.len(),
         triangles: meshes.triangle_count(),
         mesh_bytes: meshes.bytes,
@@ -202,6 +207,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         output,
         param_warnings: match uncut_meshes {
             0 => Vec::new(),
+            1 if !faces.is_empty() => vec!["1 mesh body is left out: a mesh has no exact faces to cut".into()],
+            n if !faces.is_empty() => vec![format!("{n} mesh bodies are left out: a mesh has no exact faces to cut")],
             1 => vec!["1 mesh body is drawn uncut: a mesh has no faces to cut".into()],
             n => vec![format!("{n} mesh bodies are drawn uncut: a mesh has no faces to cut")],
         },
@@ -209,12 +216,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
-/// The planes the view is cut with (#22913): `section`'s, else the session's Section Analysis.
+/// The planes the view is cut with (#22913): `section`'s, else the session's Section Analysis as
+/// it cuts the view on screen: a slice with both its walls, and not at all while it shows only
+/// outlines on the whole model (#40154).
 /// Each is turned to face the side that stays, which [`ModelBody::section`] keeps: what lies on a
 /// section plane's normal side is hidden, as in the viewport.
 fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
     let given: Vec<(Vec3, Vec3)> = match p.get("section") {
-        None => s.section.iter().map(|plane| (plane.origin, plane.normal)).collect(),
+        None => s.section_cuts().iter().map(|plane| (plane.origin, plane.normal)).collect(),
         Some(v) => {
             let planes: Vec<DxfSectionPlane> =
                 serde_json::from_value(v.clone()).map_err(|_| bad(CMD, "section must be a list of planes, each with an origin and a normal"))?;
@@ -224,16 +233,26 @@ fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
             planes.into_iter().map(|plane| (Vec3::from(plane.origin), Vec3::from(plane.normal))).collect()
         }
     };
-    given
-        .into_iter()
-        .map(|(origin, normal)| {
-            let usable = origin.is_finite() && normal.is_finite() && [normal.x, normal.y, normal.z].iter().any(|c| c.abs() > 1e-12);
-            usable
-                .then(|| Plane::from_normal(origin, -normal))
-                .flatten()
-                .ok_or_else(|| bad(CMD, "a section plane needs a finite origin and a normal that isn't zero"))
-        })
-        .collect()
+    given.into_iter().map(|(origin, normal)| kept_side(origin, normal)).collect()
+}
+
+/// A section's plane turned to face the side that stays.
+fn kept_side(origin: Vec3, normal: Vec3) -> Result<Plane> {
+    let usable = origin.is_finite() && normal.is_finite() && [normal.x, normal.y, normal.z].iter().any(|c| c.abs() > 1e-12);
+    usable
+        .then(|| Plane::from_normal(origin, -normal))
+        .flatten()
+        .ok_or_else(|| bad(CMD, "a section plane needs a finite origin and a normal that isn't zero"))
+}
+
+/// The planes that leave each cut face of the session's Section Analysis, while it shows those
+/// alone (#40154, [`Session::section_faces`]), turned as [`section_planes`] turns them. None for
+/// a `section` of the export's own, which cuts the model open.
+fn cut_face_planes(s: &Session, p: &Value) -> Result<Vec<Vec<Plane>>> {
+    if p.get("section").is_some() {
+        return Ok(Vec::new());
+    }
+    s.section_faces().iter().map(|face| face.iter().map(|c| kept_side(c.origin, c.normal)).collect()).collect()
 }
 
 /// `world` with each body `shown` picks cut by every one of `planes`, the side each faces kept
@@ -247,7 +266,9 @@ fn sectioned(
     shown: impl Fn(&ModelBody) -> bool,
     cut: impl Fn(&ModelBody, &Plane) -> solidcraft_doc::Result<Option<ModelBody>> + Sync,
 ) -> Result<(Arc<ModelState>, usize)> {
-    let Some((first, rest)) = planes.split_first() else { return Ok((world, 0)) };
+    if planes.is_empty() {
+        return Ok((world, 0));
+    }
     let mut meshes = 0;
     let mut to_cut = Vec::new();
     for (index, body) in world.bodies.iter().enumerate() {
@@ -260,24 +281,8 @@ fn sectioned(
             to_cut.push((index, body));
         }
     }
-    // A body is cut where it lies, not cloned first: each cut makes a new body.
-    let cut_one = |body: &ModelBody| -> std::result::Result<Option<ModelBody>, String> {
-        let says = |e: solidcraft_doc::DocError| format!("the section can't cut {}: {e}", body.name);
-        let mut kept = cut(body, first).map_err(says)?;
-        for plane in rest {
-            let Some(whole) = &kept else { break };
-            kept = cut(whole, plane).map_err(says)?;
-        }
-        Ok(kept)
-    };
-    let outcomes: Vec<Result<Option<ModelBody>>> = if to_cut.len() > 1 {
-        solidcraft_kernel::map_with_local_pools(&to_cut, mesh_lines::WORKERS, |&(_, body)| Ok(cut_one(body)))
-            .into_iter()
-            .map(|outcome| outcome.map_err(crate::EngineError::from).and_then(|kept| kept.map_err(|e| bad(CMD, e))))
-            .collect()
-    } else {
-        to_cut.iter().map(|&(_, body)| cut_one(body).map_err(|e| bad(CMD, e))).collect()
-    };
+    let jobs: Vec<(&ModelBody, &[Plane])> = to_cut.iter().map(|&(_, body)| (body, planes)).collect();
+    let outcomes = cut_side_by_side(&jobs, cut);
     let mut state = ModelState::clone(&world);
     let mut keep = vec![true; state.bodies.len()];
     let mut left = 0;
@@ -297,6 +302,58 @@ fn sectioned(
     let mut kept = keep.into_iter();
     state.bodies.retain(|_| kept.next().unwrap_or(true));
     Ok((Arc::new(state), meshes))
+}
+
+/// `world` with each body `shown` picks replaced by its cut faces: for every one of `faces`, what
+/// its planes leave of the body ([`cut_face_planes`]), cut as [`sectioned`] cuts. And how many
+/// shown mesh bodies are left out, having no faces to cut.
+fn cut_faces(
+    world: Arc<ModelState>,
+    faces: &[Vec<Plane>],
+    shown: impl Fn(&ModelBody) -> bool,
+    cut: impl Fn(&ModelBody, &Plane) -> solidcraft_doc::Result<Option<ModelBody>> + Sync,
+) -> Result<(Arc<ModelState>, usize)> {
+    let (meshes, exact): (Vec<&ModelBody>, Vec<&ModelBody>) = world.bodies.iter().filter(|b| shown(b)).partition(|b| b.body.is_mesh());
+    let jobs: Vec<(&ModelBody, &[Plane])> = exact.iter().flat_map(|body| faces.iter().map(|face| (*body, face.as_slice()))).collect();
+    let pieces = cut_side_by_side(&jobs, cut).into_iter().collect::<Result<Vec<_>>>()?;
+    let mut state = ModelState::clone(&world);
+    state.bodies.retain(|b| !shown(b));
+    let hidden = state.bodies.len();
+    state.bodies.extend(pieces.into_iter().flatten());
+    if state.bodies.len() == hidden && hidden < world.bodies.len() {
+        return Err(bad(
+            CMD,
+            "the section shows only its cut faces and cuts no visible body that has exact faces: move its planes or show the model",
+        ));
+    }
+    Ok((Arc::new(state), meshes.len()))
+}
+
+/// What the planes of each of `jobs` leave of its body, cut by them in turn; none when nothing is
+/// left. The jobs run side by side, their outcomes in their order.
+fn cut_side_by_side(
+    jobs: &[(&ModelBody, &[Plane])],
+    cut: impl Fn(&ModelBody, &Plane) -> solidcraft_doc::Result<Option<ModelBody>> + Sync,
+) -> Vec<Result<Option<ModelBody>>> {
+    // A body is cut where it lies, not cloned first: each cut makes a new body.
+    let cut_one = |&(body, planes): &(&ModelBody, &[Plane])| -> std::result::Result<Option<ModelBody>, String> {
+        let says = |e: solidcraft_doc::DocError| format!("the section can't cut {}: {e}", body.name);
+        let Some((first, rest)) = planes.split_first() else { return Ok(Some(body.clone())) };
+        let mut kept = cut(body, first).map_err(says)?;
+        for plane in rest {
+            let Some(whole) = &kept else { break };
+            kept = cut(whole, plane).map_err(says)?;
+        }
+        Ok(kept)
+    };
+    if jobs.len() > 1 {
+        solidcraft_kernel::map_with_local_pools(jobs, mesh_lines::WORKERS, |job| Ok(cut_one(job)))
+            .into_iter()
+            .map(|outcome| outcome.map_err(crate::EngineError::from).and_then(|kept| kept.map_err(|e| bad(CMD, e))))
+            .collect()
+    } else {
+        jobs.iter().map(|job| cut_one(job).map_err(|e| bad(CMD, e))).collect()
+    }
 }
 
 /// What a refusal of the view's lines says here, with what to do about it in a DXF's terms.

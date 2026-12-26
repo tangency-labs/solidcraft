@@ -960,6 +960,7 @@ pub(crate) fn view_scene_for(
 struct ViewLook {
     palette: solidcraft_engine::view::Palette,
     section: Vec<solidcraft_engine::SectionPlane>,
+    show_as: solidcraft_engine::SectionShow,
     plain_cap: bool,
     one_hatch: bool,
     guides: solidcraft_engine::view::Guides,
@@ -968,8 +969,9 @@ struct ViewLook {
 impl ViewLook {
     /// The active design's look, as the viewport shows it.
     fn of(app: &SolveApp, guides: solidcraft_engine::view::Guides) -> ViewLook {
-        let section = crate::viewport::section_planes(app);
-        ViewLook::with(app.viewport_dark(), &app.preferences, section, !crate::viewport::section_hatch(app), guides)
+        let section = crate::viewport::section_show::drawn(app);
+        let look = ViewLook::with(app.viewport_dark(), &app.preferences, section, !crate::viewport::section_hatch(app), guides);
+        ViewLook { show_as: crate::viewport::section_show::show(app), ..look }
     }
 
     /// A background design tab's look (its own section state).
@@ -979,7 +981,8 @@ impl ViewLook {
         dark: bool,
         guides: solidcraft_engine::view::Guides,
     ) -> ViewLook {
-        ViewLook::with(dark, preferences, session.section_cuts(), !session.section_hatch, guides)
+        let look = ViewLook::with(dark, preferences, session.section_drawn(), !session.section_hatch, guides);
+        ViewLook { show_as: session.section_show, ..look }
     }
 
     fn with(
@@ -996,11 +999,20 @@ impl ViewLook {
             palette.background_middle = middle.map(|[r, g, b]| solidcraft_viewport::Rgb(r, g, b));
         }
         let one_hatch = preferences.section_hatch == crate::prefs::SectionHatch::One;
-        ViewLook { palette, section, plain_cap, one_hatch, guides }
+        ViewLook { palette, section, show_as: Default::default(), plain_cap, one_hatch, guides }
     }
 
     /// `session` seen by `cam` in this look.
     fn scene(&self, session: &solidcraft_engine::Session, cam: &Camera) -> Result<solidcraft_viewport::Scene, String> {
+        // An open dialog's choice, or a sketch's Slice, stands in for the session's own.
+        let mut copy = None;
+        let session = if self.show_as == session.section_show {
+            session
+        } else {
+            let copy = copy.insert(session.drawn_copy());
+            copy.section_show = self.show_as;
+            &*copy
+        };
         let mut scene = solidcraft_engine::view::scene_with_thread_markings(
             session,
             cam,

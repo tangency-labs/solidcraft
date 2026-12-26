@@ -8104,11 +8104,17 @@ mod tests {
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
         let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
-        doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
+        doc.saved_sections.push(solidcraft_doc::SavedSection {
+            name: "Wall".into(),
+            planes: vec![plane.clone()],
+            hatch: true,
+            show_as: Default::default(),
+        });
         doc.saved_sections.push(solidcraft_doc::SavedSection {
             name: "Hidden".into(),
             planes: vec![solidcraft_doc::SavedSectionPlane { hidden: true, ..plane }],
             hatch: false,
+            show_as: solidcraft_doc::SectionShow::Outline,
         });
         let back = crate::read_design(&crate::write_design(&doc).unwrap()).unwrap();
         assert_eq!(back.saved_sections, doc.saved_sections);

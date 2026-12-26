@@ -232,7 +232,7 @@ fn render_over<const DRAW: bool>(
             .meshes
             .iter()
             .enumerate()
-            .filter(|(_, m)| (DRAW || m.shown > 0.0) && (m.glass() == pass.glass() || (!pass.glass() && cut_glass(m))))
+            .filter(|(_, m)| if m.glass() == pass.glass() { DRAW || m.shown > 0.0 } else { !pass.glass() && cut_glass(m) })
             .collect();
         if !pass.glass() && !scene.clip.is_empty() {
             meshes.sort_by_key(|(_, m)| !m.closed);

@@ -767,6 +767,17 @@ two planes share an angle. Hiding one plane leaves the others' hatch as it is. W
 each cut body is also hatched its own way, in a colour of its own and with the plane's stripes
 turned a quarter round where needed, so bodies whose cuts touch never look alike.
 
+**Show** in the dialog says what the section draws of the model:
+
+- **Cut model**: the model cut open, with its cut faces and their outlines. New sections start so.
+- **Cut face**: only the cut faces and their outlines, as on a sheet; the model is hidden. The cut
+  of a single plane shows from both sides.
+- **Outline**: the whole model, uncut, with the outline of each body's cut drawn over it, also
+  where it runs inside the model. Clicks pick the model as if there were no section.
+
+The choice goes for every plane of the section, a hidden body has neither cut face nor outline,
+and a saved section remembers it.
+
 - The toolbar's **Section Analysis** starts a new section on a plane or planar face; its arrow
   and **Distance** move the cut. A positive distance cuts more away: into the part from a face,
   against the normal of a plane (below XY, for instance). A negative one moves the cut the other
@@ -794,6 +805,8 @@ Scripts use `inspect.section`: a `plane` replaces the section, `add: true` adds 
 plane ids, `folder: false` and `folder: true` hide and show the Analysis folder, and `clear: true`
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
+`show_as` is `"model"`, `"face"` or `"outline"` (**Show** in the dialog); given alone it changes
+the section on show, and pictures from scripts and the command line draw the section the same way.
 
 `inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
 from the exact faces, without showing a section or changing the one on show. For each body it

@@ -342,6 +342,7 @@ fn section_view(app: &mut SolveApp, on: Sel) {
     if let Some(d) = app.dialog.as_mut()
         && let crate::dialogs::Kind::Section { add, flip, hatch, edit, .. } = &mut d.kind
     {
+        d.extra.remove("show_as");
         // A new section, beside any on show; it starts with their hatch. It replaces no plane:
         // a recalled dialog may still hold the plane it edited last.
         (*add, *flip, *edit) = (true, false, None);

@@ -289,6 +289,208 @@ fn the_hatch_option_carries_through_the_section() {
     assert!(matches!(d, Some(crate::dialogs::Kind::Section { hatch: false, .. })), "{d:?}");
 }
 
+/// Picks `option` of the open Section Analysis dialog's Show choice, as a person does.
+fn choose_show(h: &mut Harness, option: &str) {
+    h.step(&json!({"click": {"handle": "dialog:section.show_as"}})).unwrap();
+    h.step(&json!({"click": {"handle": format!("dialog:section.show_as:{option}")}})).unwrap();
+    h.frames(2);
+}
+
+/// Show in the dialog (#40154): each choice previews at once, in the view and in its picture,
+/// Save keeps it with the section and its saved one, and the saved section opens on it.
+#[test]
+fn the_dialogs_show_choice_previews_and_is_saved() {
+    use crate::viewport::{build_scene, section_planes, section_show};
+    use solidcraft_engine::SectionShow;
+    let mut h = box_in_view();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "-15 mm");
+    h.frames(2);
+    assert_eq!((section_show::show(&h.app), section_planes(&h.app).len()), (SectionShow::Model, 1));
+    let bodies = |h: &Harness| {
+        let sc = build_scene(&h.app);
+        sc.blocks.len() + sc.planned.len() + sc.instanced.len()
+    };
+    let overlaid = |h: &Harness| build_scene(&h.app).overlay.len();
+    let picture = |h: &Harness| crate::control::view_scene(&h.app, solidcraft_engine::view::Guides::default()).unwrap();
+    let (model, over) = (bodies(&h), overlaid(&h));
+    assert!(model > 0 && build_scene(&h.app).cut_glass.is_empty());
+
+    choose_show(&mut h, "section.show_face");
+    assert_eq!(section_show::show(&h.app), SectionShow::Face);
+    assert_eq!(bodies(&h), 0, "the model is hidden");
+    assert!(!build_scene(&h.app).cut_glass.is_empty(), "its cut face is not");
+    assert_eq!(picture(&h).meshes[0].shown, 0.0, "nor in a picture");
+
+    choose_show(&mut h, "section.show_outline");
+    assert!(section_planes(&h.app).is_empty() && section_show::drawn(&h.app).len() == 1, "nothing is cut away");
+    assert_eq!(bodies(&h), model, "the whole model");
+    assert!(overlaid(&h) > over, "with the outline over it");
+    let drawn = picture(&h);
+    assert!(drawn.clip.is_empty() && drawn.lines.iter().any(|l| l.on_top && l.width == 1.6), "in a picture too");
+    assert!(h.app.session.section.is_empty(), "all of it a preview");
+
+    ok(&mut h);
+    assert_eq!((h.app.session.section.len(), h.app.session.section_show), (1, SectionShow::Outline));
+    let saved = h.app.session.doc.saved_sections[0].clone();
+    assert_eq!(saved.show_as, SectionShow::Outline);
+
+    // A new section starts with the model cut open; the saved one opens as it was.
+    h.app.run("inspect.section", json!({"clear": true})).unwrap();
+    h.app.dialog = None;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    h.frames(2);
+    assert_eq!(section_show::show(&h.app), SectionShow::Model);
+    h.app.dialog = None;
+    crate::dialogs::edit_saved_section(&mut h.app, &saved.name);
+    h.frames(2);
+    assert_eq!(section_show::show(&h.app), SectionShow::Outline);
+
+    // While another saved section with the same plane is on show, too: each keeps its own.
+    h.app.dialog = None;
+    h.app.run("inspect.section.show", json!({"section": saved.name})).unwrap();
+    h.app.run("inspect.section", json!({"show_as": "model"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name": "Twin"})).unwrap();
+    crate::dialogs::edit_saved_section(&mut h.app, &saved.name);
+    h.frames(2);
+    assert_eq!(section_show::show(&h.app), SectionShow::Outline);
+    ok(&mut h);
+    let kept: Vec<_> = h.app.session.doc.saved_sections.iter().map(|x| (x.name.as_str(), x.show_as)).collect();
+    assert_eq!(kept, [(saved.name.as_str(), SectionShow::Outline), ("Twin", SectionShow::Model)]);
+}
+
+/// Two saved sections on one plane that differ in what they show (#40154): the one on show is the
+/// one Edit saves and the browser lights, and the other one's eye switches to it.
+#[test]
+fn of_two_saved_sections_on_one_plane_the_one_on_show_is_edited() {
+    use crate::browser::{saved_section_shown, set_saved_section_shown};
+    use solidcraft_engine::SectionShow;
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
+    h.app.run("inspect.section.save", json!({"name": "Open"})).unwrap();
+    h.app.run("inspect.section", json!({"show_as": "face"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name": "Faces"})).unwrap();
+    let of = |h: &Harness| crate::dialogs::saved_section_of(&h.app, h.app.session.section.first().unwrap());
+    let lit = |h: &Harness| ["Open", "Faces"].map(|name| saved_section_shown(&h.app, name));
+    assert_eq!((of(&h).as_deref(), lit(&h)), (Some("Faces"), [false, true]));
+
+    crate::dialogs::edit_section(&mut h.app);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("saved"), Some(&json!("Faces")));
+    set_offset(&mut h, "2 mm");
+    ok(&mut h);
+    let saved = |h: &Harness| h.app.session.doc.saved_sections.iter().map(|x| (x.name.clone(), x.show_as, x.planes[0].origin.y)).collect::<Vec<_>>();
+    let kept = saved(&h);
+    assert_eq!((kept[0].0.as_str(), kept[0].1, kept[0].2), ("Open", SectionShow::Model, 15.0), "untouched");
+    assert_eq!((kept[1].0.as_str(), kept[1].1), ("Faces", SectionShow::Face));
+    assert!((kept[1].2 - 15.0).abs() > 1.0, "moved: {kept:?}");
+
+    // On one plane again, the eye of the one not on show switches to it.
+    h.app.run("inspect.section.show", json!({"section": "Open"})).unwrap();
+    h.app.run("inspect.section", json!({"show_as": "face"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name": "Faces"})).unwrap();
+    set_saved_section_shown(&mut h.app, "Open", true);
+    assert_eq!((h.app.session.section.len(), h.app.session.section_show), (1, SectionShow::Model));
+    assert_eq!((of(&h).as_deref(), lit(&h)), (Some("Open"), [true, false]));
+    // Neither shows only outlines: the cut is still both of them.
+    h.app.run("inspect.section", json!({"show_as": "outline"})).unwrap();
+    assert_eq!((of(&h).as_deref(), lit(&h)), (Some("Open"), [true, true]));
+}
+
+/// An edit's preview follows the Show choice too (#40154): with Cut face the resized box is there
+/// only for its cut, its twelve triangles in the section's stream, and with the others whole again.
+#[test]
+fn a_preview_shows_only_its_cut_face_with_the_show_choice() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    let Some(crate::dialogs::Kind::Primitive { fields, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the box's dialog") };
+    fields[0].1 = "50 mm".into();
+    let box_vertices = 12 * 3 * crate::gpu::TRI_SIZE;
+    for show in ["model", "face", "outline"] {
+        h.app.session.execute("inspect.section", &json!({"show_as": show})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        h.frames(2);
+        while (h.app.preview.busy || !h.app.preview.active) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.frames(2);
+        }
+        assert!(h.app.preview.active && !h.app.preview.busy, "{show}: {:?}", h.app.preview.error);
+        let sc = h.app.preview.slot.lock().unwrap().clone().unwrap();
+        let (faces, edges) = (sc.tris.len() + sc.open_tris.len() + sc.glass.len() + sc.ghost.len(), sc.lines.len() + sc.hidden.len());
+        if show == "face" {
+            assert_eq!((faces, edges, sc.cut_glass.len()), (0, 0, box_vertices), "{show}");
+        } else {
+            assert_eq!((faces, sc.cut_glass.len()), (box_vertices, 0), "{show}");
+            assert!(edges > 0, "{show}");
+        }
+    }
+}
+
+/// A click goes to what the Show choice shows (#40154): the cut face where there is one, and
+/// under an outline the model, as if there were no section.
+#[test]
+fn a_click_picks_what_the_show_choice_shows() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
+    h.frames(2);
+    let off = "Turn Off Section View".to_string();
+    assert!(menu_at(&mut h, [10.0, 15.0, 10.0]).contains(&off), "the cut face");
+    h.app.run("inspect.section", json!({"show_as": "face"})).unwrap();
+    h.frames(2);
+    assert!(menu_at(&mut h, [10.0, 15.0, 10.0]).contains(&off), "the cut face alone");
+    // From behind too, and it stands for the section's own plane there.
+    crate::context_menu::close(&mut h.app);
+    let front = h.app.cam;
+    h.app.cam.yaw += std::f64::consts::PI;
+    h.frames(2);
+    let p = h.at(&json!({"world": [10, 15, 10]})).unwrap();
+    let behind = crate::view_pick::section_plane_at(&h.app, pos2(p[0] as f32, p[1] as f32)).expect("the cut face from behind");
+    assert_eq!((behind.origin.y, behind.normal.y), (15.0, 1.0));
+    h.app.cam = front;
+    h.app.run("inspect.section", json!({"show_as": "outline"})).unwrap();
+    h.frames(2);
+    let labels = menu_at(&mut h, [10.0, 0.0, 10.0]);
+    assert!(labels.iter().any(|l| l == "Section View") && !labels.contains(&off), "the front face: {labels:?}");
+}
+
+/// While only the cut faces show, the hidden body does not come back in lines and faces because
+/// its row is hovered, or because it or an edge of it is selected (#40154).
+#[test]
+fn a_hidden_model_is_not_lit_beside_its_cut_face() {
+    use solidcraft_engine::Sel;
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
+    let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    let edge = Sel::Edge { body: body.clone(), index: 0, point: h.app.session.world_state().unwrap().bodies[0].mesh().edges[0][0] };
+    let lit = |h: &Harness| {
+        let sc = crate::viewport::build_highlight(&h.app).merged();
+        let drawn = [&sc.tris, &sc.trans, &sc.glass, &sc.lines, &sc.hidden, &sc.overlay, &sc.xray, &sc.hover_faces].map(|x| x.len());
+        let whole = [sc.hover_blocks.len(), sc.selected_blocks.len(), sc.recoloured.len(), sc.lit_edges.len(), sc.planned.len()];
+        let shared = [&sc.hover_instanced, &sc.selected_instanced, &sc.lit_instanced_edges, &sc.lit_instanced_hidden].map(|x| x.len());
+        (drawn, whole, shared, [sc.hover_planned.len(), sc.selected_planned.len()], sc.hover_body.is_some())
+    };
+    let feedback = |h: &mut Harness, show: &str| {
+        h.app.run("inspect.section", json!({"show_as": show})).unwrap();
+        h.app.session.selection.clear();
+        h.app.viewport.hover_bodies.clear();
+        let nothing = lit(h);
+        h.app.viewport.hover_bodies = vec![body.clone()];
+        let mut found = vec![lit(h) != nothing];
+        h.app.viewport.hover_bodies.clear();
+        for sel in [Sel::Body { name: body.clone() }, edge.clone()] {
+            h.app.session.selection = vec![sel];
+            found.push(lit(h) != nothing);
+        }
+        found
+    };
+    assert_eq!(feedback(&mut h, "model"), [true; 3]);
+    assert_eq!(feedback(&mut h, "face"), [false; 3]);
+}
+
 /// One section per dialog: Save keeps a new one beside the sections on show, as a saved section
 /// of the design; Done throws it away. Save waits for a plane (#2410).
 #[test]

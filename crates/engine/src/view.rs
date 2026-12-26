@@ -37,7 +37,7 @@ impl GridDrawContext {
 
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
-use crate::{EngineError, Result, SectionPlane, Sel, Session};
+use crate::{EngineError, Result, SectionPlane, SectionShow, Sel, Session};
 
 /// The automatic build plate for the visible model in one build direction.
 pub(crate) struct OverhangPlate {
@@ -1245,11 +1245,12 @@ pub fn component_color(s: &Session, component: u64) -> Option<[u8; 3]> {
 /// The scene for a headless render, cut by the session's section. A model that cannot be placed
 /// is the error.
 pub fn scene(s: &Session, cam: &Camera) -> Result<Scene> {
-    scene_with_section(s, cam, &s.section_cuts())
+    scene_with_section(s, cam, &s.section_drawn())
 }
 
-/// The scene for a headless render, cut by `section` (its cuts, a slice as its two walls:
-/// [`crate::section_cuts`]) instead of the session's:
+/// The scene for a headless render, cut by `section` (its walls, a slice as its two:
+/// [`Session::section_drawn`]) instead of the session's, drawn as the session's is
+/// ([`Session::section_show`]):
 /// the app passes the cut its viewport shows (an open Section Analysis dialog's preview, a
 /// sketch's Slice), so model renders match the window.
 pub fn scene_with_section(s: &Session, cam: &Camera, section: &[SectionPlane]) -> Result<Scene> {
@@ -1369,7 +1370,7 @@ pub fn scene_with_guides(s: &Session, cam: &Camera, section: &[SectionPlane], gu
 /// Callers can use the same pixel sampler as a GPU viewport without changing the
 /// body, grid, appearance, section or sketch styling policies of [`scene`].
 pub fn scene_with_sketch_sampler(s: &Session, cam: &Camera, sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>) -> Result<Scene> {
-    scene_with_section_and_sketch_sampler(s, cam, &s.section_cuts(), sampler)
+    scene_with_section_and_sketch_sampler(s, cam, &s.section_drawn(), sampler)
 }
 
 /// A headless scene with an explicit section and supplied sketch display paths.
@@ -1469,11 +1470,15 @@ fn build_scene(
     let st = s.drawn_world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
+    // Only the cut faces and their outlines, or the whole model with the outlines over it.
+    let faces_only = s.section_show == SectionShow::Face && !section.is_empty();
+    let outlines_only = s.section_show == SectionShow::Outline;
+    let cuts: &[SectionPlane] = if outlines_only { &[] } else { &section };
     let mut sc = Scene {
         background: Some(p.background),
         background_middle: p.background_middle,
-        clip: section.iter().map(|c| c.clip()).collect(),
-        clip_hatch: section.iter().map(SectionPlane::hatch).collect(),
+        clip: cuts.iter().map(|c| c.clip()).collect(),
+        clip_hatch: cuts.iter().map(SectionPlane::hatch).collect(),
         cap: Some(p.cap),
         plain_cap: !s.section_hatch,
         part_hatch: Some([p.cap, p.hatch[0], p.hatch[1]]),
@@ -1556,7 +1561,7 @@ fn build_scene(
         .collect();
     let mut thread_markings = cosmetic_threads.then(|| crate::cosmetic_threads::Markings::new(&st.threads));
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
-    let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
+    let mut cut_parts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
     // A body at 0% display opacity (`browser.opacity`) is not drawn, so it is not meshed for it.
     let body_paths = track_motions.then(|| solidcraft_doc::world_body_paths(&s.doc, &s.model.state()));
     let mut tracked_ok = track_motions
@@ -1596,7 +1601,10 @@ fn build_scene(
             0
         };
         // How much of its opacity the body is shown with.
-        let shown = s.display_opacity(&body.name) as f32;
+        let display = s.display_opacity(&body.name) as f32;
+        // Shown with nothing of it, a closed body leaves its cut face alone, as a see-through one
+        // has an opaque cut.
+        let shown = if faces_only { 0.0 } else { display };
         let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
         let mesh = body.mesh();
         // The body's appearance (or imported colour) and faces with looks of their own, as in
@@ -1650,7 +1658,7 @@ fn build_scene(
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
             if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
         };
-        let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
+        let cut_solid = !cuts.is_empty() && body.is_closed() && opacity * display >= solidcraft_viewport::SEE_THROUGH;
         let thickness = matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
             .then(|| s.thickness_map(body))
             .flatten()
@@ -1682,7 +1690,7 @@ fn build_scene(
             }
         }
         for (i, e) in mesh.edges.iter().enumerate() {
-            if !mesh.shaded_edge_visible(i) {
+            if faces_only || !mesh.shaded_edge_visible(i) {
                 continue;
             }
             sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: shown, width: 1.2, on_top: false, motion_slot });
@@ -1692,28 +1700,40 @@ fn build_scene(
         let mut segments = Vec::new();
         for (i, c) in section.iter().enumerate() {
             let cut = section_segments(&mesh, c.origin, c.normal);
+            // Nothing is cut away: each plane's whole outline, over the model.
+            if outlines_only {
+                sc.lines.extend(cut.into_iter().map(|(a, b)| SceneLine {
+                    points: vec![a, b],
+                    color: p.edge,
+                    alpha: display,
+                    width: 1.6,
+                    on_top: true,
+                    motion_slot: 0,
+                }));
+                continue;
+            }
             let creases = if section.len() > 1 { section_creases(&cut, &section, i, section_nudge(&mesh)) } else { Vec::new() };
             for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &section, i)).chain(creases) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false, motion_slot: 0 });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: display, width: 1.6, on_top: false, motion_slot: 0 });
                 segments.push((a, b));
             }
         }
         if cut_solid && !segments.is_empty() {
-            cuts.push((at, solidcraft_viewport::hatch::seed(&body.name), segments));
+            cut_parts.push((at, solidcraft_viewport::hatch::seed(&body.name), segments));
         }
     }
     // Parts are told apart on the first plane: a cut by another plane is seen along it there.
     if let Some(n) = section.first().map(|c| c.normal) {
         let parts: Vec<solidcraft_viewport::hatch::CutPart> =
-            cuts.iter().map(|(_, seed, segments)| solidcraft_viewport::hatch::CutPart { seed: *seed, segments }).collect();
-        for ((at, _, _), hatch) in cuts.iter().zip(solidcraft_viewport::hatch::hatches(&parts, n)) {
+            cut_parts.iter().map(|(_, seed, segments)| solidcraft_viewport::hatch::CutPart { seed: *seed, segments }).collect();
+        for ((at, _, _), hatch) in cut_parts.iter().zip(solidcraft_viewport::hatch::hatches(&parts, n)) {
             if let Some(m) = sc.meshes.get_mut(*at) {
                 m.hatch = hatch;
             }
         }
     }
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
-    for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
+    for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().filter(|_| !faces_only).flat_map(|lines| lines.iter()) {
         tracked_ok = false;
         sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
     }
@@ -1785,6 +1805,20 @@ pub fn outline_part(a: Vec3, b: Vec3, planes: &[SectionPlane], own: usize) -> Op
             (false, true) => hi = hi.min(da / (da - db)),
         }
     }
+    // A wall facing this one can lie nearer behind it than the nudge goes, which would take the
+    // outline out of the slab between them: it goes no deeper than the slab's middle. The thinnest
+    // slab ([`crate::SLICE_MIN_MM`]) has one outline there, not one for each wall.
+    let at = |v: Vec3| [v.x, v.y, v.z];
+    let depth = |from: Vec3, p: Vec3| solidcraft_kernel::affine::distance_along(at(from), at(c.normal), at(p));
+    let mut beyond = 0.0f64;
+    for (i, d) in planes.iter().enumerate().filter(|(i, d)| *i != own && d.normal == -c.normal) {
+        let room = depth(d.origin, pa);
+        if i < own && room < crate::SLICE_MIN_MM * 1.001 {
+            return None;
+        }
+        beyond = beyond.max(depth(a, c.origin) - room / 2.0);
+    }
+    let [a, b] = [a, b].map(|p| if beyond > 0.0 { solidcraft_kernel::form_maths::translate(p, c.normal, beyond) } else { p });
     (lo < hi).then(|| (a + (b - a) * lo, a + (b - a) * hi))
 }
 
@@ -2485,6 +2519,146 @@ mod tests {
         assert!(sc.grid.iter().any(|l| l.color == colors::GRID), "the grid is not part of the origin");
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": true})).unwrap();
         assert_eq!(shown(&s), axes);
+    }
+
+    /// The block and pin of #40154 cut at Y 18, the pin's axis: what each Show choice draws. By
+    /// hand, the block's cut is two rectangles 22 × 30 (1320 mm², 208 mm round) beside its 16 mm
+    /// hole, and the pin's one 10 × 20 (200 mm², 60 mm round).
+    #[test]
+    fn the_show_choice_draws_the_cut_model_its_faces_or_its_outlines() {
+        let mut s = Session::default();
+        for (id, p) in [
+            ("solid.box", json!({"length": 60, "width": 36, "height": 30, "body_name": "Block"})),
+            ("solid.cylinder", json!({"radius": 8, "height": 30, "base": [30, 18, 0], "operation": "cut"})),
+            ("solid.cylinder", json!({"radius": 5, "height": 20, "base": [30, 18, 5], "body_name": "Pin"})),
+            ("inspect.section", json!({"plane": "XZ", "at": 18, "flip": true})),
+        ] {
+            s.execute(id, &p).unwrap();
+        }
+        // Face on, from the side the section opens and from behind: the area the picture covers.
+        let guides = Guides { grid: false, axes: false, ..Guides::default() };
+        let picture = |s: &Session, view: solidcraft_viewport::StandardView| {
+            let mut cam = home_camera(s).unwrap();
+            (cam.target, cam.fov) = (Vec3::new(30.0, 18.0, 15.0), 0.0);
+            cam.set_view(view);
+            let mut sc = scene_with_guides(s, &cam, &s.section_drawn(), guides).unwrap();
+            let outlines: Vec<(Vec<Vec3>, bool)> = sc.lines.iter().filter(|l| l.width == 1.6).map(|l| (l.points.clone(), l.on_top)).collect();
+            sc.lines.clear();
+            let img = solidcraft_viewport::render_transparent(&sc, &cam, 600, 600);
+            let px = 2.0 * cam.half_height() / 600.0;
+            (img.rgba.chunks(4).map(|p| f64::from(p[3]) / 255.0).sum::<f64>() * px * px, outlines)
+        };
+        // The length of the outlines on the plane itself (they are drawn a hair to its kept side,
+        // `section_nudge`: under 0.01 mm here), and whether each point has two ends. A cut face
+        // alone has one outline for its two walls.
+        let round = |outlines: &[(Vec<Vec3>, bool)]| -> f64 {
+            let on: Vec<[Vec3; 2]> = outlines
+                .iter()
+                .filter_map(|l| <[Vec3; 2]>::try_from(l.0.clone()).ok())
+                .filter(|l| l.iter().all(|p| (p.y - 18.0).abs() < 0.01))
+                .collect();
+            for end in on.iter().flatten() {
+                let ends = on.iter().flatten().filter(|p| (**p - *end).len() < 1e-3).count();
+                assert!(ends >= 2, "an outline ends open at {end:?}");
+            }
+            on.iter().map(|[a, b]| (*b - *a).len()).sum()
+        };
+        let near = |got: f64, want: f64, by: f64, what: &str| assert!((got - want).abs() < by, "{what}: {got}, not {want}");
+        use solidcraft_viewport::StandardView::{Back, Front};
+
+        // The model cut open: the hole's far half closes the picture.
+        let (area, outlines) = picture(&s, Front);
+        near(area, 1800.0, 20.0, "cut model");
+        near(round(&outlines), 268.0, 0.3, "cut model outlines");
+
+        s.execute("inspect.section", &json!({"show_as": "face"})).unwrap();
+        for view in [Front, Back] {
+            let (area, outlines) = picture(&s, view);
+            near(area, 1520.0, 20.0, "cut faces");
+            near(round(&outlines), 268.0, 0.3, "cut faces' outlines");
+        }
+
+        s.execute("inspect.section", &json!({"show_as": "outline"})).unwrap();
+        let sc = scene(&s, &home_camera(&s).unwrap()).unwrap();
+        assert!(sc.clip.is_empty() && sc.meshes.iter().all(|m| m.shown == 1.0), "the whole model");
+        let (_, outlines) = picture(&s, Front);
+        near(round(&outlines), 268.0, 0.3, "outlines");
+        assert!(outlines.iter().all(|l| l.1), "seen through the model");
+
+        // A hidden body has neither.
+        s.execute("browser.visibility", &json!({"items": ["Pin"], "visible": false})).unwrap();
+        near(round(&picture(&s, Front).1), 208.0, 0.3, "the block's outlines");
+        s.execute("inspect.section", &json!({"show_as": "face"})).unwrap();
+        let (area, outlines) = picture(&s, Front);
+        near(area, 1320.0, 20.0, "the block's cut faces");
+        near(round(&outlines), 208.0, 0.3, "the block's cut faces' outlines");
+    }
+
+    /// The sliver behind a cut face shown alone, and a slice of no thickness, are thinner than the
+    /// hair a large body's outlines are set back by: they stay inside it, where neither wall clips
+    /// them, once for both walls. By hand: a cut of 2000 × 500 mm is 5000 mm round.
+    #[test]
+    fn the_show_choice_keeps_the_outlines_of_a_large_body() {
+        for cut in [json!({"plane": "XZ", "at": 500, "show_as": "face"}), json!({"plane": "XZ", "at": 500, "slice": 0})] {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 2000, "width": 1000, "height": 500})).unwrap();
+            s.execute("inspect.section", &cut).unwrap();
+            let walls = s.section_drawn();
+            assert_eq!(walls.len(), 2, "{cut}");
+            let sc = scene(&s, &home_camera(&s).unwrap()).unwrap();
+            let lines: Vec<&SceneLine> = sc.lines.iter().filter(|l| l.width == 1.6 && l.color == Palette::DEFAULT.edge).collect();
+            let round: f64 = lines.iter().map(|l| (l.points[1] - l.points[0]).len()).sum();
+            assert!((round - 5000.0).abs() < 0.01, "{cut}: {round}");
+            assert!(lines.iter().flat_map(|l| &l.points).all(|p| walls.iter().all(|w| w.keeps(*p, 0.0))), "{cut}");
+        }
+    }
+
+    /// Two parts that touch, cut open or as their cut faces alone: each has its own hatch in a
+    /// picture, in the colours its scene carries. With only the outlines nothing is hatched.
+    #[test]
+    fn the_show_choice_keeps_touching_parts_apart_by_their_hatch() {
+        let mut s = Session::default();
+        for x in [0, 20] {
+            s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 20, "corner": [x, 0, 0], "operation": "new"})).unwrap();
+        }
+        let plane = json!({"origin": [0, 15, 0], "normal": [0, -1, 0]});
+        let cam = home_camera(&s).unwrap();
+        let mut hatches = |show: &str| {
+            s.execute("inspect.section", &json!({"plane": plane, "show_as": show})).unwrap();
+            scene(&s, &cam).unwrap().meshes.iter().map(|m| m.hatch).collect::<Vec<_>>()
+        };
+        let [cut_open, faces, outlines] = ["model", "face", "outline"].map(|show| hatches(show));
+        assert_eq!(cut_open.len(), 2);
+        assert_ne!(cut_open[0], cut_open[1]);
+        assert_eq!(faces, cut_open);
+        assert_eq!(outlines, vec![Default::default(); 2]);
+    }
+
+    /// Two planes, each with its own cut: a 40 × 30 × 20 box cut at Y 15 and X 20. As cut faces,
+    /// the part of each cut the other plane keeps; as outlines, each whole cut.
+    #[test]
+    fn the_show_choice_goes_for_every_plane_of_the_section() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("inspect.section", &json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}, "show_as": "outline"})).unwrap();
+        s.execute("inspect.section", &json!({"plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}, "add": true})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        let round = |s: &Session| -> f64 {
+            scene(s, &cam)
+                .unwrap()
+                .lines
+                .iter()
+                .filter(|l| l.width == 1.6 && l.color == Palette::DEFAULT.edge)
+                .map(|l| (l.points[1] - l.points[0]).len())
+                .sum()
+        };
+        assert!((round(&s) - (120.0 + 100.0)).abs() < 0.01, "two whole cuts, 40 × 20 and 30 × 20: {}", round(&s));
+        s.execute("inspect.section", &json!({"show_as": "face"})).unwrap();
+        let sc = scene(&s, &cam).unwrap();
+        assert_eq!((sc.clip.len(), sc.meshes[0].shown), (2, 0.0), "both planes cut, and the body shows only there");
+        // Of the first cut X 0 to 20, of the second Y 15 to 30, and the edge they meet on.
+        let want = (20.0 + 20.0 + 20.0) + (15.0 + 15.0 + 20.0) + 20.0;
+        assert!((round(&s) - want).abs() < 0.01, "{} is not {want}", round(&s));
     }
 
     /// A section cuts the headless scene: the clip plane and the cap colour, and the outline

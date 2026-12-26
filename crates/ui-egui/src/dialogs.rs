@@ -11192,6 +11192,7 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         return;
     };
     let edit = Some(plane.id);
+    crate::viewport::section_show::follow_section(d);
     if let Some(name) = saved_section_of(app, &plane) {
         d.extra.insert("saved".into(), json!(name));
     }
@@ -11424,6 +11425,7 @@ pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog) {
     let Some(plane) = planes.max_by_key(|plane| plane.id) else { return };
     let edit = (app.session.section.len() + app.session.section_hidden.len() > 1).then_some(plane.id);
     section_from_geometry(d, *plane, app.session.section_hatch, edit);
+    crate::viewport::section_show::follow_section(d);
 }
 
 fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
@@ -11466,9 +11468,11 @@ fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p: &solidcraf
     same_cut((c.origin, c.normal), (p.origin, p.normal)) && app.session.section_slices.get(&c.id).copied() == p.slice
 }
 
-/// The saved section a plane of the section is (one of its planes is that cut), if any.
+/// The saved section a plane of the section is (one of its planes is that cut), if any: of several
+/// with that cut, the first that shows of the model what the section on show does (#40154).
 pub(crate) fn saved_section_of(app: &SolveApp, c: &solidcraft_engine::SectionPlane) -> Option<String> {
-    app.session.doc.saved_sections.iter().find(|x| x.planes.iter().any(|p| !p.hidden && same_plane(app, c, p))).map(|x| x.name.clone())
+    let cut = app.session.doc.saved_sections.iter().filter(|x| x.planes.iter().any(|p| !p.hidden && same_plane(app, c, p)));
+    cut.min_by_key(|x| x.show_as != app.session.section_show).map(|x| x.name.clone())
 }
 
 /// The planes of the section a saved section is, on show or hidden.
@@ -11490,9 +11494,14 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
         edit_section_plane(app, Some(c.id));
         // A saved section always opens on its plane, if not as a dialog left it, as it stands.
         let hatch = app.session.section_hatch;
+        let saved = app.session.doc.saved_sections.iter().find(|x| x.name == name);
         if let Some(d) = app.dialog.as_mut()
             && matches!(d.kind, Kind::Section { .. })
         {
+            // What it shows is its own: the section on show may be another one with this plane.
+            if let Some(saved) = saved {
+                crate::viewport::section_show::choose(d, saved);
+            }
             if !d.extra.contains_key("plane") && !d.inputs.first().is_some_and(|i| !i.items.is_empty()) {
                 section_from_geometry(d, c, hatch, Some(c.id));
                 if let Some(&t) = app.session.section_slices.get(&c.id) {
@@ -11510,6 +11519,7 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
     let Some(mut d) = app.dialog.take() else { return };
     if matches!(d.kind, Kind::Section { .. }) {
         section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
+        crate::viewport::section_show::choose(&mut d, &saved);
         if let Some(t) = p.slice {
             set_section_slice(&mut d, t);
         }
@@ -13295,6 +13305,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 Some(id) => p["replace"] = json!(id),
                 None => p["add"] = json!(true),
             }
+            crate::viewport::section_show::ask(d, &mut p);
             ("inspect.section", p)
         }
         Kind::Move { .. } => return crate::dialogs_move::commands(app, d),
