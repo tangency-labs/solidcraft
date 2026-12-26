@@ -2599,24 +2599,30 @@ fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
 /// sewn back where they shared edges, so that a trim undone across a seam leaves the seam
 /// joined. Where that can't be sewn for one face alone, the face is untrimmed in place as
 /// before, so what built before still builds, and `notes` says when and why that left it apart
-/// from the faces beside it ([`ExtendNote::BoundsLeftApart`]); work stopped is passed on. A face
-/// already on its bounds is refused.
+/// from the faces beside it ([`ExtendNote::BoundsLeftApart`]). Several are refused with the reason
+/// ([`not_sewn_back`]), a failure of the kernel sewing them among them. Work stopped is passed on.
+/// A face already on its bounds is refused.
 fn back_to_bounds(body: &Body, faces: &[usize], notes: &mut Vec<ExtendNote>) -> Result<Body> {
     if body.face_count() == 1 {
         let [face] = faces else { return Err(KernelError::Invalid("pick edges of the sheet's one face".into())) };
         return untrimmed_in_place(body, *face);
     }
-    let sewn = sewn_back_to_bounds(body, faces);
-    let [face] = faces else { return sewn?.map_err(not_sewn_back) };
-    let why = match sewn {
+    let mut alone = untrimmed_alone(body, faces);
+    if faces.len() > 1 {
+        // One of several that can't go back is refused in its own words: it is not the sewing.
+        alone = Ok(alone?);
+    }
+    let why = match alone.and_then(|alone| sewn_back_to_bounds(body, faces, &alone)) {
         Ok(Ok(out)) => return Ok(out),
         Ok(Err(why)) => why,
         Err(e) if falls_back(&e) => BoundsApart::NotSewn { why: e.failed_words().unwrap_or_else(|| e.to_string()) },
         Err(e) => return Err(e),
     };
+    let [face] = faces else { return Err(not_sewn_back(why)) };
     let out = untrimmed_in_place(body, *face)?;
-    // A face that shared no edge has none to lose, and is not said to be left apart.
-    if joining_edges(out.record()) < joining_edges(body.record()) {
+    // A face that shared no edge and no corner has none to lose, and is not said to be left apart.
+    // One held by a corner alone comes off as a shell of its own.
+    if joining_edges(out.record()) < joining_edges(body.record()) || out.shell_count() > body.shell_count() {
         notes.push(ExtendNote::BoundsLeftApart { why });
     }
     Ok(out)
@@ -2665,9 +2671,19 @@ fn already_on_bounds() -> KernelError {
     KernelError::Invalid("the edge already lies on its surface's bounds".into())
 }
 
-/// The faces `faces` of `body` (a sheet of several) each untrimmed alone on its surface's box
-/// ([`untrimmed_in_place`] of the face taken out of the body), and every group of faces that
-/// shared edges sewn back together, each face the face it was: picked ones bounded differently,
+/// The faces `faces` of `body` each taken out of it and untrimmed alone on its surface's box
+/// ([`untrimmed_in_place`]).
+fn untrimmed_alone(body: &Body, faces: &[usize]) -> Result<BTreeMap<usize, Body>> {
+    let mut alone = BTreeMap::new();
+    for &f in faces {
+        alone.insert(f, untrimmed_in_place(&crate::surfaces::taken(body, body.record(), &[(f, false)])?, 0)?);
+    }
+    Ok(alone)
+}
+
+/// The faces `faces` of `body` (a sheet of several) on their surfaces' bounds, each as it is in
+/// `alone` ([`untrimmed_alone`]), and every group of faces that shared edges sewn back together,
+/// each face the face it was: picked ones bounded differently,
 /// the others kept. The sewing splits an edge where another piece's vertex lies inside it
 /// ([`crate::surfaces::sewn_split`]), so a face untrimmed past the end of the edge it shared
 /// with a face left trimmed is sewn to it along that edge and runs on free past its end; beside a
@@ -2676,19 +2692,12 @@ fn already_on_bounds() -> KernelError {
 /// as they were ([`not_as_before`]), or a face is held to the others by a corner the sewing would
 /// not keep ([`held_by_a_corner`]), why: nothing is left apart here ([`back_to_bounds`] does that,
 /// for one face alone).
-fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<std::result::Result<Body, BoundsApart>> {
+fn sewn_back_to_bounds(body: &Body, faces: &[usize], alone: &BTreeMap<usize, Body>) -> Result<std::result::Result<Body, BoundsApart>> {
     let r = body.record();
     // Each picked face apart, and the faces kept where edges of theirs still join them.
     let parts = connected_without(r, faces);
-    if held_by_a_corner(r, &parts) {
-        return Ok(Err(BoundsApart::HeldByACorner));
-    }
     // Where a seam of the body itself is split already, it stays so.
     let split_before: Vec<[f64; 3]> = split_seams(r, Some, faces).into_iter().filter_map(|v| r.vertices.get(v)).map(|v| v.point).collect();
-    let mut alone: BTreeMap<usize, Body> = BTreeMap::new();
-    for &f in faces {
-        alone.insert(f, untrimmed_in_place(&crate::surfaces::taken(body, r, &[(f, false)])?, 0)?);
-    }
     let mut joined = Vec::new();
     for group in connected_faces(r) {
         let mut pieces: Vec<Piece> =
@@ -2708,8 +2717,10 @@ fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<std::result::Resu
     if out.face_count() != body.face_count() {
         return Err(failed("bounds", "a face was lost sewing the faces back"));
     }
-    Ok(match not_as_before(body, &out, &alone)? {
+    Ok(match not_as_before(body, &out, alone)? {
         Some(why) => Err(why),
+        // Said last: a face that would part all the same is told that.
+        None if held_by_a_corner(r, &parts) => Err(BoundsApart::HeldByACorner),
         None => Ok(out),
     })
 }
@@ -2946,15 +2957,17 @@ fn record_edges<'a>(r: &'a brep::Brep, of: &[usize]) -> Result<Vec<&'a brep::Edg
 }
 
 /// Whether the whole of edge `e` (of any body) lies on the edges `on` of `b`, on one of them or on
-/// several end to end, within `tol` and the edges' own tolerances.
+/// several end to end, within `tol` and the edges' own tolerances. Edges out of its reach are not
+/// asked ([`crate::intersection::edges_in_reach`]).
 fn lies_on(b: &Body, on: &[usize], e: &brep::Edge, tol: f64) -> Result<bool> {
-    if on.is_empty() {
+    let own = on.iter().filter_map(|i| b.record().edges.get(*i)).map(|e| e.tolerance).fold(e.tolerance, f64::max);
+    let near = crate::intersection::edges_in_reach(b, on, e, tol + own);
+    if near.is_empty() {
         return Ok(false);
     }
     let form = b.ops_body().ok_or_else(|| failed("bounds", "the surface has no solidcore form"))?;
     let (ops, order) = &*form;
-    let own = on.iter().filter_map(|i| b.record().edges.get(*i)).map(|e| e.tolerance).fold(e.tolerance, f64::max);
-    ops.curve_on_edges_together(order, on, e.parameters(), e.interval, tol + own).map_err(|err| failed("bounds", err.to_string()))
+    ops.curve_on_edges_together(order, &near, e.parameters(), e.interval, tol + own).map_err(|err| failed("bounds", err.to_string()))
 }
 
 /// Whether one of `edges` lies on the edges `on` of `b` ([`lies_on`]).
@@ -4944,13 +4957,19 @@ mod tests {
     ///
     /// A and C both back on their bounds, C reaches down to z = 10 and lies on the seam of A and B:
     /// three sides on 10…20, two of which the sewing joins, which two being up to how the walls
-    /// were drawn. Whichever they are, it is refused; with A and C sewn there, A and B would be
-    /// sewn along half of what they were and B left open on the rest. A alone goes back sewn to both:
+    /// were drawn. Whichever they are, it is refused. With A and C sewn there, A and B are sewn along
+    /// half of what they were, and that is the reason given; with A and B sewn, C lies along their
+    /// seam; and in some drawings the kernel fails to sew them, which is said as a refusal too, not
+    /// in the kernel's words alone. Some drawing gives each of the first two, so that both ways are
+    /// tried. A alone goes back sewn to both:
     /// 1375 mm² and 5 + 4 + 5 − 2 = 12 edges. C alone is left apart, 1392 mm² in two shells, with
     /// a word, as 0.73.0 built it without.
     #[test]
     fn a_seam_sewn_back_in_part_is_refused_however_the_walls_are_drawn() {
         let (slant_a, slant_c) = (Vec3::new(4.0, 0.0, 29.0), Vec3::new(0.0, 2.5, 15.0));
+        let reasons =
+            ["don't meet again along the edges they shared", "would lie along an edge of another face", "could not be sewn back on their bounds"];
+        let mut given = [0; 3];
         for drawn in 0..64 {
             let a = [(0.0, 0.0), (20.0, 0.0), (20.0, 30.0), (8.0, 30.0), (0.0, 28.0)];
             let b = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)];
@@ -4962,7 +4981,9 @@ mod tests {
             assert!(rel(area(&sewn), 1367.0) < 1e-9, "{drawn}: {}", area(&sewn));
             assert_eq!(counts(&sewn), (3, 1, 14), "{drawn}");
             let both = extend_surface(&sewn, &[slant_a, slant_c], &with(ExtendMode::Natural, ExtendLimit::Bounds, true));
-            assert!(matches!(both, Err(KernelError::Invalid(_))), "{drawn}: {:?}", both.map(|b| (area(&b), counts(&b))));
+            let Err(KernelError::Invalid(why)) = &both else { panic!("{drawn}: {:?}", both.as_ref().map(|b| (area(b), counts(b)))) };
+            let which = reasons.iter().position(|r| why.contains(r));
+            given[which.unwrap_or_else(|| panic!("{drawn}: {why}"))] += 1;
             let (out, said) = back(&sewn, &[slant_a]);
             assert!(rel(area(&out), 1375.0) < 1e-9, "{drawn}: {}", area(&out));
             assert_eq!((counts(&out), said), ((3, 1, 12), vec![]), "{drawn}");
@@ -4970,6 +4991,7 @@ mod tests {
             assert!(rel(area(&out), 1392.0) < 1e-9, "{drawn}: {}", area(&out));
             assert_eq!((out.face_count(), out.shell_count(), said.len()), (3, 2, 1), "{drawn}: {said:?}");
         }
+        assert!(given[0] > 0 && given[1] > 0, "parted, lying along, not sewn: {given:?}");
     }
 
     /// A wall kept is asked about too. A, 20 wide and 0…20 high in x = 0, its top slanted down to
@@ -5043,6 +5065,16 @@ mod tests {
     /// join, and the third wall would come off the axis's ends without a word. So it is left apart
     /// itself, with why, as 0.73.0 built it without: two shells, 11 + 4 = 15 edges, 8 + 4 = 12
     /// vertices. Two faces at once are refused for it.
+    ///
+    /// The second wall's far top corner cut off too (800 − 32 mm²): 2936 mm², 16 edges, 12
+    /// vertices. That wall back alone (2968 mm²) is left apart with the same reason, whether it is
+    /// one of the two sewn on the axis or the one held there, which shares no edge to lose: two
+    /// shells, 13 vertices, and 16 edges in the first case, 15 in the second.
+    ///
+    /// The reason does not hide another: beside the walls of
+    /// [`a_seam_sewn_back_in_part_is_refused_however_the_walls_are_drawn`], a fourth 10 by 10
+    /// touching A's far top corner only (1367 + 100 mm², one shell, 14 + 4 = 18 edges). C back on
+    /// its bounds would not be sewn as it was with or without that one, and is told so.
     #[test]
     fn a_wall_held_by_corners_alone_is_not_let_go() {
         let rectangle = [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)];
@@ -5065,15 +5097,49 @@ mod tests {
                 assert_eq!(said, [ExtendNote::BoundsLeftApart { why: BoundsApart::HeldByACorner }], "{order:?} {drawn}");
             }
         }
-        let walls = [
-            standing(Vec3::ZERO, Vec3::X, &rectangle, 0),
-            standing(Vec3::ZERO, Vec3::Y, &slanted, 0),
-            standing(Vec3::ZERO, Vec3::new(-3.0, -4.0, 0.0), &rectangle, 0),
-            fourth,
-        ];
-        let sewn = crate::stitch(&walls.iter().collect::<Vec<_>>(), 0.0).unwrap();
-        let both = extend_surface(&sewn, &[corner, Vec3::new(0.0, 36.0, 16.0)], &with(ExtendMode::Natural, ExtendLimit::Bounds, true));
-        assert!(matches!(&both, Err(KernelError::Invalid(m)) if m.contains("held to the others by a corner alone")), "{:?}", both.err());
+        let far = Vec3::new(0.0, 36.0, 16.0);
+        for order in ORDERS {
+            let walls = [
+                standing(Vec3::ZERO, Vec3::X, &rectangle, 0),
+                standing(Vec3::ZERO, Vec3::Y, &slanted, 0),
+                standing(Vec3::ZERO, Vec3::new(-3.0, -4.0, 0.0), &rectangle, 0),
+            ];
+            let in_order: Vec<&Body> = order.iter().filter_map(|i| walls.get(*i)).chain([&fourth]).collect();
+            let sewn = crate::stitch(&in_order, 0.0).unwrap();
+            assert!(rel(area(&sewn), 2936.0) < 1e-9, "{order:?}: {}", area(&sewn));
+            assert_eq!(shape(&sewn), ((4, 1, 16), 12), "{order:?}");
+            let (out, said) = back(&sewn, &[far]);
+            assert!(rel(area(&out), 2968.0) < 1e-9, "{order:?}: {}", area(&out));
+            // The last two listed are the two the kernel sews.
+            let edges = if order[0] == 1 { 15 } else { 16 };
+            assert_eq!(shape(&out), ((4, 2, edges), 13), "{order:?}");
+            assert_eq!(said, [ExtendNote::BoundsLeftApart { why: BoundsApart::HeldByACorner }], "{order:?}");
+            let both = extend_surface(&sewn, &[corner, far], &with(ExtendMode::Natural, ExtendLimit::Bounds, true));
+            let held = matches!(&both, Err(KernelError::Invalid(m)) if m.contains("held to the others by a corner alone"));
+            assert!(held, "{order:?}: {:?}", both.map(|b| shape(&b)));
+        }
+        let a = [(0.0, 0.0), (20.0, 0.0), (20.0, 30.0), (8.0, 30.0), (0.0, 28.0)];
+        let b = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)];
+        let c = [(0.0, 20.0), (5.0, 10.0), (20.0, 10.0), (20.0, 30.0), (0.0, 30.0)];
+        let touching = [(0.0, 30.0), (10.0, 30.0), (10.0, 40.0), (0.0, 40.0)];
+        for drawn in 0..4 {
+            let sewn = crate::stitch(
+                &[
+                    &standing(Vec3::ZERO, Vec3::X, &a, 0),
+                    &standing(Vec3::ZERO, Vec3::new(-3.0, -4.0, 0.0), &b, 0),
+                    &standing(Vec3::ZERO, Vec3::Y, &c, drawn),
+                    &standing(Vec3::new(20.0, 0.0, 0.0), Vec3::Y, &touching, 0),
+                ],
+                0.0,
+            )
+            .unwrap();
+            assert!(rel(area(&sewn), 1467.0) < 1e-9, "{drawn}: {}", area(&sewn));
+            assert_eq!(shape(&sewn), ((4, 1, 18), 15), "{drawn}");
+            let (out, said) = back(&sewn, &[Vec3::new(0.0, 2.5, 15.0)]);
+            assert!(rel(area(&out), 1492.0) < 1e-9, "{drawn}: {}", area(&out));
+            let [ExtendNote::BoundsLeftApart { why }] = said.as_slice() else { panic!("{drawn}: {said:?}") };
+            assert_ne!(*why, BoundsApart::HeldByACorner, "{drawn}");
+        }
     }
 
     /// A seam split before stays split there. A, 20 by 0…20 in y = 0 with its top slanted down to

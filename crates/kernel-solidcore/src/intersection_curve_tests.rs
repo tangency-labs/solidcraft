@@ -262,6 +262,35 @@ fn a_web_with_a_stepped_foot_meets_the_base_along_its_whole_length_in_either_ord
     }
 }
 
+/// A closed rim is found on the other body whichever way it runs. A tube of radius 10 about z, z
+/// from 0 to 20, stands inside on the bottom of a box 60 by 60 by z from 0 to 10 and leaves through
+/// its top: two circles, at z = 10, new to both, and at z = 0, the tube's own rim. The tube is drawn
+/// on the plane seen from above or from below, where its circle runs the other way round.
+#[test]
+fn a_tube_standing_in_a_box_meets_it_in_two_circles_whichever_way_it_is_drawn() {
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    use std::f64::consts::TAU;
+    let block = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 10.0)).unwrap();
+    let under = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y * -1.0 };
+    for (drawn, plane, from, to) in [("from above", Plane::XY, 0.0, 20.0), ("from below", under, -20.0, 0.0)] {
+        let round = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: TAU };
+        let tube = crate::extrude_sheet(&plane, &[vec![round]], from, to).unwrap();
+        for (order, a, b, own) in [("tube first", &tube, &block, true), ("box first", &block, &tube, false)] {
+            let edges = crate::intersection::meeting_edges(a, None, b, None, 1e-2).unwrap();
+            let mut at = Vec::new();
+            for e in &edges {
+                let z = e.points[0].z.round();
+                let off = e.points.iter().map(|p| (p.dist(Vec3::new(0.0, 0.0, p.z)) - 10.0).abs().max((p.z - z).abs())).fold(0.0, f64::max);
+                assert!(off < 1e-5, "{drawn}, {order}: {off} off the circle at {z}");
+                assert!(e.points[0].dist(*e.points.last().unwrap()) < 1e-5, "{drawn}, {order}: closed at {z}");
+                at.push((z, e.on_own_edge));
+            }
+            at.sort_by(|l, r| l.0.total_cmp(&r.0));
+            assert_eq!(at, [(0.0, own), (10.0, false)], "{drawn}, {order}");
+        }
+    }
+}
+
 /// #37151: two boxes that touch over part of a face each. The upper is [0, 10]² by z from 0 to 10,
 /// the lower [5, 15]² by z from -10 to 0, so they touch over the square [5, 10]² at z = 0. Its sides
 /// x = 5 and y = 5 are the lower box's edges and x = 10 and y = 10 the upper one's, each 5 long. The
