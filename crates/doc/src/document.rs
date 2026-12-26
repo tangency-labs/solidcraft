@@ -2834,6 +2834,16 @@ pub enum FeatureKind {
         gauge: Expr,
         #[walk(length = "End Clearance")]
         end_clearance: Expr,
+        /// What goes through the holes; a plate saved before fixings holds bolts.
+        #[serde(default, skip_serializing_if = "crate::joint_plate::Fixing::is_bolt")]
+        fixing: crate::joint_plate::Fixing,
+        /// A setscrew's thread ("M12") without a rule set; with one, the thread is its bolt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+        /// The rule set the plate follows; none checks geometry only.
+        /// Boxed: the snapshot is large and would bloat every `FeatureKind`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rules: Option<Box<crate::joint_rules::Use>>,
     },
     /// Plates closing open ends of frame members (#4003), one body per end, each the outside of
     /// the member's profile, optionally set in from its edge.

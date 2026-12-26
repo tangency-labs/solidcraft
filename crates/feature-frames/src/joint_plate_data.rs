@@ -1,7 +1,8 @@
 //! A joint plate as data (#21885): a joint's frame and its member lines' axes ([`Joint`],
 //! [`Axes`]), each member's body measured in its own frame ([`Measured`]), the layout asked for
 //! ([`Settings`], [`HoleSettings`], [`Edges`], [`Lines`], [`Sides`]) and the plates and packers
-//! laid out ([`Layout`], [`Slab`], [`Note`]).
+//! laid out ([`Layout`], [`Slab`], [`Note`]), with each hole's axis and the depths it passes
+//! ([`HoleCut`]).
 //!
 //! These are the plain values of the `ops::frame_joint_plate` recipe, so an application can pass
 //! them without holding the layout's types. Plain data: finding the joint, laying the plates out
@@ -49,6 +50,8 @@ pub struct Measured {
     pub height: f64,
     /// The section's outer corner radius.
     pub outer_radius: f64,
+    /// The section's wall: how deep the member's near and far walls are.
+    pub wall: f64,
     /// The plate corner's distance from J along the member. Checked even when
     /// [`Settings::fit_holes`] is set, which replaces it: pass a valid placeholder then.
     pub reach: f64,
@@ -167,6 +170,27 @@ pub struct Layout {
     pub bare: Vec<usize>,
     /// The reaches used (fitted or given), in member order.
     pub reaches: Vec<f64>,
+    /// Each hole's axis and the depths it passes, in the kernel's hole order.
+    pub holes: Vec<HoleCut>,
+}
+
+/// One hole's axis and the depth ranges it passes, each measured along `dir` from `origin`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoleCut {
+    /// The member it's on.
+    pub member: usize,
+    /// The hole centre on the near plate's outer face.
+    pub origin: Vec3,
+    /// The plate normal into the members.
+    pub dir: Vec3,
+    /// The near plate.
+    pub plate: (f64, f64),
+    /// The far plate, with [`Sides::Both`].
+    pub far_plate: Option<(f64, f64)>,
+    /// The member's near wall, under any packer.
+    pub near_wall: (f64, f64),
+    /// The member's far wall.
+    pub far_wall: (f64, f64),
 }
 
 #[cfg(test)]

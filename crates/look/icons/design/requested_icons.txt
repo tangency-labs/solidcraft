@@ -224,6 +224,7 @@ jog	false
 joint	false
 joint_folder	false
 joint_origin	false
+joint_plate	false
 kofi	false
 library	false
 line	false

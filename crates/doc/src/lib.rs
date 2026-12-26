@@ -89,6 +89,8 @@ pub use frame_source::FrameSource;
 pub use frame_source::{fill_frame_after_edit, fill_frame_after_move, fill_tools, frame_source};
 pub use inline_params::Defined;
 pub mod joint_plate;
+pub mod joint_rule_file;
+pub mod joint_rules;
 pub mod joints;
 pub mod json_budget;
 pub mod json_layout;

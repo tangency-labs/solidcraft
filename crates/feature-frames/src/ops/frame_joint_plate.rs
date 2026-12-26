@@ -21,8 +21,8 @@ const EXTRUDE_TOLERANCE: f64 = 1e-7;
 pub type Error = JointPlateFailure<KernelError>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub use crate::joint_plate::{Axes, Edges, Lines, Note};
-pub use crate::joint_plate_data::{Measured, Sides, Slab};
+pub use crate::joint_plate::{Axes, Edges, Lines, Note, stagger_gauge, stagger_pair};
+pub use crate::joint_plate_data::{HoleCut, Measured, Sides, Slab};
 
 /// A joint: the plate's frame (origin J on the picked face's plane, z its outward normal) and each
 /// member line's axes there, in line order.
@@ -90,6 +90,18 @@ pub struct Layout {
     pub bare: Vec<usize>,
     /// The reaches used (fitted or given), in member order.
     pub reaches: Vec<f64>,
+    /// Each hole's axis and the depths it passes ([`kj::hole_cuts`]), in the kernel's hole order.
+    pub holes: Vec<HoleCut>,
+}
+
+/// A point on the bore of `radius` that `cut` drills, half way through `depth` along its axis
+/// ([`kj::bore_point`]): where a tapped wall's thread is found.
+///
+/// # Errors
+///
+/// The kernel's refusals: a radius not positive, a depth not finite, an axis not of unit length.
+pub fn bore_point(cut: &HoleCut, radius: f64, depth: (f64, f64)) -> Result<Vec3> {
+    kj::bore_point(cut.origin, cut.dir, radius, depth).map_err(kernel)
 }
 
 impl Joint {
@@ -111,26 +123,31 @@ impl Settings {
     /// From its data (`joint_plate_data::Settings`), field for field;
     /// [`layout`] checks it.
     pub fn from_data(d: &data::Settings) -> Self {
+        // Destructured: a field added to the data can't be dropped here unnoticed.
+        let data::Settings { edges, setback, cutback, thickness, sides, holes, fit_holes } = *d;
         Settings {
-            edges: match d.edges {
+            edges: match edges {
                 data::Edges::Straight => Edges::Straight,
                 data::Edges::Arc => Edges::Arc,
             },
-            setback: d.setback,
-            cutback: d.cutback,
-            thickness: d.thickness,
-            sides: d.sides,
-            holes: d.holes.map(|h| HoleSettings {
-                d0: h.d0,
-                edge: h.edge,
-                pitch: h.pitch,
-                end_clear: h.end_clear,
-                lines: match h.lines {
-                    data::Lines::One => Lines::One,
-                    data::Lines::Two { gauge, staggered } => Lines::Two { gauge, staggered },
-                },
+            setback,
+            cutback,
+            thickness,
+            sides,
+            holes: holes.map(|h| {
+                let data::HoleSettings { d0, edge, pitch, end_clear, lines } = h;
+                HoleSettings {
+                    d0,
+                    edge,
+                    pitch,
+                    end_clear,
+                    lines: match lines {
+                        data::Lines::One => Lines::One,
+                        data::Lines::Two { gauge, staggered } => Lines::Two { gauge, staggered },
+                    },
+                }
             }),
-            fit_holes: d.fit_holes,
+            fit_holes,
         }
     }
 }
@@ -138,23 +155,25 @@ impl Settings {
 impl Layout {
     /// As data (`joint_plate_data::Layout`), field for field.
     pub fn data(self) -> data::Layout {
+        // Destructured: a field added here can't be dropped from the data unnoticed.
+        let Layout { plates, packers, far_packers, thin, far_thin, notes, short, bare, reaches, holes } = self;
         data::Layout {
-            plates: self.plates,
-            packers: self.packers,
-            far_packers: self.far_packers,
-            thin: self.thin,
-            far_thin: self.far_thin,
-            notes: self
-                .notes
+            plates,
+            packers,
+            far_packers,
+            thin,
+            far_thin,
+            notes: notes
                 .iter()
                 .map(|n| match n {
                     Note::ArcRefused => data::Note::ArcRefused,
                     Note::CutbackLimited => data::Note::CutbackLimited,
                 })
                 .collect(),
-            short: self.short,
-            bare: self.bare,
-            reaches: self.reaches,
+            short,
+            bare,
+            reaches,
+            holes,
         }
     }
 }
@@ -180,6 +199,14 @@ pub fn joint(face: &Plane, lines: &[(Vec3, Vec3)]) -> Result<Joint> {
     Ok(Joint { frame: j.frame.to_plane(), axes })
 }
 
+/// The joints in the picked face's plane: each a set of line indices, nearest `near` first.
+///
+/// # Errors
+/// The kernel's refusals ([`kj::find_joints`]) as [`Error::Refused`].
+pub fn find_joints(face: &Plane, lines: &[(Vec3, Vec3)], band: f64, near: Vec3) -> Result<Vec<Vec<usize>>> {
+    kj::find_joints(&kj::Frame::from_plane(face), lines, band, near).map_err(kernel)
+}
+
 /// The plates and packers at `joint` for its members `measured` (one per line, in line order).
 ///
 /// The near plate sits on the highest top h, from 0 to t on the joint frame moved to h; with
@@ -187,11 +214,13 @@ pub fn joint(face: &Plane, lines: &[(Vec3, Vec3)]) -> Result<Joint> {
 /// to l. A member whose top is under h by [`kj::MIN_PACKER`] or more gets near packers, less the
 /// hole circles, from its top to h on the joint frame; with both sides, one whose bottom is over
 /// l the same, from l to its bottom. A gap over 1e-6 mm and under the minimum is listed as thin.
+/// Each hole gets its axis and the plate and wall depths it passes ([`kj::hole_cuts`]).
 ///
 /// # Errors
 /// [`Error::Refused`] for a measured body count other than the line count, a hole count to fit
-/// of 0 or without holes, and the kernel's refusals (a thickness not positive, finite and within 1e6 mm
-/// and a member turned off square to the plate among them); the planar boolean's errors.
+/// of 0 or without holes, and the kernel's refusals (a thickness not positive, finite and within
+/// 1e6 mm, a member turned off square to the plate and a wall over half its member's depth among
+/// them); the planar boolean's errors.
 pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Result<Layout> {
     if measured.len() != joint.axes.len() {
         return Err(refused("one measured body per member line"));
@@ -208,6 +237,8 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
     let outline_spec = kj::OutlineSpec { edges: settings.edges, setback: settings.setback, cutback: settings.cutback };
     let hole_spec =
         settings.holes.map(|h| kj::HoleSpec { d0: h.d0, edge: h.edge, pitch: h.pitch, end_clear: h.end_clear, lines: h.lines, band: kj::Band::Flat });
+    // A hole as wide as a member's flat face, or wider, leaves that member without holes (in
+    // `bare`), as plates were built before their members were drilled.
     let (reaches, short) = match (settings.fit_holes, &hole_spec) {
         (None, _) => (members.iter().map(|m| m.reach).collect(), Vec::new()),
         (Some(0), _) => return Err(refused("a hole count to fit of at least 1")),
@@ -222,17 +253,33 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
     };
     let outline = kj::outline(&members, &outline_spec).map_err(kernel)?;
     let boundary = &outline.boundary;
-    let (region, bare) = match &hole_spec {
+    let (region, holes, bare) = match &hole_spec {
         Some(spec) => {
             let holes = kj::holes(&members, boundary, spec).map_err(kernel)?;
             let bare = (0..members.len()).filter(|i| !holes.iter().any(|h| h.member == *i)).collect();
-            (kj::plate_region(boundary, &holes, spec.d0).map_err(kernel)?, bare)
+            let region = kj::plate_region(boundary, &holes, spec.d0).map_err(kernel)?;
+            (region, holes, bare)
         }
-        None => (Region2 { outer: boundary.clone(), holes: Vec::new() }, Vec::new()),
+        None => (Region2 { outer: boundary.clone(), holes: Vec::new() }, Vec::new(), Vec::new()),
     };
     let circles: Vec<Region2> = region.holes.iter().map(|l| Region2 { outer: l.clone(), holes: Vec::new() }).collect();
 
     let frame = kj::Frame::from_plane(&joint.frame);
+    let walls: Vec<f64> = measured.iter().map(|m| m.wall).collect();
+    let both = settings.sides == Sides::Both;
+    let holes = kj::hole_cuts(&frame, &laid, &walls, &holes, settings.thickness, both)
+        .map_err(kernel)?
+        .into_iter()
+        .map(|c| HoleCut {
+            member: c.member,
+            origin: c.origin,
+            dir: c.dir,
+            plate: c.plate,
+            far_plate: c.far_plate,
+            near_wall: c.near_wall,
+            far_wall: c.far_wall,
+        })
+        .collect();
     let plate = |at: f64, (from, to): (f64, f64)| -> Result<Slab> {
         Ok(Slab { plane: kj::lifted(&frame, at).map_err(kernel)?.to_plane(), region: region.clone(), from, to })
     };
@@ -240,13 +287,13 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
     let near: Vec<_> = laid.iter().map(|l| (l.top, levels.top)).collect();
     let packers = side_packers(&members, &laid, boundary, &levels.near_gaps, &near, &circles, &joint.frame)?;
     let (mut far_packers, mut far_thin) = (Vec::new(), Vec::new());
-    if settings.sides == Sides::Both {
+    if both {
         plates.push(plate(levels.bottom, levels.far_plate)?);
         let far: Vec<_> = laid.iter().map(|l| (levels.bottom, l.bottom)).collect();
         far_packers = side_packers(&members, &laid, boundary, &levels.far_gaps, &far, &circles, &joint.frame)?;
         far_thin = kj::thin_gaps(&levels.far_gaps);
     }
-    Ok(Layout { plates, packers, far_packers, thin: kj::thin_gaps(&levels.near_gaps), far_thin, notes: outline.notes, short, bare, reaches })
+    Ok(Layout { plates, packers, far_packers, thin: kj::thin_gaps(&levels.near_gaps), far_thin, notes: outline.notes, short, bare, reaches, holes })
 }
 
 /// One side's packers on `plane`: each member's [`kj::packer_region`] pieces for `gaps`, cut back
