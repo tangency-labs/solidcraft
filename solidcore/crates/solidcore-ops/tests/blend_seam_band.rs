@@ -1414,6 +1414,73 @@ fn a_small_chamfer_on_a_steep_flat_has_one_size_wherever_the_seam_is() {
     }
 }
 
+/// solidcraft#40887: a tank (a cylinder r 20 up to z = 30, half a ball r 20 on it) with a pipe r 5
+/// along +X at height `h` through the smooth circle where the two meet, joined; the pipe's seam
+/// at `seam` degrees from straight down. The edge round the pipe is in four pieces, split at the
+/// circle (twice), at the ball's seam and at the pipe's.
+fn pipe_through_a_dome_s_circle(h: f64, seam: f64) -> Body {
+    let wall = seam_at(make_cylinder([0.0; 3], 20.0, 30.0).unwrap(), 90.0);
+    let dome = seam_at(make_sphere([0.0, 0.0, 30.0], 20.0).unwrap(), 0.0);
+    let tank = boolean(wall, dome, BooleanOp::Union).unwrap().unwrap();
+    let pipe = seam_at(make_cylinder([0.0; 3], 5.0, 40.0).unwrap(), seam);
+    // +Z to +X, +X to -Z
+    let lay = rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap();
+    let up = translation([0.0, 0.0, h]).unwrap();
+    pipe.transform(&then(&lay, &up).unwrap()).unwrap();
+    boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// solidcraft#40887: a round of 2 round the pipe of [`pipe_through_a_dome_s_circle`], the pipe's
+/// seam within the round's reach of the circle, so that the seam is moved off the short piece it
+/// leaves. The edge goes all the way round the pipe and leaves no gap for it, but the rounding of
+/// the pieces' ends left one of 2e-12 degrees between two of them: the seam went there, through
+/// the vertex on the circle, and the round was refused ("Corner Edge Computation Failure") or
+/// built, as the rounding fell.
+///
+/// The volume the round adds is the same wherever the seam is. It is the space between the ball
+/// and the two walls, integrated in the planes square to the path of the ball's centre (a point
+/// 22 from the tank's axis or the dome's centre and 7 from the pipe's axis), each plane's area
+/// weighted by its distance from the path's axis of curvature, to 2e-6.
+#[test]
+fn a_round_all_the_way_round_a_pipe_does_not_move_its_seam_onto_a_vertex() {
+    all_fixes();
+    // the circle's vertices are at 154.16, 143.13, 134.43 and 126.87 degrees each way
+    for (h, seam, want) in [
+        (25.5, 145.0, 20.00327),
+        (25.5, -153.0, 20.00327),
+        (26.0, 138.0, 19.70208),
+        (26.0, -144.0, 19.70208),
+        (26.5, -135.0, 19.38722),
+        (27.0, 125.13, 19.06503),
+    ] {
+        let b = pipe_through_a_dome_s_circle(h, seam);
+        let (k, brep) = kernel_copy(&b);
+        let picks: Vec<usize> = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                let interval = brep.edge(e).unwrap().interval;
+                let curve = edge::curve(&brep, e).unwrap().unwrap();
+                [0.0, 0.3, 0.7, 1.0].into_iter().all(|t| {
+                    let p = curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
+                    (p.y.hypot(p.z - h) - 5.0).abs() < 1e-4 && p.x < 21.0
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(picks.len(), 4, "height {h}, seam {seam}: the edge's pieces");
+        let before = volume(&b);
+        let (after, _) = blended_counts(&b, Blend::Round, 2.0, &picks)
+            .unwrap_or_else(|e| panic!("height {h}, seam {seam}: {e}"));
+        let added = after - before;
+        assert!(
+            (added - want).abs() < 1e-5,
+            "height {h}, seam {seam}: adds {added}, not {want}"
+        );
+    }
+}
+
 /// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
 /// from (0, -`d`, 5), its seam at `seam` degrees from +X, and a sphere r 1 about (0, 0, 5) cut.
 /// The channel leaves the face y = 0 at x = +-sqrt(0.81 - d^2) and runs over the socket's top.

@@ -1,0 +1,1 @@
+blend: a round or chamfer all the way round a cylinder no longer moves the cylinder's seam onto a vertex of the edge (#40887)
