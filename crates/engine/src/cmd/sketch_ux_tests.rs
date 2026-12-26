@@ -1392,6 +1392,41 @@ fn a_dragged_arc_end_never_wraps_through_its_start() {
     assert!(log.last().is_some_and(|&x| x > 330.0), "CCW calls: {log:?}");
 }
 
+/// #39568: a drag step that would wrap an arc is undone together with what the driven angle
+/// between the arc's radii read there. The end goes 70° on along the chord, in 5 steps of at most
+/// a quarter of the radius. From 330° the second ends at atan2(-0.43, 8.26) = -3.0°, a sweep of
+/// 357.0°, and the third would end at atan2(1.86, 8.06) = 13.0°, past the start: the drag stops at
+/// 357.0°. An angle left at the undone 13.0° would count as one below half a turn, so the next
+/// solve would swap its lines and read 3.0°. From 30° it is the same turned over: 3.0° stays, and
+/// the undone step reads 347.0°.
+#[test]
+fn a_driven_angle_stays_as_it_was_when_a_drag_undoes_a_step() {
+    for (sweep, to, stops) in [(330.0, 400.0, 357.0), (30.0, -40.0, 3.0)] {
+        let mut s = free_arc(sweep);
+        for (line, end) in [("la", "a1.start"), ("lb", "a1.end")] {
+            let at = pt(&s, end);
+            run(&mut s, "sketch.line", json!({"points": [[50, 50], [at.x, at.y]], "ids": [line], "connect": false}));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": "a1.center", "b": format!("{line}.start")}));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": end, "b": format!("{line}.end")}));
+        }
+        let id = s.active_sketch.unwrap();
+        let sk = s.doc_mut().sketch_mut(id).unwrap();
+        let lines = (sk.curve_index("la").unwrap(), sk.curve_index("lb").unwrap());
+        let angle = solidcraft_sketch::ConstraintKind::Angle { a: lines.0, b: lines.1, value: f64::to_radians(sweep), flip: false };
+        let k = sk.add_constraint(angle, None).unwrap();
+        sk.constraints.iter_mut().find(|c| c.id == k).unwrap().driven = true;
+        s.refresh();
+        drag(&mut s, "a1.end", on_arc(sweep), on_arc(to));
+        let left = sweep_deg(&s, "a1");
+        assert!((left - stops).abs() < 0.1, "from {sweep}°: the drag stops at {left}°");
+        let sk = sketch(&s);
+        let kind = &sk.constraints.iter().find(|c| c.id == k).unwrap().kind;
+        let solidcraft_sketch::ConstraintKind::Angle { a, b, value, .. } = *kind else { panic!("{kind:?}") };
+        assert_eq!((a, b), lines, "from {sweep}°: its lines keep their order");
+        assert!((value.to_degrees() - left).abs() < 1e-6, "from {sweep}°: it reads {}° on a sweep of {left}°", value.to_degrees());
+    }
+}
+
 /// A fillet (radius 5, tangent to both legs) whose second leg is dragged round the corner
 /// 90° → 174° → 14° → 90° in 2° calls stays inside the corner; with a 40 mm leg the leg turns
 /// over near 14° (the tangent length passes 40) and comes back on the way up.

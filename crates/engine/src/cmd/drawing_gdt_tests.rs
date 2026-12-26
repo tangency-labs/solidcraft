@@ -2852,6 +2852,71 @@ fn step_export_with_pmi_writes_an_angle_between_two_model_edges() {
     assert!((limits[0] + 0.25f64.to_radians()).abs() < 1e-12 && (limits[1] - 0.5f64.to_radians()).abs() < 1e-12, "{limits:?}");
 }
 
+/// #39568: an angle on an annotation plane between a block's bottom edge and its slanted top edge
+/// still reads 33.69° +1/-2 after a parameter leans that edge the other way, in the list and as the
+/// STEP file's nominal value (0.5880 rad, `.SMALL.`), and also where another dimension on the plane
+/// has lost what it measured.
+#[test]
+fn a_plane_angle_keeps_its_angle_when_an_edit_leans_its_edge_the_other_way() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "right", "expression": "100 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 100], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    for (line, length) in [("l2", json!("right")), ("l4", json!(60))] {
+        run(&mut s, "sketch.constraint.vertical", json!({"line": line}));
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": length}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 60}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 4, "height": 60, "base": [10, -30, -20], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"}),
+    );
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [30, 0, -80], "body": "Block"}, {"edge": [30, 0, 0], "body": "Block"}], "type": "angle", "tolerance": {"plus": 1, "minus": 2}}),
+    );
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [{"edge": [14, 0, -20], "body": "Block"}], "type": "diameter"}));
+    let reads = |s: &mut Session, hole: &str, when: &str| {
+        let dims = run(s, "annotation.list", json!({"kind": "dimension"}));
+        let read = |i: usize| (dims["items"][i]["text"].as_str().unwrap().to_owned(), dims["items"][i]["status"].as_str().unwrap().to_owned());
+        assert_eq!(read(0), ("33.6901° +1/-2".into(), "ok".into()), "{when}: {dims}");
+        assert_eq!(read(1).1, hole, "{when}: {dims}");
+    };
+    let set = |s: &mut Session, right: &str| run(s, "parameters.change", json!({"name": "right", "expression": right}));
+    reads(&mut s, "ok", "as dimensioned");
+    set(&mut s, "20 mm");
+    reads(&mut s, "ok", "leaning the other way");
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-leaning-angle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Block.step");
+    run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let location = ex.entities.values().find(|e| e.name() == "ANGULAR_LOCATION").unwrap();
+    assert_eq!(location.params()[4].as_enum(), Some("SMALL"), "{text}");
+    let nominal = ex
+        .entities
+        .values()
+        .filter(|e| e.has("PLANE_ANGLE_MEASURE_WITH_UNIT") && e.record("REPRESENTATION_ITEM").is_some_and(|r| r[0].as_str() == Some("nominal value")))
+        .map(|e| e.record("MEASURE_WITH_UNIT").unwrap()[0].as_f64().unwrap())
+        .collect::<Vec<_>>();
+    // atan(40 / 60) = 0.5880 rad = 33.69°.
+    assert!(nominal.len() == 1 && (nominal[0] - 0.588_002_603_547_567_5).abs() < 1e-9, "{nominal:?}");
+    set(&mut s, "100 mm");
+    reads(&mut s, "ok", "back again");
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    reads(&mut s, "lost", "with the hole gone");
+    set(&mut s, "20 mm");
+    reads(&mut s, "lost", "leaning the other way with the hole gone");
+}
+
 /// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
 /// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
 /// two side edges as a linear distance between those very edges, and the vertex-to-vertex height

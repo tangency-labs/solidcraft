@@ -773,6 +773,95 @@ fn line_tangent_to_circle_and_angles() {
     assert!(((q2 - p2).angle() - (PI / 6.0 + FRAC_PI_2)).abs() < 1e-6 || ((q2 - p2).angle() - (PI / 6.0 - FRAC_PI_2)).abs() < 1e-6);
 }
 
+/// Line `a` along x from the origin and line `b` from it at `at` degrees, every point fixed, with
+/// an angle between them. `inwards` draws `b` towards the corner, so the angle takes its flip.
+fn fixed_corner(at: f64, value: f64, driven: bool, inwards: bool) -> Sketch {
+    let mut sk = Sketch::new();
+    let corner = 0;
+    let (x, end) = (sk.add_point(v(10.0, 0.0), None).unwrap(), sk.add_point(v(7.0, 0.0), None).unwrap());
+    let a = sk.add_line_pts(corner, x, None).unwrap();
+    let b = if inwards { sk.add_line_pts(end, corner, None) } else { sk.add_line_pts(corner, end, None) }.unwrap();
+    sk.points.iter_mut().for_each(|p| p.fixed = true);
+    sk.add_constraint(ConstraintKind::Angle { a, b, value: value.to_radians(), flip: inwards }, None).unwrap();
+    sk.constraints[0].driven = driven;
+    turn_corner(&mut sk, at);
+    sk
+}
+
+/// Points line `b` of a [`fixed_corner`] at `at` degrees and solves.
+fn turn_corner(sk: &mut Sketch, at: f64) {
+    sk.points.last_mut().unwrap().pos = Vec2::from_angle(at.to_radians()) * 7.0;
+    let report = solve(sk);
+    assert!(report.ok(), "at {at}: {report:?}");
+}
+
+/// What the corner's angle is stored with, measures and is drawn over, in degrees: all the same.
+fn corner_reads(sk: &Sketch) -> f64 {
+    let k = &sk.constraints[0].kind;
+    let Some(DimFrame::Angular { sweep, .. }) = dim_frame(sk, k) else { panic!("no arc for {k:?}") };
+    let stored = k.value().unwrap();
+    let apart = (stored - measure_dimension(sk, k).unwrap()).abs().max((stored - sweep).abs());
+    assert!(apart < 1e-9, "stored {stored}, arc {sweep}: {k:?}");
+    stored.to_degrees()
+}
+
+/// #39568: a driven angle that reads the angle between its lines goes on doing so when they pass
+/// each other, either way, in line with each other and opposite: never 360° less it.
+#[test]
+fn a_driven_angle_reads_the_angle_between_its_lines_after_they_pass_each_other() {
+    for inwards in [false, true] {
+        let mut sk = fixed_corner(33.7, 33.7, true, inwards);
+        for (at, want) in [
+            (33.7, 33.7),
+            (-33.7, 33.7),
+            (33.7, 33.7),
+            (0.0, 0.0),
+            (-20.0, 20.0),
+            (-100.0, 100.0),
+            (100.0, 100.0),
+            (170.0, 170.0),
+            (190.0, 170.0),
+            (180.0, 180.0),
+            (170.0, 170.0),
+        ] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - want).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+            // A second solve of the same lines changes nothing, also where rounding could.
+            let settled = sk.constraints.clone();
+            assert!(solve(&mut sk).ok());
+            assert_eq!(sk.constraints, settled, "inwards {inwards}, at {at}");
+        }
+        // Made driving after they passed, it holds the lines where they are.
+        turn_corner(&mut sk, -33.7);
+        sk.constraints[0].driven = false;
+        assert!(solve(&mut sk).ok());
+        assert!((corner_reads(&sk) - 33.7).abs() < 1e-9);
+    }
+}
+
+/// #39568: an angle above 180° is only ever asked for. Typed, it keeps its lines and its value,
+/// and made driven it goes on reading the outside of the corner while that is above 180°. Once an
+/// edit brings it to 180° or less it is a driven angle like any other.
+#[test]
+fn an_angle_above_half_a_turn_stays_when_it_drives_and_when_it_is_made_driven() {
+    for inwards in [false, true] {
+        let mut sk = fixed_corner(270.0, 270.0, false, inwards);
+        let typed = sk.constraints.clone();
+        assert!((corner_reads(&sk) - 270.0).abs() < 1e-9);
+        assert_eq!(typed[0].kind, ConstraintKind::Angle { a: 0, b: 1, value: 270f64.to_radians(), flip: inwards }, "it stays as typed");
+        sk.constraints[0].driven = true;
+        for at in [270.0, 200.0, 326.3] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - at).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+        }
+        assert_eq!(sk.constraints[0].kind.indices(), typed[0].kind.indices(), "its lines keep their order");
+        for (at, want) in [(170.0, 170.0), (200.0, 160.0)] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - want).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+        }
+    }
+}
+
 #[test]
 fn midpoint_symmetry_point_on_curve_arc() {
     let mut sk = Sketch::new();
@@ -3007,6 +3096,40 @@ fn a_fillet_follows_its_corner_when_the_corner_mirrors() {
     assert!((sweep_deg(&sk, arc) - 90.0).abs() < 1e-6, "sweep {}", sweep_deg(&sk, arc));
     assert!(lines_leave_the_arc(&sk, arc, [l1, l2]));
     assert!(sk.center(arc).unwrap().dist(v(35.0, 15.0)) < 1e-6, "{:?}", sk.center(arc));
+}
+
+/// #39568: the corner above mirrors in two solves, and the first is given up. A driven angle is
+/// read from a line at the end of the arc (from (60, 10)) to one at the far end of the vertical
+/// line (from (60, -20)). Before, the lines point at 166.0° and 111.8°, so it reads 305.8°, chosen
+/// that way round. The first solve moves only the far end, to (40, -20): 180° - 166.0° = 14.0°. The
+/// second has the arc's end at (40, 5) as well: 180° - 194.0° = 346.0°. An angle left at the 14.0°
+/// that was given up would have its lines swapped there and read 14.0°.
+#[test]
+fn a_driven_angle_above_half_a_turn_stays_when_a_corner_mirrors_in_two_solves() {
+    let (mut sk, _, arc, _, _, far2) = filleted_corner();
+    let CurveKind::Arc { b: tb, .. } = sk.curves[arc].kind else { panic!() };
+    let [a, b] = [(v(60.0, 10.0), tb), (v(60.0, -20.0), far2)].map(|(from, to)| {
+        let p = sk.add_point(from, None).unwrap();
+        sk.points[p].fixed = true;
+        sk.add_line_pts(p, to, None).unwrap()
+    });
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Angle { a, b, value: 305.8f64.to_radians(), flip: false }, None).unwrap();
+    sk.constraints[k].driven = true;
+    let reads = |sk: &Sketch| match sk.constraints[k].kind {
+        ConstraintKind::Angle { a, b, value, .. } => (a, b, value.to_degrees()),
+        _ => panic!("{:?}", sk.constraints[k]),
+    };
+    assert!(solve(&mut sk).ok());
+    assert!((reads(&sk).2 - 305.838).abs() < 1e-3, "{:?}", reads(&sk));
+    let q = sk.add_point(v(40.0, -20.0), None).unwrap();
+    sk.points[q].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: far2, q }, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    assert!(sk.points[tb].pos.dist(v(40.0, 5.0)) < 1e-6, "the corner mirrored: {:?}", sk.points[tb].pos);
+    let (first, second, degrees) = reads(&sk);
+    assert_eq!((first, second), (a, b), "its lines keep their order");
+    assert!((degrees - 345.964).abs() < 1e-3, "{degrees}");
 }
 
 #[test]

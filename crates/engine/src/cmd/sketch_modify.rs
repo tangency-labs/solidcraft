@@ -2511,23 +2511,21 @@ fn grow_arc(sk: &mut Sketch, ci: usize, aim: ArcAim) -> Result<String> {
     if stop.is_some_and(|p| p == aim.far) || arc_end_held(sk, ci, aim.end) {
         return add_arc_extension(sk, ci, &aim, stop);
     }
-    // A free end moves along instead, if the solver lets it.
-    let original = sk.point(aim.end).unwrap_or_default();
-    if let Some(pt) = sk.points.get_mut(aim.end) {
+    // A free end moves along instead, if the solver lets it. It is tried on a copy: what the
+    // driven dimensions read in a place that is not kept goes with it.
+    let mut attempt = sk.clone();
+    if let Some(pt) = attempt.points.get_mut(aim.end) {
         pt.pos = aim.hit;
     }
-    let before = sk.points.iter().map(|p| p.pos).collect::<Vec<_>>();
     let hold = solidcraft_sketch::Hold { points: (0..sk.points.len()).filter(|i| *i != aim.end).collect(), radii: (0..sk.curves.len()).collect() };
-    let moved = solidcraft_sketch::solve_with(sk, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None).ok()
-        && sk.point(aim.end).is_some_and(|point| point.dist(aim.hit) <= TOL)
-        && sk.points.iter().enumerate().all(|(i, point)| i == aim.end || point.pos.dist(before[i]) <= TOL);
+    let moved = solidcraft_sketch::solve_with(&mut attempt, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None).ok()
+        && attempt.point(aim.end).is_some_and(|point| point.dist(aim.hit) <= TOL)
+        && attempt.points.iter().zip(&sk.points).enumerate().all(|(i, (point, was))| i == aim.end || point.pos.dist(was.pos) <= TOL);
     if !moved {
         // The solve could not put the end where it belongs: the extension is a new arc instead.
-        if let Some(pt) = sk.points.get_mut(aim.end) {
-            pt.pos = original;
-        }
         return add_arc_extension(sk, ci, &aim, stop);
     }
+    *sk = attempt;
     // Held to the point that is already there or to what else stopped it, the end stays on the
     // geometry it reached.
     if let Some(stop) = stop {

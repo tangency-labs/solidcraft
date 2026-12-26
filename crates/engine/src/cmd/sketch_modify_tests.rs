@@ -7320,6 +7320,54 @@ fn a_tangent_cap_follows_its_offset_when_the_source_length_changes() {
     check(&reopened, 70.0);
 }
 
+/// #39568: the solve for a new length fails against the old offset and is given up for another
+/// from the source alone. A driven angle runs from the line between a point placed at the height,
+/// 10 mm beside the source's end, and that end (180°, before and after) to a line at 30°: 210°,
+/// chosen that way round. In the solve given up, the point is at 60 and the end still at 50, the
+/// line at 225°: 30° - 225° = 165°. An angle left at that would have its lines swapped at the end
+/// and read 150°.
+#[test]
+fn a_driven_angle_above_half_a_turn_stays_when_an_offsets_first_solve_is_given_up() {
+    let s = capped_line_offset(false);
+    let mut stored = sketch(&s);
+    let end = stored.point_index("end").unwrap();
+    let eye = stored.add_point(Vec2::new(10.0, 50.0), None).unwrap();
+    stored.points[eye].fixed = true;
+    stored.points[eye].exprs = Some(Box::new(solidcraft_sketch::PointExprs { x: None, y: Some("height".into()) }));
+    let a = stored.add_line_pts(eye, end, None).unwrap();
+    let foot = Vec2::new(30.0, 0.0);
+    let b = stored.add_line(foot, foot + Vec2::from_angle(30f64.to_radians()) * 10.0, None, None, None).unwrap();
+    let CurveKind::Line { a: b0, b: b1 } = stored.curves[b].kind else { panic!() };
+    for p in [b0, b1] {
+        stored.points[p].fixed = true;
+    }
+    let k = stored.constraints.len();
+    stored.add_constraint(ConstraintKind::Angle { a, b, value: 210f64.to_radians(), flip: false }, None).unwrap();
+    stored.constraints[k].driven = true;
+    let reads = |sk: &Sketch, lines: (usize, usize), degrees: f64| match sk.constraints[k].kind {
+        ConstraintKind::Angle { a, b, value, .. } => {
+            assert_eq!((a, b), lines, "its lines keep their order");
+            assert!((value.to_degrees() - degrees).abs() < 1e-6, "{} instead of {degrees}", value.to_degrees());
+        }
+        _ => panic!("{:?}", sk.constraints[k]),
+    };
+    let old = stored.driving_values();
+    let (mut values, _) = s.doc.param_values();
+    values.insert("height".into(), solidcraft_doc::expr::Value::length(60.0));
+
+    let mut first = stored.clone();
+    s.doc.apply_dimension_values(&values, &mut first).unwrap();
+    let was = first.positions_in(&stored);
+    assert!(!solidcraft_sketch::solve_after_edit(&mut first, &old, was.as_deref()).ok(), "the first solve is given up");
+    reads(&first, (a, b), 165.0);
+
+    let mut sk = stored.clone();
+    let report = s.doc.solve_sketch(&values, &mut sk, &old, Some(&stored)).unwrap();
+    assert!(report.keeps_orientation(), "{report:?}");
+    assert!(sk.points[end].pos.dist(Vec2::new(0.0, 60.0)) < 1e-6, "{:?}", sk.points[end].pos);
+    reads(&sk, (a, b), 210.0);
+}
+
 #[test]
 fn an_offset_cap_fixed_at_the_old_height_still_refuses_a_length_change() {
     let mut s = capped_line_offset(true);

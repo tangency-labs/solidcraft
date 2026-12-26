@@ -382,6 +382,52 @@ fn an_edit_solved_in_steps_is_the_same_with_repeated_runs_taken_again() {
     assert_eq!(format!("{report:?}"), format!("{plain_report:?}"));
 }
 
+/// #39568: the edit above, and with it a ray turned from -170° to 170° beside a line fixed at
+/// -20°. The steps take the ray through 0°, and what the driven angles between the two read there
+/// must not decide which way round they read at the end.
+#[test]
+fn an_edit_solved_in_steps_reads_driven_angles_from_its_start() {
+    let new = [54.0, 59.0, 72.0, 31.0, 78.0, 76.0, 33.0, 61.0, 82.0];
+    let mut rng = Lcg(1);
+    let (mut sk, _) = linkage(&mut rng, 1.0, 1.0, false);
+    let from = Vec2::new(200.0, 0.0);
+    let ray_at = |deg: f64| from + Vec2::from_angle(deg.to_radians()) * 30.0;
+    let fixed = sk.add_line(from, ray_at(-20.0), None, None, None).unwrap();
+    let ray = sk.add_line(from, ray_at(-170.0), None, None, None).unwrap();
+    let ((f0, f1), (r0, _)) = (sk.curves[fixed].kind.ends().unwrap(), sk.curves[ray].kind.ends().unwrap());
+    for p in [f0, f1, r0] {
+        sk.points[p].fixed = true;
+    }
+    sk.add_constraint(ConstraintKind::Length { l: ray, value: 30.0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::LineAngle { l: ray, value: (-170.0_f64).to_radians() }, None).unwrap();
+    let turned = sk.constraints.len() - 1;
+    // An angle is the direction of `b` less that of `a`. From the fixed line to the ray:
+    // -170 + 20 = -150, which is 210, at the start, 0 + 20 = 20 half way, 170 + 20 = 190 at the
+    // end. It was asked for above half a turn and stays there.
+    let above = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Angle { a: fixed, b: ray, value: 210.0_f64.to_radians(), flip: false }, None).unwrap();
+    // From the ray to the fixed line: -20 + 170 = 150 at the start, -20 - 0 = -20, which is 340,
+    // half way, -20 - 170 = -190, which is 170, at the end. Its lines keep their order.
+    let below = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Angle { a: ray, b: fixed, value: 150.0_f64.to_radians(), flip: false }, None).unwrap();
+    for c in [above, below] {
+        sk.constraints[c].driven = true;
+    }
+    let old = sk.driving_values();
+    set_distances(&mut sk, &new);
+    sk.constraints[turned].kind.set_value(170.0_f64.to_radians());
+    let mut jump = sk.clone();
+    assert!(!switch::without_differential(|| solve(&mut jump)).ok());
+    let mut edit = sk.clone();
+    let report = switch::without_differential(|| solve_after_value_edit(&mut edit, &old));
+    assert!(report.keeps_orientation(), "{report:?}");
+    for (c, lines, want) in [(above, (fixed, ray), 190.0), (below, (ray, fixed), 170.0)] {
+        let ConstraintKind::Angle { a, b, value, .. } = edit.constraints[c].kind else { panic!("not an angle") };
+        assert_eq!((a, b), lines, "{want}");
+        assert!((value.to_degrees() - want).abs() < 1e-5, "{} for {want}", value.to_degrees());
+    }
+}
+
 /// #15766: a horizontal and a vertical distance from a fixed point to a free one drawn on their
 /// negative sides, each edited to zero and back. At zero the two points are level; the next
 /// value puts the free point back on the side it was drawn on, not on the mirrored one.

@@ -1119,6 +1119,8 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
         let name_now = solidcraft_doc::project::saved_name_now;
         sk.find_kept_dimensions(|link, name| name_now(&st, link, name).or_else(|| name_now(&raw, link, name)));
     }
+    // The links that are still found have moved, and with one lost no solve follows.
+    solidcraft_sketch::keep_driven_angles_inside(sk);
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
     let warnings = match refreshed {

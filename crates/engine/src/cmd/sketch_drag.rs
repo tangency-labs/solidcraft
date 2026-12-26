@@ -16,7 +16,7 @@ use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::Vec2;
-use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, conic_rho_from_point};
+use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, DrivenReadings, Hold, Sketch, conic_rho_from_point};
 
 use super::{Ent, Left, counted_solve};
 
@@ -688,11 +688,13 @@ impl LineGrab {
 }
 
 /// The geometry a step changes (point positions; curves, for radii and the arc ends a solve
-/// may swap), kept to undo a step. Its buffers are reused from step to step.
+/// may swap) and what the driven dimensions read there ([`DrivenReadings`]), kept to undo a step.
+/// Its buffers are reused from step to step.
 #[derive(Default)]
 pub(in crate::cmd) struct Geometry {
     pub(super) pos: Vec<Vec2>,
     curves: Vec<(CurveKind, bool)>,
+    driven: DrivenReadings,
 }
 
 impl Geometry {
@@ -701,6 +703,7 @@ impl Geometry {
         self.pos.extend(sk.points.iter().map(|p| p.pos));
         self.curves.clear();
         self.curves.extend(sk.curves.iter().map(|c| (c.kind.clone(), c.reversed)));
+        self.driven.take(sk);
     }
 
     pub(super) fn restore(&self, sk: &mut Sketch) {
@@ -711,6 +714,7 @@ impl Geometry {
             c.kind = kind.clone();
             c.reversed = *reversed;
         }
+        self.driven.restore(sk);
     }
 
     /// Did the step press a line to (nearly) no length: under 1/1000 of what it had when this

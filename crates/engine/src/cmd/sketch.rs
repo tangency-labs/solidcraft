@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
-    Analysis, Budget, ConstraintKind, CurveKind, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support,
-    mirror_target, seed_distance, solve, solve_with,
+    Analysis, Budget, ConstraintKind, CurveKind, DrivenReadings, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports,
+    line_on_support, mirror_target, seed_distance, solve, solve_with,
 };
 
 use super::drawing_dimension::tolerance_in;
@@ -739,8 +739,11 @@ impl EditSteps {
                 sk.refresh_offsets()?;
                 let solve = |sk: &mut Sketch| -> Result<SolveReport> {
                     let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
+                    let readings = DrivenReadings::of(sk);
                     let mut rep = counted_solve(sk, &Hold::default(), Some(&last.pos), first_analysis, None);
                     if offsets {
+                        // Only the last of the two solves is kept, and what the driven angles read there.
+                        readings.restore_angles(sk);
                         sk.refresh_offsets()?;
                         rep = counted_solve(sk, &Hold::default(), Some(&last.pos), analysis, None);
                     }
