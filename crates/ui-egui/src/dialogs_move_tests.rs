@@ -4193,7 +4193,7 @@ fn from_and_to_take_scan_points_only_while_clouds_move() {
         let plain: Vec<_> = d.inputs.iter().skip(1).map(|i| i.accept).collect();
         set_object(&mut d, OBJECT_CLOUDS);
         for (input, plain) in d.inputs.iter().skip(1).zip(&plain) {
-            let point = input.accept != AXIS_PICKS;
+            let point = !input.is_axis();
             assert_eq!(input.accept & CLOUD_POINTS != 0, point, "{}", input.label);
             assert_eq!(takes_placement_points(input.accept), takes_placement_points(*plain), "{}", input.label);
         }
