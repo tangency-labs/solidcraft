@@ -167,6 +167,33 @@ enum Bound {
 }
 
 impl Bound {
+    /// How far outside the tool the straight stretch from `a` to `z` comes, at the least and at
+    /// the most; negative inside it.
+    fn reach_of(&self, a: Point3, z: Point3) -> [f64; 2] {
+        // from a centre to the stretch between the ends `u` and `v` as seen from there
+        let round = |u: Vec3, v: Vec3, radius: f64| {
+            let way = v - u;
+            let long = way.dot(way);
+            let near = if long > 0.0 {
+                u + way * (-u.dot(way) / long).clamp(0.0, 1.0)
+            } else {
+                u
+            };
+            [near.length() - radius, u.length().max(v.length()) - radius]
+        };
+        match *self {
+            Self::Behind { at, z: out } => {
+                let (from, to) = ((a - at).dot(out), (z - at).dot(out));
+                [from.min(to), from.max(to)]
+            }
+            Self::Round { at, axis, radius } => {
+                let square = |p: Point3| (p - at) - axis * (p - at).dot(axis);
+                round(square(a), square(z), radius)
+            }
+            Self::Ball { at, radius } => round(a - at, z - at, radius),
+        }
+    }
+
     /// Whether the box `extent` lies wholly inside the tool (`Some(true)`) or wholly outside
     /// it (`Some(false)`), each by more than `tol`; `None` where it may cross its surface.
     fn side_of(&self, extent: &Extent3d, tol: f64) -> Option<bool> {
@@ -1246,11 +1273,25 @@ fn ends_on(b: &Brep, m: &Moved<'_>, supports: &[AnalyticSupport]) -> Result<Vec<
     Ok(ends)
 }
 
+/// The point of the wall `on`, which runs along the way of the move, level with `p` and nearest it.
+fn on_upright(on: &AnalyticSupport, p: Point3) -> Result<Point3> {
+    let AnalyticSupport::Cylinder { placement, radius } = on else {
+        return Ok(p);
+    };
+    let (at, axis) = (placement.origin(), placement.z_axis());
+    let level = at + axis * (p - at).dot(axis);
+    Ok(level + (p - level).unitize()? * *radius)
+}
+
 /// Whether, on the way out, a hole beside the moved faces closes over the foot of a wall that
 /// none of them has an edge on: at the old plane the hole has taken all of that wall (the side of
 /// a tooth, drilled into at its corner, or a chamfer narrower than the hole through it). The wall
 /// would go on over the closed hole, and the cells, cut by the surfaces beside the moved faces
 /// alone, do not know it: the one there stands on both its sides, or on neither.
+///
+/// The hole gives such a wall free from an end, or between two holes, and by as little as the move
+/// goes past that place. So its foot is told whole, not at some points of it: in stretches, each
+/// halved until it lies to one side of every tool.
 ///
 /// A hole that also opens on another level of the body is left out: what is over its walls there
 /// is outside at any height.
@@ -1282,22 +1323,50 @@ fn passes_a_wall(
             for h in edge::faces(b, e, None)? {
                 open = open || m.level.contains(&h);
                 let known = h == g || m.picked.contains(&h) || m.beside.contains(&h);
-                if !known && support(h)?.is_some_and(|s| runs_along(&s, m.n)) {
-                    feet.push(e);
+                if let Some(wall) = support(h)?.filter(|s| !known && runs_along(s, m.n)) {
+                    feet.push((e, wall));
                 }
             }
         }
         if open {
             continue;
         }
-        for e in feet {
+        for (e, wall) in feet {
             let curve = edge_curve(k, b, e)?;
             let along = curve.natural_interval();
-            for s in [0.25, 0.5, 0.75] {
+            // the foot in the plane the moved faces come to
+            let mut foot = Vec::new();
+            for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
                 let p = curve.evaluate_point(k, along.evaluate(s))?;
-                let foot = p - m.n * (p - m.origin).dot(m.n);
-                let over = foot + m.way * depth;
-                let (Some(old), Some(new)) = (sides(foot), sides(over)) else {
+                foot.push(p - m.n * (p - m.origin).dot(m.n) + m.way * depth);
+            }
+            let mut rest: Vec<[Point3; 2]> = foot
+                .windows(2)
+                .filter_map(|ends| ends.try_into().ok())
+                .collect();
+            while let Some([a, z]) = rest.pop() {
+                let straight = a + (z - a) * 0.5;
+                let over = on_upright(&wall, straight)?;
+                let bow = (over - straight).length();
+                let spare = m.tol + bow;
+                let mut new = Vec::new();
+                let (mut crossed, mut held) = (false, false);
+                for (_, bound) in tools {
+                    let [low, high] = bound.reach_of(a, z);
+                    held = held || (bow <= m.tol && low >= -m.tol && high <= m.tol);
+                    crossed = crossed || (low <= spare && high >= -spare);
+                    new.push(high < 0.0);
+                }
+                if held {
+                    continue;
+                }
+                if crossed {
+                    if (z - a).length() > m.tol {
+                        rest.extend([[a, over], [over, z]]);
+                    }
+                    continue;
+                }
+                let Some(old) = sides(over - m.way * depth) else {
                     continue;
                 };
                 for (cell, _) in cells
