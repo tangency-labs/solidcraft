@@ -32,6 +32,7 @@ pub(crate) mod cell_grid {
     mod tests;
 }
 mod chamfer_smooth_pick_tests;
+mod off_body_pick_tests;
 #[path = "."]
 pub(crate) mod living_hinge {
     #[path = "living_hinge_tests.rs"]

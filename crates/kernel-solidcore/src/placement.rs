@@ -28,6 +28,9 @@ pub struct Rigid {
 const ORTHONORMAL: f64 = 1e-9;
 
 impl Rigid {
+    /// No motion.
+    const STILL: Rigid = Rigid { rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], translation: [0.0; 3] };
+
     /// The rigid motion of a column-major affine matrix (columns 0–2 the images of x, y and z,
     /// column 3 the translation), or `None` when its linear part scales, shears or reflects.
     pub fn of_matrix(m: &[[f64; 4]; 4]) -> Option<Rigid> {
@@ -571,6 +574,11 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
 /// and the numbers of its planes, lines and splines within `source`'s tolerance of where `motion`
 /// puts them (a motion made in several steps rounds otherwise).
 pub(crate) fn is_moved(brep: &Brep, source: &Brep, motion: &Rigid) -> bool {
+    // Moved nowhere: the record as it is, whatever kinds of surface it has. Moving it all the same
+    // rounds the numbers of a torus, say, which are compared exactly below.
+    if *motion == Rigid::STILL && brep == source {
+        return true;
+    }
     let Some(mut moved) = moved_record(source, motion) else { return false };
     let mut brep = brep.clone();
     let (want, at) = (points_of(&mut moved), points_of(&mut brep));

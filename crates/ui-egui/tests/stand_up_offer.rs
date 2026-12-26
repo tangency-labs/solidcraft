@@ -431,3 +431,107 @@ fn a_file_with_several_bodies_is_an_assembly() {
     // One body is a part.
     assert!(!opened_box(ON_ITS_BACK, UNKNOWN, |_| {}).app.stand_up_assembly);
 }
+
+/// Two SolidWorks plates lying on their backs, 40 and 60 mm tall, opened one after the other in one
+/// window without an answer to either offer: the first in tab 0, the second, shown, in tab 1.
+fn two_plates_opened(prepare: impl FnOnce(&mut Harness)) -> Harness {
+    let mut src = Harness::new();
+    let mut h = Harness::new();
+    h.app.preferences.ask_import_options = false;
+    prepare(&mut h);
+    for tall in [40, 60] {
+        let path = src.dir.join(format!("plate_{tall}.step")).to_string_lossy().into_owned();
+        src.app.run("file.new", json!({})).unwrap();
+        src.app.run("solid.box", json!({"length": tall, "width": 10, "height": tall})).unwrap();
+        src.app.run("file.export", json!({"path": path})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("'SolidCraft','SolidCraft'", SOLIDWORKS)).unwrap();
+        h.app.open_path_async(&path);
+        h.settle();
+    }
+    assert!((height(&h) - 60.0).abs() < 1e-6, "the second file is shown: {}", height(&h));
+    assert!(h.widget("Stand this part up?").is_some(), "with its offer");
+    h
+}
+
+fn show_tab(h: &mut Harness, index: usize) {
+    let r = h.call("ui.documents", json!({"action": "switch", "index": index}));
+    assert_eq!(r["ok"], json!(true), "{r}");
+    h.frames(3);
+}
+
+/// Several files opened at once each ask in their own tab (#6990): the second file's offer took the
+/// first one's place, so the first stayed on its back and was never offered again.
+#[test]
+fn files_opened_together_are_each_offered_in_their_own_tab() {
+    let mut h = two_plates_opened(|_| {});
+    h.run(&json!([{"click": {"handle": "stand_up:stand"}}])).unwrap();
+    h.frames(3);
+    assert!((height(&h) - 10.0).abs() < 1e-6, "the second plate is stood up: {}", height(&h));
+    show_tab(&mut h, 0);
+    assert!((height(&h) - 40.0).abs() < 1e-6, "the first plate was not turned: {}", height(&h));
+    assert!(h.widget("Stand this part up?").is_some(), "the first plate is still offered");
+    h.run(&json!([{"click": {"handle": "stand_up:stand"}}])).unwrap();
+    h.frames(3);
+    assert!((height(&h) - 10.0).abs() < 1e-6, "the first plate is stood up: {}", height(&h));
+    show_tab(&mut h, 1);
+    assert!(h.app.stand_up.is_none(), "the second plate was answered");
+    assert!((height(&h) - 10.0).abs() < 1e-6, "and is turned once: {}", height(&h));
+}
+
+/// "Don't ask again" ends the offers waiting in the other tabs too.
+#[test]
+fn dont_ask_again_in_one_tab_ends_the_offers_waiting_in_the_others() {
+    // Turned back on in Preferences, the offer is for files opened after that.
+    for turned_back_on in [false, true] {
+        let mut h = two_plates_opened(|_| {});
+        h.run(&json!([{"click": {"handle": "stand_up:never"}}])).unwrap();
+        h.frames(3);
+        if turned_back_on {
+            let r = h.call("ui.prefs", json!({"offer_stand_up": true}));
+            assert_eq!(r["ok"], json!(true), "{r}");
+        }
+        show_tab(&mut h, 0);
+        assert!(h.app.stand_up.is_none(), "asked again in the first plate's tab (turned back on: {turned_back_on})");
+        assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
+    }
+}
+
+/// An offer goes with the design it was for (#6990). Left over the next design, its "Stand it up"
+/// turned a part that had nothing to do with the file.
+#[test]
+fn the_offer_goes_when_its_design_is_closed_or_replaced() {
+    for replace in ["ui.documents close", "file.new"] {
+        let mut h = opened_box(ON_ITS_BACK, SOLIDWORKS, |_| {});
+        assert!(h.app.stand_up.is_some(), "offered");
+        if replace == "file.new" {
+            h.app.run("file.new", json!({})).unwrap();
+        } else {
+            h.call("ui.documents", json!({"action": "close", "index": 0, "force": true}));
+        }
+        h.frames(3);
+        assert!(h.app.stand_up.is_none() && h.widget("Stand this part up?").is_none(), "{replace}: the offer is still up");
+        h.app.run("component.create", json!({"name": "Post"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 80})).unwrap();
+        let r = h.call("ui.prefs", json!({"stand_up": true}));
+        assert_eq!(r["ok"], json!(false), "{replace}: nothing waits for an answer: {r}");
+        assert!((height(&h) - 80.0).abs() < 1e-6, "{replace}: the post was turned: {}", height(&h));
+    }
+}
+
+/// The note has its whole time again when its tab is shown again: it does not run out unseen.
+#[test]
+fn the_notes_time_starts_again_when_its_tab_is_shown_again() {
+    let mut h = opened_box(ON_ITS_BACK, UNKNOWN, |_| {});
+    let since = h.app.stand_up_note_since.expect("the note's clock started when it was drawn");
+    // As if it had been up for all but half a second of its time.
+    h.app.stand_up_note_since = Some(since - solidcraft_ui_egui::stand_up::NOTE_SECONDS + 0.5);
+    let r = h.call("ui.documents", json!({"action": "new"}));
+    assert_eq!(r["ok"], json!(true), "{r}");
+    h.frames(60);
+    assert!(!painted(&h, "Did this part open the wrong way up?"), "the new design was asked about");
+    show_tab(&mut h, 0);
+    h.frames(60);
+    assert!(h.app.stand_up.is_some() && h.app.stand_up_note, "the note ran out while another design was shown");
+    assert!(painted(&h, "Did this part open the wrong way up?"));
+}

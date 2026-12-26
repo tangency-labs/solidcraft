@@ -458,12 +458,34 @@ impl Body {
         refused("the edge nearest a point")
     }
 
+    /// The edge of `lines` nearest `p`: none in the stub build, which measures no edge.
+    #[must_use]
+    pub fn nearest_edge_on_lines(_lines: &[Vec<Vec3>], _p: Vec3) -> Option<(usize, f64)> {
+        unanswered("Body::nearest_edge_on_lines", None)
+    }
+
     /// The face `p` lies on.
     ///
     /// # Errors
     /// The stub's refusal: no kernel places a point on a face.
     pub fn face_at_point(&self, _p: Vec3) -> Result<Option<usize>> {
         refused("the face at a point")
+    }
+
+    /// The face each of `pts` lies on.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn faces_at_points(&self, _pts: &[Vec3]) -> Result<Vec<Option<usize>>> {
+        refused("the faces at points")
+    }
+
+    /// The face within `tol` of each of `pts`, with its distance.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn faces_and_dists_at(&self, _pts: &[Vec3], _tol: f64) -> Result<Vec<Option<(f64, usize)>>> {
+        refused("the faces within reach of points")
     }
 
     /// Each edge as a polyline.
@@ -1857,6 +1879,18 @@ impl<'a> DistanceShape<'a> {
     ) -> DistanceShape<'a> {
         let _ = set;
         DistanceShape { mesh_transform, ..Self::new(body, mesh, chord) }
+    }
+
+    /// [`DistanceShape::with_triangle_set`] with a hierarchy another shape may hold too: the stub
+    /// keeps neither.
+    pub fn with_shared_triangle_set<S>(
+        body: &'a Body,
+        mesh: &'a solidcraft_kernel_api::Mesh,
+        mesh_transform: Option<[[f64; 4]; 4]>,
+        set: std::sync::Arc<S>,
+        chord: f64,
+    ) -> DistanceShape<'a> {
+        Self::with_triangle_set(body, mesh, mesh_transform, set, chord)
     }
 
     /// Rough heap footprint of what this shape holds: nothing past the borrowed mesh in the stub.
