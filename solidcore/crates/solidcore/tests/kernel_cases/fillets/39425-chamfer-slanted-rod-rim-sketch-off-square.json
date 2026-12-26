@@ -137,7 +137,10 @@
     "tolerance": {
       "abs_mm": 0.0051
     },
-    "volume_mm3": 176637.094146,
+    "volume_mm3": [
+      176637.089046,
+      176637.099246
+    ],
     "what": "a 1 mm chamfer of the rim of a rod 25 mm in radius and 90 long revolved about the axis (0.6, 0, 0.8), its sketch plane off square to the axis by 3e-09: a cone with its apex about 8e9 mm away, whose rim was refused"
   },
   "expressible": true,

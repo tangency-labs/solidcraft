@@ -137,7 +137,10 @@
     "tolerance": {
       "abs_mm": 1e-05
     },
-    "volume_mm3": 176637.094972,
+    "volume_mm3": [
+      176637.094962,
+      176637.094982
+    ],
     "what": "a 1 mm chamfer of the rim of a revolved rod, 25 mm in radius and 90 high, whose wall leans by 1.3e-09, a sketch's rounding. Rounding let this lean through before #39425 too"
   },
   "expressible": true,

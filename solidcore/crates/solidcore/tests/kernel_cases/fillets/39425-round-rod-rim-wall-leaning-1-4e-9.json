@@ -137,7 +137,10 @@
     "tolerance": {
       "abs_mm": 1e-05
     },
-    "volume_mm3": 176681.179263,
+    "volume_mm3": [
+      176681.179253,
+      176681.179273
+    ],
     "what": "a 1 mm round of the rim of a revolved rod, 25 mm in radius and 90 high, whose wall leans by 1.4e-09, a sketch's rounding. Whether the end is square to the wall was judged from the cone's apex, 1.8e10 mm away, and the blend was refused"
   },
   "expressible": true,
