@@ -954,7 +954,8 @@ pub(crate) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
 /// Profiles picked by index or point are stored by the curve ids of each profile's outer loop
 /// as the sketch is now solved, so they follow the geometry when parameters move it. A pick
 /// whose curves would not find that same profile again (two profiles bounded by the same
-/// curves) stays as given: by its points, or by its indices. Curve picks are checked: one that names no profile, or several, is
+/// curves) is stored by the side of each of those curves it lies on, when that tells it from the
+/// others, and otherwise stays as given: by its points, or by its indices. Curve picks are checked: one that names no profile, or several, is
 /// refused now rather than failing later.
 ///
 /// `exact` keeps each index or point pick to the region it names. Otherwise a pick on a drawn
@@ -978,8 +979,9 @@ pub(super) fn stable_patch_loops(s: &Session, kind: &mut FeatureKind) {
 }
 
 /// [`stable_profiles`] for one selection of one sketch. A mixed list keeps each entry as that
-/// entry's own form is kept when it is alone in a list: an index by the curves around its region,
-/// a point by the point, a curve pick by its curves.
+/// entry's own form is kept when it is alone in a list: an index or a point by the curves around
+/// its region (and their sides, for twins), a point the sides can't name by the point, a curve pick
+/// by its curves.
 fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: &mut ProfileSel, exact: bool) -> Result<()> {
     use solidcraft_doc::sketch::profile_at_point;
     if matches!(sel, ProfileSel::Mixed { .. }) {
@@ -1084,10 +1086,12 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
     // Twins (regions the curves around them can't tell apart, such as the halves of a lens a
     // line cuts) are captured by the sides of those curves they lie on (#22548), or else by
     // their numbers, which name other regions or none once a parameter changes the sketch's
-    // regions. A pick by points keeps its points instead: each finds the region it lies in
-    // (#22390).
+    // regions. A pick by points whose twins the sides can't tell apart keeps its points instead:
+    // each finds the region it lies in (#22390). One the sides name is saved by them, as an index
+    // pick is: a saved point stays where it was while the curves move, so a parameter that moves
+    // a curve past it would silently take the region now under it (#35324).
     let captured = match (captured, given_points) {
-        (ProfileSel::Indices { .. } | ProfileSel::SidedCurves { .. }, Some(points)) if picked == indices => ProfileSel::Points { points },
+        (ProfileSel::Indices { .. }, Some(points)) if picked == indices => ProfileSel::Points { points },
         (captured, _) => captured,
     };
     *sel = match captured {
