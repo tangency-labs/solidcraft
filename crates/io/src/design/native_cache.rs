@@ -11,14 +11,18 @@ const FORMAT: &str = "solidcraft-model-cache/10";
 // Only caches with drafted or separate walls need a reader that understands them. A reader
 // that sees the old format could turn the difference into permanent base features. A design
 // with both names both, so a reader that knows only one of them evaluates it again.
-fn model_format(records: &Value) -> &'static str {
+// So does one with distances that an older reader keeps but doesn't build by (`own_distances`
+// lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
+fn model_format(records: &Value) -> String {
     let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
-    match (has("rib_draft_records"), has("rib_new_body_records")) {
+    let walls = match (has("rib_draft_records"), has("rib_new_body_records")) {
         (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
         (true, false) => "solidcraft-model-cache/10+rib-draft",
         (false, true) => "solidcraft-model-cache/10+rib-new-body",
         (false, false) => FORMAT,
-    }
+    };
+    let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
+    format!("{walls}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
@@ -792,7 +796,7 @@ impl Encoded {
             } else {
                 evaluation()
             },
-            format: model_format(records),
+            format: &model_format(records),
             kernel: &kernel,
             model: records,
             payload: digest(&data),
@@ -897,8 +901,8 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
-    {
+    let format = model_format(manifest.get("model")?);
+    if !(is("format", &format) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
         return None;
     }
     let ours =

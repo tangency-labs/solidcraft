@@ -1316,6 +1316,9 @@ fn finish_decode(
             d.load_warnings.push(format!("{}: {note}", feature.name));
         }
     }
+    // Sizes that vary, or of a pick's own, which an older build edited the feature around, are dropped.
+    let dropped = crate::pick_distances::settle(&mut d.features);
+    d.load_warnings.extend(dropped);
     for feature in &d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind {
             sketch.validate_freeform_offsets().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;

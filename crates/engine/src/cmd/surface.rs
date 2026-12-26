@@ -13,6 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
+use super::varying_size::{is_stored_length, varying_size};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -70,7 +71,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_thicken")
         .contract(&THICKEN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
+        .params(concat!("bodies: [surface names]; thickness: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} (negative: against the normal; {sizes}: a thickness that varies across the sheet, a size at each of two different places, changing evenly along the line through them and on at that rate past them; the places in world coordinates, where the sheet is shown; never zero on the sheet; flat sheets only); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_extend")
@@ -1610,8 +1611,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         }
         bodies
     };
-    let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
-    check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
+    let (thickness, varying) = thicken_thickness(s, p, cmd)?;
     let target_features = super::features::feature_body_refs(s, p, "target_features", cmd)?;
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
     let state = s.model.state();
@@ -1624,7 +1624,8 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let planar: Vec<_> = forms.iter().map(|form| form.is_some_and(|(body, _)| solidcraft_doc::forms::can_build_planar_wall(body))).collect();
-    let form_half_walls = if symmetric {
+    // A varying thickness thickens the sheet as the kernel has it: no Form construction is chosen.
+    let form_half_walls = if symmetric && varying.is_none() {
         let refined: Vec<_> =
             forms.iter().zip(&planar).map(|(form, planar)| form.and_then(|(body, refined)| (refined && !planar).then_some(body))).collect();
         if refined.iter().any(Option::is_some) {
@@ -1641,18 +1642,37 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
+    let form_planar_walls = (varying.is_none() && planar.iter().any(|&wall| wall)).then_some(planar);
     let kind = FeatureKind::Thicken {
         bodies: bodies.into_iter().map(BodyName).collect(),
         body_features,
         thickness,
+        varying,
+        distances_saved_with: None,
         symmetric,
         form_half_walls,
-        form_planar_walls: planar.iter().any(|&wall| wall).then_some(planar),
+        form_planar_walls,
         operation,
         targets: targets.into_iter().map(BodyName).collect(),
         target_features,
     };
     add_feature(s, p, kind)
+}
+
+/// Surface Thicken's `thickness` (#34045): one length, or one that varies between two places
+/// ([`varying_size`]). Whether it stays on one side of zero over the sheet is the kernel's to check.
+fn thicken_thickness(s: &Session, p: &Value, cmd: &str) -> Result<(Expr, Option<solidcraft_doc::SizePlaces>)> {
+    if let Some(Value::Object(varying)) = p.get("thickness") {
+        // the places can be anywhere, so one size at each is one thickness, saved as one; a length
+        // is the same however it is written, both read in the design's units
+        let (thickness, places) = varying_size(s, varying, "thickness", solidcraft_doc::VARYING_THICKNESS_PLACES, cmd)?;
+        let first = Expr::new(s.doc.with_design_unit(&thickness, Kind::Length));
+        let one = places.then.iter().all(|next| is_stored_length(s, Some(&Value::from(next.size.as_str())), &first));
+        return Ok((thickness, (!one).then_some(places)));
+    }
+    let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
+    check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
+    Ok((thickness, None))
 }
 
 fn extend(s: &mut Session, p: &Value) -> Result<Value> {
@@ -13388,6 +13408,402 @@ mod tests {
                 assert!(max > 74.9 && max < 77.1, "{max}");
             }
         }
+    }
+
+    /// The issue's sheet (#34045): 20 × 20 on XY (normal +Z), as `surface.patch` makes it.
+    fn square_sheet_20(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    }
+
+    /// The feature `name` as the design's `.sc` file has it, which is as its plain JSON has it.
+    fn feature_in_file(s: &Session, name: &str) -> Value {
+        let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let saved: Value = serde_json::from_reader(archive.by_name("document.json").unwrap()).unwrap();
+        let plain: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        assert_eq!(saved["features"], plain["features"]);
+        saved["features"].as_array().unwrap().iter().find(|f| f["name"] == name).cloned().unwrap()
+    }
+
+    /// A thickness `first` at x = `a` that is `next` at x = `b`, along the x axis.
+    fn along_x(a: f64, first: f64, b: f64, next: f64) -> Value {
+        json!({"sizes": [{"at": [a, 0, 0], "size": first}, {"at": [b, 0, 0], "size": next}]})
+    }
+
+    /// The issue's sheet, 1 thick at x = 0 rising to 3 at x = 20.
+    fn rising_1_to_3() -> Value {
+        json!({"bodies": ["Sheet"], "thickness": along_x(0.0, 1.0, 20.0, 3.0), "name": "Thicken", "body_name": "Wedge"})
+    }
+
+    /// The issue's example (#34045): the 20 × 20 sheet 1 thick at x = 0 rising to 3 at x = 20,
+    /// t = 1 + x/10, holds ∫₀²⁰∫₀²⁰ (1 + x/10) dx dy = 400 + 20·200/10 = 800 (as a constant 2
+    /// does), from z = 0 up to 3 over x = 20. The feature saves its places and builds the
+    /// same after a save and open.
+    #[test]
+    fn thicken_a_sheet_whose_thickness_rises_across_it() {
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        assert!((volume(&s, "Wedge") - 800.0).abs() < 1e-6, "{}", volume(&s, "Wedge"));
+        let b = bbox(&s, "Wedge");
+        assert!(b.min.z.abs() < 1e-9 && (b.max.z - 3.0).abs() < 1e-9, "{b:?}");
+        let f = feature_in_file(&s, "Thicken");
+        let places = json!({"at": [0.0, 0.0, 0.0], "then": [{"at": [20.0, 0.0, 0.0], "size": "3"}]});
+        assert_eq!((&f["thickness"], &f["varying"]), (&json!("1"), &places));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((volume(&reopened, "Wedge") - 800.0).abs() < 1e-6, "{}", volume(&reopened, "Wedge"));
+    }
+
+    /// A tapered slab's faces carry the names a constant Thicken's have (its far skin, its near one
+    /// and its four walls), one-sided and half each way, so a feature that names one finds it when
+    /// the thickness is made to vary or made one again.
+    #[test]
+    fn a_tapered_slab_names_its_faces_as_a_constant_one() {
+        for symmetric in [false, true] {
+            let names = |thickness: Value| {
+                let mut s = Session::default();
+                square_sheet_20(&mut s);
+                let mut p = rising_1_to_3();
+                p["symmetric"] = json!(symmetric);
+                p["thickness"] = thickness;
+                run(&mut s, "surface.thicken", p);
+                let mut names = solidcraft_doc::naming::face_names(s.model.state().body("Wedge").unwrap()).to_vec();
+                names.sort();
+                names
+            };
+            let constant = names(json!(1));
+            assert_eq!(constant.len(), 6, "{constant:?}");
+            assert_eq!(names(along_x(0.0, 1.0, 20.0, 3.0)), constant, "symmetric: {symmetric}");
+        }
+    }
+
+    /// The Thicken window shows the thickness at the first place alone: a redefine that gives it back (1)
+    /// keeps the thickness varying (800), and one that changes it makes it one length (4
+    /// everywhere: 20·20·4 = 1600). The next size is an expression the timeline edits: 5 at x = 20
+    /// makes t = 1 + x/5, ∫ = 400 + 20·200/5 = 1200. One size at both places is one length, saved
+    /// as one: 1 and 1 build 400.
+    #[test]
+    fn a_varying_thickness_survives_a_redefine_that_leaves_its_start() {
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        let redefine = |s: &mut Session, thickness: Value| {
+            let params = json!({"bodies": ["Sheet"], "thickness": thickness, "body_name": "Wedge"});
+            run(s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+            volume(s, "Wedge")
+        };
+        let varies = |s: &Session| matches!(&s.doc.find_feature("Thicken").unwrap().kind, FeatureKind::Thicken { varying: Some(_), .. });
+        for start in [json!(1), json!("1")] {
+            let kept = redefine(&mut s, start);
+            assert!((kept - 800.0).abs() < 1e-6 && varies(&s), "kept: {kept}");
+        }
+        run(&mut s, "timeline.edit", json!({"feature": "Thicken", "set": {"varying": {"at": [0, 0, 0], "then": [{"at": [20, 0, 0], "size": "5"}]}}}));
+        assert!((volume(&s, "Wedge") - 1200.0).abs() < 1e-6, "5 at the next place: {}", volume(&s, "Wedge"));
+        let one = redefine(&mut s, json!(4));
+        assert!((one - 1600.0).abs() < 1e-6 && !varies(&s), "4 everywhere: {one}");
+        let again = redefine(&mut s, along_x(0.0, 1.0, 20.0, 3.0));
+        assert!((again - 800.0).abs() < 1e-6 && varies(&s), "varying again: {again}");
+        let same = redefine(&mut s, along_x(0.0, 1.0, 20.0, 1.0));
+        assert!((same - 400.0).abs() < 1e-6 && !varies(&s), "1 at both ends: {same}");
+    }
+
+    /// The thickness an edit gives is read in the design's units before it is compared with the
+    /// stored one (#34045), as the command reads it. The sheet 1 to 3 mm thick (800), the design
+    /// then in inches: `1` is 1 in = 25.4 mm, a new thickness everywhere (400 · 25.4 = 10160), not
+    /// the stored 1 mm; `1 mm` leaves it varying.
+    #[test]
+    fn thicken_redefine_reads_the_thickness_in_the_designs_units() {
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        run(&mut s, "document.units", json!({"units": "in"}));
+        for (thickness, want, varies) in [(json!("1 mm"), 800.0, true), (json!("1"), 10160.0, false)] {
+            let params = json!({"bodies": ["Sheet"], "thickness": thickness, "body_name": "Wedge"});
+            run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+            assert!((volume(&s, "Wedge") - want).abs() < 1e-6, "{thickness}: {}", volume(&s, "Wedge"));
+            assert_eq!(feature_in_file(&s, "Thicken").get("varying").is_some(), varies, "{thickness}");
+        }
+    }
+
+    /// `timeline.add` of the Thicken 1 to 3 mm thick across the sheet (#34045). As its design's file
+    /// has it, the varying thickness goes with a sheet told by the id of the feature that made it,
+    /// which another design's can have too: it is dropped, and the reply says so. So it is
+    /// - in its own design, onto its own sheet (1 everywhere: 20 · 20 · 1 = 400, 1 high);
+    /// - there onto a sheet another feature has made under the old one's name since;
+    /// - in another design whose `Sheet` is made by a feature of the same id;
+    /// - with the thickness an older build made 2, which stays (800, 2 high).
+    ///
+    /// As `timeline.inspect` has it, it says nothing of a design and is built as given: 800, 3 high.
+    #[test]
+    fn a_varying_thickness_given_as_its_file_has_it_is_dropped_by_timeline_add() {
+        let made = || {
+            let mut s = Session::default();
+            square_sheet_20(&mut s);
+            run(&mut s, "surface.thicken", rising_1_to_3());
+            s
+        };
+        let mut s = made();
+        let inspected = run(&mut s, "timeline.inspect", json!({"feature": "Thicken"}));
+        let in_file = feature_in_file(&s, "Thicken");
+        assert!(in_file.get("distances_saved_with").is_some(), "{in_file}");
+        let mut changed = in_file.clone();
+        changed["thickness"] = json!("2");
+        let add = |t: &mut Session, mut feature: Value, (volume_is, high, dropped): (f64, f64, bool), what: &str| {
+            // a new id and input names, as the design may have taken them
+            feature["id"] = json!(0);
+            feature.as_object_mut().unwrap().remove("param_names");
+            let reply = run(t, "timeline.add", json!({ "feature": feature }));
+            assert!(reply["error"].is_null(), "{what}: {reply}");
+            assert!((volume(t, "Wedge") - volume_is).abs() < 1e-6, "{what}: {}", volume(t, "Wedge"));
+            assert!((bbox(t, "Wedge").max.z - high).abs() < 1e-9, "{what}: {:?}", bbox(t, "Wedge"));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(said.contains("the sizes it had (1 mm, 3 mm) are dropped"), dropped, "{what}: {reply}");
+            assert_eq!(said.is_empty(), !dropped, "{what}: {reply}");
+            assert_eq!(feature_in_file(t, "Thicken").get("varying").is_none(), dropped, "{what}");
+        };
+        run(&mut s, "timeline.delete", json!({"feature": "Thicken"}));
+        add(&mut s, in_file.clone(), (400.0, 1.0, true), "its own design");
+
+        let mut s = made();
+        run(&mut s, "timeline.delete", json!({"feature": "Thicken"}));
+        let old = s.doc.features.iter().find(|f| f.body_names.iter().any(|made| made == "Sheet")).unwrap().id;
+        for gone in [old.to_string(), "S".into()] {
+            run(&mut s, "timeline.delete", json!({ "feature": gone }));
+        }
+        square_sheet_20(&mut s);
+        assert!(s.doc.feature(old).is_none(), "the new sheet's maker has an id of its own");
+        add(&mut s, in_file.clone(), (400.0, 1.0, true), "another sheet of the name");
+
+        for (feature, want, what) in [
+            (in_file, (400.0, 1.0, true), "another design"),
+            (changed, (800.0, 2.0, true), "changed by an older build"),
+            (inspected, (800.0, 3.0, false), "as inspected"),
+        ] {
+            let mut t = Session::default();
+            square_sheet_20(&mut t);
+            add(&mut t, feature, want, what);
+        }
+    }
+
+    /// One length at both places is one thickness however it is written (#34045), a bare number in
+    /// the design's units: the sheet is 400 · t. Two lengths, a bare 1 beside 1 mm in an inch
+    /// design among them, vary; so do two parameters that are equal now, or one and a length.
+    #[test]
+    fn thicken_takes_one_length_at_both_places_as_one_thickness() {
+        for (units, a, b, varies) in [
+            ("mm", json!("1 mm"), json!("0.1 cm"), false),
+            ("mm", json!(1), json!("1 mm"), false),
+            ("in", json!(1), json!("25.4 mm"), false),
+            ("in", json!(1), json!("1 mm"), true),
+            ("mm", json!("w"), json!("w"), false),
+            ("mm", json!("w"), json!("v"), true),
+            ("mm", json!("w"), json!("1 mm"), true),
+        ] {
+            let mut s = Session::default();
+            square_sheet_20(&mut s);
+            for name in ["w", "v"] {
+                run(&mut s, "parameters.add", json!({"name": name, "expression": "1 mm"}));
+            }
+            run(&mut s, "document.units", json!({"units": units}));
+            let mut p = rising_1_to_3();
+            p["thickness"] = json!({"sizes": [{"at": [0, 0, 0], "size": a}, {"at": [20, 0, 0], "size": b}]});
+            run(&mut s, "surface.thicken", p);
+            assert_eq!(feature_in_file(&s, "Thicken").get("varying").is_some(), varies, "{a} and {b} in {units}");
+        }
+    }
+
+    /// The issue's sheet in a part moved 7 mm along x, shown at x 7…27. The points are given where
+    /// the sheet is shown: 1 at x = 7 rising to 3 at x = 27 is t = 1 + x/10 where the sheet is
+    /// drawn (0…20), so 800 (read as drawn, it would be 1 at x = 7: t = 0.3 + x/10 and 520). A
+    /// redefine that gives the start back keeps the saved points as they are (800), as does one
+    /// that gives them as saved (in either form; to 5 at the saved x = 20, 1200), and another's
+    /// points are read where the sheet is shown too: to 5 at x = 27, 1200.
+    #[test]
+    fn a_varying_thickness_in_a_moved_part_is_read_where_the_sheet_is_shown() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        square_sheet_20(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let mut p = rising_1_to_3();
+        p["thickness"] = along_x(7.0, 1.0, 27.0, 3.0);
+        run(&mut s, "surface.thicken", p);
+        let check = |s: &Session, want: f64, what: &str| {
+            let FeatureKind::Thicken { varying: Some(places), .. } = &s.doc.find_feature("Thicken").unwrap().kind else { panic!("{what}: varies") };
+            assert_eq!(places.points(), [cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0)], "{what}");
+            assert!((volume(s, "Wedge") - want).abs() < 1e-6, "{what}: {}", volume(s, "Wedge"));
+        };
+        check(&s, 800.0, "made");
+        let object = |x: f64, size: i64| json!({"sizes": [{"at": {"x": x, "y": 0, "z": 0}, "size": 1}, {"at": {"x": x + 20.0, "y": 0, "z": 0}, "size": size}]});
+        for (thickness, want, what) in [
+            (json!(1), 800.0, "its first size given back"),
+            (along_x(0.0, 1.0, 20.0, 3.0), 800.0, "given back as saved"),
+            (along_x(7.0, 1.0, 27.0, 5.0), 1200.0, "given where the sheet is shown"),
+            (object(0.0, 5), 1200.0, "saved points as objects"),
+            (object(7.0, 3), 800.0, "points as objects"),
+            (json!({"sizes": [{"at": {"x": 7, "y": 0, "z": 0}, "size": 1}, {"at": [27, 0, 0], "size": 5}]}), 1200.0, "one of each"),
+        ] {
+            let params = json!({"bodies": ["Sheet"], "thickness": thickness, "body_name": "Wedge"});
+            run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+            check(&s, want, what);
+        }
+    }
+
+    /// A varying thickness is refused by name, with the parameters checked first or not, when it is
+    /// not two sizes at two different places: another form (the issue's own `{start, end}` has no
+    /// places: a sheet has no ends of its own), a key missing, unknown or malformed, one place,
+    /// three, or two at one point; one that crosses zero on the sheet (−1 at x = 0 to 3 at x = 20
+    /// is 0 at x = 5) is the kernel's refusal, naming its range. Nothing is added.
+    #[test]
+    fn a_varying_thickness_that_cannot_be_read_is_refused_by_name() {
+        let place = |x: f64| json!({"at": [x, 0, 0], "size": x / 10.0 + 1.0});
+        let sizes = |places: &[Value]| json!({ "sizes": places });
+        for (thickness, says) in [
+            (json!({"start": 1, "end": 3}), "`thickness`: a size that varies is"),
+            (sizes(&[json!({"size": 1}), place(20.0)]), "`thickness`: `sizes[0]` needs `at`"),
+            (sizes(&[place(0.0), json!({"at": [20, 0, 0]})]), "`thickness`: `sizes[1]` needs `size`"),
+            (sizes(&[place(0.0), json!({"at": [20, 0, 0], "size": 3, "to": 1})]), "`sizes[1]` takes `at` and `size`, not `to`"),
+            (sizes(&[json!({"at": [0, 0], "size": 1}), place(20.0)]), "`sizes[0].at` must be a point [x, y, z]"),
+            (sizes(&[place(0.0), json!({"at": [20, 0, 0], "size": true})]), "`sizes[1].size` must be a number or an expression"),
+            (sizes(&[place(0.0), json!({"at": [20, 0, 0], "size": "nope"})]), "thickness.sizes[1].size"),
+            (sizes(&[place(0.0)]), "needs two places, between which the thickness changes"),
+            (sizes(&[place(0.0), place(10.0), place(20.0)]), "not supported yet: a size that varies between 3 places"),
+            (sizes(&[place(0.0), json!({"at": [0, 0, 0], "size": 3})]), "both sizes are at [0, 0, 0]"),
+            (json!([1, 3]), "`thickness` must be a number or an expression"),
+        ] {
+            for param_check in [crate::schema::ParamCheck::Off, crate::schema::ParamCheck::Strict] {
+                let mut s = Session { param_check, ..Session::default() };
+                square_sheet_20(&mut s);
+                let before = s.doc.to_json();
+                let e = s.execute("surface.thicken", &json!({"bodies": ["Sheet"], "thickness": thickness})).unwrap_err().to_string();
+                assert!(e.contains(says), "{thickness}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{thickness}");
+            }
+        }
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        let mut p = rising_1_to_3();
+        p["thickness"] = along_x(0.0, -1.0, 20.0, 3.0);
+        let e = s.execute("surface.thicken", &p).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+        assert!(e.contains("from -1 to 3 mm") && e.contains("one side of zero"), "{e}");
+    }
+
+    /// `thicken-constant-0.69.0.sc`, saved by the 0.69.0 release CLI: the issue's 20 × 20 sheet
+    /// thickened 2 (Thicken, body Slab), before Thicken could vary. It opens with one
+    /// thickness, rebuilds to 20·20·2 = 800, and saves no `varying` again.
+    #[test]
+    fn a_constant_thicken_saved_by_0_69_0_opens_unchanged() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-constant-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let f = s.doc.find_feature("Thicken").unwrap();
+        assert!(matches!(&f.kind, FeatureKind::Thicken { varying: None, .. }));
+        assert_eq!(s.model.results.iter().find(|r| r.id == f.id).and_then(|r| r.error.clone()), None);
+        assert!((volume(&s, "Slab") - 800.0).abs() < 1e-6, "{}", volume(&s, "Slab"));
+        let saved = feature_in_file(&s, "Thicken");
+        assert!(saved.get("varying").is_none() && saved.get("distances_saved_with").is_none(), "{saved}");
+    }
+
+    /// `thicken-varying-changed-0.69.2.sc`: 20 × 20 sheets, each thickened from 1 at its x = 0 to
+    /// 3 at its x = 20 (800 each), opened by the 0.69.2 release CLI, which reads only the first
+    /// size, and saved after it changed three of them, building each by one thickness. What it
+    /// built is what opens, with a warning and the varying thickness gone, where the one it put
+    /// back would build another slab, or none: `Changed`, its thickness made 2 (800, where 2 to 3
+    /// is 1000); `Curved`, given a quarter cylinder of radius 10 and 20 high instead of its sheet
+    /// (1 outward: (11² − 10²)·π/4·20 = 105π, on which a thickness can't vary yet). `Other`, given
+    /// a flat sheet 100 mm further along x at the same 1: 400, where the saved places would make
+    /// it 11 thick rising to 13. Kept: `Left`, not touched, and `Renamed`, its sheet only given a new name.
+    /// The model in the file is 0.69.2's, which has those two 1 thick everywhere (400): it is no result
+    /// of theirs, so no body of it is kept in the design as saved, in a window or without one.
+    #[test]
+    fn a_varying_thickness_0_69_2_edited_around_is_dropped() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-varying-changed-0.69.2.sc");
+        for windowed in [false, true] {
+            let mut s = Session::default();
+            if windowed {
+                s.open_stale = Some(Box::new(|_| {}));
+            }
+            let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+            let said = opened["warnings"].to_string();
+            let rebuilt = s.settle_recheck(true).join(" ");
+            assert!(!said.contains("came out differently") && rebuilt.is_empty(), "windowed: {windowed}: {opened} {rebuilt}");
+            // 7 sketches, the 6 patches and the wall on them, and 5 Thickens: none added to keep a body
+            assert_eq!(s.doc.features.len(), 19, "windowed: {windowed}");
+            let cold = Session::new((*s.doc).clone());
+            for shown in [&s, &cold] {
+                assert!(shown.model.results.iter().all(|r| r.error.is_none()), "{:?}", shown.model.results);
+                for (name, want, kept) in [
+                    ("Changed", 800.0, false),
+                    ("Curved", 105.0 * std::f64::consts::PI, false),
+                    ("Other", 400.0, false),
+                    ("Left", 800.0, true),
+                    ("Renamed", 800.0, true),
+                ] {
+                    let got = volume(shown, &format!("{name} slab"));
+                    assert!((got - want).abs() < want * 1e-6, "{name}, windowed: {windowed}: {got} for {want}");
+                    let f = feature_in_file(shown, name);
+                    assert_eq!((f.get("varying").is_some(), f.get("distances_saved_with").is_some()), (kept, kept), "{f}");
+                    let warned = said.contains(&format!("{name}: changed in an older SolidCraft"));
+                    assert_eq!(warned, !kept, "{name}: {opened}");
+                }
+            }
+            assert!(said.contains("(1 mm, 3 mm)"), "{opened}");
+        }
+    }
+
+    /// The model saved with a varying thickness says so, also in its format, which an older build
+    /// (one that builds the sheet 1 thick everywhere) then doesn't read: it would keep the 800 one
+    /// as a body of its own. A model with less room keeps the mark. Without it, or with other kinds of
+    /// features in it, it is of a build that reads the design otherwise, and is not adopted. One
+    /// thickness is saved as before.
+    #[test]
+    fn a_saved_model_says_that_its_thickness_varies() {
+        let whole = "solidcraft-model-cache/10";
+        for (thickness, format) in [(along_x(0.0, 1.0, 20.0, 3.0), format!("{whole}+own-distances")), (json!(2), whole.to_string())] {
+            let mut s = Session::default();
+            square_sheet_20(&mut s);
+            let mut p = rising_1_to_3();
+            p["thickness"] = thickness;
+            run(&mut s, "surface.thicken", p);
+            let varies = format != whole;
+            let saved = s.model.saved(&s.doc).unwrap();
+            assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok(), "{format}");
+            let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+            assert_eq!(manifest["format"], format);
+            let (thinned, _, _) = saved.thinned(&vec![Vec::new(); saved.bodies.len()], usize::MAX).unwrap();
+            assert!(thinned.reads_own_distances(&s.doc), "{format}");
+            for other in [None, Some(json!(["surface_extend"])), Some(json!(["surface_extend", "thicken"]))] {
+                let mut read = s.model.saved(&s.doc).unwrap();
+                let records = read.records.as_object_mut().unwrap();
+                assert_eq!(records.remove("own_distances").is_some(), varies);
+                let same = other.is_none() && !varies;
+                records.extend(other.map(|kinds| ("own_distances".to_string(), kinds)));
+                assert_eq!(read.reads_own_distances(&s.doc), same, "{format}: {}", read.records["own_distances"]);
+                assert_eq!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &read).is_ok(), same, "{format}");
+            }
+        }
+    }
+
+    /// A Thicken saved by a later build with a third place (#34045) says so and builds nothing: this
+    /// build doesn't leave the place out.
+    #[test]
+    fn a_saved_varying_thickness_with_a_third_place_is_refused() {
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let f = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Thicken").unwrap();
+        f["varying"]["then"].as_array_mut().unwrap().push(json!({"at": [30, 0, 0], "size": "2"}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        let id = cold.doc.find_feature("Thicken").unwrap().id;
+        let error = cold.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap().to_string();
+        assert!(error.contains("not supported yet: a size that varies between 3 places"), "{error}");
     }
 
     /// `thicken-new-moved-part-0.63.0.sc`: a new body thickened from a sheet in a part moved 7 mm

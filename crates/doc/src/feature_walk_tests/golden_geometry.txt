@@ -254,6 +254,8 @@ patch
   profiles: 8 all
 stitch
 thicken
+thicken_varying
+  moves: varying.at[0], varying.at[1], varying.at[2], varying.then[0].at[0], varying.then[0].at[1], varying.then[0].at[2]
 surface_extrude
   moves: extent.from[0], extent.from[1], extent.from[2], extent.to[0], extent.to[1], extent.to[2]
   face points: [1, 1.5, 1.25], [2, 2.5, 2.25]

@@ -1776,6 +1776,14 @@ pub fn thicken_opposite_sides(_body: &Body, _thickness: f64) -> Result<(Body, Hi
     refused("thicken opposite sides")
 }
 
+/// A sheet thickened by a thickness that changes at a constant rate from `from` to `to`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn thicken_tapered(_body: &Body, _from: Vec3, _from_thickness: f64, _to: Vec3, _to_thickness: f64, _symmetric: bool) -> Result<Body> {
+    refused("thicken with a varying thickness")
+}
+
 /// Per edge (in `Body::edges` order): is it a seam of a curved surface, between two pieces of it
 /// or where one face of it meets itself (a whole turn of a cylinder, its seam used twice)?
 /// `mesh` is the body's tessellation, whose edges are the record's.

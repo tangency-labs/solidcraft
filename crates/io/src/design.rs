@@ -484,8 +484,8 @@ fn write_container(
     let whole = doc.newer_file.is_some();
     let mut features = Vec::new();
     let mut features_text = Vec::new();
-    for feature in &doc.features {
-        let replacements = match &feature.kind {
+    for in_file in solidcraft_doc::features_in_file(&doc.features) {
+        let replacements = match &in_file.feature.kind {
             FeatureKind::Import { step, records, .. } => {
                 // STEP is text and shrinks several times: always compressed, so an import as large
                 // as MAX_STEP_BYTES still fits in a design file.
@@ -520,7 +520,7 @@ fn write_container(
         // Extra reference fields are added after serializing existing fields.
         let step_blob = replacements.get("step_blob").cloned();
         let records_blob = replacements.get("records_blob").cloned();
-        let mut value = replace(feature, replacements).map_err(invalid)?;
+        let mut value = replace(&in_file, replacements).map_err(invalid)?;
         for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
             if let Some(blob) = blob {
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
@@ -6069,6 +6069,51 @@ mod tests {
         let mut plain = doc.clone();
         plain.canvases.clear();
         plain
+    }
+
+    /// A Thicken whose thickness varies (#34045), 1 at x = 0 and 3 at x = 20, in a container: its
+    /// file says what the varying thickness goes with, so one an older build then made 2 thick
+    /// opens 2 everywhere with a warning, and one nothing changed opens as it was with nothing
+    /// said. Compact or fast, and in a newer build's file, whose features are put together otherwise.
+    #[test]
+    fn a_containers_varying_thickness_is_dropped_once_an_older_build_changed_the_one() {
+        use solidcraft_doc::FeatureKind;
+        let mut doc = Document::new("Sheet");
+        let sheet = doc.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some("Sheet")).unwrap();
+        doc.feature_mut(sheet).unwrap().body_names = vec!["Sheet".into()];
+        let slab = json!({
+            "type": "thicken", "bodies": ["Sheet"], "thickness": "1", "operation": "new_body",
+            "varying": {"at": [0, 0, 0], "then": [{"at": [20, 0, 0], "size": "3"}]}
+        });
+        doc.add_feature(serde_json::from_value(slab).unwrap(), Some("Slab")).unwrap();
+        for (compression, newer) in [(DesignCompression::Compact, false), (DesignCompression::Fast, false), (DesignCompression::Fast, true)] {
+            let changed = |bytes: &[u8], change: &dyn Fn(&mut Value)| {
+                let mut entries = parts(bytes);
+                let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+                change(&mut metadata);
+                entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+                package(&entries)
+            };
+            let mut saved = write_design_container_with_compression(&doc, compression).unwrap();
+            if newer {
+                let format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+                let opened = crate::read_design(&changed(&saved, &|file| file["format"] = json!(format))).unwrap();
+                assert!(opened.newer_file.is_some());
+                saved = write_design_container_with_compression(&opened, compression).unwrap();
+            }
+            let what = format!("{compression:?}, newer: {newer}");
+            let file: Value = serde_json::from_slice(&parts(&saved)["document.json"]).unwrap();
+            let note = json!({"distance": "1", "settings": {"bodies": [[sheet, 0]]}});
+            assert_eq!(file["features"][1]["distances_saved_with"], note, "{what}");
+            for thickness in ["1", "2"] {
+                let opened = crate::read_design(&changed(&saved, &|file| file["features"][1]["thickness"] = json!(thickness))).unwrap();
+                let FeatureKind::Thicken { thickness: one, varying, .. } = &opened.features[1].kind else { panic!("{what}") };
+                let said = opened.load_warnings.join(" ");
+                let kept = thickness == "1";
+                assert_eq!((one.to_string().as_str(), varying.is_some()), (thickness, kept), "{what}");
+                assert_eq!(said.contains("Slab: changed in an older SolidCraft") && said.contains("(1 mm, 3 mm)"), !kept, "{what}: {said}");
+            }
+        }
     }
 
     /// A newer build's container: its feature this build can't read, that feature's blob, a part

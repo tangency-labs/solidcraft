@@ -268,6 +268,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             bodies,
             body_features,
             thickness,
+            varying,
+            distances_saved_with: _,
             symmetric,
             form_half_walls,
             form_planar_walls,
@@ -276,6 +278,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             target_features,
         } => {
             let t = val(vals, thickness, Kind::Length)?;
+            // A thickness that varies across the sheet (#34045): `t` at `from`, the next one at `to`.
+            let varying = match varying {
+                Some(places) => {
+                    let ([from, to], next) = places.two(crate::VARYING_THICKNESS_PLACES).map_err(|e| DocError::Invalid(format!("Thicken: {e}")))?;
+                    Some((from, to, val(vals, next, Kind::Length)?))
+                }
+                None => None,
+            };
             if form_half_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len() || !*symmetric)
                 || form_planar_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len())
             {
@@ -325,7 +335,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let source = b.traced();
                 let planar = saved_for(form_planar_walls, n, index);
                 let halves = saved_for(form_half_walls, n, index);
-                let traced = if planar {
+                let traced = if let Some((from, to, next)) = varying {
+                    if form.is_some() {
+                        return Err(DocError::Invalid("not supported yet: a thickness that varies across a Form surface; give one thickness".into()));
+                    }
+                    Traced::step(kernel::thicken_tapered(&source.body, from, t, to, next, *symmetric)?, &[&source])
+                } else if planar {
                     if halves || form.is_none() {
                         return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
                     }

@@ -782,6 +782,15 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
 /// normals, or half each way when `symmetric`. Open sheets grow side walls along their rim;
 /// closed single-shell sheets become hollow two-shell solids.
 pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    thicken_walls(b, thickness, symmetric, false)
+}
+
+/// [`thicken`]; with `every_wall`, a wall that stands on several of the sheet's edges (SMLib makes
+/// one flat wall along the edges two coplanar faces have on one line) is recorded as made in place
+/// of each of them. [`thicken`] leaves such a wall with no origin, as saved designs have it:
+/// named, it would change how the faces beside it are named. But a later step whose history is
+/// composed with this one's needs every face to come from something.
+pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
     if !(thickness.is_finite() && thickness.abs() > 1e-9) {
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
@@ -791,7 +800,7 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     let (r, h) = if closed { first } else { wall_per_span(b, thickness, symmetric, first) }?;
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
-    let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
+    let h = h.map(|h| with_edge_walls(h, every_wall)).and_then(|h| with_offsets(&r, b, h, step));
     // Half each way, both skins lie `step` from the sheet and come out as offsets of the same
     // face, so neither has a name of its own (#16784): the one behind keeps the face's.
     let h = if symmetric { h.map(|h| behind_keeps_source(&r, b, h, step)) } else { h };
@@ -1098,8 +1107,9 @@ pub(crate) fn with_offsets(result: &Body, input: &Body, mut h: History, distance
 }
 
 /// `h` with each face new to the operation that stands on exactly one input edge (its edges
-/// tagged with that edge, a thickened sheet's wall) recorded as made in place of that edge.
-fn with_edge_walls(mut h: History) -> History {
+/// tagged with that edge, a thickened sheet's wall) recorded as made in place of that edge; with
+/// `every_wall`, one that stands on several too, in place of each ([`thicken_walls`]).
+fn with_edge_walls(mut h: History, every_wall: bool) -> History {
     let mut along: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); h.faces.len()];
     for e in &h.edges {
         for o in &e.origins {
@@ -1113,10 +1123,8 @@ fn with_edge_walls(mut h: History) -> History {
         }
     }
     for (f, edges) in h.faces.iter_mut().zip(&along) {
-        if f.origins.is_empty()
-            && let [edge] = edges.iter().copied().collect::<Vec<_>>()[..]
-        {
-            *f = record::generated(vec![FaceOrigin::Edge { operand: 0, edge }]);
+        if f.origins.is_empty() && (edges.len() == 1 || (every_wall && !edges.is_empty())) {
+            *f = record::generated(edges.iter().map(|&edge| FaceOrigin::Edge { operand: 0, edge }).collect());
         }
     }
     h

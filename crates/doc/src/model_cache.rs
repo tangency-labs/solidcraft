@@ -1137,6 +1137,10 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
+            let own_distances = crate::pick_distances::kinds(&doc.features);
+            if !own_distances.is_empty() {
+                records["own_distances"] = json!(own_distances);
+            }
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
@@ -1763,6 +1767,15 @@ impl SavedModel {
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
     }
 
+    /// Whether the build that computed this model reads the distances `doc`'s features have beside
+    /// their one ([`crate::SavedWith`]) as this one does: it lists the kinds of features it read them
+    /// of. An older build keeps them in the file and builds by the one distance: its bodies are not
+    /// what the design says, and are neither adopted nor kept as saved.
+    pub fn reads_own_distances(&self, doc: &Document) -> bool {
+        let kinds = crate::pick_distances::kinds(&doc.features);
+        self.records.get("own_distances").map_or(kinds.is_empty(), |read| *read == json!(kinds))
+    }
+
     /// Whether this model was saved while the checks of its features or imports still ran
     /// ([`Model::saved_unchecked`]): a file writes it as another build's model, and an open never
     /// compares a rebuild with it.
@@ -2087,6 +2100,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
         }
+        if let Some(kinds) = self.records.get("own_distances") {
+            records["own_distances"] = kinds.clone();
+        }
         if let Some(version) = self.records.get("move_records") {
             records["move_records"] = version.clone();
         }
@@ -2202,6 +2218,9 @@ impl Model {
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));
+        }
+        if !saved.reads_own_distances(doc) {
+            return Err(bad("saved model: distances of their own need reevaluation"));
         }
         // A model saved before a modelled tapped hole kept its thread record lists none.
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {

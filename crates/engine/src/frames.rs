@@ -31,6 +31,9 @@ enum K {
     ActiveTool,
     /// A point that places new geometry: into the active component's frame.
     Make,
+    /// Surface Thicken's `thickness` (#34045): a length, which stays, or one that varies
+    /// (`schema::sizes`), each of its places into the active component's frame, where the slab is made.
+    ThickenThickness,
     /// A point on the object an extrude or a revolve runs to or from: as `Make`, after a point
     /// on a part whose move is not captured goes from where the part is shown to where the design
     /// has it ([`pending_pick_frame`]), which is where the feature measures to it.
@@ -267,6 +270,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // plane given by points.
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
+        // A Thicken makes its slab in the active component's frame: a varying thickness's places go there.
+        "surface.thicken" => &[("thickness", ThickenThickness)],
         // Each of the two faces is kept on its own body, so it stays on it when a part moves (#37978).
         "surface.fillet" | "surface.chamfer" => &[("a", Picks), ("b", Picks)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
@@ -1913,14 +1918,14 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     if !picks || (!placed(s) && !axis_edit && grouped_thread.is_none() && !copying && !copy_edit) {
         return Ok(None);
     }
-    // Commands whose entries only map into the active component's frame (Make, Dir, PrimitiveAxis,
-    // ActivePicks) never read world geometry: an identity active frame needs no mapping at all,
-    // and a moved active frame needs no `world_state()` build.
+    // Commands whose entries only map into the active component's frame (Make, ThickenThickness, Dir,
+    // PrimitiveAxis, ActivePicks) never read world geometry: an identity active frame needs no
+    // mapping at all, and a moved active frame needs no `world_state()` build.
     let active_only = !table(id).is_empty()
         && !matches!(id, "library.apply" | "timeline.redefine" | "sketch.redefine" | "solid.move")
         && !PICKED_PLANES.contains(&id)
         && grouped_thread.is_none()
-        && table(id).iter().all(|(_, k)| matches!(k, Make | Dir | PrimitiveAxis | ActivePicks));
+        && table(id).iter().all(|(_, k)| matches!(k, Make | ThickenThickness | Dir | PrimitiveAxis | ActivePicks));
     if active_only && is_identity(&s.active_component_frame()) {
         return Ok(None);
     }
@@ -2233,6 +2238,16 @@ fn map_local_with_input(
             if params.get("params").and_then(|p| p.get(key)).is_some_and(|given| same_coordinates(given, &saved)) {
                 inner[key] = saved;
             }
+        }
+        // A Thicken's varying thickness given back with every place as saved (`timeline.inspect`
+        // reports them in the feature's frame) stays there too, whatever its sizes, each place read
+        // as the command reads it, `[x, y, z]` or `{x, y, z}` (#34045).
+        if let (solidcraft_doc::FeatureKind::Thicken { varying: Some(saved), .. }, "surface.thicken") = (&feature.kind, cmd)
+            && let Some(given) = params.get("params").and_then(|p| p.get("thickness"))
+            && let Some(places) = given.get("sizes").and_then(Value::as_array)
+            && places.iter().map(|place| place.get("at").and_then(crate::params::vec3)).eq(saved.points().into_iter().map(Some))
+        {
+            inner["thickness"] = given.clone();
         }
         // Edit Feature gives a reference edge or circle it finds nowhere in the world back at its
         // saved point (`hole_refs::restore`, `cylinder_references_now`), which is in the feature's
@@ -2578,6 +2593,10 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
+                ThickenThickness => {
+                    let frame = m.f.active;
+                    crate::schema::sizes::map_places(v, &mut |at| m.local_point(&frame, crate::params::vec3(at)?))
+                }
                 Object if face_profile(obj) => m.object_point(v, true),
                 Object => m.object_point(v, false),
                 SheetPoints => m.sheet_points(v, body.as_deref()),

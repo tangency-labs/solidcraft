@@ -23,6 +23,7 @@ use super::check::{truncate, whole};
 use super::config::NameList;
 use super::features::FeatureResult;
 use super::motion::require;
+use super::sizes::{sizes, sizes_schema};
 use super::surface_boundary::message;
 use super::types::{
     AngleExpr, FeatureCommon, IdOrName, LengthExpr, OperationParam, PlaneParam, Point3, ProfilesParam, RailFitParam, SketchRef, TouchingParam,
@@ -197,8 +198,10 @@ pub struct ThickenParams {
     /// Upstream features whose live created surface bodies are thickened.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,
-    /// How thick, along each surface's normal; negative: against it.
-    pub thickness: LengthExpr,
+    // Kept as given: the handler reads its forms (one length, or one that varies across the sheet).
+    #[serde(deserialize_with = "thicken_thickness")]
+    #[schemars(schema_with = "thicken_thickness_schema")]
+    pub thickness: Value,
     /// True: half the thickness each side of the surface. Default: false.
     #[serde(default)]
     pub symmetric: Option<bool>,
@@ -233,6 +236,32 @@ pub struct ThickenParams {
     pub touching: Option<TouchingParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Thicken's `thickness`: a length, or an object, one that varies across the sheet ([`sizes`]).
+fn thicken_thickness<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    let v = Value::deserialize(d)?;
+    match &v {
+        Value::Object(o) => {
+            sizes(o, solidcraft_doc::VARYING_THICKNESS_PLACES).map_err(|m| D::Error::custom(whole(format!("`thickness`: {m}"))))?;
+        }
+        length => {
+            LengthExpr::deserialize(length.clone()).map_err(D::Error::custom)?;
+        }
+    }
+    Ok(v)
+}
+
+fn thicken_thickness_schema(generator: &mut SchemaGenerator) -> Schema {
+    let length = generator.subschema_for::<LengthExpr>();
+    let varying = sizes_schema(
+        generator,
+        "A thickness that varies across the sheet: a size at each of two different places (world coordinates, in mm), changing evenly along the line through them and on at that rate past them. It must stay on one side of zero over the whole sheet. Flat sheets only for now.",
+    );
+    json_schema!({
+        "description": "How thick, along each surface's normal; negative: against it. One length, or one that varies across the sheet.",
+        "anyOf": [length, varying]
+    })
 }
 
 /// Points on the faces to offset, 1 to 10 000, with the handler's message for anything else.

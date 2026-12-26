@@ -546,6 +546,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod varying_size;
 mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;

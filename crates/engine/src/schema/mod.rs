@@ -202,6 +202,7 @@ pub mod settings;
 pub mod shaft_spline;
 pub mod sheet;
 pub mod silhouette;
+pub(crate) mod sizes;
 pub mod sketch;
 pub mod sketch_3d;
 pub mod sketch_clipboard;

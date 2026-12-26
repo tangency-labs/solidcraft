@@ -316,6 +316,18 @@ mod tests {
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }
 
+    /// A Thicken whose thickness varies is a slab (the offset family) cut back by a boolean: both
+    /// number it (#34045). A solid is refused, and marks them all the same.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_tapered_thicken_marks_the_offset_and_boolean_families() {
+        use solidcraft_kernel_api::record::Vec3;
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let _ = take_used();
+        let _ = crate::thicken_tapered(&solid, Vec3::new(0.0, 0.0, 0.0), 1.0, Vec3::new(1.0, 0.0, 0.0), 2.0, false);
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Boolean, Family::Offset]);
+    }
+
     /// Surface Extend up to a body that grows its target ([`crate::extend_surface_growing_target`])
     /// is of the offset family too: the crate root's own function marks it, not the adapter's
     /// re-export, which marked none. A refused extension (no edge picked) marks it all the same.
