@@ -376,6 +376,12 @@ fn is_document_portal(path: &Path) -> bool {
     if tests::SIMULATE_PORTAL.with(std::cell::Cell::get) {
         return true;
     }
+    #[cfg(all(unix, feature = "test-support"))]
+    if let Some(within) =
+        TEST_PORTAL_RUNTIME_DIR.with(|runtime| runtime.borrow().as_deref().map(|dir| document_portal_subpath(path, Some(dir)).is_some()))
+    {
+        return within;
+    }
     let runtime = std::env::var_os("XDG_RUNTIME_DIR");
     document_portal_subpath(path, runtime.as_deref().map(Path::new)).is_some()
 }
@@ -408,7 +414,7 @@ thread_local! {
     static TEST_PORTAL_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Use `runtime_dir` for grant-parent checks on this thread while `test` runs.
+/// Use `runtime_dir` for the document portal checks on this thread while `test` runs.
 #[cfg(all(unix, feature = "test-support"))]
 pub fn with_test_document_portal_runtime_dir<T>(runtime_dir: &Path, test: impl FnOnce() -> T) -> T {
     struct Restore(Option<PathBuf>);
@@ -583,6 +589,23 @@ fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
         return std::io::Error::new(std::io::ErrorKind::PermissionDenied, WriteDenied { path: path.to_path_buf() });
     }
     error
+}
+
+/// What a save says when the document portal no longer reaches the design's file (see
+/// [`portal_file_gone`]), after the file's name. The window translates it as
+/// `diagnostic.save_unreachable` and offers Save As, so the two texts are the same.
+pub const SAVE_UNREACHABLE: &str = "the file or its folder can no longer be reached. The design is still open: use Save As to save it again.";
+
+/// The message of a save to `path` that failed with `error`, when `path` is in the document portal
+/// and the file or folder it stands for is gone (moved, renamed, deleted). It names the file alone:
+/// the portal makes up the folders above it, and they tell the user nothing. The portal's own
+/// folder can still be there, so only the write finds out. `None` for any other path or error.
+pub fn portal_file_gone(path: &Path, error: std::io::ErrorKind) -> Option<String> {
+    if error != std::io::ErrorKind::NotFound || !is_document_portal(path) {
+        return None;
+    }
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    Some(format!("{name}: {SAVE_UNREACHABLE}"))
 }
 
 /// Write `bytes` to `path` atomically; with `backup`, the file being replaced is kept as

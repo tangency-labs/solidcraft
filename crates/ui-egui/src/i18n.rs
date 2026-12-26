@@ -236,6 +236,13 @@ fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     Some(format!("{before}{}", locale.text(id)))
 }
 
+/// A save whose file can no longer be reached ends in the hint, after the file's name, which may
+/// itself contain the same words.
+fn save_unreachable(locale: Locale, text: &str) -> Option<String> {
+    let before = text.strip_suffix(solidcraft_engine::io::safe_write::SAVE_UNREACHABLE)?;
+    Some(format!("{before}{}", locale.text("diagnostic.save_unreachable")))
+}
+
 /// Recognition refusals keep face names and coordinates literal in command and timeline errors.
 fn sheet_recognition_refusal(locale: Locale, text: &str) -> Option<String> {
     if let Some((before, detail)) = text.split_once("Material is missing from the recognised sheet at face `") {
@@ -762,7 +769,8 @@ pub fn tr_engine_error(error: &str) -> String {
     if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
         return message;
     }
-    if let Some(message) = sheet_recognition_refusal(locale, text)
+    if let Some(message) = save_unreachable(locale, text)
+        .or_else(|| sheet_recognition_refusal(locale, text))
         .or_else(|| airfoil_binary_hint(locale, text))
         .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))

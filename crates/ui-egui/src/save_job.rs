@@ -460,6 +460,8 @@ fn report_off_screen(app: &mut SolveApp, command: &str, r: &Result<Value, String
         }
     } else {
         app.finish_host_command(command, r);
+        // Save As would save the design on screen, not the one this message is about.
+        app.status_save_as = false;
     }
     offer_container(app, r);
     show_warning(app, r);
@@ -1869,6 +1871,68 @@ mod tests {
         // Any other message takes the offer away.
         h.app.set_status("Saved", false);
         assert!(!h.app.status_save_sc);
+    }
+
+    /// #39171: a Save whose file the document portal no longer reaches says so in the window's
+    /// language, and its toast offers Save As, which saves the design at the place picked. The
+    /// offer is about this design: another one opened meanwhile gets none.
+    #[test]
+    fn a_save_that_no_longer_reaches_its_file_offers_save_as() {
+        use solidcraft_engine::io::safe_write::SAVE_UNREACHABLE;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let fail = |h: &mut crate::scenario::Harness| {
+            let (send, done) = std::sync::mpsc::channel();
+            let error = solidcraft_engine::EngineError::Other(format!("Plate.sc: {SAVE_UNREACHABLE}"));
+            assert!(send.send((h.app.session.scratch(), Err(error))).is_ok());
+            h.app.saving = Some(super::Saving::single("file.save", done, Default::default()));
+            super::tick(&mut h.app, true);
+        };
+        for language in ["en", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = solidcraft_ui_text::Locale::for_language(language);
+            let error = format!("Plate.sc: {SAVE_UNREACHABLE}");
+            let _language = solidcraft_ui_text::scope(language);
+            assert_eq!(crate::i18n::tr_engine_error(&error), format!("Plate.sc: {}", locale.text("diagnostic.save_unreachable")), "{language}");
+        }
+        assert_eq!(solidcraft_ui_text::Locale::for_language("en").text("diagnostic.save_unreachable"), SAVE_UNREACHABLE);
+
+        fail(&mut h);
+        let (text, _, error) = h.app.status.clone().unwrap();
+        assert!(error && text.contains("Plate.sc: the file or its folder can no longer be reached"), "{text}");
+        assert!(h.app.offers_save_as() && h.app.session.is_dirty());
+        h.app.run("file.new", json!({"name": "Other", "new_tab": true})).unwrap();
+        assert!(!h.app.offers_save_as(), "the message is not about this design");
+        // Saved without the save worker (from the command search), the message offers it too.
+        h.app.finish_save("file.save", &Err(format!("Plate.sc: {SAVE_UNREACHABLE}")), None);
+        assert!(h.app.offers_save_as());
+        // A save of a design no longer on screen offers nothing: Save As would save another one.
+        super::report_off_screen(&mut h.app, "file.save", &Err(format!("Plate.sc: {SAVE_UNREACHABLE}")), None);
+        assert!(h.app.status.is_some() && !h.app.offers_save_as());
+        // Any other message takes the offer away.
+        fail(&mut h);
+        assert!(h.app.offers_save_as());
+        h.app.set_status("Saved", false);
+        assert!(!h.app.offers_save_as());
+
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        fail(&mut h);
+        let kept = h.dir.join("Kept.sc");
+        let chosen = kept.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.frame();
+        let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+        let module = modules.into_iter().find(|m| m["role"] == "notices").unwrap();
+        let entries = module["root"]["kind"]["feed"]["entries"].as_array().unwrap();
+        let button = entries
+            .iter()
+            .flat_map(|n| n["kind"]["notice"]["actions"].as_array().unwrap())
+            .find(|a| a["id"].as_str().is_some_and(|id| id.ends_with("/save_as")))
+            .expect("the toast has a Save As button");
+        h.call_queued("ui.intent", json!({"node": button["id"], "instance": module["instance"], "act": "activate", "phase": "commit"}));
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        super::tick(&mut h.app, true);
+        assert!(kept.exists() && !h.app.session.is_dirty(), "{:?}", h.app.status);
     }
 
     /// Save As, with the dialog answering `path`, until the save has ended.

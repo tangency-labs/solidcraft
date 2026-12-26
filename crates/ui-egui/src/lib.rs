@@ -1314,6 +1314,8 @@ pub struct SolveApp {
     /// The status message is a refused JSON save of a design with binary data in it, and offers
     /// Save as .sc, so that data is never left out.
     pub status_save_sc: bool,
+    /// The status message is a save whose file can no longer be reached, and offers Save As.
+    pub(crate) status_save_as: bool,
     /// The last toast is about a body kept as it was saved, and offers the rebuilt one.
     pub status_use_rebuilt: bool,
     /// The bodies it names, to switch those alone; empty for every kept one.
@@ -1821,6 +1823,7 @@ impl SolveApp {
             status_is_tool_hint: false,
             status_undo: false,
             status_save_sc: false,
+            status_save_as: false,
             status_use_rebuilt: false,
             status_rebuilt_bodies: Vec::new(),
             kept_seen: None,
@@ -3449,6 +3452,9 @@ impl SolveApp {
                     Some(folder) => save_job::say_try_folder(self, &msg, folder),
                     None => self.set_status(msg, true),
                 }
+                // However the save was started, its message offers Save As, which also gives the
+                // app permission for the place picked (#39171).
+                self.status_save_as = matches!(id, "file.save" | "file.save_as") && e.ends_with(solidcraft_engine::io::safe_write::SAVE_UNREACHABLE);
             }
         }
         if self.session.active_sketch.is_none() && self.ui.tab == "SKETCH" {
@@ -5517,6 +5523,7 @@ impl SolveApp {
         self.status_is_tool_hint = false;
         self.status_undo = false;
         self.status_save_sc = false;
+        self.status_save_as = false;
         self.status_use_rebuilt = false;
         self.status_rebuilt_bodies.clear();
         self.notice_frame.status_history = self.undo_history();
@@ -5533,6 +5540,12 @@ impl SolveApp {
     /// opening another one changes no revision, which is what [`Self::drop_stale_undo`] goes by.
     pub(crate) fn offers_undo(&self) -> bool {
         self.status_undo && self.notice_frame.status_history == self.undo_history()
+    }
+
+    /// Whether the status message offers Save As now: only while the design it is about is the one
+    /// open, since the button saves the open one.
+    pub(crate) fn offers_save_as(&self) -> bool {
+        self.status_save_as && self.notice_frame.status_history.0 == self.session.uid
     }
 
     /// Whether the status message offers Use Rebuilt Body now: only while the design it is about is
