@@ -1540,6 +1540,7 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     }
     crate::plugin_workspaces::tick(app, ctx);
     let plugin_error = super::plugin::sync(app).err();
+    super::plugin::open_row_menu(app, ctx);
     let production_error = super::production::drain_production_actions(app)
         .and_then(|()| super::production::sync_production_visibility(app))
         .and_then(|()| super::production::sync_timeline_view(app))

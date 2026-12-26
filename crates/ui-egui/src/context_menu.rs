@@ -237,6 +237,15 @@ pub enum Target {
         plane: u64,
         id: String,
     },
+    /// A row of a plugin panel's table or tree; the panel's manifest lists the items.
+    PluginRow {
+        plugin: String,
+        approval: String,
+        panel: String,
+        /// The bound path of the table, list or tree the row is in.
+        bind: String,
+        row: String,
+    },
 }
 
 /// A command entry: label, icon, shortcut and enablement come from the registry.
@@ -795,6 +804,15 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             Item::sep(),
             act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
         ],
+        Target::PluginRow { plugin, approval, panel, bind, row } => crate::panel_runtime::plugin_row_menu(app, plugin, approval, panel)
+            .into_iter()
+            .map(|(label, entry)| {
+                // Every item shares the command id, so each one is also addressed by its own handle for `ui.menuPick`.
+                act("ui.pluginRowMenu", &label, "")
+                    .alias(&format!("{plugin}.{entry}"))
+                    .with(json!({ "plugin": plugin, "approval": approval, "panel": panel, "bind": bind, "row": row, "entry": entry }))
+            })
+            .collect(),
         Target::AnnotationPlane { id } => vec![
             act("ui.annotateOnPlane", "Annotate", "drawing_gdt").with(json!({ "plane": id })),
             Item::sep(),
@@ -3525,6 +3543,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 }
             }
         }
+        "ui.pluginRowMenu" => crate::panel_runtime::run_plugin_row_menu(app, &p),
         "ui.toolbarPin"
         | "ui.toolbarRemove"
         | "ui.toolbarSize"
@@ -4290,6 +4309,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             doc.annotations.planes.iter().any(|p| p.frames.iter().any(|f| f.id == *id) || p.datums.iter().any(|d| d.id == *id))
         }
         Target::AnnotationPlane { id } => doc.annotations.plane(*id).is_some(),
+        Target::PluginRow { plugin, approval, panel, .. } => !crate::panel_runtime::plugin_row_menu(app, plugin, approval, panel).is_empty(),
         Target::PlaneDimension { plane, id } => doc.annotations.plane(*plane).is_some_and(|p| p.sketch.constraints.iter().any(|c| &c.id == id)),
         Target::SketchGroup { sketch, group } => doc.sketch(*sketch).is_ok_and(|sk| sk.groups.iter().any(|b| &b.id == group)),
         // Construction geometry, as the browser's Construction folder lists it.
@@ -4497,8 +4517,10 @@ pub fn pick(app: &mut SolveApp, key: &str) -> Result<Value, String> {
     let target = app.menu.target.clone();
     let mut all = if radial_active(app) { radial_items(app) } else { Vec::new() };
     all.extend(entries(app, &target));
-    let item =
-        all.into_iter().find(|i| !i.is_sep() && !i.is_heading() && (i.id == key || i.label == key)).ok_or_else(|| format!("no menu item `{key}`"))?;
+    let item = all
+        .into_iter()
+        .find(|i| !i.is_sep() && !i.is_heading() && (i.id == key || i.label == key || i.aliases.iter().any(|alias| alias == key)))
+        .ok_or_else(|| format!("no menu item `{key}`"))?;
     if !item.enabled {
         return Err(format!("`{}` is disabled", item.label));
     }

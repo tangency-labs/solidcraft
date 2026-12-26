@@ -361,6 +361,77 @@ pub(crate) fn queue_selection(app: &crate::SolveApp, plugin: String, approval: S
     }
 }
 
+/// A right-click on a row of a panel that lists a context menu, kept in the egui context from the
+/// frame that drew it until `open_row_menu` opens the host's menu for it.
+#[derive(Clone, Default)]
+pub(super) struct RowMenuRequest {
+    /// The design the row was drawn in: a request from another design is dropped.
+    pub(super) document: String,
+    pub(super) plugin: String,
+    pub(super) approval: String,
+    pub(super) panel: String,
+    /// The bound path of the table, list or tree the row is in.
+    pub(super) bind: String,
+    pub(super) row: String,
+    pub(super) at: egui::Pos2,
+}
+/// The design a plugin panel is being drawn for, set by the host before it draws.
+fn draw_document_id() -> egui::Id {
+    egui::Id::unique("plugin-panel-draw-document")
+}
+pub(super) fn row_menu_request_id() -> egui::Id {
+    egui::Id::unique("plugin-row-menu-request")
+}
+fn request_row_menu(ui: &egui::Ui, panel: &PanelSnapshot, bind: &str, row: &str, at: egui::Pos2) {
+    if !panel.panel.context_menu.is_empty() {
+        let document = ui.ctx().data_mut(|data| data.get_temp::<String>(draw_document_id())).unwrap_or_default();
+        let request = RowMenuRequest {
+            document,
+            plugin: panel.plugin.clone(),
+            approval: panel.approval.clone(),
+            panel: panel.panel.id.clone(),
+            bind: bind.into(),
+            row: row.into(),
+            at,
+        };
+        ui.ctx().data_mut(|data| data.insert_temp(row_menu_request_id(), request));
+    }
+}
+/// Open the host's context menu for the row right-clicked this frame, if any.
+pub(super) fn open_row_menu(app: &mut crate::SolveApp, ctx: &egui::Context) {
+    let Some(request) = ctx.data_mut(|data| data.remove_temp::<RowMenuRequest>(row_menu_request_id())) else { return };
+    let RowMenuRequest { document, plugin, approval, panel, bind, row, at } = request;
+    // A design switched between the right-click and now: the row belongs to the old design.
+    if document != app.session.document_id {
+        return;
+    }
+    crate::context_menu::open_for(app, at, crate::context_menu::Target::PluginRow { plugin, approval, panel, bind, row });
+}
+/// The (label, entry) pairs a panel's manifest lists for its rows; empty for an unknown panel.
+pub(crate) fn plugin_row_menu(app: &crate::SolveApp, plugin: &str, approval: &str, panel: &str) -> Vec<(String, String)> {
+    let Some(integration) = app.panel_runtime.as_ref() else { return Vec::new() };
+    let Ok(state) = integration.plugins.0.try_borrow() else { return Vec::new() };
+    state
+        .panels
+        .values()
+        .find(|snapshot| snapshot.plugin == plugin && snapshot.approval == approval && snapshot.panel.id == panel)
+        .map(|snapshot| snapshot.panel.context_menu.iter().map(|item| (item.label.clone(), item.entry.clone())).collect())
+        .unwrap_or_default()
+}
+/// Run the chosen item as a press of its entry with the row's key, like a toolbar button.
+pub(crate) fn run_plugin_row_menu(app: &mut crate::SolveApp, params: &serde_json::Value) {
+    let text = |key: &str| params.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+    let (plugin, approval, panel, bind, row, entry) = (text("plugin"), text("approval"), text("panel"), text("bind"), text("row"), text("entry"));
+    // Only an entry the panel lists is run, whatever the params say.
+    if !plugin_row_menu(app, &plugin, &approval, &panel).iter().any(|(_, listed)| *listed == entry) {
+        return;
+    }
+    // The path is the widget's binding and the value names the item, so the choice keeps which widget the row is in.
+    let event =
+        model::UiEvent { panel, event: model::EventKind::Press, path: bind, row: Some(row), value: Some(model::UiValue::Text(entry.clone())) };
+    queue_selection(app, plugin, approval, entry, event);
+}
+
 struct PluginController {
     id: String,
     state: PluginState,
@@ -446,6 +517,8 @@ impl PanelController for PluginController {
             snapshot.dismissed.insert((panel.plugin.clone(), failure.seq));
         }
         let units = panel.units.as_str();
+        let draw_document = self.state.0.try_borrow().map(|snapshot| snapshot.document.clone()).unwrap_or_default();
+        ui.ctx().data_mut(|data| data.insert_temp(draw_document_id(), draw_document));
         let images = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.images.get(&panel.plugin).cloned());
         let folder = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.folders.get(&panel.plugin).cloned());
         ui.ctx().data_mut(|data| data.insert_temp(folder_id(&panel.plugin), folder));
@@ -528,7 +601,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
     }
 }
 
-fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
+pub(super) fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
     egui::Id::unique((&panel.plugin, &panel.panel.id, "active-selection"))
 }
 
@@ -706,7 +779,8 @@ fn draw_above(
             ui.label(format!("{:.0} %", fraction * 100.0));
         }),
         model::Widget::Controls(controls) => inset(ui, |ui| kit_controls(ui, panel, controls, actions)),
-        model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => inset(ui, |ui| {
+        model::Widget::ItemTree(spec) => inset(ui, |ui| above(ui, below, |ui| item_tree(ui, panel, spec, actions))),
+        model::Widget::Chart(_) | model::Widget::Unknown => inset(ui, |ui| {
             ui.label(tr!("ui.plugin_panel_newer"));
         }),
     });
@@ -860,6 +934,11 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
                             }
                         });
                         crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:row:{row_id}", panel.plugin, panel.panel.id), response.rect);
+                        if response.secondary_clicked()
+                            && let Some(at) = ui.ctx().pointer_interact_pos()
+                        {
+                            request_row_menu(ui, panel, &spec.bind, &row_id, at);
+                        }
                         if response.double_clicked()
                             && let Some(entry) = &spec.on_edit
                         {
@@ -896,6 +975,100 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
         }
         data.insert_temp(selected_id, selected);
     });
+}
+
+/// A tree of rows drawn with the Browser's own rows (`ui_kit::tree_row`): a fold arrow on a row that has rows under
+/// it, the nesting by each row's `indent`, one selected row. A row's data is `label` (or `name`), `indent` (0, 1, ...;
+/// a row is a child of the nearest row above it with a smaller indent) and, optionally, `expanded` (false: starts
+/// folded). Rows are in key order, so keys that sort in tree order (`0`, `1`, ... or zero-padded) keep each child
+/// under its parent. Folding is the host's and survives `set-data`; a press on a row selects it and sends the
+/// panel's `on_select` the row's key.
+fn item_tree(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TreeSpec, actions: &mut Actions) {
+    let rows = panel.data.rows(&spec.bind);
+    let folds_id = ui.scope_id().with("plugin-tree-folds");
+    let selected_id = ui.scope_id().with("plugin-tree-selection");
+    let mut folds = ui.ctx().data_mut(|data| data.get_temp::<BTreeMap<String, bool>>(folds_id).unwrap_or_default());
+    let mut selected = ui.ctx().data_mut(|data| data.get_temp::<String>(selected_id));
+    // A row that left the data cannot stay selected, and folds of rows that left the data are dropped, so the map
+    // cannot grow without a limit. Both are also done for empty data.
+    let present: std::collections::BTreeSet<&str> = rows.iter().map(|(key, _)| key.as_str()).collect();
+    folds.retain(|key, _| present.contains(key.as_str()));
+    if selected.as_deref().is_some_and(|key| !present.contains(key)) {
+        selected = None;
+        ui.ctx().data_mut(|data| data.remove::<String>(selected_id));
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(folds_id, folds.clone()));
+    if rows.is_empty() {
+        ui.label(tr!("ui.plugin_panel_empty"));
+        return;
+    }
+    let depths: Vec<usize> = rows.iter().map(|(_, fields)| tree_depth(fields)).collect();
+    // A folded row hides the rows after it that are nested deeper than it.
+    let mut hidden_below: Option<usize> = None;
+    egui::ScrollArea::vertical().id_salt("plugin-tree").show(ui, |ui| {
+        for (index, (key, fields)) in rows.iter().enumerate() {
+            let depth = depths[index];
+            if let Some(limit) = hidden_below {
+                if depth > limit {
+                    continue;
+                }
+                hidden_below = None;
+            }
+            let has_children = depths.get(index + 1).is_some_and(|next| *next > depth);
+            let open = *folds.entry(key.clone()).or_insert_with(|| !matches!(fields.get("expanded"), Some(model::UiValue::Flag(false))));
+            let label = value_text(fields.get("label").or_else(|| fields.get("name")), None, "mm");
+            let response = crate::ui_kit::tree_row(
+                ui,
+                ui.scope_id().with(("plugin-tree-row", key)),
+                &crate::ui_kit::Row {
+                    depth,
+                    fold: has_children.then_some(open),
+                    label: &label,
+                    name: true,
+                    handle: Some(key),
+                    selected: selected.as_deref() == Some(key.as_str()),
+                    ..Default::default()
+                },
+            );
+            if let Some(rect) = response.rect {
+                crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:tree-row:{key}", panel.plugin, panel.panel.id), rect);
+            }
+            if response.fold {
+                folds.insert(key.clone(), !open);
+            }
+            if let Some(at) = response.secondary {
+                request_row_menu(ui, panel, &spec.bind, key, at);
+            }
+            if response.clicked && !response.fold {
+                selected = Some(key.clone());
+                if let Some(entry) = &spec.on_select {
+                    actions.push((entry.clone(), event(panel, model::EventKind::Select, &spec.bind, Some(key.clone()), None)));
+                }
+            }
+            if has_children && !folds.get(key).copied().unwrap_or(true) {
+                hidden_below = Some(depth);
+            }
+        }
+    });
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(folds_id, folds);
+        // The tree's pick goes to its own `on_select` only: a button's `row` stays the selection of the table or item
+        // list picked in last, as documented.
+        // Nothing selected stores nothing: an empty row id would have every press of the panel's buttons refused (#23395).
+        if let Some(selected) = selected {
+            data.insert_temp(selected_id, selected);
+        }
+    });
+}
+
+/// A tree row's nesting level: its `indent`, as a table row's.
+fn tree_depth(fields: &BTreeMap<String, model::UiValue>) -> usize {
+    match fields.get("indent") {
+        Some(model::UiValue::Integer(level)) => (*level).clamp(0, model::MAX_TABLE_ROW_INDENT as i64) as usize,
+        Some(model::UiValue::Number(level)) => (*level as i64).clamp(0, model::MAX_TABLE_ROW_INDENT as i64) as usize,
+        Some(model::UiValue::Text(text)) => text.parse::<i64>().unwrap_or(0).clamp(0, model::MAX_TABLE_ROW_INDENT as i64) as usize,
+        _ => 0,
+    }
 }
 
 fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, actions: &mut Actions, units: &str) {

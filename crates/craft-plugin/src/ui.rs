@@ -53,8 +53,22 @@ pub struct PanelSpec {
     /// its own bounds, and the user's resizing wins afterwards. Without it the host's default holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_height: Option<f32>,
+    /// What a right-click on a row of the panel's tables and trees offers, in order. Each item
+    /// runs its entry with the row's key in the event's `row`. A manifest hint the WIT
+    /// declarations do not carry; the host copies it from the approved manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_menu: Vec<MenuItem>,
     pub layout: Layout,
 }
+/// One item of a panel's row context menu.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MenuItem {
+    pub label: String,
+    pub entry: String,
+}
+/// The most items a panel's row context menu may hold.
+pub const MAX_CONTEXT_MENU_ITEMS: usize = 8;
 fn shown() -> bool {
     true
 }
@@ -504,6 +518,15 @@ impl Declarations {
             if panel.default_height.is_some_and(|height| !(height.is_finite() && height > 0.0)) {
                 return Err(invalid("runtime.ui.panels.default_height", "a positive number of points required"));
             }
+            if panel.context_menu.len() > MAX_CONTEXT_MENU_ITEMS {
+                return Err(limit("ui.panels.context_menu: at most 8 items"));
+            }
+            for item in &panel.context_menu {
+                let declared = runtime.entries.iter().any(|entry| entry.name == item.entry && entry.kind == EntryKind::Command);
+                if !plain(&item.label, 80) || !declared {
+                    return Err(invalid("runtime.ui.panels.context_menu", "printable labels and declared command entries required"));
+                }
+            }
             panel.layout.validate(runtime)?;
             let controls = panel.layout.nodes.iter().filter(|node| matches!(node.widget, Widget::Controls(_))).count();
             if controls > 0 && self.ui_version < CONTROLS_SINCE {
@@ -545,6 +568,20 @@ impl Declarations {
         }
         let panel = self.panel(&event.panel).ok_or_else(|| invalid("ui.event.panel", "unknown panel"))?;
         let widget = panel.layout.nodes.get(node as usize).ok_or_else(|| invalid("ui.event.node", "unknown node"))?;
+        // A row-menu pick is a press that names the item's entry in `value` and the bound path of the table, list or
+        // tree the row is in, so it cannot be taken for a control's press whose id equals a menu entry.
+        if event.event == EventKind::Press
+            && let Some(UiValue::Text(entry)) = &event.value
+            && let Some(item) = panel.context_menu.iter().find(|item| item.entry == *entry)
+            && match &widget.widget {
+                Widget::Table(table) => table.bind == event.path,
+                Widget::ItemList(list) => list.bind == event.path,
+                Widget::ItemTree(tree) => tree.bind == event.path,
+                _ => false,
+            }
+        {
+            return Ok(format!("{plugin}.{}", item.entry));
+        }
         let entry = match (&widget.widget, event.event) {
             (Widget::Button(button), EventKind::Press) if event.path == button.entry => Some(button.entry.as_str()),
             (Widget::Toolbar(buttons), EventKind::Press) => {
@@ -554,6 +591,7 @@ impl Declarations {
                 form.fields.iter().find(|field| event.path == format!("{}/{}", form.bind, field.key)).and_then(|field| field.on_change.as_deref())
             }
             (Widget::ItemList(list), EventKind::Select) if event.path == list.bind => list.on_select.as_deref(),
+            (Widget::ItemTree(tree), EventKind::Select) if event.path == tree.bind => tree.on_select.as_deref(),
             (Widget::Table(table), EventKind::Select) if event.path == table.bind && table.select != SelectionMode::None => {
                 table.on_select.as_deref()
             }
