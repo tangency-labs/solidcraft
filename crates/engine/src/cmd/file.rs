@@ -11197,6 +11197,8 @@ Shape { geometry Box { size 2 2 2 } }",
     /// #36528: each way a design opens gives a step on an older build's name for a face beside a round
     /// the name of today, whether its joins' pieces are still to be named too or, as in a design 0.73.0
     /// saved, are not. The step copies the top of a 40 x 30 mm block less its round of 2: 38 x 30 mm^2.
+    /// Where only the pieces are still to be named, no round's name is looked at. Opening leaves
+    /// nothing to save.
     #[test]
     fn each_way_of_opening_gives_round_faces_their_names_of_today() {
         let mut s = Session::default();
@@ -11205,12 +11207,13 @@ Shape { geometry Box { size 2 2 2 } }",
         let copy = json!({"faces": [[20, 15, 10]], "distance": 0, "body": "Body1", "body_name": "Copy", "name": "Copied"});
         s.execute("surface.offset", &copy).unwrap();
         let validation = solidcraft_kernel::Validation::default();
-        for pieces_too in [false, true] {
+        for (rounds, pieces) in [(true, false), (true, true), (false, true)] {
             let mut doc = (*s.doc).clone();
             let copied = doc.features.iter_mut().find(|f| f.name == "Copied").unwrap();
             assert_eq!(copied.face_names, ["F1:+z"]);
             copied.face_names = vec!["F2:blend(F1:+x|F1:+z)#3".to_string()];
-            (doc.rounds_named_before, doc.pieces_named_before) = (true, pieces_too);
+            let named = if rounds { ["F1:+z".to_string()] } else { [copied.face_names[0].clone()] };
+            (doc.rounds_named_before, doc.pieces_named_before) = (rounds, pieces);
             let bytes = solidcraft_io::write_design_container(&doc).unwrap();
             let dir = tempfile::tempdir().unwrap();
             for way in ["command", "stepped", "headless"] {
@@ -11229,12 +11232,14 @@ Shape { geometry Box { size 2 2 2 } }",
                         }
                         _ => opened = Session::opened_container_at(&bytes, path.to_str().unwrap(), validation, true).unwrap().0,
                     }
-                    let what = format!("{way}, {time}, pieces too: {pieces_too}");
+                    let what = format!("{way}, {time}, rounds: {rounds}, pieces: {pieces}");
                     let step = opened.doc.find_feature("Copied").unwrap();
-                    assert_eq!(step.face_names, ["F1:+z"], "{what}");
-                    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{what}");
-                    let area = solidcraft_kernel::measure(&opened.model.state().body("Copy").unwrap().body).unwrap().area;
-                    assert!((area - 38.0 * 30.0).abs() < 1e-6, "{what}: {area}");
+                    assert_eq!(step.face_names, named, "{what}");
+                    if rounds {
+                        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{what}");
+                        let area = solidcraft_kernel::measure(&opened.model.state().body("Copy").unwrap().body).unwrap().area;
+                        assert!((area - 38.0 * 30.0).abs() < 1e-6, "{what}: {area}");
+                    }
                     assert!(!opened.doc.rounds_named_before && !opened.doc.pieces_named_before, "{what}");
                     assert!(!opened.is_dirty() && opened.undo.is_empty(), "{what}");
                 }
