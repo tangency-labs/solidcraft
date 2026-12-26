@@ -6080,7 +6080,8 @@ pub struct SimpleShell {
 /// with its hollow from the body without the sliver beside that wall. That shell too is kept only
 /// where it lost no hollow and its wall is nowhere thinner than asked; without it, a shell that
 /// is thinner than asked is refused. That try is held to a count of work (`second_try`), and a
-/// shell by the rules for a touching wall ([`Kernel::with_touching_wall_rules`]) makes none.
+/// shell by the rules for a touching wall ([`Kernel::with_touching_wall_rules`]), or one its caller
+/// asks to be made once ([`crate::kernel::ShortWalls::once`]), makes none.
 ///
 /// # Errors
 ///
@@ -6121,7 +6122,9 @@ pub fn shell_brep_simple_reporting(
         Err(_) => None,
     };
     // (the rules for a touching wall are a second try at the whole shell already)
-    if !kernel.touching_wall_rules() {
+    if kernel.short_walls.once() {
+        kernel.short_walls.note_left_out();
+    } else if !kernel.touching_wall_rules() {
         let kept = super::second_try::within_its_work(
             kernel,
             super::part_wall::SECOND_TRY_POLLS,

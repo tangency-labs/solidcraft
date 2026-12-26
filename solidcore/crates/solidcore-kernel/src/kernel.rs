@@ -766,6 +766,8 @@ pub struct ShortWalls {
     met: Cell<bool>,
     cut_off: Cell<bool>,
     slivers: Cell<bool>,
+    once: Cell<bool>,
+    left_out: Cell<bool>,
 }
 
 impl ShortWalls {
@@ -796,6 +798,24 @@ impl ShortWalls {
     /// Notes that one was cut off.
     pub fn note_sliver(&self) {
         self.slivers.set(true);
+    }
+
+    /// Whether a shell beside such a wall is made once, without that retry.
+    #[must_use]
+    pub fn once(&self) -> bool {
+        self.once.get()
+    }
+
+    /// Notes that the retry was left out.
+    pub fn note_left_out(&self) {
+        self.left_out.set(true);
+    }
+
+    /// Makes such shells once from here on, or not. Whether a retry was left out since this was
+    /// last called.
+    pub fn make_once(&self, once: bool) -> bool {
+        self.once.set(once);
+        self.left_out.replace(false)
     }
 
     /// Cuts those slivers off from here on, or not. Whether one was since this was last called.

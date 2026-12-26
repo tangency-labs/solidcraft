@@ -1229,7 +1229,8 @@ measured nearer than the wall to the body's walls (points beside the corner of N
 edges' ends, middles and quarters), and kept only where the same measurements find nothing. It ends
 after a count of the kernel's checks, the same on every machine, and the first refusal then stands
 (`offset_executive/second_try.rs`, `a_second_try_ends_with_its_work`); a shell by the rules for a
-touching wall, a second try itself, makes no such retry. The
+touching wall, a second try itself, makes no such retry, nor does one its caller asks to be made once
+(`ShellRules::UsualOnce`). The
 hollow may come right up to an edge a wall shares with an open face where the two run smoothly
 together, and where the wall turns outward from it, as a slot's side from the slot's open floor: it
 runs on under the side up to the floor's plane

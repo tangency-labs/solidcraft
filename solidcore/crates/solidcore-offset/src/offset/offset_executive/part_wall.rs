@@ -590,6 +590,14 @@ mod tests {
             assert_eq!(made.is_ok(), !floor_open, "{:?}", made.err());
             let (thin, first_try) = shelled(&mut k, &block, &open, true);
             assert!(thin.is_err(), "the first try's wall is too thin");
+            assert!(!k.short_walls.make_once(true), "no second try left out yet");
+            let (once, made_once) = shelled(&mut k, &block, &open, false);
+            assert!(
+                k.short_walls.make_once(false),
+                "it says that it left one out"
+            );
+            assert!(once.is_err(), "the first try's wall is too thin");
+            assert_eq!(made_once, first_try);
             let more = tries - first_try;
             assert!((1..=2).contains(&more), "{tries} shells, {first_try} first");
         }
