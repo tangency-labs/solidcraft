@@ -173,6 +173,7 @@ pub mod safe_zip;
 pub mod sdf;
 mod sketch2d;
 mod step_pmi;
+pub mod step_xml;
 mod svg;
 mod svg_out;
 /// Explicit development-test seams; absent from ordinary production builds.
@@ -460,8 +461,8 @@ pub type Result<T> = std::result::Result<T, IoError>;
 /// Largest STEP (or import) file read by default; the desktop app may raise it ([`limits`], #4086).
 pub const MAX_STEP_BYTES: usize = 512 << 20;
 
-/// Is this a CAD file read as an Import base feature: STEP (`.step` / `.stp`), IGES
-/// (`.igs` / `.iges`) or a format read through cadmpeg ([`is_native_cad_path`]), any case?
+/// Is this a CAD file read as an Import base feature: STEP (`.step` / `.stp`, or `.stpx` with an
+/// assembly of them), IGES (`.igs` / `.iges`) or a format read through cadmpeg ([`is_native_cad_path`]), any case?
 pub fn is_step_path(path: &str) -> bool {
     formats::target_of(path) == Some(formats::ImportTarget::Brep)
 }
@@ -469,6 +470,11 @@ pub fn is_step_path(path: &str) -> bool {
 /// Is this an IGES file name (`.igs` / `.iges`, any case)?
 pub fn is_iges_path(path: &str) -> bool {
     std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("igs") || e.eq_ignore_ascii_case("iges"))
+}
+
+/// Is this a STEP XML path (`.stpx`, any case): an assembly whose parts are STEP files of their own?
+pub fn is_step_xml_path(path: &str) -> bool {
+    formats::import_for_path(path).is_some_and(|f| f.id == "step-xml")
 }
 
 /// What the bodies of an imported STEP file are named after. Files from different CAD systems
@@ -791,7 +797,7 @@ pub enum StepReader {
 impl StepReader {
     /// Whether this reader can select one body occurrence from this kind of file.
     pub fn supports_body_selection(self, file: &str) -> bool {
-        self == Self::SolidCraft && is_step_path(file) && !is_iges_path(file) && !is_native_cad_path(file)
+        self == Self::SolidCraft && is_step_path(file) && !is_iges_path(file) && !is_native_cad_path(file) && !is_step_xml_path(file)
     }
 
     /// `solidcraft` or `cadmpeg` (any case); `None` for anything else.

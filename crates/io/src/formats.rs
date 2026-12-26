@@ -24,6 +24,7 @@ mod ply;
 mod read;
 mod rhino;
 mod step;
+mod step_xml;
 mod stl;
 mod text_points;
 mod threemf;
@@ -517,6 +518,7 @@ pub static FORMATS: &[&FormatSpec] = &[
     &DESIGN,
     &DRAWING,
     &step::FORMAT,
+    &step_xml::FORMAT,
     &iges::FORMAT,
     &freecad::FORMAT,
     &rhino::FORMAT,
@@ -765,7 +767,7 @@ mod tests {
         for e in with_target(ImportTarget::Brep) {
             assert!(crate::is_step_path(&format!("part.{e}")), "is_step_path misses .{e}");
         }
-        for e in ["step", "stp", "igs", "iges", "fcstd", "3dm"] {
+        for e in ["step", "stp", "stpx", "igs", "iges", "fcstd", "3dm"] {
             assert!(with_target(ImportTarget::Brep).contains(&e), "registry misses B-rep .{e}");
         }
         for e in with_target(ImportTarget::Kicad) {
@@ -904,6 +906,7 @@ mod tests {
         assert_eq!(find("SolidCraft design (container or JSON)"), vec!["sc", "scprt", "scasm", "solidcraft", "json"]);
         assert_eq!(find("SolidCraft drawing"), vec!["scdwg"]);
         assert_eq!(find("STEP"), vec!["step", "stp"]);
+        assert_eq!(find("STEP XML"), vec!["stpx"]);
         assert_eq!(find("IGES"), vec!["igs", "iges"]);
         assert_eq!(find("FreeCAD and Rhino"), vec!["fcstd", "3dm"]);
         assert_eq!(find("Creo"), vec!["prt", "asm"]);
