@@ -243,6 +243,96 @@ impl<C: ImportCheckRun> ImportReport<C> {
     }
 }
 
+/// A kind of information a STEP file can hold that an import does not use, in the order they are
+/// listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotUsedKind {
+    /// A kinematic joint of a mechanism.
+    Joint,
+    HoleFeature,
+    /// A slot, pocket, boss, thread or another feature that is not a hole.
+    FormFeature,
+    /// A segment of a wire harness.
+    WireHarness,
+    /// A ply or laminate table of a composite part.
+    PlyTable,
+    /// A setup for additive manufacturing.
+    AdditiveSetup,
+    ProcessPlan,
+    Requirement,
+    PointCloud,
+    /// A model for a finite element analysis.
+    AnalysisModel,
+    SavedView,
+    /// A document the file refers to.
+    Document,
+    /// Datums, dimensions, tolerances and notes.
+    Pmi,
+    /// Records with a meaning of their own that no other kind covers.
+    Other,
+}
+
+impl NotUsedKind {
+    /// The kind's id, as replies and message ids write it.
+    pub fn id(self) -> &'static str {
+        match self {
+            NotUsedKind::Joint => "joint",
+            NotUsedKind::HoleFeature => "hole_feature",
+            NotUsedKind::FormFeature => "form_feature",
+            NotUsedKind::WireHarness => "wire_harness",
+            NotUsedKind::PlyTable => "ply_table",
+            NotUsedKind::AdditiveSetup => "additive_setup",
+            NotUsedKind::ProcessPlan => "process_plan",
+            NotUsedKind::Requirement => "requirement",
+            NotUsedKind::PointCloud => "point_cloud",
+            NotUsedKind::AnalysisModel => "analysis_model",
+            NotUsedKind::SavedView => "saved_view",
+            NotUsedKind::Document => "document",
+            NotUsedKind::Pmi => "pmi",
+            NotUsedKind::Other => "other",
+        }
+    }
+}
+
+/// How much of one kind of information a STEP file holds that its import did not use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotUsed {
+    pub kind: NotUsedKind,
+    /// How many there are.
+    pub count: usize,
+    /// The STEP records they are written as, the most frequent first: the first few names, each
+    /// cut to a readable length.
+    pub records: Vec<String>,
+    /// How many record names `records` leaves out.
+    #[serde(default)]
+    pub more_records: usize,
+}
+
+/// What a STEP file holds that an import does not use, by the part of the file it belongs to. Read
+/// from the file's text when it is asked for: a design keeps the text, not this list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotUsedByPart {
+    /// The parts something belongs to, in file order.
+    pub parts: Vec<NotUsedOfPart>,
+    /// What the file ties to none of its parts, or to several of them.
+    pub file: Vec<NotUsed>,
+}
+
+/// What belongs to one part (a product) of a STEP file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotUsedOfPart {
+    /// The part's name in the file.
+    pub name: String,
+    /// The STEP items (solid entity ids, as [`StepNode::items`]) of the bodies that are this
+    /// part's alone. None for an assembly, which has no bodies of its own.
+    pub items: Vec<u64>,
+    /// What belongs to the part as a whole.
+    pub whole: Vec<NotUsed>,
+    /// What belongs to some of its faces, edges or corners.
+    pub faces: Vec<NotUsed>,
+}
+
 /// What a STEP import read: its bodies, product tree, warnings and the file's header. `B` is the
 /// kernel's body and `C` its check of the parts ([`ImportCheckRun`]).
 #[derive(Clone, Debug)]
@@ -254,6 +344,10 @@ pub struct StepImport<B, C> {
     pub warnings: Vec<String>,
     /// The same, by kind and part, with what came in of the file's parts: for a summary in words.
     pub report: ImportReport<C>,
+    /// What else the file holds that the import did not use, one entry for each kind of it. Empty
+    /// for a file whose content was used, for a read of one of its bodies and for a file that is
+    /// not STEP. It is no warning: what came in is as the file has it.
+    pub not_used: Vec<NotUsed>,
     /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
     pub schema: String,
     /// FILE_NAME originating system.

@@ -3239,7 +3239,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 crate::print_face_ui::say_left_out(app, text, true);
                             }
                         }
-                        crate::toolbar::say_pmi_read(app, &made.result, true);
+                        crate::toolbar::say_step_read(app, &made.result, true);
                         if !request.insert() {
                             app.say_newer_file();
                             app.say_plugin_data();

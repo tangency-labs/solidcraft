@@ -68,6 +68,63 @@ the face trim, or on an explicit seam edge. Narrow faces such as rounded gear to
 tips therefore stay narrow through the full thickness instead of wrapping around
 the supporting ellipse in the middle.
 
+## What the import did not use
+
+A STEP file can hold more than shapes, names, colours, layers and materials. After an import SolidCraft says which other kinds of information the file has, and how many of each:
+
+| Listed as | Counted |
+|---|---|
+| joints | kinematic pairs, and joints no pair refers to |
+| hole features | holes placed in a part or an assembly, and definitions of holes that are placed nowhere |
+| form features | slots, pockets, bosses, threads and other features |
+| wire harness segments, ply tables, additive manufacturing setups, process plans, point clouds, analysis models | one for each |
+| requirements | products of the category `requirement`, and assignments of a requirement the file does not have as such a product |
+| saved views | cameras with a name |
+| documents | files the STEP file refers to, and documents without such a file |
+| PMI items | datums, dimensions, tolerances and notes, when the file is read without its PMI ([formats/step-pmi.md](formats/step-pmi.md)) |
+| other records | records with a meaning of their own that no other row covers, and records of no known kind |
+
+The status line names the first four kinds. Messages lists all of them with the STEP records they are written as. `file.insert_step` and `doc.open` give the same list as `not_used`:
+
+```json
+"not_used": [
+  {"kind": "joint", "name": "joints", "count": 1, "records": ["KINEMATIC_PAIR"]},
+  {"kind": "other", "name": "other records", "count": 5, "records": ["VENDOR_D", "VENDOR_A", "VENDOR_B"], "more_records": 1}
+]
+```
+
+`records` has at most three names, the most frequent first, and `more_records` says how many more there are. The command line prints the kinds as a note on stderr. The list is no warning: `--fail-on-import-warnings` goes on, and what came in is as the file has it. With `pmi: true` the PMI is not in it, as the reply's `pmi` lists each item that did not come in; `split_to_files` reads no PMI, so there it stays in the list.
+
+The key is absent when there is nothing to say. A thing written as several records counts once when they refer to each other, such as a pair and its joint. Geometry, units, contexts, styles and the file's papers (approvals, people, dates) are never listed, nor is what already has a warning of its own, such as free curves. A read with `body_index` lists nothing, as the rest was left out on purpose.
+
+### Asking a design later
+
+A design keeps the text of a STEP file it imported, so the same list can be made again at any time, also after saving and opening the design and without the file. `inspect.unused_step_data` reads the text when it is asked and says which part of the file each thing belongs to. Without parameters it answers for every import, with `feature` for one of them, and with `body` for the part that body was read from (a placed copy's name stands for the body it shows):
+
+```json
+{"command": "inspect.unused_step_data", "params": {"body": "Plate"}}
+```
+
+```json
+{"imports": [{
+  "feature": 1, "name": "Import arm", "file": "arm.step",
+  "parts": [{
+    "part": "Plate", "bodies": ["Plate"],
+    "not_used": [{"kind": "hole_feature", "name": "hole features", "count": 1, "records": ["BASIC_ROUND_HOLE_OCCURRENCE"]}],
+    "on_faces": [{"kind": "pmi", "name": "PMI items", "count": 2, "records": ["FLATNESS_TOLERANCE", "DATUM"]}]
+  }],
+  "not_used": [{"kind": "other", "name": "other records", "count": 1, "records": ["VENDOR_NOTE"]}]
+}]}
+```
+
+A part's `not_used` belongs to the part as a whole, its `on_faces` to some of its faces, edges or corners. The import's own `not_used` is what the file ties to no part, or to several. The part is the one the thing's own references in the file lead to or, when they lead to none, the one a record that points to both ties it to, such as a requirement's assignment. What points to a thing tied that way, such as a note on a document, goes with it. It is never guessed from names, and a list a thing merely shares with a part (an approval, a layer, a category, a style) does not tie them. The notes and drawings that are only drawn are counted for the whole file.
+
+- An import that keeps no STEP text says so in `note`: a file read through cadmpeg is kept as bodies.
+- `split_to_files` writes each part's design with a STEP text of its own, which holds the shapes only. Those designs list nothing; the import's reply is the only place that does.
+- PMI is listed also when `pmi: true` brought it in, because the design does not keep which items came in.
+- An import made with `body_index` lists that body's part and what is of no part.
+- At most 200 parts are listed for each import; `more_parts` counts the others.
+
 ## Files from other CAD systems
 
 Files from different systems differ in which way is up and in what they call their solids. `doc.open`, `file.insert_step` and the MCP `open` tool take two options for STEP and IGES files; without them a file comes in as written.

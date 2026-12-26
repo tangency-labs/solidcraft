@@ -42,6 +42,9 @@ pub(crate) struct Written {
     /// The imported bodies that fell back to open surfaces, as `file.insert_step` replies list them
     /// (`surface_bodies`); empty when none did.
     pub surface_bodies: Vec<Value>,
+    /// What else the STEP file holds that the import did not use, as `file.insert_step` replies
+    /// list it (`not_used`).
+    pub not_used: Vec<Value>,
     /// False when the STEP was a single leaf (one part file). Insert of that root must not pass
     /// `structure: true`: the part file has one Import component, and keeping it would nest it.
     pub assembly: bool,
@@ -74,6 +77,8 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
     // into the top assembly's child placements (and into a single-product leaf) when that file is written.
     let mut import_options = options.clone();
     import_options.y_up = false;
+    // The files hold bodies only, so PMI would be read and lost: it stays in `not_used`.
+    import_options.pmi = false;
     // Seed each imported component with the product metadata the file gives it; the split copies
     // it into the `.sc` files it writes.
     import_options.seed_metadata = true;
@@ -82,7 +87,8 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
     let system = imported["system"].as_str().unwrap_or("").to_string();
     let content_sha256 = imported["content_sha256"].as_str().unwrap_or("").to_string();
     let step_import = imported.get("step_import").cloned();
-    let surface_bodies: Vec<Value> = imported["surface_bodies"].as_array().cloned().unwrap_or_default();
+    let listed = |key: &str| -> Vec<Value> { imported[key].as_array().cloned().unwrap_or_default() };
+    let (surface_bodies, not_used) = (listed("surface_bodies"), listed("not_used"));
     let step_meta = |warnings: Vec<String>| Written {
         step_path: path.to_string(),
         root: PathBuf::new(),
@@ -92,6 +98,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         system: system.clone(),
         content_sha256: content_sha256.clone(),
         surface_bodies: surface_bodies.clone(),
+        not_used: not_used.clone(),
         assembly: false,
     };
 
@@ -812,6 +819,9 @@ pub(super) fn annotate(reply: &mut Value, written: &Written) {
     reply["split_files"] = json!(written.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
     if !written.surface_bodies.is_empty() {
         reply["surface_bodies"] = json!(written.surface_bodies);
+    }
+    if !written.not_used.is_empty() {
+        reply["not_used"] = json!(written.not_used);
     }
     if !written.warnings.is_empty() {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {

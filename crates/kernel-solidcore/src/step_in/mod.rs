@@ -9,6 +9,8 @@
 
 mod checks;
 mod free_curves;
+mod not_used;
+mod not_used_parts;
 pub mod p21;
 mod parallel;
 mod pmi;
@@ -26,12 +28,14 @@ use crate::{KernelError, Result};
 pub use checks::HealedBody;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
+pub use not_used_parts::step_not_used_by_part;
 use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
 pub use solidcraft_kernel_api::import::{
-    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, NotUsed, NotUsedByPart, NotUsedKind, NotUsedOfPart,
+    StepMetadata, StepNode,
 };
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
@@ -2899,11 +2903,14 @@ impl LiveReading {
             }));
         }
         let bodies = std::mem::take(&mut rd.bodies);
+        // The rest of a file one body is read of is left out on purpose.
+        let not_used = if self.body_index.is_some() { Vec::new() } else { not_used::find(&ex) };
         Ok(StepImport {
             bodies,
             tree,
             warnings,
             report,
+            not_used,
             schema: ex.schemas.join(", "),
             system: ex.originating_system.clone(),
             preprocessor: ex.preprocessor.clone(),

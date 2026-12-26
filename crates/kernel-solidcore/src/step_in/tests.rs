@@ -16,6 +16,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             tree: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
+            not_used: Vec::new(),
             schema: String::new(),
             system: String::new(),
             preprocessor: String::new(),
@@ -3958,6 +3959,20 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
     assert!(!sheet.closed && sheet.body.is_surface() && sheet.body.face_count() == 1);
     assert_eq!((sheet.source_item, sheet.name.as_str()), (110, "Thigh"));
     assert!(imp.bodies.iter().all(|b| b.color == Some([1.0, 0.5, 0.0])));
+    // What the part has that the import does not use goes by the same bodies, also with a second
+    // sheet, when each shell is one.
+    let more = format!(
+        "{}#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n#62=BASIC_ROUND_HOLE_OCCURRENCE('','',#54,.T.,$);\n#131=OPEN_SHELL('',(#866));\n{TAIL}",
+        product(50, "Thigh")
+    );
+    let one = t.replace(TAIL, &more);
+    for (text, items) in [(one.replace("(#100,#130)", "(#100,#130,#131)"), vec![100, 130, 131]), (one, vec![100, 110])] {
+        let mut read: Vec<u64> = step_import(&text).unwrap().bodies.iter().map(|b| b.source_item).collect();
+        read.sort_unstable();
+        let found = step_not_used_by_part(&text).unwrap();
+        let [part] = &found.parts[..] else { panic!("{found:?}") };
+        assert_eq!((&part.items, &read), (&items, &items));
+    }
 }
 
 /// A part the file declares a surface (a surface model of open shells, as PCB exports write
@@ -11736,6 +11751,7 @@ fn a_mapped_item_placed_by_an_operator_with_skew_axes_is_placed_on_their_orthono
         let placed = &boxes[2];
         assert!(placed.min.dist(Vec3::new(60.0, 0.0, 0.0)) < 1e-6, "{op}: {placed:?}");
         assert!(placed.max.dist(Vec3::new(60.0 + size[0], size[1], size[2])) < 1e-6, "{op}: {placed:?}");
+        assert_eq!(imp.not_used, [], "{op}: it placed the cube");
     }
 }
 
@@ -13893,7 +13909,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI4corrupt".to_vec();
+            *bytes = b"SCSTEPI5corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();

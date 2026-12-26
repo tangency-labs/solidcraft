@@ -404,6 +404,14 @@ pub fn step_read_pmi(text: &str, bodies: &[crate::ImportedBody]) -> Result<solid
     Err(KernelError::Failed(format!("STEP PMI: {NO_KERNEL}")))
 }
 
+/// What the STEP file `text` holds that an import does not use, by the part it belongs to.
+///
+/// # Errors
+/// Always, in the stub build: it reads no STEP.
+pub fn step_not_used_by_part(text: &str) -> Result<solidcraft_kernel_api::NotUsedByPart> {
+    Err(KernelError::Failed(format!("STEP: {NO_KERNEL}")))
+}
+
 /// A STEP file being read a piece at a time: none in the stub build, which reads no STEP
 /// ([`StepReading::new`] refuses).
 pub struct StepReading(super::Never);

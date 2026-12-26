@@ -2083,6 +2083,10 @@ pub struct OpenedFile {
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
+    /// STEP only: what else the file holds that the import did not use, by kind, as
+    /// `file.insert_step` lists it. Only when there is some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_used: Vec<super::insert_step::NotUsed>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.
