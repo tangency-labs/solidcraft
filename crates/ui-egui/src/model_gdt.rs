@@ -943,7 +943,7 @@ fn paint_plane(painter: &egui::Painter, proj: &Proj, plane: &Plane) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenario::Harness;
+    use crate::scenario::{self, Harness};
 
     fn tool(h: &Harness, id: &str) -> (Tool, Vec<SelInput>) {
         let (kind, inputs) = start(&h.app, id).unwrap();
@@ -1216,8 +1216,15 @@ mod tests {
         h.frames(3);
         let missing = |h: &Harness| texture(h).indication().unwrap_err();
         assert_eq!(missing(&h).text, "Type the limit for Ra.");
+        // What is missing is said right under its own field, not at the end of a form that scrolls.
+        let said_under = |field: &str| {
+            let (field, said) = (scenario::rect_of(field).unwrap(), scenario::rect_of("dialog:hint:texture_missing_0").unwrap());
+            said.top() >= field.bottom() && said.top() - field.bottom() < field.height()
+        };
+        assert!(said_under("texture:limit:0"));
         fill(&mut h, "texture:limit:0", "0,8");
         assert_eq!((missing(&h).text.as_str(), missing(&h).missing), ("Choose the acceptance rule for Ra.", true));
+        assert!(said_under("texture:rule:0"));
         crate::dialogs::confirm(&mut h.app);
         h.frames(2);
         assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.is_none()) && !h.app.viewport.corner_ok, "OK waits for the rule");
@@ -1225,6 +1232,7 @@ mod tests {
         choose(&mut h, "texture:rule:0", "ui.surface_texture.rule", "ui.surface_texture.rule_maximum");
         choose(&mut h, "texture:removal", "ui.surface_texture.removal", "ui.surface_texture.removal_required");
         assert!(h.app.viewport.corner_ok, "nothing is missing: {:?}", texture(&h).indication());
+        assert!(scenario::rect_of("dialog:hint:texture_missing_0").is_none());
         let steps = h.app.session.undo.len();
         crate::dialogs::confirm(&mut h.app);
         h.frames(3);

@@ -286,7 +286,7 @@ fn reason(why: &str) -> String {
 }
 
 /// The fields: the standard, its parameters with their limits, then what the rest of the symbol
-/// says, and what is missing or wrong, if anything. True when Enter was pressed in one.
+/// says, and what is wrong, if anything. True when Enter was pressed in one.
 pub(crate) fn fields(host: &mut impl ToolBody, draft: &mut Draft, language: &str) -> bool {
     let mut standard = usize::from(draft.asme);
     let mut enter = host.show([Field::choice("texture_standard", "ui.drawing_gdt.standard", &mut standard, &STANDARDS).target("texture:standard")]);
@@ -331,9 +331,8 @@ pub(crate) fn fields(host: &mut impl ToolBody, draft: &mut Draft, language: &str
     draft.lay = LAYS.get(lay).map_or(draft.lay, |(l, _)| *l);
 
     match draft.indication() {
-        Err(problem) if problem.missing => {
-            host.show([Field::hint("texture_missing", &problem.text)]);
-        }
+        // What is missing is said under its own field ([`line_fields`]).
+        Err(problem) if problem.missing => {}
         Err(problem) => {
             host.show([Field::error_status("texture_problem", &problem.text)]);
         }
@@ -364,25 +363,35 @@ fn line_fields(host: &mut impl ToolBody, draft: &mut Draft, i: usize, remove: Op
         )]),
         None => host.show(children),
     };
+    // What this parameter still needs, said under the field that takes it.
+    let asked = draft.specification(i..i + 1).err().filter(|problem| problem.missing).map(|problem| problem.text);
+    let missing_id = id("missing");
+    let missing = asked.as_deref().map(|text| Field::hint(&missing_id, text));
     let number = |label: &'static str, value, unit| Accessory::Dimension { label: Some(label), value, placeholder: "", unit, focus: false };
     if draft.asme {
         let unit = unit_name(draft.unit);
         let (minimum_id, minimum_at) = (id("minimum"), handle("minimum"));
         let Some(line) = draft.asme_lines.get_mut(i) else { return false };
+        let parameters = ASME_PARAMETERS.map(AsmeParameter::name);
         let mut parameter = ASME_PARAMETERS.iter().position(|p| *p == line.parameter).unwrap_or(0);
-        let enter = show(vec![
-            Field::choice(&parameter_id, "Parameter", &mut parameter, &ASME_PARAMETERS.map(AsmeParameter::name)).target(&parameter_at),
+        let mut rows = vec![
+            Field::choice(&parameter_id, "Parameter", &mut parameter, &parameters).target(&parameter_at),
             Field::accessory(&limit_id, number("Maximum", &mut line.maximum, unit)).target(&limit_at),
+        ];
+        rows.extend(missing);
+        rows.push(
             Field::accessory(&minimum_id, number("Minimum", &mut line.minimum, unit))
                 .with_help(tr!("ui.surface_texture.minimum_help"))
                 .target(&minimum_at),
-        ]);
+        );
+        let enter = show(rows);
         line.parameter = ASME_PARAMETERS.get(parameter).copied().unwrap_or(line.parameter);
         return enter;
     }
     let (sense_id, sense_at) = (id("sense"), handle("sense"));
     let (rule_id, rule_at) = (id("rule"), handle("rule"));
     let Some(line) = draft.iso.get_mut(i) else { return false };
+    let (parameters, senses) = (ISO_PARAMETERS.map(IsoParameter::name), names(&LIMITS));
     let mut parameter = ISO_PARAMETERS.iter().position(|p| *p == line.parameter).unwrap_or(0);
     let mut sense = at(&LIMITS, line.tolerance);
     // Until a rule is chosen, the list starts with what asks for it, and that is what the field shows.
@@ -392,12 +401,16 @@ fn line_fields(host: &mut impl ToolBody, draft: &mut Draft, i: usize, remove: Op
         rules.insert(0, "ui.surface_texture.rule_choose");
     }
     let mut rule = line.acceptance.map_or(0, |r| at(&RULES, r));
-    let enter = show(vec![
-        Field::choice(&parameter_id, "Parameter", &mut parameter, &ISO_PARAMETERS.map(IsoParameter::name)).target(&parameter_at),
-        Field::choice(&sense_id, "ui.surface_texture.sense", &mut sense, &names(&LIMITS)).target(&sense_at),
+    let (no_limit, no_rule) = if line.limit.trim().is_empty() { (missing, None) } else { (None, missing) };
+    let mut rows = vec![
+        Field::choice(&parameter_id, "Parameter", &mut parameter, &parameters).target(&parameter_at),
+        Field::choice(&sense_id, "ui.surface_texture.sense", &mut sense, &senses).target(&sense_at),
         Field::accessory(&limit_id, number("Value", &mut line.limit, unit_name(AmplitudeUnit::Micrometre))).target(&limit_at),
-        Field::choice(&rule_id, "ui.surface_texture.rule", &mut rule, &rules).with_help(tr!("ui.surface_texture.rule_help")).target(&rule_at),
-    ]);
+    ];
+    rows.extend(no_limit);
+    rows.push(Field::choice(&rule_id, "ui.surface_texture.rule", &mut rule, &rules).with_help(tr!("ui.surface_texture.rule_help")).target(&rule_at));
+    rows.extend(no_rule);
+    let enter = show(rows);
     line.parameter = ISO_PARAMETERS.get(parameter).copied().unwrap_or(line.parameter);
     line.tolerance = LIMITS.get(sense).map_or(line.tolerance, |(t, _)| *t);
     let chosen = if asks { rule.checked_sub(1) } else { Some(rule) };
