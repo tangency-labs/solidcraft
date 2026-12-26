@@ -10,7 +10,7 @@
 //! 3D sketches: their curves (`sketch.line3d`…) take no constraints yet. Once they do, a 3D
 //! creator joins [`dimension_roles`] with its roles and entities, and `locate` gets a frame with a
 //! Z direction; the UI routes the 3D tools through `tools::draw`, which asks `dimension_roles`.
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
 use serde_json::{Map, Value, json};
 use solidcraft_doc::expr::{Kind, definition, without_formula_marker};
 
@@ -286,11 +286,54 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(solve), Some(object)) = (solve_now(&scratch, &params), out.as_object_mut()) {
         object.insert("sketch".to_string(), serde_json::to_value(solve).map_err(|e| bad(cmd, e.to_string()))?);
     }
+    if create == "sketch.arc.center_point" {
+        arc_end_now(&scratch, &params, &mut out);
+    }
     // Session::execute records the wrapper's before snapshot. Nested history must not leak.
     scratch.undo.clear();
     s.accept_computed(scratch)?;
     let reply = DrawDimensionedResult::new(out, added, defined, locate.then_some(located));
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Puts where the centre arc ends now, with its dimensions placed, into the creator's reply `out`:
+/// a radius moves the end the creator told of (#38824). The warning then compares that end with
+/// the `end` given as two numbers; one given another way keeps no warning about an end that moved.
+fn arc_end_now(scratch: &Session, params: &Value, out: &mut Value) {
+    let Some(before) = out.get("end").and_then(|end| serde_json::from_value::<[f64; 2]>(end.clone()).ok()) else { return };
+    let Some(arc) = out["curves"].get(0).and_then(Value::as_str).map(str::to_owned) else { return };
+    let Some(sketch) = solved_now(scratch, params) else { return };
+    let Some(end) = sketch.resolve_point(&format!("{arc}.end")).and_then(|point| sketch.point(point)) else { return };
+    let given = params.get("end").and_then(|end| serde_json::from_value::<[f64; 2]>(end.clone()).ok());
+    let Some(reply) = out.as_object_mut() else { return };
+    reply.insert("end".to_owned(), json!([end.x, end.y]));
+    let warning = given.map(|[x, y]| super::arc_end_warning(&arc, end, Vec2::new(x, y)));
+    match warning {
+        Some(Some(text)) => {
+            reply.insert("warnings".to_owned(), json!([text]));
+        }
+        Some(None) => {
+            reply.remove("warnings");
+        }
+        None if before != [end.x, end.y] => {
+            reply.remove("warnings");
+        }
+        None => {}
+    }
+}
+
+/// The target sketch solved as it is now: the drawing sheet's while one is edited, else the
+/// model's. None when it cannot be read or solved.
+fn solved_now(scratch: &Session, params: &Value) -> Option<crate::sketch::Sketch> {
+    let cmd = "sketch.draw.dimensioned";
+    if scratch.sheet_sketching() {
+        let entry = super::sketch_store::sheet_target(scratch, params, cmd).ok()?;
+        return Some(scratch.drawing(cmd).ok()?.solve_sheet_sketch(&scratch.doc, entry.sketch).ok()?.sketch);
+    }
+    let id = super::sketch_store::target(scratch, params, cmd).ok()?;
+    let mut sketch = super::sketch_store::read(&scratch.doc, id).ok()?.clone();
+    super::solve_current(&mut sketch, &scratch.doc).ok()?;
+    Some(sketch)
 }
 
 /// Whether the arc the creator drew (the one entity named) is stored reversed: drawn clockwise.
