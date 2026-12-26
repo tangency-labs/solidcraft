@@ -91,10 +91,13 @@ pub struct OverflowScope {
     overflow: Overflow,
     worker_kept: AtomicBool,
     worker_left_ride: AtomicBool,
+    worker_cut_past: AtomicBool,
     /// [`solidcore_ops::edges_kept`] when the scope was made.
     kept_at: u64,
     /// [`solidcore_ops::edge_rides_left`] when the scope was made.
     rides_at: u64,
+    /// [`solidcore_ops::chamfers_cut_past`] when the scope was made.
+    cut_at: u64,
 }
 
 impl OverflowScope {
@@ -108,6 +111,9 @@ impl OverflowScope {
         }
         if scope.left_a_ride() {
             self.worker_left_ride.store(true, Ordering::Relaxed);
+        }
+        if scope.cut_past() {
+            self.worker_cut_past.store(true, Ordering::Relaxed);
         }
         result
     }
@@ -127,6 +133,14 @@ impl OverflowScope {
     pub fn left_a_ride(&self) -> bool {
         self.worker_left_ride.load(Ordering::Relaxed) || solidcore_ops::edge_rides_left() != self.rides_at
     }
+
+    /// Whether a chamfer made here or on a worker since the scope was made was to keep edges, was
+    /// wider than a face beside its edge and cut past that face's far edge all the same
+    /// ([`solidcore_ops::chamfers_cut_past`]).
+    #[must_use]
+    pub fn cut_past(&self) -> bool {
+        self.worker_cut_past.load(Ordering::Relaxed) || solidcore_ops::chamfers_cut_past() != self.cut_at
+    }
 }
 
 impl Drop for OverflowScope {
@@ -142,8 +156,10 @@ pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
         overflow,
         worker_kept: AtomicBool::new(false),
         worker_left_ride: AtomicBool::new(false),
+        worker_cut_past: AtomicBool::new(false),
         kept_at: solidcore_ops::edges_kept(),
         rides_at: solidcore_ops::edge_rides_left(),
+        cut_at: solidcore_ops::chamfers_cut_past(),
     }
 }
 

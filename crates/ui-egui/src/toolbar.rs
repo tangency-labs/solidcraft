@@ -3532,6 +3532,8 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     }
     if crate::select_other::is_open(app) {
         crate::select_other::close(app);
+    } else if crate::snap_cycle::release(app) {
+        // The tool goes on, with the snap it finds itself.
     } else if !app.preferences.escape_closes_analyses && app.tool.as_ref().is_some_and(|t| t.cmd == "inspect.curvature_comb") {
         // Escape puts the comb tool down and keeps its combs on; a right click or the button
         // still turns them off. `escape_closes_analyses` brings back Escape turning them off.
@@ -3547,6 +3549,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
 /// The Sketch Palette's Done button: what Esc does, repeated until the tool is down, so one press keeps what
 /// was drawn (a Line chain, a spline) and leaves the tool, where Esc takes two in the Line tool.
 pub(crate) fn finish_tool(app: &mut SolveApp) {
+    crate::snap_cycle::release(app);
     // Bounded: a tool that keeps itself after Esc must not hang the frame.
     for _ in 0..4 {
         if app.tool.is_none() || !cancel_unfinished(app) {
@@ -3759,6 +3762,24 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 drop(app.run(id, json!({})));
                 handled.push((press.key, press.raw));
             }
+        }
+        // `]` and `[` step the drawing snap while the box shows the cursor's value. In a box with a
+        // typed value they are typing, as a key that can start a value (a letter, a digit, a
+        // decimal point) always is, whatever it is bound to.
+        if crate::sketch_dims::unlocked_box_focused(app, ctx) {
+            let keys: Vec<_> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
+            let mut ran = Vec::new();
+            for (index, press) in keys.iter().enumerate() {
+                let key = crate::keymap::key_name(press.key, press.modifiers);
+                let plain = key.trim_start_matches("Shift+");
+                let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
+                let commands = crate::keymap::commands_for(app, &key);
+                if let Some(id) = ["sketch.snap.next", "sketch.snap.previous"].into_iter().find(|id| !types && commands.contains(id)) {
+                    drop(app.run(id, json!({})));
+                    ran.push(index);
+                }
+            }
+            drop_shortcut_events(ctx, &ran, &ran);
         }
         if !handled.is_empty() {
             let keep = |event: &egui::Event| !matches!(event, egui::Event::Key {key, modifiers, ..} if handled.contains(&(*key, *modifiers)));

@@ -67,12 +67,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
-    if matches!(d.kind, Kind::Section { .. })
-        && let Some((centre, _)) = crate::dialogs::section_shown(app, d)
-        && let Ok((cut, _)) = crate::dialogs::section_cut(&app.session, d)
-    {
+    if matches!(d.kind, Kind::Section { .. }) {
+        let (centre, _) = crate::dialogs::section_shown(app, d)?;
+        let (cut, _) = crate::dialogs::section_cut(&app.session, d).ok()?;
         let n = cut.normal();
-        return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
+        return Some((cut.intersect_ray(centre, n)?, Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
     // Placed only for a dialog with a pick to sit on: a dialog without one (a motion study playing
@@ -962,6 +961,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if crate::loft_handles::applies(&d) {
         crate::loft_handles::show(app, ui, painter, proj, &mut d);
     }
+    if matches!(d.kind, Kind::Section { .. }) {
+        section_references(app, &d, painter, proj);
+    }
     // Section Analysis: orbit rings turn the plane (its X and Y Angle); the distance arrow and
     // box below then run along the turned normal. While a ring turns, its angle is beside the
     // pointer.
@@ -1281,6 +1283,50 @@ fn offset_plane_shown(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>)
     let height = |p| cad_geom::symmetry::MirrorPlane::through(base, n).map(|plane| plane.height(p));
     let off = through.and_then(height).or_else(|| crate::length_input::eval(&app.session.doc, offset, ValueKind::Length).ok())?;
     Some((base + n * off, if d.reverse { -n } else { n }))
+}
+
+/// Draw the inferred axes even before a plane exists. The arrow into the retained
+/// half-space follows Keep. Only the confirmed frame owns the drag handles.
+fn section_references(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj: &Proj) {
+    use crate::dialogs::section::{self, Reference};
+    let t = Tokens::get();
+    let bounds = std::cell::LazyCell::new(|| crate::viewport::view_bounds(app));
+    let mark = |item: &Sel, col: Color32| match section::reference(&app.session, item) {
+        Some(Reference::Axis((o, axis))) => {
+            let (a, b) = crate::viewport::axis_span(app, &bounds, o, axis);
+            if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
+                painter.extend(crate::ui_kit::dashed_line(&[a, b], painter.clip_rect(), Stroke::new(1.7, col), 9.0, 5.0));
+            }
+        }
+        Some(Reference::Point(p)) => {
+            if let Some(at) = proj.to_screen(p) {
+                painter.circle_stroke(at, 6.0, Stroke::new(2.0, col));
+            }
+        }
+        _ => {}
+    };
+    for item in crate::selection::items(&d.inputs, 0) {
+        mark(item, t.sel_edge);
+    }
+    let Some(item) = section::hover(app, d) else { return };
+    mark(&item, t.hover_edge);
+    if d.extra.get("planes_hidden").and_then(serde_json::Value::as_bool) == Some(true) {
+        return;
+    }
+    let Some((mut plane, slice)) = section::ghost(&app.session, d, &item) else { return };
+    let n = plane.normal();
+    if matches!(d.kind, Kind::Section { ref placement, .. } if placement.target == 0) {
+        let Some(centre) = plane.intersect_ray(app.cam.target, n) else { return };
+        plane.origin = centre;
+    }
+    let c = plane.origin;
+    let size = app.cam.half_height() * 0.4;
+    if let Some(q) = offset_plane_quad(proj, c, n, size) {
+        painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.4, t.hover_edge)));
+    }
+    if !slice && let (Some(a), Some(b)) = (proj.to_screen(c), proj.to_screen(plane.offset(-size * 0.55).origin)) {
+        arrow(painter, a, b, t.hover_edge);
+    }
 }
 
 fn offset_plane_quad(proj: &Proj, c: Vec3, n: Vec3, h: f64) -> Option<Vec<Pos2>> {

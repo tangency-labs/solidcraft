@@ -828,6 +828,14 @@ pub fn tr_engine_error(error: &str) -> String {
     if text == "joint limit minimum must not exceed maximum" {
         return tr!("joint.error.limit_order").to_string();
     }
+    if let Some(why) = text.strip_suffix(solidcraft_engine::cmd::BREAK_OR_POINTS) {
+        if why == solidcraft_engine::cmd::BREAK_NEEDS_A_PLACE {
+            return tr!("sketch.error.break_needs_a_place").to_string();
+        }
+        if why == solidcraft_engine::cmd::BREAK_NEEDS_TWO_PLACES {
+            return tr!("sketch.error.break_needs_two_places").to_string();
+        }
+    }
     if text == "nothing to break at there" {
         return tr!("sketch.error.nothing_to_break").to_string();
     }
