@@ -2045,3 +2045,50 @@ fn a_slices_thickness_is_dragged_from_straight_ahead() {
         }
     }
 }
+
+/// A press that comes in one frame with the pointer's move, as a finger's does, takes the thickness
+/// arrow where it lands on it. On the rings' centre beside the arrow it never does, whether the
+/// pointer was on the arrow before or not: only the place of the press counts.
+#[test]
+fn a_slices_thickness_arrow_takes_a_press_by_where_it_lands() {
+    let thickness = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Section { thickness, .. }) => thickness.clone(),
+        kind => panic!("the section dialog: {kind:?}"),
+    };
+    // The pointer is at the first place, then goes to the second with the button down, and on by
+    // 40 pixels at 0.25 mm. The end it takes moves its wall, so the slab grows by twice that.
+    let drag = |h: &mut Harness, from: egui::Pos2, to: egui::Pos2, way: egui::Vec2| {
+        move_to(h, from, false);
+        h.frames(2);
+        let press = egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(to), press]);
+        for k in 1..=10 {
+            move_to(h, to + way * 4.0 * k as f32, true);
+        }
+        let grown = millimetres(h, &thickness(h)) - 6.5;
+        button(h, to + way * 40.0, false);
+        grown
+    };
+    for (degrees, perspective) in [(0.0, false), (0.0, true), (90.0, false)] {
+        let sliced = || {
+            let mut h = section_seen(degrees, perspective);
+            if let Some(crate::dialogs::Kind::Section { slice, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                (*slice, *thickness) = (true, "6.5 mm".into());
+            }
+            h.frames(3);
+            let end = crate::scenario::handle_at("arrow_thickness").expect("the thickness arrow");
+            let centre = h.at(&json!({"world": [20, 20, 15]})).unwrap();
+            (h, end, pos2(centre[0] as f32, centre[1] as f32))
+        };
+        let case = format!("perspective {perspective}, {degrees} degrees");
+        let (mut h, end, centre) = sliced();
+        let way = if degrees < 10.0 { UP_LEFT } else { vec2((end.x - centre.x).signum(), 0.0) };
+        let away = centre + vec2(150.0, 90.0);
+        let grown = drag(&mut h, away, end - way * 3.0, way);
+        assert!((grown - 20.0).abs() < 0.5, "{case}: from elsewhere onto the arrow: {grown}");
+        for (from, what) in [(away, "from elsewhere"), (end - way * 3.0, "from the arrow")] {
+            let (mut h, ..) = sliced();
+            assert_eq!(drag(&mut h, from, centre, way), 0.0, "{case}: {what} onto the rings' centre");
+        }
+    }
+}

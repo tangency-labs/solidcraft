@@ -3662,10 +3662,13 @@ fn thickness_arrow(
     };
     let (a, b) = (a + side, b + side);
     let area = egui::Rect::from_two_pos(a, b).expand(REACH);
-    // Aslant beside the rings' centre, its square covers that centre: only the arrow itself answers.
-    let elsewhere = |p: Pos2| crate::place_gizmo::drawn_at(p) || drag.facing() && to_segment(p, a, b) > REACH;
-    let off = held.is_none() && ui.input(|i| i.pointer.hover_pos()).is_some_and(elsewhere);
-    let r = crate::motion::handle(ui, if off { egui::Rect::NOTHING } else { area }, id, egui::Sense::DRAG);
+    // Aslant beside the rings' centre, a square around the arrow would cover that centre. As a drag
+    // arrow's stem, it answers where the pointer is on it, and takes a press that comes with the move.
+    let on = |p: Pos2| !crate::place_gizmo::drawn_at(p) && to_segment(p, a, b) <= REACH;
+    let (hover, press) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin()));
+    let under = hover.filter(|p| on(*p)).map(|p| egui::Rect::from_center_size(p, egui::Vec2::splat(REACH)));
+    let response = crate::motion::handle(ui, under.unwrap_or(egui::Rect::NOTHING), id, egui::Sense::DRAG);
+    let r = crate::motion::primary_only(take_press(ui, response, under.is_some() && press.is_some_and(on)));
     if r.drag_started()
         && let Some(from) = ui.input(|i| i.pointer.press_origin()).or(r.interact_pointer_pos())
     {
