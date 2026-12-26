@@ -6359,6 +6359,8 @@ mod tests {
             ("cosmetic_threads", json!(true)),
             ("forms_compact_editor", json!(false)),
             ("forms_compact_editor", json!(true)),
+            ("press_pull_extrudes_faces", json!(false)),
+            ("press_pull_extrudes_faces", json!(true)),
         ] {
             let saved = json!({"length_decimals": 4, removed: value});
             let p = serde_json::from_value::<super::Prefs>(saved.clone()).unwrap();

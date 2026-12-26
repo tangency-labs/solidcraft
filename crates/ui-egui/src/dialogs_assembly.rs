@@ -2070,7 +2070,7 @@ fn offset_swap(m: &[[f64; 2]; 2]) -> Option<[(usize, f64); 2]> {
 }
 
 /// `text` with the sign `s`: as typed, or negated (`-(…)`, undoing one already there).
-fn signed_text(text: &str, s: f64) -> String {
+pub(crate) fn signed_text(text: &str, s: f64) -> String {
     let t = text.trim();
     if t.is_empty() {
         return "0".into();
