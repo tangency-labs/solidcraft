@@ -383,6 +383,33 @@ pub struct StackSlot {
     pub folded: bool,
 }
 
+/// Scroll the form just enough to show the field in use, when a message under the form has taken
+/// the room it was in: the message's remedy in the form, if the host names one
+/// ([`crate::note_remedy`]), else the field being typed in, else the one the host names
+/// ([`crate::note_field_in_use`]) if it shows in `room`, what the form had or would have without the
+/// message. One the user scrolled away from stays away. `left`: the field the host named before, if
+/// it now names another one. While that one shows in `room`, the form follows to the new one
+/// wherever it is.
+fn keep_field_in_view(ui: &Ui, room: egui::Rect, left: Option<egui::Id>) {
+    let margin = Tokens::get().space_4;
+    if let Some((remedy, align)) = crate::value_focus::remedy(ui.ctx()) {
+        ui.scroll_to_rect(remedy.expand(margin), align);
+        return;
+    }
+    let in_form = |id| ui.ctx().read_response(id).filter(|field| field.layer_id == ui.layer_id() && ui.min_rect().contains_rect(field.rect));
+    let typed_in = ui.ctx().memory(|m| m.focused()).and_then(in_form);
+    let follows = left.and_then(in_form).is_some_and(|left| room.intersects(left.rect));
+    let named = crate::value_focus::field_in_use(ui.ctx()).and_then(in_form);
+    let field = typed_in.or_else(|| named.filter(|field| follows || room.intersects(field.rect)));
+    if let Some(field) = field {
+        ui.scroll_to_rect(field.rect.expand(margin), None);
+    }
+}
+
+fn notice_need_id() -> egui::Id {
+    egui::Id::unique("sc_notice_need")
+}
+
 impl<'a> Panel<'a> {
     /// Places N cards down one column of `column`, with the standard gap between them.
     ///
@@ -1048,7 +1075,7 @@ impl<'a> Panel<'a> {
         collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>))
+        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, Self::NO_NOTICE, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>))
     }
 
     /// Feature card with an explicit left footer control. Keeps the bottom action row together
@@ -1062,7 +1089,7 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         left: impl FnOnce(&mut Ui),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, None, (body, Some(left), None::<(f32, fn(&mut Ui))>))
+        self.feature_contents(ui, heading, disabled, valid, None, (body, Self::NO_NOTICE, Some(left), None::<(f32, fn(&mut Ui))>))
     }
 
     /// Standard feature chrome with a fixed-height diagram between the scrolling form and actions.
@@ -1074,7 +1101,98 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         diagram: (f32, impl FnOnce(&mut Ui)),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, state.0, state.1, None, (body, None::<fn(&mut Ui)>, Some(diagram)))
+        self.feature_contents(ui, heading, state.0, state.1, None, (body, Self::NO_NOTICE, None::<fn(&mut Ui)>, Some(diagram)))
+    }
+
+    const NO_NOTICE: Option<(egui::IdSalt, fn(&mut Ui, bool))> = None;
+
+    /// The field in use the host named before ([`crate::note_field_in_use`]), if it names another
+    /// one in this pass.
+    fn field_left(&self, ctx: &egui::Context) -> Option<egui::Id> {
+        let named = crate::value_focus::field_in_use(ctx)?;
+        let last = self.id.with("notice_field");
+        ctx.data_mut(|data| {
+            let left = data.get_temp::<egui::Id>(last).filter(|left| *left != named);
+            data.insert_temp(last, named);
+            left
+        })
+    }
+
+    /// Standard feature chrome with a message between the scrolling form and the actions: what
+    /// the notice draws stays in view however long the form is, and takes no room while it draws
+    /// nothing. Key the notice by its message: another one starts at its top, and what draws it is
+    /// told so, to start a scroll area of its own there too.
+    /// An optional fixed-height diagram comes below it. `state`: (disabled, valid).
+    pub fn feature_with_notice(
+        &self,
+        ui: &mut Ui,
+        heading: FeatureOptions<'_>,
+        state: (bool, bool),
+        collapsed: Option<&mut bool>,
+        body: impl FnOnce(&mut Ui) -> ComputeStatus,
+        notice: (egui::IdSalt, impl FnOnce(&mut Ui, bool)),
+        diagram: Option<(f32, impl FnOnce(&mut Ui))>,
+    ) -> (bool, super::Action) {
+        self.feature_contents(ui, heading, state.0, state.1, collapsed, (body, Some(notice), None::<fn(&mut Ui)>, diagram))
+    }
+
+    /// Say, while a notice of [`Self::feature_with_notice`] is drawn, that what must stay in view
+    /// needs `height` points. In a low card that can be more than the notice's share of the room,
+    /// and the form gives up the rest.
+    pub fn need_notice_height(ctx: &egui::Context, height: f32) {
+        ctx.data_mut(|data| data.insert_temp(notice_need_id(), height));
+    }
+
+    /// Draw the message under the fields in at most three fifths of `room`, so the fields it is
+    /// about stay in reach, or in what it needs ([`Self::need_notice_height`]) if that is more. It
+    /// scrolls past that. Returns the height it takes: 0 when `notice` drew nothing.
+    fn notice(&self, ui: &mut Ui, room: f32, disabled: bool, (key, notice): (egui::IdSalt, impl FnOnce(&mut Ui, bool))) -> f32 {
+        let t = Tokens::get();
+        let min = ui.cursor().min;
+        let share = (room * 0.6 - t.space_12).max(0.0);
+        let most = (room - ui.spacing().item_spacing.y - t.space_12).max(0.0);
+        // Known once it is drawn, so the last pass's counts here.
+        let need_key = self.id.with("notice_need");
+        let needed = ui.data(|data| data.get_temp::<f32>(need_key)).unwrap_or(0.0).min(most);
+        let inner =
+            egui::Rect::from_min_size(min + vec2(t.space_12, 0.0), vec2((ui.available_width() - t.space_12 * 2.0).max(0.0), share.max(needed)));
+        // A refusal can return after another one. Start both scroll areas afresh even then.
+        let last = self.id.with("last_notice");
+        let new = ui.data_mut(|data| {
+            let new = data.get_temp::<egui::IdSalt>(last) != Some(key);
+            data.insert_temp(last, key);
+            new
+        });
+        // A child of its own: an empty message must not leave the card's spacing behind.
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("feature_notice").max_rect(inner));
+        if disabled {
+            child.disable();
+        }
+        if new {
+            // Cleared rather than given a new ID: egui saves scroll states with its memory, where
+            // one for each message would pile up.
+            egui::scroll_area::State::default().store(child.ctx(), child.make_persistent_id(egui::IdSalt::new("feature_notice_scroll")));
+        }
+        let shown = egui::ScrollArea::vertical()
+            .id_salt("feature_notice_scroll")
+            .min_scrolled_height(0.0)
+            .max_height(inner.height())
+            .show(&mut child, |ui| notice(ui, new));
+        let need = ui.data_mut(|data| {
+            let need = data.remove_temp::<f32>(notice_need_id()).unwrap_or(0.0);
+            data.insert_temp(need_key, need);
+            need.min(most)
+        });
+        let height = shown.content_size.y.min(shown.inner_rect.height());
+        if height <= 0.0 {
+            return 0.0;
+        }
+        // The height the next pass draws it in, now that its need is known: the form is laid out
+        // for it in that pass already.
+        let height = height.max(need).min(share.max(need)) + t.space_12;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
+        solidcraft_ui_registry::publish_rect("dialog:notice", rect);
+        height
     }
 
     fn feature_contents(
@@ -1084,9 +1202,14 @@ impl<'a> Panel<'a> {
         disabled: bool,
         valid: bool,
         mut collapsed: Option<&mut bool>,
-        contents: (impl FnOnce(&mut Ui) -> ComputeStatus, Option<impl FnOnce(&mut Ui)>, Option<(f32, impl FnOnce(&mut Ui))>),
+        contents: (
+            impl FnOnce(&mut Ui) -> ComputeStatus,
+            Option<(egui::IdSalt, impl FnOnce(&mut Ui, bool))>,
+            Option<impl FnOnce(&mut Ui)>,
+            Option<(f32, impl FnOnce(&mut Ui))>,
+        ),
     ) -> (bool, super::Action) {
-        let (body, left, diagram) = contents;
+        let (body, notice, left, diagram) = contents;
         let pinned = diagram.is_some();
         let card = |ui: &mut Ui| {
             let t = Tokens::get();
@@ -1134,12 +1257,30 @@ impl<'a> Panel<'a> {
             let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
-            let fields_height = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);
-            let fields_height = match self.body_height {
-                Some(height) => fields_height.min(height),
-                None => self.body_rows.map_or(fields_height, |rows| fields_height.min(rows * t.control_height + t.space_12 * 2.0)),
+            let room = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);
+            // The message's height is known once it is drawn, below the fields: the last pass's
+            // counts here, and a changed one draws the frame again.
+            let notice = notice.filter(|_| !collapsed.as_deref().copied().unwrap_or(false));
+            let (notice_key, fitted_key) = (self.id.with("notice_height"), self.id.with("notice_fitted"));
+            let (notice_height, fitted) = ui.ctx().data(|d| (d.get_temp(notice_key).unwrap_or(0.0_f32), d.get_temp(fitted_key).unwrap_or(0.0_f32)));
+            let notice_height = if notice.is_some() { notice_height } else { 0.0 };
+            let notice_grew = notice_height > fitted + 0.5;
+            ui.ctx().data_mut(|d| d.insert_temp(fitted_key, notice_height));
+            let notice_gap = if notice_height > 0.0 { ui.spacing().item_spacing.y } else { 0.0 };
+            let held = |height: f32| match self.body_height {
+                Some(limit) => height.min(limit),
+                None => self.body_rows.map_or(height, |rows| height.min(rows * t.control_height + t.space_12 * 2.0)),
             };
+            let fields_height = held((room - notice_height - notice_gap).max(0.0));
             let fields_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), fields_height));
+            let whole = egui::Rect::from_min_size(fields_rect.min, vec2(fields_rect.width(), held(room)));
+            // What the form showed in the last pass. A lower window or a card moved down leaves it
+            // less, and the message then covers a field that showed until now.
+            let shown_key = self.id.with("notice_fields");
+            let shown = ui.ctx().data(|d| d.get_temp(shown_key)).unwrap_or(fields_height);
+            ui.ctx().data_mut(|d| d.insert_temp(shown_key, fields_height));
+            let shown = egui::Rect::from_min_size(fields_rect.min, vec2(fields_rect.width(), shown));
+            let shrank = shown.height() > fields_height + 0.5;
             let state = if collapsed.as_deref().copied().unwrap_or(false) {
                 solidcraft_ui_registry::publish_count("dialog:body:content_height", 0.0);
                 ui.ctx().data_mut(|d| d.insert_temp(self.id.with("body_wants"), 0.0_f32));
@@ -1166,7 +1307,20 @@ impl<'a> Panel<'a> {
                                     top: t.space_12 as i8,
                                     bottom: t.space_12 as i8,
                                 })
-                                .show(ui, body)
+                                .show(ui, |ui| {
+                                    let state = body(ui);
+                                    // Tab in the box in the view goes on to a field that a standing
+                                    // message can cover.
+                                    let left = self.field_left(ui.ctx());
+                                    if notice_grew || (notice_height > 0.0 && left.is_some()) {
+                                        keep_field_in_view(ui, whole.union(shown), left);
+                                    } else if notice_height > 0.0 && shrank {
+                                        // At once: the edge of a window being dragged outruns an animation.
+                                        ui.style_mut().scroll_animation = egui::style::ScrollAnimation::none();
+                                        keep_field_in_view(ui, shown, None);
+                                    }
+                                    state
+                                })
                                 .inner
                         });
                     // egui's `inner_rect` is the room the body may take; a body that shrinks to
@@ -1247,6 +1401,11 @@ impl<'a> Panel<'a> {
                 };
                 ui.ctx().data_mut(|d| d.insert_temp(Self::choice_width_key(key), needed));
             }
+            let notice_now = notice.map_or(0.0, |notice| self.notice(ui, room, disabled, notice));
+            if (notice_now - notice_height).abs() > 0.5 {
+                ui.ctx().request_discard("dialog message height");
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(notice_key, notice_now));
             if let Some((_, paint)) = diagram {
                 paint(ui);
             }

@@ -876,7 +876,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         Kind::Sheet(sheet @ crate::dialogs_sheet::Sm::Flange { .. }) => crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, false),
         Kind::Motion(motion @ crate::dialogs_motion::Mo::Configurations { .. }) => {
             crate::dialogs_motion::window_rows(app, ui, motion);
-            error_rows(app, ctx, d, ui);
+            note_rows(app, d, ui);
             return false;
         }
         Kind::Material { .. } => {
@@ -884,7 +884,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             if let Kind::Material { index, editor } = &mut d.kind {
                 crate::material_editor::rows(app, ui, index, editor);
             }
-            error_rows(app, ctx, d, ui);
+            note_rows(app, d, ui);
             return false;
         }
         _ => {}
@@ -904,7 +904,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     if let Kind::Sheet(sheet) = &mut d.kind {
         crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
-    error_rows(app, ctx, d, ui);
+    note_rows(app, d, ui);
     enter
 }
 
@@ -4770,6 +4770,31 @@ mod tests {
         copy.execute("solid.fillet", &p).unwrap();
         let st = crate::open_meshing::session_world(&copy);
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "a 3 mm setback on 2 mm rounds builds");
+    }
+
+    /// The Setback field says that its value is too small, and the message under the form does not say it
+    /// again. In a low window the form scrolls to the field and what it says (#39149).
+    #[test]
+    fn a_low_window_shows_the_setback_warning() {
+        let mut h = fillet_harness();
+        set_edges(&mut h, 3);
+        choose(&mut h, "ui.corners", "Curvature (G2)");
+        if let Some(Dialog { kind: Kind::Fillet { radius, setback, .. }, .. }) = h.app.dialog.as_mut() {
+            *radius = "2 mm".into();
+            *setback = Some("1.5 mm".into());
+        }
+        h.call("ui.resize", json!({"width":1280,"height":480}));
+        h.frames(4);
+        let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+        let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
+        h.app.dialog.as_mut().unwrap().error = Some(refused);
+        h.frames(30);
+        let rect = |name: &str| scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        let (body, notice) = (rect("dialog:body:viewport"), rect("dialog:notice"));
+        assert!(body.bottom() <= notice.top() + 0.5, "{notice:?} under {body:?}");
+        for name in ["dialog:widget:ui.fillet_setback", "dialog:caption:ui.fillet_setback"] {
+            assert!(body.expand(0.5).contains_rect(rect(name)), "{name} at {:?} in {body:?}", rect(name));
+        }
     }
 
     /// The fillet's continuity choices are the shared continuity picker: the round's Continuity and

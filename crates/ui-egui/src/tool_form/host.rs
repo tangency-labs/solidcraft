@@ -59,12 +59,16 @@ impl<'a> ToolHost<'a> {
         self.panel.feature_impl(ui, self.heading(), self.actions.applying, self.actions.valid, folded, body)
     }
 
-    pub fn with_diagram(
+    /// The same with a message held in view between the form and the actions, and an optional
+    /// diagram of a fixed height under it.
+    pub fn with_notice(
         &self,
         ui: &mut egui::Ui,
+        folded: Option<&mut bool>,
         body: impl FnOnce(&mut egui::Ui) -> ui_kit::ComputeStatus,
-        diagram: (f32, impl FnOnce(&mut egui::Ui)),
+        notice: (egui::IdSalt, impl FnOnce(&mut egui::Ui, bool)),
+        diagram: Option<(f32, impl FnOnce(&mut egui::Ui))>,
     ) -> (bool, ui_kit::Action) {
-        self.panel.feature_with_diagram(ui, self.heading(), (self.actions.applying, self.actions.valid), body, diagram)
+        self.panel.feature_with_notice(ui, self.heading(), (self.actions.applying, self.actions.valid), folded, body, notice, diagram)
     }
 }

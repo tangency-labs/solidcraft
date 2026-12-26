@@ -250,6 +250,43 @@ pub fn canvas_value_fields(ctx: &egui::Context) -> Vec<(egui::Id, usize)> {
         .unwrap_or_default()
 }
 
+fn field_in_use_id() -> egui::Id {
+    egui::Id::unique("sc_field_in_use")
+}
+
+/// Note, once the form is drawn, its value field in use while no field of the form has the
+/// keyboard: the value is typed in its box in the view, or the keyboard is still on its way there.
+/// A message that takes the form's room keeps it in view ([`crate::Panel::feature_with_notice`]),
+/// and so does one that stands there when another field is named.
+pub fn note_field_in_use(ctx: &egui::Context, field: egui::Id) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.insert_temp(field_in_use_id(), (pass, field)));
+}
+
+/// The field [`note_field_in_use`] named this pass.
+pub(super) fn field_in_use(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.data(|data| data.get_temp::<(u64, egui::Id)>(field_in_use_id())).filter(|(pass, _)| *pass == ctx.cumulative_pass_nr()).map(|(_, field)| field)
+}
+
+fn remedy_id() -> egui::Id {
+    egui::Id::unique("sc_remedy_in_form")
+}
+
+/// Note, once the form is drawn, where in it a refusal's remedy sits, and how the form scrolls to
+/// it. The message that says so takes its room from the form only after that, which would cover the
+/// remedy again: the form keeps it in view ([`crate::Panel::feature_with_notice`]), before the
+/// field in use.
+pub fn note_remedy(ctx: &egui::Context, rect: egui::Rect, align: Option<egui::Align>) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.insert_temp(remedy_id(), (pass, rect, align)));
+}
+
+/// The remedy [`note_remedy`] named this pass.
+pub(super) fn remedy(ctx: &egui::Context) -> Option<(egui::Rect, Option<egui::Align>)> {
+    let noted = ctx.data(|data| data.get_temp::<(u64, egui::Rect, Option<egui::Align>)>(remedy_id()));
+    noted.filter(|(pass, ..)| *pass == ctx.cumulative_pass_nr()).map(|(_, rect, align)| (rect, align))
+}
+
 fn value_focus_id() -> egui::Id {
     egui::Id::unique("sc_value_focus")
 }

@@ -1858,7 +1858,7 @@ fn desktop_tool_panels_route_to_the_complete_description() {
                     | "crate::dialogs_sheet::remember_profile_sketch"
                     | "crate::dialogs_motion::window_rows"
                     | "crate::material_editor::rows"
-                    | "error_rows"
+                    | "note_rows"
                     | "super::tool_body::DesktopToolBody::new"
                     | "crate::tool_form::groups::stack"
                     | "body"

@@ -37,6 +37,49 @@ pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Fie
     render_fields(ui, fields, None)
 }
 
+/// Reserve the buttons' actual height, including wrapped rows, before sizing the scrolling text.
+/// They can need more than a low dialog's message gets: they ask for it, with a line of the text,
+/// and where even that is not there the text gives way.
+/// A `new` message starts at its top, the same one stays where it was scrolled to.
+pub(crate) fn render_refusal(ui: &mut egui::Ui, message: Option<Field<'_>>, actions: Vec<Field<'_>>, new: bool) {
+    let row = kit::row_height();
+    let gap = ui.spacing().item_spacing.y;
+    let key = ui.make_persistent_id("refusal_actions_height");
+    let previous = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(row);
+    let mut line = 0.0;
+    if let Some(message) = message {
+        let reserved = if actions.is_empty() { 0.0 } else { previous + gap };
+        let least = if actions.is_empty() { row } else { 0.0 };
+        let height = (ui.available_height() - reserved).clamp(least, 3.0 * row);
+        if new {
+            egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new("error_text")));
+        }
+        let scroll = egui::ScrollArea::vertical().id_salt("error_text").min_scrolled_height(0.0).max_height(height);
+        line = scroll.show(ui, |ui| render(ui, [message])).content_size.y.min(row) + gap;
+    }
+    if actions.is_empty() {
+        return;
+    }
+    let buttons = ui.horizontal_wrapped(|ui| {
+        for (index, action) in actions.into_iter().enumerate() {
+            // Each is drawn in a scope of its own, which would cut the label to what is left of the row.
+            if index > 0
+                && let Element::Action { label, .. } = &action.element
+                && kit::ContentWidth::button(ui, label) > ui.available_size_before_wrap().x
+            {
+                ui.end_row();
+            }
+            render(ui, [action]);
+        }
+    });
+    let height = buttons.response.rect.height();
+    kit::Panel::need_notice_height(ui.ctx(), line + height);
+    if (height - previous).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(key, height));
+        ui.ctx().request_discard("refusal action height");
+    }
+}
+
 /// Only offer to define the name the feature actually refused. The editor also checks
 /// its current text, since a preview can finish after the user has edited the field.
 pub(crate) fn unknown_variable(doc: &solidcraft_engine::doc::Document, error: Option<&str>) -> Option<String> {

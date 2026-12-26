@@ -120,6 +120,12 @@ fn form(command: &str, labels: &[&str]) {
         let rect = scenario::rect_of(&format!("dialog:row:{label}")).unwrap_or_else(|| panic!("{command}: missing {label}"));
         assert_eq!(rect.height(), Tokens::get().control_height);
     }
+    // The value box in the view has its row too, which a message under the form leaves in view (#39149).
+    let d = h.app.dialog.as_mut().unwrap();
+    if let Some(label) = d.primary().map(|(label, ..)| label) {
+        let row = crate::dialogs::row_of_box(&d.kind, label);
+        assert!(scenario::rect_of(&format!("dialog:widget:{row}")).is_some(), "{command}: no row {row} for the box {label}");
+    }
     let spec = solidcraft_engine::find_command(command).unwrap();
     assert!(h.widget(spec.label).is_some(), "header uses command label");
     assert!(!spec.icon.is_empty());
