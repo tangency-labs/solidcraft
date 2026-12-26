@@ -66,7 +66,7 @@ fn a_cone_top_raised_past_its_rim_notch_is_refused_with_the_limit() {
     for (floor, d) in [(40.0, 4.0), (40.0, 4.000_01), (47.0, 4.0), (47.0, 4.001), (47.0, 8.0)] {
         let e = offset_faces(&cone_notched_down_to(floor), &[Vec3::new(0.0, 0.0, 50.0)], d).unwrap_err().to_string();
         assert!(
-            e.ends_with("the face would move past the curved face beside it; keep the distance below 4 mm in magnitude"),
+            e.ends_with("the face would move past where it meets the face beside it; keep the distance below 4 mm in magnitude"),
             "floor {floor}, {d}: {e}"
         );
     }
@@ -74,7 +74,7 @@ fn a_cone_top_raised_past_its_rim_notch_is_refused_with_the_limit() {
     let half = boolean(&notched_cone(), &off, BoolOp::Cut).unwrap().unwrap();
     let e = offset_faces(&half, &[Vec3::new(0.0, 0.0, 50.0)], 18.0).unwrap_err().to_string();
     assert!(
-        e.ends_with("the face would move past the curved face beside it; keep the distance below 4 mm in magnitude"),
+        e.ends_with("the face would move past where it meets the face beside it; keep the distance below 4 mm in magnitude"),
         "cut off at y = -5, 18: {e}"
     );
 }
@@ -133,7 +133,7 @@ fn a_cone_top_past_one_of_two_notches_names_the_first() {
     let cut_into = cone_cut(50.0, &[(polar(276.97, 9.21), 1.2, 44.0), (polar(170.09, 10.4), 0.5, 40.0)], Some(flat));
     for (part, d, room) in [(shallow, 5.0, "3.2"), (cut_into, 16.0, "0.333333")] {
         let e = offset_faces(&part, &[Vec3::new(-5.0, 0.0, 50.0)], d).unwrap_err().to_string();
-        let want = format!("the face would move past the curved face beside it; keep the distance below {room} mm in magnitude");
+        let want = format!("the face would move past where it meets the face beside it; keep the distance below {room} mm in magnitude");
         assert!(e.ends_with(&want), "{d}: {e}");
     }
 }

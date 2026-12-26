@@ -1374,7 +1374,8 @@ pub enum OffsetRefusal {
     /// sphere's cap moved past the sphere's top): no extension of that face meets it there.
     /// `largest` is how far the face could move and still meet it. Also a flat face moved past
     /// where two curved faces beside it no longer cross in it (a cone's top raised past the end of
-    /// a notch in its rim).
+    /// a notch in its rim), or a wall moved past the depth of the groove between it and a flat
+    /// face, where their edge runs out.
     PastSide {
         /// How far the face could move and still meet the face beside it.
         largest: f64,
@@ -1707,7 +1708,7 @@ impl std::fmt::Display for OffsetRefusal {
             }
             OffsetRefusal::PastSide { largest } => write!(
                 f,
-                "it would move past where the curved face beside it ends; it meets that face \
+                "it would move past where it meets the face beside it; it meets that face \
                  only while it moves less than {largest}"
             ),
             OffsetRefusal::FaceCloses { largest } => write!(

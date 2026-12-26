@@ -1338,6 +1338,246 @@ struct Tangent {
     raw: Vec3,
 }
 
+/// The most steps [`runs_out_at`] walks along a wall.
+const WALK_STEPS: usize = 4096;
+
+/// How often [`runs_out_at`] cuts the stretch round the bottom of a groove to two thirds.
+const BOTTOM_STEPS: usize = 80;
+
+/// The most a wall's direction turns over one step of [`runs_out_at`], as a cosine: 0.05 radians.
+const WALK_TURN: f64 = 0.998_75;
+
+/// Where a moved wall's edge on a kept plane runs out ([`edge_runs_out`]).
+#[derive(Clone, Copy)]
+struct RunsOut {
+    /// The distance at which it does.
+    depth: f64,
+    /// Whether the wall can be moved by any distance below that.
+    reached: bool,
+}
+
+/// The distance at which the edge `e` between the kept `plane` and the moved `wall` runs out,
+/// where the wall moves farther; `None` where it does not, or it is not told. `net` is the wall's
+/// new surface.
+///
+/// The edge follows the wall down (or up) from the plane: moved by `s`, the wall meets the plane
+/// where its point stood `s` from it along the wall's normal. Where the wall is level with the
+/// plane, at the bottom of a groove beside a flat end, that is as far as it goes: the edge meets
+/// the one on the groove's far side and both are gone, at a distance of the groove's depth. Moved
+/// farther, the wall stands over the plane from the old edge on, and the plane meets it again only
+/// past the crest. Where the crest stood past the plane before the move, it would be cut away, and
+/// no body has it and the flat face without a new face between them. Where the wall stays on its
+/// side of the plane, the part lay under the plane as a whole and still does: that is no refusal.
+///
+/// Read off sections across the edge at [`SMOOTH_AT`] ([`runs_out_at`]), the least of them: a wall
+/// that does more between two of its steps, or only elsewhere along the edge, is not seen.
+///
+/// The distance is no room to name ([`RunsOut::reached`]) at an edge that is neither closed nor
+/// straight, as a part turn's: its meeting with a wall that falls and rises again is proved for no
+/// move. Nor where the groove bends more tightly than it is deep: the moved wall folds first.
+///
+/// # Errors
+///
+/// Those of the topology's queries, the drops and the evaluations.
+fn edge_runs_out(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    (plane, wall): (Tangent, FaceId),
+    net: &net::Net,
+    sine: f64,
+) -> Result<Option<RunsOut>> {
+    let tolerance = b.tolerance();
+    let (Some(surface), Some(curve)) = (
+        crate::topology::face::p2::surface(b, wall)?,
+        edge::curve(b, e)?,
+    ) else {
+        return Ok(None);
+    };
+    let used = crate::topology::face::p2::uv_domain(b, wall)?;
+    let interval = edge::interval(b, e)?;
+    let mut least: Option<RunsOut> = None;
+    for t in SMOOTH_AT {
+        let found = curve.evaluate(k, interval.evaluate(t), 1, true, true)?;
+        let (Some(&start), Some(tangent)) = (found.first(), found.get(1)) else {
+            return Ok(None);
+        };
+        let (Ok(along), Some(moved)) = (tangent.unitize(), net.image(start)?) else {
+            return Ok(None);
+        };
+        let section = [start, along, moved - start, plane.normal];
+        if let Some(found) = runs_out_at(k, surface, &used, section, sine, tolerance)? {
+            least = Some(least.map_or(found, |l| RunsOut {
+                depth: l.depth.min(found.depth),
+                reached: l.reached && found.reached,
+            }));
+        }
+    }
+    let Some(least) = least else {
+        return Ok(None);
+    };
+    let proved = edge::is_closed(b, e)? || curve.is_linear(k, tolerance, false)?.linear;
+    Ok(Some(RunsOut {
+        reached: least.reached && proved,
+        ..least
+    }))
+}
+
+/// [`edge_runs_out`] in one section, `[start, along, step, up]`: from the edge's point `start`
+/// across the edge's direction `along`, on the wall `surface` over its parameters `used`, moved by
+/// `step` there beside the plane of normal `up`. The wall is walked away from the edge while it
+/// falls from the plane (or rises from it) and the edge has not yet stopped on it; where it turns
+/// back first and comes out through the plane by more than `tolerance`, the farthest it was from it.
+///
+/// # Errors
+///
+/// Those of the drop and the evaluations.
+fn runs_out_at(
+    k: &Kernel,
+    surface: &Surface,
+    used: &Extent2d,
+    [start, along, step, up]: [Vec3; 4],
+    sine: f64,
+    tolerance: f64,
+) -> Result<Option<RunsOut>> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    // the wall's point and normal at `uv`, its direction across the edge (the way `like` points)
+    // and the parameters' rates along it
+    let at = |uv: Point2, like: Option<Vec3>| -> Result<Option<(Vec3, Vec3, Vec3, Point2)>> {
+        let (point, su, sv) = surface.evaluate_1st_derivatives(k, uv, false, false)?;
+        let Ok(normal) = su.cross(sv).unitize() else {
+            return Ok(None);
+        };
+        let Ok(across) = normal.cross(along).unitize() else {
+            return Ok(None);
+        };
+        let across = if like.is_some_and(|like| across.dot(like) < 0.0) {
+            across * -1.0
+        } else {
+            across
+        };
+        let (uu, both, vv) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let (x, y) = (across.dot(su), across.dot(sv));
+        let det = uu * vv - both * both;
+        let rate = Point2::new((vv * x - both * y) / det, (uu * y - both * x) / det);
+        Ok((rate.x.is_finite() && rate.y.is_finite()).then_some((point, normal, across, rate)))
+    };
+    let on =
+        |uv: Point2, rate: Point2, by: f64| Point2::new(uv.x + rate.x * by, uv.y + rate.y * by);
+    let distance = step.length();
+    if distance.is_nan() || distance <= tolerance {
+        return Ok(None);
+    }
+    let natural = surface.natural_uv_domain_with_nurb(k)?;
+    let foot = surface.drop_point::<NoObject>(k, start, &natural, &DropPointOptions::default())?;
+    if !foot.success {
+        return Ok(None);
+    }
+    let mut uv = foot.result_uv;
+    let Some((_, normal, across, rate)) = at(uv, None)? else {
+        return Ok(None);
+    };
+    // the wall's normals turned to the side it moves to, and that side of the plane
+    let toward = if normal.dot(step) < 0.0 { -1.0 } else { 1.0 };
+    let side = step.dot(up).signum();
+    // into the wall: the one side of the edge its parameters are on
+    let probe = 1e-3 * distance;
+    let (ahead, behind) = (
+        used.contains_point(on(uv, rate, probe), 0.0),
+        used.contains_point(on(uv, rate, -probe), 0.0),
+    );
+    let (mut across, mut rate) = match (ahead, behind) {
+        (true, false) => (across, rate),
+        (false, true) => (across * -1.0, Point2::new(-rate.x, -rate.y)),
+        _ => return Ok(None),
+    };
+    // only where the wall moves along its normal, to the side that takes the edge onto it, and
+    // does not run into the plane smoothly
+    let falls = across.dot(up);
+    if step.dot(across).abs() > sine * distance
+        || falls.abs() <= sine
+        || falls * step.dot(up) >= 0.0
+    {
+        return Ok(None);
+    }
+    // how far a point of the wall is from the plane, on the side the wall leaves it to
+    let below = |point: Vec3| (point - start).dot(up) * falls.signum();
+    // how far it can go at this rate before it is off the wall
+    let room = |x: f64, rate: f64, lo: f64, hi: f64| match rate.partial_cmp(&0.0) {
+        Some(std::cmp::Ordering::Greater) => (hi - x) / rate,
+        Some(std::cmp::Ordering::Less) => (lo - x) / rate,
+        _ => f64::INFINITY,
+    };
+    let (lo, hi) = (used.min(), used.max());
+    let longest = room(uv.x, rate.x, lo.x, hi.x).min(room(uv.y, rate.y, lo.y, hi.y)) / 256.0;
+    if !(longest.is_finite() && longest > 0.0) {
+        return Ok(None);
+    }
+    let mut by = longest;
+    // the farthest from the plane so far, and the points walked just before and after it
+    let (mut deepest, mut before, mut after) = (0.0_f64, uv, None);
+    // the most the wall bends towards the side it moves to, over a length
+    let mut bend = 0.0_f64;
+    for _ in 0..WALK_STEPS {
+        let next = on(uv, rate, by);
+        if !used.contains_point(next, 0.0) {
+            return Ok(None);
+        }
+        let Some((point, normal, on_across, on_rate)) = at(next, Some(across))? else {
+            return Ok(None);
+        };
+        if on_across.dot(across) < WALK_TURN && by > 1e-6 * longest {
+            by *= 0.5;
+            continue;
+        }
+        bend = bend.max((on_across - across).dot(normal) * toward / by);
+        let far = below(point);
+        // (past where the wall turns square to the plane the moved one leans back over it)
+        if after.is_none() && far >= distance * normal.dot(up) * toward * side {
+            // the edge stops here
+            return Ok(None);
+        }
+        if far > deepest {
+            (deepest, before, after) = (far, uv, None);
+        } else {
+            let last = *after.get_or_insert(next);
+            if far < -tolerance {
+                let between = |s: f64| {
+                    Point2::new(
+                        before.x + (last.x - before.x) * s,
+                        before.y + (last.y - before.y) * s,
+                    )
+                };
+                let far_at =
+                    |s: f64| -> Result<f64> { Ok(below(surface.evaluate_point(k, between(s))?)) };
+                let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+                for _ in 0..BOTTOM_STEPS {
+                    let third = (hi - lo) / 3.0;
+                    if far_at(lo + third)? < far_at(hi - third)? {
+                        lo += third;
+                    } else {
+                        hi -= third;
+                    }
+                }
+                let bottom = 0.5 * (lo + hi);
+                let depth = far_at(bottom)?;
+                // level there both ways, not only across the edge; and passed, not just missed
+                // between two steps
+                let level = at(between(bottom), Some(across))?
+                    .is_some_and(|(_, normal, _, _)| normal.cross(up).length() <= sine);
+                return Ok((level && depth < distance).then_some(RunsOut {
+                    depth,
+                    reached: bend * depth < 1.0,
+                }));
+            }
+        }
+        (uv, across, rate) = (next, on_across, on_rate);
+        by = (2.0 * by).min(longest);
+    }
+    Ok(None)
+}
+
 /// The point nearest `p` where the planes `a` and `b` meet: on their line of meeting, the
 /// point `p + α a.n + β b.n` (`α + β c = h_a`, `α c + β = h_b`, `c = a.n·b.n`, `h` each
 /// plane's height over `p`). Planes within `tangent_sine` of parallel meet only where they
@@ -6131,6 +6371,34 @@ pub fn local_extension_reach_across(
                     }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
+                    // (not upstream, #40062) a moved wall past the distance at which its edge on
+                    // the kept plane runs out: refused, naming that distance where it can be reached.
+                    // Where that cannot be read, the move goes on as it did.
+                    let (flat, wall) = if matches!(own, Exact::Plane(_)) {
+                        (own_face, other_face)
+                    } else {
+                        (other_face, own_face)
+                    };
+                    if let (Some(side), Some(face)) = (flat, wall) {
+                        if is_moved(wall) && !is_moved(flat) {
+                            let out = match edge_runs_out(k, b, e, (plane, face), n, tangent_sine) {
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                out => out.unwrap_or(None),
+                            };
+                            if let Some(RunsOut { depth, reached }) = out {
+                                let why = if reached {
+                                    OffsetFailure::PastSide {
+                                        face,
+                                        side,
+                                        largest: depth,
+                                    }
+                                } else {
+                                    OffsetFailure::FacesApart { face }
+                                };
+                                return Err(Failure::new(LOCAL_OP, why).into_error());
+                            }
+                        }
+                    }
                     let guess = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         Ok(plane_net_piece(over, mid, dt, plane, n, &guess))

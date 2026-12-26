@@ -551,7 +551,10 @@ pub enum OffsetFailure {
     /// (#18564). Also the plane of `face` moved past where two kept cones or cylinders beside it,
     /// square to it, no longer cross in it (a cone's top raised past the end of a notch in its
     /// rim): `side` is the one of the smaller section, and `largest` how far the plane could move
-    /// before their circles there part (solidcraft#29693). Refused before anything changes.
+    /// before their circles there part (solidcraft#29693). Also the wall `face` moved past where
+    /// its edge on the kept plane of `side` runs out: at the bottom of a groove beside that plane
+    /// the edge meets the one on the groove's far side, and the crest past it would be cut away;
+    /// `largest` is the groove's depth (solidcraft#40062). Refused before anything changes.
     PastSide {
         /// The moved face, of the operation's input.
         face: FaceId,
@@ -1961,7 +1964,7 @@ impl core::fmt::Display for OffsetFailure {
                 largest,
             } => write!(
                 f,
-                "face {} moves past where the surface of face {} beside it ends: it meets \
+                "face {} moves past where it meets the surface of face {} beside it: it meets \
                  that side only while it moves less than {largest}",
                 face.index(),
                 side.index()

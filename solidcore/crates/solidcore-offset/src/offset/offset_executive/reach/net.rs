@@ -1547,6 +1547,19 @@ impl Net {
         out
     }
 
+    /// Where the net has the point `x` of the wall it came from: the net's point, or its offset's
+    /// ([`Net::offset`]), at the parameters of the net's own point nearest `x`.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn image(&self, x: Vec3) -> Result<Option<Vec3>> {
+        let Some([u, v]) = self.foot(x, None)? else {
+            return Ok(None);
+        };
+        Ok(self.at(u, v)?.map(|(p, _, _)| p))
+    }
+
     /// The parameters of the point of the net itself (not its offset, [`Net::offset`]) on
     /// its knots nearest `x`: Gauss–Newton on `(G − x) · G_u = (G − x) · G_v = 0` from
     /// `start`, kept where it ends within the net's tolerance of `x`, else from the point
