@@ -23,8 +23,8 @@ use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
 use solidcraft_doc::{
-    AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
-    SketchId,
+    AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeAlignment, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel,
+    RevolveConvention, SketchId,
 };
 use solidcraft_geom::prelude::*;
 
@@ -623,6 +623,9 @@ impl Builder {
                 to2: None,
                 to_offset2: None,
                 from_level: false,
+                to_alignment: ExtrudeAlignment::Target,
+                from_alignment: ExtrudeAlignment::Target,
+                to2_alignment: ExtrudeAlignment::Target,
                 pick_clamped: false,
                 from_curved_level: false,
                 picked_placements: Vec::new(),

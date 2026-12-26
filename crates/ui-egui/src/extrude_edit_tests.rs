@@ -51,6 +51,26 @@ fn clearing_edited_extrude_offset_keeps_the_field_available_for_replacement() {
 }
 
 #[test]
+fn editing_an_extrude_can_change_to_alignment_from_source_to_target() {
+    let mut h = make(json!({"to": [0, 0, 10], "to_alignment": "source"}));
+    open(&mut h);
+    h.step(&json!({"click": {"handle": "dialog:row:Align With"}})).unwrap();
+    h.step(&json!({"widget": "Target"})).unwrap();
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert_eq!(extent(&h).to_alignment, solidcraft_engine::doc::ExtrudeAlignment::Target);
+}
+
+#[test]
+fn editing_an_extrude_can_change_from_alignment_from_source_to_target() {
+    let mut h = make(json!({"from": [0, 0, 0], "from_alignment": "source"}));
+    open(&mut h);
+    h.step(&json!({"click": {"handle": "dialog:row:Align With"}})).unwrap();
+    h.step(&json!({"widget": "Target"})).unwrap();
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert_eq!(extent(&h).from_alignment, solidcraft_engine::doc::ExtrudeAlignment::Target);
+}
+
+#[test]
 fn new_extrude_keeps_empty_offset_until_profile_plane_is_selected() {
     let mut h = make(json!({}));
     h.app.run("timeline.delete", json!({"feature":"Depth"})).unwrap();

@@ -783,6 +783,21 @@ impl ExtrudeConvention {
     }
 }
 
+/// Which reference plane an extrusion end follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtrudeAlignment {
+    /// Follow the picked face or plane.
+    #[default]
+    Target,
+    /// Stay aligned with the profile plane.
+    Source,
+}
+
+fn is_target_alignment(alignment: &ExtrudeAlignment) -> bool {
+    *alignment == ExtrudeAlignment::Target
+}
+
 /// Extent of an extrude.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct Extent {
@@ -877,6 +892,15 @@ pub struct Extent {
     /// keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_level: bool,
+    /// Alignment for the first To Object pick.
+    #[serde(default, skip_serializing_if = "is_target_alignment")]
+    pub to_alignment: ExtrudeAlignment,
+    /// Alignment for the From Object pick.
+    #[serde(default, skip_serializing_if = "is_target_alignment")]
+    pub from_alignment: ExtrudeAlignment,
+    /// Alignment for the second To Object pick.
+    #[serde(default, skip_serializing_if = "is_target_alignment")]
+    pub to2_alignment: ExtrudeAlignment,
     /// A To, From or To2 Object pick on a face named by the design moves clear of the face's edges (by a few
     /// pick tolerances, a share of the body's size) when the face is found again, so it ends where the
     /// pick was moved to, not where it was made. Designs saved before the pick was kept exactly open with

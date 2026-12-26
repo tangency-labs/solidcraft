@@ -4,8 +4,8 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{
-    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PlaneRef,
-    PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
+    AxisRef, Direction, Expr, Extent, ExtrudeAlignment, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges,
+    Operation, PlaneRef, PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -94,12 +94,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "convention?: total_distance|legacy_per_side (how a symmetric distance is read; default total_distance, split evenly around the start plane; legacy_per_side: the distance on each side, as older symmetric extrudes keep); ",
             "distance2?: expr (Two Sides: a second distance on the side direction leaves free, the first side may be through_all or to; with direction: negative the first side goes against the normal and distance2 along it; a negative distance only turns its own side over); ",
             "through_all2?: bool (Two Sides: the second side runs through all, instead of distance2); ",
-            "to2?: [x,y,z] (Two Sides: the second side ends at that vertex, point or face parallel to the sketch, instead of distance2; a curved or slanted face is not supported yet and is refused), or a plane parallel to the sketch or a construction point the second side follows when it moves, as for `to` (a plane at a slant is refused), with to_offset2?: expr (past it); ",
+            "to2?: [x,y,z] (Two Sides: the second side ends at that vertex, point or face parallel to the sketch, instead of distance2; with Target alignment a curved or slanted face is refused, while Source alignment ends on a parallel plane at its level), or a plane or construction point the second side follows when it moves, as for `to` (a slanted plane needs Source alignment), with to_offset2?: expr (past it); ",
             "start_offset?: expr (along the sketch normal, also with direction: negative); ",
             "symmetric_offset?: bool (with direction: symmetric and start_offset: offset both sides symmetrically away from the sketch plane, leaving a clearance gap); ",
             "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} or a point of another sketch {sketch, point} (ends on the plane through it, parallel to the sketch); ",
             "to_body_apart?: bool (kept for older designs: a Join To Object joins the bodies `to` and the second side's `to2` lie on only when they are among the targets; false, which designs saved before that keep, joins them whatever the targets say; an edit that leaves it out keeps the extrude's own); ",
-            "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or point it follows, as for `to`; ",
+            "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or point it follows, as for `to`; from_alignment?: target|source (with from: align the start to the picked object, the default, or keep it parallel to the profile plane); to_alignment?: target|source (with to: align the end to the picked object, the default, or keep it parallel to the profile plane); to2_alignment?: target|source (with to2: same choice for the second side; Source allows a slanted or curved picked object and ends at its level); ",
             "operation?: new|join|cut|intersect|auto|new_component (auto: cut into a body, otherwise join existing solids; new in an empty component. new_component: new bodies in a new component under the active one, which stays active; the feature belongs to that component); ",
             "component_name?: string (with new_component: the component's name; default Component1, Component2…); ",
             "new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); ",
@@ -3014,6 +3014,9 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     // then unused, and kept as 0 as the first side's is.
     let through_all2 = bool_(p, "through_all2").unwrap_or(false);
     let (to2, to2_ref) = object_param(s, p.get("to2"), cmd, "to2", "on the face, vertex or point the second side extrudes to")?;
+    let to_alignment = extrude_alignment(p, "to_alignment", to.is_some(), cmd)?;
+    let from_alignment = extrude_alignment(p, "from_alignment", from.is_some(), cmd)?;
+    let to2_alignment = extrude_alignment(p, "to2_alignment", to2.is_some(), cmd)?;
     if through_all2 && to2.is_some() {
         return Err(bad(cmd, "give `through_all2` or `to2` for the second side, not both"));
     }
@@ -3085,6 +3088,9 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to2,
         to_offset2,
         from_level: false,
+        to_alignment,
+        from_alignment,
+        to2_alignment,
         pick_clamped: false,
         from_curved_level: false,
         picked_placements: Vec::new(),
@@ -3096,6 +3102,16 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to_snapped_face: false,
         to_next: false,
     })
+}
+
+fn extrude_alignment(p: &Value, key: &str, has_object: bool, cmd: &str) -> Result<ExtrudeAlignment> {
+    match p.get(key) {
+        None => Ok(ExtrudeAlignment::Target),
+        Some(_) if !has_object => Err(bad(cmd, format!("`{key}` needs its matching object pick"))),
+        Some(Value::String(value)) if value.eq_ignore_ascii_case("target") => Ok(ExtrudeAlignment::Target),
+        Some(Value::String(value)) if value.eq_ignore_ascii_case("source") => Ok(ExtrudeAlignment::Source),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be target or source"))),
+    }
 }
 
 /// What [`object_target`] finds.

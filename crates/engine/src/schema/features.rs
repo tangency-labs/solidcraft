@@ -119,6 +119,14 @@ pub struct FingerJointParams {
     pub name: Option<String>,
 }
 
+/// Whether an extrude object aligns its end to the target or source profile plane.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtrudeAlignmentParam {
+    Target,
+    Source,
+}
+
 /// Extrude sketch profiles (or a planar body face) into a solid.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -204,15 +212,18 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub through_all2: Option<bool>,
     /// Two Sides: the second side extrudes up to this vertex, point or face parallel to the
-    /// sketch (To Object for the second side), or up to a plane parallel to the sketch or a
-    /// construction point, followed when it moves, instead of `distance2`. A curved or slanted
-    /// face or plane is not supported yet and is refused.
+    /// sketch (To Object for the second side), or up to a plane or construction point, followed
+    /// when it moves, instead of `distance2`. With Target alignment, a curved or slanted face or
+    /// plane is refused; Source alignment ends on a plane parallel to the sketch at its level.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ToObject2")]
     pub to2: Option<ToObject2>,
     /// How far past `to2` to go.
     #[serde(default)]
     pub to_offset2: Option<LengthExpr>,
+    /// With `to2`: align the end with the picked target or the source profile plane. Default: target.
+    #[serde(default)]
+    pub to2_alignment: Option<ExtrudeAlignmentParam>,
     /// Start this far from the sketch plane, along its normal.
     #[serde(default)]
     pub start_offset: Option<LengthExpr>,
@@ -232,6 +243,9 @@ pub struct ExtrudeParams {
     /// How far past `to` to go.
     #[serde(default)]
     pub to_offset: Option<LengthExpr>,
+    /// With `to`: align the end with the picked target or the source profile plane. Default: target.
+    #[serde(default)]
+    pub to_alignment: Option<ExtrudeAlignmentParam>,
     /// Kept for older designs. A Join To Object joins the bodies `to` and `to2` lie on only when
     /// they are among the targets (true, the default). False is the value designs saved before
     /// that keep: those bodies join whatever the targets say. An edit that leaves it out keeps
@@ -258,6 +272,9 @@ pub struct ExtrudeParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "FromObject")]
     pub from: Option<FromObject>,
+    /// With `from`: align the start with the picked target or the source profile plane. Default: target.
+    #[serde(default)]
+    pub from_alignment: Option<ExtrudeAlignmentParam>,
     /// How the extrusion combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<ExtrudeOperation>,

@@ -2351,6 +2351,20 @@ fn extrude_to_a_slanted_construction_plane_cuts_the_end_along_it() {
     assert_block(&mut s, "Post", (5000.0, 0.0, 30.0));
 }
 
+/// Choosing Source keeps the To end parallel to the profile plane while retaining the target's
+/// height at the profile centre.
+#[test]
+fn extrude_to_a_slanted_construction_plane_can_align_with_the_source() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 20]}, "b": {"point": [20, 0, 30]}, "c": {"point": [0, 10, 20]}, "name": "Slope"}),
+    );
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"plane": "Slope"}, "to_alignment": "source", "body_name": "Post"}));
+    assert_block(&mut s, "Post", (5000.0, 0.0, 25.0));
+}
+
 /// A plane the extrusion runs along gives no end, so To Object on it is refused with that
 /// reason (#8527).
 #[test]
@@ -2374,6 +2388,147 @@ fn extrude_from_a_slanted_construction_plane_starts_on_it() {
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Target"}));
     run(&mut s, "solid.extrude", json!({"sketch": "Base", "from": {"plane": "Slope"}, "to": {"plane": "Target"}, "body_name": "Post"}));
     assert_block(&mut s, "Post", (4000.0, 0.0, 25.0));
+}
+
+/// Choosing Source keeps the From start parallel to the profile plane at the picked plane's
+/// height through the profile centre.
+#[test]
+fn extrude_from_a_slanted_construction_plane_can_align_with_the_source() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 0]}, "b": {"point": [20, 0, 10]}, "c": {"point": [0, 10, 0]}, "name": "Slope"}),
+    );
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Target"}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Base", "from": {"plane": "Slope"}, "from_alignment": "source", "to": {"plane": "Target"}, "body_name": "Post"}),
+    );
+    assert_block(&mut s, "Post", (4000.0, 5.0, 25.0));
+}
+
+/// Source alignment can keep both ends parallel to the profile when both references are slanted.
+#[test]
+fn from_and_to_objects_can_both_align_with_the_source_profile() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 0]}, "b": {"point": [20, 0, 10]}, "c": {"point": [0, 10, 0]}, "name": "Start"}),
+    );
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 20]}, "b": {"point": [20, 0, 30]}, "c": {"point": [0, 10, 20]}, "name": "End"}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({
+            "sketch": "Base",
+            "from": {"plane": "Start"},
+            "from_alignment": "source",
+            "to": {"plane": "End"},
+            "to_alignment": "source",
+            "body_name": "Post"
+        }),
+    );
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+    let saved = s.doc.to_json();
+    assert!(saved.contains("from_alignment"), "the From alignment is saved");
+    assert!(saved.contains("to_alignment"), "the To alignment is saved");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert_block(&mut reopened, "Post", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+}
+
+/// Source alignment on an irregular pair of ends: From on a cylinder's curved face and To on a
+/// slanted plane. Both ends stay parallel to the profile, at their level through the profile's
+/// middle (10, 5): the start is where the cylinder's underside is under it, z = 30 − √(100 − 5²)
+/// = 30 − √75 ≈ 21.339746, and the end is the plane z = 40 + x / 2 there, z = 45. So the body is
+/// 200 × (45 − 21.339746) ≈ 4732.051 mm³ between two flat caps, and no face of it is tilted (#34126).
+#[test]
+fn source_alignment_keeps_both_ends_flat_for_a_curved_from_and_a_slanted_to() {
+    use solidcraft_geom::PlaneGeom;
+
+    let mut s = base_rectangle();
+    run(&mut s, "solid.cylinder", json!({"base": [-20, 0, 30], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Bar"}));
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 40]}, "b": {"point": [20, 0, 50]}, "c": {"point": [0, 10, 40]}, "name": "Slope"}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({
+            "sketch": "Base",
+            "from": [5, 3, 30.0 - (100.0_f64 - 9.0).sqrt()],
+            "from_alignment": "source",
+            "to": {"plane": "Slope"},
+            "to_alignment": "source",
+            "operation": "new_body",
+            "body_name": "Post"
+        }),
+    );
+    assert_block(&mut s, "Post", (200.0 * (45.0 - (30.0 - 75.0_f64.sqrt())), 30.0 - 75.0_f64.sqrt(), 45.0));
+
+    let state = s.model.state();
+    let post = &state.body("Post").unwrap().body;
+    let mut caps = 0;
+    for i in 0..post.face_count() {
+        let Some(face) = post.planar_face(i) else { continue };
+        let nz = face.normal().z.abs();
+        assert!(nz < EXACT || nz > 1.0 - EXACT, "a tilted end: normal z = {nz}");
+        if nz > 1.0 - EXACT {
+            caps += 1;
+        }
+    }
+    assert_eq!(caps, 2, "the two ends are flat caps");
+}
+
+/// The planar faces of `name` with a normal along the sketch's Z: its two ends. Panics if any
+/// planar face is tilted (a normal with a Z part that is neither 0 nor ±1).
+fn assert_flat_ends(s: &Session, name: &str) -> usize {
+    use solidcraft_geom::PlaneGeom;
+
+    let state = s.model.state();
+    let body = &state.body(name).unwrap_or_else(|| panic!("no body {name}")).body;
+    let mut ends = 0;
+    for i in 0..body.face_count() {
+        let Some(face) = body.planar_face(i) else { continue };
+        let nz = face.normal().z.abs();
+        assert!(nz < EXACT || nz > 1.0 - EXACT, "{name}: a tilted end, normal z = {nz}");
+        if nz > 1.0 - EXACT {
+            ends += 1;
+        }
+    }
+    ends
+}
+
+/// Source alignment on a second side To Object on a curved face: the cylinder under the profile
+/// has its top at z = −30 + √(10² − 0²) = −20 through the profile's middle (10, 5), so the second
+/// side ends at z = −20 and the first side at z = 10. The body is 200 × 30 = 6000 mm³ between two
+/// flat ends, and the pick on the cylinder's top needs no face to be parallel to the sketch (#34126).
+#[test]
+fn source_alignment_keeps_a_second_side_on_a_curved_face_flat() {
+    let mut s = base_rectangle();
+    run(&mut s, "solid.cylinder", json!({"base": [-20, 5, -30], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Bar"}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({
+            "sketch": "Base",
+            "distance": "10 mm",
+            "to2": [5, 8, -30.0 + 91.0_f64.sqrt()],
+            "to2_alignment": "source",
+            "operation": "new_body",
+            "body_name": "Post"
+        }),
+    );
+    assert_block(&mut s, "Post", (6000.0, -20.0, 10.0));
+    assert_eq!(assert_flat_ends(&s, "Post"), 2, "the two ends are flat");
 }
 
 /// Renaming the construction plane an extrude runs to keeps the extrude on it (#8527).
@@ -2607,6 +2762,23 @@ fn the_second_side_to_a_slanted_construction_plane_is_refused() {
     let p = json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Slope"}});
     let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("not supported yet") && e.contains("not parallel to the sketch"), "{e}");
+}
+
+/// A second-side To Object on a slanted construction plane can align the end with the profile.
+#[test]
+fn the_second_side_to_a_slanted_construction_plane_can_align_with_the_source() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, -20]}, "b": {"point": [20, 0, -10]}, "c": {"point": [0, 10, -20]}, "name": "Slope"}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Base", "distance": 10, "distance2": 10, "to2": {"plane": "Slope"}, "to2_alignment": "source", "body_name": "Post"}),
+    );
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 25.0, -15.0, 10.0));
 }
 
 /// The Extend the To face option. A bar along X (radius 10, its axis at z 30, x -20 to 20),

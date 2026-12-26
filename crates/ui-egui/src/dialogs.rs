@@ -12141,6 +12141,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if let (Value::Object(m), Value::Object(e)) = (&mut p, extra) {
                     m.extend(e);
                     for (k, v) in &d.extra {
+                        // Alignment drafts are dormant when their corresponding object pick is off.
+                        if (k == "to_alignment" && common.get("to").is_none())
+                            || (k == "from_alignment" && common.get("from").is_none())
+                            || (k == "to2_alignment" && common.get("to2").is_none())
+                        {
+                            continue;
+                        }
                         // The edited targets are in Target Bodies, emptied or not; the Component
                         // Name goes with New Component only (`dialogs_new_component::apply`).
                         if matches!(k.as_str(), "targets" | "target_features") && extrude_targets.is_some() || k == crate::dialogs_new_component::NAME
@@ -15716,6 +15723,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 wall2: thin.as_ref().and_then(|t| t.thickness2.as_deref().map(str::to_string)).unwrap_or_else(|| length_default(s, "1")),
             };
             d.extra.insert("convention".into(), json!(extent.convention));
+            if extent.to_alignment == solidcraft_engine::doc::ExtrudeAlignment::Source {
+                d.extra.insert("to_alignment".into(), json!("source"));
+            }
+            if extent.from_alignment == solidcraft_engine::doc::ExtrudeAlignment::Source || extent.from_level || extent.from_curved_level {
+                d.extra.insert("from_alignment".into(), json!("source"));
+            }
+            if extent.to2_alignment == solidcraft_engine::doc::ExtrudeAlignment::Source {
+                d.extra.insert("to2_alignment".into(), json!("source"));
+            }
             if extent.extend_to_face {
                 d.extra.insert("extend_to_face".into(), json!(true));
             }

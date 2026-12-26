@@ -24671,14 +24671,20 @@ fn feature_tools_with_constructor(
             // running along the extrusion (where the profile's shadow on it is long and thin), it
             // still starts at that level, and the feature's warning says so. A slanted plane
             // From Object starts on the plane the same way.
-            let slanted_from = match &from_at {
-                Some(end) => end.slanted(),
-                None => from_face.filter(|_| !extent.from_level).and_then(|face| slanted_plane(&tst, face, n)),
+            let slanted_from = if extent.from_alignment == crate::ExtrudeAlignment::Source {
+                None
+            } else {
+                match &from_at {
+                    Some(end) => end.slanted(),
+                    None => from_face.filter(|_| !extent.from_level).and_then(|face| slanted_plane(&tst, face, n)),
+                }
             };
             // A design kept on the level start with To Object still says why it starts at the
             // level: one saved before From + To on flat faces ran between them, or before format
             // 58, when every From started at the level.
-            let kept_slope = from_face.filter(|_| extent.from_level && extent.to.is_some()).and_then(|face| slanted_plane(&tst, face, n));
+            let kept_slope = from_face
+                .filter(|_| extent.from_alignment == crate::ExtrudeAlignment::Target && extent.from_level && extent.to.is_some())
+                .and_then(|face| slanted_plane(&tst, face, n));
             let tapered = match &extent.taper {
                 Some(tp) => val(vals, tp, Kind::Angle)? != 0.0,
                 None => false,
@@ -24699,14 +24705,24 @@ fn feature_tools_with_constructor(
             // The plane To Object ends on, when it is flat: a face's plane, square to the
             // extrusion or at a slant to it (but not within 5 degrees of running along it), or
             // the plane parallel to the sketch through a point or an edge (#18825).
-            let to_end_plane = match &to_at {
-                Some(ReferenceEnd::Level(h)) => Some(ss.plane.offset(*h)),
-                Some(ReferenceEnd::Slanted(pl)) => Some(*pl),
-                None => extent.to.and_then(|p| flat_to_end(&tst, to_end_face, &ss.plane, centre, p.0)),
+            let to_end_plane = if extent.to_alignment == crate::ExtrudeAlignment::Source {
+                let level = match &to_at {
+                    Some(ReferenceEnd::Level(h)) => Some(*h),
+                    Some(ReferenceEnd::Slanted(pl)) => Some(level_on(&ss.plane, centre, pl)?),
+                    None => extent.to.map(|p| height_at(ObjectEnd::To, &tst, to_end_face, &ss.plane, centre, p.0)),
+                };
+                level.map(|h| ss.plane.offset(h))
+            } else {
+                match &to_at {
+                    Some(ReferenceEnd::Level(h)) => Some(ss.plane.offset(*h)),
+                    Some(ReferenceEnd::Slanted(pl)) => Some(*pl),
+                    None => extent.to.and_then(|p| flat_to_end(&tst, to_end_face, &ss.plane, centre, p.0)),
+                }
             };
             // A slanted To plane is reached the way a From Object on a slanted face runs to a flat
             // end: between two planes, here the start's level and the To plane.
-            let to_slanted = to_at.as_ref().and_then(ReferenceEnd::slanted);
+            let to_slanted =
+                (extent.to_alignment == crate::ExtrudeAlignment::Target).then(|| to_at.as_ref().and_then(ReferenceEnd::slanted)).flatten();
             if to_slanted.is_some() && tapered {
                 return Err(DocError::Invalid(
                     "not supported yet: a taper to a plane at a slant to the sketch; use a plane parallel to the sketch or a point".into(),
@@ -24745,7 +24761,7 @@ fn feature_tools_with_constructor(
             // until the section helper can distinguish those intersections.
             let curved_level_because = if curved_from.is_none() {
                 None
-            } else if extent.from_curved_level {
+            } else if extent.from_curved_level && extent.from_alignment == crate::ExtrudeAlignment::Target {
                 Some("the design was saved before the start followed the curved face")
             } else if curved_from.is_some_and(|(bi, fi)| {
                 tst.bodies.get(bi).is_some_and(|target| !matches!(kernel::face_surface(&target.body, fi), Some(kernel::FaceSurface::Cylinder { .. })))
@@ -24824,6 +24840,7 @@ fn feature_tools_with_constructor(
                     };
                     let h = match &to_at {
                         Some(ReferenceEnd::Level(h)) => *h,
+                        Some(ReferenceEnd::Slanted(pl)) if extent.to_alignment == crate::ExtrudeAlignment::Source => level_on(&ss.plane, centre, pl)?,
                         _ => height_at(ObjectEnd::To, &tst, to_end_face, &ss.plane, centre, p.0),
                     };
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
@@ -24886,6 +24903,7 @@ fn feature_tools_with_constructor(
                         // first side. It has no face, so no body joins for it.
                         Some(r) => match reference_end(&ctx, r, &ss.plane, centre, &regions)? {
                             ReferenceEnd::Level(h) => h,
+                            ReferenceEnd::Slanted(pl) if extent.to2_alignment == crate::ExtrudeAlignment::Source => level_on(&ss.plane, centre, &pl)?,
                             ReferenceEnd::Slanted(_) => {
                                 return Err(DocError::Invalid(
                                     "not supported yet: the second side's To Object on a plane not parallel to the sketch; pick a plane parallel to the sketch or a point, or use a Distance".into(),
@@ -24902,7 +24920,9 @@ fn feature_tools_with_constructor(
                             to_body.extend(second_body.filter(|name| !to_body.contains(name)));
                             // The second side ends on a level, so only a plane parallel to the sketch fits: the
                             // first side cuts its tool back to a curved or slanted face, this one does not yet.
-                            if end_face.is_some_and(|face| square_face_level(&tst, face, &ss.plane).is_none()) {
+                            if extent.to2_alignment == crate::ExtrudeAlignment::Target
+                                && end_face.is_some_and(|face| square_face_level(&tst, face, &ss.plane).is_none())
+                            {
                                 return Err(DocError::Invalid(
                                     "not supported yet: the second side's To Object on a curved face or a face not parallel to the sketch; pick a plane parallel to the sketch, a vertex or a point, or use a Distance".into(),
                                 ));
@@ -24927,6 +24947,7 @@ fn feature_tools_with_constructor(
             // (#15820): see the straight path below. Not when the extrude runs From a slanted
             // face To a flat one, which ends on the To face's plane.
             let curved = curved_face(&tst, to_end_face, Some(n))
+                .filter(|_| extent.to_alignment == crate::ExtrudeAlignment::Target)
                 .filter(|_| toward_to && from_to.is_none())
                 .filter(|_| !to_end_face.is_some_and(|face| runs_along(&tst, face, n) && !meets_footprint(&tst, face, &ss.plane, &regions)));
             let to_offset = match (&extent.to, &extent.to_offset) {
@@ -24937,7 +24958,7 @@ fn feature_tools_with_constructor(
             let mut at_body = false;
             // Reuse To Object's exact on-face section test at both translated ends.
             // Subtracting the two sections leaves the swept surface, with no planar cap.
-            if let Some((bi, fi)) = curved_from.filter(|_| curved_level_because.is_none())
+            if let Some((bi, fi)) = curved_from.filter(|_| curved_level_because.is_none() && extent.from_alignment == crate::ExtrudeAlignment::Target)
                 && let Some(target) = tst.bodies.get(bi)
             {
                 // A section is an improvement over the level start only when the whole

@@ -1235,6 +1235,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     if before != extend {
                         d.extra.insert("extend_to_face".into(), json!(extend));
                     }
+                    let mut alignment = usize::from(d.extra.get("to_alignment").and_then(Value::as_str) == Some("source"));
+                    enter |= render(host, [Field::choice("to_align", tr!("ui.align_with"), &mut alignment, &[tr!("ui.target"), tr!("ui.source")])]);
+                    if alignment == 1 {
+                        d.extra.insert("to_alignment".into(), json!("source"));
+                    } else {
+                        d.extra.remove("to_alignment");
+                    }
                 }
                 _ => {}
             }
@@ -1262,7 +1269,17 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, extent2 == 1);
                 match extent2 {
                     0 => enter |= render(host, [Field::expr("distance2", "Distance 2", distance2, "")]),
-                    1 => enter |= render(host, [Field::expr("to_offset2", "ui.extrude_to_offset_2", to_offset2, "")]),
+                    1 => {
+                        enter |= render(host, [Field::expr("to_offset2", "ui.extrude_to_offset_2", to_offset2, "")]);
+                        let mut alignment = usize::from(d.extra.get("to2_alignment").and_then(Value::as_str) == Some("source"));
+                        enter |=
+                            render(host, [Field::choice("to2_align", tr!("ui.align_with"), &mut alignment, &[tr!("ui.target"), tr!("ui.source")])]);
+                        if alignment == 1 {
+                            d.extra.insert("to2_alignment".into(), json!("source"));
+                        } else {
+                            d.extra.remove("to2_alignment");
+                        }
+                    }
                     _ => {}
                 }
             } else {
@@ -1352,10 +1369,17 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
             let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
+            let from_alignment_value = d.extra.get("from_alignment").and_then(Value::as_str);
+            let mut from_alignment = usize::from(from_alignment_value == Some("source"));
+            let explicit_target_alignment = from_alignment_value == Some("target");
+            let align_options = [tr!("ui.target"), tr!("ui.source")];
             let mut fields =
                 vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
             if old_start != 0 {
                 fields.push(Field::expr("start_offset", "Offset", start, ""));
+            }
+            if old_start == 2 {
+                fields.push(Field::choice("from_align", tr!("ui.align_with"), &mut from_alignment, &align_options));
             }
             let symmetric = *symmetric_offset;
             if *direction == 2 && old_start == 1 {
@@ -1371,6 +1395,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 }
             }
             enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
+            if old_start == 2 && from_alignment == 1 {
+                d.extra.insert("from_alignment".into(), json!("source"));
+            } else if old_start == 2 && (explicit_target_alignment || from_alignment_value == Some("source")) {
+                d.extra.insert("from_alignment".into(), json!("target"));
+            } else if old_start == 2 {
+                d.extra.remove("from_alignment");
+            }
             if *taper != first {
                 *taper_present = !taper.trim().is_empty();
             }
