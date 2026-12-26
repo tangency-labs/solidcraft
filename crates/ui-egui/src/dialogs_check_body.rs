@@ -3,8 +3,9 @@
 //!
 //! The command runs on a copy of the session on a thread of its own, one body at a time, so the
 //! window never waits and what is found on one body is listed while the next is checked. Cancel
-//! stops the kernel at its next check and keeps what was found. What was not checked is listed with
-//! the reason, and the answer is then never "Sound". Nothing is repaired on its own.
+//! stops the kernel at its next check and keeps what was found, also on the body it was at. What
+//! was not checked is listed with the reason, and the answer is then never "Sound". Nothing is
+//! repaired on its own.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::progress::{Progress, watch};
 use solidcraft_engine::doc::{Document, ModelBody, ModelState, display_units};
 use solidcraft_engine::geom::Aabb3;
+use solidcraft_engine::kernel::WeakBodyIdentity;
 use solidcraft_engine::schema::check_body::{
     CANCELLED, CheckedBody, DEFAULT_TINY_MM, Finding, FindingKind, MAX_LIMIT_MM, MESH_BODY, NotChecked, Severity,
 };
@@ -170,6 +172,10 @@ struct Report {
     of: Vec<Sel>,
     tiny: String,
     design: Weak<Document>,
+    /// The model that was checked and its bodies: what an import's own check heals takes their place
+    /// without a change of the design.
+    model: Weak<ModelState>,
+    bodies: Vec<WeakBodyIdentity>,
     /// The bodies as they were placed: a finding's point is one of these.
     world: Weak<ModelState>,
     names: Vec<String>,
@@ -219,14 +225,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, c: &mut CheckBody, inp
     let enter = host.show([Field::expr("tiny", tr!("check_body.tiny"), &mut c.tiny, "").with_help(tr!("check_body.tiny_help"))]);
 
     let tiny = tiny_mm(app, &c.tiny);
-    let names = names(app, picked);
-    // Bodies picked before the window opened: the check asked for is of these.
+    let nothing = nothing_to_check(app, picked);
+    // Bodies picked before the window opened: the check asked for is of these. On the page it
+    // would hold the window up, so it waits for the button there.
     let at_once = !std::mem::replace(&mut c.opened, true) && !picked.is_empty() && app.apply_off_thread.is_some();
     let running = c.report.as_ref().and_then(|r| r.run.clone());
     let cancelling = running.as_ref().is_some_and(|r| r.progress.is_cancelled());
     if tiny.is_none() {
         host.show([Field::error_status("check_body_tiny", tr!("check_body.tiny_range"))]);
-    } else if names.is_empty() {
+    } else if nothing {
         host.show([Field::hint("check_body_none", tr!("check_body.no_bodies"))]);
     }
     if c.changed && c.report.is_none() {
@@ -239,7 +246,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, c: &mut CheckBody, inp
     } else {
         tr!("check_body.check")
     };
-    let ready = if running.is_some() { !cancelling } else { tiny.is_some() && !names.is_empty() };
+    let ready = if running.is_some() { !cancelling } else { tiny.is_some() && !nothing };
     let mut action = false;
     // An answer about everything asked stands until something changes: the list has its room.
     if !c.report.as_ref().is_some_and(Report::is_whole) {
@@ -248,9 +255,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, c: &mut CheckBody, inp
     if let Some(run) = running.as_ref().filter(|_| action) {
         run.progress.cancel();
         host.request_frame_after(std::time::Duration::ZERO);
-    } else if let Some(tiny) = tiny.filter(|_| (action || at_once) && !names.is_empty()) {
+    } else if let Some(tiny) = tiny.filter(|_| (action || at_once) && !nothing) {
         c.changed = false;
-        c.report = Some(begin(app, picked, &c.tiny, tiny, names));
+        c.report = Some(begin(app, picked, &c.tiny, tiny));
         host.request_frame_after(std::time::Duration::ZERO);
     }
 
@@ -269,8 +276,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, c: &mut CheckBody, inp
 /// A check of other bodies, with another limit or of a design since changed answers nothing the
 /// window asks now: it is dropped, and stopped if it still runs.
 fn forget_other_checks(app: &SolveApp, c: &mut CheckBody, picked: &[Sel]) {
-    let Some(report) = &c.report else { return };
-    let changed = !report.design.upgrade().is_some_and(|d| Arc::ptr_eq(&d, &app.session.doc));
+    let Some(report) = &mut c.report else { return };
+    let changed = !report.design.upgrade().is_some_and(|d| Arc::ptr_eq(&d, &app.session.doc)) || report.has_other_bodies(app);
     if changed || report.of != picked || report.tiny != c.tiny {
         c.report = None;
         c.changed = changed;
@@ -283,6 +290,11 @@ fn tiny_mm(app: &SolveApp, text: &str) -> Option<f64> {
     crate::prefs::parse_length_mm(text, scale).filter(|mm| *mm > 0.0 && *mm <= MAX_LIMIT_MM)
 }
 
+/// Whether no body is picked and the design has none.
+fn nothing_to_check(app: &SolveApp, picked: &[Sel]) -> bool {
+    picked.body_names().is_empty() && crate::open_meshing::session_world(&app.session).bodies.is_empty()
+}
+
 /// The bodies to check: the picked ones, or every body of the design, hidden ones too.
 fn names(app: &SolveApp, picked: &[Sel]) -> Vec<String> {
     let mut names = picked.body_names();
@@ -292,7 +304,9 @@ fn names(app: &SolveApp, picked: &[Sel]) -> Vec<String> {
     names
 }
 
-fn begin(app: &SolveApp, of: &[Sel], text: &str, tiny: f64, names: Vec<String>) -> Report {
+fn begin(app: &SolveApp, of: &[Sel], text: &str, tiny: f64) -> Report {
+    let names = names(app, of);
+    let model = app.session.model.state();
     let shared = Arc::new(Shared::default());
     let progress = Arc::new(Progress::default());
     let copy = crate::control_job::copy_session_for_read(&app.session, COMMAND);
@@ -301,6 +315,8 @@ fn begin(app: &SolveApp, of: &[Sel], text: &str, tiny: f64, names: Vec<String>) 
         of: of.to_vec(),
         tiny: text.to_owned(),
         design: Arc::downgrade(&app.session.doc),
+        model: Arc::downgrade(&model),
+        bodies: model.bodies.iter().map(|b| b.body.weak_identity()).collect(),
         world: Arc::downgrade(&crate::open_meshing::session_world(&app.session)),
         names,
         started: crate::now_ms(),
@@ -360,6 +376,19 @@ fn check(copy: &mut Session, name: &str, tiny: f64, progress: &Arc<Progress>) ->
 }
 
 impl Report {
+    /// Whether the model has other bodies than those that were checked.
+    fn has_other_bodies(&mut self, app: &SolveApp) -> bool {
+        let now = app.session.model.state();
+        if self.model.upgrade().is_some_and(|model| Arc::ptr_eq(&model, &now)) {
+            return false;
+        }
+        let same = self.bodies.len() == now.bodies.len() && self.bodies.iter().zip(&now.bodies).all(|(was, b)| was.matches(&b.body));
+        if same {
+            self.model = Arc::downgrade(&now);
+        }
+        !same
+    }
+
     /// Take in what the worker answered since the last frame.
     fn take_replies(&mut self, app: &SolveApp) {
         let Some(run) = self.run.clone() else { return };
@@ -724,6 +753,12 @@ fn frame(app: &mut SolveApp, row: &Row) {
     if !bounds.is_empty() {
         app.frame_bounds(bounds);
     }
+}
+
+/// The body of the picked row when it is hidden: the view shows it as long as the row is picked.
+pub fn shown_for_its_row(app: &SolveApp, c: &CheckBody) -> Vec<String> {
+    let body = c.report.as_ref().and_then(Report::row).map(|row| &row.body);
+    body.filter(|b| !app.session.body_visible(b) || app.session.display_opacity(b) <= 0.0).cloned().into_iter().collect()
 }
 
 /// The picked row's face or edge over the model, in the selection's colours, also where the body

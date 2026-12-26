@@ -259,6 +259,69 @@ fn a_changed_design_drops_the_check_that_runs() {
     assert!(state(&h).report.is_none() && says(&h, "The design changed. Check again."));
 }
 
+/// An import's own check may heal its bodies after they were checked here. The design is the same
+/// then, and the answer goes all the same: its faces and edges are those of the body before. A
+/// model evaluated again to the same bodies keeps it.
+#[test]
+fn a_body_healed_after_its_check_drops_the_answer() {
+    let mut h = Harness::new();
+    plain(&mut h, "Block", 0.0);
+    let healed = h.app.session.model.state().body("Block").unwrap().body.clone();
+    padded(&mut h, "Block 2", 50.0);
+    open(&mut h, &[]);
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert_eq!(report(&h).answer(), Answer::Usable(8));
+    let design = Arc::downgrade(&h.app.session.doc);
+    let evaluated = |h: &mut Harness, change: &dyn Fn(&mut ModelState)| {
+        let last = h.app.session.model.results.last_mut().unwrap();
+        let mut state = (*last.state).clone();
+        change(&mut state);
+        last.state = Arc::new(state);
+        h.frames(2);
+    };
+    evaluated(&mut h, &|_| {});
+    assert_eq!(report(&h).answer(), Answer::Usable(8), "the same bodies");
+    evaluated(&mut h, &|state| state.bodies.last_mut().unwrap().body = healed.clone());
+    assert!(design.upgrade().is_some_and(|d| Arc::ptr_eq(&d, &h.app.session.doc)), "the design is the same");
+    assert!(state(&h).report.is_none() && says(&h, "The design changed. Check again."));
+}
+
+/// The whole design has its hidden bodies checked too. One shows as long as a row of it is picked,
+/// and is hidden again after: its own eye stays as it is.
+#[test]
+fn a_hidden_body_shows_while_its_row_is_picked() {
+    let mut h = Harness::new();
+    padded(&mut h, "Block", 0.0);
+    padded(&mut h, "Hidden", 100.0);
+    h.app.session.visibility.hidden_bodies.push("Hidden".into());
+    open(&mut h, &[]);
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert_eq!(report(&h).answer(), Answer::Usable(16));
+    let pick = |h: &mut Harness, body: &str| {
+        let rows = &report(h).groups[Group::Tiny as usize];
+        // The first row or the last one: the list is scrolled all the way to it.
+        let row = if rows[0].body == body { 0 } else { rows.len() - 1 };
+        let over = scenario::rect_of("dialog:list:check_body").unwrap().center();
+        h.call("ui.scroll", json!({"x": over.x, "y": over.y, "delta": if row == 0 { 3000 } else { -3000 }}));
+        h.frames(60);
+        press(h, &format!("dialog:row:tiny:{row}"));
+        h.settle();
+        assert_eq!(report(h).row().unwrap().body, body);
+    };
+    assert!(!h.app.body_drawn("Hidden"));
+    pick(&mut h, "Hidden");
+    assert!(h.app.body_drawn("Hidden") && !h.app.session.body_visible("Hidden"));
+    pick(&mut h, "Block");
+    assert!(!h.app.body_drawn("Hidden") && h.app.body_drawn("Block"));
+    pick(&mut h, "Hidden");
+    assert!(h.app.body_drawn("Hidden"));
+    h.app.dialog = None;
+    h.frames(2);
+    assert!(!h.app.body_drawn("Hidden"), "closed, the view is as before");
+}
+
 /// Closing the window stops the worker.
 #[test]
 fn closing_the_window_stops_the_check() {

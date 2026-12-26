@@ -1060,7 +1060,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
-        Kind::CheckBody(k) => enter |= crate::dialogs_check_body::rows(app, host, k, &d.inputs),
+        Kind::CheckBody(k) => {
+            enter |= crate::dialogs_check_body::rows(app, host, k, &d.inputs);
+            d.edit_source_bodies = crate::dialogs_check_body::shown_for_its_row(app, k);
+        }
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),

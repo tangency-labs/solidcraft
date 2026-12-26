@@ -1011,8 +1011,9 @@ pub struct Dialog {
     pub error: Option<String>,
     /// Editing an existing feature (its id, and the timeline marker to restore afterwards).
     pub editing: Option<(u64, Option<usize>)>,
-    /// Hidden face-profile sources shown only for this editor's lifetime. Visibility itself is
-    /// unchanged, so OK, Cancel, failed apply and replacing the dialog cannot leak an override.
+    /// Hidden bodies shown only for this editor's lifetime: a face profile's sources, and the body
+    /// of the row picked in Check Body. Visibility itself is unchanged, so OK, Cancel, failed apply
+    /// and replacing the dialog cannot leak an override.
     pub(crate) edit_source_bodies: Vec<String>,
     /// Values at the start of a face manipulator gesture, discarded when the drag ends.
     face_drag: Option<std::sync::Arc<transform_face::DragStart>>,
