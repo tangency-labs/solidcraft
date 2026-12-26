@@ -3693,8 +3693,7 @@ mod tests {
     /// An edge at tolerance 0.04, as one read from a file that lies 0.02 beside its face, split
     /// 0.0199 beside a seam point of the other object. Its tolerance covers the seam point's
     /// neighbourhood: the vertex goes to the seam, which is noted, or stays on the edge where that
-    /// is asked for, as it does without the seam. A seam point it does not cover (0.05 away)
-    /// takes the vertex either way, with nothing noted.
+    /// is asked for, as it does without the seam.
     #[test]
     fn a_split_vertex_beside_a_seam_stays_on_a_loose_edge_where_asked() {
         let split = |gap, on_seam, keeps| split_beside_at(46.0, gap, on_seam, Some(0.04), keeps);
@@ -3703,9 +3702,31 @@ mod tests {
         let kept = split(0.0199, true, true);
         assert_eq!(kept, split(0.0199, false, false));
         assert_eq!((kept.0 .0, kept.1), (Vec3::new(46.0, 0.0, 0.0), false));
+    }
+
+    /// A split point whose tolerance does not cover the seam point is moved to the seam with
+    /// nothing noted up to a tenth of its tolerance: a spline edge at 1e-5 lies 1e-8 beside its
+    /// sphere. Farther, the move is noted, and where asked the vertex is the one made without the
+    /// seam: between the two points, with a smaller tolerance than on the seam. 1.9e-5 at 1e-5 is a
+    /// screwed groove's wall beside that of a disc a hair narrower; 0.05 at 0.04 a loose edge.
+    #[test]
+    fn a_split_vertex_far_from_a_seam_goes_between_where_asked() {
+        let split =
+            |tol, gap, on_seam, keeps| split_beside_at(46.0, gap, on_seam, Some(tol), keeps);
         for keeps in [false, true] {
-            let ((at, _), left) = split(0.05, true, keeps);
-            assert_eq!((at, left), (Vec3::new(46.0, 0.0, 0.05), false));
+            let ((at, _), left) = split(1e-5, 1e-8, true, keeps);
+            assert_eq!((at.z, left), (1e-8, false));
+        }
+        for (tol, gap) in [(1e-5, 1.9e-5), (0.04, 0.05)] {
+            let ((at, on_seam), left) = split(tol, gap, true, false);
+            assert_eq!((at.z, left), (gap, true), "{tol}");
+            let between = split(tol, gap, true, true);
+            assert_eq!(between, split(tol, gap, false, false), "{tol}");
+            let ((at, grown), _) = between;
+            assert!(
+                at.z > 0.0 && at.z < gap && grown < on_seam,
+                "{at:?} {grown} {on_seam}"
+            );
         }
     }
 
