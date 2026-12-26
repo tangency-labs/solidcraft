@@ -121,6 +121,37 @@ fn past_edge_takes_bodies_and_faces_and_a_yes_or_no() {
     assert!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.links.is_empty());
 }
 
+/// A curve the option can't run on past every edge says so: a round wall (radius 20 about the origin, 60°
+/// either way of x, from z = -2 up) with a notch in its foot, |y| < 5 up to z = 5, over the floor z = 0.
+/// The notch's top faces the floor and can't be continued on the round surface, so the curve is the two
+/// arcs beside it, and the reply names the link in `cut_at_edge`.
+#[test]
+fn a_curve_cut_short_at_an_edge_that_cant_run_on_is_told() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "W"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, -300f64.sqrt()], "sweep": 120}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["a1"], "distance": 24, "body_name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "N"}));
+    run(&mut s, "sketch.line", json!({"points": [[-5, -5], [-5, 5], [5, 5], [5, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.trim", json!({"body": "Wall", "curves": {"sketch": "N"}, "keep": [20, 0, 15]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-40, -40], "p1": [40, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "F", "body_name": "Floor"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    let r = run(&mut s, "sketch.intersection_curve", json!({"a": {"body": "Wall"}, "b": {"body": "Floor"}, "past_edge": true}));
+    let link = r["link"].as_str().unwrap();
+    assert_eq!(r["cut_at_edge"], json!([link]), "{r}");
+    let st = s.model.state();
+    let wires = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 2, "the arc on each side of the notch");
+    for p in wires.iter().flat_map(|w| &w.pts) {
+        assert!((p.x.hypot(p.y) - 20.0).abs().max(p.z.abs()) < 1e-3 && p.y.abs() > 5.0 - 1e-3, "{p:?}");
+    }
+}
+
 /// `intersection-curve-0.72.0.sc` was saved by SolidCraft 0.72.0: a level sheet whose far side slants
 /// across an upright one on x = 0, from (2, -20) to (-2, 20), their intersection curve, from y = -20 to
 /// where that side crosses, y = 0, and a rod of radius 1 along it: 20π. Opened, rebuilt, and made

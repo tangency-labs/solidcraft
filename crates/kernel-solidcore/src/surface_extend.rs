@@ -3590,10 +3590,11 @@ pub(crate) enum Common<T> {
 /// `common`, given that length and the two, finds in them what it looks for; `None` where it doesn't at
 /// any length up to the longest, a refusal where they can't be continued that far. One with no points to
 /// grow at stays as it is. The length is searched for as an extension up to a target is ([`searched`]):
-/// from a little past the least that can reach the other's bounds, at most `within`, and at most [`REACH`] sizes of the larger; where one alone grows, no
-/// further than it takes to run past all of the other ([`length_past`]). Where `common` finds
-/// more than one, the length is halved toward the last that was too short ([`CROSSING_HALVINGS`]
-/// times), as [`extend_to_meet`] tells crossings apart: the shortest length that has any is the answer.
+/// from a little past the least that can reach the other's bounds, at most `within`, and at most [`REACH`]
+/// sizes of the larger; where one alone grows, no further than it takes to run past all of the other
+/// ([`length_past`]). Where `common` finds more than one, the length is halved toward the last that was
+/// too short ([`CROSSING_HALVINGS`] times), as [`extend_to_meet`] tells crossings apart: the shortest
+/// length that has any is the answer.
 /// So the answer is the same whichever is `a`.
 pub(crate) fn continued_until<T>(
     [a, b]: [&Facing; 2],
