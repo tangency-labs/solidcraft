@@ -25902,6 +25902,7 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
 ///   4 and 1 share, `w = 2 acos((r^2 + 4.5^2 - 1) / (9 r))`. Moved 2: 26681.5163. It may be
 ///   refused, but not come out as anything else.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along() {
     struct Cut<'a> {
         what: &'a str,
@@ -26011,6 +26012,7 @@ fn a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along() {
 /// pad's 2 x 2 going up, and stops it at 2, where the flat would pass the pad's top: the body is
 /// then left as it was.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_face_and_its_cut_fillet_move_as_one_only_where_nothing_is_in_the_way() {
     use solidcore::offset::offset_faces::slide_out_with_fillets;
     all_fixes();
