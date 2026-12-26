@@ -5134,6 +5134,35 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
     }
 }
 
+thread_local! {
+    /// This thread's variable rounds have no other run-ons ([`no_other_run_ons`]).
+    static NO_OTHER_RUN_ONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What [`no_other_run_ons`] holds: this thread's variable rounds are made so until it is
+/// dropped, when the setting before it comes back.
+#[derive(Debug)]
+#[must_use = "the setting holds only while the scope is kept"]
+pub struct NoOtherRunOnsScope {
+    before: bool,
+}
+
+impl Drop for NoOtherRunOnsScope {
+    fn drop(&mut self) {
+        NO_OTHER_RUN_ONS.with(|c| c.set(self.before));
+    }
+}
+
+/// Every variable round this thread makes until the returned scope is dropped runs on past its
+/// edges' ends as [`RunOn::Held`] says only, and is refused where that does not build: a rim that
+/// nearly closes gets none of the shorter ways ([`other_run_ons`], #29650). For a caller to whom
+/// the refusal says more than such a round would.
+pub fn no_other_run_ons() -> NoOtherRunOnsScope {
+    NoOtherRunOnsScope {
+        before: NO_OTHER_RUN_ONS.with(|c| c.replace(true)),
+    }
+}
+
 /// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count that
 /// only grows). [`BlendOptions::edge_overflow`] is read in one place, where a blend of one edge
 /// takes it and a blend of several edges rolls past; that place counts here each blend that
@@ -14042,11 +14071,14 @@ pub fn fillet_variable_chains_from(
 
 /// The other ways to run a variable round of the edges of `body` that `edges` gives on past their
 /// ends: those of the edge with the most of them ([`curve_other_run_ons`]). None where that can't
-/// be read: the round itself then says why.
+/// be read: the round itself then says why. None either under [`no_other_run_ons`].
 fn other_run_ons(
     body: &Body,
     edges: impl FnOnce(&Kernel, &Brep) -> solidcore::Result<Vec<EdgeId>>,
 ) -> &'static [RunOn] {
+    if NO_OTHER_RUN_ONS.with(std::cell::Cell::get) {
+        return &[];
+    }
     let read = read_body("fillet_variable", body, |k, b| {
         let mut most: &[RunOn] = &[];
         for e in edges(k, b)? {

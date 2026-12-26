@@ -353,6 +353,28 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     }
 }
 
+/// What [`no_other_run_ons`] holds, until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type NoOtherRunOnsScope = solidcraft_kernel_solidcore::NoOtherRunOnsScope;
+/// What [`no_other_run_ons`] holds (the stub build makes no round).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct NoOtherRunOnsScope;
+
+/// Every variable round this thread makes until the returned scope is dropped is refused where
+/// only one of the shorter ways past the ends of a nearly closed rim would build it (#29650).
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn no_other_run_ons() -> NoOtherRunOnsScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::no_other_run_ons()
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        NoOtherRunOnsScope
+    }
+}
+
 /// What [`chamfer_corner_scope`] holds: this thread's chamfers close their corners as it says
 /// until it is dropped.
 #[cfg(feature = "solidcore")]
