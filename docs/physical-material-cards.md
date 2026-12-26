@@ -22,7 +22,7 @@ advanced rendering. The result reports `analysis_solver_available: false` and
 | `material.list` | Retains the 14 built-in density rows and includes engineering details for design-owned materials that have a card. Read-only. |
 | `material.properties.validate` | Reviews a supplied candidate without saving or assigning it. |
 
-The `physical_card` value is the schema 1, 2 or 3 card object described below. Its typed
+The `physical_card` value is the schema 1, 2, 3 or 4 card object described below. Its typed
 wrapper revalidates input during commands and deserialization. Invalid data refuses
 before changes to the material name, body/configuration references, assigned
 density, appearance or undo history. Renaming, optical edits and density-only
@@ -92,7 +92,7 @@ Source IDs remain stable in the form; source titles, type, license and reference
 are editable. Sources still in use cannot be removed. Changing elasticity model
 clears its numeric draft fields and requires explicit values for the new model.
 
-The draft edits schema 1 cards only. A schema 2 or 3 card shows every value in the panel,
+The draft edits schema 1 cards only. A schema 2, 3 or 4 card shows every value in the panel,
 with a note that the card is kept as it is. Name and density stay editable, and
 Save and Duplicate keep the card unchanged.
 
@@ -279,12 +279,53 @@ are left off. MIL-HDBK-5J is no longer current: MMPDS
 replaced it in 2004, so a design checks these values against the current
 specification.
 
+## Card schema 4
+
+Schema 4 holds what tables of metals print and schema 3 can't (#36274). A card says
+`schema_version: 4` when it uses anything below, and only then, by the same rule as
+schemas 2 and 3.
+
+Conditions may add:
+
+| Field | Meaning |
+|---|---|
+| `diameter_min_m`, `diameter_max_m` | The outside diameter of the round stock or tube, in metres: above 0, at most 10 m. A table that limits "thickness or diameter" gives both ranges. |
+| `area_min_m2`, `area_max_m2` | The cross-section area of the stock, in square metres: above 0, at most 100 m². |
+| `temperature_max_k` | The end of a temperature range that starts at `temperature_k`, which it needs. A mean thermal expansion from 20 to 100 °C is 293.15 to 373.15. |
+| `casting_class` | A casting's strength class as its specification names it, up to 64 bytes. |
+| `casting_location` | Where in a casting the value holds: `designated_area` (the areas a drawing marks as critical), `other_area` or `any_area`. |
+| `direction` | Two more directions: `transverse`, any direction across the grain, when the source doesn't tell the long and short ones apart; and `diagonal`, 45° to the rolling direction in the plane of the sheet. |
+
+The least end of a range comes first, and either end may be left out. A casting class
+or location is refused on a value whose `product_form` isn't `casting`.
+
+Schema 4 adds four property kinds:
+
+| `data.kind` | Explicit fields | Admission range |
+|---|---|---|
+| `reduction_of_area` | `ratio` (0.25 for 25 %) | above 0, at most 1 |
+| `poisson_ratio` | `ratio` | within ±1e6 |
+| `secondary_modulus`, `secondary_compression_modulus` | `pa` | above 0, at most 1e15 Pa |
+
+`poisson_ratio` is for a source that gives Young's modulus by direction; `elasticity`
+stays the complete stiffness. Clad sheet has a secondary, lower modulus once its
+cladding has yielded; `elasticity` and `compression_modulus` hold the primary one.
+
+A value may also repeat when no stock has both thicknesses, or when each repeat names
+another `method`, such as another gauge length. Two ranges may share an end, but one exact
+thickness can't repeat. The label of such a repeat ends with its thickness in metres and its
+method, such as `elongation_break:minimum:t_0.0002-0.0005` or
+`elongation_break:minimum:method_Gauge length 2 in.`. The kinds a card holds once stay single.
+
+Schema 4 needs the `material-card-v4` pending format change, and the last release
+treats it as it treats schema 2.
+
 ## Admission limits
 
 Before cloning/deserializing JSON: at most 2,048 nodes, depth 12, 64 array entries,
 32 object fields and a 256 KiB conservative accounting budget (32 bytes per node
 plus string/key bytes). The typed record allows 32 sources and 64 properties (32 in schemas 1 and 2);
-duplicate source IDs, repeats that schemas 2 and 3 do not allow and unknown fields are
+duplicate source IDs, repeats that the card's schema does not allow and unknown fields are
 rejected.
 
 Text limits in UTF-8 bytes: designation/title 256, source ID 128, license 512,

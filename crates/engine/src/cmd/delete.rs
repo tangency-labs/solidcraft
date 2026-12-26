@@ -36,6 +36,11 @@ fn sub(s: &mut Session, id: &str, p: Value) -> Result<Value> {
     Ok(r)
 }
 
+/// The sketch patterns `sketch.delete` says it released (#39672).
+fn released_patterns(reply: &Value) -> Vec<String> {
+    crate::params::string_list_or_default(reply, "released_patterns")
+}
+
 /// `component.delete` of each of `components` inside this command, as [`sub`] would run it for
 /// each, but with the model evaluated once, after the last: each evaluation can rebuild most of a
 /// large design, and the components' removals read the model only for what they remove, which
@@ -73,7 +78,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         // What the check computes is kept where this session keeps it (a check run ahead, off a
         // front end's window thread), so the delete itself finds it there (#9917).
         t.model.keep(s.model.kept());
-        return apply(&mut t, p);
+        let mut would = apply(&mut t, p)?;
+        // Nothing was released: a front end tells of a release beside an Undo for it.
+        if let Some(reply) = would.as_object_mut() {
+            reply.remove("released_patterns");
+        }
+        return Ok(would);
     }
     // A delete that is refused part-way puts the design back, and with it the selection: an item
     // that went before the refusal (a joint origin, an occurrence) is there again, still selected.
@@ -132,10 +142,11 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             keep_shared_ends(&sk, &mut entities);
         }
         let spec = super::find_command("sketch.delete").ok_or_else(|| EngineError::UnknownCommand("sketch.delete".into()))?;
-        spec.run_nested_continuing(s, &json!({"entities":entities}))?;
+        let gone = spec.run_nested_continuing(s, &json!({"entities":entities}))?;
         return serde_json::to_value(SelectionDeleteResult {
             deleted: Vec::new(),
             emptied_ink_sketches: Vec::new(),
+            released_patterns: released_patterns(&gone),
             deleted_occurrences: Vec::new(),
             deleted_joints: Vec::new(),
             deleted_joint_origins: Vec::new(),
@@ -301,6 +312,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     let reply = SelectionDeleteResult {
         deleted: also,
         emptied_ink_sketches: Vec::new(),
+        released_patterns: Vec::new(),
         deleted_occurrences: Vec::new(),
         deleted_joints: Vec::new(),
         deleted_joint_origins: Vec::new(),
@@ -663,15 +675,17 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(sk) = sketch_store::active(s).and_then(|id| sketch_store::read(&s.doc, id).ok()) {
         keep_shared_ends(sk, &mut entities);
     }
+    let mut released = Vec::new();
     if !entities.is_empty() {
         if s.active_sketch.is_none() {
             skip("sketch entities are deleted while editing their sketch".into());
         } else {
-            sub(
+            let gone = sub(
                 s,
                 "sketch.delete",
                 json!({ "entities": entities, "preserve_projection_link": p.get("preserve_projection_link").cloned().unwrap_or(json!(false)) }),
             )?;
+            released = released_patterns(&gone);
             done = true;
         }
     }
@@ -699,6 +713,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !features.is_empty() {
         sub(s, "timeline.delete", json!({ "features": features }))?;
+        // The sketch itself went, and with it the copies its pattern released.
+        if s.active_sketch.is_none() {
+            released.clear();
+        }
         done = true;
     }
     // Bodies still there (not made by a feature deleted above) get a Remove feature.
@@ -810,6 +828,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SelectionDeleteResult {
         deleted,
         emptied_ink_sketches,
+        released_patterns: released,
         deleted_occurrences,
         deleted_joints: joints,
         deleted_joint_origins,
