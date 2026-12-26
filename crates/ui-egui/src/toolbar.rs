@@ -1416,8 +1416,15 @@ fn takes_visible_only(name: &str) -> bool {
 
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
-/// stays readable after the chip fades.
+/// stays readable after the chip fades. For an export of the design shown.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
+    let has_pmi = app.session.doc.annotations.has_pmi();
+    exported_design(app, path, result, visible_only, has_pmi);
+}
+
+/// [`exported`] for a design that may not be the one shown any more; `has_pmi`: it has GD&T or
+/// dimensions, so a STEP file without them says so.
+pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool, has_pmi: bool) {
     use crate::i18n::LocaleNames as _;
 
     let listed = |key: &str| -> Vec<String> {
@@ -1450,7 +1457,7 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
         say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
-    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
+    } else if solidcraft_engine::io::is_step_path(path) && has_pmi {
         // Written without it: say so, so nobody sends the file on thinking it is there.
         line.push_str(" · ");
         line.push_str(tr!(language, "ui.exported_without_pmi"));
@@ -6270,6 +6277,100 @@ mod header_report_tests {
         export_on_the_window(&mut h, &refused.to_string_lossy());
         assert_eq!(told(&h), ours);
         assert!(!refused.exists());
+    }
+
+    /// Two designs in tabs, a box each, the first one shown. `pmi` says which of them has a datum.
+    fn two_designs(h: &mut crate::scenario::Harness, pmi: [bool; 2]) {
+        h.app.home.open = false;
+        for (i, datum) in pmi.into_iter().enumerate() {
+            if i > 0 {
+                crate::documents::new_tab(&mut h.app);
+            }
+            h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+            if datum {
+                let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+                h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 15, 0]}, "at": [0, -10]})).unwrap();
+            }
+            assert_eq!(h.app.session.doc.annotations.has_pmi(), datum);
+        }
+        crate::documents::switch(&mut h.app, 0);
+        h.settle();
+        assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 0));
+    }
+
+    /// File › Export STEP of the design shown to `file`, held on the file worker until sent to.
+    fn held_step(h: &mut crate::scenario::Harness, file: &std::path::Path) -> std::sync::mpsc::Sender<()> {
+        answers(h, &[file]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(h, &started);
+        release
+    }
+
+    /// An export that ends while another design is shown is still said for its own (#40098): its log
+    /// lines, written or refused, go to the design exported, and STEP's status line says GD&T was
+    /// left out when that design has some, whatever the one shown has.
+    #[test]
+    fn an_export_that_ends_behind_another_tab_is_said_for_the_design_exported() {
+        for pmi in [[true, false], [false, true]] {
+            let mut h = crate::scenario::Harness::new();
+            two_designs(&mut h, pmi);
+            let not_a_folder = h.dir.join("not-a-folder");
+            std::fs::write(&not_a_folder, b"a file").unwrap();
+            let (written, refused) = (h.dir.join("behind.step"), not_a_folder.join("part.step"));
+            for (file, on_the_window) in [(&written, h.dir.join("shown.step")), (&refused, refused.clone())] {
+                // The lines of the same export run on the window, with its design shown.
+                let start = h.app.session.log.len();
+                export_on_the_window(&mut h, &on_the_window.to_string_lossy());
+                let lines = h.app.session.log[start..].to_vec();
+                assert!(!lines.is_empty());
+
+                let release = held_step(&mut h, file);
+                crate::documents::switch(&mut h.app, 1);
+                h.frames(3);
+                assert!(h.app.docs.active == 1 && h.app.file_load.busy(), "the other design is shown while the export runs");
+                let shown = h.app.session.log.clone();
+                let start = h.app.docs.slot(0).unwrap().session.log.len();
+                release.send(()).unwrap();
+                h.settle();
+                assert_eq!(h.app.session.log, shown, "{pmi:?}: nothing in the log of the design shown");
+                assert_eq!(h.app.docs.slot(0).unwrap().session.log[start..], lines[..], "{pmi:?}: the design exported has its lines");
+                let (status, _, error) = h.app.status.clone().expect("a status line");
+                if file == &written {
+                    assert!(written.is_file() && status.starts_with("Exported ") && !error, "{status}");
+                    let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+                    assert_eq!(status.contains(tr!(language, "ui.exported_without_pmi")), pmi[0], "{pmi:?}: {status}");
+                } else {
+                    assert!(error, "{status}");
+                }
+                crate::documents::switch(&mut h.app, 0);
+                h.settle();
+            }
+        }
+    }
+
+    /// The tab closed while its design is exported (#40098): the file is written and said, with the
+    /// GD&T it leaves out, and the design still open gets none of the log lines.
+    #[test]
+    fn an_export_whose_tab_is_closed_is_written_and_leaves_the_other_design_alone() {
+        let mut h = crate::scenario::Harness::new();
+        two_designs(&mut h, [true, false]);
+        let file = h.dir.join("closed.step");
+        let release = held_step(&mut h, &file);
+        crate::documents::switch(&mut h.app, 1);
+        crate::documents::close(&mut h.app, 0, true);
+        h.frames(3);
+        assert!(h.app.docs.count() == 1 && h.app.file_load.busy() && !file.exists());
+        let shown = h.app.session.log.clone();
+        release.send(()).unwrap();
+        h.settle();
+        assert!(std::fs::read(&file).unwrap().starts_with(b"ISO-10303-21;"));
+        assert_eq!(h.app.session.log, shown);
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+        assert!(status.starts_with("Exported ") && status.contains(tr!(language, "ui.exported_without_pmi")), "{status}");
     }
 
     /// Quitting while File › Export is still being written waits for the file, and for one queued
