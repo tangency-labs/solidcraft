@@ -40,5 +40,12 @@
     "ui.weld.notice.around_ends_flush": "周围焊：底脚两端与其所立零件齐平，因此不在两端周围施焊。每一侧各沿一条焊道。",
     "ui.weld.notice.convex_built_flat": "尚不能在曲面内侧建立凸面：此焊道按平面建立。",
     "ui.weld.notice.row_past_joint": "{saved} 段长度中有 {built} 段可放在接头上（长 {length} mm）：其余各段会从接头末端之外开始。"
+  },
+  "de": {
+    "ui.weld.notice.angle_outside_preparation": "Die Flächen treffen sich in einem Winkel von {degrees}°, außerhalb des für eine einseitig geschweißte T-Verbindung empfohlenen Bereichs von {least}° bis {most}° ({source}). Die Schweißraupe wird auf den Flächen in ihrer vorliegenden Form erzeugt.",
+    "ui.weld.notice.angle_outside_standard": "Die Flächen treffen sich in einem Winkel von {degrees}°, außerhalb des Bereichs von {least}° bis {most}°, für den eine Kehlnaht ausgeführt wird ({source}). Die Schweißraupe wird auf den Flächen in ihrer vorliegenden Form erzeugt; außerhalb dieses Bereichs ist eine Stumpfnaht besser für die Verbindung geeignet.",
+    "ui.weld.notice.around_ends_flush": "Umlaufend: Die Enden des Fußes sind bündig mit dem Bauteil, auf dem er steht; daher wird um diese Enden herum nicht geschweißt. Auf jeder Seite liegt eine Schweißraupe.",
+    "ui.weld.notice.convex_built_flat": "Eine konvexe Nahtfläche wird auf der Innenseite einer gekrümmten Fläche noch nicht erzeugt: Diese Schweißraupe wird eben erzeugt.",
+    "ui.weld.notice.row_past_joint": "Passende Längen auf der Verbindung (Länge: {length} mm): {built} von {saved}. Die übrigen würden hinter ihrem Ende beginnen."
   }
 }

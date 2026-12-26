@@ -1,1 +1,0 @@
-boolean: a cut or intersect with a tool that ends flush with a turned block's far side, across an open slot, builds: the tool's wall there is read the same way as the block's, where one was turned over and the other kept and the result was refused (#39583)
