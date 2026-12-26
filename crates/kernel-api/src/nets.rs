@@ -390,6 +390,25 @@ pub struct WeightedMove {
     pub by: [f64; 3],
 }
 
+/// How a falloff's weight goes from 1 at the picked points to 0 past its radius.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FalloffShape {
+    /// Flat at the picks and at the radius's edge.
+    #[default]
+    Smooth,
+    /// Straight down.
+    Linear,
+}
+
+/// The points around the picked ones move too, by a weight that falls with the steps between them
+/// on the net ([`ControlNets::soft_points`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Falloff {
+    /// The most steps from a pick a point moves at: 0 moves the picks alone.
+    pub radius: u32,
+    pub shape: FalloffShape,
+}
+
 /// One face's edit: its index in the body's record and the edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaceEdit {
@@ -793,10 +812,11 @@ pub trait ControlNets: Backend {
     }
 
     /// `body` with face `face` (its index in the body's record) displaced in place by `field`
-    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops in
-    /// the same order. The face must be on a B-spline surface of its own and be that surface's
-    /// whole box; an analytic face is refused (not supported yet). A side the field does not move
-    /// keeps its edge exactly; a side it moves is followed by the face across it.
+    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops,
+    /// faces and edges in the same order (vertices are numbered as the record lists them). The
+    /// face must be on a B-spline surface of its own and be that surface's whole box; an analytic
+    /// face is refused (not supported yet). A side the field does not move keeps its edge exactly;
+    /// a side it moves is followed by the face across it.
     ///
     /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
     ///
@@ -833,6 +853,27 @@ pub trait ControlNets: Backend {
     /// displacement that is not finite.
     fn field_plus(&self, field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
         let _ = (field, moves);
+        Err(NetEditRefused::Unsupported)
+    }
+
+    /// The points a move of `picks` with `falloff` takes on a net of `count` points, each with its
+    /// weight: 1 at a pick, less at each step from the nearest one. The points of each of `ties`
+    /// are one point ([`FaceNet::ties`]), so a closed face has no end at its seam. A point `locks`
+    /// holds stays, and so do the points tied to it, unless it is a pick.
+    ///
+    /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: no picks, or one outside the net.
+    fn soft_points(
+        &self,
+        count: [usize; 2],
+        ties: &[Vec<[usize; 2]>],
+        picks: &[[usize; 2]],
+        falloff: Falloff,
+        locks: FieldLocks,
+    ) -> Result<Vec<([usize; 2], f64)>, NetEditRefused> {
+        let _ = (count, ties, picks, falloff, locks);
         Err(NetEditRefused::Unsupported)
     }
 }
