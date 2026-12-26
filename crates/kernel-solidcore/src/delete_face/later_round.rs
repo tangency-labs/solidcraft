@@ -108,37 +108,78 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     // never healed this way again (two rounds each ending in the other's patch would not end).
     let Some(_inside) = Inside::enter() else { return Ok(None) };
     let Some((later, radius)) = later_round(body, rec, del, patch) else { return Ok(None) };
-    // A later round of that radius that ends in the selection elsewhere comes off with it: a round
-    // along a pocket's floor is two, end to end only at the sharp corners, where two opposite
-    // corners are rounded. Left on, its corner has no neighbour to close the gap, and the round
-    // would be cut off flat there (#40019).
+    // Every later round that ends in the selection comes off with it, of any radius: a round along a
+    // pocket's floor is two, end to end only at the sharp corners, where two opposite corners are
+    // rounded, and the pocket's upper edge can have its own. Left on, its corner has no neighbour to
+    // close the gap, and the round would be cut off flat there (#40019).
     let tol = crate::body::round_edge_tolerance_at(body.size());
-    let mut every = later.clone();
+    let first = Later { faces: later, radius };
+    let mut every = vec![first.clone()];
     for (_, faces, r) in corner_patches(body, rec, del) {
-        if (r - radius).abs() <= tol {
-            every.extend(faces);
+        match every.iter_mut().find(|l| (l.radius - r).abs() <= tol) {
+            Some(l) => l.faces.extend(faces),
+            None => every.push(Later { faces, radius: r }),
         }
     }
-    if every != later
-        && let Some(healed) = heal_with_round_off(body, rec, del, &every, radius)?
-    {
-        return Ok(Some(healed));
+    if every.len() > 1 || every.first().is_some_and(|l| l.faces != first.faces) {
+        // They go back in the order they were made in, where the timeline knows it.
+        every.sort_by_key(|l| made_at(body, &l.faces));
+        // One that ends in the selection in a face not told to be its corner stays on, and would be
+        // cut off there: then not this way.
+        let off = |f: usize| every.iter().any(|l| l.faces.contains(&f));
+        let left_on = del
+            .iter()
+            .flat_map(|&by| across(rec, by))
+            .any(|(_, f)| !del.contains(&f) && !off(f) && !matches!(surf_of(rec, f), Some(Surf::Plane { .. })));
+        if !left_on
+            && let Some(healed) = heal_with_rounds_off(body, rec, del, &every)?
+            && !ends_flat(&healed)
+        {
+            return Ok(Some(healed));
+        }
     }
-    heal_with_round_off(body, rec, del, &later, radius)
+    heal_with_rounds_off(body, rec, del, &[first])
 }
 
-/// [`heal_through_later_round`] for the later round's faces `later`, of radius `radius`.
-fn heal_with_round_off(body: &Body, rec: &Brep, del: &BTreeSet<usize>, later: &BTreeSet<usize>, radius: f64) -> Result<Option<Body>> {
+/// Later rounds of one radius that end in the selection: their faces and the radius.
+#[derive(Clone)]
+struct Later {
+    faces: BTreeSet<usize>,
+    radius: f64,
+}
+
+/// Whether `healed` has a flat face that comes from none of the body's: the end of a round put back
+/// that stops short of a corner it ran through.
+fn ends_flat(healed: &Body) -> bool {
+    let new = |f: usize| healed.history().is_some_and(|h| h.faces.get(f).is_some_and(|p| p.origins.is_empty()));
+    (0..healed.face_count()).any(|f| new(f) && matches!(surf_of(healed.record(), f), Some(Surf::Plane { .. })))
+}
+
+/// The timeline position of the last feature that made one of `faces` of `body`, where
+/// [`with_earlier`] gave one.
+fn made_at(body: &Body, faces: &BTreeSet<usize>) -> Option<usize> {
+    EARLIER.with(|e| {
+        let e = e.borrow();
+        let e = e.as_ref().filter(|e| e.faces == body.face_count())?;
+        faces.iter().filter_map(|&f| e.before.get(f)?.as_ref().map(|b| b.0)).max()
+    })
+}
+
+/// [`heal_through_later_round`] for the later rounds `rounds`: all of them off at once, then put back
+/// one radius after the other.
+fn heal_with_rounds_off(body: &Body, rec: &Brep, del: &BTreeSet<usize>, rounds: &[Later]) -> Result<Option<Body>> {
+    let later: &BTreeSet<usize> = &rounds.iter().flat_map(|l| l.faces.iter().copied()).collect();
+    let largest = rounds.iter().map(|l| l.radius).fold(0.0, f64::max);
     // Where the later round goes back on: where each of its faces that ran along an edge that
     // stays (none of the selected faces under it) lies.
     let borders_selection = |f: usize| across(rec, f).iter().any(|(_, g)| del.contains(g));
-    let Some(marks) =
-        later.iter().filter(|&&f| !borders_selection(f)).map(|&f| mark(body, rec, later, f).map(|p| (f, p))).collect::<Option<Vec<(usize, Vec3)>>>()
-    else {
-        return Ok(None);
-    };
-    if marks.is_empty() {
-        return Ok(None);
+    let mut back: Vec<(Vec<(usize, Vec3)>, f64)> = Vec::new();
+    for l in rounds {
+        let marks = l.faces.iter().filter(|&&f| !borders_selection(f)).map(|&f| mark(body, rec, later, f).map(|p| (f, p)));
+        match marks.collect::<Option<Vec<_>>>() {
+            Some(marks) if !marks.is_empty() => back.push((marks, l.radius)),
+            _ => return Ok(None),
+        }
     }
     let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
 
@@ -157,7 +198,7 @@ fn heal_with_round_off(body: &Body, rec: &Brep, del: &BTreeSet<usize>, later: &B
             _ => {}
         }
         match earlier_for(body, later) {
-            Some(earlier) => Ok(undo_near(body, later, 2.0 * radius, &earlier, true, &BTreeSet::new())?.map(|u| (u.body, u.steps))),
+            Some(earlier) => Ok(undo_near(body, later, 2.0 * largest, &earlier, true, &BTreeSet::new())?.map(|u| (u.body, u.steps))),
             None => Ok(None),
         }
     };
@@ -200,76 +241,30 @@ fn heal_with_round_off(body: &Body, rec: &Brep, del: &BTreeSet<usize>, later: &B
             }
         },
     };
-    // 3. The later round back on, on the edges nearest where its faces were.
-    // Each mark's edge: the crease of the sharp body nearest it, by its exact distance (a
-    // smooth edge, a support's rail, may lie nearer but has nothing to round), between two
-    // faces its face ran along (a face it ended on, a cap across it, may lie nearer still);
-    // where no crease is between two of them, the nearest crease.
-    // An edge the exact tangency test leaves undecided is taken only between two of the round's
-    // rails' faces, never as the nearest crease alone: it may be smooth, with nothing to round.
-    let joins = crate::blend::joins(&sharp).or_else(|e| if stopped() { Err(e) } else { Ok(Vec::new()) })?;
+    // 3. The later rounds back on, one radius after the other.
     let joins_before = crate::blend::joins(body).or_else(|e| if stopped() { Err(e) } else { Ok(Vec::new()) })?;
-    if joins.is_empty() || joins_before.is_empty() {
+    if joins_before.is_empty() {
         return Ok(None);
     }
-    let so_far: Vec<&History> = steps.iter().collect();
-    let sharp_rec = sharp.record();
-    let mut edges = BTreeSet::new();
-    for &(f, p) in &marks {
-        // the faces the round ran along: across the edges it meets tangentially (its rails)
-        let rails: BTreeSet<usize> = across(rec, f)
-            .into_iter()
-            .filter(|&(e, g)| !later.contains(&g) && joins_before.get(e).copied().flatten() == Some(true))
-            .map(|(_, g)| g)
-            .collect();
-        let between_rails = |e: usize| -> bool {
-            let Some(edge) = sharp_rec.edges.get(e) else { return false };
-            let sides = faces_of(edge);
-            let traced: Vec<BTreeSet<usize>> = sides.iter().filter_map(|&g| traced_face(&so_far, g).map(|(o, _)| o)).collect();
-            sides.len() == 2 && traced.len() == 2 && traced.iter().all(|o| o.iter().any(|g| rails.contains(g))) && traced[0] != traced[1]
+    let mut rounded = sharp;
+    for (marks, radius) in &back {
+        let Some(edges) = edges_of_marks(rec, later, marks, *radius, &rounded, &steps, &joins_before)? else { return Ok(None) };
+        let mut picks = Vec::new();
+        for &e in &edges {
+            let Some(p) = middle(&rounded, e, stopped)? else { return Ok(None) };
+            picks.push(p);
+        }
+        rounded = match crate::fillet(&rounded, &picks, *radius) {
+            Ok(b) => b,
+            Err(e) if stopped() => return Err(e),
+            Err(_) => return Ok(None),
         };
-        let nearest = |only_rails: bool| -> Option<(usize, f64)> {
-            let mut nearest: Option<(usize, f64)> = None;
-            for (e, join) in joins.iter().enumerate() {
-                let crease = match join {
-                    Some(true) => continue,
-                    Some(false) => true,
-                    None => false,
-                };
-                if (only_rails && !between_rails(e)) || (!only_rails && !crease) {
-                    continue;
-                }
-                if let Ok(Some(d)) = crate::curvature_comb::edge_distance(&sharp, e, p)
-                    && nearest.is_none_or(|(_, best)| d < best)
-                {
-                    nearest = Some((e, d));
-                }
-            }
-            nearest
-        };
-        let Some((e, d)) = nearest(true).filter(|&(_, d)| d <= 2.0 * radius).or_else(|| nearest(false)) else { return Ok(None) };
-        // A round's middle lies within its radius of its sharp edge unless the faces meet at
-        // less than 60°; well past that, the edge is not this round's.
-        if d > 2.0 * radius {
+        if !passes(&rounded, stopped)? {
             return Ok(None);
         }
-        edges.insert(e);
+        let Some(h3) = rounded.history().cloned() else { return Ok(None) };
+        steps.push(h3);
     }
-    let mut picks = Vec::new();
-    for &e in &edges {
-        let Some(p) = middle(&sharp, e, stopped)? else { return Ok(None) };
-        picks.push(p);
-    }
-    let rounded = match crate::fillet(&sharp, &picks, radius) {
-        Ok(b) => b,
-        Err(e) if stopped() => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    if !passes(&rounded, stopped)? {
-        return Ok(None);
-    }
-    let Some(h3) = rounded.history().cloned() else { return Ok(None) };
-    steps.push(h3);
 
     // The round put back is the later round done again only where, away from the deleted corner,
     // each of its faces is the later round's face it replaces: through the same point and on the
@@ -278,7 +273,7 @@ fn heal_with_round_off(body: &Body, rec: &Brep, del: &BTreeSet<usize>, later: &B
     // A face whose surface is free-form cannot be told the same exactly: refused too.
     let tol = crate::body::round_edge_tolerance_at(body.size());
     let mut remade: BTreeMap<usize, usize> = BTreeMap::new();
-    for &(f, p) in &marks {
+    for &(f, p) in back.iter().flat_map(|(marks, _)| marks) {
         let Some((d, g)) = rounded.nearest_face(p) else { return Ok(None) };
         // an analytic surface (a round's net of an exact class is one: a cylinder, a torus),
         // compared over the old face's box; else the same net or blend definition
@@ -333,6 +328,74 @@ fn heal_with_round_off(body: &Body, rec: &Brep, del: &BTreeSet<usize>, later: &B
         (0..rounded.edge_count()).map(|e| traced_edge(&steps, e).into_iter().map(|edge| EdgeOrigin::Edge { operand: 0, edge }).collect()).collect();
     let history = crate::record::of_faces(rounded.record(), 1, faces, &edges);
     Ok(rounded.with_history(history, &[body]).ok())
+}
+
+/// The edges of `sharp`, the body of `rec` after `steps`, that a later round of radius `radius` goes back on: for
+/// each of `marks` (a face of it in `rec`, and a point there) the crease nearest it, by its exact
+/// distance (a smooth edge, a support's rail, may lie nearer but has nothing to round), between two
+/// faces its face ran along (a face it ended on, a cap across it, may lie nearer still); where no
+/// crease is between two of them, the nearest crease. An edge the exact tangency test leaves undecided
+/// is taken only between two of the round's rails' faces, never as the nearest crease alone: it may be
+/// smooth, with nothing to round. `later` are the faces of every later round that came off, and
+/// `joins_before` the joins of the edges in `rec`. `None` where a mark has no such edge near it.
+fn edges_of_marks(
+    rec: &Brep,
+    later: &BTreeSet<usize>,
+    marks: &[(usize, Vec3)],
+    radius: f64,
+    sharp: &Body,
+    steps: &[History],
+    joins_before: &[Option<bool>],
+) -> Result<Option<BTreeSet<usize>>> {
+    let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
+    let joins = crate::blend::joins(sharp).or_else(|e| if stopped() { Err(e) } else { Ok(Vec::new()) })?;
+    if joins.is_empty() {
+        return Ok(None);
+    }
+    let so_far: Vec<&History> = steps.iter().collect();
+    let sharp_rec = sharp.record();
+    let mut edges = BTreeSet::new();
+    for &(f, p) in marks {
+        // the faces the round ran along: across the edges it meets tangentially (its rails)
+        let rails: BTreeSet<usize> = across(rec, f)
+            .into_iter()
+            .filter(|&(e, g)| !later.contains(&g) && joins_before.get(e).copied().flatten() == Some(true))
+            .map(|(_, g)| g)
+            .collect();
+        let between_rails = |e: usize| -> bool {
+            let Some(edge) = sharp_rec.edges.get(e) else { return false };
+            let sides = faces_of(edge);
+            let traced: Vec<BTreeSet<usize>> = sides.iter().filter_map(|&g| traced_face(&so_far, g).map(|(o, _)| o)).collect();
+            sides.len() == 2 && traced.len() == 2 && traced.iter().all(|o| o.iter().any(|g| rails.contains(g))) && traced[0] != traced[1]
+        };
+        let nearest = |only_rails: bool| -> Option<(usize, f64)> {
+            let mut nearest: Option<(usize, f64)> = None;
+            for (e, join) in joins.iter().enumerate() {
+                let crease = match join {
+                    Some(true) => continue,
+                    Some(false) => true,
+                    None => false,
+                };
+                if (only_rails && !between_rails(e)) || (!only_rails && !crease) {
+                    continue;
+                }
+                if let Ok(Some(d)) = crate::curvature_comb::edge_distance(sharp, e, p)
+                    && nearest.is_none_or(|(_, best)| d < best)
+                {
+                    nearest = Some((e, d));
+                }
+            }
+            nearest
+        };
+        let Some((e, d)) = nearest(true).filter(|&(_, d)| d <= 2.0 * radius).or_else(|| nearest(false)) else { return Ok(None) };
+        // A round's middle lies within its radius of its sharp edge unless the faces meet at
+        // less than 60°; well past that, the edge is not this round's.
+        if d > 2.0 * radius {
+            return Ok(None);
+        }
+        edges.insert(e);
+    }
+    Ok(Some(edges))
 }
 
 /// The selection `del` of `body` off `current` (`body` after `steps`, the selection there

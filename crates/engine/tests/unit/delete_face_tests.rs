@@ -237,6 +237,55 @@ fn two_opposite_corner_rounds_come_off_and_the_floor_round_runs_into_both() {
     }
 }
 
+/// A pocket 60 x 40 in a block 90 x 70 x 40, 30 deep, `corners` rounded with 6, then its floor and
+/// its upper edge; and a point halfway round each corner.
+fn rounded_floor_and_upper_edge(corners: &[[i32; 2]], floor: f64, upper: f64) -> (Session, Vec<[f64; 3]>) {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 90, "width": 70, "height": 40, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 60, "width": 40, "height": 30, "operation": "cut", "targets": ["P"]}));
+    let upright: Vec<[i32; 3]> = corners.iter().map(|&[x, y]| [x, y, 25]).collect();
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": upright, "radius": 6}));
+    for (z, radius) in [(10, floor), (40, upper)] {
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[30, 0, z], [60, 20, z], [30, 40, z], [0, 20, z]], "radius": radius}));
+    }
+    // 6 (1 - 1/sqrt 2) off both walls
+    let h = 6.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let picks = corners.iter().map(|&[x, y]| [if x == 0 { h } else { 60.0 - h }, if y == 0 { h } else { 40.0 - h }, 25.0]).collect();
+    (s, picks)
+}
+
+/// All four corners of a pocket come off where its floor and its upper edge are rounded, by two
+/// radii or by one: both rounds go back on, mitred. A round of `r` along the floor fills
+/// `200 (1 - pi/4) r^2 - 4 (5/3 - pi/2) r^3`, and one along the upper edge takes off
+/// `200 (1 - pi/4) r^2 + 4 (5/3 - pi/2) r^3`.
+#[test]
+fn four_corner_rounds_come_off_between_a_rounded_floor_and_a_rounded_upper_edge() {
+    let (flat, turn) = (200.0 * (1.0 - std::f64::consts::FRAC_PI_4), 4.0 * (5.0 / 3.0 - std::f64::consts::FRAC_PI_2));
+    for (floor, upper) in [(2.0_f64, 1.5_f64), (2.0, 2.0)] {
+        let (mut s, picks) = rounded_floor_and_upper_edge(&[[0, 0], [60, 0], [60, 40], [0, 40]], floor, upper);
+        run(&mut s, "face.delete", json!({"body": "P", "faces": picks}));
+        let want = 180_000.0 + flat * (floor * floor - upper * upper) - turn * (floor * floor * floor + upper * upper * upper);
+        let v = volume(&mut s, "P");
+        assert!((v - want).abs() < 1e-7 * want, "{floor} {upper}: {v}, want {want}");
+        // the block's 6 faces, the pocket's 5 and the 8 rounds
+        assert_eq!(faces(&s, "P"), 19, "{floor} {upper}");
+    }
+}
+
+/// With two opposite corners rounded in such a pocket, floor and upper edge have two rounds each, all
+/// ending in the picked corners. They don't come off together yet, so the pick is refused and the part
+/// stays: with only some of them off, the others were cut off flat at the corners, 4.092 mm³ short.
+#[test]
+fn two_opposite_corner_rounds_between_a_rounded_floor_and_a_rounded_upper_edge_are_not_cut_short() {
+    for (corners, floor, upper) in [([[0, 0], [60, 40]], 2.0, 1.5), ([[60, 0], [0, 40]], 2.0, 1.5), ([[0, 0], [60, 40]], 2.0, 2.0)] {
+        let (mut s, picks) = rounded_floor_and_upper_edge(&corners, floor, upper);
+        let before = volume(&mut s, "P");
+        let refused = s.execute("face.delete", &json!({"body": "P", "faces": picks})).unwrap_err().to_string();
+        assert!(refused.contains("the corner of a round made after it"), "{corners:?} {floor} {upper}: {refused}");
+        assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before, "{corners:?} {floor} {upper}");
+    }
+}
+
 /// #40019: that part saved by the released 0.71.0, 2.721 mm³ short in one corner. Opened now, the
 /// rebuild says that it came out differently and keeps it as saved, and Undo shows it whole.
 #[test]
