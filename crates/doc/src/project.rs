@@ -2103,12 +2103,12 @@ fn readers(doc: &Document) -> impl Iterator<Item = (u64, &Sketch)> {
 }
 
 /// Curve `curve` of sketch `sketch` now runs the other way along the same path: what is taken from
-/// it keeps its place. A curve of another sketch that follows this one (projected, included or offset
-/// from it) turns round with it, and so do the ones that follow that:
-/// - the copy that a sketch stores of a curve projected from it finds that by itself when the curve
-///   is read again ([`solidcraft_sketch::MadeFrom`]). One that keeps no record of what it was made
-///   from is turned here. A frozen link keeps its copy as it is until it is resumed, and what is
-///   taken from that copy keeps to it;
+/// it keeps its place. `doc` has it turned already. A curve of another sketch that follows this one
+/// (projected, included or offset from it) turns round with it, and so do the ones that follow that:
+/// - the copy that a sketch stores of a curve taken from it is turned, with all that is held on it and
+///   what it says it was made from ([`turn_stored_copy`]), so that the design still shows the same
+///   when the curve can't be read any more. A frozen link keeps its copy as it is until it is
+///   resumed, and what is taken from that copy keeps to it;
 /// - an offset curve on a face keeps to a side, left or right along the curve, so that is swapped;
 /// - a loft connector's point is at a fraction of the curve from its start, so it gets the rest from
 ///   the other end ([`Document::turn_loft_connectors`]).
@@ -2131,9 +2131,7 @@ pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
                 if link.frozen {
                     continue;
                 }
-                if reader.made_from(&link.id).is_none() {
-                    links.push((id, link.id.clone()));
-                }
+                links.push((id, link.id.clone()));
                 let curves = reader.link_curves(&link.id).into_iter().filter_map(|c| reader.curves.get(c)).map(|c| &c.id);
                 let wires = reader.link_wires(&link.id).into_iter().filter_map(|w| reader.wires.get(w)).map(|w| &w.id);
                 for made in curves.chain(wires) {
@@ -2145,9 +2143,12 @@ pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
             }
         }
     }
+    // In the order found, so that a copy of a copy is held against that one as it runs now.
     for (id, link) in links {
-        if let Ok(reader) = doc.sketch_mut(id) {
-            reader.turn_link_curves(&link);
+        if runs_as_stored(doc, id, &link) != Some(true)
+            && let Ok(reader) = doc.sketch_mut(id)
+        {
+            turn_stored_copy(reader, &link);
         }
     }
     for (id, link) in swapped {
@@ -2160,6 +2161,41 @@ pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
         }
     }
     doc.turn_loft_connectors(&turned);
+}
+
+/// Whether the copy that link `link` of sketch `id` stores runs the way its source is stored: also one
+/// pasted after a reversal can be left behind, and is right again after the next one. `None` where the
+/// points of the source don't tell.
+fn runs_as_stored(doc: &Document, id: u64, link: &str) -> Option<bool> {
+    let reader = doc.sketch(id).ok()?;
+    let (from, curve) = crate::projected_ids::followed_curve(&reader.link(link)?.source)?;
+    let now = doc.sketch(from).ok()?.source_points(curve)?;
+    reader.made_from(link)?.source.turned_to(&now).map(|turned| !turned)
+}
+
+/// Turn what link `link` of the stored sketch `sk` holds: its curves
+/// ([`Sketch::turn_link_curves`]) and its 3D curves, each in place, with what it says it was made
+/// from. False, and nothing changed, where a curve of it can't be turned.
+pub(crate) fn turn_stored_copy(sk: &mut Sketch, link: &str) -> bool {
+    let wires = sk.link_wires(link);
+    let back = |wire: usize| -> Option<(usize, Vec<Vec3>, Vec<WireCurve>)> {
+        let wire_now = sk.wires.get(wire)?;
+        let exact = wire_now.exact.iter().rev().map(reversed).collect::<Option<_>>()?;
+        Some((wire, wire_now.pts.iter().rev().copied().collect(), exact))
+    };
+    let Some(turned) = wires.into_iter().map(back).collect::<Option<Vec<_>>>() else { return false };
+    if sk.link_curves(link).is_empty() {
+        let made = sk.made_from(link).map(|made| made.source.reversed());
+        sk.set_made_from(link, made);
+    } else if !sk.turn_link_curves(link) {
+        return false;
+    }
+    for (wire, pts, exact) in turned {
+        if let Some(wire) = sk.wires.get_mut(wire) {
+            (wire.pts, wire.exact) = (pts, exact);
+        }
+    }
+    true
 }
 
 /// The points that the spline of another sketch which `source` follows has in `st`, as the link to it
@@ -4519,13 +4555,7 @@ pub(crate) fn refresh_sketch_links_with(
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
                         if let Some(m) = &motion {
-                            for i in sk.link_points(&l.id) {
-                                if let Some(p) = sk.points.get_mut(i) {
-                                    p.pos = m.point(p.pos);
-                                }
-                            }
-                            let made = sk.link(&l.id).and_then(|l| l.made_from.as_ref()).map(|made| made.source.clone());
-                            sk.set_made_from(&l.id, made);
+                            sk.move_link_points(&l.id, |p| m.point(p));
                         }
                         if let (Some(now), Some(link)) = (relative, sk.links.iter_mut().find(|link| link.id == l.id))
                             && let Some(placement) = link.placement.as_mut()

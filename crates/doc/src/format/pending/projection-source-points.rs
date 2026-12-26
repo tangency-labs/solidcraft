@@ -7,4 +7,5 @@
 //! tells, and then the places of the ends. Nothing else is rewritten. The last release warns about the
 //! newer format number and opens the design. It keeps both fields, also in a sketch it stores again, but
 //! doesn't follow them: a copy whose source is reversed runs the other way there. Where it stored a copy
-//! so, the ends aren't where `made_from` says, and this build doesn't go by it.
+//! so, or a change of a parameter moved the copy there, the ends aren't where `made_from` says, and this
+//! build doesn't go by it.

@@ -897,7 +897,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     geom.extend(scratch.link_points(&fresh).into_iter().filter(|q| !used.contains(q)).filter_map(|q| scratch.point(q)).map(LinkGeom::Point));
     let wires: Vec<Vec<cad_values::Vec3>> = scratch.link_wires(&fresh).iter().filter_map(|w| scratch.wires.get(*w).map(|w| w.pts.clone())).collect();
     let before = sk.clone();
-    sk.source_now.0 = new.made_from.map(|made| made.source);
+    sk.source_now.0 = scratch.made_from(&fresh).map(|made| made.source.clone());
     if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
         l.source = new.source;
         l.face_name = new.face_name;

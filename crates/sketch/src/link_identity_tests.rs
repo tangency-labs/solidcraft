@@ -4286,6 +4286,44 @@ fn a_turned_copy_stays_in_place_and_is_what_a_reversed_source_reads() {
     }
 }
 
+/// Whoever moves a copy that is stored says with it where it is now: taking the positions of a
+/// solution, or moving the points of the link. It then still knows its source. A solution that turned
+/// the copy is found by its points, and one with a frozen copy has turned nothing.
+#[test]
+fn a_moved_copy_still_says_what_it_was_made_from() {
+    let (stored, link, spline, ..) = projected_arch();
+    let by = |p: Vec2| p + Vec2::new(5.0, 2.0);
+    let moved: Vec<[f64; 2]> = ARCH.iter().map(|p| [p[0] + 5.0, p[1] + 2.0]).collect();
+    let made = |sk: &Sketch| sk.made_from(&link).map(|made| made.source.points.join(" "));
+
+    let mut sk = stored.clone();
+    sk.move_link_points(&link, by);
+    assert_eq!((made(&sk), sk.links_turned_since(&stored)), (Some("p1 p2 p3".into()), std::collections::BTreeSet::new()));
+    assert_eq!(ends_of(&sk, &spline), ends_of(&stored, &spline).map(by));
+
+    // The source has other points by now, as many.
+    let mut solved = stored.clone();
+    solved.source_now = points_now(&["p1", "p4", "p3"], false);
+    solved.update_link_detail(&link, &[fit(&moved)]).unwrap();
+    let mut sk = stored.clone();
+    sk.take_positions(&solved);
+    assert_eq!(made(&sk), Some("p1 p4 p3".into()));
+    assert_eq!(ends_of(&sk, &spline), ends_of(&solved, &spline));
+
+    let mut solved = stored.clone();
+    solved.source_now = points_now(&["p3", "p2", "p1"], false);
+    let back: Vec<[f64; 2]> = moved.iter().rev().copied().collect();
+    solved.update_link_detail(&link, &[fit(&back)]).unwrap();
+    assert_eq!(solved.links_turned_since(&stored), std::collections::BTreeSet::from([link.clone()]));
+    let mut sk = stored.clone();
+    assert!(sk.turn_link_curves(&link) && solved.links_turned_since(&sk).is_empty());
+    sk.take_positions(&solved);
+    assert_eq!(made(&sk), Some("p3 p2 p1".into()));
+    assert_eq!(places(&sk), places(&solved));
+    solved.set_link_frozen(&link, true).unwrap();
+    assert!(solved.links_turned_since(&stored).is_empty());
+}
+
 /// An offset taken from a projected spline stays on its side when the source is reversed. (Its
 /// ends are 2 from the spline's.)
 #[test]

@@ -638,9 +638,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
             // the points of one this edit drives to zero, which keeps their sides (#15766).
             keep_sides_at_zero(&mut trial, &reference);
             let mut kept = stored.clone();
-            for (p, q) in kept.points.iter_mut().zip(&trial.points) {
-                p.pos = q.pos;
-            }
+            kept.take_positions(&trial);
             for (c, t) in kept.constraints.iter_mut().zip(&trial.constraints) {
                 keep_point_order(&mut c.kind, &t.kind);
             }
