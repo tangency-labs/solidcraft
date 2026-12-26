@@ -4164,28 +4164,36 @@ fn attached_twice(
 /// A sheet in a plate's plane beside a line that runs on into an arc covers its outline and nothing else, and
 /// its wall holds that area times the thickness. The outline: the edge, two straight sides and the far side,
 /// `x` from 0 to the arc's end. An arc of the radius `r` that turns by `a` leaves the line's height by
-/// `r² (sin a - a / 2 - sin 2a / 4)` in area. The area is held to a thousandth: the sheet's own side may still
-/// swing out by less than that in all where the edge ends at Tangent. Two things ran such a sheet out of it:
+/// `r² (sin a - a / 2 - sin 2a / 4)` in area, and a line that runs on from it adds a trapezium. The area is
+/// held to a thousandth: the sheet's own side may still swing out by less than that in all where the edge
+/// ends at Tangent. Three things ran such a sheet out of it:
 /// - The line at one order and the arc at the other. The lean read the one order's row up to the joint and
 ///   the other's at it, and the sheet of 3 400 ran out to three million.
 /// - An arc that turns towards the sheet down to the cage's own first row. The lean followed what was left
 ///   of that row, and the strip was laid back over itself.
+/// - An edge that ends steeper than 60 degrees. The end's row was held to a lean of 2 for 1, so the sheet's
+///   side left beside its outline.
 #[test]
 fn a_flat_sheet_beside_a_line_and_an_arc_covers_its_outline() {
     crate::test_corpus::rig_fixes();
-    // the line, the radius, the turn (positive towards the sheet), the depth; the cells, the orders
-    let sheets: [([f64; 4], [usize; 2], [usize; 2]); 8] = [
-        ([60.0, 12.0, 40.0, 50.0], [6, 4], [1, 2]),
-        ([60.0, 12.0, 40.0, 50.0], [6, 4], [2, 1]),
-        ([60.0, 12.0, -40.0, 50.0], [6, 4], [1, 2]),
-        ([60.0, 12.0, -40.0, 50.0], [6, 4], [2, 1]),
-        ([3000.0, 2000.0, 25.0, 4000.0], [5, 5], [1, 2]),
-        ([3.0, 2.0, -25.0, 4.0], [5, 5], [2, 1]),
-        ([34.0, 50.0, 45.0, 55.0], [4, 4], [1, 1]),
-        ([3.4, 5.0, 45.0, 5.5], [4, 4], [1, 1]),
+    // the line, the radius, the turn (positive towards the sheet), the depth, the line after the arc; the
+    // cells, the orders of the first line and the rest
+    let sheets: [([f64; 5], [usize; 2], [usize; 2]); 12] = [
+        ([60.0, 12.0, 40.0, 50.0, 0.0], [6, 4], [1, 2]),
+        ([60.0, 12.0, 40.0, 50.0, 0.0], [6, 4], [2, 1]),
+        ([60.0, 12.0, -40.0, 50.0, 0.0], [6, 4], [1, 2]),
+        ([60.0, 12.0, -40.0, 50.0, 0.0], [6, 4], [2, 1]),
+        ([3000.0, 2000.0, 25.0, 4000.0, 0.0], [5, 5], [1, 2]),
+        ([3.0, 2.0, -25.0, 4.0, 0.0], [5, 5], [2, 1]),
+        ([34.0, 50.0, 45.0, 55.0, 0.0], [4, 4], [1, 1]),
+        ([3.4, 5.0, 45.0, 5.5, 0.0], [4, 4], [1, 1]),
+        ([60.0, 12.0, -75.0, 50.0, 0.0], [6, 4], [1, 1]),
+        ([60.0, 12.0, -75.0, 50.0, 0.0], [6, 4], [2, 2]),
+        ([60.0, 12.0, -72.0, 50.0, 25.0], [6, 4], [1, 1]),
+        ([60.0, 12.0, -72.0, 50.0, 25.0], [6, 4], [2, 2]),
     ];
-    for ([len, r, degrees, depth], spans, orders) in sheets {
-        let name = format!("line {len}, radius {r}, {degrees} degrees, {orders:?}");
+    for ([len, r, degrees, depth, last], spans, orders) in sheets {
+        let name = format!("line {len}, radius {r}, {degrees} degrees, {last}, {orders:?}");
         let a = f64::to_radians(degrees.abs());
         let (sin, cos) = det::sin_cos(a);
         let away = -degrees.signum();
@@ -4195,8 +4203,9 @@ fn a_flat_sheet_beside_a_line_and_an_arc_covers_its_outline() {
             start: [a[0], a[1], 0.0],
             end: [b[0], b[1], 0.0],
         };
-        let far = 2.0 * r + len;
-        let profile = [
+        let far = 2.0 * r + len + last;
+        let z = [end[0] + last * cos, end[1] + away * last * sin];
+        let mut profile = vec![
             line([0.0, 0.0], joint),
             Profile::Arc {
                 center: [len, away * r, 0.0],
@@ -4206,20 +4215,30 @@ fn a_flat_sheet_beside_a_line_and_an_arc_covers_its_outline() {
                 start: 0.0,
                 end: a,
             },
-            line(end, [end[0], far]),
-            line([end[0], far], [0.0, far]),
-            line([0.0, far], [0.0, 0.0]),
         ];
+        let mut points = vec![[0.0, 0.0], joint, end];
+        let mut each = orders.to_vec();
+        if last > 0.0 {
+            profile.push(line(end, z));
+            points.push(z);
+            each.push(orders[1]);
+        }
+        profile.extend([
+            line(z, [z[0], far]),
+            line([z[0], far], [0.0, far]),
+            line([0.0, far], [0.0, 0.0]),
+        ]);
         let sheet = attached_twice(
             &profile,
-            &[[0.0, 0.0], joint, end],
-            ([end[0], depth], spans),
+            &points,
+            ([z[0], depth], spans),
             &|x, y| [x, y - depth, 0.0],
             Side::T1,
-            &orders,
+            &each,
         );
         let left = r * r * (sin - 0.5 * a - 0.5 * sin * cos);
-        let want = end[0] * depth + away * left;
+        let beyond = 0.5 * (end[1] + z[1]) * (z[0] - end[0]);
+        let want = z[0] * depth + away * left + beyond;
         let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
         let body = Body::from_record(&rec, false).unwrap().0;
         let check = body.check(crate::check::CheckLevel::All).unwrap();

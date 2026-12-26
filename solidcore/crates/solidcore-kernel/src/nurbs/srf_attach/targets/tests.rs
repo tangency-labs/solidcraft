@@ -705,8 +705,9 @@ fn a_followed_pull_does_not_see_the_curves_speed_at_a_joint() {
 /// the joint as fast as the first reaches it, or a millionth part faster, which cuts the side there. `T_1`
 /// at both ends is the row `D` turned down into the plane in the upright plane it stands in, `|D|` long:
 /// `|D| (cos ψ s + sin ψ t)` with `s` the way out square to the edge, `t` along it and
-/// `tan ψ = D·t / |D·s|`, 2 at the most (it is 3 at the end). Between them each row is that long to [`OFF`] of it (a tenth more between the
-/// places read), so the two sides' rows differ by twice that at most.
+/// `tan ψ = D·t / |D·s|`, with no limit there (it is 3 at the second end, where the rows inside the side are
+/// held to 2). Between them each row is that long to [`OFF`] of it (a tenth more between the places read), so
+/// the two sides' rows differ by twice that at most.
 #[test]
 fn a_free_end_leaves_with_its_row_with_a_joint_or_without() {
     let row = Vec3::new(0.5, 1.0, 1.0);
@@ -751,7 +752,7 @@ fn a_free_end_leaves_with_its_row_with_a_joint_or_without() {
                 let pull = cross(made, u);
                 let out = pull - t * pull.dot(t);
                 let s = out / out.length();
-                let tan = (row.dot(t) / row.dot(s).abs()).clamp(-2.0, 2.0);
+                let tan = row.dot(t) / row.dot(s).abs();
                 let want = (s + t * tan) * (row.length() / (1.0 + tan * tan).sqrt());
                 assert!(
                     (pull - want).length() < 1e-12,

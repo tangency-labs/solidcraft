@@ -500,7 +500,7 @@ const EASE: f64 = 0.25;
 
 /// The turn of the edge, in radians, that shortens no row however tight it is (module notes, A turn
 /// towards the sheet).
-const SLIGHT: f64 = 1.0 / 32.0;
+pub(super) const SLIGHT: f64 = 1.0 / 32.0;
 
 pub(super) fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -2882,9 +2882,9 @@ impl SidePlan {
         let shares = self.shares(&reaches)?;
         let longest = self.free.iter().map(|d| d.length()).fold(0.0, f64::max);
         let lean = |i: usize, u: f64, f: &Frame| -> Result<f64> {
-            match shares.get(i).map_or(0.0, |s| s.at(u)) {
-                0.0 => Ok(0.0),
-                share => Ok(share * lean_of(f, leaning(u)?, longest)),
+            match shares.get(i).map_or([0.0; 2], |s| [s.at(u), s.own_at(u)]) {
+                [0.0, 0.0] => Ok(0.0),
+                parts => Ok(lean_of(f, leaning(u)?, longest, parts)),
             }
         };
         self.lean_lengths(&reaches, &mut known, &shares, &leaning, &lean)?;

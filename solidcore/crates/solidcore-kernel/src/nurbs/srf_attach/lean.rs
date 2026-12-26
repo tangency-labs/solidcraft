@@ -20,6 +20,15 @@
 //!   leans by less, down to 0 in a cubic step.
 //! - `tan ψ` is at most [`MOST_ASIDE`], eased in. A row along the edge would leave no sheet beside it.
 //!
+//! **At the free end itself** only the first of the three holds. The sheet's own side leaves there. With
+//! `ψ` or its share cut down it left beside the way its cage has: a flat sheet at an edge that ends
+//! steeper than 60° bulged out of its outline by up to a tenth of its area. So the end's row takes its
+//! own direction, and what limits the rows comes in over [`OWN_WAY`] times the longer row's reach, `ψ`
+//! turning in a cubic step, or up to the first joint that limits the share where that is nearer. Where
+//! the edge turns towards the sheet on that way the rows run together already, and with the end's own
+//! direction the strip's net doubled back on itself. So less of it counts there, down to none from a
+//! turn of [`SLIGHT`] on, the least that shortens a row.
+//!
 //! **All along the side.** With a lean at the end alone and square rows beside it, the rows run together
 //! where the lean runs out. So every row leans as the free row there does. Then the second row is the
 //! edge moved over by about one vector: rows that are parallel do not cross however the edge turns, and
@@ -71,7 +80,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
 use crate::error::Result;
-use crate::math::Vec3;
+use crate::math::{det, Vec3};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_fit::p1::interp_knots_and_derivs;
 use crate::nurbs::funcs_basic::CurveFunction;
@@ -82,7 +91,7 @@ use super::chain::SETTLE;
 use super::field::{fsum, lin4};
 use super::targets::{
     base2, eased, invalid, parallel, pull_from, reading, span, End, EndValues, Frame, Functions,
-    PullAt, Rows, SidePlan, CELL_READS, KEPT,
+    PullAt, Rows, SidePlan, CELL_READS, KEPT, SLIGHT,
 };
 
 /// The least part of a row's length its part square to the edge counts as, seen from above (module
@@ -95,6 +104,10 @@ const SHORT: f64 = 0.5;
 
 /// The most a row leans along the edge for each step square to it.
 const MOST_ASIDE: f64 = 2.0;
+
+/// Over how many times the longer row's reach the end's own direction runs out (module notes, At the
+/// free end itself).
+const OWN_WAY: f64 = 3.0;
 
 /// The largest crease in radians a lean may leave at a joint where the neighbour's bend jumps, well under
 /// the hundredth of a degree a joint may show.
@@ -112,21 +125,39 @@ const SLIP: f64 = 1.0 / 32.0;
 pub(super) type Lean = [CurveFunction; 5];
 
 /// How far the free row `d` leans along the edge for each step square to it, seen from above the
-/// neighbour, `longest` the longer of the side's rows at its free ends (module notes, The direction).
-pub(super) fn lean_of(f: &Frame, d: Vec3, longest: f64) -> f64 {
+/// neighbour (module notes, The direction), with no limit but that of a row that stands up.
+fn own_lean(f: &Frame, d: Vec3) -> f64 {
     let (Some((_, along)), Some((_, square))) =
         (f.t.length_and_unit(), f.leave().length_and_unit())
     else {
         return 0.0;
     };
     let size = d.length();
-    if !(size > 0.0 && longest > 0.0) {
+    if !(size > 0.0) {
         return 0.0;
     }
     // the greater of the two, one running into the other smoothly
     let (own, least) = (d.dot(square).abs(), UPRIGHT * size);
-    let lean = d.dot(along) / (own + least - eased(own, least)[0]);
-    lean.signum() * eased(lean.abs(), MOST_ASIDE)[0] * step(size / (SHORT * longest))
+    d.dot(along) / (own + least - eased(own, least)[0])
+}
+
+/// What the free row `d` leans at a place that takes `share` of its limited lean and `own` of its own
+/// direction, `longest` the longer of the side's rows at its free ends (module notes, The direction and
+/// At the free end itself).
+pub(super) fn lean_of(f: &Frame, d: Vec3, longest: f64, [share, own]: [f64; 2]) -> f64 {
+    if !(longest > 0.0) {
+        return 0.0;
+    }
+    let lean = own_lean(f, d);
+    let most = lean.signum() * eased(lean.abs(), MOST_ASIDE)[0];
+    let limited = share * most * step(d.length() / (SHORT * longest));
+    if own == 0.0 {
+        return limited;
+    }
+    // the angle runs out, not its tangent: that turns the rows most of the way over a small part of it
+    let [from, to] = [limited, lean].map(|x| det::atan2(x, 1.0));
+    let (sin, cos) = det::sin_cos(from + own * (to - from));
+    sin / cos
 }
 
 /// How much of the free row's lean the places of a reach take (module notes, All along the side): what
@@ -136,6 +167,9 @@ pub(super) fn lean_of(f: &Frame, d: Vec3, longest: f64) -> f64 {
 pub(super) struct Share {
     held: Vec<[f64; 2]>,
     free: [bool; 2],
+    /// Per end, how far into the side the end's own direction runs, in the side's parameter, and how
+    /// much of it counts (module notes, At the free end itself).
+    own: [[f64; 2]; 2],
 }
 
 /// The cubic step from 0 to 1 as `t` runs from 0 to 1.
@@ -167,6 +201,22 @@ impl Share {
             }
         }
         run * last
+    }
+
+    /// How much of the end's own direction the place `u` takes (module notes, At the free end itself).
+    pub(super) fn own_at(&self, u: f64) -> f64 {
+        let (Some([lo, _]), Some([hi, _])) = (self.held.first(), self.held.last()) else {
+            return 0.0;
+        };
+        let part = |from: f64, [way, counts]: [f64; 2]| {
+            if way > 0.0 {
+                counts * step(1.0 - from / way)
+            } else {
+                0.0
+            }
+        };
+        let [start, end] = self.own;
+        part(u - lo, start).max(part(hi - u, end))
     }
 
     /// The limits at a free end, at the joints from there on (each how far along the edge it is and the
@@ -481,6 +531,33 @@ pub(super) fn bend_at(r: &Rows, [u, to]: [f64; 2]) -> Result<Option<[Vec3; 2]>> 
     Ok(Some([here, n * slope.dot(n)]))
 }
 
+/// How far the edge of `rows` turns towards the sheet between two places, in radians: only the parts
+/// that turn that way count.
+fn turned_towards(rows: &[Rows], [from, to]: [f64; 2]) -> Result<f64> {
+    let mut turned = 0.0;
+    for r in rows {
+        for w in r.e.knots().windows(2) {
+            let &[a, b] = w else { continue };
+            let (a, b) = (a.max(from), b.min(to));
+            if !(b > a) {
+                continue;
+            }
+            let cell = (b - a) / CELL_READS as f64;
+            for j in 0..CELL_READS {
+                let u = a + (j as f64 + 0.5) * cell;
+                let Ok(f) = Frame::of(&r.at(u, false)?) else {
+                    continue;
+                };
+                let bend = r.e.derivs(u, reading(false), 2)?.get(2).copied();
+                if let (Some(bend), Some((_, leave))) = (bend, f.leave().length_and_unit()) {
+                    turned += (bend.dot(leave) / f.t.length()).max(0.0) * cell;
+                }
+            }
+        }
+    }
+    Ok(turned)
+}
+
 impl SidePlan {
     /// How much of the free row's lean each of the `reaches` takes along it (module notes, All along the
     /// side). A closed run has no free end and takes none.
@@ -599,12 +676,35 @@ impl SidePlan {
                 *s = s.max(x);
             }
         }
+        let reach = OWN_WAY * widest * (hi - lo) / far;
+        let near = [
+            joints.first().map_or(hi, |[u, _, _]| *u) - lo,
+            hi - joints.last().map_or(lo, |[u, _, _]| *u),
+        ];
+        let mut own = [[0.0; 2]; 2];
+        for ((own, at_end), (free, near)) in
+            own.iter_mut().zip([false, true]).zip(free.iter().zip(near))
+        {
+            if *free {
+                let way = reach.min(near);
+                let turn = turned_towards(
+                    rows,
+                    if at_end {
+                        [hi - way, hi]
+                    } else {
+                        [lo, lo + way]
+                    },
+                )?;
+                *own = [way, step(1.0 - turn / SLIGHT)];
+            }
+        }
         let places = std::iter::once(lo)
             .chain(joints.iter().map(|[u, _, _]| *u))
             .chain(std::iter::once(hi));
         Ok(Share {
             held: places.zip(shares).map(|(u, s)| [u, s]).collect(),
             free,
+            own,
         })
     }
 
@@ -625,7 +725,8 @@ impl SidePlan {
         {
             let last = places.len().saturating_sub(1);
             for (j, p) in places.iter_mut().enumerate() {
-                let part = share.at(p.u);
+                let (part, own) = (share.at(p.u), share.own_at(p.u));
+                let part = part + own * (1.0 - part);
                 if part == 0.0 {
                     continue;
                 }
