@@ -8,8 +8,9 @@
 //! pull changes its value.
 
 use serde_json::{Value, json};
-use solidcraft_engine::doc::Document;
+use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::{self, Kind as ValueKind};
+use solidcraft_engine::doc::{Document, ModelState, naming};
 
 use crate::dialogs::Dialog;
 
@@ -111,4 +112,36 @@ pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Dialog, (String, Valu
     settle(&mut own);
     let value = crate::length_input::expression(doc, &value, ValueKind::Length);
     Some((own, ("parameters.change".into(), json!({"name": name, "expression": value}))))
+}
+
+/// The dialog's `commands`, to run after the parameter has changed: they give the picked faces by
+/// name. The parameter can also size the part under them, which moves a face away from the point it
+/// was picked at. A face whose name does not lead back to it alone keeps its point.
+pub(crate) fn follow_faces(st: &ModelState, d: &Dialog, commands: &mut [(String, Value)]) {
+    let picks = d.inputs.first().map(|input| input.items.as_slice()).unwrap_or_default();
+    let named: Vec<Option<String>> = picks.iter().filter(|pick| matches!(pick, Sel::Face { .. })).map(|pick| name_of(st, pick)).collect();
+    for (command, params) in commands {
+        let params = if command == "timeline.redefine" { params.get_mut("params") } else { Some(params) };
+        let Some(params) = params.and_then(Value::as_object_mut) else { continue };
+        if let Some(faces) = params.get_mut("faces").and_then(Value::as_array_mut)
+            && faces.len() == named.len()
+        {
+            for (face, name) in faces.iter_mut().zip(&named) {
+                if let Some(name) = name {
+                    *face = json!(name);
+                }
+            }
+        }
+        if let (Some(face), [Some(name)]) = (params.get_mut("face"), named.as_slice()) {
+            *face = json!(name);
+        }
+    }
+}
+
+/// The name of a picked face, when it finds that face and no other.
+fn name_of(st: &ModelState, pick: &Sel) -> Option<String> {
+    let Sel::Face { body, index, .. } = pick else { return None };
+    let name = naming::face_names(st.body(body)?).get(*index).filter(|name| !name.is_empty())?.clone();
+    let found = naming::locate_one(st, Some(body), &name).ok()?;
+    (found.face == *index).then_some(name)
 }

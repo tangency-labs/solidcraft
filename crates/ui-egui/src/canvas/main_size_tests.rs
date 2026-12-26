@@ -448,6 +448,100 @@ fn a_pull_on_a_parameters_name_changes_the_parameter() {
     }
 }
 
+/// The parameter pulled can size the part too: here the body is 10 × `wall` high, so 2 to 3 mm
+/// takes the picked top from 20 to 30 mm. The feature stays on its face, in the preview and on OK,
+/// for a new feature and in Edit Feature, also in a component that is placed turned.
+#[test]
+fn a_feature_stays_on_the_face_the_pulled_parameter_moves() {
+    let pi = std::f64::consts::PI;
+    let hollow = |wall: f64| 40.0 * 30.0 * 10.0 * wall - (40.0 - 2.0 * wall) * (30.0 - 2.0 * wall) * 9.0 * wall;
+    // Half an ellipsoid on a cylinder of ⌀20 mm.
+    let capped = |wall: f64| pi * 100.0 * 10.0 * wall + 2.0 / 3.0 * pi * 100.0 * wall;
+    let block = ("solid.box", json!({"length": 40, "width": 30, "height": "10 * wall"}));
+    let post = ("solid.cylinder", json!({"diameter": 20, "height": "10 * wall"}));
+    let examples = [("solid.shell", block, TOP, [hollow(2.0), hollow(3.0)]), ("solid.dome", post, [4.0, 3.0, 20.0], [capped(2.0), capped(3.0)])];
+    for (placed, (command, body, at, [was, becomes])) in [false, true].into_iter().flat_map(|placed| examples.clone().map(|e| (placed, e))) {
+        let what = format!("{command}, placed: {placed}");
+        let mut h = Harness::new();
+        h.app.set_origin_shown(false);
+        h.app.run("parameters.add", json!({"name": "wall", "expression": "2 mm"})).unwrap();
+        if placed {
+            h.app.run("component.create", json!({"name": "A", "grounded": false, "activate": true})).unwrap();
+            // (x, y, z) to (x, -z, y + 10).
+            h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 10]})).unwrap();
+        }
+        h.app.run(body.0, body.1).unwrap();
+        look(&mut h);
+        let at = if placed { [at[0], -at[2], at[1] + 10.0] } else { at };
+        let wall = |h: &Harness| h.app.session.doc.eval("wall", solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        let pulled = |h: &mut Harness| {
+            let way = stand(h).1.expect("the arrow");
+            pull(h, [way.x, way.y, way.z]);
+            assert_eq!(text(h), "wall = 3.00 mm", "{what}");
+            assert_eq!(h.app.preview.error, None, "{what}");
+            ok(h);
+            assert!((measured(h).0 - becomes).abs() < 0.05, "{what}: {} for {becomes}", measured(h).0);
+            assert_eq!(wall(h), 3.0, "{what}");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(wall(h), 2.0, "{what}");
+        };
+        let features = h.app.session.doc.features.len();
+        let top = face(&h, "Body1", at);
+        open(&mut h, command, vec![top]);
+        write(&mut h, "wall");
+        pulled(&mut h);
+        assert_eq!(h.app.session.doc.features.len(), features, "{what}");
+
+        let params = match command {
+            "solid.shell" => json!({"faces": [at], "thickness": "wall", "name": "Pulled"}),
+            _ => json!({"face": at, "height": "wall", "name": "Pulled"}),
+        };
+        h.app.run(command, params).unwrap();
+        look(&mut h);
+        assert!((measured(&mut h).0 - was).abs() < 0.05, "{what}: {} for {was}", measured(&mut h).0);
+        edit(&mut h, "Pulled");
+        pulled(&mut h);
+        assert!((measured(&mut h).0 - was).abs() < 0.05, "{what}: {} for {was}", measured(&mut h).0);
+    }
+}
+
+/// OK that the feature refuses changes nothing: the parameter pulled keeps its value too.
+#[test]
+fn a_refused_ok_leaves_the_pulled_parameter_alone() {
+    // A wall as thick as the box, a dome and a margin without a size.
+    for (command, refused) in [("solid.shell", "wall = 40 mm"), ("solid.dome", "wall = 0 mm"), ("solid.bounding_solid", "wall = -30 mm")] {
+        for editing in [false, true] {
+            let mut h = block();
+            h.app.run("parameters.add", json!({"name": "wall", "expression": "2 mm"})).unwrap();
+            if editing {
+                let params = match command {
+                    "solid.shell" => json!({"faces": [TOP], "thickness": "wall", "name": "Pulled"}),
+                    "solid.dome" => json!({"face": TOP, "height": "wall", "name": "Pulled"}),
+                    _ => json!({"margin": "wall", "name": "Pulled"}),
+                };
+                h.app.run(command, params).unwrap();
+                look(&mut h);
+                edit(&mut h, "Pulled");
+            } else {
+                let top = face(&h, "Body1", TOP);
+                open(&mut h, command, if command == "solid.bounding_solid" { Vec::new() } else { vec![top] });
+                write(&mut h, "wall");
+            }
+            let way = stand(&h).1.expect("the arrow");
+            pull(&mut h, [way.x, way.y, way.z]);
+            assert_eq!(text(&mut h), "wall = 3.00 mm", "{command}");
+            write(&mut h, refused);
+            let before = (serde_json::to_value(&*h.app.session.doc).unwrap(), h.app.session.undo.len());
+            let d = h.app.dialog.clone().unwrap();
+            let commands: Vec<String> = crate::dialogs::apply_commands(&h.app, &d).unwrap().into_iter().map(|(command, _)| command).collect();
+            assert_eq!(commands.first().map(String::as_str), Some("parameters.change"), "{command}");
+            assert!(crate::dialogs::run_dialog(&mut h.app, &d).is_err(), "{command}, editing: {editing}");
+            let after = (serde_json::to_value(&*h.app.session.doc).unwrap(), h.app.session.undo.len());
+            assert_eq!(after, before, "{command}, editing: {editing}");
+        }
+    }
+}
+
 /// The next window of the tool starts from the parameter's name, not from what the pull wrote; a
 /// number typed over that is the feature's own again.
 #[test]

@@ -11612,6 +11612,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         return commands_without_parameter(app, d, preview);
     };
     let mut cmds = commands_without_parameter(app, &own, preview)?;
+    crate::dialog_pulled_parameter::follow_faces(&crate::open_meshing::session_world(&app.session), &own, &mut cmds);
     cmds.insert(0, parameter);
     Ok(cmds)
 }
