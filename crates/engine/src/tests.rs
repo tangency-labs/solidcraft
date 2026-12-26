@@ -14147,6 +14147,55 @@ fn combine_cut_offset_of_a_side_extruded_from_a_spline() {
     }
 }
 
+/// The volume a Combine takes out of a 140 x 140 x 60 block for the body `tool` shrunk by 1.5.
+fn press_fit_of(s: &mut Session, tool: &str) -> f64 {
+    run(s, "solid.box", json!({"length": 140, "width": 140, "height": 60, "corner": [-70, -70, -20], "body_name": "Block", "operation": "new"}));
+    run(s, "solid.combine", json!({"target": "Block", "tools": [tool], "operation": "cut", "offset": -1.5, "offset_edges": "round"}));
+    140.0 * 140.0 * 60.0 - solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume
+}
+
+/// How many of the faces of body `name` are on a sphere.
+fn sphere_faces(s: &mut Session, name: &str) -> u64 {
+    let m = run(s, "inspect.measure", json!({}));
+    let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap();
+    body["face_types"]["sphere"].as_u64().unwrap_or(0)
+}
+
+/// #39662: a 40 x 30 x 15 block with the three edges at one corner rounded by 1, and its mirror
+/// image, both shrunk by 1.5 for a press fit: the rounds are gone and a 37 x 27 x 12 pocket is
+/// left. The mirrored corner was a spline, no longer on its ball, and the cut was refused.
+#[test]
+fn combine_cut_shrinks_a_mirrored_tool_with_a_rounded_corner() {
+    for tool in ["Tool", "Mirrored"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 15, "corner": [0, 0, 0], "body_name": "Tool"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 15], [0, 0, 7.5], [20, 0, 15]], "radius": 1, "body": "Tool", "tangent_chain": false}));
+        run(&mut s, "solid.mirror", json!({"bodies": ["Tool"], "plane": "YZ", "body_name": "Mirrored"}));
+        assert_eq!(sphere_faces(&mut s, tool), 1, "{tool}");
+        let cut = press_fit_of(&mut s, tool);
+        assert!((cut - 37.0 * 27.0 * 12.0).abs() < 1e-3, "{tool}: {cut}");
+    }
+}
+
+/// `mirrored-rounded-corner-0.72.0.sc` holds that block and its mirror image `Mir`, saved by
+/// SolidCraft 0.72.0 with the mirrored corner a spline. Opened, it is the same body as saved,
+/// evaluated again with the corner on its ball, and shrinks as above (#39662).
+#[test]
+fn a_mirrored_rounded_corner_saved_by_0_72_0_shrinks_once_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-rounded-corner-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "the same body: {said:?}");
+    // each block of 18000 less three quarter rounds up to the corner's unit cube, and that cube
+    // less an eighth of a ball
+    let block = 18_000.0 - (1.0 - PI / 4.0) * 82.0 - (1.0 - PI / 6.0);
+    assert!(rel(volume(&mut s), 2.0 * block) < 1e-9, "{}", volume(&mut s));
+    assert_eq!(sphere_faces(&mut s, "Mir"), 1);
+    let cut = press_fit_of(&mut s, "Mir");
+    assert!((cut - 37.0 * 27.0 * 12.0).abs() < 1e-3, "{cut}");
+}
+
 /// With `offset_edges: round` the grown cube's edges and corners are rounded with the offset
 /// as their radius: every point within d of the cube (Steiner's formula for a box of side a),
 /// a³ + 6 a² d + 3 π a d² + (4/3) π d³, comes out of the block.

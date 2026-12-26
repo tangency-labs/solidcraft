@@ -15999,6 +15999,80 @@ fn edge_at(body: &Body, p: [f64; 3]) -> usize {
         .unwrap()
 }
 
+/// #39662: the 40 x 30 x 15 block with the three edges at its corner rounded by 1 shrinks in its
+/// mirror image as it does as drawn, also past the rounds' radius, where only the smaller block is
+/// left. The mirror turned the corner's ball into a B-spline, whose offset does not end at the
+/// ball's centre, and every mirrored block was refused from a distance of 1 on. Mirrored in each
+/// coordinate plane, in a slanted one, and after a turn, with round and with sharp edges. At a
+/// distance `d < 1` the block's sides are `2 d` shorter and its rounds of radius `r = 1 - d`,
+/// which take `(1 - pi / 4) r^2` along each edge up to the corner's cube, and `(1 - pi / 6) r^3`
+/// there.
+#[test]
+fn a_block_rounded_at_a_corner_shrinks_in_its_mirror_image_as_drawn() {
+    all_fixes();
+    let shrunk = |d: f64| {
+        let r = (1.0 - d).max(0.0);
+        let [a, b, c] = [40.0, 30.0, 15.0].map(|x: f64| x - 2.0 * d);
+        a * b * c - (1.0 - PI / 4.0) * r * r * (a + b + c - 3.0 * r) - (1.0 - PI / 6.0) * r * r * r
+    };
+    // the reflection in the plane through the origin with the normal `n`
+    let mirror = |n: [f64; 3]| {
+        let square = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        let row = |i: usize| {
+            [0, 1, 2].map(|j| if i == j { 1.0 } else { 0.0 } - 2.0 * n[i] * n[j] / square)
+        };
+        let [x, y, z] = [row(0), row(1), row(2)];
+        [
+            [x[0], x[1], x[2], 0.0],
+            [y[0], y[1], y[2], 0.0],
+            [z[0], z[1], z[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    };
+    for (turn, normal) in [
+        (0.0, None),
+        (0.0, Some([1.0, 0.0, 0.0])),
+        (0.0, Some([0.0, 1.0, 0.0])),
+        (0.0, Some([0.0, 0.0, 1.0])),
+        (0.0, Some([1.0, 2.0, 3.0])),
+        (0.7, Some([1.0, 0.0, 0.0])),
+    ] {
+        for (d, round) in [
+            (0.5, true),
+            (0.9, true),
+            (1.0, true),
+            (1.5, true),
+            (1.5, false),
+        ] {
+            let what = format!("turned {turn}, mirrored in {normal:?}, {d} {round}");
+            let b = make_box([0.0; 3], [40.0, 30.0, 15.0]).unwrap();
+            let edges = [[0.0, 15.0, 15.0], [0.0, 0.0, 7.5], [20.0, 0.0, 15.0]];
+            let edges = edges.map(|p| edge_at(&b, p));
+            blend(&b, Blend::Round, &edges, &[1.0; 3], &[], Corners::Filled).unwrap();
+            if turn != 0.0 {
+                b.transform(&crate::affine::rotation([0.0; 3], [0.0, 0.6, 0.8], turn).unwrap())
+                    .unwrap();
+            }
+            if let Some(n) = normal {
+                b.transform(&mirror(n)).unwrap();
+            }
+            let balls = b.to_record().unwrap().0.faces;
+            let balls = balls
+                .iter()
+                .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::BallPatch { .. }));
+            assert_eq!(balls.count(), 1, "{what}: the corner is on its ball");
+            offset_solid(&b, -d, round).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            b.check_solid().unwrap();
+            assert!(
+                rel(volume(&b), shrunk(d)) < 1e-9,
+                "{what}: {} against {}",
+                volume(&b),
+                shrunk(d)
+            );
+        }
+    }
+}
+
 /// A shell over a 4 mm G2 corner names its largest wall, 0.9674 mm, rather than "not proved
 /// regular" (#17246).
 #[test]

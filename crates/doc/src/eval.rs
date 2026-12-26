@@ -7048,6 +7048,8 @@ fn chain_fingerprint(
     // One whose source bodies hold a torus face now keeps that face a torus (#26246), so a saved
     // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp };
+    // The same for a ball where three rounds meet, which a mirror now keeps on its sphere (#39662).
+    let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_ball(doc, f, st)) { fp ^ mirror_ball_salt() } else { fp };
     // Exact face lookup can change a hole's start/depth or an object limit. Rebuild saved
     // results once rather than retaining the face or depth chosen from the display mesh.
     let exact_pick = match &f.kind {
@@ -7159,6 +7161,31 @@ fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bo
                 _ => false,
             })
         })
+}
+
+/// The salt a mirror of a rounded corner's ball adds to its fingerprint (a saved model's old
+/// fingerprint is the new one XOR this; a test in this crate reads it).
+fn mirror_ball_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "mirror-ball-39662".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Mirror one of whose sources holds the ball where three equal rounds meet: a
+/// body it names or one the features it replays made, as the model stands before it, or the tools
+/// of a Combine it replays. Those may be used up, so a Combine counts wherever a Fillet, which
+/// makes such balls, stands before the Mirror (over-salting only costs one rebuild).
+fn mirror_source_holds_ball(doc: &Document, f: &Feature, st: &ModelState) -> bool {
+    let FeatureKind::Mirror { features, bodies, .. } = &f.kind else { return false };
+    let named: Vec<String> = crate::plain::<String, _>(bodies);
+    let sources = if bodies.is_empty() { replayed_sources(doc, features) } else { Vec::new() };
+    let rounded = || doc.features.iter().take_while(|g| g.id != f.id).any(|g| matches!(g.kind, FeatureKind::Fillet { .. }));
+    (sources.iter().any(|g| matches!(g.kind, FeatureKind::Combine { .. })) && rounded())
+        || st
+            .bodies
+            .iter()
+            .filter(|b| named.contains(&b.name) || sources.iter().any(|g| g.id == b.feature))
+            .any(|b| kernel::face_kinds(&b.body).contains(&kernel::FaceKind::BallPatch))
 }
 
 /// [`chain_fingerprint`] before the salts that need the model's bodies.

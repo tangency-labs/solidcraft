@@ -46,6 +46,12 @@
 //! frame's x axis onto the NURB's first meridian where it must); where it does not prove, the
 //! face takes upstream's copy. Recognition is not changed: no other surface becomes a torus.
 //!
+//! A ball patch stays a ball patch (not upstream, #39662). It is a rational net with the sphere
+//! it lies on, the corner where three equal rounds meet, and recognition finds no sphere in such
+//! a net: the reflected corner came back as a bare B-spline, whose offset is fitted and never
+//! collapses, where a ball's is exact and ends at the ball's centre. The reflected net lies on
+//! the reflected sphere, so it takes that as its definition (`mirrored_ball_patch`).
+//!
 //! [`transform_matrix`] runs upstream's steps and branches in order: the low-work
 //! test (where its `AngleBetween` fails, `degenerate_low_work_transform` applies
 //! upstream's reading of the matrix only when the result passes the Level 2 check),
@@ -63,6 +69,7 @@ use crate::geom::matrix::Matrix;
 use crate::kernel::Kernel;
 use crate::math::{Vec3, EFF_ZERO, EFF_ZERO_RAD, HALF_PI};
 use crate::query::brep::BrepQuery;
+use crate::surface::ball_patch::BallPatch;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
 use crate::topology::brep::p1::{
@@ -201,12 +208,16 @@ fn mirror_in(
         let tmp_surface = source.create_mirror_surface(k, mirror_plane)?;
 
         // Copy pTmpSurface for new face, when possible as an analytic surface
-        // (not upstream, #26246: a torus from the source's own numbers)
+        // (not upstream, #39662: a ball patch from the source's own sphere; #26246: a torus from
+        // the source's own numbers)
         // A proof that cannot be run keeps upstream's copy; only a stop ends the mirror.
-        let new_surface = match mirrored_torus(k, source, &tmp_surface, mirror_plane) {
-            Ok(Some(torus)) => torus,
-            Err(e) if e.is_cancelled() => return Err(e),
-            Ok(None) | Err(_) => tmp_surface.copy_and_add_analytics(k)?,
+        let new_surface = match mirrored_ball_patch(source, &tmp_surface, mirror_plane)? {
+            Some(ball) => ball,
+            None => match mirrored_torus(k, source, &tmp_surface, mirror_plane) {
+                Ok(Some(torus)) => torus,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(None) | Err(_) => tmp_surface.copy_and_add_analytics(k)?,
+            },
         };
         drop(tmp_surface);
         let mut modified = Vec::new();
@@ -266,6 +277,30 @@ fn mirror_in(
         result?;
     }
     Ok(())
+}
+
+/// Not upstream (#39662): the mirror image of the ball patch `source` on `mirrored`, its net
+/// reflected: the patch of that net on the sphere about the mirrored centre, of the same radius.
+/// The net keeps its weights and parameters, so there is nothing to recognise or prove: every
+/// point of it is the image of a point of the source's sphere. `None` where `source` is no ball
+/// patch.
+///
+/// # Errors
+///
+/// Those of [`BallPatch::create`].
+fn mirrored_ball_patch(
+    source: &Surface,
+    mirrored: &Surface,
+    mirror_plane: &Axis2Placement,
+) -> Result<Option<Surface>> {
+    let (SurfaceKind::BallPatch(ball), SurfaceKind::BSpline(net)) =
+        (source.kind(), mirrored.kind())
+    else {
+        return Ok(None);
+    };
+    let centre = mirror_plane.mirror_point(ball.centre());
+    let image = BallPatch::create(net, centre, ball.radius())?;
+    Ok(Some(Surface::from(image)))
 }
 
 /// Not upstream (#26246): the mirror image of the torus `source` on `mirrored`, its NURB

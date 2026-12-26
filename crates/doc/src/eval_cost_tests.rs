@@ -14314,6 +14314,51 @@ fn saved_mirror_of_a_torus_rebuilds_once_and_one_without_keeps_its_result() {
     assert!(Model::adopt(&doc, &saved).is_ok());
 }
 
+/// #39662: a Mirror of a body with a ball where three equal rounds meet keeps that face on its
+/// sphere, so a design saved before it evaluates that Mirror again once; one of a body whose two
+/// rounds meet without a ball keeps its fingerprint and its saved result.
+#[test]
+fn saved_mirror_of_a_rounded_corner_rebuilds_once_and_one_without_a_ball_keeps_its_result() {
+    let mirrored = |rounds: usize| {
+        mirrored_in_yz(|doc| {
+            block(doc, "Block", Vec3::new(10.0, 0.0, 0.0), [40.0, 30.0, 15.0]);
+            let edges = [Vec3::new(10.0, 15.0, 15.0), Vec3::new(30.0, 0.0, 15.0), Vec3::new(10.0, 0.0, 7.5)];
+            let kind = FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: edges.into_iter().take(rounds).map(Position).collect(),
+                radius: "1".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: Default::default(),
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
+            };
+            doc.add_feature(kind, None).unwrap();
+        })
+    };
+    let balls = |m: &Model| kernel::face_kinds(&m.state().bodies[1].body).iter().filter(|k| **k == kernel::FaceKind::BallPatch).count();
+    let (doc, id, model) = mirrored(3);
+    assert_eq!(balls(&model), 1, "the mirrored corner is on its ball");
+    let old = mirror_fingerprint_before_salt(&doc, id, &model);
+    let now = model.result(id).unwrap().fingerprint;
+    assert_eq!(now, old ^ super::mirror_ball_salt());
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a Mirror of a ball saved under the old fingerprint is evaluated again");
+
+    let (doc, id, model) = mirrored(2);
+    assert_eq!(balls(&model), 0);
+    assert_eq!(model.result(id).unwrap().fingerprint, mirror_fingerprint_before_salt(&doc, id, &model));
+    assert!(Model::adopt(&doc, &model.saved(&doc).unwrap()).is_ok());
+}
+
 /// A Mirror of features reflects each source's tool, not a body: a groove cut by a torus (a
 /// revolve of a circle works the same) is mirrored with no body made by the source in the model.
 /// Its Mirror is salted all the same, as the Mirror of bodies is, and one of a box is not (#26246).
