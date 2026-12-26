@@ -2172,6 +2172,68 @@ mod tests {
         }
     }
 
+    /// While a fill is being made, a right-click on a marker of its rim opens the marker's menu, as
+    /// in the fill's cage editor: the marker's drag took the click, and nothing opened. On a round
+    /// rim, Remove takes a mark away and Corner pins a turn the layout chose; on a square one,
+    /// Straight and Corner change a corner of the rim to and fro. A right-click off the markers
+    /// opens no marker menu.
+    #[test]
+    fn a_right_click_on_a_marker_of_the_opening_opens_its_menu() {
+        let marks = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Tspline(k)) => k.marks.iter().map(|m| m.1).collect::<Vec<bool>>(),
+            _ => Vec::new(),
+        };
+        let row = |h: &mut crate::scenario::Harness, marker: &str, row: &str| {
+            h.step(&json!({"move": {"handle": marker}})).unwrap();
+            h.step(&json!({"click": {"handle": marker}, "button": "right"})).unwrap();
+            h.frames(4);
+            h.step(&json!({"click": {"handle": format!("menu:ui.tsplineRim{row}")}})).unwrap_or_else(|e| panic!("{marker}, {row}: {e}"));
+            h.frames_after_preview(12);
+        };
+        let opening = |sketch: (&str, serde_json::Value), rim: [f64; 3]| {
+            let mut h = crate::scenario::Harness::new();
+            for (id, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Rim"})),
+                sketch,
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Rim", "distance": "10 mm", "name": "Tube", "body_name": "Tube"})),
+            ] {
+                h.app.run(id, p).unwrap();
+            }
+            h.call("ui.view", json!({"view": "home"}));
+            h.app.start("surface.tspline");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.fill_smoothness"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.fill_smoothness:Position (G0)"}})).unwrap();
+            h.step(&json!({"click": {"world": rim}})).unwrap();
+            h.frames_after_preview(12);
+            assert!(h.app.preview.answer().is_some_and(|a| a.is_ok()), "the fill previews: {:?}", h.app.preview.answer());
+            h
+        };
+
+        let mut h = opening(("sketch.circle.center", json!({"center": [0, 0], "radius": 10})), [10.0, 0.0, 10.0]);
+        let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        h.step(&json!({"click": {"world": [r, r, 10]}})).unwrap();
+        h.frames_after_preview(12);
+        assert_eq!(marks(&h), [true]);
+        row(&mut h, "tspline_fill:turn:0", "Corner");
+        assert_eq!(marks(&h), [true, true], "Corner pins a turn");
+        row(&mut h, "tspline_fill:mark:0", "Remove");
+        assert_eq!(marks(&h), [true], "Remove takes one mark away");
+        h.step(&json!({"click": {"world": [0, 0, 10]}, "button": "right"})).unwrap();
+        h.frames(4);
+        assert!(h.at(&json!({"handle": "menu:ui.tsplineRimRemove"})).is_err(), "no marker menu off the markers");
+
+        let square = json!({"p0": [-10, -10], "p1": [10, 10]});
+        let mut h = opening(("sketch.rectangle.two_point", square), [10.0, 0.0, 10.0]);
+        row(&mut h, "tspline_fill:corner:0", "Straight");
+        assert_eq!(marks(&h), [false], "Straight marks a corner of the rim straight");
+        row(&mut h, "tspline_fill:mark:0", "Corner");
+        assert_eq!(marks(&h), [true], "and Corner makes the mark a corner again");
+    }
+
     /// A fill's rim markers, as a person uses them (marks once went only to a few fixed points, and
     /// could not be moved). In the Opening tool, a round tube's top rim is picked
     /// with one click; a plain click on it again marks the rim where clicked, the edge staying
@@ -2219,6 +2281,16 @@ mod tests {
         let m = marks(&h);
         assert!(m.len() == 1 && near(m[0].0, -r, r), "the mark dragged along the rim: {m:?}, {:?}", h.app.status);
         assert_eq!(picked(&h), 1, "a drag picks nothing");
+        // The rim cleared takes its marks with it: picked again, it has none.
+        crate::dialogs::clear_input(h.app.dialog.as_mut().unwrap(), 0);
+        h.settle();
+        assert!(picked(&h) == 0 && marks(&h).is_empty(), "no rim, no marks: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+        h.settle();
+        assert!(picked(&h) == 1 && marks(&h).is_empty(), "the rim picked again starts unmarked: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [-r, r, 10]}})).unwrap();
+        h.settle();
+        assert_eq!(marks(&h).len(), 1, "and can be marked again");
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
         assert!(h.app.dialog.is_none(), "the fill is made: {:?}", h.app.status);

@@ -32,6 +32,7 @@ appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
 appearance.favorite               appearance only: colours and textures
+appearance.identification_color   display only: body and feature identification colours, crates/engine/src/view_display_tests.rs
 appearance.library                appearance only: colours and textures
 appearance.list                   appearance only: colours and textures
 appearance.paint                  appearance only: colours and textures
@@ -200,6 +201,10 @@ drawing.hole_callout              a drawing: tested in crates/engine/tests/unit/
 drawing.image.add                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.inspect                   a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.list                      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.manual_weld.add           a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
+drawing.manual_weld.edit          a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
+drawing.manual_weld.inspect       a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
+drawing.manual_weld.remove        a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
 drawing.note.add                  a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.note.delete               a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.note.edit                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -326,6 +331,7 @@ form.prototype.insert_edge       Forms topology: local_refinement_insertion_deta
 form.prototype.insert_loop       Forms topology: insert_loop_contract_accepts_legacy_edges_and_requires_one_unambiguous_seed in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.insert_points     Forms topology: exact_insert_points_ignore_preview_quality_and_keep_reverse_parameter_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.inspect           Forms state query in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.interpolate       Forms shaping: interpolate_brings_the_surface_through_every_point_in_one_undo_step_and_reopens in crates/engine/src/cmd/forms_prototype/interpolate_tests.rs
 form.prototype.isolate           Forms independent surface: independent_form_keeps_the_sculpt_and_unlocks_topology_without_replacing_the_support in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.make_circular     Forms symmetry: make_circular_repeats_a_pulled_sector_and_turned_copies_follow_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.make_symmetric    Forms symmetry: make_symmetric_about_a_tilted_plane_holds_through_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
@@ -397,6 +403,7 @@ inspect.machinability             read-only query: tested in crates/engine/tests
 inspect.overhang                  display analysis: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.overhang.report           read-only query: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
+inspect.section.measure           exact read query: solidcore-kernel prism::section_measure, solidcore-ops prism tests and crates/engine/src/tests.rs section measure
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
@@ -757,6 +764,8 @@ sketch.slot.arc_center            2D sketch only (the sketch solver and engine t
 sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.snap                       2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.snap.next                  2D sketch only (the window's drawing snap); no kernel operation
+sketch.snap.previous              2D sketch only (the window's drawing snap); no kernel operation
 sketch.solve                      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.spline.control_knots       2D sketch only (crates/engine/tests/unit/cmd/sketch_knots_tests.rs: the 33-point non-uniform example draws as exact Bezier spans and extrudes to a closed body); no new kernel operation
 sketch.spline.control_polygon     2D sketch only (crates/engine/src/cmd/sketch_create.rs: blend_tests::spline_control_polygon_constraints_move_the_real_control_points); no kernel operation

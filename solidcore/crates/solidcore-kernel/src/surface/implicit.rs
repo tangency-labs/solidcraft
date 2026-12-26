@@ -5069,6 +5069,71 @@ fn euclidean_net(form: &BSplineSurface) -> Result<(Vec<Vec<Vec3>>, usize, usize)
     ))
 }
 
+/// `form` with its straight direction at degree 1, where it is written at a higher one: a single
+/// span whose homogeneous control points stand evenly between their row's ends, to the rounding of
+/// raising the degree (The NURBS Book, section 5.5), beside a direction of degree 2. The points and
+/// their parameters are the same. `None` where no direction is so written.
+fn with_straight_rulings(form: &BSplineSurface) -> Option<BSplineSurface> {
+    use crate::nurbs::b_spline_surface::SurfParamType::{U, V};
+    use crate::nurbs::math::CPoint;
+    let (nu, nv, cps) = form.control_points().ok()?;
+    let at = |i: usize, j: usize| cps.get(i.checked_mul(nv)?.checked_add(j)?).copied();
+    let plain = |c: CPoint| {
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        [c.x, c.y, z, if c.w == NOW { 1.0 } else { c.w }]
+    };
+    // the points `first` to `last` over a span of degree `degree`: is `point(i)` at i / degree?
+    let even = |degree: usize, point: &dyn Fn(usize) -> Option<CPoint>| -> Option<bool> {
+        let (first, last) = (plain(point(0)?), plain(point(degree)?));
+        for i in 1..degree {
+            let t = i as f64 / degree as f64;
+            for ((p, a), b) in plain(point(i)?).into_iter().zip(first).zip(last) {
+                let off = (p - (a * (1.0 - t) + b * t)).abs();
+                if off.is_nan() || off > gamma(8) * (a.abs() + b.abs()) {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    };
+    let every = |rows: usize, degree: usize, point: &dyn Fn(usize, usize) -> Option<CPoint>| {
+        (0..rows).all(|r| even(degree, &|i| point(r, i)) == Some(true))
+    };
+    let (p, q) = (form.degree(U), form.degree(V));
+    let full = |param| -> Option<Vec<f64>> {
+        let (knots, times) = form.knots(param, None).ok()?;
+        let repeated = knots.iter().zip(times);
+        Some(
+            repeated
+                .flat_map(|(t, n)| std::iter::repeat_n(*t, n))
+                .collect(),
+        )
+    };
+    let ends = |knots: &[f64]| {
+        Some([
+            *knots.first()?,
+            *knots.first()?,
+            *knots.last()?,
+            *knots.last()?,
+        ])
+    };
+    let (u, v) = (full(U)?, full(V)?);
+    if q > 1 && nv == q + 1 && p == 2 && every(nu, q, &at) {
+        let net: Vec<Vec<CPoint>> = (0..nu)
+            .map(|i| Some(vec![at(i, 0)?, at(i, q)?]))
+            .collect::<Option<_>>()?;
+        let (n, r) = (nu.checked_sub(1)?, u.len().checked_sub(1)?);
+        return BSplineSurface::from_data(n, 1, p, 1, r, 3, &net, &u, &ends(&v)?).ok();
+    }
+    if p > 1 && nu == p + 1 && q == 2 && every(nv, p, &|j, i| at(i, j)) {
+        let row = |i: usize| (0..nv).map(|j| at(i, j)).collect::<Option<Vec<_>>>();
+        let net = [row(0)?, row(p)?];
+        let (m, s) = (nv.checked_sub(1)?, v.len().checked_sub(1)?);
+        return BSplineSurface::from_data(1, m, 1, q, 3, s, &net, &ends(&u)?, &v).ok();
+    }
+    None
+}
+
 /// The circle of a rational quadratic arc from its control triangle `p0`, `p1`, `p2` (its
 /// ends and its tangents' intersection): its centre and radius together from the endpoint
 /// tangent and the chord, its plane's normal, and the triangle's doubled area, which says how
@@ -5351,6 +5416,57 @@ impl AnalyticSupport {
             major_radius,
             minor_radius: tube.1,
         })
+    }
+
+    /// The cylinder a NURBS form is, read off its control rows alone
+    /// ([`Self::revolved_from_rows`]), its x axis at the form's first corner. The recognisers
+    /// [`Self::derive`] asks first fit circles, which an arc of a few degrees does not fix: a
+    /// wall swept along 3 degrees of a circle of radius 40 is a cylinder to the last bit, and
+    /// they find none there (tangency-labs/solidcraft#38595). `None` where the form has no such
+    /// rows, or does not prove to be that cylinder ([`Self::build`], on the form
+    /// [`with_straight_rulings`] writes: a sweep's walls come at a raised degree).
+    ///
+    /// # Errors
+    ///
+    /// Only an unported path or a stop asked for, from [`Self::build`].
+    pub fn short_arc_cylinder(k: &Kernel, form: &BSplineSurface) -> Result<Option<Surface>> {
+        let straight = with_straight_rulings(form);
+        let form = straight.as_ref().unwrap_or(form);
+        match Self::cylinder_from_rows(form).map(|a| a.build(k, form.copy())) {
+            Some(Ok(cylinder)) => Ok(Some(cylinder)),
+            Some(Err(e)) if e.is_unported_or_cancelled() => Err(e),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::short_arc_cylinder`]'s numbers, not proved.
+    fn cylinder_from_rows(form: &BSplineSurface) -> Option<Self> {
+        let (net, _, _) = euclidean_net(form).ok()?;
+        let first = *net.first()?.first()?;
+        let along_u = *net.last()?.first()? - first;
+        let along_v = *net.first()?.last()? - first;
+        // the generators run one way or the other; read across them no row is an arc
+        [(along_u, along_v), (along_v, along_u)]
+            .into_iter()
+            .find_map(|(generator, across)| {
+                let axis = generator.unitize().ok()?;
+                let x = (across - axis * across.dot(axis)).unitize().ok()?;
+                let nominal = Self::Cylinder {
+                    placement: Axis2Placement::from_stored(first, x, axis.cross(x)),
+                    radius: 1.0,
+                };
+                let read = Self::revolved_from_rows(nominal, true, &net, form)?;
+                let Self::Cylinder { placement, radius } = read else {
+                    return None;
+                };
+                let (origin, axis) = (placement.origin(), placement.z_axis());
+                let radial = first - origin;
+                let x = (radial - axis * radial.dot(axis)).unitize().ok()?;
+                Some(Self::Cylinder {
+                    placement: Axis2Placement::from_stored(origin, x, axis.cross(x)),
+                    radius,
+                })
+            })
     }
 
     /// A cylinder's or cone's numbers read straight off its NURBS form's control structure
@@ -5642,8 +5758,9 @@ impl AnalyticSupport {
     /// ([`bezier_arc_circle`]: wide spans project the tangent-leg centre onto the chord's
     /// perpendicular bisector; shallow spans use the chord and middle weight). The x axis
     /// points to the start of the sweep circle on which the surface's polar converter measures
-    /// the NURB's angles (`RebuildPolarConverter`: the sweep iso at the generator's start, or
-    /// at 0.45 of its range where that one lies on the axis), and the sweep ends at the angle
+    /// the NURB's angles (`RebuildPolarConverter`: the sweep iso at the generator's start, at
+    /// 0.45 of its range where that one lies on the axis, or at its end where the start's is
+    /// too narrow for its angles to hold there), and the sweep ends at the angle
     /// of that circle's end (disambiguated past half a turn from the sum of its half-span
     /// turns). The generator is the iso curve at the start of the sweep. `form` is installed
     /// as `rev.base` before rebuilding the polar converter so trimmed or non-uniform sweep
@@ -5671,6 +5788,7 @@ impl AnalyticSupport {
         use crate::curve::curve::Curve;
         use crate::math::EFF_ZERO;
         use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
+        use crate::surface::surf_of_revolution::p1::start_direction_may_be_lost;
         use crate::surface::surf_of_revolution::SurfOfRevolution;
         type WeightedPatch = Vec<Vec<(Vec3, f64)>>;
         let Some(nurb) = form.gw_nurb() else {
@@ -5748,8 +5866,8 @@ impl AnalyticSupport {
             return Ok(None);
         };
         // the sweep circle the polar converter measures the NURB's angles on
-        // (`RebuildPolarConverter`): the sweep iso at the generator's start, or at 0.45 of
-        // its range where that one lies on the axis
+        // (`RebuildPolarConverter`): the sweep iso at the generator's start, at 0.45 of its
+        // range where that one lies on the axis, or at its end where that one is too narrow
         let uv = form.natural_uv_domain();
         let sweep_iso = |fraction: f64| -> Result<BSplineCurve> {
             let at = uv.evaluate(fraction, fraction);
@@ -5790,6 +5908,24 @@ impl AnalyticSupport {
             circle = sweep_iso(0.45)?;
             if circle.is_degenerate(k, EFF_ZERO, None)? {
                 return Ok(None);
+            }
+        } else {
+            // the generator's end where its start is so near the axis that a coordinate's
+            // rounding there turns the angles read past the analytic check's tolerance at the
+            // end (#32353), as the polar converter takes it
+            let end = sweep_iso(1.0)?;
+            let start_of = |c: &BSplineCurve| c.evaluate_point(c.natural_interval().min());
+            let (p, q) = (start_of(&circle)?, start_of(&end)?);
+            let off = |p: Vec3| {
+                let d = p - centre;
+                (d - axis * d.dot(axis)).length()
+            };
+            let coordinate = centre
+                .max_dimension()
+                .max(p.max_dimension())
+                .max(q.max_dimension());
+            if start_direction_may_be_lost(off(p), off(q), coordinate) {
+                circle = end;
             }
         }
         let ends = circle.natural_interval();

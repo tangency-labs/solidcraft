@@ -493,7 +493,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .cards(width / t.form_card_width)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, true, |ui| {
-            ui_kit::scope_grow(ui, grow, |ui| {
+            ui_kit::scope_grow(ui, grow, t.form_card_width * 1.5 - t.space_24, |ui| {
                 ui_kit::text(ui, &file, ui_kit::Text::Report("file", false));
                 option_rows(ui, &mut ask.values);
             });

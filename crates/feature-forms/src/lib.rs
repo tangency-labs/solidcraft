@@ -9,6 +9,7 @@ pub mod cage_check;
 pub mod edit;
 pub mod fitting;
 pub mod hierarchy;
+pub mod interpolate;
 pub mod make_symmetric;
 pub mod matching;
 pub mod pipe_network;

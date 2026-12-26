@@ -213,8 +213,9 @@ use crate::geom::geom_utility::p2::{
     evaluate_curve_continuity, frenet_from_derivatives, ContinuityType, CurveEval,
 };
 use crate::geom::global_solver::{
-    resolve_object_zone_tol_3d, Branch, GlobalSolve, GlobalSolver, ObjectZoneTol,
-    PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
+    resolve_object_zone_tol_3d, solve_branch_in_run, Branch, GlobalSolve, GlobalSolver,
+    ObjectZoneTol, PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
+    SortedRun,
 };
 use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::solution_array::{ParameterDomains, Solution, SolutionObject, SolutionType};
@@ -723,9 +724,15 @@ impl Curve {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         Surface::check_curve_evaluation_copy_depth(self, 0)?;
+        Ok(self.snapshot_copy_checked())
+    }
+
+    /// [`Curve::snapshot_copy`] of a curve whose nesting the caller has checked
+    /// (`Surface::check_curve_evaluation_copy_depth`).
+    pub(crate) fn snapshot_copy_checked(&self) -> Self {
         let mut copy = self.clone_exact_bounded();
         copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        copy
     }
 
     /// Exact recursive copy after the caller validates the complete geometry graph.
@@ -4145,6 +4152,9 @@ pub struct CcGlobalSolver<'t, O> {
     pub kernel: Option<&'t Kernel>,
     /// Best feasible distance of a rejected projected-minimum candidate.
     pub(super) rejected_projected_distance: f64,
+    /// How near zero a surface projected crossing must solve; `None`: within the
+    /// search tolerance.
+    pub(super) crossing_accuracy: Option<f64>,
 }
 
 impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
@@ -4163,6 +4173,7 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             curves: None,
             kernel: None,
             rejected_projected_distance: f64::INFINITY,
+            crossing_accuracy: None,
         }
     }
 
@@ -4517,6 +4528,8 @@ pub struct CurvePropertyGs<'t, O> {
     /// owner object, `pCurveNode->GetOwnerObject()`); `None` until set with
     /// [`CurvePropertyGs::with_curve`].
     pub curve: Option<&'t Curve>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    run: Option<SortedRun<O>>,
 }
 
 /// Angle measure of the `MINIMIZE_*ANGLE*` properties for the unit projected
@@ -4564,6 +4577,7 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
             property_value,
             opt_vectors,
             curve: None,
+            run: None,
         }
     }
 
@@ -4975,6 +4989,15 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
 
     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
         self.may_contain_answers(branch)
+    }
+
+    // neither its culls nor its local solves read the list while it is filling
+    fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<O>>> {
+        Some(&mut self.run)
+    }
+
+    fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
+        solve_branch_in_run(self, branch)
     }
 
     fn find_best_subdivision_node(&self, branch: &Branch) -> Result<(usize, bool)> {

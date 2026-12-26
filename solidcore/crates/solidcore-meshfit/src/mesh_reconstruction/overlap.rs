@@ -18,7 +18,8 @@ use solidcore_kernel::{Brep, Result, SolidError};
 
 use super::geometry::normalize;
 use super::{
-    MAX_WALL_WORK, ReconstructionError, ReconstructionKind, TriMesh, fit, invalid, native, parts,
+    MAX_WALL_WORK, Overlaps, ReconstructionError, ReconstructionKind, TriMesh, fit, invalid,
+    native, parts,
 };
 
 /// The most parts joined one Boolean at a time.
@@ -34,7 +35,7 @@ pub(super) enum Shells {
     Overlapping,
 }
 
-/// Unite the parts of `mesh` that share material.
+/// Unite the parts of `mesh` that share material, or with [`Overlaps::Keep`] only say whether any do.
 ///
 /// # Errors
 /// Cancellation, and a kernel stop that no refusal stands for.
@@ -42,6 +43,7 @@ pub(super) fn resolve(
     k: &mut Kernel,
     mesh: &TriMesh,
     tolerance: f64,
+    overlaps: Overlaps,
 ) -> std::result::Result<Shells, ReconstructionError> {
     let Some(solids) = solids(k, mesh)? else {
         return Ok(Shells::Apart);
@@ -55,7 +57,7 @@ pub(super) fn resolve(
     if order.is_empty() {
         return Ok(Shells::Apart);
     }
-    if solids.len() > MAX_UNITED {
+    if overlaps == Overlaps::Keep || solids.len() > MAX_UNITED {
         return Ok(Shells::Overlapping);
     }
     let mut kind = ReconstructionKind::Analytic;
@@ -85,6 +87,9 @@ pub(super) fn resolve(
     let Some(mut body) = result else {
         return Ok(Shells::Apart);
     };
+    // Where two of the parts meet along an edge alone, the union has four faces on that edge and is
+    // not taken: designs saved by 0.72.0 name the faces of such a mesh by its facets, and nothing in
+    // them says so (#38968).
     if !native::is_valid(k, &mut body)? {
         return Ok(Shells::Overlapping);
     }

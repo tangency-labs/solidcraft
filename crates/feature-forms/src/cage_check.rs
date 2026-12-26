@@ -229,12 +229,12 @@ mod tests {
 
     #[test]
     fn a_pipe_branch_has_star_points_at_its_junction_and_its_caps() {
-        use crate::pipe_network::{BranchSettings, Network, PathEdge};
+        use crate::pipe_network::{BranchSettings, EndShape, Network, PathEdge};
         let geometry = solidcraft_kernel::pipe_geometry().unwrap();
         let edge = |key: &str, to: Vec3| PathEdge { key: key.into(), points: vec![Vec3::ZERO, to * 10.0] };
         let network = Network::new(geometry, vec![edge("x", Vec3::X), edge("y", Vec3::Y), edge("z", Vec3::Z)]).unwrap();
         let settings: Vec<_> = (0..3).map(|chain| BranchSettings { chain, diameter: 2.0, samples: 2 }).collect();
-        let pipe = network.build(geometry, &settings, 1).unwrap().cage;
+        let pipe = network.build(geometry, &settings, 1, [EndShape::Soft; 2]).unwrap().cage;
         let found = check(&pipe, &pipe, None, None).unwrap();
         // At density 1 the junction is a cube of 4 by 4 quads a side whose eight corners have
         // three edges. Each of the three branches takes the middle 2 by 2 quads of one side and

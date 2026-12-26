@@ -58,9 +58,11 @@ pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, lo
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
+pub use offset_backend::{KeptRounds, kept_rounds_scope};
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
+pub use ops::cut_in_turn;
 pub use point_path::sweep_point_path_with;
 pub use polyhedron::{draft, draft_faces, offset_faces, shell};
 pub use prism::extrude_planar_regions;
@@ -68,7 +70,7 @@ pub use prism::extrude_planar_regions;
 /// registered kernel first.
 pub use splitface::{
     split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_body_not_continued, split_faces, split_faces_where_crossed,
-    split_faces_with_map,
+    split_faces_with_map, touch_on_plane,
 };
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
@@ -92,6 +94,7 @@ mod distance;
 mod draft_corners;
 mod eval_geometry;
 pub mod exact;
+mod extend_crossing;
 mod face_debug;
 mod face_flux;
 #[cfg(test)]
@@ -295,18 +298,23 @@ pub use blend::BlendFit;
 pub use blend::ChamferSide;
 pub use blend::FilletTurn;
 pub use blend::FitSearch;
+pub use blend::MAX_BLEND_EDGES;
 pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
+pub use blend::blend_edges_along;
 pub use blend::blend_too_large;
 pub use blend::built_fit_note;
+pub use blend::chamfer_angle_builds;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
 pub use blend::chamfer_sides_max_why;
 pub use blend::fillet_g2;
 pub use blend::fillet_g2_corners;
+pub use blend::fillet_g2_corners_removing;
 pub use blend::fillet_g2_with_g2_corners;
+pub use blend::fillet_g2_with_g2_corners_removing;
 pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
 pub use blend::fillet_max_each;
@@ -331,6 +339,7 @@ pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
 pub use blend_variable::fillet_chord;
+pub use blend_variable::fillet_chord_removing;
 pub use blend_variable::fillet_tapered;
 pub use blend_variable::fillet_variable;
 pub use blend_variable::fillet_variable_points;
@@ -588,9 +597,11 @@ pub use ops::transform_matrix;
 pub use ops::union_all;
 pub use ops::union_apart;
 pub use point_path::EdgeLine;
+pub use point_path::PastFace;
 pub use point_path::PointPath;
 pub use point_path::PointPiece;
 pub use point_path::SpaceBezier;
+pub use point_path::Turning;
 pub use point_path::along_path;
 pub use point_path::curve_path;
 pub use point_path::edge_line;
@@ -602,7 +613,10 @@ pub use point_path::piece_spans;
 pub use point_path::point_path_outline;
 pub use point_path::point_path_points;
 pub use point_path::project_onto_face;
+pub use point_path::project_onto_face_with_turns;
+pub use point_path::project_past_face;
 pub use point_path::projection_folds;
+pub use point_path::projection_hidden;
 pub use point_path::sketch_record_curve;
 pub use polybool::faceted_boolean;
 pub use polyhedron::HalfSpace;
@@ -618,7 +632,7 @@ pub use prism::offset_planar_regions;
 pub use prism::subtract_planar_openings;
 pub use prism::{
     BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
-    plane_section_regions, region_place, region_reach_lower, regions_overlap,
+    plane_section_regions, region_place, region_reach_lower, regions_overlap, section_measure,
 };
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
@@ -689,6 +703,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use extend_crossing::extension_crossings;
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
@@ -754,6 +769,7 @@ pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
 pub use step_in::records::records_import_shared_with_workers;
 pub use step_in::records::records_noted;
+pub use step_in::records::records_stating_their_gaps;
 pub use step_in::records::records_text;
 pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
@@ -769,6 +785,7 @@ pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
+pub use step_out::Ap242Edition;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::PmiDatum;
@@ -819,6 +836,7 @@ pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
+pub use surface_kind::extended_rounds;
 pub use surface_kind::face_edge_indices;
 pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
@@ -874,6 +892,7 @@ pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_relimited;
 pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_connected;
 pub use surfaces::loft_sheet_space_with_rails;
@@ -904,6 +923,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
+pub use surfaces::unstitch_edges;
 pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
 pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_path::RailFit;
@@ -936,6 +956,7 @@ pub use topo::cylinder_start_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
 pub use topo::running_on_vertices;
+pub use topo::seam_face_pairs;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
 pub use tspline::fitted_nurbs_region_sheet;
@@ -949,6 +970,7 @@ pub use validation::Checked;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
 pub use validation::NotChecked;
+pub use validation::NotedFolds;
 pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;
@@ -957,6 +979,7 @@ pub use validation::failing_check;
 pub use validation::is_result_only_check_refusal;
 pub use validation::kept_check_intact;
 pub use validation::not_recordable;
+pub use validation::noted_folds;
 pub use validation::validating;
 pub use validation::validating_recorded;
 pub use validity::SmlibCheck;
@@ -973,26 +996,16 @@ pub(crate) use solidcraft_kernel_api::error::{BREP_COORDINATE_CEILING, wrapper_w
 pub use solidcraft_kernel_api::error::{KernelError, Result};
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
-/// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-/// solidcore-ops' (the status a generic kernel failure stands for, `generic_status`, and the one
-/// a `BlendFailed` stands for) that a refusal carries; `None` where it names none.
+/// its words, and what a caller acts on: whether the operation failed without a size or input to
+/// change ([`solidcraft_smlib::Error::is_failed_operation`]), and why an offset was refused.
 pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
-    use solidcore_ops::Error as Ops;
     use solidcraft_smlib::Error as SmError;
-    let status = match error {
-        SmError::Status(s) => Some(*s),
-        SmError::Refused(ops) | SmError::RefusedWithDiagnostic { refusal: ops, .. } => match ops {
-            Ops::BlendFailed { status, .. } => Some(*status),
-            ops => ops.generic_status(),
-        },
-        _ => None,
-    };
     let offset = match error {
         SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
         _ => None,
     };
     // The face is the adapter's to name, in the record's numbering ([`crate::offset_backend`]).
-    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset, face: None }
+    solidcraft_kernel_api::CallError { words: error.to_string(), operation_failed: error.is_failed_operation(), offset, face: None }
 }
 
 /// The interface's cause of solidcore's refusal to move faces, for those it names.
