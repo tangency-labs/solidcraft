@@ -20,6 +20,7 @@ use solidcraft_kernel::{self as kernel, FaceSurface};
 
 use crate::eval::{ModelBody, ModelState};
 use crate::expr::{Kind, Value};
+use crate::weigh::Weight;
 use crate::{DocError, Document, PlaneRef, Result};
 
 /// Something picked to build construction geometry from.
@@ -309,7 +310,37 @@ pub struct Construct {
     /// a plane, a sketch), which keeps it in place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bodies: Vec<String>,
+    /// The placement each of `bodies` is read at, as occurrence ids from the root down, empty for
+    /// the one its component has first. None listed: each is read there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<Vec<u64>>,
+    /// For a center of mass, what each of `bodies` weighs, its density as a share of the densest
+    /// one's, with its own center in the frame of the construction: bodies placed differently don't
+    /// move alike, and the center is found again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<Weight>,
 }
+
+impl Construct {
+    /// A construction built from the bodies `sources` ([`source_bodies`]).
+    pub(crate) fn on(f: &crate::Feature, geom: ConstructGeom, sources: Vec<SourceBody>) -> Construct {
+        let (bodies, mut placements): (Vec<String>, Vec<Vec<u64>>) = sources.into_iter().unzip();
+        if placements.iter().all(Vec::is_empty) {
+            placements.clear();
+        }
+        Construct { feature: f.id, name: f.name.clone(), geom, bodies, placements, weights: Vec::new() }
+    }
+
+    /// Its bodies, each with its placement (see `placements`).
+    pub(crate) fn sources(&self) -> impl Iterator<Item = (&str, &[u64])> {
+        let placement = |i: usize| self.placements.get(i).map_or(&[][..], Vec::as_slice);
+        self.bodies.iter().enumerate().map(move |(i, body)| (body.as_str(), placement(i)))
+    }
+}
+
+/// A body a construction is built from, by its definition's name, and the placement it is read at
+/// ([`Construct::placements`]).
+pub(crate) type SourceBody = (String, Vec<u64>);
 
 /// Everything a reference needs to be resolved.
 pub(crate) struct Ctx<'a> {
@@ -2121,13 +2152,12 @@ fn face_normal_near(b: &ModelBody, face: usize, at: Vec3) -> Result<(Vec3, Vec3)
 /// and the bodies of the constructions it is built from. Empty when any pick is not on a body
 /// (a fixed point, the origin, a plane, a world axis, a sketch) or is not found: such a
 /// construction is held by something a move of the bodies leaves where it is, so it stays.
-pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<SourceBody> {
+    let picked = |b: &ModelBody| vec![(b.definition_name().to_string(), Vec::new())];
+    let mut out: Vec<SourceBody> = Vec::new();
     for g in refs {
-        let found: Vec<String> = match g {
-            GeoRef::Face { at, name, body } => {
-                face_of(ctx.st, *at, name, body).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default()
-            }
+        let found: Vec<SourceBody> = match g {
+            GeoRef::Face { at, name, body } => face_of(ctx.st, *at, name, body).map(|(b, ..)| picked(b)).unwrap_or_default(),
             GeoRef::Edge { at, name } => edge_pick(ctx.st, *at, name)
                 .map(|(b, ..)| b)
                 .or_else(|_| {
@@ -2135,14 +2165,13 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
                     kernel::datum::edge_circle(&body.body, edge)?;
                     Ok::<_, DocError>(body)
                 })
-                .map(|b| vec![b.definition_name().to_string()])
+                .map(picked)
                 .unwrap_or_default(),
-            GeoRef::Vertex { .. } => {
-                point(ctx, g).ok().and_then(|p| vertex_body(ctx.st, p)).map(|b| vec![b.definition_name().to_string()]).unwrap_or_default()
-            }
+            GeoRef::Vertex { .. } => point(ctx, g).ok().and_then(|p| vertex_body(ctx.st, p)).map(picked).unwrap_or_default(),
             GeoRef::Snap { of, .. } => source_bodies(ctx, &[of]),
             GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
-                ctx.st.construct.iter().find(|c| c.feature == feature.0).map(|c| c.bodies.clone()).unwrap_or_default()
+                let built = ctx.st.construct.iter().find(|c| c.feature == feature.0);
+                built.map(|c| c.sources().map(|(body, path)| (body.to_string(), path.to_vec())).collect()).unwrap_or_default()
             }
             _ => Vec::new(),
         };

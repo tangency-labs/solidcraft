@@ -2,10 +2,21 @@
 //! and the construction geometry placed by the mass both read it here, so the two agree.
 
 use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
 use solidcraft_kernel as kernel;
 
+use crate::construct::{Construct, ConstructGeom, SourceBody};
 use crate::eval::{append_warning, joined_bodies};
 use crate::{BodyName, DocError, Document, Feature, FeatureKind, ModelBody, ModelState, Result};
+
+impl Document {
+    /// Whether `name` is a body's own name anywhere in the timeline, one that is suppressed or
+    /// rolled back now too. A step that keeps the name of a body it weighs then means that body,
+    /// and not one that is called so where it is placed (`Block (Part:2)`).
+    pub fn is_own_name(&self, name: &str) -> bool {
+        self.features.iter().any(|f| f.gives_name(name))
+    }
+}
 
 impl FeatureKind {
     /// The bodies this step weighs together, by name: none for a step not placed by the mass.
@@ -25,7 +36,7 @@ impl FeatureKind {
 }
 
 /// What one body adds to a centre of mass.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Weight {
     /// mm³
     pub volume: f64,
@@ -33,6 +44,13 @@ pub struct Weight {
     pub density: f64,
     /// The body's own centre of mass.
     pub centroid: Vec3,
+}
+
+impl Weight {
+    /// The same body moved by `m`.
+    pub(crate) fn moved(&self, m: &crate::Mat) -> Weight {
+        Weight { centroid: crate::apply_point(m, self.centroid), ..*self }
+    }
 }
 
 /// Why a body adds nothing to a centre of mass.
@@ -125,8 +143,19 @@ pub(crate) struct Chosen {
     pub own: String,
     /// Its name as the step's component sees it: a further placement's is `Block (Part:2)`.
     pub seen: String,
+    /// The placement it is chosen at, as occurrence ids from the root down; empty for the body
+    /// itself, where its component is placed first.
+    pub path: Vec<u64>,
     /// The one chosen is gone: an earlier Combine joined it into this one.
     pub joined: bool,
+}
+
+/// A placed body, as [`Document::body_frames_with_source`] lists them.
+type Placed = (String, String, u64, Vec<u64>, crate::Mat);
+
+/// The one of `found`; `None` for more than one, which leaves open which of them is meant.
+fn only<'a>(mut found: impl Iterator<Item = &'a Placed>) -> Option<&'a Placed> {
+    found.next().filter(|_| found.next().is_none())
 }
 
 /// The bodies of `st`, the model step `f` starts from, that `names` choose, in their order. A
@@ -145,34 +174,36 @@ pub(crate) fn chosen(doc: &Document, st: &ModelState, f: &Feature, names: &[Body
     let joined = std::cell::LazyCell::new(|| joined_bodies(doc, st, f));
     let find = |name: &str| {
         if st.body(name).is_some() {
-            return Some(Chosen { own: name.to_string(), seen: name.to_string(), joined: false });
+            return Some(Chosen { own: name.to_string(), seen: name.to_string(), path: Vec::new(), joined: false });
         }
-        let spelled = || {
-            let mut same = placed.iter().filter(|(_, own, _, path, _)| world.is_spelling(name, own, path));
-            same.next().filter(|_| same.next().is_none())
+        let there = |(seen, own, _, path, _): &Placed, joined: bool| Chosen {
+            own: own.clone(),
+            seen: seen.clone(),
+            path: if seen == own { Vec::new() } else { path.clone() },
+            joined,
         };
-        if let Some((seen, own, ..)) = placed.iter().find(|(world, ..)| world == name).or_else(spelled) {
-            return Some(Chosen { own: own.clone(), seen: seen.clone(), joined: false });
+        // A body's own name is never a placed one's, while that body isn't there either.
+        let placed = if doc.is_own_name(name) { &[][..] } else { &placed[..] };
+        let spelled = || only(placed.iter().filter(|(_, own, _, path, _)| world.is_spelling(name, own, path)));
+        if let Some(found) = placed.iter().find(|(world, ..)| world == name).or_else(spelled) {
+            return Some(there(found, false));
         }
         if let Some(base) = joined.get(name) {
-            return Some(Chosen { own: base.to_string(), seen: base.to_string(), joined: true });
-        }
-        if placed.is_empty() {
-            return None;
+            return Some(Chosen { own: base.to_string(), seen: base.to_string(), path: Vec::new(), joined: true });
         }
         // The name a joined body had at the placement where the body it is part of is now.
-        placed.iter().find_map(|(seen, own, component, path, _)| {
-            let here = |(lost, base): (&&str, &&str)| base == own && world.name(lost, *component, path) == name;
-            joined.iter().any(here).then(|| Chosen { own: own.clone(), seen: seen.clone(), joined: true })
-        })
+        let part_of = |own: &String, named: &dyn Fn(&str) -> bool| joined.iter().any(|(lost, base)| base == own && named(lost));
+        let named = placed.iter().find(|(_, own, component, path, _)| part_of(own, &|lost| world.name(lost, *component, path) == name));
+        let spelled = || only(placed.iter().filter(|(_, own, _, path, _)| part_of(own, &|lost| world.is_spelling(name, lost, path))));
+        named.or_else(spelled).map(|found| there(found, true))
     };
     names.iter().map(|name| find(&name.0)).collect()
 }
 
 /// The bodies a step of the timeline weighs, as they are at that step.
 pub(crate) struct Weighed {
-    /// The bodies that count, by the names of their definitions.
-    pub bodies: Vec<String>,
+    /// The bodies that count, each where it is chosen, and what each of them weighs.
+    pub bodies: Vec<SourceBody>,
     pub weights: Vec<Weight>,
 }
 
@@ -191,9 +222,9 @@ impl Weighed {
         names: &[BodyName],
         warning: &mut Option<String>,
     ) -> Result<Self> {
-        let mut found: Vec<&ModelBody> = Vec::new();
+        let mut found: Vec<(&ModelBody, Vec<u64>)> = Vec::new();
         for (name, chosen) in names.iter().zip(chosen(doc, st, f, names)) {
-            let (b, joined) = chosen.and_then(|c| Some((placed.body(&c.seen)?, c.joined))).ok_or_else(|| {
+            let (b, path, joined) = chosen.and_then(|c| Some((placed.body(&c.seen)?, c.path, c.joined))).ok_or_else(|| {
                 DocError::Invalid(format!(
                     "`{name}` is not among the bodies at this step (it was deleted or suppressed, or is made later in the timeline): edit the step and choose its bodies again"
                 ))
@@ -201,20 +232,17 @@ impl Weighed {
             if joined {
                 append_warning(warning, format!("`{name}` is part of `{}` now", b.name));
             }
-            if !found.iter().any(|x| x.name == b.name) {
-                found.push(b);
+            if !found.iter().any(|(x, _)| x.name == b.name) {
+                found.push((b, path));
             }
         }
         let mut out = Weighed { bodies: Vec::new(), weights: Vec::new() };
         let (mut skipped, mut left_out) = (Vec::new(), Vec::new());
-        for b in found {
+        for (b, path) in found {
             match weigh(doc, st, b, Measured::Own) {
                 Ok(w) => {
                     out.weights.push(w);
-                    let own = b.definition_name();
-                    if !out.bodies.iter().any(|x| x == own) {
-                        out.bodies.push(own.to_string());
-                    }
+                    out.bodies.push((b.definition_name().to_string(), path));
                 }
                 // Stopped, not measured: nothing is known about the body.
                 Err(NoWeight::Unmeasured(e)) if kernel::watch::cancelled() => return Err(DocError::Invalid(e)),
@@ -233,7 +261,15 @@ impl Weighed {
         Ok(out)
     }
 
-    pub fn center(&self) -> Result<Vec3> {
-        center(&self.weights).ok_or_else(|| DocError::Invalid("the center of mass of these bodies is not finite".into()))
+    /// The point step `f` puts at their center of mass.
+    pub fn point(mut self, f: &Feature) -> Result<Construct> {
+        let at = center(&self.weights).ok_or_else(|| DocError::Invalid("the center of mass of these bodies is not finite".into()))?;
+        // The center is found again by how dense they are beside each other: later steps have
+        // nothing to do for a material that leaves it where it is.
+        let densest = self.weights.iter().map(|w| w.density).fold(0.0, f64::max);
+        if densest > 0.0 {
+            self.weights.iter_mut().for_each(|w| w.density /= densest);
+        }
+        Ok(Construct { weights: self.weights, ..Construct::on(f, ConstructGeom::Point(at), self.bodies) })
     }
 }

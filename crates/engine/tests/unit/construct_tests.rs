@@ -1240,11 +1240,74 @@ fn a_point_at_the_center_of_mass_follows_a_joined_body_at_its_placement() {
     run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Peg"], "operation": "join"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "timeline.rollback", json!({"position": "end"}));
-    for (s, what) in [(&reopened(&s), "reopened"), (&s, "joined")] {
+    let check = |s: &Session, what: &str, note: &str| {
         let (error, warning) = step_notes(s, "Far");
         assert_eq!(error, None, "{what}");
-        assert!(warning.as_ref().is_some_and(|w| w.contains("`Peg (Part:2)` is part of `Block (Part:2)` now")), "{what}: {warning:?}");
+        assert!(warning.as_ref().is_some_and(|w| w.contains(note)), "{what}: {warning:?}");
         assert!(exactly(point(s, "Far"), Vec3::new(30.0, 210.0, 10.0)), "{what}: 0 to 60 in one body: {:?}", point(s, "Far"));
+    };
+    let short = "`Peg (Part:2)` is part of `Block (Part:2)` now";
+    check(&reopened(&s), "reopened", short);
+    check(&s, "joined", short);
+    // A slash in another name has every placed body named by its key, `Peg` too.
+    run(&mut s, "component.create", json!({"name": "Nut 1/2", "parent": "root", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let by_key = format!("`Peg (Part:2)` is part of `{}` now", at_gone(&s, "Block", "Part:2"));
+    check(&s, "beside a slash", &by_key);
+    check(&reopened(&s), "beside a slash, reopened", &by_key);
+}
+
+/// #36623: a Move of a body takes the point along where the body is weighed. `Part` turned a
+/// quarter about Z has its body move another way there than where it is placed first, and a point
+/// that weighs both placements stands between the two.
+#[test]
+fn a_point_at_the_center_of_mass_goes_with_its_body_at_its_placement() {
+    for turned in [false, true] {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "Peg", "operation": "new"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [200, 0, 0]}));
+        if turned {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "axis": [0, 0, 1], "angle": "90 deg", "origin": [200, 0, 0]}));
+        }
+        // Where `x`, `y` of the part is at its second placement.
+        let there = |x: f64, y: f64| if turned { Vec3::new(200.0 - y, x, 10.0) } else { Vec3::new(200.0 + x, y, 10.0) };
+        weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+        weigh(&mut s, "Peg there", "Peg (Part:2)");
+        run(&mut s, "construct.point.mass_center", json!({"bodies": ["Block", "Block (Part:2)"], "name": "Both"}));
+        run(&mut s, "construct.axis.two_points", json!({"a": {"construct_point": "Far"}, "b": {"construct_point": "Peg there"}, "name": "Line"}));
+        assert!(exactly(point(&s, "Far"), there(10.0, 10.0)), "turned {turned}: {:?}", point(&s, "Far"));
+        // A quarter turn about Z in the part: x, y goes to -y, x.
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Block", "Peg"], "axis": [0, 0, 1], "angle": "90 deg"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let near = Vec3::new(-10.0, 10.0, 10.0);
+        for (s, what) in [(&s, "moved"), (&reopened(&s), "reopened")] {
+            for (name, at) in
+                [("Near", near), ("Far", there(-10.0, 10.0)), ("Peg there", there(-10.0, 40.0)), ("Both", (near + there(-10.0, 10.0)) / 2.0)]
+            {
+                assert!(exactly(point(s, name), at), "turned {turned}, {what}: {name} {:?}, not {at:?}", point(s, name));
+            }
+            let (o, d) = axis(s, "Line");
+            let on = [there(-10.0, 10.0), there(-10.0, 40.0)].into_iter().all(|p| on_line(o, d, p));
+            assert!(on, "turned {turned}, {what}: {o:?} {d:?}");
+        }
+        for body in ["Block", "Block (Part:2)"] {
+            let name = if body == "Block" { "Near" } else { "Far" };
+            let measured = mass_center(&mut s, json!([body]));
+            assert!(exactly(point(&s, name), measured), "turned {turned}: {name} {:?}, not {measured:?}", point(&s, name));
+        }
+        // The placement turned about the point as it was before the move: only the move sees that.
+        let before = there(10.0, 10.0);
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "axis": [0, 0, 1], "angle": "90 deg", "origin": before}));
+        let moved = there(-10.0, 10.0) - before;
+        let at = before + Vec3::new(-moved.y, moved.x, 0.0);
+        let measured = mass_center(&mut s, json!(["Block (Part:2)"]));
+        assert!(exactly(measured, at), "turned {turned}: {measured:?}, not {at:?}");
+        assert!(exactly(point(&s, "Far"), at), "turned {turned}, placement turned: {:?}, not {at:?}", point(&s, "Far"));
+        no_errors(&s);
     }
 }
 
@@ -1468,6 +1531,46 @@ fn a_point_at_the_center_of_mass_of_a_deleted_placement_takes_no_body_of_that_na
         }
         no_errors(&s);
         assert!(exactly(point(&s, "Near"), cube_at(0.0)) && exactly(point(&s, "Far"), cube_at(1.0)), "{what}");
+    }
+}
+
+/// #36623: a new body can be given the name that a placed one has, in the timeline before the step
+/// that weighs the placed one or after it. Each step goes on weighing the body it chose, and fails
+/// while that one is suppressed or once it is deleted: the other is never taken for it.
+#[test]
+fn a_point_at_the_center_of_mass_leaves_a_new_body_with_the_name_of_its_placement() {
+    let placed = "Block (Part:2)";
+    let cube = json!({"length": 10, "width": 10, "height": 10, "corner": [500, 0, 0], "body_name": placed, "operation": "new", "name": "Cube"});
+    for rolled_back in [true, false] {
+        let what = |then: &str| format!("rolled back: {rolled_back}, {then}");
+        let mut s = part_placed_twice();
+        weigh_near_and_far(&mut s, "Block", placed);
+        let key = at_gone(&s, "Block", "Part:2");
+        if rolled_back {
+            run(&mut s, "timeline.rollback", json!({"position": 2}));
+        }
+        run(&mut s, "solid.box", cube.clone());
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let (near, far) = (("Near", &["Block"][..], Some(cube_at(0.0))), ("Far", &[key.as_str()][..], Some(cube_at(1.0))));
+        assert_weighed(&s, &what("made"), &[near, far]);
+        weigh(&mut s, "New", placed);
+        let by_name = [placed];
+        let new = |at: Option<Vec3>| ("New", &by_name[..], at);
+        let there = Some(Vec3::new(505.0, 5.0, 5.0));
+        assert_weighed(&s, &what("weighed"), &[near, far, new(there)]);
+        run(&mut s, "timeline.suppress", json!({"feature": "Cube", "suppressed": true}));
+        // The placed one has the name in the design now, and is chosen by it.
+        weigh(&mut s, "Again", placed);
+        let again = ("Again", &[key.as_str()][..], Some(cube_at(1.0)));
+        assert_weighed(&s, &what("suppressed"), &[near, far, new(None), again]);
+        run(&mut s, "timeline.suppress", json!({"feature": "Cube", "suppressed": false}));
+        assert_weighed(&s, &what("back"), &[near, far, new(there), again]);
+        run(&mut s, "timeline.delete", json!({"feature": "Cube"}));
+        let gone = format!("{placed:?}@occ[]");
+        assert_weighed(&s, &what("deleted"), &[near, far, ("New", &[&gone], None), again]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_weighed(&s, &what("undone"), &[near, far, new(there), again]);
+        no_errors(&s);
     }
 }
 
@@ -1717,6 +1820,48 @@ fn a_point_at_the_center_of_mass_stays_on_a_body_whose_features_move_to_another_
     run(&mut s, "component.move_features", json!({"component": "Other", "features": [block]}));
     assert_weighed(&s, "moved", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Sub:2/Other:1)"], Some(cube_at(1.0)))]);
     no_errors(&s);
+}
+
+/// #36623: weighing bodies doesn't hold them together. The feature of one of them moves to another
+/// component, and the points stay where they are, one in the component it leaves too. A Combine of
+/// the two still refuses.
+#[test]
+fn points_at_the_center_of_mass_let_the_features_of_one_body_move_to_another_component() {
+    for joined in [false, true] {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        let block = run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}))["feature"].clone();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "Peg", "operation": "new"}));
+        run(&mut s, "construct.point.mass_center", json!({"bodies": ["Block", "Peg"], "name": "Own"}));
+        if joined {
+            run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Peg"], "operation": "join"}));
+        }
+        run(&mut s, "component.create", json!({"name": "Other", "parent": "Sub", "grounded": false}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [0, 0, 50], "axis": [0, 0, 1], "angle": "90 deg"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Sub", "translate": [0, 200, 0]}));
+        let to_other = json!({"component": "Other", "features": [block]});
+        if joined {
+            let refused = s.execute("component.move_features", &to_other).unwrap_err().to_string();
+            assert!(refused.contains("split between components"), "{refused}");
+            continue;
+        }
+        run(&mut s, "construct.point.mass_center", json!({"bodies": ["Block (Sub:2/Part:1)", "Peg (Sub:2/Part:1)"], "name": "Far"}));
+        run(&mut s, "component.move_features", to_other);
+        // 0 to 60 along X together, as before.
+        assert_weighed(
+            &s,
+            "moved",
+            &[
+                ("Own", &["Block", "Peg"], Some(Vec3::new(30.0, 10.0, 10.0))),
+                ("Far", &["Block (Sub:2/Other:1)", "Peg (Sub:2/Part:1)"], Some(Vec3::new(30.0, 210.0, 10.0))),
+            ],
+        );
+        let own = |name: &str| s.model.state().bodies.iter().find(|b| b.name == name).map(|b| s.doc.model_body_component(b)).unwrap();
+        assert_ne!(own("Block"), own("Peg"), "each in a component of its own");
+        no_errors(&s);
+    }
 }
 
 /// A folder of its own for the files of one test.

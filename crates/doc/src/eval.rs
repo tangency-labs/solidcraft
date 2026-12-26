@@ -8307,7 +8307,7 @@ fn mass_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
     };
     for chosen in crate::weigh::chosen(doc, st, f, names) {
         // One that is not there fails the step, whatever the materials are.
-        chosen.map(|c| (doc.density(&c.own).to_bits(), doc.adds_mass(&c.own), c.own, c.seen, c.joined)).hash(&mut h);
+        chosen.map(|c| (doc.density(&c.own).to_bits(), doc.adds_mass(&c.own), c.own, c.seen, c.path, c.joined)).hash(&mut h);
     }
     h.finish()
 }
@@ -11740,6 +11740,22 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             return h.finish() | 1;
         }
         _ => {}
+    }
+    // A center of mass the bodies are weighed for goes with them where each is placed, and a turn
+    // of a placement about the point leaves the model before the Move as it was.
+    if let (FeatureKind::Move { bodies, body_features, copy: false, .. }, Some(st)) = (&f.kind, st) {
+        let made: Vec<&str> = body_features.iter().flat_map(|id| st.feature_body_names(id.0)).collect();
+        let moved = |name: &str| bodies.iter().any(|b| *b == name) || made.contains(&name);
+        for c in st.construct.iter().filter(|c| !(c.weights.is_empty() && c.placements.is_empty()) && c.bodies.iter().all(|b| moved(b))) {
+            reads.components.extend(doc.feature(c.feature).map(|g| g.component));
+            for (body, path) in c.sources() {
+                if path.is_empty() {
+                    reads.placed_body(Some(st), body);
+                } else {
+                    reads.paths.push(path.to_vec());
+                }
+            }
+        }
     }
     // A Frame Member's pairs join points on bodies, sketches and construction points of any
     // component, found again in its own frame (#15705): moving any of them moves the member.
@@ -39414,12 +39430,7 @@ fn eval_feature_kind(
             if let Some(note) = Document::at_angle_precision_note(vals, plane) {
                 append_warning(warning, note);
             }
-            st.construct.push(crate::construct::Construct {
-                feature: f.id,
-                name: f.name.clone(),
-                geom: crate::construct::ConstructGeom::Plane(pl),
-                bodies: Vec::new(),
-            });
+            st.construct.push(crate::construct::Construct::on(f, crate::construct::ConstructGeom::Plane(pl), Vec::new()));
             Ok(())
         }
         FeatureKind::ConstructionAxis { def, reverse } => {
@@ -39429,29 +39440,19 @@ fn eval_feature_kind(
             // Reverse direction (#30164): what reads the axis reads it pointing the other way.
             let dir = if *reverse { -dir } else { dir };
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
-            st.construct.push(crate::construct::Construct {
-                feature: f.id,
-                name: f.name.clone(),
-                geom: crate::construct::ConstructGeom::Axis { origin, dir },
-                bodies,
-            });
+            st.construct.push(crate::construct::Construct::on(f, crate::construct::ConstructGeom::Axis { origin, dir }, bodies));
             Ok(())
         }
         FeatureKind::ConstructionPoint { def } => {
             let cst = construction_state(doc, st, f.component)?;
-            let (p, bodies) = if let crate::construct::PointDef::MassCenter { bodies } = def {
-                let weighed = crate::weigh::Weighed::at_step(doc, f, st, &cst, bodies, warning)?;
-                (weighed.center()?, weighed.bodies)
+            let point = if let crate::construct::PointDef::MassCenter { bodies } = def {
+                crate::weigh::Weighed::at_step(doc, f, st, &cst, bodies, warning)?.point(f)?
             } else {
                 let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
-                (crate::construct::resolve_point(&ctx, def)?, crate::construct::source_bodies(&ctx, &def.refs()))
+                let geom = crate::construct::ConstructGeom::Point(crate::construct::resolve_point(&ctx, def)?);
+                crate::construct::Construct::on(f, geom, crate::construct::source_bodies(&ctx, &def.refs()))
             };
-            st.construct.push(crate::construct::Construct {
-                feature: f.id,
-                name: f.name.clone(),
-                geom: crate::construct::ConstructGeom::Point(p),
-                bodies,
-            });
+            st.construct.push(point);
             Ok(())
         }
         FeatureKind::BoundaryFill { tools, tool_features, planes, cells, operation, remove_tools } => {
@@ -42169,36 +42170,52 @@ fn move_threads(st: &mut ModelState, bodies: &[crate::BodyName], m: &Mat) {
 /// bodies alone (`Construct::bodies`) follow; one also held by a fixed point, a plane or another
 /// body stays. The Move's `carry` list takes others along too, and its `leave` list keeps
 /// some of those built on the bodies where they are. `m` is the move in the bodies' own frame; each construction is kept in its
-/// component's frame (`construction_state`), so the move is carried over into that frame.
+/// component's frame (`construction_state`), so the move is carried over into that frame. A center
+/// of mass is found again from its bodies, each moved where it is weighed: two placements of one
+/// body turned differently don't move alike.
 fn move_constructions_with(doc: &Document, st: &mut ModelState, moved: &[crate::BodyName], m: &Mat, carry: &[FeatureId], leave: &[FeatureId]) {
     let frame_of = |feature: u64| {
         let comp = doc.feature(feature).map(|f| f.component).unwrap_or(0);
         if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) }
     };
-    let world: BTreeMap<&str, Mat> =
-        st.bodies.iter().filter(|b| moved.iter().any(|n| *n == b.name)).map(|b| (b.name.as_str(), body_world(doc, b))).collect();
+    let world: BTreeMap<&str, (&ModelBody, Mat)> =
+        st.bodies.iter().filter(|b| moved.iter().any(|n| *n == b.name)).map(|b| (b.name.as_str(), (b, body_world(doc, b)))).collect();
+    let placed_at = |(name, path): (&str, &[u64])| {
+        let (b, first) = world.get(name)?;
+        if path.is_empty() { Some(*first) } else { body_world_at(doc, b, path) }
+    };
     let mut placed = Vec::new();
     for (k, c) in st.construct.iter().enumerate() {
         if leave.iter().any(|f| *f == c.feature) {
             continue;
         }
+        let frame = frame_of(c.feature);
+        // The move of a body placed by `body`, as the construction's frame sees it.
+        let in_frame = |body: &Mat| {
+            let (body_inv, frame_inv) = crate::mat_inverse(body).zip(crate::mat_inverse(&frame))?;
+            Some(crate::mat_mul(&crate::mat_mul(&frame_inv, body), &crate::mat_mul(m, &crate::mat_mul(&body_inv, &frame))))
+        };
+        let on: Option<Vec<Mat>> = c.sources().map(placed_at).collect();
+        if let Some(on) = on.as_ref().filter(|_| !c.weights.is_empty()) {
+            let weights: Option<Vec<_>> = c.weights.iter().zip(on).map(|(w, body)| Some(w.moved(&in_frame(body)?))).collect();
+            if let Some((weights, center)) = weights.and_then(|w| crate::weigh::center(&w).map(|center| (w, center))) {
+                placed.push((k, crate::construct::ConstructGeom::Point(center), weights));
+            }
+            continue;
+        }
         // A carried construction moves in the frame of the first moved body.
         let body = if carry.iter().any(|f| *f == c.feature) {
-            moved.first().and_then(|n| world.get(AsRef::<str>::as_ref(n)))
-        } else if c.bodies.iter().all(|b| world.contains_key(b.as_str())) {
-            c.bodies.first().and_then(|b| world.get(b.as_str()))
+            moved.first().and_then(|n| world.get(AsRef::<str>::as_ref(n))).map(|(_, m)| *m)
         } else {
-            None
+            on.and_then(|on| on.first().copied())
         };
-        let Some(body) = body else { continue };
-        let frame = frame_of(c.feature);
-        let (Some(body_inv), Some(frame_inv)) = (crate::mat_inverse(body), crate::mat_inverse(&frame)) else { continue };
-        let in_frame = crate::mat_mul(&crate::mat_mul(&frame_inv, body), &crate::mat_mul(m, &crate::mat_mul(&body_inv, &frame)));
-        placed.push((k, c.geom.placed(&in_frame)));
+        let Some(in_frame) = body.and_then(|body| in_frame(&body)) else { continue };
+        placed.push((k, c.geom.placed(&in_frame), c.weights.iter().map(|w| w.moved(&in_frame)).collect()));
     }
-    for (k, geom) in placed {
+    for (k, geom, weights) in placed {
         if let Some(c) = st.construct.get_mut(k) {
             c.geom = geom;
+            c.weights = weights;
         }
     }
 }
@@ -42338,6 +42355,14 @@ fn tab_slot_stopped(e: &DocError) -> bool {
 fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
     let m = doc.component_transform(doc.model_body_component(mb));
     doc.model_body_offset(mb).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
+}
+
+/// [`body_world`] at the placement `path` of the body's component, where the design has it;
+/// `None` when that no longer places it.
+fn body_world_at(doc: &Document, mb: &ModelBody, path: &[u64]) -> Option<Mat> {
+    let component = path.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id))?.component;
+    let placement = path_frame(doc, path).filter(|_| component == doc.model_body_component(mb))?;
+    Some(doc.placed_body_frame(mb, &placement))
 }
 
 impl Document {

@@ -66,8 +66,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     if moved_bodies.iter().any(|b| s.doc.body_components.contains_key(b) || s.doc.body_offsets.contains_key(b)) {
         return Err(bad(cmd, "a body that was transferred between components can't be moved with its features"));
     }
-    // A join or boolean whose inputs would end up in two components.
-    for f in &s.doc.features {
+    // A join or boolean whose inputs would end up in two components. A center of mass only weighs
+    // its bodies, wherever they are placed.
+    for f in s.doc.features.iter().filter(|f| f.kind.weighed_bodies().is_empty()) {
         let mut inputs: BTreeSet<String> = f.kind.input_bodies().into_iter().collect();
         inputs.extend(f.participants.iter().cloned());
         let (inside, outside) =

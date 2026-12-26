@@ -1781,6 +1781,8 @@ fn a_projected_plane_of_another_component_lands_where_the_two_planes_meet() {
         name: "Mid".into(),
         geom: crate::construct::ConstructGeom::Plane(built),
         bodies: Vec::new(),
+        placements: Vec::new(),
+        weights: Vec::new(),
     });
     // The sketch stands in the part's frame: its own XY plane.
     let resolved = crate::project::resolve_at(
@@ -1999,6 +2001,8 @@ fn model_plane_resolution_places_both_cached_and_uncached_construction_planes() 
                 name: "Shelf".into(),
                 geom: crate::construct::ConstructGeom::Plane(built),
                 bodies: Vec::new(),
+                placements: Vec::new(),
+                weights: Vec::new(),
             });
         }
         let mut target = solidcraft_sketch::ModelPlane {

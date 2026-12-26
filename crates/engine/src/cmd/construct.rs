@@ -612,12 +612,16 @@ fn weighed_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<BodyName>> {
         if names[..i].contains(name) {
             continue;
         }
-        let mut found = name.as_str();
+        let mut found = name.clone();
         if model.body(name).is_none() {
             let placed = placed.get_or_insert_with(|| s.placed_document().body_frames_with_source(&model));
             match placed.iter().find(|(world, ..)| world == name) {
+                // The step takes a body's own name for that body, one that is suppressed now too.
+                Some((_, own, _, path, _)) if s.active_component == 0 && s.doc.is_own_name(name) => {
+                    found = solidcraft_doc::WorldNames::new(&s.doc, &model).key(own, path);
+                }
                 Some(_) if s.active_component == 0 => {}
-                Some((_, own, owner, ..)) if *owner == s.active_component => found = own,
+                Some((_, own, owner, ..)) if *owner == s.active_component => found.clone_from(own),
                 Some((_, own, ..)) => {
                     return Err(bad(
                         cmd,

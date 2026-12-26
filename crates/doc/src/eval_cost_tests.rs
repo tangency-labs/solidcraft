@@ -20394,7 +20394,8 @@ pub(in crate::eval) mod construction_state {
                 other => panic!("not a datum: {other:?}"),
             };
             let built = shown.construct.iter().find(|c| c.feature == *id).unwrap();
-            assert_eq!(format!("{:?} {:?}", built.geom, built.bodies), format!("{geom:?} {bodies:?}"), "datum {id}");
+            let fresh = crate::construct::Construct::on(doc.feature(*id).unwrap(), geom, bodies);
+            assert_eq!(format!("{built:?}"), format!("{fresh:?}"), "datum {id}");
         }
         (before, after)
     }

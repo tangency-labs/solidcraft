@@ -7785,6 +7785,12 @@ impl Feature {
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
     }
 
+    /// Whether `name` is the own name of a body it makes, or made when it was last built.
+    pub(crate) fn gives_name(&self, name: &str) -> bool {
+        let of_a_member = matches!(&self.kind, FeatureKind::FrameMember { names, .. } if names.values().any(|n| n.trim() == name));
+        of_a_member || self.body_names.iter().chain(&self.kept_names).any(|n| n.trim() == name)
+    }
+
     /// Keep `made`, the names the feature's bodies have now (in the order it builds them), as
     /// its stored names, so they stay as they are whatever comes and goes before it. An Import's
     /// skipped file bodies keep the names stored for them, and so do the solids its reader left
