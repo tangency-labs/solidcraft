@@ -5921,6 +5921,28 @@ fn command_effects_are_explicit_and_independent_of_undo() {
 }
 
 #[test]
+fn a_read_listener_can_query_parameter_dependencies_and_completions() {
+    let mut session = Session::default();
+    session.execute("parameters.add", &json!({"name":"width","expression":"10 mm"})).unwrap();
+    session.execute("parameters.add", &json!({"name":"span","expression":"width * 2"})).unwrap();
+    let before = session.doc.clone();
+    session.plugin_state.listener_design = Some(Some(session.design_token()));
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    let users = host.run_command("parameters.users", &json!({"name":"width"})).unwrap();
+    assert_eq!(users["users"][0]["name"], "span");
+    let graph = host.run_command("parameters.graph", &json!({})).unwrap();
+    assert_eq!(graph["edges"], json!([["span", "width"]]));
+    let complete = host.run_command("parameters.complete", &json!({"prefix":"wid"})).unwrap();
+    assert_eq!(complete["suggestions"][0]["text"], "width");
+    let change = host.run_command("parameters.change", &json!({"name":"width","expression":"5 mm"}));
+    assert!(matches!(change, Err(HostError::PermissionDenied { .. })));
+    assert!(matches!(host.run_command("parameters.export", &json!({})), Err(HostError::PermissionDenied { .. })));
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.doc, before);
+}
+
+#[test]
 fn granted_roots_allow_hidden_ancestors_but_exclude_hidden_descendants() {
     let root = solidcraft_io::vfs::temp_dir().join(".settings/AppData/granted");
     let mut session = Session::default();
