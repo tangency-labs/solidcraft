@@ -12317,6 +12317,32 @@ fn stated_property(id: u64, property: &str, target: u64, context: u64, items: &s
     )
 }
 
+/// The paths of a report's rows have a limit in memory, and one past it is left out before it is put
+/// together: a part whose name is 8 MiB long, with twenty thousand values, would copy 160 GB. Every
+/// value keeps its row, and a warning names the part by the start of its name.
+#[test]
+fn a_long_path_is_not_put_together_for_every_value() {
+    let name = "N".repeat(8 << 20);
+    let mut text = format!("{HEAD}#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n");
+    text += &(block_entities((10, 20, 30)) + &context(20, MILLIMETRES) + &product(50, &name));
+    text += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let centres: Vec<String> = (0..20_000).map(|k| format!("#{}", 200_000 + k)).collect();
+    text += &stated_property(900, "geometric validation property", 54, 20, &centres.join(","));
+    for (k, id) in centres.iter().enumerate() {
+        text += &format!("{id}=CARTESIAN_POINT('centre point',(5.,10.,{}.));\n", 1000 + k);
+    }
+    text += TAIL;
+    let imp = step_import(&text).unwrap();
+    let stated = imp.report.stated.unwrap();
+    assert_eq!((stated.count(StatedStatus::Differs), stated.rows.len(), stated.not_stated), (20_000, 20_000, 0));
+    // Three paths of 8 MiB fit in 32 MiB with what holds them, a fourth does not.
+    let with_path: Vec<usize> = stated.rows.iter().enumerate().filter(|(_, r)| !r.path.is_empty()).map(|(k, _)| k).collect();
+    assert_eq!(with_path, [0, 1, 2]);
+    assert!(stated.rows[..3].iter().all(|r| r.path == [name.as_str()]));
+    let warned = imp.warnings.iter().filter(|w| w.starts_with(&format!("part '{}': the file states its centre at", "N".repeat(200))));
+    assert_eq!(warned.count(), 20_000);
+}
+
 /// The acceptance test of #36633: a block of 10 × 20 × 30 has a volume of 6000, an area of
 /// 2 (200 + 300 + 600) = 2200 and its centre at (5, 10, 15) from its lower corner. The same numbers
 /// in a file in cm or inches are 10 and 25.4 times as large in mm, as is the block, so all three
