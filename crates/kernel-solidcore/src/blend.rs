@@ -872,6 +872,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: 
         && let Some(kept) = attempts::run_opt("app.carried_on.features_kept", || round_with_features_kept(&steps, &blend))?
     {
         return Ok(Some(kept));
+    }
     // A wall lower than its round whose top edge a hole cuts: the round as it is without the hole,
     // open over it (solidcraft#41110). Where that round builds but can't be opened over the hole,
     // none is made with the wall carried on instead: it would end in a ledge along the wall's top.

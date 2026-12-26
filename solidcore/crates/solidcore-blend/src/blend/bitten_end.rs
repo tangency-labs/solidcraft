@@ -11,6 +11,10 @@
 //! side of every wall that meets the face at its mouth, or, where the mouth is made of lines and
 //! arcs that no such corner of walls describes (a slot with round ends), the mouth itself carried
 //! along the face's normal.
+//!
+//! A face may also run on smoothly into a round of its end (solidcraft#39988). A hole over the line
+//! between the two has its mouth on both, and its plug follows both: a strip under the face that
+//! turns down with the round, past the hole's far rim there.
 
 use crate::blend::carried_face::{plane_normal, CarriedFace};
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -18,6 +22,7 @@ use crate::geom::vector2d::Point2;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::prism::profile::{Loop2, Region2, Seg2};
 use crate::query::api_queries::face_get_boundary_loops;
+use crate::query::face::p1::point_on_face;
 use crate::surface::cone::Cone;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -70,9 +75,14 @@ const FACING: f64 = 0.5;
 const SAMPLES: u32 = 16;
 
 /// An edge of the face, in the frame of its slab, in the order of its loop.
+#[derive(Clone)]
 struct Side {
     edge: EdgeId,
+    /// The face it is read on.
+    face: FaceId,
     /// Points along it, its two ends included.
+    space: Vec<Point3>,
+    /// The same over the face's plane.
     points: Vec<Point2>,
     straight: bool,
 }
@@ -86,25 +96,42 @@ impl Side {
         self.points.last().copied().unwrap_or_default()
     }
 
-    fn middle(&self) -> Point2 {
-        let i = self.points.len() / 2;
-        self.points.get(i).copied().unwrap_or_default()
+    fn middle(&self) -> Option<Point3> {
+        self.space.get(self.space.len() / 2).copied()
     }
 }
 
 /// A hole's mouth on the face: its sides in turn, and a point the hole holds.
-struct Mouth<'a> {
-    sides: Vec<&'a Side>,
+struct Mouth {
+    sides: Vec<Side>,
     inside: Point2,
     /// Whether it cuts the end of the face: its first side starts there and its last ends there.
     open: bool,
+    /// Whether it lies across the line between the face and the round of its end: its edges on that
+    /// round are then the last of `sides`.
+    on_round: bool,
 }
 
-/// The line a face ends on, and the direction out of the solid of the face that ends it there.
+/// The line a face ends on, and what ends it there.
 struct End {
     at: Point2,
     dir: Point2,
-    normal: Vec3,
+    past: Past,
+}
+
+/// What a face ends in.
+enum Past {
+    /// A plane, by its direction out of the solid.
+    Plane(Vec3),
+    /// A round of this radius that the face runs into smoothly and that turns down from it.
+    Round(f64),
+}
+
+/// The face beyond one piece of a face's end.
+#[derive(Clone, Copy)]
+enum Beyond {
+    Plane(Vec3),
+    Round(Point3, Vec3, f64),
 }
 
 fn length(p: Point2) -> f64 {
@@ -225,28 +252,69 @@ impl Reading<'_> {
         -self.c.other_side * p.y
     }
 
-    fn side(&self, k: &Kernel, b: &Brep, e: EdgeId, way: OrientType) -> Result<Option<Side>> {
+    fn side(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        face: FaceId,
+        e: EdgeId,
+        way: OrientType,
+    ) -> Result<Option<Side>> {
         let Some(curve) = b.edge(e)?.curve.as_ref() else {
             return Ok(None);
         };
         let span = edge::interval(b, e)?;
-        let mut points = Vec::new();
+        let mut space = Vec::new();
         for i in 0..=SAMPLES {
             let t = f64::from(i) / f64::from(SAMPLES);
             let t = if way == OrientType::Same { t } else { 1.0 - t };
-            points.push(self.flat(curve.evaluate_point(k, span.evaluate(t))?));
+            space.push(curve.evaluate_point(k, span.evaluate(t))?);
         }
+        let points = space.iter().map(|&p| self.flat(p)).collect();
         Ok(Some(Side {
             edge: e,
+            face,
+            space,
             points,
             straight: curve.is_linear(k, self.tol, false)?.linear,
         }))
     }
 
-    /// The face across `e`.
-    fn wall(&self, b: &Brep, e: EdgeId) -> Result<Option<FaceId>> {
-        let faces = edge::faces(b, e, None)?;
-        Ok(faces.into_iter().find(|&f| f != self.c.face))
+    /// The face across `side` from the one it is read on.
+    fn wall(&self, b: &Brep, side: &Side) -> Result<Option<FaceId>> {
+        let faces = edge::faces(b, side.edge, None)?;
+        Ok(faces.into_iter().find(|&f| f != side.face))
+    }
+
+    /// What the face ends in across `side`, a piece of its end along `dir`: a plane beyond a convex
+    /// edge, or a round about a line under the face that is square to the plane at that edge.
+    fn beyond(&self, k: &Kernel, b: &mut Brep, side: &Side, dir: Point2) -> Result<Option<Beyond>> {
+        let Some(top) = self.wall(b, side)? else {
+            return Ok(None);
+        };
+        if let Some(normal) = plane_normal(k, b, top, self.tol)? {
+            if is_concave_edge(k, b, side.edge)? {
+                return Ok(None);
+            }
+            // the face itself lies behind the plane that ends it
+            let inward = self.vector(Point2::new(0.0, self.c.other_side));
+            let normal = if normal.dot(inward) > 0.0 {
+                -normal
+            } else {
+                normal
+            };
+            return Ok((normal.dot(inward).abs() > self.tol).then_some(Beyond::Plane(normal)));
+        }
+        let Some((at, axis, radius)) = cylinder_of(k, b, top)? else {
+            return Ok(None);
+        };
+        let axis = axis.unitize()?;
+        // the axis runs along the end, a radius under it: the round turns down from the face
+        let from = at - self.point(side.start());
+        let aside = from - self.vector(dir) * from.dot(self.vector(dir));
+        let under = (aside + self.up * radius).length() <= self.tol;
+        let along = axis.cross(self.vector(dir)).length() * self.reach <= self.tol;
+        Ok((under && along).then_some(Beyond::Round(at, axis, radius)))
     }
 
     /// The prism of `region` in the face's own frame, from `depth[0]` to `depth[1]` out of it.
@@ -279,36 +347,154 @@ impl Reading<'_> {
         if !in_line || dir.x.abs() < FACING {
             return Ok(None);
         }
-        let mut found: Option<Vec3> = None;
-        for side in [first, second] {
-            let Some(top) = self.wall(b, side.edge)? else {
-                return Ok(None);
-            };
-            let Some(normal) = plane_normal(k, b, top, self.tol)? else {
-                return Ok(None);
-            };
-            if is_concave_edge(k, b, side.edge)? {
-                return Ok(None);
+        let (Some(one), Some(other)) = (
+            self.beyond(k, b, first, dir)?,
+            self.beyond(k, b, second, dir)?,
+        ) else {
+            return Ok(None);
+        };
+        let past = match (one, other) {
+            (Beyond::Plane(n), Beyond::Plane(m)) if (n - m).length() <= 1e-9 => Past::Plane(n),
+            (Beyond::Round(_, _, r), Beyond::Round(_, _, q)) if (r - q).abs() <= self.tol => {
+                Past::Round(r)
             }
-            // the face itself lies behind the plane that ends it
-            let inward = self.vector(Point2::new(0.0, self.c.other_side));
-            let normal = if normal.dot(inward) > 0.0 {
-                -normal
-            } else {
-                normal
-            };
-            if normal.dot(inward).abs() <= self.tol
-                || found.is_some_and(|n| (n - normal).length() > 1e-9)
-            {
-                return Ok(None);
-            }
-            found = Some(normal);
-        }
-        Ok(found.map(|normal| End {
+            _ => return Ok(None),
+        };
+        Ok(Some(End {
             at: first.end(),
             dir,
-            normal,
+            past,
         }))
+    }
+
+    /// The rim of a hole on the round beyond a face's end: the sides of the round's loop between
+    /// `next` and `side`, the two pieces of that end beside the hole. `None` where they don't lie on
+    /// one loop of one face.
+    fn rim_on_round(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        side: &Side,
+        next: &Side,
+    ) -> Result<Option<Vec<Side>>> {
+        let Some(round) = self.wall(b, side)? else {
+            return Ok(None);
+        };
+        if self.wall(b, next)? != Some(round) {
+            return Ok(None);
+        }
+        let loops = face_get_boundary_loops(b, round)?;
+        let mut uses = loops.edges.into_iter().zip(loops.orientations);
+        for &count in &loops.edge_counts {
+            let rim: Vec<(EdgeId, OrientType)> = uses.by_ref().take(count).collect();
+            let Some(first) = rim.iter().position(|(e, _)| *e == next.edge) else {
+                continue;
+            };
+            let mut out = Vec::new();
+            for &(e, way) in rim.iter().cycle().skip(first + 1).take(count) {
+                if e == side.edge {
+                    return Ok((!out.is_empty()).then_some(out));
+                }
+                let Some(on) = self.side(k, b, round, e, way)? else {
+                    return Ok(None);
+                };
+                out.push(on);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The plug of `mouth`, which lies across the line `end` between the face and a round of
+    /// `radius`: a strip under both, from half way between the hole and the edge to past the hole's
+    /// far rim. `None` where it would stand out beside either face, `outline` being the first one's.
+    fn plug_round(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        mouth: &Mouth,
+        end: &End,
+        radius: f64,
+        outline: &Loop2,
+    ) -> Result<Option<Vec<Prism>>> {
+        let dir = self.vector(end.dir);
+        let at = self.point(end.at);
+        // square to the line in the face's plane, away from the edge
+        let out = dir.cross(self.up);
+        let to_edge = self.vector(Point2::new(0.0, self.c.other_side));
+        let (dir, out) = if out.dot(to_edge) > 0.0 {
+            (-dir, -out)
+        } else {
+            (dir, out)
+        };
+        let steep = -out.dot(to_edge);
+        let Some(round) = mouth.sides.last().map(|s| s.face) else {
+            return Ok(None);
+        };
+        let (mut run, mut low, mut turn) = ([f64::INFINITY, f64::NEG_INFINITY], 0.0_f64, 0.0_f64);
+        for p in mouth.sides.iter().flat_map(|s| s.space.iter()) {
+            let d = *p - at;
+            let (s, u) = (d.dot(out), d.dot(self.up));
+            run = [run[0].min(d.dot(dir)), run[1].max(d.dot(dir))];
+            low = low.min(s);
+            if s > 0.0 {
+                turn = turn.max(crate::math::det::atan2(s, u + radius));
+            }
+        }
+        let past = (run[1] - run[0]) * BESIDE;
+        let run = [run[0] - past, run[1] + past];
+        let turn = turn * (1.0 + BESIDE);
+        // half way from the hole to the edge
+        let nearest = self.off_edge(end.at) + low * steep;
+        let low = low - 0.5 * nearest / steep.max(FACING);
+        let thick = (PLUG * self.off_edge(end.at)).min(0.5 * radius);
+        let on_round = |turn: f64| {
+            let (sin, cos) = (crate::math::det::sin(turn), crate::math::det::cos(turn));
+            out * (radius * sin) + self.up * (radius * (cos - 1.0))
+        };
+        for x in run {
+            let foot = self.flat(at + dir * x + out * low);
+            if outline.holds(foot) != Some(true) {
+                return Ok(None);
+            }
+            for share in [0.5, 1.0] {
+                let p = at + dir * x + on_round(turn * share);
+                if point_on_face(k, b, round, p, self.tol)?.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        let center = Point2::new(0.0, -radius);
+        let arc = |radius: f64, start: f64, sweep: f64| Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        };
+        let quarter = TAU / 4.0;
+        let inner = radius - thick;
+        let spoke = |r: f64| {
+            let (sin, cos) = (crate::math::det::sin(turn), crate::math::det::cos(turn));
+            Point2::new(r * sin, r * cos - radius)
+        };
+        let line = |a: Point2, b: Point2| Seg2::Line { a, b };
+        let (top, under) = (Point2::new(low, 0.0), Point2::new(low, -thick));
+        let segs = vec![
+            line(under, top),
+            line(top, Point2::new(0.0, 0.0)),
+            arc(radius, quarter, -turn),
+            line(spoke(radius), spoke(inner)),
+            arc(inner, quarter - turn, turn),
+            line(Point2::new(0.0, -thick), under),
+        ];
+        // `out` × `up` is `dir` or against it
+        let ahead = out.cross(self.up).dot(dir) > 0.0;
+        Ok(Some(vec![Prism {
+            origin: at,
+            x: out,
+            y: self.up,
+            region: region(Loop2 { segs })?,
+            depth: if ahead { run } else { [-run[1], -run[0]] },
+        }]))
     }
 
     /// The thin solid that closes `mouth` under the face, cut at the plane beyond `end` where the
@@ -316,7 +502,7 @@ impl Reading<'_> {
     /// `outline`.
     fn plug(
         &self,
-        mouth: &Mouth<'_>,
+        mouth: &Mouth,
         end: Option<&End>,
         outline: &Loop2,
     ) -> Result<Option<Vec<Prism>>> {
@@ -329,12 +515,24 @@ impl Reading<'_> {
         }
         let past = (x[1] - x[0]) * BESIDE;
         let x = [x[0] - past, x[1] + past];
+        // short of the round the face runs into
+        let (end, room) = match end {
+            Some(End {
+                at,
+                dir,
+                past: Past::Round(_),
+            }) => {
+                let line = |x: f64| self.off_edge(*at + *dir * ((x - at.x) / dir.x));
+                (None, 0.5 * (line(x[0]).min(line(x[1])) - off[1]))
+            }
+            end => (end, f64::INFINITY),
+        };
         // half way down from the hole to the edge, and well past the line the face ends on
         let low = 0.5 * off[0];
         let thick = PLUG * end.map_or(off[1], |end| self.off_edge(end.at).max(off[1]));
         let high = match end {
             Some(_) => 2.0 * off[1] + thick,
-            None => off[1] + past,
+            None => off[1] + past.min(room),
         };
         let across = |u: f64| -self.c.other_side * u;
         let foot = [x[0], x[1]].map(|x| Point2::new(x, across(low)));
@@ -355,8 +553,13 @@ impl Reading<'_> {
         let (a, b) = (across(low), across(high));
         let slab = self.over(rectangle(x, [a.min(b), a.max(b)]), [-thick, 0.0]);
         let mut out = vec![slab];
-        if let Some(end) = end {
-            out.push(behind(self.point(end.at), end.normal, self.reach)?);
+        if let Some(End {
+            at,
+            past: Past::Plane(normal),
+            ..
+        }) = end
+        {
+            out.push(behind(self.point(*at), *normal, self.reach)?);
         }
         Ok(Some(out))
     }
@@ -364,29 +567,26 @@ impl Reading<'_> {
     /// The hole with `mouth` as what lies on its side of every wall there; `None` where a wall is
     /// neither a plane nor a cylinder, or where the walls have more or less in common than the
     /// mouth holds.
-    fn corner_of_walls(
-        &self,
-        k: &Kernel,
-        b: &Brep,
-        mouth: &Mouth<'_>,
-    ) -> Result<Option<Vec<Prism>>> {
+    fn corner_of_walls(&self, k: &Kernel, b: &Brep, mouth: &Mouth) -> Result<Option<Vec<Prism>>> {
         let inside = self.point(mouth.inside);
-        let rim = || mouth.sides.iter().flat_map(|s| s.points.iter());
+        let rim = || mouth.sides.iter().flat_map(|s| s.space.iter());
         let mut walls: Vec<FaceId> = Vec::new();
         let mut out = Vec::new();
         for side in &mouth.sides {
-            let Some(wall) = self.wall(b, side.edge)? else {
+            let Some(wall) = self.wall(b, side)? else {
                 return Ok(None);
             };
             if walls.contains(&wall) {
                 continue;
             }
             walls.push(wall);
-            let on = self.point(side.middle());
+            let Some(on) = side.middle() else {
+                return Ok(None);
+            };
             if let Some(normal) = plane_normal(k, b, wall, self.tol)? {
                 let from = (inside - on).dot(normal);
                 let normal = if from > 0.0 { -normal } else { normal };
-                let within = |p: &Point2| (self.point(*p) - on).dot(normal) <= self.tol;
+                let within = |p: &Point3| (*p - on).dot(normal) <= self.tol;
                 if from.abs() <= self.tol || !rim().all(within) {
                     return Ok(None);
                 }
@@ -401,7 +601,7 @@ impl Reading<'_> {
                 let d = p - at;
                 (d - axis * d.dot(axis)).length()
             };
-            let within = |p: &Point2| aside(self.point(*p)) <= radius + self.tol;
+            let within = |p: &Point3| aside(*p) <= radius + self.tol;
             if aside(inside) >= radius - self.tol || !rim().all(within) {
                 return Ok(None);
             }
@@ -432,17 +632,19 @@ impl Reading<'_> {
     /// square to the face and the mouth is made of lines and circular arcs. One that cuts the
     /// face's end runs on past it between its two outermost sides, two lines that don't close on
     /// each other.
-    fn mouth_carried(&self, k: &Kernel, b: &Brep, mouth: &Mouth<'_>) -> Result<Option<Vec<Prism>>> {
+    fn mouth_carried(&self, k: &Kernel, b: &Brep, mouth: &Mouth) -> Result<Option<Vec<Prism>>> {
         /// How far from square a wall may run.
         const SQUARE: f64 = 1e-6;
         let mut segs = Vec::new();
         for side in &mouth.sides {
-            let Some(wall) = self.wall(b, side.edge)? else {
+            let Some(wall) = self.wall(b, side)? else {
                 return Ok(None);
             };
             let (a, end) = (side.start(), side.end());
             if let Some(normal) = plane_normal(k, b, wall, self.tol)? {
-                if normal.dot(self.up).abs() > SQUARE || !side.straight {
+                // (a wall square to the face is a line over it, whatever its rim on the round is)
+                let bent = !side.straight && side.face == self.c.face;
+                if normal.dot(self.up).abs() > SQUARE || bent {
                     return Ok(None);
                 }
                 segs.push(Seg2::Line { a, b: end });
@@ -511,7 +713,7 @@ fn rims_of(k: &Kernel, b: &mut Brep, reading: &Reading<'_>) -> Result<Option<Vec
     for &count in &loops.edge_counts {
         let mut rim = Vec::new();
         for (e, way) in uses.by_ref().take(count) {
-            let Some(side) = reading.side(k, b, e, way)? else {
+            let Some(side) = reading.side(k, b, reading.c.face, e, way)? else {
                 return Ok(None);
             };
             rim.push(side);
@@ -523,13 +725,13 @@ fn rims_of(k: &Kernel, b: &mut Brep, reading: &Reading<'_>) -> Result<Option<Vec
 
 /// The holes whose mouths are the loops `inner` of a face, those that lie nearer the edge's line
 /// than `contact`. `None` where one is the foot of something that stands on the face.
-fn whole_mouths<'a>(
+fn whole_mouths(
     k: &Kernel,
     b: &mut Brep,
     reading: &Reading<'_>,
-    inner: &'a [Vec<Side>],
+    inner: &[Vec<Side>],
     contact: f64,
-) -> Result<Option<Vec<Mouth<'a>>>> {
+) -> Result<Option<Vec<Mouth>>> {
     let mut out = Vec::new();
     for rim in inner {
         let points = || rim.iter().flat_map(|s| s.points.iter().skip(1));
@@ -545,9 +747,10 @@ fn whole_mouths<'a>(
             (sum + *p, count + 1.0)
         });
         out.push(Mouth {
-            sides: rim.iter().collect(),
+            sides: rim.clone(),
             inside: sum * (1.0 / count),
             open: false,
+            on_round: false,
         });
     }
     Ok(Some(out))
@@ -556,16 +759,25 @@ fn whole_mouths<'a>(
 /// What closes `mouths` and what opens them again. `None` where a plug has no room.
 fn closed_and_open(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     reading: &Reading<'_>,
-    mouths: &[Mouth<'_>],
+    mouths: &[Mouth],
     end: Option<&End>,
     outline: &Loop2,
 ) -> Result<Option<BittenEnd>> {
     let mut plugs = Vec::new();
     let mut holes = Some(Vec::new());
     for mouth in mouths {
-        let Some(plug) = reading.plug(mouth, end, outline)? else {
+        let plug = match end {
+            Some(
+                end @ End {
+                    past: Past::Round(radius),
+                    ..
+                },
+            ) if mouth.on_round => reading.plug_round(k, b, mouth, end, *radius, outline)?,
+            _ => reading.plug(mouth, end, outline)?,
+        };
+        let Some(plug) = plug else {
             return Ok(None);
         };
         plugs.push(plug);
@@ -674,7 +886,7 @@ pub fn bitten_end(
         .collect();
     let outline = polygon(&corners);
 
-    let mut mouths: Vec<Mouth<'_>> = Vec::new();
+    let mut mouths: Vec<Mouth> = Vec::new();
     let mut end: Option<End> = None;
     let mut at = 0;
     while let Some(side) = around.get(at) {
@@ -704,10 +916,20 @@ pub fn bitten_end(
                 break;
             }
             let inside = (side.end() + next.start()) * 0.5;
+            let on_round = match line.past {
+                Past::Plane(_) => Vec::new(),
+                Past::Round(_) => match reading.rim_on_round(k, b, side, next)? {
+                    Some(rim) => rim,
+                    None => return Ok(None),
+                },
+            };
+            let across = !on_round.is_empty();
+            let sides = std::mem::take(&mut skipped).into_iter().cloned();
             mouths.push(Mouth {
-                sides: std::mem::take(&mut skipped),
+                sides: sides.chain(on_round).collect(),
                 inside,
-                open: true,
+                open: !across,
+                on_round: across,
             });
             end = Some(line);
             at += step;
