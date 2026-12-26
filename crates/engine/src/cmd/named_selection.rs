@@ -97,7 +97,23 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
     for (k, it) in items.iter().enumerate() {
         selectable(s, it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
     }
+    // An item given twice is kept once, as `select.set` selects it once (#41338).
+    let mut listed = std::collections::HashSet::new();
+    let items = items.into_iter().filter(|it| listed.insert(selected_as(s, it))).collect();
     Ok(with_references(s, items))
+}
+
+/// What `select.set` makes of an item, as text to compare items by; the item itself where it makes
+/// nothing of it (one marked `gone`, whose body's name another body may have now).
+fn selected_as(s: &Session, item: &Value) -> String {
+    if item.get("gone").and_then(Value::as_bool) == Some(true) {
+        return item.to_string();
+    }
+    let mut probe = item.clone();
+    if let Some(o) = probe.as_object_mut() {
+        o.remove("made_by");
+    }
+    super::edit::selection_item(s, probe).ok().and_then(|sel| serde_json::to_string(&sel).ok()).unwrap_or_else(|| item.to_string())
 }
 
 /// An item is kept only when `select.set` would take it now, so applying the selection later does
@@ -442,4 +458,39 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     reply("named_selection.list", SelectionListResult { selections: s.doc.named_selections.clone(), param_warnings: Vec::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::Session;
+
+    /// #41338: an item given twice was kept twice and counted as two. It is kept once, in the
+    /// order given, however it is written; two bodies, or a body and its face, stay two items.
+    #[test]
+    fn an_item_given_twice_is_kept_once() {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+                .unwrap();
+        }
+        let body = |name: &str| json!({"type": "body", "name": name});
+        let face = json!({"type": "face", "body": "A", "index": 0});
+        for (items, kept) in [
+            (json!([body("A"), body("A")]), vec!["body"]),
+            (json!([body("B"), body("A"), body("B")]), vec!["body", "body"]),
+            (json!([face, body("A"), face]), vec!["face", "body"]),
+        ] {
+            let saved = s.execute("named_selection.save", &json!({"items": items})).unwrap();
+            assert_eq!(saved["count"], kept.len(), "{items}: {saved}");
+            let stored = s.doc.named_selections.last().unwrap().items.clone();
+            assert_eq!(stored.iter().map(|it| it["type"].as_str().unwrap()).collect::<Vec<_>>(), kept, "{items}");
+            assert_eq!(stored[0]["type"], items[0]["type"], "{items}: the first stays first");
+            let applied = s.execute("named_selection.apply", &json!({"selection": saved["selection"]})).unwrap();
+            assert_eq!((&applied["selected"], &applied["skipped"]), (&json!(kept.len()), &json!(0)), "{items}: {applied}");
+        }
+        let updated = s.execute("named_selection.update", &json!({"selection": s.doc.named_selections[0].name, "items": [body("B"), body("B")]}));
+        assert_eq!(updated.unwrap()["count"], 1);
+    }
 }
