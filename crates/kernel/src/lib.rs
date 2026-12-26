@@ -49,8 +49,8 @@ pub use solidcraft_kernel_api::measure::ParallelTurnError;
 /// every write refused.
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::step_export::{
-    Ap242Edition, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
-    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, StepExport, StepHeader, StepPmi,
+    Ap242Edition, ExportHole, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier,
+    PmiSize, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, StepExport, StepHeader, StepPmi,
 };
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
@@ -90,7 +90,7 @@ pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_g
 #[cfg(not(feature = "solidcore"))]
 pub use stub::export::{
     ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export, step_export_bodies, step_export_bodies_with_pmi,
-    step_export_products, step_export_with_face_ids,
+    step_export_part, step_export_products, step_export_products_with_holes, step_export_with_face_ids,
 };
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
