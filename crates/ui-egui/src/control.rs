@@ -1781,7 +1781,9 @@ fn ui_triad(app: &SolveApp) -> Outcome {
 
 /// `ui.confirm {accept?}`: the Delete confirmation.
 fn ui_confirm(app: &mut SolveApp, q: params::Confirm) -> Outcome {
-    let Some(a) = q.accept else { return ok(json!({"pending": app.menu.confirm.as_ref().map(|c| c.report.clone())})) };
+    let Some(a) = q.accept else {
+        return ok(json!({"pending": app.menu.confirm.as_ref().filter(|c| c.session == app.session.uid).map(|c| c.report.clone())}));
+    };
     if crate::delete::confirm(app, a) { ok(json!({"accepted": a})) } else { err("nothing is waiting for a confirmation") }
 }
 
