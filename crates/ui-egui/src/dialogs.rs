@@ -837,7 +837,7 @@ pub(crate) const HOLE_FACES: Accept = PLANAR_FACES | FACES | selection::POINTS;
 /// The Hole dialog's optional Target Bodies input (#25466): lets the user choose which bodies the
 /// hole cuts instead of leaving the choice to the command's automatic scope.
 fn hole_targets_input() -> SelInput {
-    SelInput::new(targets::TARGETS, BODIES, true).tip("ui.hole_targets_tip")
+    SelInput::new(targets::TARGETS, selection::BODY_OR_FEATURE, true).tip("ui.hole_targets_tip")
 }
 
 /// The Single hole placement's inputs: the face, up to two reference edges (#37), and the optional
@@ -2831,6 +2831,8 @@ impl Dialog {
             Kind::PathPlane { t, .. } => ("Position (0 to 1)", ValueKind::Unitless, t),
             Kind::Rib { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
             Kind::Emboss { depth, .. } => ("Depth", ValueKind::Length, depth),
+            // An evenly spaced pattern has no step to type: the path gives it.
+            Kind::PathPattern { .. } if even_path_spacing(&self.extra) => return None,
             Kind::PathPattern { spacing, .. } => {
                 (if self.extra.contains_key("distance") { "Distance" } else { "Spacing" }, ValueKind::Length, spacing)
             }
@@ -6703,6 +6705,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 missing: gone,
                 lit,
                 turn: Some(&turn_at),
+                rows: None,
             }),
             colour: None,
         };
@@ -6760,6 +6763,7 @@ impl PickSlot {
                 missing: 0,
                 lit: None,
                 turn: Some(&*self.list_turn),
+                rows: None,
             }),
             colour: None,
         }
@@ -6991,6 +6995,15 @@ pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
 
 pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
     [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
+
+/// The extra of a Pattern on Path whose copies are spread evenly over the path
+/// (`solid.pattern.path`'s `even_spacing`): set when such a pattern is edited.
+const EVEN_SPACING: &str = "even_spacing";
+
+/// Whether a Pattern on Path dialog's `extra` keeps the pattern evenly spaced ([`EVEN_SPACING`]).
+fn even_path_spacing(extra: &serde_json::Map<String, Value>) -> bool {
+    extra.get(EVEN_SPACING).and_then(Value::as_bool) == Some(true)
+}
 
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
@@ -8824,7 +8837,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Translated footer actions wider than the card widen it too, so they stay in one row (#29323).
         let actions_width = ctx.data(|data| data.get_temp::<f32>(crate::ui_kit::Panel::actions_width_key(grow_key))).unwrap_or(0.0);
         let actions_width = actions_width.min((vp.width() - t.space_24).max(0.0));
-        panel.width((card_width(&d) + label_grow).max(actions_width).min(max_width)).grow_label(grow_key)
+        let base_width = card_width(&d);
+        panel.width((base_width + label_grow).max(actions_width).min(max_width)).grow_label(grow_key, base_width)
     };
     let x = panel.bounded_anchor(ctx).x;
     let width = panel.width.min(drag_bounds.width().max(0.0));
@@ -12888,8 +12902,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(1, "the path")?;
             let mut p = json!({"count": count});
             put_path(app, sels(d, 1), &mut p)?;
-            // A saved extent stays first-to-last distance when the quantity changes.
-            p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
+            // A saved extent stays first-to-last distance when the quantity changes. An evenly
+            // spaced pattern sends neither: its `even_spacing` goes with the other extras.
+            if !even_path_spacing(&d.extra) {
+                p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
+            }
             if *fraction {
                 put(&mut p, &[("start_fraction", start_fraction)]);
             } else {
@@ -13359,7 +13376,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 if let Some(targets_input) = d.inputs.iter().find(|i| i.label == targets::TARGETS) {
                     if !targets_input.items.is_empty() {
-                        params["targets"] = json!(targets_input.items.body_names());
+                        put_bodies_and_features(&mut params, &targets_input.items, "targets", "target_features", None);
                     } else if d.editing.is_some() {
                         if let Some(wildcard) = d.extra.get("participants") {
                             params["participants"] = wildcard.clone();
@@ -14366,9 +14383,9 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
                 // Each loop with its own saved sides, which pick its region when a change made a
                 // twin bounded by the same curves (#23291).
                 let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
-                // A loop no region has exactly any more shows what the feature builds from it (#29098).
+                // A loop no region has exactly any more shows what the feature builds from it (#29098),
+                // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
                 match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
-                    Ok((found, notes)) if notes.is_empty() => found.into_iter().take(1).collect(),
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),
                 }
@@ -15801,12 +15818,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 });
                 let shown = |p: Vec3| shown_on.as_deref().map_or(p, |b| stored_on(&frames, b, p));
                 let uniform = setbacks.iter().all(|c| c.distance == first.distance);
-                let at_corners =
-                    corners.len() == setbacks.len() && setbacks.iter().all(|c| corners.iter().any(|v| v.dist(shown(c.vertex.0)) < VERTEX_TOLERANCE));
+                // Each vertex where its corner is now, as the fillet's evaluation finds it.
+                let followed = solidcraft_engine::doc::followed_setbacks(&s.doc, &s.model.state_before(f.id), &f).unwrap_or_default();
+                let now: Vec<Vec3> =
+                    setbacks.iter().enumerate().map(|(i, c)| shown(followed.get(i).copied().flatten().unwrap_or(c.vertex.0))).collect();
+                let at_corners = corners.len() == setbacks.len() && now.iter().all(|p| corners.iter().any(|v| v.dist(*p) < VERTEX_TOLERANCE));
                 match &mut d.kind {
                     Kind::Fillet { setback, .. } if !corner.is_rolling() && uniform && at_corners => *setback = Some(first.distance.to_string()),
                     _ => {
-                        let saved = setbacks.iter().map(|c| json!({"vertex": pt3(shown(c.vertex.0)), "distance": c.distance.to_string()}));
+                        let saved = setbacks.iter().zip(&now).map(|(c, p)| json!({"vertex": pt3(*p), "distance": c.distance.to_string()}));
                         d.extra.insert("setbacks".into(), Value::Array(saved.collect()));
                     }
                 }
@@ -16226,12 +16246,18 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // Restore participating bodies into Target Bodies (#25466). A wildcard `["*"]`
             // (every body) is kept in `extra` so an unchanged edit preserves it while picking
             // explicit bodies overrides it.
-            if f.participants.iter().any(|b| b == "*") {
+            if f.participants.iter().any(|b| b == "*") && f.participant_features.is_empty() {
                 d.extra.insert("participants".into(), json!(f.participants));
-            } else if !f.participants.is_empty()
+            } else if (!f.participants.is_empty() || !f.participant_features.is_empty())
                 && let Some(input) = d.inputs.iter_mut().find(|i| i.label == targets::TARGETS)
             {
-                input.items = f.participants.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+                input.items = f
+                    .participants
+                    .iter()
+                    .filter(|b| *b != "*")
+                    .map(|name| Sel::Body { name: name.clone() })
+                    .chain(f.participant_features.iter().map(|id| Sel::Feature { id: id.0 }))
+                    .collect();
             }
             d
         }
@@ -16746,6 +16772,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     skip,
                     skip_members,
                     straight_spacing,
+                    even_spacing,
                     ..
                 } => {
                     let mut d = start("solid.pattern.path")?;
@@ -16763,7 +16790,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert("flip".into(), json!(flip));
                     d.extra.insert("orientation".into(), json!(if *orient { "path" } else { "identical" }));
                     d.extra.insert("spacing_measured".into(), json!(if *straight_spacing { "straight" } else { "along_path" }));
-                    if *extent {
+                    if *even_spacing {
+                        // Its step is worked out from the path at each rebuild: the edit keeps that.
+                        d.extra.insert(EVEN_SPACING.into(), json!(true));
+                    } else if *extent {
                         d.extra.insert("distance".into(), json!(spacing));
                     }
                     d
