@@ -1291,6 +1291,9 @@ pub(crate) struct SketchEntry {
     /// Set for a sketch opened with Edit Sketch: how many redo steps there were then, so Undo can tell
     /// that nothing was done or undone in it since (#29572). None for a sketch just created.
     pub(crate) edit_redo_len: Option<usize>,
+    /// The sketch was made here (`sketch.create`) and has been open since, so the timeline stands
+    /// where the user put it: what is there is all shown ([`Session::body_removed_later`]).
+    pub(crate) created: bool,
     /// A temporary editor rollback, restored by the engine even without a window.
     pub(crate) restore_marker: Option<Option<usize>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,

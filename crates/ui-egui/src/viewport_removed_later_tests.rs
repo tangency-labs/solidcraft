@@ -52,3 +52,16 @@ fn the_bodies_folder_leaves_out_a_body_deleted_later() {
     app.edit_sketch(sketch);
     assert_eq!(names(&app), ["Kept"], "the body is not listed with an eye that cannot show it");
 }
+
+/// #39211: a new sketch at a marker rolled back by hand hides nothing that is there.
+#[test]
+fn a_new_sketch_at_a_rolled_back_marker_draws_and_lists_every_body_there() {
+    let mut app = app();
+    let end = triangles(&app);
+    app.session.execute("timeline.roll_to", &json!({"feature": "Edited"})).unwrap();
+    let there = triangles(&app);
+    assert!(there > end, "both blocks are drawn at the marker");
+    app.session.execute("sketch.create", &json!({"plane": "XY", "offset": "40 mm", "name": "New"})).unwrap();
+    assert_eq!(triangles(&app), there);
+    assert_eq!(crate::browser::body_rows(&app).into_iter().collect::<Vec<_>>(), ["Kept", "Gone"]);
+}
