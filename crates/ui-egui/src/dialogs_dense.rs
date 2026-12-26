@@ -1082,6 +1082,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             };
             fields.push(Field::toggle("pmi", tr!(app, "step_export.pmi"), pmi).enabled(has).target("dialog:step:pmi"));
             fields.push(Field::content("step_pmi_help", crate::tool_form::Content::Note(help)));
+            let textures = app.session.doc.annotations.planes.iter().map(|p| p.textures.len()).sum::<usize>();
+            let left_out = tr!(app, "step_export.textures_left_out", count = &textures.to_string());
+            if textures > 0 {
+                fields.push(Field::content("step_textures_help", crate::tool_form::Content::Note(&left_out)));
+            }
             let editions = ["step_export.edition_1", "step_export.edition_3", "step_export.edition_4"];
             fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
             fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));

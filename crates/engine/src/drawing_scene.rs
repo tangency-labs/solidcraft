@@ -133,6 +133,7 @@ mod kept;
 use kept::{Kept, KeptFill, KeptLines, KeptSketch};
 pub mod sketch;
 pub mod symbol;
+pub mod texture;
 pub use marks::CENTRE_MARK_OVERSHOOT_MM;
 use marks::Mark;
 #[path = "drawing_scene_gdt.rs"]

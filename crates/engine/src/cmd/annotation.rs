@@ -79,10 +79,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("plane: id; set: {name?, hidden?} → what changed. One undo step if changed."),
     CommandSpec::new(PLANE_DELETE, "Delete Annotation Plane", crate::checked!("annotation.plane.delete", plane_delete))
         .icon("delete").contract(&PLANE_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("plane: id → removed, with its dimensions, frames, datums and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
+        .params("plane: id → removed, with its dimensions, frames, datums, surface textures and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
     CommandSpec::new(PLANE_LIST, "List Annotation Planes", crate::checked!("annotation.plane.list", plane_list))
         .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
-        .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
+        .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, textures, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
         .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
@@ -115,10 +115,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("component?: id; pick: surface (a face or an edge) | size (a size dimension); characteristic → as drawing.gdt.choices: the component's standard, each characteristic with why_not, the options with why_not, needs_datum, the component's datum letters and the next free one. Or, in place of pick, plane: id; controls (as annotation.frame.add); datums?: [{letters}], in the frame's order (default: whichever of the component's fits) → the same for the picked face, edge or dimension itself, read off the exact model: shape (flat_face|cylinder_face|cone_face|sphere_face|torus_face|freeform_face|straight_edge|round_edge|diameter|width|unknown), and on a choice that doesn't fit it why_not and rule (shape_mismatch|self_datum|angle_mismatch|no_datum_axis|zone_shape, as annotation.check names them), or unchecked: why that can't be told. annotation.frame.add still accepts a choice a rule objects to; it refuses only a why_not without a rule. Read-only."),
     CommandSpec::new(LIST, "List Annotations", crate::checked!("annotation.list", list))
         .icon("list").noundo().read_only().contract(&LIST_CONTRACT).output(output_schema_for::<ListResult>)
-        .params("component?: id; plane?: id; kind?: frame|datum|dimension → items: [{kind, id, plane, component, record, text, references: [{kind: face|edge, body, name, path}], status, attention, frames}]: every frame, datum and plane dimension, with the faces and edges it references by persistent name. Read-only."),
+        .params("component?: id; plane?: id; kind?: frame|datum|dimension|texture → items: [{kind, id, plane, component, record, text, references: [{kind: face|edge, body, name, path}], status, attention, frames}]: every frame, datum, plane dimension and surface texture, with the faces and edges it references by persistent name. Read-only."),
 ];
 
-fn json(value: impl serde::Serialize) -> Result<Value> {
+pub(super) fn json(value: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(EngineError::from)
 }
 
@@ -191,6 +191,7 @@ fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
         sketch: solidcraft_sketch::Sketch::new(),
         frames: Vec::new(),
         datums: Vec::new(),
+        textures: Vec::new(),
         hidden: false,
     };
     let status = s.doc.annotation_plane_status(&s.model, &plane);
@@ -217,6 +218,7 @@ fn plane_reply(s: &Session, id: u64) -> Result<PlaneResult> {
         frames: plane.frames.len(),
         datums: plane.datums.len(),
         dimensions: plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).count(),
+        textures: plane.textures.len(),
         hidden: plane.hidden,
     })
 }
@@ -255,7 +257,7 @@ fn plane_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, &s.doc.units);
     let doc = s.doc_mut();
     doc.annotations = after;
-    // The notes on it go with it, as its frames and datums do.
+    // The notes on it go with it, as its frames, datums and textures do.
     doc.notes.retain(|note| note.plane != Some(id));
     json(ChangeResult { id, changed: vec!["removed".into()], needs_attention, dry_run: false })
 }
@@ -299,7 +301,13 @@ fn plane_list(s: &mut Session, p: &Value) -> Result<Value> {
 /// `controls` as the record saves it, read on `plane`: refused when it names nothing, or not one
 /// thing, or a dimension that isn't a size dimension on the plane. A point is looked for on the parts
 /// where `placed`, the design or the design as it is shown, has them.
-fn read_controls(s: &Session, placed: &Document, plane: &AnnotationPlane, controls: &ModelControlsParam, cmd: &str) -> Result<ModelControls> {
+pub(super) fn read_controls(
+    s: &Session,
+    placed: &Document,
+    plane: &AnnotationPlane,
+    controls: &ModelControlsParam,
+    cmd: &str,
+) -> Result<ModelControls> {
     let controls = match controls {
         ModelControlsParam::Face(face) => {
             let named = placed.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(cmd, e.to_string()))?;
@@ -353,7 +361,7 @@ pub(super) fn standard_of(s: &Session, component: u64) -> Standard {
     s.doc.annotations.standard_in_use(component, &s.doc.units)
 }
 
-fn plane_of(s: &Session, id: u64, cmd: &str) -> Result<AnnotationPlane> {
+pub(super) fn plane_of(s: &Session, id: u64, cmd: &str) -> Result<AnnotationPlane> {
     s.doc.annotations.plane(id).cloned().ok_or_else(|| bad(cmd, format!("no annotation plane {id}")))
 }
 
@@ -454,7 +462,7 @@ fn frame_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The faces and edges `controls` references, by persistent name.
-fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
+pub(super) fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
     match controls {
         ModelControls::Face { face, .. } => {
             vec![ReferenceResult { kind: "face".into(), body: face.body.clone(), name: face.name.clone(), path: face.path.clone() }]
@@ -480,7 +488,7 @@ pub(super) fn reference_status<'n>(s: &Session, plane: &AnnotationPlane, now: im
 
 /// Why record `id` needs attention, in sentences: its reference's status first, then the findings.
 /// `now` as [`reference_status`] takes it.
-fn attention<'n>(
+pub(super) fn attention<'n>(
     s: &Session,
     annotations: &solidcraft_doc::annotations::Annotations,
     plane: &AnnotationPlane,
@@ -816,6 +824,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         if wants(KindParam::Frame) {
             for frame in &plane.frames {
                 items.push(frame_item(s, annotations, plane, || &now, frame)?);
+            }
+        }
+        if wants(KindParam::Texture) {
+            for texture in &plane.textures {
+                items.push(super::annotation_texture::texture_reply(s, annotations, texture.id)?);
             }
         }
     }

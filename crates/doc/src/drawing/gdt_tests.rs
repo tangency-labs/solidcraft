@@ -354,8 +354,120 @@ fn model_plane() -> crate::annotations::AnnotationPlane {
             at: [0.0, -10.0],
             letters: "A".into(),
         }],
+        textures: Vec::new(),
         hidden: false,
     }
+}
+
+/// Every kind of indication the surface texture record holds (#7258): each parameter in each sense
+/// with each acceptance rule, each ASME unit with and without a minimum, and each symbol, lay,
+/// process and all-round mark.
+fn every_indication() -> Vec<solidcraft_geom::surface_texture::Indication> {
+    use solidcraft_geom::surface_texture::*;
+    use {AcceptanceRule as Rule, AsmeParameter as Asme, IsoParameter as Iso, ToleranceType as Sense};
+    let mut specifications = Vec::new();
+    for parameter in [Iso::Ra, Iso::Rz, Iso::Rp, Iso::Rv, Iso::Rq, Iso::Rmax, Iso::Rt, Iso::Pt] {
+        for acceptance in [Rule::Maximum, Rule::SixteenPercent, Rule::Median] {
+            let line = |tolerance, limit_um| IsoParameterLine { parameter, tolerance, limit_um, acceptance };
+            specifications.push(vec![line(Sense::Upper, 0.8)]);
+            specifications.push(vec![line(Sense::Upper, 0.8), line(Sense::Lower, 0.1)]);
+        }
+    }
+    let mut specifications: Vec<Specification> = specifications.into_iter().map(|lines| Specification::Iso21920_1_2021 { lines }).collect();
+    for unit in [AmplitudeUnit::Micrometre, AmplitudeUnit::Microinch] {
+        for parameter in [Asme::Ra, Asme::Rq, Asme::Rz, Asme::Rt, Asme::Rp, Asme::Rv] {
+            for minimum in [None, Some(0.1)] {
+                specifications.push(Specification::AsmeY14_36_2018 { unit, lines: vec![AsmeParameterLine { parameter, maximum: 0.3, minimum }] });
+            }
+        }
+    }
+    let plain = |specification| Indication { specification, kind: SymbolKind::AnyProcess, lay: None, process: None, all_round: false };
+    let first = specifications.first().cloned().unwrap();
+    let mut all: Vec<Indication> = specifications.into_iter().map(plain).collect();
+    for kind in [SymbolKind::RemovalRequired, SymbolKind::RemovalProhibited] {
+        all.push(Indication { kind, ..plain(first.clone()) });
+    }
+    for lay in [Lay::Parallel, Lay::Perpendicular, Lay::Crossed, Lay::Multidirectional, Lay::Circular, Lay::Radial, Lay::Particulate] {
+        all.push(Indication { lay: Some(lay), ..plain(first.clone()) });
+    }
+    all.push(Indication { process: Some("ground / geschliffen / 研削".into()), all_round: true, ..plain(first) });
+    all
+}
+
+/// [`model_plane`] with every indication on its datum's face, each its own texture from id 100.
+fn textured_plane() -> crate::annotations::AnnotationPlane {
+    let mut plane = model_plane();
+    let controls = plane.datums[0].controls.clone();
+    plane.textures = every_indication()
+        .into_iter()
+        .enumerate()
+        .map(|(i, indication)| crate::annotations::ModelTexture { id: 100 + i as u64, controls: controls.clone(), at: [40.0, 40.0], indication })
+        .collect();
+    plane
+}
+
+/// #36560: every kind of surface texture record is the same after the design is saved and opened,
+/// down to the last digit of its value, and its ids are the design's.
+#[test]
+fn every_kind_of_surface_texture_survives_saving() {
+    let mut doc = crate::Document::new("Plate");
+    doc.annotations.planes.push(textured_plane());
+    // 8 ISO parameters × 3 rules × (one limit, two limits), 2 units × 6 ASME parameters × (maximum,
+    // range), 2 more symbols, 7 lays and one with a process and the all-round mark.
+    assert_eq!(doc.annotations.planes[0].textures.len(), 48 + 24 + 2 + 7 + 1);
+    let json = serde_json::to_string(&doc).unwrap();
+    let back: crate::Document = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.annotations, doc.annotations);
+    assert_eq!(serde_json::to_string(&back).unwrap(), json);
+    assert_eq!(back.annotations.texture(181).map(|(p, t)| (p.id, t.indication.all_round)), Some((10, true)));
+    assert_eq!(back.next_item_id().unwrap(), 182);
+    // Annotations without one are written as before: a release that doesn't know textures reads them.
+    doc.annotations.planes[0].textures.clear();
+    assert!(!serde_json::to_string(&doc.annotations).unwrap().contains("textures"));
+}
+
+#[test]
+fn a_surface_texture_keeps_the_records_rules() {
+    use crate::annotations::{Annotations, ModelControls};
+    use solidcraft_geom::surface_texture::Specification;
+    let valid = Annotations { planes: vec![textured_plane()], ..Annotations::default() };
+    valid.validate().unwrap();
+    // A texture alone is nothing STEP's semantic PMI can hold.
+    let mut only = valid.clone();
+    only.planes[0].frames.clear();
+    only.planes[0].datums.clear();
+    assert!(valid.has_pmi() && !only.has_pmi());
+    let refused = |change: &dyn Fn(&mut crate::annotations::ModelTexture), why: &str| {
+        let mut broken = valid.clone();
+        change(&mut broken.planes[0].textures[0]);
+        let error = broken.validate().unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        // A design that says so is not read as if it were whole.
+        let mut doc = crate::Document::new("Plate");
+        doc.annotations = broken;
+        assert!(serde_json::from_str::<crate::Document>(&serde_json::to_string(&doc).unwrap()).is_err());
+    };
+    let edge = valid.planes[0].frames[0].controls.clone();
+    refused(&|t| t.id = 12, "surface texture 12 repeats an id");
+    refused(&|t| t.id = 0, "surface texture 0 repeats an id");
+    refused(&|t| t.controls = edge.clone(), "a surface texture goes on a face");
+    refused(&|t| t.controls = ModelControls::Dimension { constraint: "d1".into() }, "a surface texture goes on a face");
+    refused(&|t| t.at[1] = 1e300, "its place is at most");
+    refused(
+        &|t| {
+            if let Specification::Iso21920_1_2021 { lines } = &mut t.indication.specification {
+                lines[0].limit_um = -0.8;
+            }
+        },
+        "ISO limit must be finite, above zero",
+    );
+    let mut many = valid.clone();
+    let one = many.planes[0].textures[0].clone();
+    many.planes[0].textures =
+        (0..=crate::annotations::MAX_PER_PLANE as u64).map(|i| crate::annotations::ModelTexture { id: 1000 + i, ..one.clone() }).collect();
+    assert!(many.validate().unwrap_err().to_string().contains("1000 surface textures"));
+    many.planes[0].textures.pop();
+    many.validate().unwrap();
 }
 
 #[test]

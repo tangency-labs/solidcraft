@@ -891,6 +891,475 @@ fn a_model_frame_whose_face_is_lost_is_kept_and_marked_lost_and_a_deleted_datum_
     assert_eq!(s.doc.annotations.planes.len(), 1);
 }
 
+/// An ISO 21920-1 indication asking for `parameter` at most `limit_um`, by the maximum rule.
+fn at_most(parameter: &str, limit_um: f64) -> Value {
+    json!({"specification": {"standard": "iso_21920_1_2021", "lines": [{"parameter": parameter, "tolerance": "upper", "limit_um": limit_um, "acceptance": "maximum"}]},
+           "kind": "removal_required"})
+}
+
+/// A front annotation plane, and `indication` on the face at `face`: the texture's reply.
+fn textured(s: &mut Session, face: Value, indication: Value) -> (u64, Value) {
+    let plane = run(s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let texture = run(s, "annotation.texture.add", json!({"plane": plane, "controls": {"face": face}, "at": [40, 40], "indication": indication}));
+    (plane, texture)
+}
+
+/// #36560: a surface texture stays on its face with its value in its own unit, 0.8 µm, when the
+/// design changes to inches and is saved and opened, and is one undo step.
+#[test]
+fn a_surface_texture_stays_0_8_um_in_inches_and_after_saving_and_is_one_undo_step() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let mut indication = at_most("Ra", 0.8);
+    (indication["lay"], indication["process"]) = (json!("perpendicular"), json!("ground"));
+    let mut params = json!({"plane": plane, "controls": {"face": [10, 20, 30]}, "at": [40, 40], "indication": indication, "dry_run": true});
+    let (before, steps) = (s.doc.clone(), s.undo.len());
+    let tried = run(&mut s, "annotation.texture.add", params.clone());
+    assert_eq!((tried["dry_run"].as_bool(), tried["status"].as_str()), (Some(true), Some("ok")), "{tried}");
+    assert_eq!((s.undo.len(), *s.doc == *before), (steps, true), "a dry run changes nothing");
+
+    params["dry_run"] = json!(false);
+    let added = run(&mut s, "annotation.texture.add", params);
+    let text = "ISO 21920-1:2021; um; default rule=maximum; material removal required; Ra 0.8; lay=perpendicular; process=\"ground\"";
+    assert_eq!((added["kind"].as_str(), added["status"].as_str(), added["text"].as_str()), (Some("texture"), Some("ok"), Some(text)), "{added}");
+    assert_eq!((&added["references"][0]["kind"], &added["references"][0]["body"]), (&json!("face"), &json!("Box")));
+    indication["all_round"] = json!(false);
+    assert_eq!(added["record"]["indication"], indication, "saved as given");
+    assert_eq!(added["id"], tried["id"], "the dry run answers with what adding gives");
+    assert_eq!(s.undo.len(), steps + 1);
+    let id = added["id"].as_u64().unwrap();
+    assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"][0]["textures"], 1);
+    let listed = run(&mut s, "annotation.list", json!({}));
+    assert_eq!(listed["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(listed["items"], run(&mut s, "annotation.list", json!({"kind": "texture"}))["items"]);
+    assert_eq!(run(&mut s, "annotation.list", json!({"kind": "frame"}))["items"], json!([]));
+
+    // The design in inches, saved and opened: the same record, the same words.
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let inspect = |s: &mut Session| run(s, "annotation.texture.inspect", json!({"texture": id}));
+    assert_eq!(inspect(&mut s), added);
+    let dir = std::env::temp_dir().join(format!("solidcraft-texture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Textured.solidcraft").to_string_lossy().to_string();
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(opened.doc.units, "in");
+    assert_eq!(inspect(&mut opened), added);
+    assert_eq!(opened.doc.annotations.texture(id).unwrap().1.indication, s.doc.annotations.texture(id).unwrap().1.indication);
+
+    // Units, then the texture: one step each.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect(&mut s), added);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.annotations, before.annotations);
+}
+
+#[test]
+fn a_surface_texture_is_edited_and_deleted_as_a_frame_is() {
+    let mut s = model_fixture();
+    let (plane, added) = textured(&mut s, json!([10, 20, 30]), at_most("Ra", 0.8));
+    let id = added["id"].as_u64().unwrap();
+    let edit = |s: &mut Session, set: Value, dry_run: bool| run(s, "annotation.texture.edit", json!({"texture": id, "set": set, "dry_run": dry_run}));
+    let (before, steps) = (s.doc.annotations.clone(), s.undo.len());
+    // Nothing given, the same again, and a dry run: no change and no undo step.
+    assert_eq!(edit(&mut s, json!({}), false)["changed"], json!([]));
+    assert_eq!(edit(&mut s, json!({"at": [40, 40], "indication": added["record"]["indication"]}), false)["changed"], json!([]));
+    let tried = edit(&mut s, json!({"indication": at_most("Rz", 6.3)}), true);
+    assert_eq!((&tried["changed"], tried["dry_run"].as_bool()), (&json!(["indication"]), Some(true)));
+    assert_eq!((s.doc.annotations.clone(), s.undo.len()), (before.clone(), steps));
+    // The face, the place and the whole indication, in one step.
+    let mut inch = json!({"specification": {"standard": "asme_y14_36_2018", "unit": "microinch", "lines": [{"parameter": "Ra", "maximum": 32, "minimum": 16}]},
+                          "kind": "removal_prohibited"});
+    let changed = edit(&mut s, json!({"controls": {"face": [40, 20, 0]}, "at": [0, -10], "indication": inch}), false);
+    assert_eq!(changed["changed"], json!(["controls", "at", "indication"]));
+    assert_eq!(s.undo.len(), steps + 1);
+    let now = run(&mut s, "annotation.texture.inspect", json!({"texture": id}));
+    assert_eq!(now["text"], "ASME Y14.36-2018; uin; material removal prohibited; Ra 16-32");
+    assert_eq!((&now["record"]["at"], &now["record"]["indication"]["lay"]), (&json!([0.0, -10.0]), &Value::Null), "nothing of the old one is kept");
+    assert_ne!(now["references"], added["references"]);
+    // An edit the record refuses changes nothing.
+    inch["specification"]["lines"][0]["minimum"] = json!(64);
+    let why = refused(&mut s, "annotation.texture.edit", json!({"texture": id, "set": {"indication": inch}}));
+    assert!(why.contains("ASME minimum must be positive, finite and no greater than maximum"), "{why}");
+    assert_eq!(run(&mut s, "annotation.texture.inspect", json!({"texture": id})), now);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.annotations, before);
+
+    let removed = run(&mut s, "annotation.texture.delete", json!({"texture": id}));
+    assert_eq!((&removed["id"], &removed["changed"]), (&json!(id), &json!(["removed"])));
+    assert!(s.doc.annotations.planes[0].textures.is_empty());
+    for (command, params) in [
+        ("annotation.texture.inspect", json!({"texture": id})),
+        ("annotation.texture.delete", json!({"texture": id})),
+        ("annotation.texture.edit", json!({"texture": id, "set": {}})),
+    ] {
+        assert!(refused(&mut s, command, params).contains(&format!("no surface texture {id}")));
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.annotations, before);
+    run(&mut s, "annotation.plane.delete", json!({"plane": plane}));
+    assert_eq!(run(&mut s, "annotation.list", json!({}))["items"], json!([]), "a plane takes its textures with it");
+}
+
+/// A texture's face that is split or gone is reported and the texture kept with its reference: it
+/// never goes to a piece, or to the face that took its place. Undo brings the face back.
+#[test]
+fn a_surface_texture_whose_face_is_split_or_gone_is_reported_and_never_moves() {
+    // A 4 mm slot along Y cuts the top in two; the top 5 mm cut away leave a new face at z 25.
+    let slot = json!({"corner": [38, -1, 25], "length": 4, "width": 42, "height": 6, "operation": "cut"});
+    let skim = json!({"corner": [-1, -1, 25], "length": 82, "width": 42, "height": 6, "operation": "cut"});
+    for cut in [slot, skim] {
+        let mut s = model_fixture();
+        let (_, added) = textured(&mut s, json!([10, 20, 30]), at_most("Ra", 0.8));
+        let id = added["id"].as_u64().unwrap();
+        assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+        run(&mut s, "solid.box", cut.clone());
+        let now = run(&mut s, "annotation.texture.inspect", json!({"texture": id}));
+        assert_eq!(
+            (now["status"].as_str(), &now["record"], &now["references"]),
+            (Some("lost"), &added["record"], &added["references"]),
+            "{cut}: {now}"
+        );
+        assert!(now["attention"][0].as_str().unwrap().contains("not found as one face"), "{now}");
+        let checked = run(&mut s, "annotation.check", json!({}));
+        let findings = checked["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{checked}");
+        assert_eq!((&findings[0]["kind"], &findings[0]["object"]), (&json!("lost"), &json!({"kind": "texture", "id": id})));
+        assert!(findings[0]["fix"].as_str().unwrap().contains("annotation.texture.edit"), "{checked}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "annotation.texture.inspect", json!({"texture": id})), added, "undo finds the face again");
+    }
+}
+
+/// `annotation.check` finds two textures that ask for different things of one parameter on one
+/// face, whichever planes they are on, and nothing where they agree or the faces differ.
+#[test]
+fn annotation_check_finds_two_values_of_one_parameter_on_one_face() {
+    let line = |parameter: &str, tolerance: &str, limit_um: f64, acceptance: &str| json!({"parameter": parameter, "tolerance": tolerance, "limit_um": limit_um, "acceptance": acceptance});
+    let iso = |lines: Value| json!({"specification": {"standard": "iso_21920_1_2021", "lines": lines}, "kind": "any_process"});
+    let asme =
+        |unit: &str, line: Value| json!({"specification": {"standard": "asme_y14_36_2018", "unit": unit, "lines": [line]}, "kind": "any_process"});
+    let top = [10.0, 20.0, 30.0];
+    // The first texture asks for Ra at most 0.8 µm by the maximum rule. The second one, and what it
+    // is told: 32 µin are 0.8128 µm, and 0.8 µm are 31.496062992125985 µin, rounded.
+    for (at, second, told) in [
+        (top, at_most("Ra", 1.6), Some("Ra at most 1.6 µm (maximum rule)")),
+        (top, iso(json!([line("Ra", "upper", 0.8, "sixteen_percent")])), Some("Ra at most 0.8 µm (16% rule)")),
+        (top, iso(json!([line("Rz", "upper", 6.3, "median"), line("Ra", "lower", 1.0, "maximum")])), Some("Ra at least 1 µm (maximum rule)")),
+        // One indication refuses an upper and a lower limit with different rules, and so do two textures.
+        (top, iso(json!([line("Ra", "lower", 0.2, "median")])), Some("Ra at least 0.2 µm (median rule)")),
+        (top, asme("microinch", json!({"parameter": "Ra", "maximum": 32})), Some("Ra at most 32 µin")),
+        (top, at_most("Ra", 0.8), None),
+        (top, at_most("Rz", 6.3), None),
+        (top, iso(json!([line("Ra", "lower", 0.2, "maximum")])), None),
+        (top, asme("microinch", json!({"parameter": "Ra", "maximum": 31.496062992125985})), None),
+        (top, asme("micrometre", json!({"parameter": "Ra", "maximum": 0.8, "minimum": 0.4})), None),
+        ([40.0, 20.0, 0.0], at_most("Ra", 1.6), None),
+    ] {
+        let mut s = model_fixture();
+        let (_, first) = textured(&mut s, json!(top), at_most("Ra", 0.8));
+        let (plane, added) = textured(&mut s, json!(at), second.clone());
+        let checked = run(&mut s, "annotation.check", json!({}));
+        let Some(told) = told else {
+            assert_eq!(checked["findings"], json!([]), "{second}");
+            continue;
+        };
+        let findings = checked["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{second}: {checked}");
+        assert_eq!((&findings[0]["kind"], &findings[0]["plane"]), (&json!("conflicting_texture"), &json!(plane)));
+        assert_eq!(findings[0]["object"], json!({"kind": "texture", "id": added["id"]}));
+        let why = format!("it asks for {told}, and surface texture {} on the same face for at most 0.8 µm (maximum rule)", first["id"]);
+        assert_eq!(findings[0]["why"], why.as_str());
+        assert_eq!(checked["counts"], json!([{"kind": "conflicting_texture", "count": 1}]));
+        // Changed as the finding says, nothing is left to find.
+        run(&mut s, "annotation.texture.edit", json!({"texture": added["id"], "set": {"indication": at_most("Ra", 0.8)}}));
+        assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    }
+}
+
+/// Two textures that contradict each other are found whatever a third one on the face says, and in
+/// any order. An ASME maximum of 0.8 µm agrees with ISO's 0.8 µm by either rule, but the two ISO ones
+/// contradict each other. At least 0.2 µm agrees with at most 0.3 µm, and at most 0.1 µm with neither.
+#[test]
+fn annotation_check_finds_contradicting_textures_in_any_order() {
+    let ra = |tolerance: &str, limit_um: f64, acceptance: &str| {
+        let line = json!({"parameter": "Ra", "tolerance": tolerance, "limit_um": limit_um, "acceptance": acceptance});
+        json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "any_process"})
+    };
+    let asme = json!({"specification": {"standard": "asme_y14_36_2018", "unit": "micrometre", "lines": [{"parameter": "Ra", "maximum": 0.8}]}, "kind": "any_process"});
+    // Three textures, and the pairs of them that contradict each other.
+    let by_rule = ([asme, ra("upper", 0.8, "maximum"), ra("upper", 0.8, "sixteen_percent")], vec![[1, 2]]);
+    let by_value = ([ra("lower", 0.2, "maximum"), ra("upper", 0.1, "maximum"), ra("upper", 0.3, "maximum")], vec![[0, 1], [1, 2]]);
+    for (textures, pairs) in [by_rule, by_value] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut s = model_fixture();
+            let ids = order.map(|i| textured(&mut s, json!([10, 20, 30]), textures[i].clone()).1["id"].clone());
+            // A texture is told of when it contradicts an earlier one: the first of those.
+            let told: Vec<(Value, Value)> = (0..3)
+                .filter_map(|later| {
+                    let first = (0..later).find(|&n| pairs.iter().any(|p| p.contains(&order[later]) && p.contains(&order[n])))?;
+                    Some((ids[later].clone(), ids[first].clone()))
+                })
+                .collect();
+            assert!(!told.is_empty());
+            let checked = run(&mut s, "annotation.check", json!({}));
+            let findings = checked["findings"].as_array().unwrap();
+            assert_eq!(findings.len(), told.len(), "{order:?}: {checked}");
+            for (later, first) in &told {
+                let found = findings.iter().find(|f| f["object"]["id"] == *later).unwrap_or_else(|| panic!("{order:?}: {later} in {checked}"));
+                assert_eq!(found["kind"], "conflicting_texture");
+                assert!(found["why"].as_str().unwrap().contains(&format!("surface texture {first} on the same face")), "{order:?}: {found}");
+            }
+        }
+    }
+}
+
+/// A face without a path is the one at its component's own placement, the first: a texture there and
+/// one with that placement's path contradict each other. On another placement of the same part they
+/// are on another face, and don't.
+#[test]
+fn annotation_check_reads_a_face_without_a_path_as_at_its_first_placement() {
+    let mut s = Session::default();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}));
+    let first = plate["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let copied = run(&mut s, "occurrence.copy", json!({"component": plate["component"], "translate": [100, 0, 0]}));
+    let second = copied["occurrence"].as_u64().unwrap();
+    // The plate's top, 40 × 20 mm at z 10, and 100 mm further along X at its second placement.
+    let plain = json!([10, 10, 10]);
+    let at_first = json!({"point": [10, 10, 10], "path": [first]});
+    let at_second = json!({"point": [110, 10, 10], "path": [second]});
+    for (one, other, same) in [(&plain, &at_first, true), (&at_first, &plain, true), (&plain, &at_second, false), (&at_first, &at_second, false)] {
+        let (_, earlier) = textured(&mut s, one.clone(), at_most("Ra", 0.8));
+        let (_, later) = textured(&mut s, other.clone(), at_most("Ra", 1.6));
+        let checked = run(&mut s, "annotation.check", json!({}));
+        let conflicts = checked["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "conflicting_texture");
+        let told: Vec<_> = conflicts.map(|f| &f["object"]["id"]).collect();
+        assert_eq!(told, if same { vec![&later["id"]] } else { Vec::new() }, "{one} and {other}: {checked}");
+        for texture in [earlier, later] {
+            run(&mut s, "annotation.texture.delete", json!({"texture": texture["id"]}));
+        }
+    }
+}
+
+/// A body given another name keeps what is on it: a datum, a frame on a face and one on an edge, a
+/// surface texture, and an annotation plane on its face. Undo and redo keep them too.
+#[test]
+fn renaming_a_body_keeps_the_annotations_on_it() {
+    let mut s = model_fixture();
+    let (plane, texture) = textured(&mut s, json!([10, 20, 30]), at_most("Ra", 0.8));
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}));
+    for controls in [json!({"face": [10, 0, 15]}), json!({"edge": {"edge": [40, 0, 30]}})] {
+        let flat = json!({"plane": plane, "controls": controls, "at": [50, 20], "characteristic": "flatness", "tolerance_mm": 0.1});
+        let straight = json!({"plane": plane, "controls": controls, "at": [50, 20], "characteristic": "straightness", "tolerance_mm": 0.1});
+        run(&mut s, "annotation.frame.add", if controls.get("face").is_some() { flat } else { straight });
+    }
+    run(&mut s, "annotation.plane.add", json!({"on": {"face": [40, 20, 30]}}));
+    let whole = |s: &mut Session, body: &str| {
+        assert_eq!(run(s, "annotation.check", json!({}))["findings"], json!([]), "{body}");
+        let planes = run(s, "annotation.plane.list", json!({}));
+        assert!(planes["planes"].as_array().unwrap().iter().all(|p| p["status"] == "ok"), "{planes}");
+        let now = run(s, "annotation.texture.inspect", json!({"texture": texture["id"]}));
+        assert_eq!((&now["status"], &now["references"][0]["body"]), (&json!("ok"), &json!(body)), "{now}");
+    };
+    whole(&mut s, "Box");
+    run(&mut s, "body.rename", json!({"body": "Box", "name": "Housing"}));
+    whole(&mut s, "Housing");
+    run(&mut s, "edit.undo", json!({}));
+    whole(&mut s, "Box");
+    run(&mut s, "edit.redo", json!({}));
+    whole(&mut s, "Housing");
+}
+
+/// A texture on another component's body is found as a frame there is.
+#[test]
+fn annotation_check_finds_a_surface_texture_on_another_components_body() {
+    let mut s = model_fixture();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    textured(&mut s, json!([120, 0, 5]), at_most("Ra", 0.8));
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let findings = checked["findings"].as_array().unwrap();
+    assert_eq!(
+        (findings.len(), &findings[0]["kind"], &findings[0]["object"]["kind"]),
+        (1, &json!("other_component"), &json!("texture")),
+        "{checked}"
+    );
+    let fix = "pick a face of component 0 with annotation.texture.edit {texture, set: {controls}}, or add it again on a plane of component";
+    assert!(findings[0]["fix"].as_str().unwrap().starts_with(&format!("{fix} {plate}")), "{checked}");
+}
+
+/// What the record can't hold is refused with why, never left out or replaced; a missing acceptance
+/// rule is asked for; and no input, however wrong, changes the design or crashes.
+#[test]
+fn a_surface_texture_refuses_what_it_cannot_hold_and_says_why() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let before = s.doc.annotations.clone();
+    let good = json!({"plane": plane, "controls": {"face": [10, 20, 30]}, "at": [40, 40], "indication": at_most("Ra", 0.8)});
+    let line = "/indication/specification/lines/0";
+    // Each a place in the good call, what goes there (none: the key goes), and what the refusal says.
+    let cases: Vec<(String, Option<Value>, &str)> = vec![
+        (format!("{line}/acceptance"), None, "line 1 needs `acceptance`, one of maximum, sixteen_percent, median: the rule is never filled in"),
+        (format!("{line}/filter"), Some(json!({"lambda_c_mm": 0.8})), "not `filter`. A filter, an evaluation length"),
+        (format!("{line}/parameter"), Some(json!("Sa")), "`Sa` is an areal parameter (ISO 25178), which isn't supported yet"),
+        (
+            format!("{line}/parameter"),
+            Some(json!("Rsm")),
+            "`Rsm` isn't supported yet: ISO 21920-1 takes Ra, Rz, Rp, Rv, Rq, Rmax, Rt, Pt, and none of them stands in for it",
+        ),
+        (format!("{line}/parameter"), Some(json!({"Ra": null})), "line 1 needs `parameter`, one of Ra"),
+        (format!("{line}/tolerance"), None, "line 1 needs `tolerance`, one of upper, lower"),
+        (format!("{line}/limit_um"), Some(json!("0.8")), "line 1 needs `limit_um`, a number of micrometres"),
+        (format!("{line}/limit_um"), Some(json!(0)), "ISO limit must be finite, above zero"),
+        (format!("{line}/limit_um"), Some(json!(1e300)), "at most 1e6 micrometres"),
+        ("/indication/specification/standard".into(), Some(json!("iso_1302_2002")), "standard `iso_1302_2002` isn't supported yet"),
+        ("/indication/specification/standard".into(), Some(json!("jis_b_0031")), "isn't converted to one of them"),
+        ("/indication/specification/standard".into(), None, "`specification` needs `standard`"),
+        ("/indication/specification/unit".into(), Some(json!("microinch")), "`specification` takes standard, lines, not `unit`"),
+        ("/indication/specification/lines".into(), Some(json!([])), "a list of 1 to 16"),
+        ("/indication/specification/lines".into(), Some(json!(vec![json!(1); 17])), "a list of 1 to 16"),
+        ("/indication/specification".into(), Some(json!([])), "`specification` needs `standard`"),
+        ("/indication/kind".into(), None, "an indication needs `kind`, one of any_process"),
+        ("/indication/lay".into(), Some(json!("spiral")), "an indication needs `lay`, one of parallel"),
+        ("/indication/process".into(), Some(json!("ground\nlapped")), "plain single-line text"),
+        ("/indication/process".into(), Some(json!("g".repeat(257))), "one to 256 UTF-8 bytes"),
+        ("/indication/process".into(), Some(json!(1)), "`process` is text"),
+        ("/indication/all_round".into(), Some(json!("yes")), "`all_round` is true or false"),
+        ("/indication/allowance_mm".into(), Some(json!(0.5)), "not `allowance_mm`"),
+        ("/indication".into(), Some(json!("Ra 0.8")), "an indication is an object with specification"),
+        ("/indication".into(), None, "`indication` is required"),
+        (
+            "/controls".into(),
+            Some(json!({"edge": {"edge": [20, 0, 30]}})),
+            "a surface texture goes on one face, not on an edge, a dimension or several faces",
+        ),
+        ("/controls".into(), Some(json!({"dimension": "d1"})), "a surface texture goes on one face"),
+        ("/controls".into(), Some(json!({"face": [10, 20, 30], "edge": [20, 0, 30]})), "a surface texture goes on one face"),
+        ("/controls/face".into(), Some(json!([10, 20, 1000])), "face"),
+        ("/at".into(), Some(json!([1e300, 0])), "its place is at most"),
+        ("/at".into(), Some(json!([1])), "`at`"),
+        ("/plane".into(), Some(json!(999)), "no annotation plane 999"),
+        ("/colour".into(), Some(json!("red")), "colour"),
+    ];
+    for (place, value, says) in cases {
+        let mut params = good.clone();
+        let (parent, key) = place.rsplit_once('/').unwrap();
+        let at = params.pointer_mut(parent).and_then(Value::as_object_mut);
+        match (at, value) {
+            (Some(at), Some(value)) => drop(at.insert(key.to_owned(), value)),
+            (Some(at), None) => drop(at.remove(key)),
+            (None, value) => params.pointer_mut(parent).unwrap()[key.parse::<usize>().unwrap()] = value.unwrap(),
+        }
+        let why = refused(&mut s, "annotation.texture.add", params.clone());
+        assert!(why.contains(says), "{place}: {why}");
+        assert!(why.len() < 600, "{place}: {why}");
+        // An edit reads the same values by the same rules.
+        if place.starts_with("/indication/") {
+            let id = run(&mut s, "annotation.texture.add", good.clone())["id"].clone();
+            let why = refused(&mut s, "annotation.texture.edit", json!({"texture": id, "set": {"indication": params["indication"]}}));
+            assert!(why.contains(says), "{place}: {why}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(s.doc.annotations, before, "{place}");
+    }
+    // Text of any length is cut in what is said back.
+    let long = "S".repeat(100_000);
+    for place in ["/indication/specification/standard", "/indication/specification/lines/0/parameter"] {
+        let mut params = good.clone();
+        *params.pointer_mut(place).unwrap() = json!(long);
+        assert!(refused(&mut s, "annotation.texture.add", params).len() < 600, "{place}");
+    }
+}
+
+/// No public STEP practice holds a surface texture as data: an export with PMI writes the rest and
+/// says so for each one, whether or not it has other PMI to write.
+#[test]
+fn step_export_with_pmi_lists_the_surface_textures_it_leaves_out() {
+    let mut s = model_fixture();
+    let (plane, first) = textured(&mut s, json!([10, 20, 30]), at_most("Ra", 0.8));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-texture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Textured.step");
+    let left_out = |id: &Value| format!("surface texture {id} on Front: no public STEP practice for it as data");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    assert_eq!(reply["pmi"], json!({"datums": 0, "tolerances": 0, "dimensions": 0, "not_written": [left_out(&first["id"])]}));
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}));
+    let second = json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [60, 40], "indication": at_most("Rz", 6.3)});
+    let second = run(&mut s, "annotation.texture.add", second);
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(reply["pmi"]["datums"], 1);
+    assert_eq!(reply["pmi"]["not_written"], json!([left_out(&first["id"]), left_out(&second["id"])]));
+}
+
+/// #36560: a surface texture's symbol with its lettering, at the drawing's 3.5 mm: whatever it says,
+/// all of it is in its box and its tip is at the one place its leader starts from. The reference
+/// line, from the shoulder of the long leg, is over the widest of its texts. A text no font can set
+/// leaves an ellipsis and a reason. A limit too long to write out is in powers of ten, its unit
+/// counted: 1e-125 has 127 characters, 0 and a point before 124 zeros and the 1, of the 128 a number
+/// may have.
+#[test]
+fn a_surface_texture_symbol_holds_its_lettering_and_its_tip_never_moves() {
+    use crate::drawing_scene::texture::{TIP_MM, lettered, number, symbol};
+    use solidcraft_geom::paper::Item;
+    use solidcraft_geom::surface_texture::Indication;
+    use solidcraft_sketch::PaperFonts;
+
+    let fonts = PaperFonts::new("", "en", true);
+    let iso = |lines: Value| json!({"standard": "iso_21920_1_2021", "lines": lines});
+    let limit = |parameter: &str, tolerance: &str, um: f64| json!({"parameter": parameter, "tolerance": tolerance, "limit_um": um, "acceptance": "sixteen_percent"});
+    let asme = json!({"standard": "asme_y14_36_2018", "unit": "microinch", "lines": [{"parameter": "Ra", "maximum": 32, "minimum": 16}]});
+    let specifications = [
+        iso(json!([limit("Ra", "upper", 0.8)])),
+        iso(json!([limit("Ra", "upper", 3.2), limit("Ra", "lower", 1.6), limit("Rmax", "upper", 12.5)])),
+        asme,
+    ];
+    for specification in &specifications {
+        for kind in ["any_process", "removal_required", "removal_prohibited"] {
+            for lay in [Value::Null, json!("parallel"), json!("circular"), json!("multidirectional")] {
+                for process in [Value::Null, json!("cylindrical grinding, then polished")] {
+                    let indication = json!({"specification": specification, "kind": kind, "lay": lay, "process": process, "all_round": true});
+                    let indication: Indication = serde_json::from_value(indication).unwrap();
+                    let symbol = symbol(&indication, &fonts).unwrap();
+                    assert!(!symbol.pending && symbol.refused.is_none(), "{indication:?}");
+                    symbol.scene.validate().unwrap();
+                    let [group] = &symbol.scene.groups[..] else { panic!("one group") };
+                    let bounds = crate::drawing_scene::group_bounds(group, &symbol.scene.fonts);
+                    assert!(bounds.min.x >= 0.0 && bounds.min.y >= 0.0, "{indication:?}: {bounds:?}");
+                    assert!(bounds.max.x < symbol.scene.size_mm.x && bounds.max.y < symbol.scene.size_mm.y, "{indication:?}: {bounds:?}");
+                    // The first stroke runs from the short leg over the tip and the shoulder along the reference line.
+                    let Item::Stroke { path, .. } = &group.items[0] else { panic!("the legs first") };
+                    let (tip, shoulder, end) = (path[1].start(), path[2].start(), path[2].end());
+                    assert_eq!(tip, TIP_MM);
+                    let texts: Vec<_> = group.items.iter().filter_map(|i| if let Item::Text(run) = i { Some(run) } else { None }).collect();
+                    assert!(!texts.is_empty());
+                    for run in texts {
+                        assert!(
+                            run.origin.x > shoulder.x && run.origin.x + run.reach() < end.x,
+                            "{indication:?}: {run:?} between {shoulder:?} and {end:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut one = at_most("Ra", 0.8);
+    one["all_round"] = json!(false);
+    let one: Indication = serde_json::from_value(one).unwrap();
+    // A noncharacter: no font has a glyph for it.
+    let unset = lettered(&one, &["\u{10ffff}".to_owned()], &fonts).unwrap();
+    assert!(unset.refused.is_some());
+    assert!(unset.scene.groups[0].items.iter().any(|i| matches!(i, Item::Text(_))), "an ellipsis stands for it");
+
+    let written = |value: f64, unit: &str| number(value, unit).unwrap().0;
+    assert_eq!(written(1e-125, ""), format!("0.{}1", "0".repeat(124)));
+    assert_eq!((written(1e-125, " µm").as_str(), written(1e-130, "").as_str()), ("1e-125 µm", "1e-130"));
+}
+
 /// `annotation.check` (RFC 0025, S5): every finding with its fix, and nothing refused or changed.
 #[test]
 fn annotation_check_lists_what_breaks_each_rule_with_its_fix_and_changes_nothing() {
@@ -3360,6 +3829,9 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     // Weld symbols are a kind of the folder too (RFC 0025 §4.6), so their key is taken.
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/welds"));
+    // and surface textures (#36560)
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/textures"], "visible": false}));
+    assert!(s.folder_hidden("c0/annotations/textures"));
     // and so is one weld's symbol, by its weld's id (W87)
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds/3"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/welds/3"));

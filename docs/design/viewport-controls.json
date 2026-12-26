@@ -910,9 +910,11 @@
       "annotation.datum.edit",
       "annotation.frame.add",
       "annotation.frame.edit",
+      "annotation.texture.add",
+      "annotation.texture.edit",
       "weld.symbol.place"
     ],
-    "mode": "Edit note, datum or feature control frame, display weld symbol",
+    "mode": "Edit note, datum, feature control frame or surface texture, display weld symbol",
     "input": "Model reference, plane, leader and text",
     "owner": "Model annotations",
     "handler": ["model_notes.rs", "model_annotations.rs", "model_gdt.rs", "model_weld_symbols.rs"],
