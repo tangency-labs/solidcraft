@@ -5,7 +5,8 @@
 //! [`super::super::corner`]'s tests.
 
 use super::*;
-use crate::nurbs::srf_attach::field::{plane, Sense};
+use crate::nurbs::srf_attach::field::{plane, sphere, Sense};
+use crate::nurbs::srf_attach::loops::closed_side_plan_orders;
 
 /// A straight edge from `a` to `b`, cubic.
 fn line(a: Vec3, b: Vec3) -> Curve {
@@ -192,6 +193,44 @@ fn alpha_is_positive_whatever_the_free_row() {
             let u = f64::from(i) / 20.0;
             let c = cross(&t[0], u);
             assert!(c.y > 0.0, "u = {u}: {c:?}");
+        }
+    }
+    // a piece of a two-hundred-and-fiftieth of the side whose parameter starts slowly: the edge's
+    // second derivative jumps along it, and the piece is too short for the jump to be made up in it
+    let cubic = |x: [f64; 4]| {
+        let pts = x.map(|x| CPoint::from_point(Vec3::new(x, 0.0, 0.0)));
+        Curve::new(
+            pts.to_vec(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap()
+    };
+    let tiny = 0.0039;
+    for order in [1, 2] {
+        let fields = [
+            cubic([0.0, 1.0, 2.0, 3.0]),
+            cubic([3.0, 3.001, 3.007, 3.01]),
+        ]
+        .map(|c| plane(&c, Vec3::Z, Sense::Reversed, order).unwrap());
+        let pieces = [
+            piece(&fields[0], [0.0, 1.0 - tiny]),
+            piece(&fields[1], [1.0 - tiny, 1.0]),
+        ];
+        let vertices = vec![vertex(Vec3::new(0.0, 1.0, 0.3)); 3];
+        let side = SideInput {
+            pieces: &pieces,
+            order,
+            vertices: &vertices,
+            corners: [false, false],
+            lines: &[],
+        };
+        for t in side_targets(&side, None).unwrap().pieces {
+            let [a, b] = t.range;
+            for i in 0..=20 {
+                let c = cross(&t, a + (b - a) * f64::from(i) / 20.0);
+                assert!(c.y > 0.0, "G{order}: {c:?}");
+            }
         }
     }
 }
@@ -415,7 +454,8 @@ fn a_free_row_turns_about_the_edge_at_a_smooth_vertex() {
 /// two sides' secants are equal, so their harmonic mean is theirs), and it never leaves the row's
 /// lengths, 1 to 3. A row that is twice as long at the line `u = 0.5` alone is felt there and not at
 /// the vertices, where the plan that reads only them keeps its cubic. A row along the line at a
-/// line of the grid says nothing of the pull there: the side is the one with no such line.
+/// line of the grid says nothing of the pull there: the pulls are those with no such line. (Read between
+/// two corners, where nothing leans: a free end's rows would lean with it, [`super::super::lean`].)
 #[test]
 fn a_followed_pull_takes_the_free_row_all_along_the_side() {
     let v = Vec3::ZERO;
@@ -445,7 +485,7 @@ fn a_followed_pull_takes_the_free_row_all_along_the_side() {
         let plain = side_plan(&side, None).unwrap();
         let made = |row: &dyn Fn(f64) -> Vec3| {
             let mut plan = plain.clone();
-            plan.follow(&lines, &mut |u| Ok(row(u)))?;
+            plan.follow(&lines, &mut |u, _| Ok(row(u)))?;
             side_rows(&plan, [None, None], None)
         };
         let even = made(&|u| Vec3::Z * (1.0 + u)).unwrap();
@@ -473,21 +513,114 @@ fn a_followed_pull_takes_the_free_row_all_along_the_side() {
                 "G{order}"
             );
         }
-        let along = made(&|u| {
-            if u == 1.5 {
-                Vec3::X
-            } else {
-                Vec3::Z * (1.0 + u)
-            }
-        })
+        let between = side_plan(
+            &SideInput {
+                corners: [true, true],
+                ..side
+            },
+            None,
+        )
         .unwrap();
-        let mut plan = plain.clone();
-        plan.follow(&lines[..2], &mut |u| Ok(Vec3::Z * (1.0 + u)))
-            .unwrap();
-        let unread = side_rows(&plan, [None, None], None).unwrap();
-        for (p, q) in along.pieces.iter().zip(&unread.pieces) {
-            for (x, y) in p.rows.iter().zip(&q.rows) {
-                assert_eq!(x.cpts(), y.cpts(), "G{order}: as with no line there");
+        let pulls = |lines: &[f64], row: &dyn Fn(f64) -> Vec3| {
+            let mut plan = between.clone();
+            plan.follow(lines, &mut |u, _| Ok(row(u))).unwrap();
+            plan.pulls
+        };
+        let even = |u: f64| Vec3::Z * (1.0 + u);
+        let along = pulls(&lines, &|u| if u == 1.5 { Vec3::X } else { even(u) });
+        let unread = pulls(&lines[..2], &even);
+        assert_eq!(along.len(), unread.len());
+        for ((_, _, x), (_, _, y)) in along.iter().zip(&unread) {
+            assert_eq!(x.cpts(), y.cpts(), "G{order}: as with no line there");
+        }
+    }
+}
+
+/// The row keeps its length where the edge's speed changes inside a cell (module notes, The length
+/// between the lines): a straight edge on the plane z = 0 whose handles, the ways from its ends to its
+/// next control points, are 0.02 and 0.5 of it, so its speed grows 25 times, on a side of two cells. The
+/// free row is square to it and of one length, so the pull is that length all along, to [`OFF`] of it
+/// (a tenth more between the places read), and its own at the ends. The rows of a part and of its scaled
+/// copy have the same knots. A handle of a millionth, where `α` changes more in a least cell than its
+/// spline can follow, still gives rows that leave the neighbour.
+#[test]
+fn a_followed_pull_keeps_its_length_where_the_edge_changes_speed() {
+    let rows = |k: f64, [a, b]: [f64; 2], order: usize| {
+        let pts = [0.0, a, 1.0 - b, 1.0]
+            .map(|x| CPoint::from_point(Vec3::X * (k * x)))
+            .to_vec();
+        let e = Curve::new(pts, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let f = plane(&e, Vec3::Z, Sense::Natural, 2).unwrap();
+        let row = Vec3::Z * (0.2 * k);
+        let side = SideInput {
+            pieces: &[piece(&f, [0.0, 2.0])],
+            order,
+            vertices: &[vertex(row), vertex(row)],
+            corners: [false, false],
+            lines: &[1.0],
+        };
+        let mut plan = side_plan(&side, None).unwrap();
+        plan.follow(&[1.0], &mut |_, _| Ok(row)).unwrap();
+        side_rows(&plan, [None, None], None).unwrap().pieces[0].clone()
+    };
+    for order in [1, 2] {
+        for handles in [[0.02, 0.5], [0.5, 0.02]] {
+            let mut knots: Option<Vec<f64>> = None;
+            for k in [0.1, 1.0, 1000.0] {
+                let made = rows(k, handles, order);
+                for i in 0..=1000 {
+                    let u = f64::from(i) / 500.0;
+                    let part = cross(&made, u).length() / (0.2 * k);
+                    let most = if i % 1000 == 0 { 1e-12 } else { 1.1 * OFF };
+                    assert!(
+                        (part - 1.0).abs() <= most,
+                        "G{order}, {handles:?}, size {k}: {part} of the row at {u}"
+                    );
+                }
+                let mine = made.rows[1].knots().to_vec();
+                assert_eq!(*knots.get_or_insert_with(|| mine.clone()), mine, "size {k}");
+            }
+        }
+        let made = rows(1.0, [1e-6, 0.5], order);
+        for i in 0..=1000 {
+            let u = f64::from(i) / 500.0;
+            assert!(cross(&made, u).length() > 0.0, "G{order} at {u}");
+        }
+    }
+}
+
+/// [`across_slope`] is the derivative of `|n| / |E'|` along the side, from inside at both ends, of a
+/// rational edge on a plane and a sphere: against the difference quotient over `1e-6` of
+/// the edge, whose own error is that times the second derivative, a few times the length.
+#[test]
+fn the_slope_of_the_length_is_its_derivative() {
+    let e = Curve::new(
+        vec![
+            CPoint::new(1.0, 0.0, 0.0, 1.0),
+            CPoint::new(0.7, 0.7, 0.0, 0.7),
+            CPoint::new(0.0, 2.0, 0.0, 2.0),
+        ],
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    for order in [1, 2] {
+        for f in [
+            plane(&e, Vec3::Z, Sense::Natural, order).unwrap(),
+            sphere(&e, Vec3::ZERO, Sense::Natural, order).unwrap(),
+        ] {
+            let rows = Rows::of(&piece(&f, [0.0, 1.0]), order).unwrap();
+            let across = |u: f64| {
+                let f = Frame::of(&rows.at(u, false).unwrap()).unwrap();
+                PullAt::new(u, 0.0, &f).across
+            };
+            for (at_end, a, b) in [(false, 0.0, 1e-6), (true, 1.0 - 1e-6, 1.0)] {
+                let slope = across_slope(&rows, at_end).unwrap();
+                let want = (across(b) - across(a)) / (b - a);
+                assert!(
+                    (slope - want).abs() < 1e-4 * across(a),
+                    "G{order}, {at_end}: {slope}, not {want}"
+                );
             }
         }
     }
@@ -499,11 +632,13 @@ fn a_followed_pull_takes_the_free_row_all_along_the_side() {
 ///   from its affine place (0.51, not 0.5: put on a line of the grid), so that the curve's speed
 ///   along the side jumps there.
 /// - The second Bézier leaving at twice the speed: the plane's field `n × E'` is twice as long there,
-///   so the row is read at the joint, and turned about the curve as at a line: `|t × D| = √(6/5)`
-///   (`t` the unit tangent `(2, 1, 0) / √5`), not the row's whole length, `√3`.
+///   so the row is read at the joint too.
 ///
-/// The free ends of the side whose pull runs through the joint are turned about the curve the same way,
-/// with no component along it, though the row leans.
+/// The rows lean with the free row all along (the ends are free and the plane does not bend): each is the
+/// row's whole length `√3` long, and leans by `D·t` for each `|D·s|` square to the edge (`t` along it, `s`
+/// across): 1 at the start, `1/3` at the end, and at the joint 3, held to the most a row leans, 2. At G2
+/// the rows stand twice as far out and are shortened where the edge turns towards the sheet, which
+/// changes no lean.
 #[test]
 fn a_followed_pull_does_not_see_the_curves_speed_at_a_joint() {
     let row = Vec3::new(1.0, 1.0, 1.0);
@@ -538,28 +673,319 @@ fn a_followed_pull_does_not_see_the_curves_speed_at_a_joint() {
                 lines: &lines,
             };
             let mut plan = side_plan(&side, None).unwrap();
-            plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+            plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
             assert_eq!(
                 plan.pulls.len(),
                 reaches,
                 "G{order}, {second:?}, {joints:?}"
             );
             let made = side_rows(&plan, [None, None], None).unwrap();
-            if reaches == 1 {
-                let last = [second[1], second[2]].map(|[x, y]| Vec3::new(x, y, 0.0));
-                for (u, along) in [(0.0, Vec3::X), (1.0, last[1] - last[0])] {
-                    let t = along / along.length();
-                    let (pull, want) = (cross(&made.pieces[0], u), t.cross(row).length());
-                    assert!(pull.dot(t).abs() < 1e-12, "G{order} at {u}: {pull:?} leans");
+            let last = [second[1], second[2]].map(|[x, y]| Vec3::new(x, y, 0.0));
+            for (u, along, tan) in [
+                (0.0, Vec3::X, 1.0),
+                (at, Vec3::new(2.0, 1.0, 0.0), 2.0),
+                (1.0, last[1] - last[0], 1.0 / 3.0),
+            ] {
+                let t = along / along.length();
+                let pull = cross(&made.pieces[0], u);
+                let (lean, size) = (pull.dot(t), pull.length());
+                assert!(
+                    order == 2 || (size - row.length()).abs() < 1e-9,
+                    "G{order} at {u}: {size}"
+                );
+                let out = (size * size - lean * lean).sqrt();
+                assert!((lean / out - tan).abs() < 1e-9, "G{order} at {u}: {pull:?}");
+            }
+        }
+    }
+}
+
+/// A side's free ends leave with the free row, whether or not the edge has a joint a run is cut at
+/// (module notes, A free end leans with the free row): two cubics that meet tangent, the second leaving
+/// the joint as fast as the first reaches it, or a millionth part faster, which cuts the side there. `T_1`
+/// at both ends is the row `D` turned down into the plane in the upright plane it stands in, `|D|` long:
+/// `|D| (cos ψ s + sin ψ t)` with `s` the way out square to the edge, `t` along it and
+/// `tan ψ = D·t / |D·s|`, 2 at the most (it is 3 at the end). Between them each row is that long to [`OFF`] of it (a tenth more between the
+/// places read), so the two sides' rows differ by twice that at most.
+#[test]
+fn a_free_end_leaves_with_its_row_with_a_joint_or_without() {
+    let row = Vec3::new(0.5, 1.0, 1.0);
+    let lines = [0.25, 0.5, 0.75];
+    let rows = |fast: f64, order: usize| {
+        let pts = [
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [3.0, 0.0],
+            [3.0 + fast, 0.0],
+            [5.0, 0.0],
+            [6.0, 1.0],
+        ]
+        .map(|[x, y]| CPoint::from_point(Vec3::new(x, y, 0.0)))
+        .to_vec();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let e = Curve::new(pts, 3, knots).unwrap();
+        let f = plane(&e, Vec3::Z, Sense::Natural, 2).unwrap();
+        let side = SideInput {
+            pieces: &[Piece {
+                range: [0.0, 2.0],
+                ..piece(&f, [0.0, 1.0])
+            }],
+            order,
+            vertices: &[vertex(row), vertex(row)],
+            corners: [false, false],
+            lines: &lines,
+        };
+        let mut plan = side_plan(&side, None).unwrap();
+        plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
+        side_rows(&plan, [None, None], None).unwrap().pieces[0].clone()
+    };
+    for order in [1, 2] {
+        let [even, fast] = [1.0, 1.0 + 1e-6].map(|x| rows(x, order));
+        for made in [&even, &fast] {
+            for (u, along) in [
+                (0.0, Vec3::new(1.0, -1.0, 0.0)),
+                (1.0, Vec3::new(1.0, 1.0, 0.0)),
+            ] {
+                let t = along / along.length();
+                let pull = cross(made, u);
+                let out = pull - t * pull.dot(t);
+                let s = out / out.length();
+                let tan = (row.dot(t) / row.dot(s).abs()).clamp(-2.0, 2.0);
+                let want = (s + t * tan) * (row.length() / (1.0 + tan * tan).sqrt());
+                assert!(
+                    (pull - want).length() < 1e-12,
+                    "G{order} at {u}: {pull:?}, not {want:?}"
+                );
+            }
+        }
+        for i in 0..=100 {
+            let u = f64::from(i) / 100.0;
+            let apart = (cross(&even, u) - cross(&fast, u)).length();
+            assert!(
+                apart < 2.2 * OFF * row.length(),
+                "G{order} at {u}: {apart} apart"
+            );
+        }
+    }
+}
+
+/// Where the edge turns towards the sheet its rows are kept short of the turn's centre (module notes, A
+/// turn towards the sheet): a line running on into an arc of radius 1/4 on the plane z = 0, the free row
+/// 3 long. On the inside of the arc the row stands `order / 3` of its length out, on a first span of 1,
+/// and keeps a third of the edge's spacing where that is 1/6: at the arc's end exactly, along it to
+/// [`OFF`] (a tenth more between the places read), and a sixteenth of the row's length or less further
+/// out beside the line. On the outside of the arc, and beside an arc of a hundredth of a radian, it is 3
+/// long everywhere. A scaled copy has the same rows, scaled.
+#[test]
+fn a_row_stops_short_of_the_centre_the_edge_turns_about() {
+    let radius = 0.25;
+    let rows = |k: f64, turn: f64, sense: Sense, order: usize| {
+        let (sin, cos) = det::sin_cos(turn);
+        let half = det::cos(0.5 * turn);
+        let way = radius * det::sin_cos(0.5 * turn).0 / half;
+        let at = |x: f64, y: f64, w: f64| CPoint::new(k * x * w, k * y * w, 0.0, w);
+        let arc = Curve::new(
+            vec![
+                at(0.0, 0.0, 1.0),
+                at(way, 0.0, half),
+                at(radius * sin, radius * (1.0 - cos), 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let straight = line(Vec3::new(-k, 0.0, 0.0), Vec3::ZERO);
+        let fields = [&straight, &arc].map(|e| plane(e, Vec3::Z, sense, 2).unwrap());
+        let row = Vec3::Z * (3.0 * k);
+        let lines = [0.5, 1.0, 1.5];
+        let side = SideInput {
+            pieces: &[piece(&fields[0], [0.0, 1.0]), piece(&fields[1], [1.0, 2.0])],
+            order,
+            vertices: &[vertex(row); 3],
+            corners: [false, false],
+            lines: &lines,
+        };
+        let mut plan = side_plan(&side, None).unwrap();
+        plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
+        side_rows(&plan, [None, None], None).unwrap().pieces
+    };
+    let near = |x: f64, want: f64| (x - want).abs() <= 1e-9 * want;
+    for order in [1, 2] {
+        let out = order as f64 / 3.0;
+        let mut inside = 0;
+        for sense in [Sense::Natural, Sense::Reversed] {
+            let made = rows(1.0, 1.0, sense, order);
+            let towards = cross(&made[0], 0.5).y > 0.0;
+            inside += usize::from(towards);
+            let end = cross(&made[1], 2.0).length();
+            let want = if towards { radius / 1.5 / out } else { 3.0 };
+            assert!(near(end, want), "G{order}: {end} at the end, not {want}");
+            for i in 0..=100 {
+                let t = f64::from(i) / 100.0;
+                let [before, after] = [0, 1].map(|j| cross(&made[j], j as f64 + t).length());
+                if towards {
+                    let room = radius / 1.5 + 3.0 * out / 16.0;
+                    assert!(out * after <= 1.06 * room, "G{order}: {after} at {t}");
                     assert!(
-                        (pull.length() - want).abs() < 1e-12,
-                        "G{order} at {u}: {pull:?}, not {want}"
+                        out * before <= 1.06 * (room + 1.0 - t),
+                        "G{order}: {before} at {t}"
                     );
+                } else {
+                    assert!(near(before, 3.0) && near(after, 3.0), "G{order} at {t}");
                 }
+                let slight = cross(&rows(1.0, 0.01, sense, order)[1], 1.0 + t).length();
+                assert!(near(slight, 3.0), "G{order}: {slight} beside a slight turn");
+            }
+            for k in [0.1, 1000.0] {
+                for (p, q) in made.iter().zip(&rows(k, 1.0, sense, order)) {
+                    for i in 0..=20 {
+                        let u = p.range[0] + f64::from(i) / 20.0;
+                        let (a, b) = (cross(p, u) * k, cross(q, u));
+                        assert!((a - b).length() <= 1e-9 * k, "G{order}, size {k} at {u}");
+                    }
+                }
+            }
+        }
+        assert_eq!(inside, 1, "G{order}: one side of the arc is its inside");
+    }
+}
+
+/// Beside the edge `y = 0` that runs on from `u = 1` as `y = (u - 1)²`, one curve whose bend jumps from 0
+/// to 2 at an inner knot, each side of the knot is read from its own span: the turn towards the sheet
+/// leaves the rows the room they have where the edge is two curves that meet there, and the bend of a
+/// wall standing on the edge is `2 / (1 + 4 (u - 1)²)^(3/2)` after the knot, level at it, and 0 before.
+#[test]
+fn a_bend_that_jumps_at_a_knot_is_read_on_its_own_side() {
+    use crate::nurbs::srf_attach::field::{ruled, Ruling};
+    let points = [[0.0, 0.0], [0.5, 0.0], [1.5, 0.0], [2.0, 1.0]]
+        .map(|[x, y]| CPoint::from_point(Vec3::new(x, y, 0.0)));
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0];
+    let edge = Curve::new(points.to_vec(), 2, knots).unwrap();
+    let plan = |ends: &[f64], beside: &dyn Fn(&Curve) -> CrossField| {
+        let fields: Vec<CrossField> = ends
+            .windows(2)
+            .map(|w| beside(&edge.extract_seg(w[0], w[1]).unwrap()))
+            .collect();
+        let pieces: Vec<Piece> = fields
+            .iter()
+            .zip(ends.windows(2))
+            .map(|(field, w)| Piece {
+                range: [w[0], w[1]],
+                ..piece(field, [w[0], w[1]])
+            })
+            .collect();
+        let side = SideInput {
+            pieces: &pieces,
+            order: 1,
+            vertices: &vec![vertex(Vec3::Z); ends.len()],
+            corners: [false, false],
+            lines: &[],
+        };
+        side_plan(&side, None).unwrap()
+    };
+    let mut least = f64::INFINITY;
+    for sense in [Sense::Natural, Sense::Reversed] {
+        let rooms = |ends: &[f64]| {
+            let plan = plan(ends, &|e| plane(e, Vec3::Z, sense, 1).unwrap());
+            let reaches: Vec<_> = (0..ends.len() - 1).map(|i| (i, i + 1)).collect();
+            assert_eq!(plan.rows.len(), reaches.len(), "no joint for the targets");
+            let long = |w: &[f64]| {
+                let three = CPoint::new(3.0, 0.0, 0.0, NOW);
+                Curve::new(vec![three; 2], 1, vec![w[0], w[0], w[1], w[1]]).unwrap()
+            };
+            let lengths: Vec<Curve> = ends.windows(2).map(long).collect();
+            plan.rooms(&reaches, &lengths, &|_, _, _| Ok(0.0)).unwrap()
+        };
+        let (one, two) = (rooms(&[0.0, 2.0]), rooms(&[0.0, 1.0, 2.0]));
+        for i in 0..=32 {
+            let u = f64::from(i) / 16.0;
+            let [got, _] = one[0].read(u, true);
+            let [want, _] = two[usize::from(u > 1.0)].read(u, true);
+            assert!(
+                got == want || (got - want).abs() <= 1e-9 * want,
+                "{got} at {u}, not {want}"
+            );
+            least = least.min(got);
+        }
+    }
+    assert!(least < 0.5, "the edge turns towards the sheet: {least}");
+    let up = Ruling::Axis(Vec3::Z);
+    let wall = plan(&[0.0, 2.0], &|e| ruled(e, up, Sense::Natural, 1).unwrap());
+    for (to, want) in [(0.0, 0.0), (2.0, 2.0)] {
+        let [bend, change] = lean::bend_at(&wall.rows[0], [1.0, to]).unwrap().unwrap();
+        assert!((bend.length() - want).abs() <= 1e-12, "{bend:?} to {to}");
+        assert!(change.length() <= 1e-4, "{change:?} to {to}");
+    }
+}
+
+/// Where rows of two orders meet on the inside of a turn, those of G2 stand out twice as far and leave
+/// the rows of G1 half their room, all along a short edge between two meetings: every meeting still
+/// keeps one row for both its sides, wherever the side starts. A unit circle round the sheet, its rows 3
+/// long, in two short edges at G1 and three long ones at G2: as an open side, with the short edges first,
+/// last and in the middle, and as a closed run from each of its vertices. The longest rows are at the
+/// meeting of the two short edges, 0.2 from the next: half the room of 2/3 and that way.
+#[test]
+fn meetings_in_a_row_are_shortened_alike() {
+    let full = 2.0 * std::f64::consts::PI;
+    let ends = [0.0, 0.2, 0.4, 2.4, 4.4, full];
+    let arc = |a: f64, b: f64| {
+        let ((s0, c0), (s1, c1)) = (det::sin_cos(a), det::sin_cos(b));
+        let (m, w) = (0.5 * (a + b), det::cos(0.5 * (b - a)));
+        let (s, c) = det::sin_cos(m);
+        let points = vec![
+            CPoint::new(c0, s0, 0.0, 1.0),
+            CPoint::new(c, s, 0.0, w),
+            CPoint::new(c1, s1, 0.0, 1.0),
+        ];
+        Curve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+    };
+    let row = Vec3::Z * 3.0;
+    for closed in [false, true] {
+        for start in 0..5 {
+            let at: Vec<usize> = (0..5).map(|i| (start + i) % 5).collect();
+            let orders: Vec<usize> = at.iter().map(|&i| if i < 2 { 1 } else { 2 }).collect();
+            let fields: Vec<CrossField> = at
+                .iter()
+                .zip(&orders)
+                .map(|(&i, &k)| {
+                    plane(&arc(ends[i], ends[i + 1]), Vec3::Z, Sense::Reversed, k).unwrap()
+                })
+                .collect();
+            let pieces: Vec<Piece> = fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| piece(f, [i as f64, i as f64 + 1.0]))
+                .collect();
+            let lines = [1.0, 2.0, 3.0, 4.0];
+            let side = SideInput {
+                pieces: &pieces,
+                order: 2,
+                vertices: &[vertex(row); 6],
+                corners: [false, false],
+                lines: &lines,
+            };
+            let mut plan = if closed {
+                closed_side_plan_orders(&side, &orders, None).unwrap()
             } else {
-                let pull = cross(&made.pieces[0], at).length();
-                let want = 1.2f64.sqrt();
-                assert!((pull - want).abs() < 1e-12, "G{order}: {pull}, not {want}");
+                side_plan_orders(&side, &orders, None).unwrap()
+            };
+            plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
+            let made = side_rows(&plan, [None, None], None).unwrap().pieces;
+            let mut longest = 0.0_f64;
+            for i in 0..if closed { 5 } else { 4 } {
+                let before = cross(&made[i], i as f64 + 1.0);
+                let next = (i + 1) % 5;
+                let after = cross(&made[next], next as f64);
+                assert!(
+                    (before - after).length() <= 1e-9,
+                    "closed {closed}, from {start}: {before:?} and {after:?} after edge {i}"
+                );
+                longest = longest.max(before.length());
+            }
+            if closed {
+                let want = 3.0 * (1.0 / 3.0 + 0.2);
+                assert!((longest - want).abs() <= 1e-3, "{longest}, not {want}");
             }
         }
     }
@@ -609,7 +1035,7 @@ fn what_a_vertex_brings_runs_on_through_a_joint() {
             lines: &lines,
         };
         let mut plan = side_plan(&side, None).unwrap();
-        plan.follow(&lines, &mut |_| Ok(free)).unwrap();
+        plan.follow(&lines, &mut |_, _| Ok(free)).unwrap();
         side_rows(&plan, [None, None], None).unwrap().pieces[1].clone()
     };
     for order in [1, 2] {
@@ -842,4 +1268,366 @@ fn a_break_on_a_circle_joint_stays_a_vertex() {
             );
         }
     }
+}
+
+/// The field of a face beside a curve lying on it, to an order.
+type Beside<'a> = &'a dyn Fn(&Curve, usize) -> Result<CrossField>;
+
+/// Two arcs that meet at `s = 1` in one direction, as one rational quadratic on `[0, 2]`: each the
+/// unit circle's from angle `-t` to 0 or from 0 to `t`, mapped by its linear map of `(1, cos, sin)`,
+/// homogeneous. The point at angle 0 must be the same, up to a factor.
+fn two_arcs(maps: [&dyn Fn(f64, f64, f64) -> CPoint; 2], t: [f64; 2]) -> Curve {
+    let arc = |map: &dyn Fn(f64, f64, f64) -> CPoint, a: f64, b: f64| {
+        let (m, w) = (0.5 * (a + b), det::cos(0.5 * (b - a)));
+        [
+            map(1.0, det::cos(a), det::sin(a)),
+            map(w, det::cos(m), det::sin(m)),
+            map(1.0, det::cos(b), det::sin(b)),
+        ]
+    };
+    let (l, r) = (arc(maps[0], -t[0], 0.0), arc(maps[1], 0.0, t[1]));
+    let k = l[2].w / r[0].w;
+    let rest = r[1..].iter().map(|&p| lin4(k, p, 0.0, p));
+    let pts = l.into_iter().chain(rest).collect();
+    Curve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0]).unwrap()
+}
+
+/// The strip has no crease at a joint of the edge where its curvature jumps ([`super::super::slopes`]),
+/// whatever analytic face lies beside it. One edge of one speed with a joint in its middle:
+/// - on a plane, two cubics whose second derivatives differ both across the edge and along it;
+/// - on a plane, two arcs of radii 1 and 2, whose weight changes its slope at the joint as well;
+/// - on a sphere, arcs of two circles; on a cylinder and on a cone, a circle and an oblique section
+///   touching it;
+/// - on a plane, a cubic of continuous curvature whose curvature changes its slope at two knots, the
+///   row leaning along it: at G2 `T_2` holds `β² E''`.
+///
+/// Beside a wall whose own bend jumps, a leaning row may leave a crease of 1e-4 rad ([`super::super::lean`]),
+/// also where two edges of different orders meet.
+///
+/// A smooth face over the side, turning up out of the neighbour's tangent plane, is made to hold the
+/// side's targets at G1 and G2, on the part and on its copy a thousand times as large, the edge whole
+/// and as two edges that meet at the joint. Its normals on the two sides of each joint are compared
+/// over the whole depth ([`crease`]). The bound is rounding's: a normal's
+/// jump is that of `S_u` over its length, and `S_u` is a difference of coefficients over a knot span,
+/// so their rounding, some hundreds of operations on numbers of the part's size (`1e-13` of it), is
+/// lifted by at most the degree along (14) over the least span (1/16 of the side) to a few `1e-11`.
+/// Without one slope the jumps were 0.03° to 2°.
+#[test]
+fn a_jump_in_the_edges_curvature_leaves_no_crease_in_the_strip() {
+    use crate::nurbs::srf_attach::field::{ruled, sphere, Ruling};
+    let flat = |pts: &[[f64; 2]], knots: &[f64]| {
+        let pts = pts
+            .iter()
+            .map(|&[x, y]| CPoint::from_point(Vec3::new(x, y, 0.0)))
+            .collect();
+        Curve::new(pts, 3, knots.to_vec()).unwrap()
+    };
+    let cubics = flat(
+        &[
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.5],
+            [3.0, 1.0],
+            [4.0, 1.5],
+            [5.2, 1.5],
+            [6.0, 1.0],
+        ],
+        &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+    );
+    let smooth = flat(
+        &[
+            [0.0, 0.0],
+            [0.7, 0.0],
+            [2.0, 0.6],
+            [4.0, 1.4],
+            [5.2, 1.1],
+            [6.0, 0.4],
+        ],
+        &[0.0, 0.0, 0.0, 0.0, 0.8, 1.0, 2.0, 2.0, 2.0, 2.0],
+    );
+    let circle = |w: f64, c: f64, s: f64| CPoint::new(c, s, 0.0, w);
+    // the circle twice as large that touches it at angle 0
+    let larger = |w: f64, c: f64, s: f64| CPoint::new(2.0 * c - w, 2.0 * s, 0.0, w);
+    // the unit sphere's circle through (1, 0, 0) along y, in the plane turned by `a` about y
+    let on_sphere = |a: f64| {
+        move |w: f64, c: f64, s: f64| {
+            let (sin, cos) = det::sin_cos(a);
+            let (foot, out) = (
+                Vec3::new(sin * sin, 0.0, sin * cos),
+                Vec3::new(cos * cos, 0.0, -sin * cos),
+            );
+            let p = foot * w + out * c + Vec3::Y * (cos * s);
+            CPoint::new(p.x, p.y, p.z, w)
+        }
+    };
+    let oblique = |w: f64, c: f64, s: f64| CPoint::new(c, s, 0.8 * (w - c), w);
+    let level = |w: f64, c: f64, s: f64| CPoint::new(c, s, w, w);
+    // the section of the cone x² + y² = z² by the plane z - 1 = 0.8 (1 - x)
+    let across = |w: f64, c: f64, s: f64| CPoint::new(1.8 * c, 1.8 * s, 1.8 * w, w + 0.8 * c);
+    // arcs of radii `a` and `b` have one speed at the joint where their chords are equal
+    let same = |t: f64, a: f64, b: f64| [t, 2.0 * det::asin(a / b * det::sin(0.5 * t))];
+    let (small, large) = (on_sphere(1.0), on_sphere(0.2));
+    let arcs = two_arcs([&circle, &larger], same(0.6, 1.0, 2.0));
+    let ball = two_arcs([&large, &small], same(0.5, det::cos(0.2), det::cos(1.0)));
+    let tube = two_arcs([&circle, &oblique], [0.6; 2]);
+    let cone = two_arcs([&level, &across], [0.6; 2]);
+    let up = Sense::Natural;
+    let on_plane: Beside = &|c, order| plane(c, Vec3::Z, up, order);
+    let on_ball: Beside = &|c, order| sphere(c, Vec3::ZERO, up, order);
+    let on_tube: Beside = &|c, order| ruled(c, Ruling::Axis(Vec3::Z), up, order);
+    let on_cone: Beside = &|c, order| ruled(c, Ruling::Apex(Vec3::ZERO), up, order);
+    let cases = [
+        ("two cubics on a plane", &cubics, on_plane, 0.0),
+        ("two arcs on a plane", &arcs, on_plane, 0.0),
+        ("a sphere", &ball, on_ball, 0.0),
+        ("a cylinder", &tube, on_tube, 0.0),
+        ("a cone", &cone, on_cone, 0.0),
+        ("a lean", &smooth, on_plane, 0.5),
+    ];
+    for (name, edge, beside, lean) in cases {
+        for (size, order, cut) in [
+            (1.0, 1, false),
+            (1.0, 2, false),
+            (1.0, 1, true),
+            (1.0, 2, true),
+            (1000.0, 1, false),
+            (1000.0, 2, true),
+        ] {
+            let edge = map_pts(edge, |p| {
+                CPoint::new(size * p.x, size * p.y, size * p.z, p.w)
+            })
+            .unwrap();
+            let orders = vec![order; if cut { 2 } else { 1 }];
+            let e = crease(&edge, beside, &orders, lean);
+            assert!(
+                e < 1e-9,
+                "{name}, G{order}, {size} times, cut {cut}: a crease of {}°",
+                e.to_degrees()
+            );
+        }
+    }
+    // a wall swept along a spline whose bend jumps where two edges of different orders meet, and changes
+    // its rate at a knot of each: the leaning rows leave no more than a lean may, whichever comes first
+    let wall = [
+        [0.0, 0.0],
+        [0.5, 0.0],
+        [1.4, 0.2],
+        [2.4, 0.7],
+        [3.4, 1.2],
+        [4.6, 1.3],
+        [5.4, 1.0],
+        [6.0, 0.4],
+    ]
+    .map(|[x, z]| CPoint::from_point(Vec3::new(x, 0.0, z)));
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0];
+    let on_wall: Beside = &|c, order| {
+        Ok(CrossField {
+            analytic: false,
+            ..ruled(c, Ruling::Axis(Vec3::Y), up, order)?
+        })
+    };
+    for size in [1.0, 1000.0] {
+        let points = wall.map(|p| CPoint::new(size * p.x, size * p.y, size * p.z, p.w));
+        let edge = Curve::new(points.to_vec(), 3, knots.to_vec()).unwrap();
+        for lean in [0.3, 1.0] {
+            for orders in [[1, 2], [2, 1]] {
+                let e = crease(&edge, on_wall, &orders, lean);
+                assert!(
+                    e < 1e-4,
+                    "a wall, G{} then G{}, {size} times, a lean of {lean}: a crease of {e}",
+                    orders[0],
+                    orders[1]
+                );
+            }
+        }
+    }
+    // two lines joined by a quarter turn of a thirtieth of a cage span, the sheet outside it: the
+    // strip's first rows of control points run forward everywhere, by a third of the edge's step or
+    // more (they are 1 along the lines and more round the arc before the slopes change)
+    let (r, w) = (1.25 / 30.0, 0.5_f64.sqrt());
+    let turn = Curve::new(
+        vec![
+            CPoint::from_point(Vec3::new(5.0, 0.0, 0.0)),
+            CPoint::new((5.0 + r) * w, 0.0, 0.0, w),
+            CPoint::from_point(Vec3::new(5.0 + r, -r, 0.0)),
+        ],
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let short = std::f64::consts::FRAC_PI_2 * r / 1.25;
+    let ends = [0.0, 4.0, 4.0 + short, 8.0 + short];
+    for order in [1, 2] {
+        let fields = [
+            line(Vec3::ZERO, Vec3::new(5.0, 0.0, 0.0)),
+            turn.clone(),
+            line(
+                Vec3::new(5.0 + r, -r, 0.0),
+                Vec3::new(5.0 + r, -5.0 - r, 0.0),
+            ),
+        ]
+        .map(|c| plane(&c, Vec3::Z, Sense::Reversed, order).unwrap());
+        let outward = -xyz(fields[0].n_u.as_ref().unwrap().cpts()[0]).y.signum();
+        assert!(outward > 0.0, "the sheet lies outside the turn");
+        let pieces: Vec<Piece> = fields
+            .iter()
+            .zip(ends.windows(2))
+            .map(|(f, w)| piece(f, [w[0], w[1]]))
+            .collect();
+        let row = Vec3::new(1.0, 1.0, 0.3);
+        let vertices = vec![
+            Vertex {
+                d_free: row,
+                fade: 1.0,
+                bisect: None,
+            };
+            4
+        ];
+        let lines: Vec<f64> = (1..8).map(f64::from).collect();
+        let side = SideInput {
+            pieces: &pieces,
+            order,
+            vertices: &vertices,
+            corners: [false, false],
+            lines: &lines,
+        };
+        let mut plan = side_plan(&side, None).unwrap();
+        plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
+        for t in side_rows(&plan, [None, None], None).unwrap().pieces {
+            let [a, b] = t.range;
+            let step = if order == 1 { 0.25 } else { 0.2 };
+            let at = |i: u32| {
+                let j = euclidean_jet(&t.rows, a + (b - a) * f64::from(i) / 2000.0).unwrap();
+                (j[0], j[0] + j[1] * step)
+            };
+            for i in 0..2000 {
+                let ((e0, p0), (e1, p1)) = (at(i), at(i + 1));
+                let edge = e1 - e0;
+                let forward = (p1 - p0).dot(edge) / edge.length_squared();
+                assert!(forward > 0.33, "G{order}, step {i} of {a}..{b}: {forward}");
+            }
+        }
+    }
+}
+
+/// The largest angle between the normals on the two sides of a joint of `edge` (on `[0, 2]`, a
+/// joint at 1), over the whole depth of a bicubic face made to hold the side's targets to `orders`.
+/// `edge` is one edge, or two that meet at 1, with an order each. The face leaves the neighbour at 0.35
+/// of the edge's length, turning up by 0.6 and leaning along the edge by `lean` of that.
+fn crease(edge: &Curve, beside: Beside, orders: &[usize], lean: f64) -> f64 {
+    use crate::nurbs::srf_attach::strip::{exact_side_orders, OrderDrop};
+    use crate::nurbs::srf_basic::Surface;
+    let cut = orders.len() > 1;
+    let ends: &[f64] = if cut { &[0.0, 1.0, 2.0] } else { &[0.0, 2.0] };
+    let fields: Vec<CrossField> = ends
+        .windows(2)
+        .zip(orders)
+        .map(|(w, &order)| beside(&edge.extract_seg(w[0], w[1]).unwrap(), order).unwrap())
+        .collect();
+    let at = |s: f64| {
+        let side = if s < 2.0 { Side::Right } else { Side::Left };
+        edge.derivs(s, side, 1).unwrap()
+    };
+    let point = |s: f64| at(s)[0];
+    let long = (point(2.0) - point(0.0)).length();
+    // `N_u` at the joint: the last field's start, or the one field's middle
+    let across = fields.last().unwrap().n_u.as_ref().unwrap();
+    let away = -xyz(across.extract_seg(1.0, 2.0).unwrap().cpts()[0]);
+    let along = at(1.0)[1];
+    let normal = unit(along.cross(away)).unwrap();
+    let row = (unit(away).unwrap() + normal * 0.6 + unit(along).unwrap() * lean) * (0.35 * long);
+    let pieces: Vec<Piece> = fields
+        .iter()
+        .zip(ends.windows(2))
+        .map(|(field, w)| Piece {
+            field,
+            range: [w[0], w[1]],
+            reversed: false,
+            side_range: [0.5 * w[0], 0.5 * w[1]],
+            joints: &[],
+        })
+        .collect();
+    let lines = [0.25, 0.5, 0.75];
+    let vertices = vec![vertex(row); ends.len()];
+    let side = SideInput {
+        pieces: &pieces,
+        order: *orders.iter().max().unwrap(),
+        vertices: &vertices,
+        corners: [false, false],
+        lines: &lines,
+    };
+    let mut plan = side_plan_orders(&side, orders, None).unwrap();
+    plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
+    let made = side_rows(&plan, [None, None], None).unwrap();
+    assert!(!made.faded, "one face lies beside the edge");
+    // the face behind, bicubic, cut where the side is
+    let clamped = |a: f64, b: f64| vec![a, a, a, a, b, b, b, b];
+    let columns: Vec<Curve> = (0..4)
+        .map(|j| {
+            let j = f64::from(j);
+            let pts = (0..4)
+                .map(|i| {
+                    let p = point(2.0 * f64::from(i) / 3.0);
+                    CPoint::from_point(p + row * j + normal * (0.1 * long * j * j))
+                })
+                .collect();
+            Curve::new(pts, 3, clamped(0.0, 1.0)).unwrap()
+        })
+        .collect();
+    let cages: Vec<Surface> = pieces
+        .iter()
+        .map(|p| {
+            let [a, b] = p.side_range;
+            let part: Vec<Curve> = columns
+                .iter()
+                .map(|c| c.extract_seg(a, b).unwrap())
+                .collect();
+            let net = (0..4)
+                .map(|i| part.iter().map(|c| c.cpts()[i]).collect())
+                .collect();
+            Surface::new(net, 3, 3, clamped(a, b), clamped(0.0, 1.0)).unwrap()
+        })
+        .collect();
+    // where the orders differ the higher eases to the lower over its own face
+    let drops: Vec<OrderDrop> = orders
+        .windows(2)
+        .filter(|o| o[0] != o[1])
+        .map(|o| OrderDrop {
+            before: 0,
+            after: 1,
+            scale: 1.0,
+            ease_end: if o[0] > o[1] { (0, 0.0) } else { (1, 1.0) },
+        })
+        .collect();
+    let faces = exact_side_orders(&cages, &made.pieces, orders, &drops, None)
+        .unwrap()
+        .faces;
+    let mut worst = 0.0_f64;
+    for joint in curve_knots(edge) {
+        for i in 0..=100 {
+            let v = f64::from(i) / 100.0;
+            let deep = if i == 100 { Side::Left } else { Side::Right };
+            let normal = |face: &Surface, s: Side| {
+                let d = face.derivs(0.5 * joint, v, s, deep, false, 1, 1).unwrap();
+                d[1][0].cross(d[0][1])
+            };
+            let second = if cut && joint >= 1.0 {
+                &faces[1]
+            } else {
+                &faces[0]
+            };
+            let first = if cut && joint > 1.0 {
+                &faces[1]
+            } else {
+                &faces[0]
+            };
+            let (a, b) = (normal(first, Side::Left), normal(second, Side::Right));
+            for n in [a, b] {
+                let size = n.length();
+                assert!(size > 0.0 && size.is_finite(), "no normal at {joint}, {v}");
+            }
+            worst = worst.max(det::atan2(a.cross(b).length(), a.dot(b)));
+        }
+    }
+    worst
 }

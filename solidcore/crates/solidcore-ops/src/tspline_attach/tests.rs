@@ -27,6 +27,7 @@ use crate::body::make_box;
 use crate::sweep::{extrude, Curve as Profile, DraftCorner};
 use solidcore::kernel::Kernel;
 use solidcore::math::det;
+use solidcore::nurbs::math::gamma;
 use solidcore::nurbs::srf_attach::strip::surface_from_nurbs;
 use solidcore::offset::construction::sheets::certified_offset;
 use solidcore_nurbs::spline::HPoint;
@@ -154,6 +155,15 @@ fn spline_wall() -> Brep {
     body.to_record().unwrap().0
 }
 
+/// The angle (radians) between two normals: a half turn where they are opposite.
+fn normals_apart(l: Vec3, r: Vec3) -> f64 {
+    for n in [l, r] {
+        let size = n.length();
+        assert!(size > 0.0 && size.is_finite(), "no normal: {n:?}");
+    }
+    det::atan2(l.cross(r).length(), l.dot(r))
+}
+
 /// The largest angle (radians) between a face's normals on the two sides of each of its
 /// interior knots of full multiplicity, at 5 parameters across each, by the kernel's
 /// derivatives.
@@ -186,8 +196,7 @@ fn joint_normal_jump(face: &SheetFace) -> f64 {
                 } else {
                     (normal(y, x, ys, Span::Left), normal(y, x, ys, Span::Right))
                 };
-                let sin = l.cross(r).length() / (l.length() * r.length());
-                worst = worst.max(sin);
+                worst = worst.max(normals_apart(l, r));
             }
         }
     }
@@ -204,7 +213,8 @@ fn angle_floor() -> f64 {
 
 /// G2 on both sides, to a rational arc of two pieces and to a C1 spline of three, with the
 /// cage's free row leaning along the edges: each side holds its order, every weight is
-/// positive, the strips have no crease at the edges' joints (the lean is 0 there), and each
+/// positive, the strips have no crease at the edges' joints but what a leaning row may leave there
+/// (1e-4 rad, `lean`: the spline's bend changes its rate at its joints), and each
 /// face's offset is certified, as thickening the sheet asks. Under the app's fixes the arc's wall
 /// is a cylinder whose form runs in arc length, so the arc's middle knot reaches the side's
 /// middle cage line through an affine map, one ulp off: no two of a face's knots may lie within
@@ -252,7 +262,7 @@ fn g2_to_an_arc_and_a_spline_holds_with_no_crease_at_their_joints() {
         }
         let jump = joint_normal_jump(f);
         assert!(
-            jump < 1e-6,
+            jump < 1e-4,
             "a crease of {jump} inside the face over {:?}",
             f.rect
         );
@@ -652,6 +662,9 @@ fn a_side_of_touch_then_curvature_eases_at_the_vertex_and_holds_each_order() {
 /// part's length, `|ê × D|` (`ê` the edge's direction, `D` the cage's free row, both read here), at
 /// every `φ`: along the wall, steep to it, square to it, and leaning back over it. It was the row's
 /// projection, `cos φ` of it: 0.17 of 2 at 85°, and nothing at 90°, where the seam was 90° off.
+/// The rows lean with `D` beside the free ends, but at the vertex the wall's bend jumps by `1/R`, so there
+/// a row `order / 3 · |D|` out may lean by as much of `|D|` as turns it 1e-4 rad out of a tangent plane
+/// (`lean`'s limit): `3e-4 R / order` at most.
 /// With `D` one row spacing (2) long, less only what the arc's bending draws the row in by (under a
 /// tenth here: the row turns by 15/40 rad over three columns), the pull is above 1.8 throughout.
 #[test]
@@ -723,19 +736,28 @@ fn a_steep_sheet_keeps_its_pull_where_a_line_runs_on_into_an_arc() {
                 "G{order} at {phi}°: the seam is {}° off",
                 angle.to_degrees()
             );
-            // two edges of one length on a side of 5 spans: the vertex is at 2.5
-            let d = Vec3::from(cage.free_direction_on(0, Side::T0, order, 2.5).unwrap());
+            // the vertex is where the chain's speed is continuous on the side of 5 spans: the line
+            // runs at its length over its own parameter, and the arc, a rational quadratic of middle
+            // weight `cos(δ/2)` and middle point `r tan(δ/2)` from its start, leaves at `2 r sin(δ/2)`
+            let leaves = 2.0 * radius * det::sin(0.5 * len / radius);
+            let want = 5.0 * len / (len + leaves);
+            let at = along_t0(&out)
+                .iter()
+                .map(|f| f.rect[0][1])
+                .find(|u| (u - want).abs() < 1e-12)
+                .unwrap_or_else(|| panic!("G{order} at {phi}°: no strip ends at {want}"));
+            let d = Vec3::from(cage.free_direction_on(0, Side::T0, order, at).unwrap());
             let want = Vec3::X.cross(d).length();
             assert!(want > 1.8, "G{order} at {phi}°: a free row of {want}");
             let mut found = 0;
             for f in along_t0(&out) {
-                if !(f.rect[0][0]..=f.rect[0][1]).contains(&2.5) {
+                if !(f.rect[0][0]..=f.rect[0][1]).contains(&at) {
                     continue;
                 }
-                let (_, _, across) = f.surface.derivs([2.5, 0.0]).unwrap();
+                let (_, _, across) = f.surface.derivs([at, 0.0]).unwrap();
                 let pull = Vec3::from(across);
                 assert!(
-                    (pull - Vec3::Z * want).length() <= 1e-9 * want,
+                    (pull - Vec3::Z * want).length() <= 3e-4 * radius / order as f64,
                     "G{order} at {phi}°: the pull is {pull:?}, the free row's part is {want} long"
                 );
                 found += 1;
@@ -3681,15 +3703,794 @@ fn attached_beside(
     Ok((attached_sheet(&cage, &[tie])?, rec.tolerance))
 }
 
+/// A wall `k` long on one edge of two cubics that meet tangent at `(k / 3, 0)`, each on a unit of
+/// the edge's parameter, the second leaving the joint `ratio` times as fast as the first reaches it;
+/// and a flat cage of `spans` spans attached under it at `order`. The two are one edge, or, `cut`, an
+/// edge each.
+fn attached_to_two_cubics(
+    (k, ratio, cut): (f64, f64, bool),
+    spans: usize,
+    order: usize,
+) -> Result<AttachedSheet> {
+    let h = 0.1;
+    let joint = 1.0 / 3.0;
+    let points = [
+        [0.0, 0.1],
+        [0.1, 0.02],
+        [joint - h, 0.0],
+        [joint, 0.0],
+        [joint + ratio * h, 0.0],
+        [0.8, 0.05],
+        [1.0, 0.15],
+    ]
+    .map(|[x, y]| [x * k, y * k, 0.0, 1.0])
+    .to_vec();
+    let (a, b) = ([0.0, 0.1 * k, 0.0], [k, 0.15 * k, 0.0]);
+    let cubic = |points: &[[f64; 4]], knots: &[f64]| Profile::Nurbs {
+        degree: 3,
+        points: points.to_vec(),
+        knots: knots.to_vec(),
+    };
+    let profile = if cut {
+        let one = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        vec![cubic(&points[..4], &one), cubic(&points[3..], &one)]
+    } else {
+        let two = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        vec![cubic(&points, &two)]
+    };
+    let wall = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        0.4 * k,
+        0.0,
+        DraftCorner::Round,
+        false,
+    )?;
+    let rec = wall.to_record()?.0;
+    let cage = TSpline::flat_cage([k, 0.4 * k], [spans, 3], 3).unwrap();
+    let points: Vec<solidcore_record::Vec3> = cage
+        .points()
+        .iter()
+        .map(|p| solidcore_record::Vec3::new(p.x, 0.05 * k, p.y - 0.5 * k))
+        .collect();
+    let cage = TSpline::new(cage.mesh().clone(), cage.degree(), &points, &cage.weights()).unwrap();
+    let tie = Tie {
+        side: Side::T1,
+        order,
+        target: &rec,
+        chain: if cut {
+            let o = [joint * k, 0.0, 0.0];
+            vec![edge_between(&rec, a, o), edge_between(&rec, o, b)]
+        } else {
+            vec![edge_between(&rec, a, b)]
+        },
+        pins: Vec::new(),
+    };
+    attached_sheet(&cage, &[tie])
+}
+
+/// The largest angle (radians) between the normals of two faces where one ends along the side and
+/// the other starts, at 17 parameters across each, by the kernel's derivatives.
+fn strips_normal_jump(faces: &[SheetFace]) -> f64 {
+    let mut worst = 0.0f64;
+    for (a, b) in faces.iter().flat_map(|a| faces.iter().map(move |b| (a, b))) {
+        if a.rect[0][1] != b.rect[0][0] || a.rect[1] != b.rect[1] {
+            continue;
+        }
+        let (u, [lo, hi]) = (a.rect[0][1], a.rect[1]);
+        let (a, b) = (face_net(a), face_net(b));
+        for j in 0..=16 {
+            let v = lo + (hi - lo) * f64::from(j) / 16.0;
+            let across = if j == 16 { Span::Right } else { Span::Left };
+            let normal = |net: &Net, along| {
+                let d = net.derivs(u, v, along, across, false, 1, 1).unwrap();
+                d[1][0].cross(d[0][1])
+            };
+            let (l, r) = (normal(&a, Span::Right), normal(&b, Span::Left));
+            worst = worst.max(normals_apart(l, r));
+        }
+    }
+    worst
+}
+
+/// Two cubics whose speeds jump at their tangent joint, 1 to 3 as a loft through two curves of
+/// unequal length gives it, as one edge or as two that meet there: the sheet's normal is continuous
+/// there at every depth of the strip, inside a face or between two, and the joint lies where the speed is continuous, at `spans / (1 + ratio)` of the side, at
+/// every size of the part: between two lines, on one, and a hundredth of a span beside one. With the
+/// joint at the edge's middle parameter the normal jumped by up to 0.33 degrees inside the strip,
+/// and between the strips of two edges with their vertex placed by arc length.
+///
+/// The bound: a derivative on a span `h` of a coordinate up to `k` is known to `γ_n p k / h`, with
+/// `h` the thinnest span there, over its own size, about `k / spans`; two of them make a normal, and
+/// two normals the jump.
+#[test]
+fn two_tangent_cubics_leave_no_crease_at_their_joint() {
+    crate::test_corpus::rig_fixes();
+    let cases = [(3.0, 5, 0.25), (3.0, 4, 1.0), (4.0 / 1.01 - 1.0, 4, 0.01)];
+    for ((ratio, spans, thinnest), cut) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        for order in 0..=2 {
+            for k in [0.1, 1.0, 10.0] {
+                let edges = if cut { "two edges" } else { "one edge" };
+                let name = format!("{edges}, {ratio} as fast, {spans} spans, G{order}, size {k}");
+                let sheet = attached_to_two_cubics((k, ratio, cut), spans, order).unwrap();
+                let want = spans as f64 / (1.0 + ratio);
+                let bound = 4.0 * gamma(64) * (3 * spans) as f64 / thinnest;
+                let jump = strips_normal_jump(&sheet.faces);
+                assert!(
+                    jump <= bound,
+                    "{name}: a crease of {jump} between strips, over {bound}"
+                );
+                let mut found = false;
+                for f in &sheet.faces {
+                    let net = face_net(f);
+                    let (u, p) = (net.u_knots(), net.p());
+                    found |= cut && (f.rect[0][1] - want).abs() < 1e-12;
+                    found |= u
+                        .windows(p)
+                        .any(|w| w[0] == w[p - 1] && (w[0] - want).abs() < 1e-12);
+                    let jump = joint_normal_jump(f);
+                    assert!(jump <= bound, "{name}: a crease of {jump}, over {bound}");
+                }
+                assert!(found, "{name}: no joint at {want}");
+            }
+        }
+    }
+}
+
+/// A sheet in the plane of a plate `0.2 k` thick, `spans` by 3 cells, attached at `order` to the two
+/// cubic edges of the plate that start at the first of `points`, meet tangent at the fourth and end at the
+/// last (each point times `k`); and at how many of its points the sheet lies turned over.
+fn turned_over_beside_a_plate(
+    points: &[[f64; 2]; 7],
+    k: f64,
+    spans: usize,
+    order: usize,
+) -> (AttachedSheet, usize) {
+    let at = |[x, y]: [f64; 2]| [x * k, y * k, 0.0];
+    let cubic = |points: &[[f64; 2]]| Profile::Nurbs {
+        degree: 3,
+        points: points
+            .iter()
+            .map(|&p| at(p))
+            .map(|[x, y, z]| [x, y, z, 1.0])
+            .collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let (a, b) = (points[0], points[6]);
+    let line = |a, b| Profile::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let profile = [
+        cubic(&points[..4]),
+        cubic(&points[3..]),
+        line(b, [b[0], 1.0]),
+        line([b[0], 1.0], [a[0], 1.0]),
+        line([a[0], 1.0], a),
+    ];
+    let plate = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        0.2 * k,
+        0.0,
+        DraftCorner::Round,
+        true,
+    )
+    .unwrap();
+    let rec = plate.to_record().unwrap().0;
+    let face = face_where(&rec, |p| p[2].abs() < 1e-9 * k);
+    let chain = vec![
+        edge_between(&rec, at(a), at(points[3])),
+        edge_between(&rec, at(points[3]), at(b)),
+    ];
+    let cage = TSpline::flat_cage([k, 0.4 * k], [spans, 3], 3).unwrap();
+    let placed: Vec<solidcore_record::Vec3> = cage
+        .points()
+        .iter()
+        .map(|p| solidcore_record::Vec3::new(p.x, p.y - 0.5 * k, 0.0))
+        .collect();
+    let cage = TSpline::new(cage.mesh().clone(), cage.degree(), &placed, &cage.weights()).unwrap();
+    let tie = Tie {
+        side: Side::T1,
+        order,
+        target: &rec,
+        pins: chain.iter().map(|&(e, _)| (e, face)).collect(),
+        chain,
+    };
+    let sheet = attached_sheet(&cage, &[tie]).unwrap();
+    let mut over = 0;
+    for f in &sheet.faces {
+        let [[u0, u1], [v0, v1]] = f.rect;
+        for i in 0..200 {
+            // closer together towards the face's ends, where an edge may start slowly
+            let s = 0.5 - 0.5 * det::cos(PI * (f64::from(i) + 0.5) / 200.0);
+            for j in 1..20 {
+                let t = f64::from(j) / 20.0;
+                let (_, su, sv) = f
+                    .surface
+                    .derivs([u0 + (u1 - u0) * s, v0 + (v1 - v0) * t])
+                    .unwrap();
+                let z = Vec3::from(su).cross(Vec3::from(sv)).z;
+                over += usize::from(z.is_nan() || z <= 0.0);
+            }
+        }
+    }
+    (sheet, over)
+}
+
+/// A flat sheet attached to a plate's edge, a line running on into an arc that turns towards the sheet or
+/// away, in the plate's plane: the sheet's own side beside the arc runs straight on from the edge's end,
+/// as its cage's does. Its side is the first column's curve, whose control points lie on the cage's own
+/// line `x = X` but for the first, the edge's end, and the second and third, which the targets set: with
+/// the cage standing at `X`, the edge's end, they lie on it too. Left square to the edge the side swung
+/// in by a tenth of the first row's length and back.
+#[test]
+fn a_sheets_own_side_runs_straight_on_from_an_arcs_end() {
+    crate::test_corpus::rig_fixes();
+    let (len, radius) = (50.0, 15.0);
+    for degrees in [35.0f64, -35.0, 55.0] {
+        for order in [1, 2] {
+            for k in [0.1, 1.0, 100.0] {
+                let turn = degrees.to_radians();
+                let (sin, cos) = det::sin_cos(turn.abs());
+                let away = -degrees.signum();
+                let end = [len + radius * sin, away * radius * (1.0 - cos)];
+                let at = |x: f64, y: f64| [x * k, y * k, 0.0];
+                let line = |a: [f64; 2], b: [f64; 2]| Profile::Line {
+                    start: at(a[0], a[1]),
+                    end: at(b[0], b[1]),
+                };
+                let arc = Profile::Arc {
+                    center: at(len, away * radius),
+                    axis: [0.0, 0.0, away],
+                    reference: [0.0, -away, 0.0],
+                    radius: radius * k,
+                    start: 0.0,
+                    end: turn.abs(),
+                };
+                let profile = [
+                    line([0.0, 0.0], [len, 0.0]),
+                    arc,
+                    line(end, [end[0], 60.0]),
+                    line([end[0], 60.0], [0.0, 60.0]),
+                    line([0.0, 60.0], [0.0, 0.0]),
+                ];
+                let plate = extrude(
+                    &profile,
+                    [0.0, 0.0, 1.0],
+                    5.0 * k,
+                    0.0,
+                    DraftCorner::Round,
+                    true,
+                )
+                .unwrap();
+                let rec = plate.to_record().unwrap().0;
+                let face = face_where(&rec, |p| p[2].abs() < 1e-9 * k);
+                let chain = vec![
+                    edge_between(&rec, at(0.0, 0.0), at(len, 0.0)),
+                    edge_between(&rec, at(len, 0.0), at(end[0], end[1])),
+                ];
+                let flat = TSpline::flat_cage([end[0] * k, 60.0 * k], [5, 4], 3).unwrap();
+                let points: Vec<solidcore_record::Vec3> = flat
+                    .points()
+                    .iter()
+                    .map(|p| solidcore_record::Vec3::new(p.x, p.y - 70.0 * k, 0.0))
+                    .collect();
+                let cage =
+                    TSpline::new(flat.mesh().clone(), flat.degree(), &points, &flat.weights())
+                        .unwrap();
+                let tie = Tie {
+                    side: Side::T1,
+                    order,
+                    target: &rec,
+                    pins: chain.iter().map(|&(e, _)| (e, face)).collect(),
+                    chain,
+                };
+                let sheet = attached_sheet(&cage, &[tie]).unwrap();
+                let mut stray = 0.0f64;
+                for f in sheet.faces.iter().filter(|f| f.rect[0][1] >= 5.0) {
+                    let [v0, v1] = f.rect[1];
+                    for j in 0..=20 {
+                        let v = v0 + (v1 - v0) * f64::from(j) / 20.0;
+                        let (p, _, _) = f.surface.derivs([5.0, v]).unwrap();
+                        stray = stray.max((p.x / k - end[0]).abs());
+                    }
+                }
+                assert!(
+                    stray < 1e-6,
+                    "{degrees} deg, G{order}, size {k}: the side strays by {stray} of 60"
+                );
+            }
+        }
+    }
+}
+
+/// A plate's side in two edges that meet tangent, their handles uneven: short beside long at the joint,
+/// so the edge's speed along the side changes many times over within a cell or two. A sheet in the
+/// plate's plane attached to them lies one way up everywhere, on a straight side, a hollow one and one
+/// that swings from side to side, at 3 to 5 spans, and its scaled copies too; it is one body that
+/// passes the check. With the sheet's first row read at the grid's lines alone the row was a few times
+/// too long between them, and every one of these sheets was turned over behind the edge.
+#[test]
+fn a_sheet_beside_a_flat_face_does_not_fold_where_the_edges_speed_changes() {
+    crate::test_corpus::rig_fixes();
+    let straight = [0.0, 0.1, 0.1, 0.4, 0.45, 0.9, 1.0].map(|x| [x, 0.0]);
+    let hollow = [
+        [0.0, 0.05],
+        [0.1, 0.025],
+        [0.38, 0.0],
+        [0.4, 0.0],
+        [0.7, 0.0],
+        [0.75, 0.025],
+        [1.0, 0.05],
+    ];
+    let swinging = [
+        [0.0, -0.05],
+        [0.25, -0.025],
+        [0.2, 0.0],
+        [0.5, 0.0],
+        [0.55, 0.0],
+        [0.9, 0.025],
+        [1.0, 0.05],
+    ];
+    for (shape, points) in [
+        ("straight", straight),
+        ("hollow", hollow),
+        ("swinging", swinging),
+    ] {
+        for order in [1, 2] {
+            for (k, spans) in [(1.0, 3), (1.0, 4), (1.0, 5), (0.1, 4), (1000.0, 4)] {
+                let name = format!("{shape}, G{order}, {spans} spans, size {k}");
+                let (sheet, over) = turned_over_beside_a_plate(&points, k, spans, order);
+                assert_eq!(over, 0, "{name}: points turned over");
+                let seam = &sheet.seams[0];
+                assert!(seam.gap < 1e-9 * k.max(1.0), "{name}: gap {}", seam.gap);
+                assert!(seam.angle < 1e-6, "{name}: angle {}", seam.angle);
+                let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+                let body = Body::from_record(&rec, false).unwrap().0;
+                let check = body.check(crate::check::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "{name}: {check}");
+            }
+        }
+    }
+}
+
+/// A plate's straight side that runs on into a small arc of 45 degrees towards the sheet, its radius 1 or
+/// 2% of the side: a sheet in the plate's plane attached to both lies one way up everywhere, at 3 to 8
+/// spans, and its scaled copies too, and it is one body that passes the check. Its first rows are longer
+/// than the arc's radius where nothing keeps them short of it: they crossed there, and the
+/// sheet was turned over.
+#[test]
+fn a_sheet_beside_a_small_arc_that_turns_towards_it_does_not_fold() {
+    crate::test_corpus::rig_fixes();
+    for r in [0.01, 0.02] {
+        // the arc as one cubic: its handles are 4/3 tan(turn / 4) of the radius
+        let (s, c) = det::sin_cos(PI / 4.0);
+        let (q, p) = det::sin_cos(PI / 16.0);
+        let h = 4.0 / 3.0 * q / p * r;
+        let joint = 1.0 - r * s;
+        let end = [1.0, r * (c - 1.0)];
+        let points = [
+            [0.0, 0.0],
+            [joint / 3.0, 0.0],
+            [joint / 1.5, 0.0],
+            [joint, 0.0],
+            [joint + h, 0.0],
+            [end[0] - h * c, end[1] + h * s],
+            end,
+        ];
+        for order in [1, 2] {
+            for (k, spans) in [(1.0, 3), (1.0, 5), (1.0, 8), (0.1, 4), (1000.0, 4)] {
+                let name = format!("radius {r}, G{order}, {spans} spans, size {k}");
+                let (sheet, over) = turned_over_beside_a_plate(&points, k, spans, order);
+                assert_eq!(over, 0, "{name}: points turned over");
+                let seam = &sheet.seams[0];
+                assert!(seam.gap < 1e-9 * k.max(1.0), "{name}: gap {}", seam.gap);
+                assert!(seam.angle < 1e-6, "{name}: angle {}", seam.angle);
+                let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+                let body = Body::from_record(&rec, false).unwrap().0;
+                let check = body.check(crate::check::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "{name}: {check}");
+            }
+        }
+    }
+}
+
+/// A flat cage of `spans` cells, each of its points put where `place` says, attached to the plate's edges
+/// from each of `chain` to the next at `orders` along its side `side`, in the plate's top plane `z = 0`. The
+/// sheet is attached again to the cage that is saved, as the app does.
+fn attached_twice(
+    profile: &[Profile],
+    chain: &[[f64; 2]],
+    (size, spans): ([f64; 2], [usize; 2]),
+    place: &dyn Fn(f64, f64) -> [f64; 3],
+    side: Side,
+    orders: &[usize],
+) -> AttachedSheet {
+    let depth = 0.1 * size[0];
+    let plate = extrude(
+        profile,
+        [0.0, 0.0, -1.0],
+        depth,
+        0.0,
+        DraftCorner::Round,
+        true,
+    )
+    .unwrap();
+    let rec = plate.to_record().unwrap().0;
+    let face = face_where(&rec, |p| p[2].abs() < 1e-9 * size[0]);
+    let links: Vec<(usize, bool)> = chain
+        .windows(2)
+        .map(|w| edge_between(&rec, [w[0][0], w[0][1], 0.0], [w[1][0], w[1][1], 0.0]))
+        .collect();
+    let flat = TSpline::flat_cage(size, spans, 3).unwrap();
+    let points: Vec<solidcore_record::Vec3> = flat
+        .points()
+        .iter()
+        .map(|p| {
+            let [x, y, z] = place(p.x, p.y);
+            solidcore_record::Vec3::new(x, y, z)
+        })
+        .collect();
+    let cage = TSpline::new(flat.mesh().clone(), flat.degree(), &points, &flat.weights()).unwrap();
+    let order = *orders.iter().max().unwrap();
+    let own: Vec<(usize, usize)> = (orders.iter().copied().enumerate())
+        .filter(|&(_, o)| o != order)
+        .collect();
+    let ties = [(
+        0,
+        Tied::Edges(Tie {
+            side,
+            order,
+            target: &rec,
+            pins: links.iter().map(|&(e, _)| (e, face)).collect(),
+            chain: links,
+        }),
+    )];
+    let attached = |cage: &TSpline| {
+        let (ruled, _) = cage.attach_rule_report(&[(0, side, order)]).unwrap();
+        attached_sheet_banded(
+            &ruled,
+            &ties,
+            &[],
+            std::slice::from_ref(&own),
+            &[Band::Spread],
+        )
+        .unwrap()
+    };
+    attached(&attached(&cage).cage)
+}
+
+/// A sheet in a plate's plane beside a line that runs on into an arc covers its outline and nothing else, and
+/// its wall holds that area times the thickness. The outline: the edge, two straight sides and the far side,
+/// `x` from 0 to the arc's end. An arc of the radius `r` that turns by `a` leaves the line's height by
+/// `r² (sin a - a / 2 - sin 2a / 4)` in area. The area is held to a thousandth: the sheet's own side may still
+/// swing out by less than that in all where the edge ends at Tangent. Two things ran such a sheet out of it:
+/// - The line at one order and the arc at the other. The lean read the one order's row up to the joint and
+///   the other's at it, and the sheet of 3 400 ran out to three million.
+/// - An arc that turns towards the sheet down to the cage's own first row. The lean followed what was left
+///   of that row, and the strip was laid back over itself.
+#[test]
+fn a_flat_sheet_beside_a_line_and_an_arc_covers_its_outline() {
+    crate::test_corpus::rig_fixes();
+    // the line, the radius, the turn (positive towards the sheet), the depth; the cells, the orders
+    let sheets: [([f64; 4], [usize; 2], [usize; 2]); 8] = [
+        ([60.0, 12.0, 40.0, 50.0], [6, 4], [1, 2]),
+        ([60.0, 12.0, 40.0, 50.0], [6, 4], [2, 1]),
+        ([60.0, 12.0, -40.0, 50.0], [6, 4], [1, 2]),
+        ([60.0, 12.0, -40.0, 50.0], [6, 4], [2, 1]),
+        ([3000.0, 2000.0, 25.0, 4000.0], [5, 5], [1, 2]),
+        ([3.0, 2.0, -25.0, 4.0], [5, 5], [2, 1]),
+        ([34.0, 50.0, 45.0, 55.0], [4, 4], [1, 1]),
+        ([3.4, 5.0, 45.0, 5.5], [4, 4], [1, 1]),
+    ];
+    for ([len, r, degrees, depth], spans, orders) in sheets {
+        let name = format!("line {len}, radius {r}, {degrees} degrees, {orders:?}");
+        let a = f64::to_radians(degrees.abs());
+        let (sin, cos) = det::sin_cos(a);
+        let away = -degrees.signum();
+        let joint = [len, 0.0];
+        let end = [len + r * sin, away * r * (1.0 - cos)];
+        let line = |a: [f64; 2], b: [f64; 2]| Profile::Line {
+            start: [a[0], a[1], 0.0],
+            end: [b[0], b[1], 0.0],
+        };
+        let far = 2.0 * r + len;
+        let profile = [
+            line([0.0, 0.0], joint),
+            Profile::Arc {
+                center: [len, away * r, 0.0],
+                axis: [0.0, 0.0, away],
+                reference: [0.0, -away, 0.0],
+                radius: r,
+                start: 0.0,
+                end: a,
+            },
+            line(end, [end[0], far]),
+            line([end[0], far], [0.0, far]),
+            line([0.0, far], [0.0, 0.0]),
+        ];
+        let sheet = attached_twice(
+            &profile,
+            &[[0.0, 0.0], joint, end],
+            ([end[0], depth], spans),
+            &|x, y| [x, y - depth, 0.0],
+            Side::T1,
+            &orders,
+        );
+        let left = r * r * (sin - 0.5 * a - 0.5 * sin * cos);
+        let want = end[0] * depth + away * left;
+        let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+        let body = Body::from_record(&rec, false).unwrap().0;
+        let check = body.check(crate::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{name}: {check}");
+        let area = body.area(1e-9).unwrap();
+        assert!((area - want).abs() < 1e-3 * want, "{name}: {area}, {want}");
+        let wall = 0.01 * len;
+        crate::offset::thicken(&body, wall, false).unwrap();
+        let volume = body.volume(1e-9).unwrap();
+        assert!(
+            (volume - area * wall).abs() < 1e-6 * area * wall,
+            "{name}: {volume}, {}",
+            area * wall
+        );
+    }
+}
+
+/// A slanted sheet at Curvature beside a line, an arc of about 80 degrees and a line takes a wall of 0.5. Its
+/// cage's rows run along the edge towards the arc's end, where the lean is limited. The limit set in at a
+/// kink, the lean's spline followed it in very small cells, and the wall folded there at 0.31.
+#[test]
+fn a_slanted_sheet_beside_a_long_arc_thickens() {
+    crate::test_corpus::rig_fixes();
+    let (len, r, a) = (58.26, 23.707, f64::to_radians(80.2));
+    let (sin, cos) = det::sin_cos(a);
+    let joint = [len, 0.0];
+    let end = [len + r * sin, r * (1.0 - cos)];
+    let last = [end[0] + 18.2 * cos, end[1] + 18.2 * sin];
+    let line = |a: [f64; 2], b: [f64; 2]| Profile::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let far = last[1] + 30.0;
+    let profile = [
+        line([0.0, 0.0], joint),
+        Profile::Arc {
+            center: [len, r, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [0.0, -1.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: a,
+        },
+        line(end, last),
+        line(last, [last[0], far]),
+        line([last[0], far], [0.0, far]),
+        line([0.0, far], [0.0, 0.0]),
+    ];
+    // along the chord of the edge, and away from the plate at 30 degrees to its plane
+    let ((s, c), (up, out)) = (det::sin_cos(0.41165), det::sin_cos(PI / 6.0));
+    let sheet = attached_twice(
+        &profile,
+        &[[0.0, 0.0], joint, end, last],
+        ([92.8, 67.5], [6, 6]),
+        &|x, y| [x * c + y * out * s, x * s - y * out * c, -y * up],
+        Side::T0,
+        &[2, 2, 2],
+    );
+    let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+    let body = Body::from_record(&rec, false).unwrap().0;
+    crate::offset::thicken(&body, 0.5, false).unwrap();
+    let check = body.check(crate::check::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+}
+
+/// A sheet attached to a straight wall along x of the size `k`, its next side along a curve at Touch, their
+/// corner at the start or the end (`at_end`) of the wall's edge. The edge's control points lie at `places`
+/// from the corner, each with the wall's width there, on `knots` from the corner.
+fn beside_a_widening_wall(
+    k: f64,
+    order: usize,
+    at_end: bool,
+    places: &[[f64; 2]],
+    knots: &[f64],
+) -> AttachedSheet {
+    let x = |t: f64| k * if at_end { 1.0 - t } else { t };
+    let at = |t: f64, z: f64| CPoint::from_point(Vec3::new(x(t), 0.0, z * k));
+    let degree = knots.len() - places.len() - 1;
+    let mut net: Vec<Vec<CPoint>> = places
+        .iter()
+        .map(|&[t, width]| vec![at(t, 0.0), at(t, width)])
+        .collect();
+    let mut along = knots.to_vec();
+    if at_end {
+        net.reverse();
+        along = along.iter().rev().map(|u| 1.0 - u).collect();
+    }
+    let across = vec![0.0, 0.0, 1.0, 1.0];
+    let wall = net_body(&Net::new(net, degree, 1, along, across).unwrap());
+    let rec = wall.to_record().unwrap().0;
+    // the sheet hangs below the wall and leans out of its plane
+    let cage = TSpline::flat_cage([k, 0.4 * k], [4, 3], 3).unwrap();
+    let placed: Vec<solidcore_record::Vec3> = cage
+        .points()
+        .iter()
+        .map(|p| solidcore_record::Vec3::new(p.x, 0.8 * (0.4 * k - p.y), p.y - 0.4 * k))
+        .collect();
+    let cage = TSpline::new(cage.mesh().clone(), cage.degree(), &placed, &cage.weights()).unwrap();
+    let bezier = [[0.0, 0.0], [0.0, -0.15], [0.2, -0.25], [0.32, -0.4]];
+    let curve = Curve::Spline {
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        points: bezier
+            .iter()
+            .map(|p| [x(0.0), p[0] * k, p[1] * k])
+            .collect(),
+    };
+    let ties = [
+        (
+            0,
+            Tied::Edges(Tie {
+                side: Side::T1,
+                order,
+                target: &rec,
+                chain: vec![edge_between(&rec, [0.0; 3], [k, 0.0, 0.0])],
+                pins: Vec::new(),
+            }),
+        ),
+        (
+            0,
+            Tied::Curves(CurveTie {
+                side: if at_end { Side::S1 } else { Side::S0 },
+                order: 0,
+                curves: vec![vec![(curve, [0.0, 1.0])]],
+                tolerance: 1e-6 * k.max(1.0),
+            }),
+        ),
+    ];
+    attached_sheet_tied(&cage, &ties, &[]).unwrap()
+}
+
+/// The length the sheet leaves the edge with, at parts of the way from the corner to the first line.
+fn row_beside_the_corner(sheet: &AttachedSheet, at_end: bool, cells: f64) -> Vec<f64> {
+    let top = sheet.faces.iter().map(|f| f.rect[1][1]).fold(0.0, f64::max);
+    let side = |f: &&SheetFace| {
+        f.rect[1][1] == top && f.rect[0][usize::from(at_end)] == if at_end { cells } else { 0.0 }
+    };
+    let f = sheet.faces.iter().find(side).unwrap();
+    let net = face_net(f);
+    let [u0, u1] = f.rect[0];
+    assert_eq!(u1 - u0, 1.0, "the corner face is one cell");
+    (0..=20)
+        .map(|i| {
+            let t = f64::from(i) / 20.0;
+            let u = if at_end { u1 - t } else { u0 + t };
+            let span = if u == u1 { Span::Right } else { Span::Left };
+            let d = net.derivs(u, top, span, Span::Right, false, 1, 1).unwrap();
+            d[0][1].length()
+        })
+        .collect()
+}
+
+/// A sheet attached to a straight wall that widens along the edge, from 0.1 or 0.4 to 1, its next side along a
+/// curve at Touch: beside that corner the wall's own cross parameter runs three times as fast at the
+/// corner face's far end as at the corner. The row the sheet leaves with runs from its length at the corner
+/// to its length at the first line and is never longer than both by more than a twentieth, or a tenth where the two ways to run it are blended, whichever end
+/// of the side the corner is at, and the sheet is one body that passes the check (its net does not double
+/// back on itself). So it is where the edge has a joint inside the corner face. A scaled copy has the same
+/// rows, scaled.
+#[test]
+fn a_row_beside_a_corner_keeps_its_length_where_the_neighbour_widens() {
+    crate::test_corpus::rig_fixes();
+    let build = |k: f64, order: usize, at_end: bool, narrow: f64, joint: bool| {
+        // the corner lies at the narrow end
+        let width = |t: f64| [t, narrow + (1.0 - narrow) * t];
+        // with a joint, a cubic in the edge's direction whose second derivative jumps at 0.1
+        if joint {
+            let places = [0.0, 0.025, 0.2 / 3.0, 0.4, 0.7, 1.0].map(width);
+            let knots = [0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 1.0, 1.0, 1.0, 1.0];
+            beside_a_widening_wall(k, order, at_end, &places, &knots)
+        } else {
+            let places = [0.0, 1.0].map(width);
+            beside_a_widening_wall(k, order, at_end, &places, &[0.0, 0.0, 1.0, 1.0])
+        }
+    };
+    let cases = [1, 2].into_iter().flat_map(|order| {
+        [false, true].into_iter().flat_map(move |at_end| {
+            [(0.1, false), (0.4, false), (0.1, true), (0.4, true)]
+                .map(|(narrow, joint)| (order, at_end, narrow, joint))
+        })
+    });
+    for (order, at_end, narrow, joint) in cases {
+        // the wall from 0.4 is where the two ways to run the row are blended, up to twice as far off
+        let over = if narrow < 0.2 { 1.05 } else { 1.1 };
+        let mut first: Option<Vec<f64>> = None;
+        for k in [1.0, 0.1, 1000.0] {
+            let name = format!(
+                "G{order}, corner at the end {at_end}, from {narrow}, joint {joint}, size {k}"
+            );
+            let sheet = build(k, order, at_end, narrow, joint);
+            let seam = &sheet.seams[0];
+            assert!(seam.gap < 1e-9 * k.max(1.0), "{name}: gap {}", seam.gap);
+            assert!(seam.angle < 1e-6, "{name}: angle {}", seam.angle);
+            let rows: Vec<f64> = row_beside_the_corner(&sheet, at_end, 4.0)
+                .iter()
+                .map(|l| l / k)
+                .collect();
+            let most = rows[0].max(rows[20]);
+            for (i, l) in rows.iter().enumerate() {
+                assert!(*l <= over * most, "{name}: {l} at {i}, over {most}");
+            }
+            if let Some(same) = &first {
+                for (a, b) in rows.iter().zip(same) {
+                    assert!((a - b).abs() <= 1e-9, "{name}: {a}, not {b}");
+                }
+            }
+            first.get_or_insert(rows);
+            let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6 * k.max(1.0)).unwrap();
+            let body = Body::from_record(&rec, false).unwrap().0;
+            let check = body.check(crate::check::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{name}: {}", check.text);
+        }
+    }
+}
+
+/// The same sheet beside a wall that narrows from 1 to 0.7 over an edge's first hundredth, which holds a
+/// fifth of its length, and runs on slowly past a joint there. The wall's cross parameter changes its slope
+/// at that joint many times over. The change stays at the joint: the sheet is made, the row it leaves with
+/// is nowhere longer or shorter than at both ends by more than a twentieth, and it is one body that passes the
+/// check. So it is for a scaled copy.
+#[test]
+fn a_corners_row_keeps_its_length_past_a_joint_where_the_edge_slows_down() {
+    crate::test_corpus::rig_fixes();
+    let places = [
+        [0.0, 1.0],
+        [0.1, 0.9],
+        [0.198, 0.8],
+        [0.2, 0.7],
+        [0.4, 0.6],
+        [0.7, 0.5],
+        [1.0, 0.4],
+    ];
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.01, 1.0, 1.0, 1.0, 1.0];
+    for at_end in [false, true] {
+        for k in [1.0, 0.1, 1000.0] {
+            let name = format!("corner at the end {at_end}, size {k}");
+            let sheet = beside_a_widening_wall(k, 1, at_end, &places, &knots);
+            let row = row_beside_the_corner(&sheet, at_end, 4.0);
+            let (a, b) = (row[0], row[row.len() - 1]);
+            for r in &row {
+                assert!(
+                    *r <= 1.05 * a.max(b) && *r >= 0.95 * a.min(b),
+                    "{name}: {row:?}"
+                );
+            }
+            let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+            let body = Body::from_record(&rec, false).unwrap().0;
+            let check = body.check(crate::check::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{name}: {check}");
+        }
+    }
+}
+
 /// Two places that are one point, or lie closer than any span of the grid is meant to be, reach the
 /// sheet as one place, at every size of the part and wherever it stands. A chain's vertex between
 /// two lines or a line and an arc, and the smooth knot of a spline edge, lie on the middle line of
 /// the grid or 1e-9 to 1e-2 mm past it, on parts of 1 to 500 mm: the sheet builds and holds its
-/// order, no face has a span narrower than the 64th of a grid span within which a place is put on
-/// the line (`chain::SETTLE`), and the parts one offset leaves on the line all have the same faces.
-/// Such spans built, and were refused only when the sheet was thickened ("cannot be extended past
+/// order, and the parts one offset leaves on the line all have the same faces.
+///
+/// Spans too thin built, and were refused only when the sheet was thickened ("cannot be extended past
 /// its edges", "not proved regular", repeated control points), so one case of each kind and
-/// failure is thickened too.
+/// failure is thickened too. How thin a span may be:
+/// - **Across the side**, a 64th of a grid span, as far as `chain::SETTLE` puts a place that may lie
+///   anywhere on a line.
+/// - **Along it**, beside a knot of the edge or a vertex the chain runs on through smoothly, which have
+///   one place where the speed is continuous (`chain::joint_places`, `chain::vertex_places`): moved to
+///   a line a part `δ` of a span away, the sheet creases by a part of `δ`. So the place is on the line
+///   only where the two are one point, and a span left beside it is wider than both limits of that: `chain::ONE_PLACE` of a grid span (every grid span is 1 here),
+///   and `chain::ONE_POINT` of the edge. Below the first a second derivative over the span, known to
+///   `γ_n / h²`, is no longer known to the seam's own bounds; below the second the body's checks take
+///   its control points for one, and it cannot be offset. On these parts, `k / 4` of edge to a span,
+///   1e-9 mm beside is the line and 1e-4 mm is not.
 #[test]
 fn a_place_beside_a_grid_line_is_on_it_at_every_size() {
     crate::test_corpus::rig_fixes();
@@ -3719,13 +4520,26 @@ fn a_place_beside_a_grid_line_is_on_it_at_every_size() {
                     let mut spans = Vec::new();
                     for f in &sheet.faces {
                         let net = face_net(f);
-                        for knots in [net.u_knots(), net.v_knots()] {
-                            spans.extend(
-                                knots
-                                    .windows(2)
-                                    .map(|w| w[1] - w[0])
-                                    .filter(|&h| h > 0.0 && h < chain::SETTLE * (1.0 - 1e-9)),
-                            );
+                        // the edge over a span along it, on the side's edge of the face
+                        let edge = |w: &[f64]| {
+                            let at = |u, side| {
+                                net.derivs(u, f.rect[1][1], side, Span::Right, false, 0, 0)
+                                    .unwrap()[0][0]
+                            };
+                            (at(w[1], Span::Right) - at(w[0], Span::Left)).length()
+                        };
+                        for (along, knots) in [(true, net.u_knots()), (false, net.v_knots())] {
+                            spans.extend(knots.windows(2).filter_map(|w| {
+                                let h = w[1] - w[0];
+                                let thin = if along {
+                                    // the edge's length to the rounding of the part's coordinates
+                                    h <= chain::ONE_PLACE
+                                        || edge(w) <= chain::ONE_POINT - 1e-12 * k.max(1e3)
+                                } else {
+                                    h < chain::SETTLE * (1.0 - 1e-9)
+                                };
+                                (h > 0.0 && thin).then_some(h)
+                            }));
                         }
                     }
                     if !holds || !spans.is_empty() {
@@ -3746,6 +4560,7 @@ fn a_place_beside_a_grid_line_is_on_it_at_every_size() {
     }
     for (k, off, beside) in [
         (1.0, 1e-6, Beside::Line),
+        (1.0, 1e-4, Beside::Line),
         (80.0, 1e-4, Beside::Line),
         (10.0, 1e-4, Beside::Arc),
         (1.0, 1e-9, Beside::Knot),

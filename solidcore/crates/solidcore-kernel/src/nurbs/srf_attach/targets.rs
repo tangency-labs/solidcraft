@@ -26,12 +26,13 @@
 //! parameter (a knot remap: the curve does not change; reversed first when the piece runs
 //! against the side), and `N^h_us` is multiplied by the map's slope. Each piece's rows are then
 //! scaled by one constant so the weights agree where pieces meet (homogeneous scaling changes
-//! no point). `α, β, ρ` and `γ, δ, κ` are cubic Hermite functions of `u` on
-//! the piece with zero end slopes, except at a corner of two attached sides, where `β` and `ρ`
+//! no point). `α, β, ρ` and `γ, δ, κ` are planned as cubic Hermite functions of `u` on
+//! the piece with zero end slopes, except where the pull keeps its length (The length between the lines,
+//! below) and at a corner of two attached sides, where `β` and `ρ`
 //! take the corner's slopes and `γ, δ, κ` are quintic with its slopes and second derivatives
-//! ([`super::corner`]). `α` keeps zero slopes everywhere (`α' = 0` at a corner by
-//! construction), so it is monotone between its end values and `α > 0` holds exactly when its
-//! four Bernstein coefficients `(α_0, α_0, α_1, α_1)` are positive, which is checked.
+//! ([`super::corner`]). `α` as such a function has zero slopes (at a corner too), so it is monotone between its end
+//! values and `α > 0` holds exactly when its four Bernstein coefficients `(α_0, α_0, α_1, α_1)` are positive, which is checked. Where the
+//! rows would change their slope at a joint of the edge, [`super::slopes`] then adds to the functions.
 //!
 //! **One cross vector per vertex**. At every vertex `v` (the side's ends included)
 //! the free row's vector `D_free` is projected onto each adjacent piece's tangent plane and
@@ -125,8 +126,8 @@
 //! only `C0` or `C1` in its own parameter inside the piece, a rational arc's join or a Bézier
 //! chain's joint). There `β = γ = 0`, with zero slopes as every Hermite end: the free row's
 //! component along the curve is dropped before solving, so `α` and `ρ` (`δ`, `κ`) carry the
-//! vector. (A side that follows its free row carries a corner's lean through instead: A lean runs on
-//! through the cuts, below.) Then near the cut `T_1 = -α N^h_u + ρ E^h` and
+//! vector. (A side that follows its free row carries a lean through instead: A corner's lean runs on
+//! through the cuts, and A free end leans with the free row, below.) Then near the cut `T_1 = -α N^h_u + ρ E^h` and
 //! `T_2 = α^2 N^h_uu + δ N^h_u + κ E^h` hold no derivative of the curve along it, and the strip's
 //! `S_s = E' + t (-α' N_u - α N_us + ρ' E + ρ E') + ...` has, at the cut, `α' = ρ' = 0` and only
 //! `E'` (along the curve, whose direction is continuous at a G1 joint) and `N_us`: the tangent
@@ -140,7 +141,10 @@
 //! there), the two stretches' values differ, the residual is real and is faded as at a vertex,
 //! and [`SideTargets::faded`] says so. Where only the factors differ (the analytic fields' `N_u`
 //! scale with `w^2 σ'` or not at all, while `E^h` scales with `μ`), the plane is continuous at
-//! the curve and its jump grows as `t^2` times the jump of the factors' derivatives. The strip's
+//! the curve and its jump grows as `t^2` times the jump of the factors' derivatives. A plane's and a
+//! sphere's `N_us` holds `E''` and jumps with the curve's curvature. [`super::slopes`] takes up both
+//! jumps when the rows are built: it gives the functions the slopes at the joint, 0 as planned here,
+//! that make the rows' slopes one. The strip's
 //! rows `0..=k` carry `μ` (the curve's weight); the rows behind them carry it too, because
 //! [`super::strip::exact_side`] multiplies the whole face by the curve's weight first (its
 //! module notes), so a rational joint (`μ'` jumps) leaves no crease of its own.
@@ -148,13 +152,16 @@
 //! **No lean at a smooth vertex.** The same holds where two pieces of the chain meet with one
 //! tangent direction (their curves' tangents within the kernel's angle floor, `ANG_TOL_RAD`, and
 //! no kink's bisector given): a line running on into an arc, a curve cut in two. The curve is G1
-//! there but its second derivative jumps (and the pieces' parameter speeds may), so with the lean
+//! there but its second derivative jumps (and the pieces' parameter speeds may, at a vertex that keeps
+//! its place by arc length: [`super::chain`], Where the smooth vertices fall), so with the lean
 //! kept `β E^h'` would make `T_1` change slope at the vertex by `β ΔE^h''`, and `β^2 E^h''` jump
 //! `T_2`, which the strip's rows behind its own, a C2 cage, cannot follow. So such a vertex is
 //! solved as a joint: `β = γ = 0` with zero slopes. Its value is still each piece's own, and a
 //! residual between the two pieces' fields (two faces with different tangent planes) is faded as at
 //! any vertex. The lean is a choice of parametrization (G1 holds either way); every side takes the
-//! same rule, so a thin band changes no target.
+//! same rule, so a thin band changes no target. Beside a free end the rows lean, smooth vertex or not, and
+//! `γ`, `δ` and `κ` take up what jumps ([`super::lean`]). What a field made from `E'` still jumps by there,
+//! [`super::slopes`] takes up as at a joint.
 //!
 //! **The pull at a smooth vertex: a turn about the edge.** What the free row `D` keeps there is its
 //! part square to the curve, turned about the curve's tangent into the neighbour's tangent plane.
@@ -195,18 +202,57 @@
 //!
 //! at every line of the grid the side is planned on (a thin band's lines are not among them), the turn
 //! above at every place. A line where the row runs along the edge is not read: the row has no part
-//! square to the edge to turn there, so it says nothing of the pull, and `α` runs between the places
+//! square to the edge to turn there, so it says nothing of the pull, which runs between the places
 //! on its two sides as if the line were not there. (A cut that ends a reach keeps the value it was
 //! planned with there; a smooth vertex, which has no other value, is refused, above.) Between the
-//! places `α` is a cubic spline with its knots at those lines, each inner coefficient the values'
-//! broken line at its Greville abscissa
+//! places the pull itself, the length `p = α s` with `s = |n| / |E'|`, is a cubic spline with its knots
+//! at those lines, each inner coefficient the values' broken line at its Greville abscissa
 //! (Schoenberg's approximation: positive, and never outside the values it joins, the coefficients
-//! being convex combinations of them), so `T_1` and `T_2` stay `C2` at a line. It passes through the
-//! vertices' values. Where two edges meet smoothly the pull has one slope on both sides
-//! ([`between`]), so it need not flatten beside each vertex: flattened, it made up its change over
-//! the sliver between a vertex and a line close by, and the strip bent sharply there. At a corner
-//! and at a free end the slope stays 0. With no line between the vertices and no slope it is the
-//! cubic Hermite function above.
+//! being convex combinations of them). It passes through the vertices' values. Where two edges meet
+//! smoothly the pull has one slope on both sides ([`between`]), so it need not flatten beside each
+//! vertex: flattened, it made up its change over the sliver between a vertex and a line close by, and
+//! the strip bent sharply there. At a corner and at a free end the slope stays 0.
+//!
+//! *The length between the lines.* `α = p / s`, and beside a plane or a sphere `s` holds the edge's
+//! speed along the side. A chain with one speed at its smooth vertices ([`super::chain`]) runs
+//! through a whole edge in a cell or two where the edge's handles are uneven, and its speed changes
+//! many times over inside that cell. With `α` run from line to line instead of the length, a row was up
+//! to 3.3 times as long there as the free row asks, and the sheet folded behind it. So `α` is a cubic
+//! spline through `p / s` at the ends and the lines, `C2` as `T_1` and `T_2` must be, and each of its
+//! cells is halved until the row's length is within [`OFF`] of `p` all through it
+//! ([`alpha_through`]). The part is relative, so a part and its scaled copy are halved alike. Where `s`
+//! is constant (a straight wall's edge) `α` is `p` over it and no cell is halved. The new knots are the
+//! rows', so the strip's faces hold them and the saved cage does not. Its slope at an end is the one
+//! that gives the row the pull's slope `p'` there,
+//!
+//! ```text
+//! α' = (p' - α s') / s,
+//! ```
+//!
+//! `s'` from the field's own derivatives ([`across_slope`]). With `s'` left out, `T_1` changed its slope
+//! at a smooth vertex by the jump of `s'`, and the strip creased there. A cell is halved down to
+//! [`SETTLE`]² of a cage span at the least, which ends the halving where `s` runs to 0 (the edge along
+//! `N_u`).
+//!
+//! *The length beside a corner.* A corner of two attached sides sets its own `α`, the other edge's, once
+//! it is solved, so its reach ([`Reach`]) has its own function from there to the far end. As the cubic
+//! Hermite function of `α` it left the length to chance: where `s` grows threefold over the corner face
+//! (a neighbour that widens there) `α` falls as much, the two bulge against each other, and the row stood
+//! 60 out between ends of 42 and 34. The sheet bulged there, and at G2 its net doubled back on itself. So
+//! the length runs there too ([`Reach::keep_length`]): the pull is the cubic with the
+//! Bernstein coefficients `(p_c, p_c, p_f - h p_f' / 3, p_f)`, from the corner's with no slope to the far
+//! end's with its slope, none of them below 0, so it stays between them; and `α` is the spline through
+//! `p / s`, its cells halved as between the lines, with `α' = -α s' / s` at the corner. Where the Hermite
+//! function is within [`OFF`] of `p / s` all through the reach it is kept, bit for bit, and up to twice
+//! that off the two are blended, so a dragged sheet does not jump where the spline comes in.
+//! Where the reach passes a cut, `s` changes its slope there, and `α` must change its own by `-α Δs' / s`
+//! so that the length does not. So each stretch has its own spline, leaving the cut with the slope
+//! `α' = (p' - α s') / s` of its own side. As one `C2` spline over the whole reach it left the change out;
+//! [`carried`] put it back at the cut and it ran out over all of the next stretch. Where `s`
+//! falls fast on a short stretch beside the corner and slowly beyond it, that took `α` below 0, and the
+//! sheet was refused. What a lean adds to the slope at a cut still runs out over the next stretch.
+//! `β` and the functions of `T_2` are still run from end to end there. At a slanted corner at G2 on an edge
+//! whose speed changes many times over inside the corner face, the sheet may still fold.
 //!
 //! *Cuts.* A curve only `C1` (a rim a boolean fitted, its pieces a fraction of a cell long) is cut at
 //! its joints at G2, and each cut was a vertex of flat slope with a free row blended from the
@@ -218,10 +264,11 @@
 //! One field is one `N_u` and one tangent *direction*. The curve's speed along the side is no part
 //! of it: with `E'` made `c E'` (`c > 0`), `n = E' × N_u` is made `c n`, so
 //! `α = |E' × D| / |n|` is the same number, and with no lean at a cut nothing else of `T_1` and
-//! `T_2` there holds `E'`. The speed does jump where a joint was put on a line of the grid
-//! ([`super::chain`], Places that are one). How many joints lie beside a line follows from how
-//! finely the curve was fitted to an absolute tolerance, so from the part's size: with the speeds
-//! compared, such joints ended the reach in one size of a part and not in another.
+//! `T_2` there holds `E'`. A joint lies where the speed is continuous ([`super::chain`], Where the
+//! joints fall), but the speed still jumps a little where a joint was put on a line of the grid (Places
+//! that are one there). How many joints lie beside a line follows from how finely the curve was fitted
+//! to an absolute tolerance, so from the part's size: with the speeds compared, such joints ended the
+//! reach in one size of a part and not in another.
 //!
 //! The row read at a cut is turned about the edge, `|E' × D| / |n|`, as at every line. Taken at its
 //! whole length `|D|` instead, a row leaning along the edge at an angle `φ` from the square pulled
@@ -243,13 +290,13 @@
 //! and left its edge as it was. A plan that does not follow its row
 //! ([`side_targets`] alone) keeps every cut as a vertex.
 //!
-//! *A lean runs on through the cuts* where the side follows its free row. At a real corner of the rim
+//! *A corner's lean runs on through the cuts* where the side follows its free row. At a real corner of the rim
 //! `T_1` leans along the edge: it is the other side's edge there, or the bisector at a kink. Taken to 0
 //! at the first cut, `β` and `γ`, and at a corner of two attached sides all six functions and the
 //! corner's fades, changed over the curve's first piece, a thirtieth of a side or less: a window's fill
 //! folded at some spans and sizes and not at others, as the pieces fell. So a corner's values run out
-//! over the whole corner face ([`Reach`]), and the lean at a kink, or at a free end not turned square
-//! (next), at the last cut within its fade length (the first cut, where none is).
+//! over the whole corner face ([`Reach`]), and the lean at a kink at the last cut within its fade
+//! length (the first cut, where none is).
 //! What keeps the targets smooth at a cut on the way is not that the lean is 0. The curve and its
 //! direction are continuous there and only `E''` jumps, and with it `N_us` where the neighbour's field
 //! is made from `E'`. The curve lies in the neighbour, so `E'' · n = II(E', E')` does not jump, nor
@@ -268,16 +315,52 @@
 //! derivatives and not from the built rows': such a row may hold two knots a rounding apart at its
 //! end, where its derivative is noise.
 //!
-//! *A free end leaves square.* At a side's free end no other edge asks for a lean: it is the free
-//! row's own component along the edge, a choice of parametrisation inside the neighbour's plane. There
-//! the row is projected on the plane and brought back to its length, so a row standing steeply to the
-//! neighbour and leaning a little along the edge left mostly along the edge, at its whole length. On a
-//! reach that passes a cut that lean must run out within a fade length, and it bent the strip: of 392
-//! sheets on traced edges, 92 bent tighter than 0.05 with it and 64 without, and six of the 196
-//! pairs of a part and its copy eight times as large differed by over a quarter with it, none without.
-//! So there the free end is worked as a joint is: the row turned about the edge, `β = γ = 0`
-//! ([`SidePlan::square_end`]). On a reach with no cut the lean runs out over the whole edge and
-//! stays: a flat sheet that continues a plate past a straight edge at a slant is that sheet.
+//! *A free end leans with the free row.* At a side's free end no other edge asks for a lean. The end is
+//! worked as a joint is, square to the edge ([`SidePlan::square_end`]), and the free row's own lean is
+//! then added all along the side ([`super::lean`]), cut or not, so the sheet's own side runs on the way
+//! its cage does. A lean at the end alone has to run out on the way to rows that stand square: within a
+//! fade length it bent the strip, and over a whole edge that turns near its end the second row ran back
+//! along the first and the sheet folded. With no lean at all the sheet's side left square and swung back
+//! into its slant over its first cells, a dent anyone sees.
+//!
+//! **A turn towards the sheet.** Where the edge turns towards the sheet with radius `R`, in the
+//! neighbour's plane, rows that leave square to it run together: `q` from the edge they lie `1 - q / R`
+//! as far apart as on it, and beyond `R` they have crossed and the sheet is folded. The free row knows
+//! nothing of `R`: beside a fillet it is several times as long. The sheet follows `T_1` alone over its
+//! first rows: over a third of its first span at G1, whose second row `T_1` sets, and two thirds at G2,
+//! whose third row `T_2` sets with it. So a pull `p` stands `q = k / 3 · depth · p` out at order `k`,
+//! and `q` is kept within the room at the place ([`SidePlan::keep_within`]):
+//!
+//! - The room is `(1 - KEPT) R`, so the rows keep [`KEPT`] of the edge's own spacing: nothing is asked of
+//!   the rows but that they do not come near crossing. With half kept, rows of a long slot in a tube that
+//!   had not crossed were shortened to where the fill folded beside them. The room is endless where the
+//!   edge is straight or turns away.
+//! - The room a way `s` along the edge from there is at most `s` more, so a long row beside a turn
+//!   comes down to it over its own length and not at a step.
+//! - `1 / R` is the mean turn over a twentieth or so of the row's length (`SLIGHT / (1 - KEPT)`), so a turn of
+//!   less than [`SLIGHT`] in all shortens nothing, however tight. Read at a point, `R` made a sheet jump
+//!   by a twentieth of the edge when an arc of half a degree appeared at the edge's end. Such an arc
+//!   may still fold the sheet over a thirtieth of the row's length.
+//! - Rows that lean ([`super::lean`]) run together by the turn of their own direction, the edge's turn
+//!   less the change of the lean's angle `ψ`, and lie `cos ψ` as far apart as the edge's points. So the
+//!   turn is taken of the rows, and the room is `cos² ψ` of it: once for that spacing, once because the
+//!   row is longer than its part square to the edge, which is what the pull measures.
+//! - A row well within its room is not changed by a bit; from [`EASE`] under it on it is eased in
+//!   ([`eased`]), so nothing jumps as an edge is dragged.
+//!
+//! A fill's and a replacement's rows are not shortened ([`SidePlan::keep_lengths`]). Such a sheet is laid
+//! out inside its rim before it is attached, and its cage is fitted to these rows. Shortened at a corner
+//! smaller than a span, they moved the cage's points beside it by more than the rows gained: of 96 fills of
+//! rounded pockets the check then passed three more and four fewer.
+//!
+//! Where two reaches meet, their rows stand out by different lengths (`k` may differ, and the pull where
+//! the two faces make an edge), so both keep the same part of them. A meeting held that way takes room
+//! from the rest of its reach, so the parts of all the meetings are found together ([`settle`]).
+//!
+//! At a vertex the values are those of the sheet's parameter run slower: `T_1` times `m`, `T_2` times
+//! `m²`, so G1 and G2 hold as they did. Every length is a part of another, so a scaled copy is the
+//! same. A corner of two attached sides keeps its values, which are the two edges' own, and so does its
+//! stretch: a turn there is not seen.
 //!
 //! **A row's knot on a line.** A smooth knot of a piece's curve or field reaches the side by the
 //! piece's affine map, so where it is a line of the grid in exact arithmetic it comes out a rounding
@@ -346,14 +429,18 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
+use std::cell::RefCell;
+use std::ops::Range;
+
 use crate::error::{Result, SolidError};
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::kernel::CancelToken;
 use crate::math::{det, Vec3};
 use crate::nurbs::crv_basic::Curve;
+use crate::nurbs::crv_fit::p1::interp_knots_and_derivs;
 use crate::nurbs::funcs_basic::CurveFunction;
 use crate::nurbs::geom::Interval;
-use crate::nurbs::knots::Side;
+use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, CPoint, NOW};
 
 use super::chain::SETTLE;
@@ -361,6 +448,8 @@ use super::corner::{CornerEnd, CornerHold};
 use super::field::{
     combo, deriv, dir4, ffmul, fmul, join, knots_of_multiplicity, lin4, map_pts, ops, scaled, xyz,
 };
+use super::lean::{self, lean_of, Lean, RowOrders};
+use super::slopes::{one_slope, Between, Slopes, Stretch};
 use super::strip::{onto_knots, KNOT_REACH};
 use super::{CrossField, FieldKind, PieceTargets, MAX_ORDER};
 use crate::nurbs::crv_reduce::without_smooth_joints;
@@ -394,9 +483,31 @@ pub const ROW_ALONG: &str =
     "the sheet's points beside the side run along the edge at a place, so the \
      sheet has no direction away from it there";
 
-fn invalid(reason: &'static str) -> SolidError {
+/// The part of the wanted `α` a cell of its spline may be off before it is halved ([`alpha_through`]):
+/// the row's length is off by as much.
+const OFF: f64 = 0.05;
+
+/// In how many parts a cell of `α` ([`alpha_through`]), and a knot span of the edge where its turn is
+/// read ([`SidePlan::rooms`]), is cut to be read.
+pub(super) const CELL_READS: usize = 8;
+
+/// The part of the edge's own spacing the rows keep on the inside of its turn (module notes, A turn
+/// towards the sheet).
+pub(super) const KEPT: f64 = 1.0 / 3.0;
+
+/// From how much under its limit a row is eased towards it, as a part of the limit ([`eased`]).
+const EASE: f64 = 0.25;
+
+/// The turn of the edge, in radians, that shortens no row however tight it is (module notes, A turn
+/// towards the sheet).
+const SLIGHT: f64 = 1.0 / 32.0;
+
+pub(super) fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
 }
+
+/// What the row of a reach leans at a place, in its frame, for each step square to the edge.
+type LeanAt<'a> = &'a dyn Fn(usize, f64, &Frame) -> Result<f64>;
 
 fn poll(cancel: Option<&CancelToken>) -> Result<()> {
     match cancel {
@@ -420,8 +531,9 @@ pub struct Piece<'a> {
     /// Where the joints of the field that lie on the piece ([`joints`]) meet the side, each as
     /// `[s, u]`, the curve's parameter and the side's ([`super::chain`], Places that are one);
     /// joints beyond the piece are not read. A joint not listed lies where the affine map of
-    /// `range` onto `side_range` puts it; a place listed that is no joint of the field, a smooth
-    /// knot of it put on a line of the grid, is worked as one, the piece's speed changing there.
+    /// `range` onto `side_range` puts it; a place listed that is no joint of the field, a knot where
+    /// only the curve's speed jumps or a smooth one put on a line of the grid, is worked as one, the
+    /// map from the curve to the side changing there.
     pub joints: &'a [[f64; 2]],
 }
 
@@ -457,6 +569,16 @@ pub struct SideInput<'a> {
     /// The lines of the sheet's grid along the side, in its parameter and increasing: a fade ends
     /// on one where it ends beside one.
     pub lines: &'a [f64],
+}
+
+/// The [`Side`] that reads a curve at a knot in the span before it (`before`) or in the one after it.
+/// The names say where the knot lies in that span: [`Side::Right`] picks the span that ends at it.
+pub(super) fn reading(before: bool) -> Side {
+    if before {
+        Side::Right
+    } else {
+        Side::Left
+    }
 }
 
 // ---- one piece's rows on the side's parameter -------------------------------------------
@@ -565,25 +687,20 @@ impl Rows {
         })
     }
 
-    /// The rows' values at `u` inside the piece, from its right.
-    fn at(&self, u: f64) -> Result<End> {
+    /// The rows' values at `u` inside the piece, from its left (`before`) or its right.
+    pub(super) fn at(&self, u: f64, before: bool) -> Result<End> {
         let pick = |c: Option<&Curve>| -> Result<CPoint> {
             let Some(c) = c else {
                 return Ok(CPoint::ZERO);
             };
-            let hi = c.param_bounds().1;
-            if u >= hi {
-                return c
-                    .cpts()
-                    .last()
-                    .copied()
-                    .ok_or_else(|| invalid("an empty control polygon"));
+            let (lo, hi) = c.param_bounds();
+            if before && u > lo {
+                return last_or_first(&c.extract_seg(lo, u)?, true);
             }
-            c.extract_seg(u, hi)?
-                .cpts()
-                .first()
-                .copied()
-                .ok_or_else(|| invalid("an empty control polygon"))
+            if u >= hi {
+                return last_or_first(c, true);
+            }
+            last_or_first(&c.extract_seg(u, hi)?, false)
         };
         Ok(End {
             e: pick(Some(&self.e))?,
@@ -621,10 +738,24 @@ impl Rows {
     }
 
     /// [`Rows::end`] with the curve's second derivative at any order.
-    fn end_and_second(&self, at_end: bool) -> Result<End> {
+    pub(super) fn end_and_second(&self, at_end: bool) -> Result<End> {
         Ok(End {
             e2: last_or_first(&deriv(&self.e1)?, at_end)?,
             ..self.end(at_end)?
+        })
+    }
+
+    /// The rows' own derivatives along the side, each in the place of the row it is of.
+    pub(super) fn slopes(&self) -> Result<Self> {
+        let d = |c: &Option<Curve>| c.as_ref().map(deriv).transpose();
+        Ok(Self {
+            e: self.e1.clone(),
+            e1: deriv(&self.e1)?,
+            e2: d(&self.e2)?,
+            nu: d(&self.nu)?,
+            nuu: d(&self.nuu)?,
+            nus: d(&self.nus)?,
+            kind: self.kind,
         })
     }
 
@@ -649,13 +780,17 @@ impl Rows {
         self.e.param_bounds()
     }
 
-    /// The rows' own knots, their ends included (repeated values with them).
-    fn knots(&self) -> impl Iterator<Item = f64> + '_ {
+    /// The curve and the neighbour's rows.
+    pub(super) fn curves(&self) -> impl Iterator<Item = &Curve> + '_ {
         [&self.nu, &self.nuu, &self.nus]
             .into_iter()
             .flatten()
             .chain(std::iter::once(&self.e))
-            .flat_map(|c| c.knots().iter().copied())
+    }
+
+    /// The rows' own knots, their ends included (repeated values with them).
+    fn knots(&self) -> impl Iterator<Item = f64> + '_ {
+        self.curves().flat_map(|c| c.knots().iter().copied())
     }
 }
 
@@ -825,13 +960,14 @@ pub(super) struct EndValues {
     /// Whether a residual above its rounding bound is faded from this end.
     pub(super) faded: bool,
     /// At a corner end: the slopes `β', ρ', γ', δ', κ'` in the parameter measured from this
-    /// end into the piece (`α' = 0` by construction); 0 at every other end.
+    /// end into the piece (`α'` is [`EndValues::alpha_slope`]); 0 at every other end.
     pub(super) slopes: [f64; 5],
     /// At a corner end: `γ''` and `κ''` (`δ'' = 0` by construction); at a break that is not a
     /// vertex, the run's (module notes, Breaks that are not vertices); 0 elsewhere.
     pub(super) seconds: [f64; 2],
     /// At a break that is not a vertex: `α'` of the run there, measured from this end into the
-    /// piece, as `slopes`; 0 elsewhere (`α' = 0` at a vertex and a corner by construction).
+    /// piece, as `slopes`. At an end where the pull keeps its length: the slope that goes with it
+    /// ([`SidePlan::follow`], [`Reach::keep_length`]). 0 elsewhere.
     pub(super) alpha_slope: f64,
     /// At a cut inside a corner's reach: `δ''` there ([`Reach`]); 0 elsewhere (`δ'' = 0` at a corner
     /// by construction).
@@ -843,6 +979,28 @@ pub(super) struct EndValues {
     /// basis `φ_l` over the whole piece (module notes of [`super::corner`]); `None` at every
     /// other end, which fades its `r1`, `r2` over its fade length and pins `c1`, `c2`.
     pub(super) corner: Option<[[CPoint; 3]; 3]>,
+}
+
+impl EndValues {
+    /// The values with the sheet's parameter across the edge run `m` times as fast: `T_1` is `m` times
+    /// as long and `T_2` `m²` times, whatever each is made of. For an end that is no corner.
+    pub(super) fn shorten(&mut self, m: f64) {
+        let square = m * m;
+        for x in [&mut self.alpha, &mut self.beta, &mut self.rho] {
+            *x *= m;
+        }
+        for x in [&mut self.gamma, &mut self.delta, &mut self.kappa] {
+            *x *= square;
+        }
+        for (x, k) in [
+            (&mut self.r1, m),
+            (&mut self.c1, m),
+            (&mut self.r2, square),
+            (&mut self.c2, square),
+        ] {
+            *x = lin4(k, *x, 0.0, CPoint::ZERO);
+        }
+    }
 }
 
 /// `T^h_2`'s part fixed by `α` and `β` at an end.
@@ -1011,13 +1169,18 @@ pub(super) fn solve_vertex(
 }
 
 /// Whether two pieces meet at a vertex with one tangent direction: their curves' tangents there
-/// within the kernel's angle floor ([`ANG_TOL_RAD`]), the angle measured stably as
-/// `atan2(|a × b|, a · b)`. One piece (a side's end) is no such vertex.
+/// [`parallel`]. One piece (a side's end) is no such vertex.
 fn smooth(frames: &[Option<Frame>; 2]) -> bool {
     let [Some(l), Some(r)] = frames else {
         return false;
     };
-    let angle = det::atan2(l.t.cross(r.t).length(), l.t.dot(r.t));
+    parallel(l.t, r.t)
+}
+
+/// Whether two directions are one within the kernel's angle floor ([`ANG_TOL_RAD`]), the angle
+/// measured stably as `atan2(|a × b|, a · b)`.
+pub(super) fn parallel(a: Vec3, b: Vec3) -> bool {
+    let angle = det::atan2(a.cross(b).length(), a.dot(b));
     angle.is_finite() && angle <= ANG_TOL_RAD
 }
 
@@ -1389,73 +1552,166 @@ fn end_fade(
     }
 }
 
-/// The rows `T_0..=T_order` of one piece from its end values at its start (`s`) and end
-/// (`t`), and per row the rounding bound of its computation (0 for `T_0`, which is the curve).
-/// `α` is a cubic Hermite function with zero end slopes, `β` and `ρ` cubic with the ends'
-/// slopes, and `γ`, `δ`, `κ` quintic with the ends' slopes and second derivatives on a piece
-/// with a corner end or one a lean runs on through ([`carried`]), cubic with zero slopes elsewhere. A vertex end pins `T_1`, `T_2`
-/// to its common values; a corner end does not (its values are read, [`super::corner`]).
-/// `extra` adds to `T_1` and `T_2` the parts over the piece of the fades of the run it lies in
-/// ([`run_fades`]), with their sizes; `None` adds nothing. `places` are the side's
-/// ([`SidePlan::places`]), which the fades end on.
+/// The functions a stretch's rows are made with: `α, β, ρ` of `T_1`, and at G2 `γ, δ, κ` of `T_2`.
+#[derive(Clone, Debug)]
+pub(super) struct Functions {
+    pub(super) first: [CurveFunction; 3],
+    pub(super) second: Option<[CurveFunction; 3]>,
+}
+
+impl Functions {
+    /// The functions on `[lo, hi]` from the end values at its start (`s`) and end (`t`). `α` is
+    /// `pull` where the side follows its free row, else a cubic Hermite function; `β` and `ρ` are
+    /// cubic with the ends' slopes, and `γ`, `δ`, `κ` quintic with the ends' slopes and second
+    /// derivatives on a piece with a corner end or one a lean runs on through ([`carried`]), cubic
+    /// elsewhere.
+    pub(super) fn of(
+        (lo, hi): (f64, f64),
+        s: &EndValues,
+        t: &EndValues,
+        pull: Option<CurveFunction>,
+        order: usize,
+    ) -> Result<Self> {
+        let alpha = match pull {
+            Some(a) => a,
+            None => hermite3(lo, hi, [s.alpha, s.alpha_slope], [t.alpha, t.alpha_slope])?,
+        };
+        let beta = hermite3(lo, hi, [s.beta, s.slopes[0]], [t.beta, t.slopes[0]])?;
+        let rho = hermite3(lo, hi, [s.rho, s.slopes[1]], [t.rho, t.slopes[1]])?;
+        let quintic = [s, t]
+            .iter()
+            .any(|e| e.corner.is_some() || e.left.is_some());
+        let free = |x: [f64; 3], y: [f64; 3]| -> Result<CurveFunction> {
+            if quintic {
+                hermite5(lo, hi, x, y)
+            } else {
+                hermite3(lo, hi, [x[0], x[1]], [y[0], y[1]])
+            }
+        };
+        let second = if order < 2 {
+            None
+        } else {
+            Some([
+                free(
+                    [s.gamma, s.slopes[2], s.seconds[0]],
+                    [t.gamma, t.slopes[2], t.seconds[0]],
+                )?,
+                free(
+                    [s.delta, s.slopes[3], s.delta_second],
+                    [t.delta, t.slopes[3], t.delta_second],
+                )?,
+                free(
+                    [s.kappa, s.slopes[4], s.seconds[1]],
+                    [t.kappa, t.slopes[4], t.seconds[1]],
+                )?,
+            ])
+        };
+        Ok(Self {
+            first: [alpha, beta, rho],
+            second,
+        })
+    }
+
+    /// The functions' values, `γ, δ, κ` 0 where there are none.
+    fn each(&self, value: impl Fn(&CurveFunction) -> Result<f64>) -> Result<Slopes> {
+        let mut out = [0.0; 6];
+        let all = self.first.iter().chain(self.second.iter().flatten());
+        for (slot, f) in out.iter_mut().zip(all) {
+            *slot = value(f)?;
+        }
+        Ok(out)
+    }
+
+    /// The values at the start or the end (`at_end`).
+    pub(super) fn at_end(&self, at_end: bool) -> Result<Slopes> {
+        self.each(|f| {
+            let v = if at_end {
+                f.values().last()
+            } else {
+                f.values().first()
+            };
+            v.copied().ok_or_else(|| invalid("an empty function"))
+        })
+    }
+
+    /// The values and the slopes at `u` inside.
+    pub(super) fn at(&self, u: f64) -> Result<(Slopes, Slopes)> {
+        let d = |k: usize| {
+            self.each(|f| {
+                let d = f.derivs(u, Side::Right, 1)?;
+                d.get(k)
+                    .copied()
+                    .ok_or_else(|| invalid("a function with no slope"))
+            })
+        };
+        Ok((d(0)?, d(1)?))
+    }
+}
+
+/// What is added to the row `T_m` (1 or 2) of a stretch beside its functions' part, each with its
+/// size: its ends' fades, `extra` (the part over the stretch of the fades of the run it lies in,
+/// [`run_fades`], or of a corner's reach), and what a lean carried through a cut left in `T_2`.
+/// `places` are the side's ([`SidePlan::places`]), which the fades end on.
+pub(super) fn fixed_rows(
+    (lo, hi): (f64, f64),
+    [s, t]: [&EndValues; 2],
+    (fades, places): ([f64; 2], &[f64]),
+    extra: Option<&(Curve, f64)>,
+    m: usize,
+) -> Result<Vec<(Curve, f64)>> {
+    let [g0, g1] = fade_ends(lo, hi, fades, places);
+    let mut out = vec![
+        end_fade(lo, hi, g0, true, s, m)?,
+        end_fade(lo, hi, g1, false, t, m)?,
+    ];
+    out.extend(extra.cloned());
+    if m == 2 {
+        for (end, uf, at_start) in [(s, hi, true), (t, lo, false)] {
+            if let Some(r) = end.left {
+                out.push((faded(lo, hi, uf, at_start, r)?, l4(r)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The rows `T_0..=T_order` of one piece from its functions `f`, and per row the rounding bound of
+/// its computation (0 for `T_0`, which is the curve). `fixed` are the parts of `T_1` and `T_2` beside
+/// them ([`fixed_rows`]). `pins` are the common values the two rows take at the start and the end: a
+/// vertex's; `None` at a corner, whose values are read ([`super::corner`]).
 pub(super) fn piece_rows(
     rows: &Rows,
-    s: &EndValues,
-    t: &EndValues,
-    pull: Option<CurveFunction>,
-    (fades, places): ([f64; 2], &[f64]),
+    f: &Functions,
+    fixed: [&[(Curve, f64)]; 2],
+    pins: [Option<[CPoint; 2]>; 2],
     order: usize,
-    extra: [Option<&(Curve, f64)>; 2],
 ) -> Result<(Vec<Curve>, Vec<f64>)> {
     let mut out = vec![rows.e.clone()];
     let mut bounds = vec![0.0];
     if order == 0 {
         return Ok((out, bounds));
     }
-    let (lo, hi) = rows.bounds();
     let nu = rows
         .nu
         .as_ref()
         .ok_or_else(|| invalid("an order above G0 needs the neighbour's field"))?;
-    let alpha = match pull {
-        Some(a) => a,
-        None => hermite3(lo, hi, [s.alpha, s.alpha_slope], [t.alpha, t.alpha_slope])?,
-    };
+    let [alpha, beta, rho] = &f.first;
     if !alpha.values().iter().all(|v| *v > 0.0) {
         return Err(invalid("the cross derivative does not leave the neighbour"));
     }
-    let beta = hermite3(lo, hi, [s.beta, s.slopes[0]], [t.beta, t.slopes[0]])?;
-    let rho = hermite3(lo, hi, [s.rho, s.slopes[1]], [t.rho, t.slopes[1]])?;
-    let [g0, g1] = fade_ends(lo, hi, fades, places);
-    let (f0, m0) = end_fade(lo, hi, g0, true, s, 1)?;
-    let (f1, m1f) = end_fade(lo, hi, g1, false, t, 1)?;
-    let (a_nu, b_e1, r_e) = (
-        fmul(&alpha, nu)?,
-        fmul(&beta, &rows.e1)?,
-        fmul(&rho, &rows.e)?,
-    );
-    let mut terms = vec![
-        (-1.0, &a_nu),
-        (1.0, &b_e1),
-        (1.0, &r_e),
-        (1.0, &f0),
-        (1.0, &f1),
-    ];
-    let mut m1x = 0.0;
-    if let Some((c, size)) = extra[0] {
-        terms.push((1.0, c));
-        m1x = *size;
-    }
+    let [start, end] = pins;
+    let pin = |p: Option<[CPoint; 2]>, m: usize| p.and_then(|p| p.get(m).copied());
+    let sizes = |list: &[(Curve, f64)]| list.iter().map(|(_, size)| size).sum::<f64>();
+    let (a_nu, b_e1, r_e) = (fmul(alpha, nu)?, fmul(beta, &rows.e1)?, fmul(rho, &rows.e)?);
+    let mut terms = vec![(-1.0, &a_nu), (1.0, &b_e1), (1.0, &r_e)];
+    terms.extend(fixed[0].iter().map(|(c, _)| (1.0, c)));
     let t1 = combo(&terms)?;
-    let m1 = fmax(&alpha) * mag(nu)
-        + fmax(&beta) * mag(&rows.e1)
-        + fmax(&rho) * mag(&rows.e)
-        + m0
-        + m1f
-        + m1x;
+    let m1 = fmax(alpha) * mag(nu)
+        + fmax(beta) * mag(&rows.e1)
+        + fmax(rho) * mag(&rows.e)
+        + sizes(fixed[0]);
     bounds.push(row_bound(&t1, 2, m1));
-    let pin = |e: &EndValues, c: CPoint| e.corner.is_none().then_some(c);
-    out.push(pinned(t1, pin(s, s.c1), pin(t, t.c1))?);
+    out.push(pinned(t1, pin(start, 0), pin(end, 0))?);
     if order < 2 {
         return Ok((out, bounds));
     }
@@ -1468,37 +1724,17 @@ pub(super) fn piece_rows(
         need(rows.nus.as_ref())?,
         need(rows.e2.as_ref())?,
     );
-    let quintic = [s, t]
-        .iter()
-        .any(|e| e.corner.is_some() || e.left.is_some());
-    let free = |x: [f64; 3], y: [f64; 3]| -> Result<CurveFunction> {
-        if quintic {
-            hermite5(lo, hi, x, y)
-        } else {
-            hermite3(lo, hi, [x[0], x[1]], [y[0], y[1]])
-        }
-    };
-    let gamma_f = free(
-        [s.gamma, s.slopes[2], s.seconds[0]],
-        [t.gamma, t.slopes[2], t.seconds[0]],
-    )?;
-    let delta = free(
-        [s.delta, s.slopes[3], s.delta_second],
-        [t.delta, t.slopes[3], t.delta_second],
-    )?;
-    let kappa = free(
-        [s.kappa, s.slopes[4], s.seconds[1]],
-        [t.kappa, t.slopes[4], t.seconds[1]],
-    )?;
-    let (f0, m0) = end_fade(lo, hi, g0, true, s, 2)?;
-    let (f1, m1f) = end_fade(lo, hi, g1, false, t, 2)?;
+    let [gamma_f, delta, kappa] = f
+        .second
+        .as_ref()
+        .ok_or_else(|| invalid("G2 needs the functions of its second row"))?;
     let products = [
-        fmul(&ffmul(&alpha, &alpha)?, &nuu)?,
-        fmul(&ffmul(&alpha, &beta)?, &nus)?,
-        fmul(&ffmul(&beta, &beta)?, &e2)?,
-        fmul(&gamma_f, &rows.e1)?,
-        fmul(&delta, nu)?,
-        fmul(&kappa, &rows.e)?,
+        fmul(&ffmul(alpha, alpha)?, &nuu)?,
+        fmul(&ffmul(alpha, beta)?, &nus)?,
+        fmul(&ffmul(beta, beta)?, &e2)?,
+        fmul(gamma_f, &rows.e1)?,
+        fmul(delta, nu)?,
+        fmul(kappa, &rows.e)?,
     ];
     let [aa, ab, bb, ge, dn, ke] = &products;
     let mut terms = vec![
@@ -1508,35 +1744,19 @@ pub(super) fn piece_rows(
         (1.0, ge),
         (1.0, dn),
         (1.0, ke),
-        (1.0, &f0),
-        (1.0, &f1),
     ];
-    let mut m2x = 0.0;
-    if let Some((c, size)) = extra[1] {
-        terms.push((1.0, c));
-        m2x = *size;
-    }
-    let mut lefts = Vec::new();
-    for (end, uf, at_start) in [(s, hi, true), (t, lo, false)] {
-        if let Some(r) = end.left {
-            lefts.push(faded(lo, hi, uf, at_start, r)?);
-            m2x += l4(r);
-        }
-    }
-    terms.extend(lefts.iter().map(|c| (1.0, c)));
+    terms.extend(fixed[1].iter().map(|(c, _)| (1.0, c)));
     let t2 = combo(&terms)?;
-    let (a, b) = (fmax(&alpha), fmax(&beta));
+    let (a, b) = (fmax(alpha), fmax(beta));
     let m2 = a * a * mag(&nuu)
         + 2.0 * a * b * mag(&nus)
         + b * b * mag(&e2)
-        + fmax(&gamma_f) * mag(&rows.e1)
-        + fmax(&delta) * mag(nu)
-        + fmax(&kappa) * mag(&rows.e)
-        + m0
-        + m1f
-        + m2x;
+        + fmax(gamma_f) * mag(&rows.e1)
+        + fmax(delta) * mag(nu)
+        + fmax(kappa) * mag(&rows.e)
+        + sizes(fixed[1]);
     bounds.push(row_bound(&t2, 3, m2));
-    out.push(pinned(t2, pin(s, s.c2), pin(t, t.c2))?);
+    out.push(pinned(t2, pin(start, 1), pin(end, 1))?);
     Ok((out, bounds))
 }
 
@@ -1570,10 +1790,12 @@ pub struct SideTargets {
 
 /// `α` at one place of a side and the length across the curve it multiplies, `|n| / |E'|`.
 #[derive(Clone, Copy, Debug)]
-struct PullAt {
-    u: f64,
-    alpha: f64,
+pub(super) struct PullAt {
+    pub(super) u: f64,
+    pub(super) alpha: f64,
     across: f64,
+    /// The part of the row's length its pull is: `cos ψ` of its lean ([`super::lean`]), 1 without one.
+    pub(super) cos: f64,
 }
 
 impl PullAt {
@@ -1582,13 +1804,183 @@ impl PullAt {
             u,
             alpha,
             across: f.nn.sqrt() / f.t.length(),
+            cos: 1.0,
         }
     }
 
     /// The pull: the length square to the curve that the sheet leaves with.
-    fn pull(&self) -> f64 {
+    pub(super) fn pull(&self) -> f64 {
         self.alpha * self.across
     }
+
+    /// The length of the row the pull is a part of.
+    fn length(&self) -> f64 {
+        self.pull() / self.cos
+    }
+
+    /// The slope of `α` here from the pull's slope `pull` and the slope `across` of the length it
+    /// multiplies.
+    fn slope(&self, pull: f64, across: f64) -> f64 {
+        (pull - self.alpha * across) / self.across
+    }
+}
+
+/// The slope along the side of the length across the curve that `α` multiplies, `|n| / |E'|`, at the
+/// start or the end (`at_end`) of `rows`, from inside.
+fn across_slope(rows: &Rows, at_end: bool) -> Result<f64> {
+    let e = rows.end_and_second(at_end)?;
+    let f = Frame::of(&e)?;
+    // the slopes of `E'` and `N_u` in space, and of `n`
+    let t = (xyz(e.e2) - f.t * (2.0 * e.e1.w) - f.p * e.e2.w) / f.w;
+    let nu = (xyz(e.nus) - f.t * e.nu.w - f.p * e.nus.w - f.nu * e.e1.w) / f.w;
+    let n = t.cross(f.nu) + f.t.cross(nu);
+    let across = f.nn.sqrt() / f.t.length();
+    Ok(across * (f.n.dot(n) / f.nn - f.t.dot(t) / f.t.length_squared()))
+}
+
+/// How far a reach's rows may stand out from the edge (module notes, A turn towards the sheet), at
+/// places along it.
+#[derive(Clone, Debug, Default)]
+struct Room {
+    at: Vec<RoomAt>,
+}
+
+/// The room at one place `u`, `far` along the edge.
+#[derive(Clone, Copy, Debug)]
+struct RoomAt {
+    u: f64,
+    far: f64,
+    room: f64,
+}
+
+impl Room {
+    /// How long the reach is along the edge.
+    fn way(&self) -> f64 {
+        match (self.at.first(), self.at.last()) {
+            (Some(a), Some(b)) => (b.far - a.far).abs(),
+            _ => 0.0,
+        }
+    }
+
+    /// The room at `u` and its slope there, on the side before `u` or after it: linear between the
+    /// places read, without end where the edge turns nowhere towards the sheet.
+    fn read(&self, u: f64, before: bool) -> [f64; 2] {
+        let next = self
+            .at
+            .partition_point(|p| if before { p.u < u } else { p.u <= u })
+            .min(self.at.len().saturating_sub(1))
+            .max(1);
+        let (Some(a), Some(b)) = (self.at.get(next - 1), self.at.get(next)) else {
+            return [f64::INFINITY, 0.0];
+        };
+        if !(a.room.is_finite() && b.room.is_finite() && b.u > a.u) {
+            return [a.room.min(b.room), 0.0];
+        }
+        let t = ((u - a.u) / (b.u - a.u)).clamp(0.0, 1.0);
+        [
+            (1.0 - t) * a.room + t * b.room,
+            (b.room - a.room) / (b.u - a.u),
+        ]
+    }
+
+    /// The room with `room` given at the reach's start or end (`at_end`), and from there on at most
+    /// that and the way along the edge (`most`), or at least that less the way.
+    fn hold_at(&mut self, at_end: bool, room: f64, most: bool) {
+        let end = if at_end {
+            self.at.last()
+        } else {
+            self.at.first()
+        };
+        let Some(&RoomAt { far, .. }) = end else {
+            return;
+        };
+        for p in &mut self.at {
+            let way = (p.far - far).abs();
+            p.room = if most {
+                p.room.min(room + way)
+            } else {
+                p.room.max(room - way)
+            };
+        }
+    }
+}
+
+/// The reach that runs from one meeting of two reaches to the next: how far its rows would stand out at
+/// its start and end, and how long it is.
+#[derive(Clone, Copy, Debug)]
+struct Way {
+    pulls: [f64; 2],
+    far: f64,
+}
+
+/// Lowers the `parts` of their pulls the rows keep at the meetings, in order along the side, to the
+/// largest that go together: the room at one end of a reach is at most the room at its other end and the
+/// way between them (module notes, A turn towards the sheet). `ways` holds for each meeting the way to the
+/// next, for the last the one to the first, where a reach runs there.
+///
+/// A part limits another along the ways between them. A walk there and back only adds to the limit, so
+/// going once along the side each way finds every limit. A closed run may be walked round and round: that
+/// takes `x` to `share x + add` each time, and where `share` is below 1 it comes down to
+/// `add / (1 - share)`, which is taken at once.
+fn settle(parts: &mut [f64], ways: &[Option<Way>]) {
+    // `[share, add]` after one more way
+    let on = |[share, add]: [f64; 2], far: f64, [from, to]: [f64; 2]| {
+        [share * from / to, (add * from + far) / to]
+    };
+    if let Some(all) = ways.iter().copied().collect::<Option<Vec<Way>>>() {
+        let forward = all.iter().fold([1.0, 0.0], |x, w| on(x, w.far, w.pulls));
+        let back = all.iter().rev().fold([1.0, 0.0], |x, w| {
+            let [start, end] = w.pulls;
+            on(x, w.far, [end, start])
+        });
+        for [share, add] in [forward, back] {
+            if let (true, Some(part)) = (share < 1.0, parts.first_mut()) {
+                *part = part.min(add / (1.0 - share));
+            }
+        }
+    }
+    let count = parts.len();
+    let mut limit = |from: usize, to: usize, far: f64, pulls: [f64; 2]| {
+        if let Some(&x) = parts.get(from) {
+            let [share, add] = on([x, 0.0], far, pulls);
+            if let Some(part) = parts.get_mut(to) {
+                *part = part.min(share + add);
+            }
+        }
+    };
+    // twice, so a closed run is gone round from every meeting
+    let steps = || (0..count).chain(0..count).zip(ways.iter().chain(ways));
+    let after = |k: usize| if k + 1 < count { k + 1 } else { 0 };
+    for (k, way) in steps() {
+        if let Some(w) = way {
+            limit(k, after(k), w.far, w.pulls);
+        }
+    }
+    for (k, way) in steps().collect::<Vec<_>>().into_iter().rev() {
+        if let Some(w) = way {
+            let [start, end] = w.pulls;
+            limit(after(k), k, w.far, [end, start]);
+        }
+    }
+}
+
+/// A row that would stand `out` from the edge, kept within `room`: `out` itself up to `1 - EASE` of the
+/// room, the room from `1 + EASE` of it on, and a parabola with the slopes of both between. With its
+/// slopes by `out` and by `room`.
+pub(super) fn eased(out: f64, room: f64) -> [f64; 3] {
+    let over = out - (1.0 - EASE) * room;
+    if !(over > 0.0) {
+        return [out, 1.0, 0.0];
+    }
+    let part = over / (2.0 * EASE * room);
+    if part >= 1.0 {
+        return [room, 0.0, 1.0];
+    }
+    [
+        out - 0.5 * part * over,
+        1.0 - part,
+        part * (1.0 - EASE) + EASE * part * part,
+    ]
 }
 
 /// One slope from the slopes on the two sides of a place: 0 where they differ in sign, else their
@@ -1603,12 +1995,12 @@ fn between(a: f64, b: f64) -> f64 {
     }
 }
 
-/// The cubic spline of `α` over a reach from its values at the reach's ends and at the grid's lines
-/// inside it, increasing, with the slopes `ends` at the ends (module notes, The pull between
+/// The cubic spline of the rows' length, the pull where they do not lean, over a reach from its values at the reach's ends and at the grid's
+/// lines inside it, increasing, with the slopes `ends` at the ends (module notes, The pull between
 /// vertices): knots at the lines, each inner coefficient the values' broken line at its Greville
 /// abscissa, the second and the last but one the end's value carried along its slope. With no line
 /// inside it is the cubic Hermite function.
-fn pull_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
+fn length_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
     let (Some(a), Some(b)) = (known.first(), known.last()) else {
         return Err(invalid("a pull with no values"));
     };
@@ -1623,24 +2015,24 @@ fn pull_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
             if let [p, q] = w {
                 if x <= q.u {
                     let t = (x - p.u) / (q.u - p.u);
-                    return (1.0 - t) * p.alpha + t * q.alpha;
+                    return (1.0 - t) * p.length() + t * q.length();
                 }
             }
         }
-        b.alpha
+        b.length()
     };
     let count = inner + 4;
     let pts = (0..count)
         .map(|i| {
             let at = knots.iter().skip(i + 1).take(3).sum::<f64>() / 3.0;
             let value = if i == 0 {
-                a.alpha
+                a.length()
             } else if i == 1 {
-                a.alpha + ends[0] * (at - lo)
+                a.length() + ends[0] * (at - lo)
             } else if i + 1 == count {
-                b.alpha
+                b.length()
             } else if i + 2 == count {
-                b.alpha - ends[1] * (hi - at)
+                b.length() - ends[1] * (hi - at)
             } else {
                 line(at)
             };
@@ -1650,9 +2042,98 @@ fn pull_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
     Curve::new(pts, 3, knots)
 }
 
-/// [`pull_through`]'s spline at `u`: its value and slope.
+/// The cubic spline of `α` over a reach (module notes, The length between the lines): through the
+/// values `at` (`[u, α]`, increasing) with the slopes `ends`, a cell halved where it is off the values
+/// `wanted` gives by more than [`OFF`] of them, down to cells of `least`. A new knot that lies beside
+/// one of `places` goes on it. `wanted` gives `None` where the side has no tangent plane to read.
+fn alpha_through(
+    mut at: Vec<[f64; 2]>,
+    ends: [f64; 2],
+    least: f64,
+    places: &[f64],
+    wanted: &dyn Fn(f64) -> Result<Option<f64>>,
+) -> Result<Curve> {
+    let number = |x: f64| Vec3::new(x, 0.0, 0.0);
+    let mut c = loop {
+        let us: Vec<f64> = at.iter().map(|[u, _]| *u).collect();
+        let values: Vec<Vec3> = at.iter().map(|[_, a]| number(*a)).collect();
+        let (Some(&lo), Some(&hi)) = (us.first(), us.last()) else {
+            return Err(invalid("a pull with no values"));
+        };
+        let knots: Vec<f64> = [lo; 3]
+            .into_iter()
+            .chain(us.iter().copied())
+            .chain([hi; 3])
+            .collect();
+        let c = interp_knots_and_derivs(
+            &values,
+            &us,
+            &KnotVector::from_slice(&knots)?,
+            3,
+            number(ends[0]),
+            number(ends[1]),
+        )?;
+        let mut more = Vec::new();
+        for (w, held) in us.windows(2).zip(c.cpts().windows(4)) {
+            let &[a, b] = w else { continue };
+            if !(b - a >= 2.0 * least) {
+                continue;
+            }
+            let mut off = !held.iter().all(|p| p.x > 0.0);
+            for j in 1..CELL_READS {
+                if off {
+                    break;
+                }
+                let u = a + (b - a) * j as f64 / CELL_READS as f64;
+                if let Some(x) = wanted(u)? {
+                    off = !((pull_at(&c, u)?[0] - x).abs() <= OFF * x);
+                }
+            }
+            if off {
+                let mid = 0.5 * (a + b);
+                let mid = places
+                    .iter()
+                    .copied()
+                    .filter(|p| (p - mid).abs() <= SETTLE * (b - a))
+                    .min_by(|p, q| (p - mid).abs().total_cmp(&(q - mid).abs()))
+                    .unwrap_or(mid);
+                if let Some(x) = wanted(mid)? {
+                    more.push([mid, x]);
+                }
+            }
+        }
+        if more.is_empty() {
+            break c;
+        }
+        at.extend(more);
+        at.sort_by(|p, q| p[0].total_cmp(&q[0]));
+    };
+    // a cell at its least may still have a coefficient that is not positive: it takes the wanted value
+    // at its Greville abscissa, which is positive
+    let sites: Vec<f64> = c
+        .knots()
+        .windows(3)
+        .skip(1)
+        .map(|w| w.iter().sum::<f64>() / 3.0)
+        .collect();
+    for (p, u) in c.cpts_mut().iter_mut().zip(sites) {
+        if !(p.x > 0.0) {
+            if let Some(x) = wanted(u)? {
+                p.x = x;
+            }
+        }
+    }
+    Ok(c)
+}
+
+/// The value and slope at `u` of a spline of [`length_through`] or [`alpha_through`].
 fn pull_at(c: &Curve, u: f64) -> Result<[f64; 2]> {
-    let d = c.derivs(u, Side::Right, 1)?;
+    pull_from(c, u, Side::Right)
+}
+
+/// [`pull_at`], from the `side` of `u`.
+pub(super) fn pull_from(c: &Curve, u: f64, side: Side) -> Result<[f64; 2]> {
+    let d = c.derivs(u, side, 1)?;
     match d.as_slice() {
         [v, s, ..] => Ok([v.x, s.x]),
         _ => Err(invalid("a pull with no slope")),
@@ -1726,6 +2207,9 @@ pub(super) struct Reach {
     hi: f64,
     /// The values at its far end, measured into it.
     far: EndValues,
+    /// `α` on each of its stretches where the pull keeps its length through it
+    /// ([`Reach::keep_length`]); empty where `α` is its cubic Hermite function.
+    alpha: Vec<Curve>,
 }
 
 /// One stretch of a corner's reach: its values at its start and end, and its part of the corner's
@@ -1767,11 +2251,182 @@ impl Reach {
             lo: a.0.min(b.0),
             hi: a.1.max(b.1),
             far: far.get(last).copied().ok_or_else(missing)?,
+            alpha: Vec::new(),
         })
+    }
+
+    /// Runs the pull's length, and not `α`, from the corner's value in `near` to the far end's, where a
+    /// cubic Hermite `α` would be off it (module notes, The length beside a corner), blended in over the
+    /// next part it is off, and gives `near` the slope of `α` that goes with it. `corner` is the corner
+    /// stretch's rows, as [`Reach::parts`] takes them. On a side that does not follow its free row nothing
+    /// changes.
+    pub(super) fn keep_length(
+        &mut self,
+        plan: &SidePlan,
+        corner: &Rows,
+        near: &mut EndValues,
+    ) -> Result<()> {
+        if plan.pulls.is_empty() {
+            return Ok(());
+        }
+        let missing = || invalid("a stretch without its rows");
+        let mut rows = vec![corner];
+        for &i in self.stretches.iter().skip(1) {
+            rows.push(plan.rows.get(i).ok_or_else(missing)?);
+        }
+        let last = *rows.last().ok_or_else(missing)?;
+        let (h, at_end) = (self.length(), self.at_end);
+        // the pull and the slope of the length it multiplies at an end, measured into the reach
+        let end = |rows: &Rows, at_end: bool, alpha: f64| -> Result<(PullAt, f64)> {
+            let (lo, hi) = rows.bounds();
+            let f = Frame::of(&rows.end(at_end)?)?;
+            let slope = across_slope(rows, at_end)?;
+            Ok((
+                PullAt::new(if at_end { hi } else { lo }, alpha, &f),
+                if at_end { -slope } else { slope },
+            ))
+        };
+        let (a, sa) = end(corner, at_end, near.alpha)?;
+        let (b, sb) = end(last, !at_end, self.far.alpha)?;
+        let into = self.far.alpha_slope * b.across + b.alpha * sb;
+        let pull = [
+            a.pull(),
+            a.pull(),
+            (b.pull() + h * into / 3.0).max(0.0),
+            b.pull(),
+        ];
+        let from_corner = |u: f64| if at_end { self.hi - u } else { u - self.lo };
+        let wanted = |u: f64| -> Result<Option<f64>> {
+            let held = rows.iter().find(|r| {
+                let (lo, hi) = r.bounds();
+                lo <= u && u <= hi
+            });
+            let Ok(f) = Frame::of(&held.ok_or_else(missing)?.at(u, false)?) else {
+                return Ok(None);
+            };
+            let across = PullAt::new(u, 0.0, &f).across;
+            Ok(Some(bezier_at(&pull, h, from_corner(u))[0] / across))
+        };
+        let far = [self.far.alpha, self.far.alpha_slope];
+        let plain = [near.alpha, near.alpha, far[0] + h * far[1] / 3.0, far[0]];
+        // how far off the Hermite function is, in parts of what it may be
+        let mut off = 0.0_f64;
+        for j in 1..CELL_READS {
+            let u = self.lo + h * j as f64 / CELL_READS as f64;
+            if let Some(x) = wanted(u)? {
+                off = off.max((bezier_at(&plain, h, from_corner(u))[0] - x).abs() / (OFF * x));
+            }
+        }
+        if off <= 1.0 {
+            return Ok(());
+        }
+        // the spline comes in over the next part, so a dragged sheet does not jump
+        let part = (off - 1.0).min(1.0);
+        let part = part * part * (3.0 - 2.0 * part);
+        let slope = a.slope(0.0, sa);
+        // along the side, no longer from the corner
+        let sign = if at_end { -1.0 } else { 1.0 };
+        // place, `α` and its slope at a cut, read on the stretch `rows`
+        let at_cut = |rows: &Rows, at_end: bool| -> Result<[f64; 3]> {
+            let (lo, hi) = rows.bounds();
+            let u = if at_end { hi } else { lo };
+            let across = PullAt::new(u, 0.0, &Frame::of(&rows.end(at_end)?)?).across;
+            let [p, by, _] = bezier_at(&pull, h, from_corner(u));
+            let k = PullAt {
+                u,
+                alpha: p / across,
+                across,
+                cos: 1.0,
+            };
+            Ok([u, k.alpha, k.slope(sign * by, across_slope(rows, at_end)?)])
+        };
+        let least = SETTLE * SETTLE * h;
+        let mut alpha = Vec::new();
+        for (j, r) in rows.iter().enumerate() {
+            let (lo, hi) = r.bounds();
+            let (from, to) = if at_end { (hi, lo) } else { (lo, hi) };
+            let from = if j == 0 {
+                [from, near.alpha, sign * slope]
+            } else {
+                at_cut(r, at_end)?
+            };
+            let to = if j + 1 == rows.len() {
+                [to, far[0], -sign * far[1]]
+            } else {
+                at_cut(r, !at_end)?
+            };
+            let [[u0, a0, s0], [u1, a1, s1]] = if at_end { [to, from] } else { [from, to] };
+            let at = vec![[u0, a0], [u1, a1]];
+            let c = alpha_through(at, [s0, s1], least, &plan.places, &wanted)?;
+            alpha.push(if part < 1.0 {
+                // at weight 1, as the spline's: `pull_at` reads the sum at a cut
+                let mut held: Vec<CPoint> = plain
+                    .iter()
+                    .map(|&x| CPoint::new(x, 0.0, 0.0, 1.0))
+                    .collect();
+                if at_end {
+                    held.reverse();
+                }
+                let (a, b) = (self.lo, self.hi);
+                let mut held = Curve::new(held, 3, vec![a, a, a, a, b, b, b, b])?;
+                if (lo, hi) != (a, b) {
+                    held = held.extract_seg(lo, hi)?;
+                }
+                combo(&[(part, &c), (1.0 - part, &held)])?
+            } else {
+                c
+            });
+        }
+        self.alpha = alpha;
+        near.alpha_slope = part * slope;
+        Ok(())
+    }
+
+    /// `α` on the part `[lo, hi]` of the reach between the values `s` and `t` ([`Reach::keep_length`]):
+    /// the reach's own, and the cubic Hermite function of what `s` and `t` have beside it (a lean carried
+    /// through a cut turns `α'` there). `None` where it is the cubic Hermite function of `s` and `t`.
+    pub(super) fn alpha_on(
+        &self,
+        (lo, hi): (f64, f64),
+        s: &EndValues,
+        t: &EndValues,
+    ) -> Result<Option<CurveFunction>> {
+        if self.alpha.is_empty() {
+            return Ok(None);
+        }
+        let own = self.alpha.iter().find(|c| (lo, hi) == c.param_bounds());
+        let c = own.ok_or_else(|| invalid("a stretch without its pull"))?;
+        let c = if self.passes() {
+            let d = deriv(c)?;
+            let beside = |e: &EndValues, at_end: bool| -> Result<[f64; 2]> {
+                let slope = last_or_first(&d, at_end)?.x;
+                Ok([
+                    e.alpha - last_or_first(c, at_end)?.x,
+                    e.alpha_slope - if at_end { -slope } else { slope },
+                ])
+            };
+            let beside = hermite3(lo, hi, beside(s, false)?, beside(t, true)?)?;
+            let points = beside
+                .values()
+                .iter()
+                .map(|&x| CPoint::new(x, 0.0, 0.0, 0.0))
+                .collect();
+            let beside = Curve::new(points, beside.degree(), beside.knots().to_vec())?;
+            combo(&[(1.0, c), (1.0, &beside)])?
+        } else {
+            c.clone()
+        };
+        let values = c.cpts().iter().map(|p| p.x).collect();
+        CurveFunction::new(values, c.degree(), c.knots().to_vec()).map(Some)
     }
 
     pub(super) fn length(&self) -> f64 {
         self.hi - self.lo
+    }
+
+    /// Whether stretch `i` is one of its.
+    fn holds(&self, i: usize) -> bool {
+        self.stretches.contains(&i)
     }
 
     /// Whether it passes a cut.
@@ -1794,6 +2449,17 @@ impl Reach {
         };
         let quintic = |a: [f64; 3], b: [f64; 3]| bezier_at(&quintic_coefficients(h, a, b), h, y);
         let [al, al1, _] = cubic([near.alpha, near.alpha_slope], [far.alpha, far.alpha_slope]);
+        // measured from the corner; at a cut, on the side the corner is on
+        let own = self.alpha.iter().find(|c| {
+            let (lo, hi) = c.param_bounds();
+            if self.at_end {
+                x >= lo
+            } else {
+                x <= hi
+            }
+        });
+        let own = own.and_then(|c| pull_from(c, x, reading(!self.at_end)).ok());
+        let [al, al1] = own.map_or([al, al1], |[v, s]| [v, if self.at_end { -s } else { s }]);
         let [be, be1, _] = cubic([near.beta, near.slopes[0]], [far.beta, far.slopes[0]]);
         let [rh, rh1, _] = cubic([near.rho, near.slopes[1]], [far.rho, far.slopes[1]]);
         let [ga, ga1, ga2] = quintic(
@@ -1945,8 +2611,8 @@ fn carried(
     let (fl, f) = (Frame::of(l)?, Frame::of(e)?);
     let sign = if at_end { -1.0 } else { 1.0 };
     let (a, beta, rho) = f.decompose(e, u.c1);
-    // `T_1'` jumps by `-α N_us + β E''` alone; a joint put on a line changes the curve's speed too,
-    // and the slope is one along the curve
+    // `T_1'` jumps by `-α N_us + β E''` alone; where the map to the side changes, the
+    // curve's speed in its own parameter does too, and the slope is one along the curve
     let speed = f.t.dot(fl.t) / fl.t.length_squared();
     let bends = |e: &End, alpha: f64, beta: f64| lin4(-alpha, e.nus, beta, e.e2);
     let jump = lin4(speed, bends(l, u.alpha, u.beta), -1.0, bends(e, -a, beta));
@@ -2027,13 +2693,33 @@ pub struct SidePlan {
     /// Where the side follows its free row ([`SidePlan::follow`]): each reach of stretches
     /// `first..end` with its one `α`. Empty where only the vertices are read.
     pub(super) pulls: Vec<(usize, usize, Curve)>,
+    /// Per stretch, what the free row's lean beside a free end adds to its functions ([`super::lean`]).
+    pub(super) leans: Vec<Option<Lean>>,
+    /// Per input piece, whether its neighbour is one analytic surface ([`CrossField::analytic`]).
+    pub(super) analytic: Vec<bool>,
     /// For a closed run ([`super::loops::closed_side_plan`]), `K`: the last stretch's homogeneous
     /// rows at the anchor are `K` times the first stretch's (module notes of [`super::loops`]).
     /// `None` for an open side.
     pub(super) wrap: Option<f64>,
+    /// Whether rows are shortened where the edge turns towards the sheet ([`SidePlan::keep_lengths`]).
+    shortens: bool,
+    /// The first knot span across the strip, in the parameter `T_1` is a derivative by
+    /// ([`SidePlan::set_depth`]).
+    pub(super) depth: f64,
 }
 
 impl SidePlan {
+    /// Says where the first knot spans across the strips along the side start and end, in the
+    /// parameter the free row's vector is a derivative by; the deepest counts (1 where none is said).
+    /// How sharply a row may turn at a joint of the edge follows from it ([`super::slopes`]). A thin
+    /// band's own span is thinner, and is not said: a band changes no target.
+    pub fn set_depth(&mut self, spans: &[[f64; 2]]) {
+        let deepest = spans.iter().fold(0.0_f64, |d, [a, b]| d.max((b - a).abs()));
+        if deepest > 0.0 {
+            self.depth = deepest;
+        }
+    }
+
     /// The side's order: its highest, where its pieces' differ.
     #[must_use]
     pub fn order(&self) -> usize {
@@ -2082,7 +2768,7 @@ impl SidePlan {
             let inside = lines.iter().copied().filter(|&u| lo < u && u < hi);
             for u in start.into_iter().chain(inside) {
                 let Some(p) = row(u) else { continue };
-                let f = Frame::of(&rows.at(u)?)?;
+                let f = Frame::of(&rows.at(u, false)?)?;
                 read += 1;
                 let size = l1(p) + l1(f.p);
                 if (p - f.p).dot(f.leave()) < -(gamma(D3_OPS) * size * l1(f.t) * l1(f.n)) {
@@ -2094,19 +2780,25 @@ impl SidePlan {
     }
 
     /// The plan with its pull following the free row all along the side (module notes, The pull
-    /// between vertices): `row` gives the free row's vector at a place of the side, asked at
+    /// between vertices): `row` gives the vector of an order's free row at a place of the side, asked at
     /// `lines`, the lines of the sheet's grid (increasing), and at the cuts. The vertices keep their
-    /// values, but a free end of a reach that passes a cut, which leaves square. Called before the
+    /// values, but the rows beside a free end lean with the free row ([`super::lean`]), and all are
+    /// shortened where the edge turns towards the sheet more tightly than its row allows. Called before the
     /// corners are solved: a corner's stretch keeps its own `α`, which meets the rest at its far end.
     ///
     /// A row along the curve at one of those places is not read there. Refused: `row`'s errors.
     pub fn follow(
         &mut self,
         lines: &[f64],
-        row: &mut dyn FnMut(f64) -> Result<Vec3>,
+        row: &mut dyn FnMut(f64, usize) -> Result<Vec3>,
     ) -> Result<()> {
         let count = self.rows.len();
         let missing = || invalid("a stretch without its rows");
+        let row = RefCell::new(row);
+        let read = |u: f64, order: usize| -> Result<Vec3> { (row.borrow_mut())(u, order) };
+        let which = RowOrders::of(self)?;
+        let row = |u: f64| read(u, which.at(u));
+        let leaning = |u: f64| which.leaning(u, &read);
         // the reaches: stretches of an order above G0 joined at breaks and at cuts whose two sides
         // are one field
         let mut reaches = Vec::new();
@@ -2122,10 +2814,9 @@ impl SidePlan {
                 first = k;
             }
         }
-        // a free end of a reach that passes a cut leaves square to the edge
+        // the side's free ends square to the edge; their lean is added to the rows' below
         for &(first, end) in &reaches {
-            let cut = ((first + 1)..end).any(|k| self.cuts.get(k).copied().unwrap_or(false));
-            if !cut || self.wrap.is_some() {
+            if self.wrap.is_some() {
                 continue;
             }
             let [corner_start, corner_end] = self.corners;
@@ -2177,7 +2868,7 @@ impl SidePlan {
                     .ok_or_else(missing)?;
                 let d = row(u)?;
                 // a row along the edge has no pull to read, nor has a place with no tangent plane
-                let Ok(f) = Frame::of(&self.rows.get(k).ok_or_else(missing)?.at(u)?) else {
+                let Ok(f) = Frame::of(&self.rows.get(k).ok_or_else(missing)?.at(u, false)?) else {
                     continue;
                 };
                 if let Some(t) = f.turned(d) {
@@ -2187,6 +2878,16 @@ impl SidePlan {
             places.push(own(true)?);
             known.push(places);
         }
+        // what the rows lean, for each step square to the edge
+        let shares = self.shares(&reaches)?;
+        let longest = self.free.iter().map(|d| d.length()).fold(0.0, f64::max);
+        let lean = |i: usize, u: f64, f: &Frame| -> Result<f64> {
+            match shares.get(i).map_or(0.0, |s| s.at(u)) {
+                0.0 => Ok(0.0),
+                share => Ok(share * lean_of(f, leaning(u)?, longest)),
+            }
+        };
+        self.lean_lengths(&reaches, &mut known, &shares, &leaning, &lean)?;
         // the slope of the pull where two reaches meet smoothly, one for both
         let mut slopes = vec![[0.0; 2]; reaches.len()];
         for i in 0..reaches.len() {
@@ -2215,27 +2916,50 @@ impl SidePlan {
                 continue;
             }
             let slope = between(
-                (v.pull() - p.pull()) / (v.u - p.u),
-                (q.pull() - w.pull()) / (q.u - w.u),
+                (v.length() - p.length()) / (v.u - p.u),
+                (q.length() - w.length()) / (q.u - w.u),
             );
-            let (sv, sw) = (slope / v.across, slope / w.across);
             if let Some(x) = slopes.get_mut(i) {
-                x[1] = sv;
+                x[1] = slope;
             }
             if let Some(x) = slopes.get_mut(next) {
-                x[0] = sw;
+                x[0] = slope;
             }
         }
+        let lengths = known
+            .iter()
+            .zip(&slopes)
+            .map(|(places, ends)| length_through(places, *ends))
+            .collect::<Result<Vec<_>>>()?;
+        // the pull is the rows' length by `cos ψ`, and so is its slope
+        let turns = self.lean_slopes(&reaches, &known, &mut slopes, &shares, &lean)?;
+        let rooms =
+            self.keep_within(&reaches, &lengths, &mut known, (&mut slopes, &turns), &lean)?;
         let mut pulls = Vec::new();
-        for ((&(first, end), places), ends) in reaches.iter().zip(&known).zip(&slopes) {
+        for (i, ((((&(first, end), places), ends), length), room)) in reaches
+            .iter()
+            .zip(&known)
+            .zip(&slopes)
+            .zip(&lengths)
+            .zip(&rooms)
+            .enumerate()
+        {
+            let lean = |u: f64, f: &Frame| lean(i, u, f);
+            let c = self.alpha_over(first..end, places, *ends, (length, room), &lean)?;
+            let (lo, hi) = c.param_bounds();
             if let Some(e) = self.starts.get_mut(first) {
-                e.alpha_slope = ends[0];
+                e.alpha_slope = pull_at(&c, lo)?[1];
             }
             if let Some(e) = self.ends.get_mut(end - 1) {
-                e.alpha_slope = -ends[1];
+                e.alpha_slope = -pull_at(&c, hi)?[1];
             }
-            pulls.push((first, end, pull_through(places, *ends)?));
+            pulls.push((first, end, c));
         }
+        // a knot put beside one of `α`'s goes on it
+        self.places
+            .extend(pulls.iter().flat_map(|(_, _, c)| c.knots()));
+        self.places.sort_by(f64::total_cmp);
+        self.places.dedup();
         // the cuts inside a reach take its value and slope, as vertices; those of one field to the
         // side's order are then passed by their run (`run_values`)
         for (first, end, c) in &pulls {
@@ -2254,7 +2978,369 @@ impl SidePlan {
             }
         }
         self.pulls = pulls;
-        run_values(self)
+        run_values(self)?;
+        for (i, share) in shares.iter().enumerate() {
+            if !share.none() {
+                self.lean_over(i, &|u, f| lean(i, u, f))?;
+            }
+        }
+        self.lean_values()
+    }
+
+    /// Leaves the rows as long as the free row has them where the edge turns towards the sheet, for a
+    /// sheet laid out before its attachment (module notes, A turn towards the sheet). Called before
+    /// [`SidePlan::follow`].
+    pub fn keep_lengths(&mut self) {
+        self.shortens = false;
+    }
+
+    /// How far a pull of 1 takes a row of stretch `i` from the edge: the sheet follows `T_1` alone over
+    /// as many thirds of its first span as its order (module notes, A turn towards the sheet).
+    pub(super) fn stands_out(&self, i: usize) -> Result<f64> {
+        Ok(self.stretch_order(i)? as f64 / 3.0 * self.depth)
+    }
+
+    /// The ends of the `reaches`, their pulls `known` and slopes there, brought within the room the
+    /// edge's turn leaves (module notes, A turn towards the sheet), and that room along each reach.
+    /// `lengths` are the reaches' rows' lengths before, `turns` what the lean's own change adds to the slopes
+    /// on each side of a meeting, `lean` what a row of a reach leans at a place.
+    fn keep_within(
+        &mut self,
+        reaches: &[(usize, usize)],
+        lengths: &[Curve],
+        known: &mut [Vec<PullAt>],
+        (slopes, turns): (&mut [[f64; 2]], &[[f64; 2]]),
+        lean: LeanAt<'_>,
+    ) -> Result<Vec<Room>> {
+        let mut rooms = self.rooms(reaches, lengths, lean)?;
+        let count = self.rows.len();
+        let out = |plan: &Self, known: &[Vec<PullAt>], i: usize, at_end: bool| -> Result<PullAt> {
+            let k = known
+                .get(i)
+                .and_then(|k| if at_end { k.last() } else { k.first() })
+                .ok_or_else(|| invalid("a pull with no values"))?;
+            let first = reaches.get(i).map_or(0, |r| r.0);
+            Ok(PullAt {
+                alpha: k.alpha * plan.stands_out(first)?,
+                ..*k
+            })
+        };
+        // a corner's values are the two edges' own: the room there is what they take
+        for (i, &(first, end)) in reaches.iter().enumerate() {
+            for (at_end, corner) in [
+                (false, first == 0 && self.corners[0]),
+                (true, end == count && self.corners[1]),
+            ] {
+                if let (true, Some(room)) = (corner, rooms.get_mut(i)) {
+                    let taken = out(self, known, i, at_end)?.pull() / (1.0 - EASE);
+                    room.hold_at(at_end, taken, false);
+                }
+            }
+        }
+        // where two reaches meet both are shortened alike, as the one with less room for its row, or as
+        // a meeting beside it leaves room for
+        let mut meetings = Vec::new();
+        for i in 0..reaches.len() {
+            let next = if i + 1 < reaches.len() { i + 1 } else { 0 };
+            let (Some(&(_, end)), Some(&(first, _))) = (reaches.get(i), reaches.get(next)) else {
+                continue;
+            };
+            if end == first || (self.wrap.is_some() && end == count && first == 0) {
+                meetings.push((i, next));
+            }
+        }
+        // per meeting its two sides, the reach, its end there, the pull and the part of it there is
+        // room for; and the way to the next meeting where one reach runs there
+        let mut sides = Vec::new();
+        let mut ways = Vec::new();
+        for (k, &(i, next)) in meetings.iter().enumerate() {
+            let side = |i: usize, at_end: bool| -> Result<(usize, bool, f64, f64)> {
+                let p = out(self, known, i, at_end)?;
+                let room = rooms
+                    .get(i)
+                    .map_or(f64::INFINITY, |r| r.read(p.u, at_end)[0]);
+                Ok((i, at_end, p.pull(), room / p.pull()))
+            };
+            sides.push([side(i, true)?, side(next, false)?]);
+            let after = meetings.get(k + 1).or_else(|| meetings.first());
+            ways.push(match (after, rooms.get(next)) {
+                (Some(&(to, _)), Some(room)) if to == next => Some(Way {
+                    pulls: [side(next, false)?.2, side(next, true)?.2],
+                    far: room.way(),
+                }),
+                _ => None,
+            });
+        }
+        let mut parts: Vec<f64> = sides.iter().map(|[l, r]| l.3.min(r.3)).collect();
+        settle(&mut parts, &ways);
+        for (&part, &(i, at_end, pull, own)) in parts
+            .iter()
+            .zip(&sides)
+            .flat_map(|(part, both)| both.iter().map(move |side| (part, side)))
+        {
+            if let (true, Some(room)) = (part < own, rooms.get_mut(i)) {
+                room.hold_at(at_end, part * pull, true);
+            }
+        }
+        let mut shorter = vec![[false; 2]; reaches.len()];
+        let mut turns = turns.to_vec();
+        for (i, &(first, end)) in reaches.iter().enumerate() {
+            let per = self.stands_out(first)?;
+            for (j, at_end) in [false, true].into_iter().enumerate() {
+                let was = out(self, known, i, at_end)?;
+                let Some([room, along]) = rooms.get(i).map(|r| r.read(was.u, at_end)) else {
+                    continue;
+                };
+                let [now, by_out, by_room] = eased(was.pull(), room);
+                if now == was.pull() {
+                    continue;
+                }
+                let m = now / was.pull();
+                if let Some(x) = slopes.get_mut(i).and_then(|s| s.get_mut(j)) {
+                    *x = *x * by_out + along * by_room / per;
+                }
+                if let Some(x) = turns.get_mut(i).and_then(|s| s.get_mut(j)) {
+                    *x *= by_out;
+                }
+                if let Some(x) = shorter.get_mut(i).and_then(|s| s.get_mut(j)) {
+                    *x = true;
+                }
+                let place =
+                    known.get_mut(i).and_then(
+                        |k| {
+                            if at_end {
+                                k.last_mut()
+                            } else {
+                                k.first_mut()
+                            }
+                        },
+                    );
+                if let Some(p) = place {
+                    p.alpha *= m;
+                }
+                let values = if at_end {
+                    self.ends.get_mut(end - 1)
+                } else {
+                    self.starts.get_mut(first)
+                };
+                if let Some(v) = values {
+                    v.shorten(m);
+                }
+            }
+        }
+        // one slope for both where they meet, as before
+        for &(i, next) in &meetings {
+            let changed =
+                |i: usize, j: usize| shorter.get(i).is_some_and(|s| s.get(j) == Some(&true));
+            if !(changed(i, 1) || changed(next, 0)) {
+                continue;
+            }
+            let (Some(&[_, l]), Some(&[r, _])) = (slopes.get(i), slopes.get(next)) else {
+                continue;
+            };
+            let slope = between(l, r);
+            if let Some(x) = slopes.get_mut(i) {
+                x[1] = slope;
+            }
+            if let Some(x) = slopes.get_mut(next) {
+                x[0] = slope;
+            }
+        }
+        for (x, turn) in slopes.iter_mut().zip(&turns) {
+            for (x, turn) in x.iter_mut().zip(turn) {
+                *x += turn;
+            }
+        }
+        Ok(rooms)
+    }
+
+    /// The room along each of the `reaches` (module notes, A turn towards the sheet), from the turn of
+    /// the edge in the neighbour's tangent plane, read [`CELL_READS`] times in every knot span of the
+    /// curve and over the whole side: a reach's room may end at a turn in the next. `lengths` are the
+    /// reaches' rows' lengths, `lean` what a row of a reach leans at a place.
+    fn rooms(
+        &self,
+        reaches: &[(usize, usize)],
+        lengths: &[Curve],
+        lean: LeanAt<'_>,
+    ) -> Result<Vec<Room>> {
+        /// A place read: its reach, its parameter, how far along the edge, the turn of the rows up to
+        /// it, and what the row there leans.
+        struct Place {
+            reach: Option<usize>,
+            u: f64,
+            far: f64,
+            turned: f64,
+            lean: f64,
+        }
+        let mut places: Vec<Place> = Vec::new();
+        let mut last: Option<(Vec3, f64)> = None;
+        let (mut far, mut turned) = (0.0, 0.0);
+        for (i, r) in self.rows.iter().enumerate() {
+            let reach = reaches.iter().position(|&(a, b)| a <= i && i < b);
+            for w in r.e.knots().windows(2) {
+                let &[a, b] = w else { continue };
+                if !(b > a) {
+                    continue;
+                }
+                for j in 0..=CELL_READS {
+                    let end = j == CELL_READS;
+                    let u = if end {
+                        b
+                    } else {
+                        a + (b - a) * j as f64 / CELL_READS as f64
+                    };
+                    let Ok(f) = Frame::of(&r.at(u, end)?) else {
+                        continue;
+                    };
+                    let d = r.e.derivs(u, reading(end), 2)?;
+                    let (Some(bend), Some((_, leave))) = (d.get(2), f.leave().length_and_unit())
+                    else {
+                        continue;
+                    };
+                    let turn = bend.dot(leave) / f.t.length_squared();
+                    if let Some((p, before)) = last {
+                        let step = (f.p - p).length();
+                        far += step;
+                        turned += 0.5 * (before + turn) * step;
+                    }
+                    last = Some((f.p, turn));
+                    let lean = reach.map_or(Ok(0.0), |i| lean(i, u, &f))?;
+                    places.push(Place {
+                        reach,
+                        u,
+                        far,
+                        turned: turned - det::atan2(lean, 1.0),
+                        lean,
+                    });
+                }
+            }
+        }
+        let closed = self.wrap.is_some();
+        // the turn up to `x` along the edge
+        let up_to = |x: f64| -> f64 {
+            let (x, round) = if closed && x < 0.0 {
+                (x + far, -turned)
+            } else if closed && x > far {
+                (x - far, turned)
+            } else {
+                (x, 0.0)
+            };
+            let k = places.partition_point(|p| p.far < x).max(1);
+            match (places.get(k - 1), places.get(k)) {
+                (Some(a), Some(b)) if b.far > a.far => {
+                    let t = ((x - a.far) / (b.far - a.far)).clamp(0.0, 1.0);
+                    round + (1.0 - t) * a.turned + t * b.turned
+                }
+                (Some(a), _) => round + a.turned,
+                _ => round,
+            }
+        };
+        let mut rooms = Vec::new();
+        for p in &places {
+            let mut room = f64::INFINITY;
+            let reach = p.reach.filter(|_| self.shortens);
+            if let Some((i, length)) = reach.and_then(|i| Some((i, lengths.get(i)?))) {
+                let first = reaches.get(i).map_or(0, |r| r.0);
+                let cos = 1.0 / (1.0 + p.lean * p.lean).sqrt();
+                let out = pull_at(length, p.u)?[0] * cos * self.stands_out(first)?;
+                let wide = (SLIGHT / (1.0 - KEPT) * out).min(far);
+                let from = if closed {
+                    p.far - 0.5 * wide
+                } else {
+                    (p.far - 0.5 * wide).min(far - wide).max(0.0)
+                };
+                let turn = up_to(from + wide) - up_to(from);
+                if turn > 0.0 {
+                    room = (1.0 - KEPT) * wide / turn / (1.0 + p.lean * p.lean);
+                }
+            }
+            rooms.push(room);
+        }
+        // the least over the side of a place's room and the way to it, both ways along
+        for _ in 0..if closed { 2 } else { 1 } {
+            let round = |k: Option<(&f64, &Place)>, by: f64| {
+                k.filter(|_| closed)
+                    .map_or((f64::INFINITY, 0.0), |(r, p)| (*r, p.far + by))
+            };
+            let mut held = round(rooms.last().zip(places.last()), -far);
+            for (r, p) in rooms.iter_mut().zip(&places) {
+                *r = r.min(held.0 + (p.far - held.1));
+                held = (*r, p.far);
+            }
+            let mut held = round(rooms.first().zip(places.first()), far);
+            for (r, p) in rooms.iter_mut().zip(&places).rev() {
+                *r = r.min(held.0 + (held.1 - p.far));
+                held = (*r, p.far);
+            }
+        }
+        let mut out = vec![Room::default(); reaches.len()];
+        for (&room, p) in rooms.iter().zip(&places) {
+            if let Some(o) = p.reach.and_then(|i| out.get_mut(i)) {
+                o.at.push(RoomAt {
+                    u: p.u,
+                    far: p.far,
+                    room,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// `α` over the reach of the stretches `reach`, from what is `known` at its ends and at the lines
+    /// inside, the pull's slopes `ends` at its ends, and between them the rows' `length` by `cos ψ` of
+    /// their `lean` within their `room` (module notes, The length between the lines).
+    fn alpha_over(
+        &self,
+        reach: Range<usize>,
+        known: &[PullAt],
+        ends: [f64; 2],
+        (length, room): (&Curve, &Room),
+        lean: &dyn Fn(f64, &Frame) -> Result<f64>,
+    ) -> Result<Curve> {
+        let missing = || invalid("a stretch without its rows");
+        let rows = self.rows.get(reach.clone()).ok_or_else(missing)?;
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+            return Err(missing());
+        };
+        let ([a, inner @ .., b], [pa, pb]) = (known, ends) else {
+            return Err(invalid("a pull with no values"));
+        };
+        let per = self.stands_out(reach.start)?;
+        let wanted = |u: f64| -> Result<Option<f64>> {
+            let r = rows
+                .iter()
+                .find(|r| u <= r.bounds().1)
+                .ok_or_else(missing)?;
+            let Ok(f) = Frame::of(&r.at(u, false)?) else {
+                return Ok(None);
+            };
+            let lean = lean(u, &f)?;
+            let pull = pull_at(length, u)?[0] / (1.0 + lean * lean).sqrt();
+            let [out, by_out, _] = eased(pull * per, room.read(u, false)[0]);
+            let pull = if by_out < 1.0 { out / per } else { pull };
+            Ok(Some(pull / PullAt::new(u, 0.0, &f).across))
+        };
+        let mut at = vec![[a.u, a.alpha]];
+        for k in inner {
+            if let Some(x) = wanted(k.u)? {
+                at.push([k.u, x]);
+            }
+        }
+        at.push([b.u, b.alpha]);
+        let slopes = [
+            a.slope(pa, across_slope(first, false)?),
+            b.slope(pb, across_slope(last, true)?),
+        ];
+        let span = self
+            .fades
+            .get(reach)
+            .unwrap_or(&[])
+            .iter()
+            .flatten()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        alpha_through(at, slopes, SETTLE * SETTLE * span, &self.places, &wanted)
     }
 
     /// Whether the two stretches meeting at vertex `k` read one field there: one cross derivative
@@ -2343,8 +3429,8 @@ impl SidePlan {
     }
 
     /// The values at the side's start or end (`at_end`), a free end, solved again with no lean, its
-    /// free row turned about the edge as at a joint and a line (module notes, A free end leaves
-    /// square). A row along the edge has nothing to turn: the leave direction at its length, as
+    /// free row turned about the edge as at a joint and a line (module notes, A free end leans with the
+    /// free row). A row along the edge has nothing to turn: the leave direction at its length, as
     /// at every free end.
     fn square_end(&mut self, at_end: bool) -> Result<()> {
         let missing = || invalid("a stretch without its rows");
@@ -2593,9 +3679,13 @@ fn plan_with(
         faded,
         cuts,
         pulls: Vec::new(),
+        leans: vec![None; count],
+        analytic: side.pieces.iter().map(|p| p.field.analytic).collect(),
         joined: through.clone(),
         through,
         wrap: None,
+        shortens: true,
+        depth: 1.0,
     };
     run_values(&mut plan)?;
     Ok(plan)
@@ -2843,6 +3933,28 @@ pub fn side_rows(
     corners: [Option<&CornerEnd>; 2],
     cancel: Option<&CancelToken>,
 ) -> Result<SideTargets> {
+    rows_of(plan, corners, true, cancel)
+}
+
+/// [`side_rows`] with the functions' slopes at the joints left as they are: what a cage laid out before
+/// the attachment is fitted to ([`super::slopes`], What a cage is fitted to).
+///
+/// Refused: as [`side_rows`].
+pub fn side_rows_unturned(
+    plan: &SidePlan,
+    corners: [Option<&CornerEnd>; 2],
+    cancel: Option<&CancelToken>,
+) -> Result<SideTargets> {
+    rows_of(plan, corners, false, cancel)
+}
+
+/// [`side_rows`], with one slope at every joint where `turned`.
+fn rows_of(
+    plan: &SidePlan,
+    corners: [Option<&CornerEnd>; 2],
+    turned: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<SideTargets> {
     if plan.corners[0] != corners[0].is_some() || plan.corners[1] != corners[1].is_some() {
         return Err(invalid(
             "a corner's values without its corner, or a corner without them",
@@ -2859,22 +3971,27 @@ pub fn side_rows(
     let runs = runs(plan);
     // each corner's values over its reach
     let mut reached: Vec<(usize, ReachPart)> = Vec::new();
+    let mut reaches: Vec<Reach> = Vec::new();
     for (c, at_end) in corners.iter().zip([false, true]) {
         let Some(c) = c else { continue };
-        let reach = Reach::of(plan, at_end)?;
-        if reach.passes() {
-            let i = if at_end { last } else { 0 };
+        let mut reach = Reach::of(plan, at_end)?;
+        let i = if at_end { last } else { 0 };
+        if plan.stretch_order(i)? > 0 {
             let r = plan
                 .rows
                 .get(i)
                 .ok_or_else(|| invalid("a stretch without its rows"))?
                 .pinned(at_end, c.point)?;
-            reached.extend(reach.parts(plan, &r, &c.values, count)?);
+            reach.keep_length(plan, &r, &mut c.values.clone())?;
+            if reach.passes() {
+                reached.extend(reach.parts(plan, &r, &c.values, count)?);
+            }
         }
+        reaches.push(reach);
     }
     let faded = plan.faded || reached.iter().any(|(_, p)| p.s.faded || p.t.faded);
-    let mut parts = Vec::new();
-    let mut bounds = Vec::new();
+    let mut stretches = Vec::new();
+    let mut sized = Vec::new();
     for i in 0..count {
         poll(cancel)?;
         let (Some(r), Some(s), Some(t), Some(f)) = (
@@ -2944,7 +4061,11 @@ pub fn side_rows(
         let corner = (i == 0 && corners[0].is_some()) || (i == last && corners[1].is_some());
         // a lean that runs on through a cut has its own `α'` there
         let own = corner || part.is_some() || s.left.is_some() || t.left.is_some();
-        let pull = if own { None } else { plan.pull_of(i)? };
+        let pull = match reaches.iter().find(|r| r.holds(i)) {
+            Some(reach) => reach.alpha_on(r.bounds(), &s, &t)?,
+            None if own => None,
+            None => plan.pull_of(i)?,
+        };
         if let Some(p) = part {
             for (slot, (c, size)) in extra.iter_mut().zip(&p.fades) {
                 *slot = Some(match slot.take() {
@@ -2953,15 +4074,61 @@ pub fn side_rows(
                 });
             }
         }
-        let (made, b) = piece_rows(
-            &r,
-            &s,
-            &t,
-            pull,
-            (*f, &plan.places),
+        // a corner's reach runs its functions out itself
+        let lean = plan.leans.get(i).and_then(Option::as_ref);
+        let lean = lean.filter(|_| !reaches.iter().any(|r| r.holds(i)));
+        let ends = [&s, &t];
+        let mut fixed = [Vec::new(), Vec::new()];
+        for (m, (slot, extra)) in fixed.iter_mut().zip(&extra).enumerate().take(order) {
+            *slot = fixed_rows(r.bounds(), ends, (*f, &plan.places), extra.as_ref(), m + 1)?;
+        }
+        stretches.push(Stretch {
+            f: lean::functions(r.bounds(), [&s, &t], pull, lean, order)?,
+            fixed: fixed
+                .each_ref()
+                .map(|list| list.iter().map(|(c, _)| c.clone()).collect()),
+            rows: r,
+            start: s,
+            end: t,
+            fades: *f,
             order,
-            [extra[0].as_ref(), extra[1].as_ref()],
-        )?;
+        });
+        sized.push(fixed);
+    }
+    // one slope along the side at every joint ([`super::slopes`])
+    let between: Vec<Between> = (1..=count)
+        .map(|k| {
+            if k < count && plan.through.get(k).copied().unwrap_or(false) {
+                Between::Face
+            } else {
+                Between::Joint
+            }
+        })
+        .collect();
+    let passed = if turned {
+        one_slope(
+            &mut stretches,
+            &between,
+            plan.wrap.is_some(),
+            plan.corners,
+            &plan.places,
+            plan.depth,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut parts = Vec::new();
+    let mut bounds = Vec::new();
+    for (i, (s, fixed)) in stretches.iter().zip(&sized).enumerate() {
+        poll(cancel)?;
+        let pin = |e: &EndValues| e.corner.is_none().then_some([e.c1, e.c2]);
+        let at = |k: Option<usize>| k.and_then(|k| passed.get(k).copied().flatten());
+        let pins = [
+            at(i.checked_sub(1)).or_else(|| pin(&s.start)),
+            at(Some(i)).or_else(|| pin(&s.end)),
+        ];
+        let [f1, f2] = fixed;
+        let (made, b) = piece_rows(&s.rows, &s.f, [f1, f2], pins, s.order)?;
         parts.push(made);
         bounds.push(b);
     }

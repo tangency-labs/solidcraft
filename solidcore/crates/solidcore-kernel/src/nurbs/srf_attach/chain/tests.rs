@@ -1,10 +1,10 @@
 //! A chain as a side reads it: a circle's and an ellipse's exact splines lie on them at the
 //! angle `conic_angle` gives, with its derivative, on the record's interval; the side's
 //! orientation by the smaller sum of distances; the split points by arc length; which places are
-//! one, on a curve and on a side.
+//! one, on a curve and on a side; and where the joints and the smooth vertices fall.
 
+use super::super::targets::curve_knots;
 use super::*;
-use crate::nurbs::knots::Side;
 
 /// The Euclidean point of `c` at `s`.
 fn point(c: &Curve, s: f64) -> Vec3 {
@@ -133,6 +133,120 @@ fn a_place_on_a_side_goes_on_the_line_beside_it() {
             (vec![0.999, 2.0 - 1e-9, 3.999], vec![0.999, 2.0, 3.999]),
         ] {
             assert_eq!(settled(&scaled(&places), &lines), scaled(&want));
+        }
+    }
+}
+
+/// A joint falls where the edge's speed along the side is continuous: pieces of a line on the
+/// parameters `d`, each covering `x`, run at `x / d`, so equal speeds make the widths as the `x`, in
+/// either direction and at every size. An edge whose pieces already run at one speed keeps the affine
+/// places bit for bit, a joint of speed 0 the affine map about it, and a place that is a line to
+/// rounding is the line.
+#[test]
+fn a_joint_falls_where_the_speed_is_continuous() {
+    // a cubic of straight pieces, each at a constant speed, `x` long over `d`
+    let edge = |pieces: &[(f64, f64)]| {
+        let (mut p, mut s) = (0.0, 0.0);
+        let mut pts = vec![CPoint::from_point(Vec3::ZERO)];
+        let mut knots = vec![0.0; 4];
+        for &(x, d) in pieces {
+            for i in 1..=3 {
+                pts.push(CPoint::from_point(Vec3::new(
+                    p + x * f64::from(i) / 3.0,
+                    0.0,
+                    0.0,
+                )));
+            }
+            (p, s) = (p + x, s + d);
+            knots.extend([s; 3]);
+        }
+        knots.push(s);
+        Curve::new(pts, 3, knots).unwrap()
+    };
+    for k in [0.1, 1.0, 1e3] {
+        let c = edge(&[(k, 1.0), (3.0 * k, 1.0), (4.0 * k, 0.5)]);
+        let up = joint_places(&c, &[1.0, 2.0], [0.0, 2.5], [0.0, 8.0], &[]).unwrap();
+        let down = joint_places(&c, &[2.0, 1.0], [2.5, 0.0], [0.0, 8.0], &[]).unwrap();
+        for (got, want) in [(up, [1.0, 4.0]), (down, [4.0, 7.0])] {
+            for (&(u, turns), want) in got.iter().zip(want) {
+                assert!(
+                    turns && (u - want).abs() <= 1e-13,
+                    "size {k}: {u}, not {want}"
+                );
+            }
+        }
+        let even = edge(&[(0.3 * k, 0.3), (0.7 * k, 0.7), (1.1 * k, 1.1)]);
+        let to = even.param_bounds().1;
+        let at = curve_knots(&even);
+        for (&s, got) in at
+            .iter()
+            .zip(joint_places(&even, &at, [0.0, to], [0.0, 5.0], &[]).unwrap())
+        {
+            assert_eq!(got, (s / to * 5.0, false), "size {k}");
+        }
+    }
+    let c = edge(&[(1.0, 1.0), (3.0, 1.0)]);
+    let beside = [0.0, 1.0 + 1e-15, 2.0, 4.0];
+    let placed = joint_places(&c, &[1.0], [0.0, 2.0], [0.0, 4.0], &beside).unwrap();
+    assert_eq!(placed, [(beside[1], true)]);
+    // off the line, it stays off it however thin the span: the speed would jump again
+    let off = [0.0, 1.0 + 1e-4, 2.0, 4.0];
+    let placed = joint_places(&c, &[1.0], [0.0, 2.0], [0.0, 4.0], &off).unwrap();
+    assert!((placed[0].0 - 1.0).abs() <= 1e-14, "{placed:?}");
+    let mut stopped = c.clone();
+    if let Some(p) = stopped.cpts_mut().get_mut(4) {
+        *p = CPoint::from_point(Vec3::new(1.0, 0.0, 0.0));
+    }
+    let placed = joint_places(&stopped, &[1.0], [0.0, 2.0], [0.0, 4.0], &[]).unwrap();
+    assert_eq!(placed, [(2.0, false)]);
+}
+
+/// A smooth vertex falls where the chain's speed along the side is continuous, a line `x` long and one
+/// three times as long on equal parameters at `x` of `x + 3x`, whichever way the second runs. On a line
+/// where no face ends it goes by the joints' measure; where one ends, within [`SLIVER_PLACE`] of the
+/// span or [`SLIVER_POINT`] of the chain, so no face is cut thinner than both. A vertex that is not
+/// smooth goes on the line as [`settled`] puts it.
+#[test]
+fn a_smooth_vertex_falls_where_the_chains_speed_is_continuous() {
+    let line = |a: f64, b: f64| {
+        let ends = [a, b].map(|x| CPoint::from_point(Vec3::new(x, 0.0, 0.0)));
+        Curve::new(ends.to_vec(), 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap()
+    };
+    // spans of `k` of chain; the vertex `off` of a span past the line at 1
+    for (k, off, joins, sliver) in [
+        (1.0, 0.0, true, true),
+        (1.0, 1e-3, false, false),
+        (1.0, 5e-5, false, true),
+        (1.0, -5e-5, false, true),
+        (1e3, 5e-5, false, true),
+        (1e-2, 5e-3, false, true),
+        (1e-2, 5e-2, false, false),
+        (1.0, 5e-7, true, true),
+        (1e-2, 5e-5, true, true),
+    ] {
+        let (at, end) = ((1.0 + off) * k, 4.0 * k);
+        let (first, second, back) = (line(0.0, at), line(at, end), line(end, at));
+        let lines = [0.0, 1.0, 2.0, 3.0, 4.0];
+        for (curve, ends) in [(&second, [0.0, 1.0]), (&back, [1.0, 0.0])] {
+            let chain = [
+                Along {
+                    curve: &first,
+                    ends: [0.0, 1.0],
+                },
+                Along { curve, ends },
+            ];
+            assert!(runs_on(&chain[0], &chain[1]).unwrap());
+            let placed = |smooth: bool, face_ends: &[f64]| {
+                let smooth = [false, smooth, false];
+                vertex_places(&[0.0, 1.01, 4.0], &chain, &smooth, (&lines, face_ends)).unwrap()[1]
+            };
+            for (face_ends, on) in [(&[][..], joins), (&[1.0][..], sliver)] {
+                let u = placed(true, face_ends);
+                let name = format!("size {k}, {off:e} off, faces end at {face_ends:?}: {u}");
+                assert_eq!(u == 1.0, on, "{name}");
+                assert!(on || (u - 1.0 - off).abs() <= 1e-14, "{name}");
+            }
+            assert_eq!(placed(false, &[]), 1.0);
         }
     }
 }

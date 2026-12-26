@@ -162,3 +162,40 @@ fn later_steps_0_69_0_and_0_70_0_built_across_a_small_gap_beside_a_tspline_sheet
         );
     });
 }
+
+/// `tspline-attached-curvature-0.72.0.sc`, saved by `solidcraft-cli run --save`: `Plate`, its edge a
+/// line of 40 and then an arc of radius 25 that turns 30 degrees towards the sheet, and `Sheet`, flat,
+/// attached to both at Curvature. The sheet is thickened by 1 (`Wall`) and its far edge rounded by 0.25
+/// (`Round`).
+///
+/// By hand: the sheet is 40 deep and `x = 40 + 25 sin 30°` wide, and the arc adds
+/// `25² (sin a - a / 2 - sin 2a / 4)`. The round takes `(1 - π / 4) 0.25²` off along `x`. 0.72.0's sheet
+/// fell short of its outline, so its wall was 24 mm³ less. That is shown when the design is opened, and
+/// kept after the rebuild beside the window, which says that the wall came out differently
+/// (`make-tspline-attach-joint-speed.txt`). Undo takes the rebuilt wall, which is the one by hand and still
+/// rounded, and Compute All gives the same.
+#[test]
+fn an_attached_sheet_saved_by_0_72_0_is_shown_as_saved_and_rebuilt_to_its_outline() {
+    let a = std::f64::consts::FRAC_PI_6;
+    let x = 40.0 + 25.0 * a.det_sin();
+    let area = 40.0 * x + 625.0 * (a.det_sin() - a / 2.0 - (2.0 * a).det_sin() / 4.0);
+    let by_hand = area - (1.0 - std::f64::consts::FRAC_PI_4) * 0.0625 * x;
+    let saved = 2088.411975501763;
+    let holds = |s: &mut Session, want: f64, when: &str| {
+        no_step_lost(s, when);
+        let m = run(s, "inspect.measure", json!({}));
+        let wall = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Wall").unwrap_or_else(|| panic!("{when}: {m}"));
+        assert!(rel(wall["volume_mm3"].as_f64().unwrap(), want) < 1e-7, "{when}: {wall}, want {want}");
+    };
+    let path = design("tspline-attached-curvature", "0.72.0");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    holds(&mut s, saved, "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Wall came out differently"), "{said}");
+    holds(&mut s, saved, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, by_hand, "after Undo");
+    run(&mut s, "timeline.compute_all", json!({}));
+    holds(&mut s, by_hand, "after Compute All");
+}
