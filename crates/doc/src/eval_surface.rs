@@ -745,6 +745,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 stays_a_surface(st, true);
                 return Ok(());
             }
+            // Never silent: an extension that runs through another face of the sheet is built, as
+            // it may be trimmed afterwards, and says where (#39926).
+            if let Some(said) = runs_through_the_sheet(&kernel::extension_crossings(sheet, &out)?) {
+                append_warning(warning, said);
+            }
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };
             }
@@ -3589,6 +3594,21 @@ fn face_taken(n: &kernel::ExtendNote, body: &str, in_part: bool) -> Option<Strin
     ))
 }
 
+/// What Surface Extend says of an extension that runs through other faces of its own sheet at
+/// `at`, points in the sheet's frame, to a thousandth of a mm: the first three places, and how
+/// many more there are. Nothing where there is none.
+fn runs_through_the_sheet(at: &[Vec3]) -> Option<String> {
+    const NAMED: usize = 3;
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    let named: Vec<String> = at.iter().take(NAMED).map(|p| format!("[{}, {}, {}]", mm(p.x), mm(p.y), mm(p.z))).collect();
+    if named.is_empty() {
+        return None;
+    }
+    let more = at.len() - named.len();
+    let more = if more > 0 { format!(" and {more} more places") } else { String::new() };
+    Some(format!("the extension runs through the sheet's own surface at {}{more}: trim it there, or extend it less far", named.join(", ")))
+}
+
 /// What Surface Extend says about an edge whose distance `d` is met at the middle of its side
 /// only ([`kernel::ExtendNote::MiddleOnly`]), naming the edge by the point picked on it to a
 /// thousandth of a mm; nothing for a note it does not know.
@@ -3670,6 +3690,17 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// #39926: the places are named to a thousandth of a mm, three at the most.
+    #[test]
+    fn an_extension_through_its_own_sheet_says_where() {
+        assert_eq!(runs_through_the_sheet(&[]), None);
+        let p = Vec3::new(11.92157, -18.75, -0.0001);
+        let one = "the extension runs through the sheet's own surface at [11.922, -18.75, 0]: trim it there, or extend it less far";
+        assert_eq!(runs_through_the_sheet(&[p]).as_deref(), Some(one));
+        let five = runs_through_the_sheet(&[p; 5]).unwrap_or_default();
+        assert!(five.contains("0] and 2 more places: trim it there") && five.matches('[').count() == 3, "{five}");
     }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far

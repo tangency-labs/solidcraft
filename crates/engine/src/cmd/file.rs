@@ -3950,20 +3950,19 @@ fn write_bytes(
     let to_another_file = !s.drawing_files.is_empty() && !s.writes_drawing_files(path);
     // The drawings kept in files of their own go first: a drawing file that can't be written
     // stops the save, so the design's file never leaves out a drawing that is nowhere.
-    if !host_save {
-        super::drawing_file::write_all(s, path)?;
-    }
+    // If the design's file is then not written, they are put back.
     let disk = if host_save {
         None
     } else {
-        solidcraft_io::safe_write::write_design_atomic(std::path::Path::new(path), &bytes).map_err(|e| {
-            // A refused write already names the file.
-            if solidcraft_io::safe_write::is_write_denied(&e) {
-                EngineError::Other(e.to_string())
-            } else {
-                EngineError::Other(format!("{path}: {e}"))
+        let drawings = super::drawing_file::write_all(s, path)?;
+        match solidcraft_io::safe_write::write_design_atomic(std::path::Path::new(path), &bytes) {
+            Ok(disk) => disk,
+            Err(e) => {
+                // A refused write already names the file.
+                let why = if solidcraft_io::safe_write::is_write_denied(&e) { e.to_string() } else { format!("{path}: {e}") };
+                return Err(EngineError::Other(format!("{why}{}", drawings.put_back())));
             }
-        })?
+        }
     };
     super::component_link::forget_file_digests(measure_written(to_write).as_deref());
     // The new file holds the drawings from now on.

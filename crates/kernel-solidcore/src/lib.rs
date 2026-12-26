@@ -94,6 +94,7 @@ mod distance;
 mod draft_corners;
 mod eval_geometry;
 pub mod exact;
+mod extend_crossing;
 mod face_debug;
 mod face_flux;
 #[cfg(test)]
@@ -701,6 +702,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use extend_crossing::extension_crossings;
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
