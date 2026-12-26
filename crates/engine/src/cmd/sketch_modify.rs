@@ -329,10 +329,13 @@ fn curve_ids(sk: &Sketch) -> std::collections::BTreeSet<String> {
 
 /// The pieces a Break or Trim cut `curve` into, in order, for the features that list it to
 /// follow ([`solidcraft_doc::Document::follow_split_curve`]): none when the cut made no new
-/// curve. `before` holds the curve ids from before the cut. A linked curve's pieces are cut from
-/// a source that stays whole, so lists naming that source keep it.
+/// curve. `before` holds the curve ids from before the cut. A linked spline, ellipse or conic stays
+/// whole when it is cut, so lists naming it keep it; one of its pieces is cut as any other curve.
 fn cut_pieces(sk: &Sketch, curve: &str, before: &std::collections::BTreeSet<String>) -> Option<Vec<String>> {
-    let new: Vec<String> = sk.curves.iter().filter(|c| c.cut_from.is_none() && !before.contains(&c.id)).map(|c| c.id.clone()).collect();
+    if sk.curve_index(curve).is_some_and(|c| sk.is_linked_curve(c)) {
+        return None;
+    }
+    let new: Vec<String> = sk.curves.iter().filter(|c| !before.contains(&c.id)).map(|c| c.id.clone()).collect();
     if new.is_empty() {
         return None;
     }
@@ -1075,13 +1078,18 @@ fn delete_projection(s: &mut Session, p: &Value, id: &str) -> Result<Value> {
 }
 
 /// A trim of a projected curve that nothing crosses takes all of it ([`whole_projection`]). `None`
-/// when the curve is not such a curve, and the trim goes on.
+/// when the curve is not such a curve, and the trim goes on. What crosses it is asked of the sketch
+/// as the edit starts from it: the stored one can be older than what is projected into it.
 fn trim_whole_projection(s: &mut Session, p: &Value, at: Vec2, cmd: &str) -> Result<Option<Value>> {
     let Some(id) = str_(p, "curve") else { return Ok(None) };
     let Ok(sketch) = sketch_store::target(s, p, cmd) else { return Ok(None) };
-    let Ok(sk) = sketch_store::read(&s.doc, sketch) else { return Ok(None) };
+    let Ok(stored) = sketch_store::read(&s.doc, sketch) else { return Ok(None) };
+    if !stored.curve_index(id).is_some_and(|c| stored.is_linked_curve(c) || stored.cut_spline_source(c).is_some()) {
+        return Ok(None);
+    }
+    let sk = super::sketch::as_edited(s, sketch)?;
     let Some(ci) = sk.curve_index(id) else { return Ok(None) };
-    if !whole_projection(sk, ci, at, cmd)? {
+    if !whole_projection(&sk, ci, at, cmd)? {
         return Ok(None);
     }
     let sketch = delete_projection(s, p, id)?;
@@ -3369,7 +3377,8 @@ fn refuse_spatial_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
 /// ellipse's axis (it would round a line into the axis) and a linked curve left out. A construction
 /// curve ending there too (a diagonal that centres something) is not one of the corner's sides: it
 /// keeps its end on the virtual sharp corner (#1026). Curves of every kind count, so a line, a conic
-/// and a construction line make a corner of the line and the conic (#9178).
+/// and a construction line make a corner of the line and the conic (#9178). A piece of a projected
+/// spline is a side only where the other curves make no corner, so that it is refused as one.
 fn corner_sides(sk: &Sketch, q: usize) -> Vec<usize> {
     let at: Vec<usize> = (0..sk.curves.len())
         .filter(|i| {
@@ -3378,6 +3387,8 @@ fn corner_sides(sk: &Sketch, q: usize) -> Vec<usize> {
                 && !sk.is_ellipse_axis(*i)
         })
         .collect();
+    let own: Vec<usize> = at.iter().copied().filter(|i| sk.cut_spline_source(*i).is_none()).collect();
+    let at = if own.len() < 2 { at } else { own };
     if at.len() == 2 { at } else { at.into_iter().filter(|i| sk.curves.get(*i).is_some_and(|c| !c.construction)).collect() }
 }
 

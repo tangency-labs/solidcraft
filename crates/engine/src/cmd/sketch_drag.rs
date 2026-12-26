@@ -172,6 +172,8 @@ pub(super) fn drag_entity(
     }) {
         return (Dragged::default(), Left::Solved);
     }
+    // The pieces of projected splines whose ends what holds them has brought together already.
+    let met: &[String] = solved.map(|ss| ss.report.met.as_slice()).unwrap_or_default();
     // A piece of a projected spline is that curve: only its ends move, along it.
     if with.is_empty()
         && match e {
@@ -261,7 +263,7 @@ pub(super) fn drag_entity(
             Step::Failed
         } else if last.sweep_wrapped(sk) {
             Step::Wrapped
-        } else if last.flung(sk, reach) || as_found.squashed(sk) || sk.cut_pieces_met(&last.pos) {
+        } else if last.flung(sk, reach) || as_found.squashed(sk) || sk.cut_pieces_met(&last.pos, met) {
             Step::Failed
         } else {
             // Pieces of projected splines follow each step: the next is told from their ends here.
@@ -438,7 +440,7 @@ pub(super) fn drag_entity(
                 && !geometry.shrank(after)
                 && !geometry.flung(after, reach)
                 && !as_found.squashed(after)
-                && !after.cut_pieces_met(&geometry.pos)
+                && !after.cut_pieces_met(&geometry.pos, met)
                 && solidcraft_sketch::fillets_kept(before, after)
         };
         let followed = match (e, line_grab) {

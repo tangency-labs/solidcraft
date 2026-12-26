@@ -141,6 +141,10 @@ pub struct SolveReport {
     /// ([`Sketch::settle_cut_pieces`]): ordinary splines now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released: Vec<String>,
+    /// Pieces of a projected spline, ellipse or conic that the solve gave no shape, by id: it
+    /// brought their ends together ([`Sketch::refresh_cut_pieces`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub met: Vec<String>,
 }
 
 impl SolveReport {
@@ -207,6 +211,8 @@ struct Layout {
     heavy: Vec<bool>,
     /// Per curve: the one a constraint on it reads ([`State::read`]). Empty when each reads itself.
     reads: Vec<usize>,
+    /// Of the pieces that constraints name: the stretch of the source each one is.
+    stretches: std::collections::BTreeMap<usize, crate::cut_piece::Stretch>,
 }
 
 impl Layout {
@@ -313,7 +319,10 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
             *read = source;
         }
     }
-    Layout { pvar, rvar, n, points, slide, heavy, reads }
+    let touched: std::collections::BTreeSet<usize> =
+        sk.constraints.iter().flat_map(|k| k.kind.indices().1).filter(|c| reads.get(*c).is_some_and(|read| read != c)).collect();
+    let stretches = touched.into_iter().filter_map(|c| Some((c, sk.stretch(c)?))).collect();
+    Layout { pvar, rvar, n, points, slide, heavy, reads, stretches }
 }
 
 /// Spline shapes (pieces, polylines, rational records) built within one evaluation of a system:
@@ -523,6 +532,31 @@ impl State<'_> {
     /// curvature wherever the piece runs, and doesn't change while its ends are sought.
     fn read(&self, c: usize) -> usize {
         self.lay.reads.get(c).copied().unwrap_or(c)
+    }
+    /// The stretch of its source that piece `c` is, and where its ends lie with trial values.
+    fn stretch(&self, c: usize) -> Option<(&crate::cut_piece::Stretch, [Vec2; 2])> {
+        let stretch = self.lay.stretches.get(&c)?;
+        let (a, b) = self.sk.curves.get(c)?.kind.ends()?;
+        Some((stretch, [self.p(a), self.p(b)]))
+    }
+    /// How far `q` is from free-form curve `c`, `whole` as [`State::freeform_dist`] gives it. A
+    /// piece ends where it does, as any open curve: past that its source is not the piece.
+    fn past_ends(&self, c: usize, q: Vec2, whole: f64) -> Option<f64> {
+        let (stretch, ends) = self.stretch(c)?;
+        stretch.past_ends(q, whole, ends)
+    }
+    /// What piece `c` is where point `p` lies on it, with trial values; `None` for any other curve.
+    fn piece_at(&self, c: usize, p: usize, order: CurveOrder) -> Option<CurveAt> {
+        let (stretch, ends) = self.stretch(c)?;
+        let (a, b) = self.sk.curves.get(c)?.kind.ends()?;
+        let own = if p == a { Some(0) } else { (p == b).then_some(1) };
+        stretch.read_at(self.p(p), own, ends, order)
+    }
+    /// Points along a free-form curve for telling where another touches it: of a piece, along it
+    /// alone.
+    fn touch_poly(&self, c: usize) -> Vec<Vec2> {
+        let piece = self.stretch(c).and_then(|(stretch, ends)| stretch.points(ends, crate::curves::SPAN_SAMPLES));
+        piece.unwrap_or_else(|| self.poly(c))
     }
     /// Polyline of a free-form curve with trial values.
     fn poly(&self, c: usize) -> Vec<Vec2> {
@@ -795,8 +829,8 @@ impl State<'_> {
     }
     /// Curvature vector of a curve at its point `p` (towards the centre of curvature).
     fn curvature_at(&self, c: usize, p: usize) -> Vec2 {
-        if self.read(c) != c {
-            return self.curvature_nearest(self.read(c), self.p(p)).unwrap_or(Vec2::ZERO);
+        if let Some(CurveAt::Jet { curvature, .. }) = self.piece_at(c, p, CurveOrder::Jet) {
+            return Vec2::new(curvature.x, curvature.y);
         }
         let Some(kind) = self.sk.curves.get(c).map(|c| &c.kind) else { return Vec2::ZERO };
         match kind {
@@ -820,27 +854,6 @@ impl State<'_> {
                 crate::curves::end_curvature(&|t| crate::curves::conic_point(pa, px, pb, *rho, t), p == *b)
             }
         }
-    }
-    /// Curvature vector of free-form curve `c` where it passes nearest `q`, from the exact pieces
-    /// [`State::direction_nearest`] reads.
-    fn curvature_nearest(&self, c: usize, q: Vec2) -> Option<Vec2> {
-        let plane = solidcraft_kernel::api::record::Plane::XY;
-        let nearest = self
-            .segs(c)
-            .into_iter()
-            .map(|seg| (q.dist(seg.point_at(seg.closest_param(q))), seg))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .and_then(|(_, seg)| solidcraft_kernel::curves::seg_curve(&seg, &plane).ok().flatten());
-        let record = match (nearest, self.sk.curves.get(c).map(|c| &c.kind)) {
-            (Some(record), _) => record,
-            (None, Some(CurveKind::Spline { pts, degree, nurbs: Some(n), .. })) => n.rational_record(&self.spline_points(pts, false), *degree)?,
-            _ => return None,
-        };
-        let hit = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten()?;
-        let CurveAt::Jet { curvature, .. } = solidcraft_kernel::curves::curve_at(&record, hit.parameter, CurveOrder::Jet).ok().flatten()? else {
-            return None;
-        };
-        Some(Vec2::new(curvature.x, curvature.y))
     }
     /// Direction of curve `c` where it passes nearest `q` (not of unit length), read from its
     /// exact pieces, or for a general weighted spline (no `Seg2` form) from its rational curve,
@@ -873,6 +886,9 @@ impl State<'_> {
     /// where its exact pieces pass nearest `p` (a point held on it, or the end of another curve
     /// joined to it by Coincident).
     fn tangent_at(&self, c: usize, p: usize) -> Option<Vec2> {
+        if let Some(CurveAt::Velocity { first, .. }) = self.piece_at(c, p, CurveOrder::Velocity) {
+            return cad_geom::sketch::line_direction(Vec2::ZERO, Vec2::new(first.x, first.y));
+        }
         let c = self.read(c);
         match self.sk.curves.get(c).map(|c| &c.kind)? {
             CurveKind::Line { a, b } => cad_geom::sketch::line_direction(self.p(*a), self.p(*b)),
@@ -1015,7 +1031,8 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
         PointOnCurve { p, c } => {
             let pp = s.p(p);
             if s.is_freeform(c) {
-                out.push(s.freeform_dist(c, pp));
+                let whole = s.freeform_dist(c, pp);
+                out.push(s.past_ends(c, pp, whole).unwrap_or(whole));
             } else if s.is_line(c) {
                 let (a, b) = s.line(c);
                 out.push(line_dist(pp, a, b));
@@ -1067,7 +1084,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             if s.is_freeform(a) || s.is_freeform(b) {
                 // Without a shared end point: the curves touch (an extremum of the gap is zero).
                 let (f, o) = if s.is_freeform(a) { (a, b) } else { (b, a) };
-                let mut poly = s.poly(f);
+                let mut poly = s.touch_poly(f);
                 // A closed curve's polyline ends where it starts: its samples run round.
                 let closed = poly.len() > 2 && poly.first().zip(poly.last()).is_some_and(|(p, q)| p.dist(*q) < 1e-9);
                 if closed {
@@ -1078,7 +1095,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                     let (p0, p1) = s.line(o);
                     poly.iter().map(|q| line_dist(*q, p0, p1)).collect()
                 } else if s.is_freeform(o) {
-                    crate::curves::polyline_signed_dists(&s.poly(o), &poly)
+                    crate::curves::polyline_signed_dists(&s.touch_poly(o), &poly)
                 } else {
                     let (cc, r) = s.round(o);
                     poly.iter().map(|q| q.dist(cc) - r).collect()
@@ -1307,6 +1324,7 @@ pub fn measure_dimension(sk: &Sketch, k: &ConstraintKind) -> Option<f64> {
         slide: Vec::new(),
         heavy: Vec::new(),
         reads: Vec::new(),
+        stretches: std::collections::BTreeMap::new(),
     };
     measure(&State { sk, lay: &lay, x: &[] }, k).filter(|v| v.is_finite())
 }
@@ -1326,6 +1344,7 @@ pub fn point_along(sk: &Sketch, c: usize, at: f64) -> Option<Vec2> {
         slide: Vec::new(),
         heavy: Vec::new(),
         reads: Vec::new(),
+        stretches: std::collections::BTreeMap::new(),
     };
     crate::curves::point_along(&State { sk, lay: &lay, x: &[] }.segs(c), at).filter(|p| p.x.is_finite() && p.y.is_finite())
 }
@@ -1903,7 +1922,7 @@ fn point_on_bspline_gradient(s: &State<'_>, b: &Block<'_>) -> Option<(f64, Vec<(
         nurbs.as_ref().map(|n| n.weights.as_slice()),
         s.p(*p),
     )?;
-    if !hit.analytic_grad_ok {
+    if !hit.analytic_grad_ok || s.past_ends(*c, s.p(*p), hit.signed_dist).is_some() {
         return None;
     }
     let mut grad: Vec<(usize, f64)> = Vec::with_capacity(2 * (hit.degree + 2));
@@ -2360,6 +2379,10 @@ fn run_key(
     }
     for (slide, heavy) in lay.slide.iter().zip(&lay.heavy) {
         key.usize(usize::from(*slide) + 2 * usize::from(*heavy));
+    }
+    for (c, stretch) in &lay.stretches {
+        key.usize(*c);
+        stretch.key().into_iter().for_each(|v| key.f64(v));
     }
     key.usize(blocks.len());
     for (b, bv) in blocks {
@@ -5218,6 +5241,7 @@ fn solve_inner(
             oversized_group: false,
             wires: None,
             released: Vec::new(),
+            met: Vec::new(),
         };
     }
     sk.prune_patterns();
@@ -5963,6 +5987,7 @@ fn solve_inner(
         oversized_group,
         wires: None,
         released: Vec::new(),
+        met: Vec::new(),
     }
 }
 
@@ -5977,6 +6002,7 @@ fn refresh_driven_dimensions(sk: &mut Sketch) {
         slide: Vec::new(),
         heavy: Vec::new(),
         reads: Vec::new(),
+        stretches: std::collections::BTreeMap::new(),
     };
     let measured: Vec<Option<f64>> =
         sk.constraints.iter().map(|c| if c.driven { measure(&State { sk, lay: &fixed_lay, x: &[] }, &c.kind) } else { None }).collect();
@@ -6041,6 +6067,7 @@ mod continuation_unit_tests {
             slide: Vec::new(),
             heavy: Vec::new(),
             reads: Vec::new(),
+            stretches: std::collections::BTreeMap::new(),
         };
         let turn = Orient::Turn([a, b, c]);
         let state =
@@ -6069,6 +6096,7 @@ mod continuation_unit_tests {
             slide: Vec::new(),
             heavy: Vec::new(),
             reads: Vec::new(),
+            stretches: std::collections::BTreeMap::new(),
         };
         let sign = |sk: &Sketch, o: Orient| orientation(&State { sk, lay: &lay, x: &[] }, o);
         let checks = [Orient::SideX(p, q, 10.0), Orient::SideY(p, q, 5.0), Orient::OfLine(q, l, 10.0), Orient::Turn([p, q, r])];

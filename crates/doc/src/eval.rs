@@ -41807,11 +41807,8 @@ fn eval_sketch(
         warns.extend(crate::project::relay_path_texts(&mut sk));
     }
     // Of a solved sketch every piece cut from a projected curve is up to date but these.
-    if report.keeps_orientation() {
-        let met = sk.refresh_cut_pieces();
-        if !met.is_empty() {
-            warns.push(format!("the ends of {} met on the projected curve; it keeps its last shape", met.join(", ")));
-        }
+    if report.keeps_orientation() && !report.met.is_empty() {
+        warns.push(format!("the ends of {} met on the projected curve; it keeps its last shape", report.met.join(", ")));
     }
     // 3D constraints that fail leave the 3D curves where they were (#10608).
     if let Some(w) = report.wires.as_ref().filter(|w| !w.ok) {

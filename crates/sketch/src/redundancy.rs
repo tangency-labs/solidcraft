@@ -235,6 +235,7 @@ pub fn kind_residual(sk: &Sketch, k: &crate::ConstraintKind) -> f64 {
         slide: Vec::new(),
         heavy: Vec::new(),
         reads: Vec::new(),
+        stretches: std::collections::BTreeMap::new(),
     };
     let on_curve = points_on_curves(sk);
     let b = match super::touch_point(sk, k, &on_curve, &mut None) {

@@ -21,6 +21,7 @@ use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{self, HPoint};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
+use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::link::LinkSource;
 use crate::model::{ConstraintKind, Curve, CurveKind, Result, Sketch, SketchError};
@@ -350,6 +351,71 @@ struct Updated {
     new: Option<(Source, bspline::Carried)>,
 }
 
+/// The stretch of its source that a piece is, while a solve moves its ends: a constraint on the
+/// piece reads no more of the source than that.
+pub(crate) struct Stretch {
+    spans: bspline::CurveSpans,
+    record: RecordCurve,
+    closed: bool,
+    /// The parameters of the piece's ends before the solve, on any turn. Of several places an end
+    /// is at later, the one nearest to where it was is meant.
+    ends: [f64; 2],
+}
+
+impl Stretch {
+    /// The parameters of the piece's ends when they lie at `ends`, of which the lesser is in the
+    /// first turn. `None` where they are nowhere on the source, or a whole turn apart.
+    fn places(&self, ends: [Vec2; 2]) -> Option<[f64; 2]> {
+        let place = |p: Vec2, was: f64| {
+            let turned = |u: f64| if self.closed { u + (was - u).round() } else { u };
+            let found = self.spans.places(lifted(p), AS_NEAR).ok()?;
+            found.into_iter().map(turned).min_by(|a, b| (a - was).abs().total_cmp(&(b - was).abs()))
+        };
+        let (a, b) = (place(ends[0], self.ends[0])?, place(ends[1], self.ends[1])?);
+        let first = if self.closed { a.min(b).floor() } else { 0.0 };
+        (!self.closed || (b - a).abs() < 1.0).then_some([a - first, b - first])
+    }
+
+    /// How far `q` is from the piece with its ends at `ends`, where that is farther than `whole`,
+    /// its distance from the whole source: it lies past an end, or beside another pass. `None`
+    /// where the source is as near to it on the piece as anywhere.
+    pub(crate) fn past_ends(&self, q: Vec2, whole: f64, ends: [Vec2; 2]) -> Option<f64> {
+        let [from, to] = self.places(ends)?;
+        let (_, off) = self.spans.nearest_of_part(lifted(q), from, to).ok()?;
+        (off > whole.abs() + AS_NEAR).then_some(off)
+    }
+
+    /// The piece with its ends at `ends`, read where `q` lies on it, which is its end `own` if
+    /// that is given: where the source crosses itself another pass of it runs another way.
+    pub(crate) fn read_at(&self, q: Vec2, own: Option<usize>, ends: [Vec2; 2], order: CurveOrder) -> Option<CurveAt> {
+        let places = self.places(ends)?;
+        let u = match own.and_then(|end| places.get(end)) {
+            // The second turn runs over the first.
+            Some(u) => {
+                if *u > 1.0 {
+                    u - 1.0
+                } else {
+                    *u
+                }
+            }
+            None => self.spans.nearest_of_part(lifted(q), places[0], places[1]).ok()?.0,
+        };
+        solidcraft_kernel::curves::curve_at(&self.record, u, order).ok().flatten()
+    }
+
+    /// Points along the piece with its ends at `ends`, `per_span` or more to each span of it.
+    pub(crate) fn points(&self, ends: [Vec2; 2], per_span: usize) -> Option<Vec<Vec2>> {
+        let [from, to] = self.places(ends)?;
+        let points = self.spans.points_of_part(from, to, per_span).ok()?;
+        Some(points.into_iter().map(|p| Vec2::new(p.x, p.y)).collect())
+    }
+
+    /// What tells one solve's stretch from another's.
+    pub(crate) fn key(&self) -> [f64; 2] {
+        self.ends
+    }
+}
+
 /// What [`Sketch::repair_cut_splines`] did to a design as it was read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CutRepair {
@@ -361,6 +427,24 @@ pub struct CutRepair {
     pub guides: Vec<String>,
     /// Curves that used a piece's inner point, which have a point of their own there now.
     pub parted: Vec<String>,
+    /// Pieces that had a freed inner point, or are drawn elsewhere now that they are computed again.
+    pub restored: Vec<String>,
+}
+
+/// A piece as a sketch stores it: its control points and what goes with them.
+type Drawn = (Vec<Vec2>, u8, Option<Nurbs>);
+
+/// Is `now` drawn where `was` is? Both run over `[0, 1]`: they are compared at every knot of `now`
+/// and halfway between.
+fn drawn_alike(was: &Drawn, now: &Drawn) -> bool {
+    let ((_, _, Some(before)), (_, _, Some(after))) = (was, now) else { return false };
+    let mut at: Vec<f64> = after.knots.windows(2).filter_map(|w| if let [a, b] = w { Some([*a, (a + b) * 0.5]) } else { None }).flatten().collect();
+    at.push(1.0);
+    was == now
+        || at.into_iter().all(|t| {
+            let places = before.point(&was.0, was.1, t).zip(after.point(&now.0, now.1, t));
+            places.is_some_and(|(p, q)| p.dist(q) <= AS_NEAR)
+        })
 }
 
 impl Sketch {
@@ -542,6 +626,23 @@ impl Sketch {
         }
     }
 
+    /// The stretch of its source that piece `ci` is now; where its ends are not on it, the one
+    /// it last was. `None` for any other curve, and where the source has no shape.
+    pub(crate) fn stretch(&self, ci: usize) -> Option<Stretch> {
+        let source = Source::of(self, self.cut_spline_source(ci)?)?;
+        let last = || {
+            let place = |s: f64| {
+                let turn = if source.closed { s.floor() } else { 0.0 };
+                Some(source.at_share(s - turn)? + turn)
+            };
+            let [a, b] = self.curves.get(ci)?.cut_span.filter(|[a, b]| a.is_finite() && b.is_finite())?;
+            Some([place(a)?, place(b)?])
+        };
+        let ends = self.piece_now(ci, &source).ok().map(|piece| piece.ends.map(|place| place.at())).or_else(last)?;
+        let spans = bspline::CurveSpans::of(source.degree, &source.knots, &source.ctrl).ok()?;
+        Some(Stretch { spans, record: source.record, closed: source.closed, ends })
+    }
+
     /// The piece of a closed `source` between `p` and `q`, where curve `ci` is stored as that piece
     /// already. Which turn an end is on takes its share of the length. But each place of an end
     /// makes one piece each way round, and where that is the stored one, nothing has moved and
@@ -598,6 +699,22 @@ impl Sketch {
         best.map(|(_, piece)| piece).ok_or(Why::Met)
     }
 
+    /// Add the points `more` to a piece's inner points `kept`, each by its id where that is free.
+    /// False, and nothing changed, where the sketch can't take them.
+    fn grow_inner<'a>(&mut self, kept: &mut Vec<usize>, more: impl Iterator<Item = (Option<&'a str>, Vec2)>) -> bool {
+        let had = kept.len();
+        for (id, at) in more {
+            let named = id.and_then(|id| self.add_point(at, Some(id)).ok());
+            let Some(i) = named.or_else(|| self.add_point(at, None).ok()) else {
+                let added: Vec<usize> = kept.drain(had..).collect();
+                self.remove_points(&added);
+                return false;
+            };
+            kept.push(i);
+        }
+        true
+    }
+
     /// Store `piece` of `source` as curve `ci`, whose ends stay. Without `resize` one of another
     /// count is not stored: whoever solves and drags refers to the points by index. False when it
     /// is not stored.
@@ -610,9 +727,8 @@ impl Sketch {
         }
         let Some(span) = source.span(&piece) else { return false };
         let mut kept: Vec<usize> = have.iter().copied().take(want.len()).collect();
-        for at in want.iter().skip(kept.len()) {
-            let Ok(i) = self.add_point(*at, None) else { return false };
-            kept.push(i);
+        if !self.grow_inner(&mut kept, want.iter().skip(have.len()).map(|at| (None, *at))) {
+            return false;
         }
         for (i, at) in kept.iter().zip(&want) {
             if let Some(point) = self.points.get_mut(*i) {
@@ -662,10 +778,11 @@ impl Sketch {
     /// Did a step from the positions `before`, at which the pieces were computed, bring the ends of
     /// a piece together, past each other or more than once round a closed curve? A drag
     /// stops before it, as it does before a line has no length. Only pieces with an end that moved
-    /// are looked at.
-    pub fn cut_pieces_met(&self, before: &[Vec2]) -> bool {
+    /// are looked at, and not those in `known`: their ends had met before the drag, wherever it goes.
+    pub fn cut_pieces_met(&self, before: &[Vec2], known: &[String]) -> bool {
         self.cut_splines().into_iter().any(|(ci, source)| {
-            let Some((a, b)) = self.curves.get(ci).and_then(|c| c.kind.ends()) else { return false };
+            let Some(curve) = self.curves.get(ci).filter(|c| !known.contains(&c.id)) else { return false };
+            let Some((a, b)) = curve.kind.ends() else { return false };
             if self.point(a) == before.get(a).copied() && self.point(b) == before.get(b).copied() {
                 return false;
             }
@@ -726,6 +843,14 @@ impl Sketch {
     /// from one, or delete what holds an end. Nothing here fails the sketch.
     pub fn repair_cut_splines(&mut self) -> CutRepair {
         let released = self.settle_cut_pieces();
+        let found: Vec<(String, bool, Option<Drawn>)> = self
+            .cut_splines()
+            .into_iter()
+            .filter_map(|(ci, _)| {
+                let freed = self.inner_points(ci).into_iter().any(|p| self.points.get(p).is_some_and(|p| !p.fixed));
+                Some((self.curves.get(ci)?.id.clone(), freed, self.drawn(ci)))
+            })
+            .collect();
         let mut inner = vec![false; self.points.len()];
         self.mark_cut_piece_points(&mut inner);
         let held = |k: &ConstraintKind| k.indices().0.iter().any(|p| inner.get(*p).copied().unwrap_or(false));
@@ -738,7 +863,17 @@ impl Sketch {
         }
         let (guides, parted) = self.part_from_inner_points(&inner);
         self.refresh_cut_pieces_with(true);
-        CutRepair { released, dropped, guides, parted }
+        let kept = |id: &str, was: &Option<Drawn>| {
+            let now = self.curve_index(id).and_then(|ci| self.drawn(ci));
+            was.as_ref().zip(now.as_ref()).is_some_and(|(was, now)| drawn_alike(was, now))
+        };
+        let restored = found.iter().filter(|(id, freed, was)| *freed || !kept(id, was)).map(|(id, ..)| id.clone()).collect();
+        CutRepair { released, dropped, guides, parted, restored }
+    }
+
+    fn drawn(&self, ci: usize) -> Option<Drawn> {
+        let CurveKind::Spline { pts, degree, nurbs, .. } = &self.curves.get(ci)?.kind else { return None };
+        Some((pts.iter().map(|p| self.point(*p)).collect::<Option<_>>()?, *degree, nurbs.clone()))
     }
 
     /// Take every other curve off the pieces' inner points `inner`: the guide lines between a
@@ -859,27 +994,91 @@ impl Sketch {
     }
 
     /// After a solve that failed: every piece as it is in `solved`, ends, inside and all, so that
-    /// both are of one state. A piece whose source was given another number of points has no place
-    /// for the old shape and stays where the update of the link put it.
-    pub fn restore_cut_pieces(&mut self, solved: &Sketch) {
-        for (ci, _) in self.cut_splines() {
-            let Some(id) = self.curves.get(ci).map(|c| c.id.clone()) else { continue };
-            let Some(was) = solved.curve_index(&id).and_then(|i| solved.curves.get(i)).filter(|c| c.cut_from.is_some()) else { continue };
-            let (CurveKind::Spline { pts: from, .. }, Some(CurveKind::Spline { pts: to, .. })) =
-                (&was.kind, self.curves.get(ci).map(|c| c.kind.clone()))
-            else {
-                continue;
-            };
-            if from.len() != to.len() {
-                continue;
-            }
-            for (i, j) in to.iter().zip(from) {
-                if let (Some(point), Some(at)) = (self.points.get_mut(*i), solved.point(*j)) {
-                    point.pos = at;
+    /// both are of one state. The source may have another number of points by now, and the piece
+    /// with it: it gets as many as it had, which can renumber the sketch's points. Returns whether
+    /// there was a piece to put back.
+    pub fn restore_cut_pieces(&mut self, solved: &Sketch) -> bool {
+        let all: Vec<usize> = self.cut_splines().into_iter().map(|(ci, _)| ci).collect();
+        self.restore_pieces(&all, solved)
+    }
+
+    /// After a solve that brought the ends of the pieces `met` together
+    /// ([`Sketch::refresh_cut_pieces`]): each as it is in `solved`, as after a solve that failed. A
+    /// piece that has an end in common with one of them goes back with it, and so on, and so do the
+    /// sketch's own points that are held on such an end, so that what was joined stays joined.
+    pub fn restore_met_pieces(&mut self, solved: &Sketch, met: &[String]) -> bool {
+        let pieces: Vec<(usize, usize, usize)> =
+            self.cut_splines().into_iter().filter_map(|(ci, _)| self.curves.get(ci)?.kind.ends().map(|(a, b)| (ci, a, b))).collect();
+        let is_met = |ci: usize| self.curves.get(ci).is_some_and(|c| met.contains(&c.id));
+        let mut back: BTreeSet<usize> = pieces.iter().filter(|(ci, ..)| is_met(*ci)).flat_map(|(_, a, b)| [*a, *b]).collect();
+        let joined: Vec<(usize, usize)> = self
+            .constraints
+            .iter()
+            .filter(|k| !k.driven)
+            .filter_map(|k| if let ConstraintKind::Coincident { p, q } = k.kind { Some((p, q)) } else { None })
+            .filter(|(p, q)| !self.point_locked(*p) && !self.point_locked(*q))
+            .collect();
+        loop {
+            let have = back.len();
+            for (a, b) in pieces.iter().map(|(_, a, b)| (*a, *b)).chain(joined.iter().copied()) {
+                if back.contains(&a) || back.contains(&b) {
+                    back.extend([a, b]);
                 }
             }
-            self.adopt_cut_piece(ci, was);
+            if back.len() == have {
+                break;
+            }
         }
+        for p in &back {
+            if let Some(point) = self.points.get_mut(*p)
+                && let Some(at) = solved.point_index(&point.id).and_then(|i| solved.point(i))
+            {
+                point.pos = at;
+            }
+        }
+        let theirs: Vec<usize> = pieces.iter().filter(|(_, a, _)| back.contains(a)).map(|(ci, ..)| *ci).collect();
+        self.restore_pieces(&theirs, solved)
+    }
+
+    fn restore_pieces(&mut self, pieces: &[usize], solved: &Sketch) -> bool {
+        // By index: points are renumbered on the way, curves never.
+        pieces.iter().filter(|ci| self.restore_piece(**ci, solved).is_some()).count() > 0
+    }
+
+    /// Piece `ci` as it is in `solved`: `None`, and nothing changed, where it is no piece there.
+    fn restore_piece(&mut self, ci: usize, solved: &Sketch) -> Option<()> {
+        let now = self.curves.get(ci)?;
+        let was = solved.curves.get(solved.curve_index(&now.id)?).filter(|c| c.cut_from.is_some() && c.cut_from == now.cut_from)?;
+        let CurveKind::Spline { pts: from, .. } = &was.kind else { return None };
+        let from: Vec<(&str, Vec2)> = from.iter().map(|i| solved.points.get(*i).map(|p| (p.id.as_str(), p.pos))).collect::<Option<_>>()?;
+        let [(_, start), inner @ .., (_, end)] = from.as_slice() else { return None };
+        let (a, b) = now.kind.ends()?;
+        let have = self.inner_points(ci);
+        let mut kept: Vec<usize> = have.iter().copied().take(inner.len()).collect();
+        if !self.grow_inner(&mut kept, inner.iter().skip(have.len()).map(|(id, at)| (Some(*id), *at))) {
+            return None;
+        }
+        let places = inner.iter().map(|(_, at)| *at);
+        for (i, at) in [(a, *start), (b, *end)].into_iter().chain(kept.iter().copied().zip(places)) {
+            if let Some(point) = self.points.get_mut(i) {
+                point.pos = at;
+            }
+        }
+        for i in &kept {
+            if let Some(point) = self.points.get_mut(*i) {
+                point.fixed = true;
+            }
+        }
+        if let Some(c) = self.curves.get_mut(ci) {
+            c.kind.clone_from(&was.kind);
+            if let CurveKind::Spline { pts, .. } = &mut c.kind {
+                *pts = std::iter::once(a).chain(kept).chain(std::iter::once(b)).collect();
+            }
+            c.cut_span = was.cut_span;
+        }
+        let surplus: Vec<usize> = have.into_iter().skip(inner.len()).collect();
+        self.remove_points(&surplus);
+        Some(())
     }
 
     /// Give piece `ci` the knots, weights and span of `from`, the same piece of a solved copy of

@@ -2067,6 +2067,7 @@ fn sketch_entity(app: &SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
 /// The two editable curves that meet at sketch point `pi`, in curve order, which is the order
 /// the corner commands resolve them in from a `point` parameter. An ellipse's axis is never a
 /// side (the engine refuses it), and construction curves are ignored when more than two meet.
+/// A piece cut from a projected spline is no side either: no corner can shorten it.
 /// Each side must be a line, or for a fillet (`curves_ok`) an arc, a conic or an open control
 /// point spline (#9178).
 pub(crate) fn corner_curves(sk: &solidcraft_engine::sketch::Sketch, pi: usize, curves_ok: bool) -> Option<(usize, usize)> {

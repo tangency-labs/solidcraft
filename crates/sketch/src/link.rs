@@ -1592,6 +1592,14 @@ impl Sketch {
         self.links.iter().find(|l| l.id == id)
     }
 
+    /// The id of the link that curve or point `id` comes from: its own, or of a piece cut from a
+    /// linked curve ([`crate::Curve::cut_from`]) that curve's.
+    pub fn link_of_entity(&self, id: &str) -> Option<&str> {
+        let curve = |id: &str| self.curves.iter().find(|c| c.id == id);
+        let own = curve(id).and_then(|c| c.link.as_deref().or_else(|| curve(c.cut_from.as_deref()?)?.link.as_deref()));
+        own.or_else(|| self.points.iter().find(|p| p.id == id)?.link.as_deref())
+    }
+
     /// The expressions of the sketch's texts, of its points placed by parameters and of its
     /// equation curves, each with what it sets (`Text height`, `Point X`, `Curve Y`…). An equation
     /// curve's own variable (`t` or `x`) is among the names its formulas refer to.

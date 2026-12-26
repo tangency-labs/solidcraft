@@ -641,6 +641,12 @@ pub(super) fn preview_edit<T>(
     Ok(Some((out, rep.as_ref().map_or(Value::Null, report_json))))
 }
 
+/// Design sketch `id` as an edit would start from it, its links refreshed: what a command must
+/// look at to choose between two edits.
+pub(super) fn as_edited(s: &Session, id: u64) -> Result<Sketch> {
+    EditSteps::start(s, &s.doc, id, false, false).map(|(sk, _)| sk)
+}
+
 /// The steps of an edit of design sketch `id` around the change itself, shared by
 /// [`edit_solved`] and [`preview_edit`] so a preview runs the same code as the edit (#27954):
 /// [`EditSteps::start`] gives the sketch the change starts from, and [`EditSteps::finish`]
@@ -654,6 +660,9 @@ struct EditSteps {
     guard: Option<super::sketch_group::GroupGuard>,
     /// The pieces of projected curves that follow nothing since the links were refreshed.
     released: Vec<String>,
+    /// The pieces whose ends what holds them had brought together before the edit, and the sketch
+    /// they have a shape in; `None` where there are none.
+    met: Option<(Vec<String>, Sketch)>,
 }
 
 /// What a strict edit compares the changed sketch with, to tell what it changed (see [`Strict`]).
@@ -709,14 +718,15 @@ impl EditSteps {
         });
         // A closed group keeps its shape, and an open one keeps everything outside it still.
         let guard = super::sketch_group::GroupGuard::new(&sk);
-        Ok((sk, EditSteps { id, live_driven, stored, pre, before, guard, released }))
+        let met = s.model.state().sketch(id).map(|k| k.report.met.clone()).filter(|met| !met.is_empty()).map(|met| (met, sk.clone()));
+        Ok((sk, EditSteps { id, live_driven, stored, pre, before, guard, released, met }))
     }
 
     /// The changed sketch `sk` solved as `left` asks, settled, and checked as the design would
     /// keep it. When it returns [`Left::Solved`] (and offsets need not be recomputed) the sketch
     /// is not solved again and the report is `None`.
     fn finish(self, doc: &solidcraft_doc::Document, sk: &mut Sketch, left: Left, analysis: Analysis) -> Result<Option<SolveReport>> {
-        let EditSteps { id, live_driven, stored, pre, before, guard, mut released } = self;
+        let EditSteps { id, live_driven, stored, pre, before, guard, mut released, met } = self;
         if let Some(guard) = &guard {
             guard.check(sk, "")?;
         }
@@ -736,6 +746,7 @@ impl EditSteps {
                 wires: sk.wires != wires || sk.wire_constraints != wire_constraints,
                 held,
                 was_big,
+                met: met.as_ref().map(|(ids, _)| ids.clone()).unwrap_or_default(),
             },
             None => Strict::default(),
         };
@@ -743,8 +754,9 @@ impl EditSteps {
         sk.detach_offset_points()?;
         let offsets = !sk.offsets.is_empty() || sk.has_freeform_offsets();
         let mut rep = match left {
-            // A drag step solved it (held, with the dimensions' values applied).
-            Left::Solved if !offsets => None,
+            // A drag step solved it (held, with the dimensions' values applied). Pieces that the
+            // edit took off their curve are named in a report, so it needs one of its own.
+            Left::Solved if !offsets && released.is_empty() => None,
             // A drag left a step placed but unsolved: solve it keeping the orientation of the last
             // solved positions. A drag changes no values, so there is nothing to continue.
             Left::MovedFrom(last) => {
@@ -761,11 +773,14 @@ impl EditSteps {
                     if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
                         rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
                     }
+                    rep.met = sk.refresh_cut_pieces();
                     Ok(rep)
                 };
                 // Whether `settle` keeps what the solve made of `before`.
-                let keeps =
-                    |rep: &SolveReport, before: &Sketch, sk: &Sketch| rep.keeps_orientation() && !flung(before, sk) && shrunk(before, sk).is_none();
+                let keeps = |rep: &SolveReport, before: &Sketch, sk: &Sketch| {
+                    let had_met = |id: &String| met.as_ref().is_some_and(|(ids, _)| ids.contains(id));
+                    rep.keeps_orientation() && rep.met.iter().all(had_met) && !flung(before, sk) && shrunk(before, sk).is_none()
+                };
                 let mut unsolved = sk.clone();
                 let mut rep = solve(sk)?;
                 // `settle` would store the placed step as it is. The last solved state, solved, goes
@@ -797,9 +812,13 @@ impl EditSteps {
         if let Some(r) = rep.as_mut() {
             doc.discount_traces(id, sk, r);
             r.released = released;
-            // The other pieces, where the solve left their ends.
-            if r.keeps_orientation() {
-                sk.refresh_cut_pieces();
+        }
+        // The other pieces, where the solve left their ends. One whose ends had met before keeps the
+        // shape and the ends it had, also where a drag's own steps solved the sketch.
+        if (rep.is_some() || met.is_some()) && rep.as_ref().is_none_or(SolveReport::keeps_orientation) {
+            let still = sk.refresh_cut_pieces();
+            if let Some((_, found)) = &met {
+                sk.restore_met_pieces(found, &still);
             }
         }
         // What `sketch_store::write` checks too.
@@ -843,7 +862,7 @@ fn shown_if_shrunk(
 /// The 3D constraints (#10608) are settled apart, see [`Strict`]. A 3D group that fails moves
 /// none of its curves; a planar solve that fails keeps the 3D curves as the 3D solve left them.
 fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketch, pre: &[String]) -> Result<SolveReport> {
-    let Strict { planar: strict, wires: strict_wires, held, was_big } = strict;
+    let Strict { planar: strict, wires: strict_wires, held, was_big, met } = strict;
     let collapse = wire_collapse(&unsolved, sk);
     if strict_wires && let Some(why) = collapse.clone() {
         return Err(EngineError::Other(why));
@@ -906,7 +925,15 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
     if strict && let Some(curve) = &gone {
         return Err(EngineError::Other(shrink_message(sk, curve)));
     }
-    if !rep.keeps_orientation() || far || gone.is_some() {
+    // So did one that brought the ends of a piece of a projected spline together. Those that had met
+    // before the edit don't count: `finish` puts them back where they last had a shape.
+    let met = rep.met.iter().find(|id| !met.contains(id));
+    if strict && let Some(piece) = met {
+        return Err(EngineError::Other(format!(
+            "that would bring the ends of {piece} together on the projected curve it is cut from: its constraints can only be met without it"
+        )));
+    }
+    if !rep.keeps_orientation() || far || gone.is_some() || met.is_some() {
         let (wires, wire_constraints) = (std::mem::take(&mut sk.wires), std::mem::take(&mut sk.wire_constraints));
         *sk = unsolved;
         (sk.wires, sk.wire_constraints) = (wires, wire_constraints);
@@ -923,6 +950,8 @@ pub(super) struct Strict {
     wires: bool,
     held: std::collections::HashSet<String>,
     was_big: bool,
+    /// Pieces of projected splines whose ends had met before the edit.
+    met: Vec<String>,
 }
 
 /// Why solving `before` into `after` collapsed a drawn 3D curve (#10608), as `shrunk` and

@@ -1558,6 +1558,28 @@ fn a_conic_or_spline_corner_is_offered_to_fillet_only() {
     assert_eq!(crate::sketch_tools::corner_curves(sk, pi, true), None, "a fit point spline corner is not offered");
 }
 
+/// Two lines that start where two pieces of a projected spline meet make a corner there, which the
+/// tools offer, as the commands take it. One line and the pieces make none.
+#[test]
+fn a_corner_of_two_lines_at_the_end_of_a_projected_piece_is_offered() {
+    let mut h = crate::scenario::Harness::new();
+    let source = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].clone();
+    h.app.run("sketch.spline.control_point", json!({"points":[[-30,0],[-20,-20],[0,0],[20,20],[30,0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"sketch":source,"curve":"s1"}]})).unwrap();
+    let pieces = h.app.run("sketch.break", json!({"curve":"s1","points":[[0,0]]})).unwrap()["curves"].clone();
+    let corner = format!("{}.end", pieces[0].as_str().unwrap());
+    for (id, to) in [("up", [0, 40]), ("down", [40, -30])] {
+        h.app.run("sketch.line", json!({"points":[corner, to],"ids":[id],"infer":false})).unwrap();
+        let st = h.app.session.model.state();
+        let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        let pi = sk.resolve_point(&corner).unwrap();
+        let sides = crate::sketch_tools::corner_curves(sk, pi, false).map(|(a, b)| [a, b].map(|c| sk.curves[c].id.as_str()));
+        assert_eq!(sides, (id == "down").then_some(["up", "down"]), "after {id}");
+    }
+}
+
 /// A sketch on XY with a horizontal line `base` (y = 0, x 0 to 60) and a vertical line `side`
 /// (x = 50, y -10 to 40), both fixed, and the drawing tool `tool` clicked at each of `clicks`.
 /// Returns the sketch as the clicks left it.

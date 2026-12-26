@@ -11959,7 +11959,11 @@ impl Document {
         analysis: solidcraft_sketch::Analysis,
     ) -> Result<solidcraft_sketch::SolveReport> {
         let report = self.solve_sketch_once(vals, sk, stored, moved_from, analysis)?;
-        self.settle_own_driven(vals, sk, report, analysis)
+        let mut report = self.settle_own_driven(vals, sk, report, analysis)?;
+        if let Some(from) = moved_from {
+            restore_unsolved_pieces(sk, from, &mut report);
+        }
+        Ok(report)
     }
 
     /// One solve of [`Self::solve_sketch_with_analysis`], with the values in `vals`.
@@ -12045,15 +12049,9 @@ impl Document {
                 report = retried;
             }
         }
-        // A piece is computed where the solve put its ends. A solve that failed leaves the piece as
-        // the last one that didn't: the shape and the ends of one state.
+        // A piece is computed where the solve put its ends.
         if cut {
-            match moved_from.filter(|_| !report.keeps_orientation()) {
-                Some(from) => sk.restore_cut_pieces(from),
-                None => {
-                    sk.refresh_cut_pieces();
-                }
-            }
+            report.met = sk.refresh_cut_pieces();
         }
         // The 3D constraints (#10608), reported apart: the planar report is the planar sketch's,
         // which planar edits compare their freedoms and conflicts with.
@@ -12061,6 +12059,29 @@ impl Document {
             report.wires = Some(sk.solve_wires_with(None, analysis != solidcraft_sketch::Analysis::StatusOnly));
         }
         Ok(report)
+    }
+}
+
+/// Leave the pieces cut from linked splines that a solve of `sk` gave no shape as they are in
+/// `from`, the last solved state, with the ends and the shape of one state: all of them after a solve
+/// that failed, and those whose ends it brought together after one that didn't. What is offset from
+/// them follows.
+fn restore_unsolved_pieces(sk: &mut Sketch, from: &Sketch, report: &mut solidcraft_sketch::SolveReport) {
+    let failed = !report.keeps_orientation();
+    if (!failed && report.met.is_empty()) || sk.cut_splines().is_empty() {
+        return;
+    }
+    let before: Vec<String> = sk.points.iter().map(|p| p.id.clone()).collect();
+    let restored = if failed { sk.restore_cut_pieces(from) } else { sk.restore_met_pieces(from, &report.met) };
+    if !restored {
+        return;
+    }
+    // An offset that can't be made from the old shape stays as it was.
+    let _ = sk.refresh_offsets();
+    // The report goes by index, and a piece that has another number of points again renumbers them.
+    if report.point_determined.len() == before.len() && !sk.points.iter().map(|p| &p.id).eq(&before) {
+        let was: std::collections::BTreeMap<&String, bool> = before.iter().zip(report.point_determined.iter().copied()).collect();
+        report.point_determined = sk.points.iter().map(|p| p.fixed || was.get(&p.id).copied().unwrap_or(false)).collect();
     }
 }
 

@@ -5,9 +5,11 @@
 //! part's control points by number must go on doing so. So the count is the caller's, and what a
 //! part has too few of is made up with knots that change nothing (Boehm insertion).
 
+use std::borrow::Cow;
+
 use super::{
-    check_knots, insert_knot, insert_to_multiplicity, invalid, segment, subdivide, HPoint,
-    SplineResult,
+    bezier_point, check_knots, insert_knot, insert_to_multiplicity, invalid, segment, subdivide,
+    HPoint, SplineResult,
 };
 use cad_geom::det::DetMath;
 use cad_geom::vec_geom::Vec3Geom as _;
@@ -23,9 +25,9 @@ const SHORTEST: f64 = 1e-9;
 /// back over itself inside one span is found where the two passes are farther apart than
 /// 2^-HALVINGS of the span.
 const HALVINGS: usize = 6;
-/// Most pieces searched at each halving. A point as far from the whole curve (a circle's centre)
-/// has more nearest places than anybody can tell apart; the first ones are answered.
-const MOST_PIECES: usize = 256;
+/// With more pieces than this the halving stops, and they are refined as they are: a point as far
+/// from the whole of a long curve would have 2^HALVINGS of them for every span.
+const MOST_HALVED: usize = 1024;
 
 /// The domain `[knots[p], knots[n]]` of a clamped B-spline, or why it is not one.
 fn clamped_domain(p: usize, knots: &[f64], n: usize) -> SplineResult<(f64, f64)> {
@@ -337,11 +339,7 @@ fn box_distance(ctrl: &[HPoint], q: Vec3) -> Option<f64> {
     )
 }
 
-/// The parameters of the places of a clamped curve nearest `q`, increasing: the nearest one, and
-/// every other place where the curve passes `q` no more than `within` farther off (where it crosses
-/// itself, or a closed curve's start and end). The spans are halved while a box round their control
-/// points may hold such a place, so none is missed for a poor start, and each is then refined to
-/// where the curve runs square to the way to `q`.
+/// The parameters of the places of a clamped curve nearest `q`, as [`CurveSpans::places`] finds them.
 pub fn nearest_places(
     p: usize,
     knots: &[f64],
@@ -349,106 +347,219 @@ pub fn nearest_places(
     q: Vec3,
     within: f64,
 ) -> SplineResult<Vec<f64>> {
-    let (lo, hi) = clamped_domain(p, knots, ctrl.len())?;
-    let mut inner: Vec<f64> = knots
-        .iter()
-        .copied()
-        .filter(|x| *x > lo && *x < hi)
-        .collect();
-    inner.dedup();
-    let (k, c) = insert_to_multiplicity(p, knots, ctrl, &inner, p)?;
-    // Each span: its parameters and its Bézier control points.
-    let spans: Vec<([f64; 2], &[HPoint])> = (p..c.len())
-        .filter_map(|i| {
-            let (a, b) = (*k.get(i)?, *k.get(i + 1)?);
-            (a < b).then(|| Some(([a, b], c.get(i - p..=i)?))).flatten()
+    CurveSpans::of(p, knots, ctrl)?.places(q, within)
+}
+
+/// A clamped curve as its Bézier spans, for asking again and again how near it a point is.
+#[derive(Clone, Debug)]
+pub struct CurveSpans {
+    /// Its first parameter and its last.
+    domain: [f64; 2],
+    /// Each span: its parameters and its Bézier control points.
+    spans: Vec<([f64; 2], Vec<HPoint>)>,
+}
+
+impl CurveSpans {
+    /// The spans of a clamped curve of degree `p`.
+    ///
+    /// # Errors
+    /// Knots and control points that are no clamped curve.
+    pub fn of(p: usize, knots: &[f64], ctrl: &[HPoint]) -> SplineResult<CurveSpans> {
+        let (lo, hi) = clamped_domain(p, knots, ctrl.len())?;
+        let mut inner: Vec<f64> = knots
+            .iter()
+            .copied()
+            .filter(|x| *x > lo && *x < hi)
+            .collect();
+        inner.dedup();
+        let (k, c) = insert_to_multiplicity(p, knots, ctrl, &inner, p)?;
+        let spans = (p..c.len())
+            .filter_map(|i| {
+                let (a, b) = (*k.get(i)?, *k.get(i + 1)?);
+                (a < b)
+                    .then(|| Some(([a, b], c.get(i - p..=i)?.to_vec())))
+                    .flatten()
+            })
+            .collect();
+        Ok(CurveSpans {
+            domain: [lo, hi],
+            spans,
         })
-        .collect();
-    let mut best = f64::INFINITY;
-    // Pieces of the spans: the span, the share of it, the control points.
-    let mut pieces: Vec<(usize, [f64; 2], Vec<HPoint>)> = spans
-        .iter()
-        .enumerate()
-        .map(|(i, (_, c))| (i, [0.0, 1.0], c.to_vec()))
-        .collect();
-    for halving in 0..=HALVINGS {
-        for (.., c) in &pieces {
-            for h in [c.first(), c.last()].into_iter().flatten() {
-                if let Some(at) = h.project() {
-                    best = best.min(at.dist(q));
+    }
+
+    /// The parameters of the places of the curve nearest `q`, increasing: the nearest one, and
+    /// every other place where the curve passes `q` no more than `within` farther off (where it
+    /// crosses itself, or a closed curve's start and end). The spans are halved while a box round
+    /// their control points may hold such a place, so none is missed for a poor start, and each is
+    /// then refined to where the curve runs square to the way to `q`.
+    ///
+    /// # Errors
+    /// A control point of no positive weight.
+    pub fn places(&self, q: Vec3, within: f64) -> SplineResult<Vec<f64>> {
+        let found = self.nearest(q, within, &self.inside(&[self.domain]))?;
+        Ok(found.into_iter().map(|(u, _)| u).collect())
+    }
+
+    /// The place nearest `q` of the part of the curve between two parameters, given either way
+    /// round: its parameter and how far it is. On a closed curve the greater of the two may lie in
+    /// the next turn, a domain farther on; the place's parameter is in the first one.
+    ///
+    /// # Errors
+    /// A control point of no positive weight.
+    pub fn nearest_of_part(&self, q: Vec3, from: f64, to: f64) -> SplineResult<(f64, f64)> {
+        let found = self.nearest(q, 0.0, &self.part_between(from, to))?;
+        match found.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+            Some(place) => Ok(place),
+            None => invalid("the part has no place"),
+        }
+    }
+
+    /// Points in order along the part of the curve between two parameters as
+    /// [`CurveSpans::nearest_of_part`] takes them, from the lesser: `per_span` even steps of the
+    /// parameter over each span of it, and its last point.
+    ///
+    /// # Errors
+    /// A control point of no weight.
+    pub fn points_of_part(&self, from: f64, to: f64, per_span: usize) -> SplineResult<Vec<Vec3>> {
+        let steps = per_span.max(1);
+        let spans = self.part_between(from, to);
+        let shares = (0..steps).map(|i| i as f64 / steps as f64);
+        let along = spans
+            .iter()
+            .flat_map(|(_, c)| shares.clone().map(move |x| (c, x)));
+        let last = spans.last().map(|(_, c)| (c, 1.0));
+        let points = along.chain(last).map(|(c, x)| bezier_point(c, x).project());
+        match points.collect::<Option<Vec<Vec3>>>() {
+            Some(points) if !points.is_empty() => Ok(points),
+            _ => invalid("the part has no place"),
+        }
+    }
+
+    /// The spans of the part between two parameters, given either way round, from the lesser on
+    /// and over the end of a closed curve into its next turn.
+    fn part_between(&self, from: f64, to: f64) -> Vec<([f64; 2], Cow<'_, [HPoint]>)> {
+        let [lo, hi] = self.domain;
+        let (a, b) = (from.min(to), from.max(to));
+        if b > hi {
+            self.inside(&[[a, hi], [lo, b - (hi - lo)]])
+        } else {
+            self.inside(&[[a, b]])
+        }
+    }
+
+    /// The spans' shares inside `parts`: a part of no length has the one point of it.
+    fn inside(&self, parts: &[[f64; 2]]) -> Vec<([f64; 2], Cow<'_, [HPoint]>)> {
+        let mut found = Vec::new();
+        for [from, to] in parts {
+            for ([a, b], c) in &self.spans {
+                let (x, y) = (from.max(*a), to.min(*b));
+                if !(x <= y) || (x == y && from < to) {
+                    continue;
+                }
+                if x == *a && y == *b {
+                    found.push(([x, y], Cow::Borrowed(c.as_slice())));
+                    continue;
+                }
+                let (_, onward) = subdivide(c, (x - a) / (b - a));
+                let share = if *b > x { (y - x) / (b - x) } else { 0.0 };
+                found.push(([x, y], Cow::Owned(subdivide(&onward, share).0)));
+            }
+        }
+        found
+    }
+
+    /// The places of `spans` nearest `q` by [`CurveSpans::places`], with their distances.
+    fn nearest(
+        &self,
+        q: Vec3,
+        within: f64,
+        spans: &[([f64; 2], Cow<'_, [HPoint]>)],
+    ) -> SplineResult<Vec<(f64, f64)>> {
+        let mut best = f64::INFINITY;
+        // Pieces of the spans: the span, the share of it, the control points.
+        let mut pieces: Vec<(usize, [f64; 2], Cow<'_, [HPoint]>)> = spans
+            .iter()
+            .enumerate()
+            .map(|(i, (_, c))| (i, [0.0, 1.0], Cow::Borrowed(&**c)))
+            .collect();
+        for halving in 0..=HALVINGS {
+            for (.., c) in &pieces {
+                for h in [c.first(), c.last()].into_iter().flatten() {
+                    if let Some(at) = h.project() {
+                        best = best.min(at.dist(q));
+                    }
                 }
             }
-        }
-        let mut near: Vec<(f64, usize, [f64; 2], Vec<HPoint>)> = Vec::new();
-        for (i, x, c) in pieces {
-            let Some(d) = box_distance(&c, q) else {
-                return invalid("a control point has no positive weight");
-            };
-            if d <= best + within {
-                near.push((d, i, x, c));
+            let mut near = Vec::new();
+            for (i, x, c) in pieces {
+                let Some(d) = box_distance(&c, q) else {
+                    return invalid("a control point has no positive weight");
+                };
+                if d <= best + within {
+                    near.push((i, x, c));
+                }
+            }
+            // All of them are refined, however many: none is left out for being one too many.
+            if halving == HALVINGS || near.len() > MOST_HALVED {
+                pieces = near;
+                break;
+            }
+            pieces = Vec::new();
+            for (i, [a, b], c) in near {
+                let (left, right) = subdivide(&c, 0.5);
+                let middle = 0.5 * (a + b);
+                pieces.push((i, [a, middle], Cow::Owned(left)));
+                pieces.push((i, [middle, b], Cow::Owned(right)));
             }
         }
-        if near.len() > MOST_PIECES {
-            near.sort_by(|a, b| a.0.total_cmp(&b.0));
-            near.truncate(MOST_PIECES);
-        }
-        pieces = Vec::new();
-        for (_, i, [a, b], c) in near {
-            if halving == HALVINGS {
-                pieces.push((i, [a, b], c));
+        let mut found: Vec<(f64, f64)> = Vec::new();
+        for (i, [a, b], _) in pieces {
+            let Some(([ua, ub], c)) = spans.get(i) else {
                 continue;
-            }
-            let (left, right) = subdivide(&c, 0.5);
-            let middle = 0.5 * (a + b);
-            pieces.push((i, [a, middle], left));
-            pieces.push((i, [middle, b], right));
-        }
-    }
-    let mut found: Vec<(f64, f64)> = Vec::new();
-    for (i, [a, b], _) in pieces {
-        let Some(([ua, ub], c)) = spans.get(i) else {
-            continue;
-        };
-        let mut x = 0.5 * (a + b);
-        // Gauss-Newton on the whole span: a place next to this piece is that piece's.
-        for _ in 0..60 {
-            let Some((at, v)) = place_and_velocity(c, x) else {
-                break;
             };
-            let speed = v.dot(v);
-            if !(speed > 0.0) {
-                break;
-            }
-            let next = (x + (q - at).dot(v) / speed).clamp(0.0, 1.0);
-            let step = (next - x).abs();
-            x = next;
-            if step <= 1e-16 {
-                break;
-            }
-        }
-        if let Some((at, _)) = place_and_velocity(c, x) {
-            found.push((if x >= 1.0 { *ub } else { ua + (ub - ua) * x }, at.dist(q)));
-        }
-    }
-    let Some(best) = found.iter().map(|(_, d)| *d).min_by(f64::total_cmp) else {
-        return invalid("the curve has no place nearest the point");
-    };
-    found.retain(|(_, d)| *d <= best + within);
-    found.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // One place is found from every piece round it, a few roundings apart; of those, the nearest.
-    let same = 1e-7 * (hi - lo);
-    let mut places: Vec<(f64, f64)> = Vec::new();
-    for (u, d) in found {
-        match places.last_mut() {
-            Some(known) if u - known.0 <= same => {
-                if d < known.1 {
-                    *known = (u, d);
+            let mut x = 0.5 * (a + b);
+            // Gauss-Newton on the whole span: a place next to this piece is that piece's.
+            for _ in 0..60 {
+                let Some((at, v)) = place_and_velocity(c, x) else {
+                    break;
+                };
+                let speed = v.dot(v);
+                if !(speed > 0.0) {
+                    break;
+                }
+                let next = (x + (q - at).dot(v) / speed).clamp(0.0, 1.0);
+                let step = (next - x).abs();
+                x = next;
+                if step <= 1e-16 {
+                    break;
                 }
             }
-            _ => places.push((u, d)),
+            if let Some((at, _)) = place_and_velocity(c, x) {
+                found.push((if x >= 1.0 { *ub } else { ua + (ub - ua) * x }, at.dist(q)));
+            }
         }
+        let Some(best) = found.iter().map(|(_, d)| *d).min_by(f64::total_cmp) else {
+            return invalid("the curve has no place nearest the point");
+        };
+        found.retain(|(_, d)| *d <= best + within);
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // One place is found from every piece round it, a few roundings apart; of those, the
+        // nearest.
+        let [lo, hi] = self.domain;
+        let same = 1e-7 * (hi - lo);
+        let mut places: Vec<(f64, f64)> = Vec::new();
+        for (u, d) in found {
+            match places.last_mut() {
+                Some(known) if u - known.0 <= same => {
+                    if d < known.1 {
+                        *known = (u, d);
+                    }
+                }
+                _ => places.push((u, d)),
+            }
+        }
+        Ok(places)
     }
-    Ok(places.into_iter().map(|(u, _)| u).collect())
 }
 
 #[cfg(test)]
@@ -652,5 +763,98 @@ mod tests {
             nearest_places(1, &k, &c, Vec3::ZERO, 1e-6),
             Ok(vec![0.0, 1.0])
         );
+    }
+
+    /// A zigzag of degree 1 between (−1, −1) and (1, 2), which passes the origin at a distance,
+    /// ends in a line from (−1, −1) to (1, 1) through it. The boxes of all its spans hold the
+    /// origin, so nothing but looking at each tells the last one: with more spans than are halved,
+    /// too.
+    #[test]
+    fn the_last_of_many_spans_is_found() {
+        for spans in [256_usize, 257, 258, 2 * MOST_HALVED + 1] {
+            let start = |i: usize| (spans - 1 - i) % 2 == 0;
+            let mut c: Vec<HPoint> = (0..spans)
+                .map(|i| {
+                    if start(i) {
+                        h(-1.0, -1.0, 1.0)
+                    } else {
+                        h(1.0, 2.0, 1.0)
+                    }
+                })
+                .collect();
+            c.push(h(1.0, 1.0, 1.0));
+            let mut k = vec![0.0];
+            k.extend((0..=spans).map(|i| i as f64));
+            k.push(spans as f64);
+            let Ok(places) = nearest_places(1, &k, &c, Vec3::ZERO, 1e-6) else {
+                panic!("found")
+            };
+            let middle = spans as f64 - 0.5;
+            assert!(
+                matches!(places.as_slice(), [u] if (u - middle).abs() < 1e-9),
+                "{spans}: {places:?}"
+            );
+        }
+    }
+
+    /// Of a line of two spans from (0, 0) to (10, 0), and of a square walked round from (0, 0): how
+    /// far a point is from a part, whose own ends are the nearest to what lies past them.
+    #[test]
+    fn a_part_is_as_far_as_its_nearest_place() {
+        let line = CurveSpans::of(
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[h(0.0, 0.0, 1.0), h(5.0, 0.0, 1.0), h(10.0, 0.0, 1.0)],
+        );
+        let square = CurveSpans::of(
+            1,
+            &[0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+            &[
+                h(0.0, 0.0, 1.0),
+                h(4.0, 0.0, 1.0),
+                h(4.0, 4.0, 1.0),
+                h(0.0, 4.0, 1.0),
+                h(0.0, 0.0, 1.0),
+            ],
+        );
+        let (Ok(line), Ok(square)) = (line, square) else {
+            panic!("clamped")
+        };
+        let far = |on: &CurveSpans, [x, y]: [f64; 2], [from, to]: [f64; 2], want: f64| {
+            let Ok((_, d)) = on.nearest_of_part(Vec3::new(x, y, 0.0), from, to) else {
+                panic!("a distance")
+            };
+            assert!(
+                (d - want).abs() < 1e-12,
+                "{x}, {y} from {from} to {to}: {d}"
+            );
+        };
+        far(&line, [5.0, 0.0], [0.2, 0.8], 0.0);
+        far(&line, [5.0, 3.0], [0.2, 0.8], 3.0);
+        far(&line, [9.0, 0.0], [0.2, 0.8], 1.0);
+        far(&line, [0.0, 0.0], [0.8, 0.2], 2.0);
+        far(&line, [9.0, 0.0], [0.6, 0.6], 3.0);
+        far(&line, [0.0, 0.0], [0.5, 1.0], 5.0);
+        // From (0, 2) over the start to (2, 0): the corner is on it, (4, 0) and (0, 4) are not.
+        let over = [0.875, 1.125];
+        far(&square, [0.0, 0.0], over, 0.0);
+        far(&square, [4.0, 0.0], over, 2.0);
+        far(&square, [0.0, 4.0], over, 2.0);
+        far(&square, [4.0, 0.0], [0.125, 0.875], 0.0);
+        // 0.4 of a side after the start, which is a tenth of the square.
+        let place = square.nearest_of_part(Vec3::new(1.6, 1.0, 0.0), over[0], over[1]);
+        assert!(
+            matches!(place, Ok((u, d)) if (u - 0.1).abs() < 1e-12 && (d - 1.0).abs() < 1e-12),
+            "{place:?}"
+        );
+        let on = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let want = vec![
+            on(0.0, 2.0),
+            on(0.0, 1.0),
+            on(0.0, 0.0),
+            on(1.0, 0.0),
+            on(2.0, 0.0),
+        ];
+        assert_eq!(square.points_of_part(1.125, 0.875, 2), Ok(want));
     }
 }

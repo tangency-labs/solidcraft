@@ -883,6 +883,9 @@ pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) -> Vec<S
             repair.parted.join(", ")
         ));
     }
+    if !repair.restored.is_empty() {
+        notes.push(format!("computed again from the projected curve they were cut from: {}", repair.restored.join(", ")));
+    }
     notes
 }
 
