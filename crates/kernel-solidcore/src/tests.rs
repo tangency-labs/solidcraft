@@ -7415,3 +7415,37 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
     }
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
+
+/// #29806: two boxes whose edges cross just past the tolerance (1e-5) are joined, cut and
+/// intersected in every quarter turn of the scene, through the application's boolean; and so are
+/// two whose edges cross within 4e-5 of an end of one of them.
+#[test]
+fn boxes_whose_edges_cross_by_a_hair_combine_in_every_turn() {
+    let (h, turned) = (0.5f64.sqrt(), |b: &Body, quarters: usize| {
+        let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        (0..quarters).fold(b.clone(), |b, _| transform_matrix(&b, quarter).unwrap())
+    });
+    let (mid, a_ends, b_ends) = ([5.0, 10.0], [3.1470197683021396e-5, 10.0], [5.0, 2.279923057512323e-5]);
+    for (depth, [on_a, on_b]) in [(1.01e-5, mid), (1.2e-5, mid), (1.4e-5, mid), (1.306e-5, a_ends), (1.192e-5, b_ends)] {
+        let a = box_solid(Vec3::new(-on_a, -10.0, -10.0), Vec3::new(5.0, 0.0, 0.0)).unwrap();
+        let b = box_solid(Vec3::new(0.0, 0.0, -on_b), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let s = -depth * h;
+        // turned 45 degrees about z, then about x: its edge runs along (0, -1, 1), `depth` inside a
+        let b = transform_matrix(&b, [[h, 0.5, 0.5, 0.0], [-h, 0.5, 0.5, 0.0], [0.0, -h, h, 0.0], [0.0, s, s, 1.0]]).unwrap();
+        let volumes = [100.0 * (5.0 + on_a), 100.0 * (10.0 + on_b)];
+        for quarters in 0..4 {
+            let (a, b) = (turned(&a, quarters), turned(&b, quarters));
+            for (op, whole) in [(BoolOp::Union, volumes[0] + volumes[1]), (BoolOp::Cut, volumes[0]), (BoolOp::Intersect, 0.0)] {
+                let row = format!("depth {depth:e}, ends {on_a:e} {on_b:e}, {quarters} quarter turns, {op:?}");
+                let made = boolean(&a, &b, op).map_err(|e| format!("{row}: {e}")).unwrap();
+                let v = made.map_or(0.0, |m| {
+                    // (the intersection is a real sliver, 2/3 of the depth cubed: at 1.01e-5 that is
+                    // 7e-16, which `validity` calls a volume of 0)
+                    assert!(op == BoolOp::Intersect || m.validity().is_empty(), "{row}: {:?}", m.validity());
+                    measure(&m).unwrap().volume
+                });
+                assert!((v - whole).abs() <= 1e-9 * 2000.0, "{row}: {v} for {whole}");
+            }
+        }
+    }
+}

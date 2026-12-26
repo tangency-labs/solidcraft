@@ -2511,6 +2511,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         let pvs = mgr.proto_vertices().to_vec();
         for pv in pvs {
             k.check_cancelled("boolean::topology_intersector::p1::resolve_intersections")?;
+            // Not upstream (solidcraft#29806): two edges that touch are one point first
+            if let Some(d) = ignore_soft(mgr.resolve_edge_touch(k, brep, pv))? {
+                deleted.extend(d);
+            }
             // resolve ProtoVertex; a problem only warns
             ignore_soft(mgr.resolve_proto_vertex(k, brep, pv))?;
         }

@@ -1343,6 +1343,35 @@ fn a_second_try_does_not_leave_the_crossings_out() {
     assert_eq!(ran, 1);
 }
 
+/// solidcraft#29806: an operation that fails after a short line was taken as running along its
+/// edge runs again with such lines crossing, and that answer is taken where it stands; one that
+/// stands, or fails without such a line, runs once.
+#[test]
+fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
+    let run = |doubt: bool, stands: [bool; 2]| {
+        let mut ran = 0_usize;
+        let made = settling_short_lines(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    assert_eq!(c.crosses_short_lines(), ran == 2);
+                    if doubt {
+                        c.note_short_line();
+                    }
+                });
+                ran
+            },
+            |&r| stands[r - 1],
+        );
+        (made, ran)
+    };
+    assert_eq!(run(true, [false, true]), (2, 2));
+    assert_eq!(run(true, [false, false]), (1, 2));
+    assert_eq!(run(true, [true, true]), (1, 1));
+    assert_eq!(run(false, [false, true]), (1, 1));
+}
+
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
 /// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
 /// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut

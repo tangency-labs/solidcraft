@@ -365,8 +365,15 @@ mod smlib {
         matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
     }
 
-    /// [`boolean`] with the contacts read as this thread's calls read them.
+    /// [`boolean`] with the contacts read as this thread's calls read them, tried again where two
+    /// edges that cross by a hair may need it
+    /// ([`solidcore_ops::session::settling_short_lines`], #29806).
     fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        solidcore_ops::session::settling_short_lines(|| boolean_once(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)))
+    }
+
+    /// One try of [`boolean_as_read`].
+    fn boolean_once(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         #[cfg(test)]
         TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;
@@ -504,8 +511,14 @@ mod smlib {
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
-    /// [`union_all`] with the contacts read as this thread's calls read them.
+    /// [`union_all`] with the contacts read as this thread's calls read them, tried again as
+    /// [`boolean_as_read`] is.
     fn union_all_as_read(bodies: &[&Body]) -> Result<Body> {
+        solidcore_ops::session::settling_short_lines(|| union_all_once(bodies), |r| stands(r.as_ref().map(Some)))
+    }
+
+    /// One try of [`union_all_as_read`].
+    fn union_all_once(bodies: &[&Body]) -> Result<Body> {
         if bodies.len() > solidcraft_smlib::MAX_UNION_BREPS {
             return Err(KernelError::Invalid(format!("a union takes at most {} bodies", solidcraft_smlib::MAX_UNION_BREPS)));
         }
