@@ -80,11 +80,11 @@ pub(crate) struct Draft {
 
 pub(crate) use imp::first_sound;
 pub(crate) use imp::{
-    at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
-    face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
-    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve,
-    project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial,
-    sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrude_loops,
+    extrusion_sources, face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails,
+    loft_sections_to_point, loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain,
+    path_curve, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis,
+    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 
 pub(crate) use imp::extrude_box;
@@ -514,6 +514,13 @@ mod imp {
                 _ => Err(failed(what, "a curve SMLib made is not a B-spline")),
             })
             .collect()
+    }
+
+    /// The closed `loops` of a flat face (the curves of each in order) carried `distance` along
+    /// `way`, the face's unit normal: a line sweeps a plane and an arc a cylinder. The body has no
+    /// history: the caller names its faces.
+    pub(crate) fn extrude_loops(loops: &[Curve], way: Vec3, distance: f64) -> Result<Body> {
+        body_of(Brep::extrude(loops, p(way), distance, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?, "extrude")
     }
 
     /// Cylinder built via `Brep::extrude` of the single circle arc on `plane` spanning `[lo, hi]`

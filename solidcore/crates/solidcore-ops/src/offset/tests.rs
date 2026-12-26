@@ -17061,6 +17061,44 @@ fn drilled(plate: Body, holes: &[([f64; 2], f64, f64)]) -> Body {
     })
 }
 
+/// solidcraft#40942: the floor of a blind hole (radius 6, 10 deep) moved out past the hole's mouth
+/// closes the hole's wall at the depth, so the refusal names the wall and 10. It named a quarter of
+/// the block's diagonal, 15 here and 28.7 for the wider block, whatever the hole and the distance.
+/// Up to the mouth the floor moves, and fills the hole there.
+#[test]
+fn a_blind_holes_floor_moved_past_its_mouth_is_refused_naming_the_depth() {
+    all_fixes();
+    for (side, distance) in [(40.0, 10.5), (40.0, 12.0), (40.0, 40.0), (80.0, 12.0)] {
+        let b = drilled(
+            make_box([0.0; 3], [side, side, 20.0]).unwrap(),
+            &[([20.0, 20.0], 6.0, 10.0)],
+        );
+        let o = order(&b);
+        let floor = through(&b, &o, [20.0, 20.0, 10.0]);
+        let wall = through(&b, &o, [26.0, 20.0, 15.0]);
+        match offset_faces(&b, &o, &[floor], distance) {
+            Err(Error::OffsetRefused {
+                face: Some(named),
+                why: crate::OffsetRefusal::FaceCloses { largest },
+            }) => {
+                assert_eq!(named, wall, "{side} {distance}");
+                assert!(
+                    (largest - 10.0).abs() < 1e-9,
+                    "{side} {distance}: {largest}"
+                );
+            }
+            other => panic!("{side} {distance}: {other:?}"),
+        }
+    }
+    let b = drilled(
+        make_box([0.0; 3], [40.0, 40.0, 20.0]).unwrap(),
+        &[([20.0, 20.0], 6.0, 10.0)],
+    );
+    let o = order(&b);
+    offset_faces(&b, &o, &[through(&b, &o, [20.0, 20.0, 10.0])], 10.0).unwrap();
+    assert!(rel(volume(&b), 32000.0) < 1e-12, "{}", volume(&b));
+}
+
 /// solidcraft#32440: a plate 20 thick with a blind hole (floor at z = 5) that breaks into a
 /// through hole, shelled inward open at the top. The wall t under the blind floor reaches
 /// z = 5 - t, below the cavity's floor at z = t. So the notch in the through hole's inset

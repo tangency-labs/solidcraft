@@ -1587,20 +1587,22 @@ fn heal_by_wedge(
 }
 
 /// The result of a boolean of `body` with a tool whose faces lie on faces of `body`, its history
-/// over `[body]` alone: a piece of the tool's face `g` is a piece of `body`'s face `neighbour(g)`,
-/// or new where that is `None`. `None` where the result has no history.
-pub(crate) fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<usize>) -> Result<Option<Body>> {
+/// over `[body]` alone: a piece of the tool's face `g` is a piece of `body`'s faces `neighbours(g)`
+/// (more than one where the tool's one face runs on several of them), or new where that is empty. `None` where the result has no history.
+pub(crate) fn on_neighbours<I: IntoIterator<Item = usize>>(body: &Body, result: Body, neighbours: impl Fn(usize) -> I) -> Result<Option<Body>> {
     let Some(history) = result.history().cloned() else { return Ok(None) };
-    let map = |o: FaceOrigin| match o {
-        FaceOrigin::Face { operand: 1, face } => neighbour(face).map(|face| FaceOrigin::Face { operand: 0, face }),
-        o if operand_of(&o).is_some_and(|op| op != 0) => None,
-        o => Some(o),
+    let map = |o: FaceOrigin| -> Vec<FaceOrigin> {
+        match o {
+            FaceOrigin::Face { operand: 1, face } => neighbours(face).into_iter().map(|face| FaceOrigin::Face { operand: 0, face }).collect(),
+            o if operand_of(&o).is_some_and(|op| op != 0) => Vec::new(),
+            o => vec![o],
+        }
     };
     let faces = history
         .faces
         .into_iter()
         .map(|f| {
-            let mut origins: Vec<FaceOrigin> = f.origins.into_iter().filter_map(map).collect();
+            let mut origins: Vec<FaceOrigin> = f.origins.into_iter().flat_map(map).collect();
             origins.sort_unstable();
             origins.dedup();
             let change = match (origins.len(), f.change) {
@@ -1622,8 +1624,7 @@ pub(crate) fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize)
                     EdgeOrigin::Edge { operand: 0, .. } => Some(o),
                     EdgeOrigin::Edge { .. } => None,
                     EdgeOrigin::Meet { a, b } => {
-                        let (a, b) =
-                            (Side::new(a.origins().iter().copied().filter_map(map))?, Side::new(b.origins().iter().copied().filter_map(map))?);
+                        let (a, b) = (Side::new(a.origins().iter().copied().flat_map(map))?, Side::new(b.origins().iter().copied().flat_map(map))?);
                         (a != b).then(|| EdgeOrigin::meet(a, b))
                     }
                 })

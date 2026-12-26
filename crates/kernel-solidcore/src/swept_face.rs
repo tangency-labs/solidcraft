@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::affine::directions_parallel;
 use cad_geom::axis_geom::is_square_to;
-use solidcore_record::brep::{Curve, Shell};
+use solidcore_record::brep::{Curve, Loop, Shell};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
@@ -127,9 +127,11 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
 }
 
 /// The body with its flat face `face` moved out by `along`, where the kernel refused the move:
-/// [`trimmed`] without the kernel's result, for a body of separate pieces or with a hollow and a face
-/// whose neighbours run along the move. The kernel's own move can come to nothing where a corner or
-/// an edge of a piece it passes lies on the walls it makes (#38507). `None` for any other move.
+/// [`trimmed`] without the kernel's result, for a face whose neighbours run along the move. The
+/// kernel's own move can come to nothing where a corner or an edge of a piece it passes lies on the
+/// walls it makes (#38507), and it is refused where the face passes the end of a wall beside it: a
+/// blind hole's floor that rises above the hole's mouth stands on the block as a boss (#40942).
+/// `None` for any other move.
 ///
 /// # Errors
 /// A stop.
@@ -159,21 +161,32 @@ enum Swept {
 /// pocket) or end on the way at a face that leans ([`a_wall_ends_askew`]), or two of the faces
 /// sweep one space. `moved` tells that by its volume and where its
 /// face lies, or, of separate pieces or with a hollow, `body` by its faces ([`walls_run_along`]):
-/// `moved` can have one of its pieces inside out, and is `None` where the kernel made none.
+/// `moved` can have one of its pieces inside out. Where the kernel made none it is `None`, and
+/// `body` tells it by its faces, in one piece or in several.
 ///
 /// # Errors
 /// The move cuts the body into more pieces than it had, or a stop.
 fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Option<&Body>) -> Result<Swept> {
     let mut spaces = Vec::with_capacity(flat.len());
     let mut space = 0.0;
-    for (face, _) in flat {
+    // a body in one piece whose move the kernel refused: nothing it built before changes
+    let by_its_edges = moved.is_none() && body.shell_count() < 2;
+    // only the volume tells whether two faces sweep one space, or where the walls lean
+    let carried = || -> Result<bool> {
+        let [(face, plane)] = flat else { return Ok(false) };
+        Ok(walls_run_along(body, *face, plane.normal()) && !a_wall_ends_askew(body, *face, plane, along)?)
+    };
+    if moved.is_none() && !carried()? {
+        return Ok(Swept::Untold);
+    }
+    for (face, plane) in flat {
         #[cfg(test)]
         WORK.with(|w| w.set([w.get()[0] + 1, w.get()[1]]));
-        let Some(sheet) = unless_stopped(crate::surfaces::face_sheet(body, *face))? else { return Ok(Swept::Untold) };
-        let Some(swept) = unless_stopped(crate::offset_backend::thicken(&sheet, along, false))? else { return Ok(Swept::Untold) };
+        let space_of_it = if by_its_edges { carried_edges(body, *face, plane, along) } else { thickened(body, *face, along) };
+        let Some(Some((swept, sources))) = unless_stopped(space_of_it)? else { return Ok(Swept::Untold) };
         let Some(volume) = unless_stopped(swept.measured_volume())? else { return Ok(Swept::Untold) };
         space += volume;
-        spaces.push((*face, sheet, swept));
+        spaces.push((swept, sources));
     }
     let Some(before) = unless_stopped(body.measured_volume())? else { return Ok(Swept::Untold) };
     let moved = match moved {
@@ -190,16 +203,13 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Op
                 return Ok(Swept::Untold);
             }
         }
-    } else {
-        // only the volume tells whether two faces sweep one space
-        let [(face, plane)] = flat else { return Ok(Swept::Untold) };
-        if body.shell_count() < 2 || !walls_run_along(body, *face, plane.normal()) || a_wall_ends_askew(body, *face, plane, along)? {
-            return Ok(Swept::Untold);
-        }
+    } else if moved.is_some() && (body.shell_count() < 2 || !carried()?) {
+        // the kernel's result for a body in one piece stands
+        return Ok(Swept::Untold);
     }
     let how = if along < 0.0 { BoolOp::Cut } else { BoolOp::Union };
     let mut made: Option<Body> = None;
-    for (face, sheet, swept) in &spaces {
+    for (swept, sources) in &spaces {
         let from = made.as_ref().unwrap_or(body);
         let Some(Some(step)) = unless_stopped(crate::boolean(from, swept, how))? else { return Ok(Swept::Untold) };
         // A face of `body` as it is numbered in `from`.
@@ -207,7 +217,8 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Op
             None => Some(f),
             Some(made) => made.history()?.faces.iter().position(|p| p.origins.contains(&FaceOrigin::Face { operand: 0, face: f })),
         };
-        let named = crate::delete_face::on_neighbours(from, step, |g| source(body, *face, sheet, swept, g).and_then(now))?;
+        let named =
+            crate::delete_face::on_neighbours(from, step, |g| sources.get(g).into_iter().flatten().copied().filter_map(now).collect::<Vec<_>>())?;
         let Some(named) = named else { return Ok(Swept::Untold) };
         made = Some(match &made {
             None => named,
@@ -227,7 +238,7 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Op
     }
     let faces: Vec<usize> = flat.iter().map(|(face, _)| *face).collect();
     if body.shell_count() > 1 {
-        let boxes: Option<Vec<Vec<Aabb3>>> = spaces.iter().map(|(_, _, swept)| swept.face_boxes()).collect();
+        let boxes: Option<Vec<Vec<Aabb3>>> = spaces.iter().map(|(swept, _)| swept.face_boxes()).collect();
         let space = boxes.map(|all| all.iter().flatten().fold(Aabb3::EMPTY, |space, one| space.union(one)));
         if loses_a_piece(body, &faces, space.as_ref(), &made)? {
             return Ok(Swept::Untold);
@@ -639,6 +650,51 @@ fn lands_on_another(body: &Body, face: usize, moved_to: &Plane) -> bool {
         .filter(|&f| f != face)
         .filter_map(|f| body.planar_face(f))
         .any(|p| facing.matches_oriented_face(p.origin, p.normal(), SAME_WAY, tol))
+}
+
+/// The space a face sweeps, and the faces of the body that each face of it is a piece of: two or
+/// more where a wall of one cylinder is several faces of the body.
+type Space = (Body, Vec<Vec<usize>>);
+
+/// The space `face` sweeps as the sheet of it grown by `along`.
+fn thickened(body: &Body, face: usize, along: f64) -> Result<Option<Space>> {
+    let sheet = crate::surfaces::face_sheet(body, face)?;
+    let swept = crate::offset_backend::thicken(&sheet, along, false)?;
+    let sources = (0..swept.face_count()).map(|g| source(body, face, &sheet, &swept, g).into_iter().collect()).collect();
+    Ok(Some((swept, sources)))
+}
+
+/// The space `face` sweeps as its own edges carried out by `along` along its normal, so that a wall
+/// over part of a circle is the cylinder the wall beside `face` runs on and the two join as one
+/// face. [`thickened`] makes a spline of it. `None` where a side is no plane or cylinder, or is
+/// over no edge of `face`.
+fn carried_edges(body: &Body, face: usize, plane: &Plane, along: f64) -> Result<Option<Space>> {
+    let record = body.record();
+    let Some(of) = record.faces.get(face) else { return Ok(None) };
+    let (mut loops, mut edges) = (Vec::new(), Vec::new());
+    for wire in &of.loops {
+        let Loop::Edges { edges: uses } = wire else { return Ok(None) };
+        loops.extend(crate::matchsurf::loop_curves(record, uses, "the moved face's outline")?);
+        edges.extend(uses.iter().map(|u| u.edge as usize));
+    }
+    let way = plane.normal();
+    let swept = crate::smlib_sweeps::extrude_loops(&loops, way, along)?;
+    let cap = |g: usize| swept.planar_face(g).is_some_and(|p| directions_parallel(p.normal().into(), way.into(), ALONG));
+    let mut sources: Vec<Vec<usize>> = (0..swept.face_count()).map(|g| cap(g).then_some(face).into_iter().collect()).collect();
+    if (0..swept.face_count()).any(|g| !cap(g) && !runs_along(&swept, g, way)) {
+        return Ok(None);
+    }
+    for e in edges {
+        let Some(middle) = crate::curvature_comb::edge_middle(body, e)? else { return Ok(None) };
+        let side = swept.face_within(middle + way * (0.5 * along), swept.tolerance())?;
+        let beside = record.edges.get(e).map(faces_of).into_iter().flatten().find(|&f| f != face);
+        if let (Some(source), Some(beside)) = (side.and_then(|g| sources.get_mut(g)), beside)
+            && !source.contains(&beside)
+        {
+            source.push(beside);
+        }
+    }
+    Ok(sources.iter().all(|s| !s.is_empty()).then_some((swept, sources)))
 }
 
 /// The face of `body` that face `g` of the swept space is a piece of: the moved face itself, or
