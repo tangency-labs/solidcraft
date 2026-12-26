@@ -2722,6 +2722,7 @@ impl OffsetExecutive {
         // (not upstream, solidcraft#18252) the recesses the move covers, before any reach
         if self.operation() == OffsetOperation::LocalOperation {
             self.find_covered_recesses(kernel, original)?;
+            self.find_left_recesses(kernel, original)?;
         }
         let faces = bp1::faces(original, None)?;
         for id in faces {
@@ -3084,6 +3085,7 @@ impl OffsetExecutive {
             self.rebuild_cut_open_steps(kernel, original, notifications)?;
             // (not upstream, solidcraft#18252) the recesses the move covers, closed
             self.rebuild_covered_recesses(kernel, original, notifications)?;
+            self.rebuild_left_recesses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
