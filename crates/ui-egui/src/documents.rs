@@ -94,6 +94,7 @@ impl DocSlot {
 struct DocWork {
     /// Shared panel content belongs to the design, independently of its current placement.
     bom: Option<crate::bom_panel::BomPanel>,
+    recorder_panel: Option<crate::recorder_panel::RecorderPanel>,
     params: Option<crate::params_dialog::ParamsDialog>,
     design_properties: Option<crate::design_properties::DesignProperties>,
     dialog: Option<crate::dialogs::Dialog>,
@@ -173,6 +174,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
     // typed and not applied goes.
     let keep_windows = presenting || app.preferences.keep_work_on_tab_switch;
     let params = app.params.take().filter(|_| keep_windows);
+    let recorder_panel = app.recorder_panel.take().filter(|_| keep_windows);
     let design_properties = app.design_properties.take().filter(|_| keep_windows);
     if !presenting && (!app.preferences.keep_work_on_tab_switch || app.applying.is_some()) {
         crate::dialogs::cancel(app);
@@ -181,10 +183,11 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         app.tool = None;
         crate::drawing_workspace::close_panel(app);
         let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone()));
-        return DocWork { bom, params, design_properties, tab, ..DocWork::default() };
+        return DocWork { bom, recorder_panel, params, design_properties, tab, ..DocWork::default() };
     }
     DocWork {
         bom,
+        recorder_panel,
         params,
         design_properties,
         dialog: app.dialog.take(),
@@ -200,9 +203,11 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
 /// design's history rolled back for an edit, and only the dialog's Cancel or OK puts it back.
 fn put_work(app: &mut SolveApp, work: DocWork) {
     app.bom = work.bom;
+    app.recorder_panel = work.recorder_panel;
     app.params = work.params;
     app.design_properties = work.design_properties;
     crate::bom_panel::set_focus_pending(app, true);
+    crate::recorder_panel::set_focus_pending(app, true);
     // Session::invalidate_view accounts for the tab's view-only revision jump.
     // Keep the editor's original source counters paired: restore_editor accepts
     // that view delta while still refusing any changed authoring context.

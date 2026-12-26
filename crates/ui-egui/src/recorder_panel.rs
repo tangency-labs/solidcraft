@@ -1,0 +1,542 @@
+//! The Script Recorder panel (RFC #40611 Phase 1): records committed modelling commands into
+//! erasable TypeScript, shows captured steps as a toggleable list, validates scripts via
+//! `recorder.preflight`, replays them in one Undo step via `recorder.replay`, and exports `.ts`
+//! or `.json` command scripts. Manage › Design › Script Recorder (`ui.start` of `recorder.start`)
+//! opens this panel docked on the right.
+
+use egui::RichText;
+use serde_json::{Value, json};
+use solidcraft_engine::recorder::{MAX_SOURCE_BYTES, RecorderState, summarize_params};
+use solidcraft_theme::Tokens;
+
+use crate::SolveApp;
+use crate::ui_kit;
+use crate::ui_kit::BackingTooltipExt as _;
+
+pub(crate) const TITLE_KEY: &str = "cmd.recorder_start";
+
+/// Panel UI state; the recording itself lives in `Session::recorder`.
+#[derive(Default)]
+pub struct RecorderPanel {
+    document: String,
+    focus_pending: bool,
+    /// Editable TypeScript buffer shown in the code preview area.
+    pub code_draft: String,
+    /// True once the user edits `code_draft` by hand instead of mirroring the recorded steps.
+    pub code_dirty: bool,
+    /// Signature of the recording last mirrored into `code_draft`.
+    synced_sig: (RecorderState, usize, usize, u64),
+    /// Last preflight diagnostics shown inline beneath the code box.
+    pub preflight_issues: Vec<String>,
+    /// Last status or error banner `(is_error, message)`.
+    pub feedback: Option<(bool, String)>,
+}
+
+impl RecorderPanel {
+    fn sync_from_session(&mut self, app: &SolveApp) {
+        let rec = &app.session.recorder;
+        let last_id = rec.steps.last().map_or(0, |s| s.id);
+        let sig = (rec.state, rec.steps.len(), rec.enabled_count(), last_id);
+        if sig != self.synced_sig {
+            self.synced_sig = sig;
+            if !self.code_dirty {
+                self.code_draft = rec.emit_typescript();
+            }
+        }
+    }
+}
+
+/// Open the Script Recorder panel for the current document.
+pub fn open(app: &mut SolveApp) {
+    let mut panel = RecorderPanel { document: app.session.document_id.clone(), focus_pending: true, ..RecorderPanel::default() };
+    panel.code_draft = app.session.recorder.emit_typescript();
+    panel.synced_sig = (
+        app.session.recorder.state,
+        app.session.recorder.steps.len(),
+        app.session.recorder.enabled_count(),
+        app.session.recorder.steps.last().map_or(0, |s| s.id),
+    );
+    app.recorder_panel = Some(panel);
+}
+
+pub(crate) fn available(app: &SolveApp) -> bool {
+    app.recorder_panel.as_ref().is_some_and(|p| p.document == app.session.document_id)
+}
+
+pub(crate) fn focus_pending(app: &SolveApp) -> bool {
+    app.recorder_panel.as_ref().is_some_and(|p| p.document == app.session.document_id && p.focus_pending)
+}
+
+pub(crate) fn set_focus_pending(app: &mut SolveApp, pending: bool) {
+    if let Some(p) = &mut app.recorder_panel
+        && p.document == app.session.document_id
+    {
+        p.focus_pending = pending;
+    }
+}
+
+/// Draw the Script Recorder inside the shared panel host.
+pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let Some(mut panel) = app.recorder_panel.take().filter(|p| p.document == app.session.document_id) else {
+        return;
+    };
+    body(app, ui, &mut panel);
+    app.recorder_panel = Some(panel);
+}
+
+const STEPS_MAX_HEIGHT: f32 = 96.0;
+const CODE_ROWS: usize = 5;
+const CODE_MAX_HEIGHT: f32 = 112.0;
+pub(crate) const DEFAULT_WIDTH: f32 = 340.0;
+
+enum FooterAction {
+    Replay,
+    Check,
+    Copy,
+    ExportTs,
+    ExportJson,
+}
+
+enum TransportAction {
+    Record,
+    Pause,
+    Resume,
+    Stop,
+    Clear,
+    SetCollapseUndo(bool),
+    SetIncludeReads(bool),
+    ToggleStep(u64, bool),
+    DeleteStep(u64),
+    ResetCode,
+}
+
+fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
+    p.sync_from_session(app);
+    let top = ui.cursor().top();
+    let has_code = (p.code_dirty && !p.code_draft.trim().is_empty()) || app.session.recorder.enabled_count() > 0;
+    let footer_rows = if ui.available_width() < 420.0 { 2 } else { 1 };
+    let footer = ui_kit::Panel::pinned_footer(ui, "recorder-actions", footer_rows, |ui| footer_actions(ui, has_code));
+
+    let mut action: Option<TransportAction> = None;
+    let t = Tokens::get();
+    let body_max = ui.available_height().max(48.0);
+    let body_scroll = egui::ScrollArea::vertical().id_salt("recorder-body").min_scrolled_height(0.0).max_height(body_max).show(ui, |ui| {
+        // 1. Live state badge and transport buttons on one compact bar.
+        let state = app.session.recorder.state;
+        let total = app.session.recorder.steps.len();
+        let enabled = app.session.recorder.enabled_count();
+        ui.horizontal_wrapped(|ui| {
+            let (dot_color, state_label) = match state {
+                RecorderState::Recording => (t.error, tr!("recorder.state_recording")),
+                RecorderState::Paused => (t.warning, tr!("recorder.state_paused")),
+                RecorderState::Idle => (t.text_dim, tr!("recorder.state_idle")),
+            };
+            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+            ui.label(RichText::new(state_label).strong().color(dot_color));
+
+            let count_text = if total == 1 && enabled == 1 {
+                tr!("recorder.step_count_one").to_owned()
+            } else {
+                tr!("recorder.step_count", enabled = &enabled.to_string(), total = &total.to_string())
+            };
+            ui.label(RichText::new(count_text).color(t.text_dim));
+            ui.add_space(4.0);
+            match state {
+                RecorderState::Idle => {
+                    let rec_btn = ui_kit::button(ui, tr!("recorder.record"), ui_kit::Button::Primary);
+                    solidcraft_ui_registry::publish_target("recorder:record", rec_btn.rect);
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &rec_btn);
+                    if rec_btn.clicked() {
+                        action = Some(TransportAction::Record);
+                    }
+                    if total > 0 {
+                        let clear_btn = ui_kit::button(ui, tr!("recorder.clear"), ui_kit::Button::Normal);
+                        solidcraft_ui_registry::publish_target("recorder:clear", clear_btn.rect);
+                        crate::panel_runtime::register_content_focus(ui.ctx(), &clear_btn);
+                        if clear_btn.clicked() {
+                            action = Some(TransportAction::Clear);
+                        }
+                    }
+                }
+                RecorderState::Recording => {
+                    let pause_btn = ui_kit::button(ui, tr!("recorder.pause"), ui_kit::Button::Normal);
+                    solidcraft_ui_registry::publish_target("recorder:pause", pause_btn.rect);
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &pause_btn);
+                    if pause_btn.clicked() {
+                        action = Some(TransportAction::Pause);
+                    }
+                    let stop_btn = ui_kit::button(ui, tr!("recorder.stop"), ui_kit::Button::DangerOutlined);
+                    solidcraft_ui_registry::publish_target("recorder:stop", stop_btn.rect);
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &stop_btn);
+                    if stop_btn.clicked() {
+                        action = Some(TransportAction::Stop);
+                    }
+                }
+                RecorderState::Paused => {
+                    let resume_btn = ui_kit::button(ui, tr!("recorder.resume"), ui_kit::Button::Primary);
+                    solidcraft_ui_registry::publish_target("recorder:resume", resume_btn.rect);
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &resume_btn);
+                    if resume_btn.clicked() {
+                        action = Some(TransportAction::Resume);
+                    }
+                    let stop_btn = ui_kit::button(ui, tr!("recorder.stop"), ui_kit::Button::DangerOutlined);
+                    solidcraft_ui_registry::publish_target("recorder:stop", stop_btn.rect);
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &stop_btn);
+                    if stop_btn.clicked() {
+                        action = Some(TransportAction::Stop);
+                    }
+                }
+            }
+        });
+
+        let mut collapse_undo = app.session.recorder.collapse_undo;
+        let mut include_reads = app.session.recorder.include_reads;
+        ui.horizontal_wrapped(|ui| {
+            if ui_kit::checkbox(ui, tr!("recorder.collapse_undo"), &mut collapse_undo).changed() {
+                action = Some(TransportAction::SetCollapseUndo(collapse_undo));
+            }
+            if ui_kit::checkbox(ui, tr!("recorder.include_reads"), &mut include_reads).changed() {
+                action = Some(TransportAction::SetIncludeReads(include_reads));
+            }
+        });
+
+        if app.session.recorder.truncated {
+            ui_kit::text(ui, tr!("recorder.truncated"), ui_kit::Text::Note("recorder-truncated"));
+        }
+
+        ui.separator();
+
+        // 2. Recorded steps list.
+        ui.label(RichText::new(tr!("recorder.steps_heading")).strong());
+        egui::ScrollArea::vertical().id_salt("recorder-steps").min_scrolled_height(0.0).max_height(STEPS_MAX_HEIGHT).show(ui, |ui| {
+            if app.session.recorder.steps.is_empty() {
+                ui_kit::text(ui, tr!("recorder.empty"), ui_kit::Text::Note("recorder-empty"));
+            } else {
+                for (idx, step) in app.session.recorder.steps.iter().enumerate() {
+                    ui.push_id(step.id, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut on = step.enabled;
+                            if ui_kit::checkbox(ui, "", &mut on).changed() {
+                                action = Some(TransportAction::ToggleStep(step.id, on));
+                            }
+                            let num = format!("{}.", idx + 1);
+                            let label_color = if step.enabled { t.text } else { t.text_dim };
+                            ui.label(RichText::new(num).color(t.text_dim));
+                            ui.label(RichText::new(&step.label).strong().color(label_color));
+                            let summary = summarize_params(&step.params);
+                            if !summary.is_empty() {
+                                let avail = (ui.available_width() - 28.0).max(32.0);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(avail);
+                                    ui.add(egui::Label::new(RichText::new(summary).monospace().size(t.font_small).color(t.text_dim)).truncate());
+                                });
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let del = ui_kit::button(ui, "×", ui_kit::Button::Ghost).backing_on_hover_text(tr!("recorder.delete_step"));
+                                if del.clicked() {
+                                    action = Some(TransportAction::DeleteStep(step.id));
+                                }
+                            });
+                        });
+                    });
+                }
+            }
+        });
+
+        ui.separator();
+
+        // 3. Live editable TypeScript view with inline feedback right above the editor.
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr!("recorder.code_heading")).strong());
+            if p.code_dirty {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let reset = ui_kit::button(ui, tr!("recorder.reset_code"), ui_kit::Button::Ghost);
+                    if reset.clicked() {
+                        action = Some(TransportAction::ResetCode);
+                    }
+                });
+            }
+        });
+        if let Some((is_err, msg)) = &p.feedback {
+            let color = if *is_err { t.error } else { t.form_success };
+            ui.label(RichText::new(msg).color(color));
+        }
+        if !p.preflight_issues.is_empty() {
+            egui::ScrollArea::vertical().id_salt("recorder-issues").max_height(72.0).show(ui, |ui| {
+                for issue in &p.preflight_issues {
+                    ui.label(RichText::new(issue).monospace().size(t.font_small).color(t.error));
+                }
+            });
+        }
+        let code_id = ui.make_persistent_id("recorder-ts-code");
+        let code_resp = egui::ScrollArea::vertical()
+            .id_salt("recorder-code-scroll")
+            .min_scrolled_height(0.0)
+            .max_height(CODE_MAX_HEIGHT)
+            .show(ui, |ui| ui_kit::text_area(ui, tr!("recorder.code_heading"), code_id, &mut p.code_draft, CODE_ROWS, MAX_SOURCE_BYTES))
+            .inner;
+        solidcraft_ui_registry::publish_target("recorder:code", code_resp.rect);
+        if code_resp.changed() {
+            p.code_dirty = true;
+            p.preflight_issues.clear();
+        }
+    });
+
+    // Apply panel actions through the engine command surface.
+    if let Some(act) = action {
+        handle_transport(app, p, act);
+    }
+    if let Some(act) = footer.inner {
+        handle_footer(app, ui, p, act);
+    }
+
+    let natural = body_scroll.content_size.y + footer.response.rect.height() + ui.spacing().item_spacing.y * 2.0;
+    crate::panel_runtime::report_content_extent(ui, top, natural.max(320.0), false);
+}
+
+fn footer_actions(ui: &mut egui::Ui, has_code: bool) -> Option<FooterAction> {
+    ui.add_enabled_ui(has_code, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut chosen = None;
+            let replay = ui_kit::button(ui, tr!("recorder.replay"), ui_kit::Button::Primary);
+            solidcraft_ui_registry::publish_target("recorder:replay", replay.rect);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &replay);
+            if replay.clicked() {
+                chosen = Some(FooterAction::Replay);
+            }
+            let check = ui_kit::button(ui, tr!("recorder.check"), ui_kit::Button::Normal);
+            solidcraft_ui_registry::publish_target("recorder:check", check.rect);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &check);
+            if check.clicked() {
+                chosen = Some(FooterAction::Check);
+            }
+            let copy = ui_kit::button(ui, tr!("recorder.copy"), ui_kit::Button::Normal);
+            solidcraft_ui_registry::publish_target("recorder:copy", copy.rect);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &copy);
+            if copy.clicked() {
+                chosen = Some(FooterAction::Copy);
+            }
+            let exp_ts = ui_kit::button(ui, tr!("recorder.export_ts"), ui_kit::Button::Normal);
+            solidcraft_ui_registry::publish_target("recorder:export_ts", exp_ts.rect);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &exp_ts);
+            if exp_ts.clicked() {
+                chosen = Some(FooterAction::ExportTs);
+            }
+            let exp_json = ui_kit::button(ui, tr!("recorder.export_json"), ui_kit::Button::Normal);
+            solidcraft_ui_registry::publish_target("recorder:export_json", exp_json.rect);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &exp_json);
+            if exp_json.clicked() {
+                chosen = Some(FooterAction::ExportJson);
+            }
+            chosen
+        })
+        .inner
+    })
+    .inner
+}
+
+fn handle_transport(app: &mut SolveApp, p: &mut RecorderPanel, act: TransportAction) {
+    p.feedback = None;
+    p.preflight_issues.clear();
+    match act {
+        TransportAction::Record => {
+            p.code_dirty = false;
+            let params = json!({
+                "include_reads": app.session.recorder.include_reads,
+                "collapse_undo": app.session.recorder.collapse_undo,
+            });
+            if let Err(e) = app.run("recorder.start", params) {
+                p.feedback = Some((true, e));
+            }
+        }
+        TransportAction::Pause => {
+            if let Err(e) = app.run("recorder.pause", json!({})) {
+                p.feedback = Some((true, e));
+            }
+        }
+        TransportAction::Resume => {
+            if let Err(e) = app.run("recorder.resume", json!({})) {
+                p.feedback = Some((true, e));
+            }
+        }
+        TransportAction::Stop => {
+            if let Err(e) = app.run("recorder.stop", json!({})) {
+                p.feedback = Some((true, e));
+            }
+        }
+        TransportAction::Clear => {
+            p.code_dirty = false;
+            if let Err(e) = app.run("recorder.discard", json!({})) {
+                p.feedback = Some((true, e));
+            }
+        }
+        TransportAction::SetCollapseUndo(v) => {
+            app.session.recorder.collapse_undo = v;
+        }
+        TransportAction::SetIncludeReads(v) => {
+            app.session.recorder.include_reads = v;
+        }
+        TransportAction::ToggleStep(id, enabled) => {
+            p.code_dirty = false;
+            if let Err(e) = app.run("recorder.edit_step", json!({ "id": id, "enabled": enabled })) {
+                p.feedback = Some((true, e));
+            }
+        }
+        TransportAction::DeleteStep(id) => {
+            p.code_dirty = false;
+            if let Err(e) = app.run("recorder.edit_step", json!({ "id": id, "delete": true })) {
+                p.feedback = Some((true, e));
+            }
+        }
+        TransportAction::ResetCode => {
+            p.code_dirty = false;
+            p.code_draft = app.session.recorder.emit_typescript();
+        }
+    }
+}
+
+fn handle_footer(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel, act: FooterAction) {
+    match act {
+        FooterAction::Replay => {
+            p.preflight_issues.clear();
+            let params = if p.code_dirty { json!({ "source": p.code_draft }) } else { json!({}) };
+            match app.run("recorder.replay", params) {
+                Ok(reply) => {
+                    let count = reply["commands_run"].as_u64().unwrap_or(0).to_string();
+                    let changed = reply["changed"].as_bool().unwrap_or(false);
+                    let msg = if changed { tr!("recorder.replayed", count = &count) } else { tr!("recorder.replayed_no_change", count = &count) };
+                    p.feedback = Some((false, msg));
+                }
+                Err(e) => {
+                    p.feedback = Some((true, e));
+                }
+            }
+        }
+        FooterAction::Check => {
+            p.preflight_issues.clear();
+            match app.run("recorder.preflight", json!({ "source": p.code_draft })) {
+                Ok(reply) => {
+                    if reply["ok"].as_bool() == Some(true) {
+                        let count = reply["commands_checked"].as_u64().unwrap_or(0).to_string();
+                        p.feedback = Some((false, tr!("recorder.check_ok", count = &count)));
+                    } else {
+                        p.feedback = None;
+                        if let Some(issues) = reply["issues"].as_array() {
+                            for issue in issues {
+                                let line = issue["line"].as_u64().unwrap_or(1);
+                                let col = issue["column"].as_u64().unwrap_or(1);
+                                let msg = issue["message"].as_str().unwrap_or_default();
+                                p.preflight_issues.push(format!("line {line}:{col}: {msg}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    p.feedback = Some((true, e));
+                }
+            }
+        }
+        FooterAction::Copy => {
+            ui.ctx().copy_text(p.code_draft.clone());
+            p.feedback = Some((false, tr!("recorder.copied").to_owned()));
+        }
+        FooterAction::ExportTs => export_file(app, p, "ts_script", "recorded-script.ts", "ts"),
+        FooterAction::ExportJson => export_file(app, p, "script_json", "recorded-script.json", "json"),
+    }
+}
+
+fn export_file(app: &mut SolveApp, p: &RecorderPanel, format: &'static str, default_name: &str, ext: &'static str) {
+    let document = p.document.clone();
+    let custom_source = (format == "ts_script" && p.code_dirty).then(|| p.code_draft.clone());
+    app.pick_save(default_name, &[ext], move |app, path| {
+        if let Some(path) = path
+            && app.session.document_id == document
+        {
+            let mut params = json!({ "format": format, "path": path });
+            if let Some(src) = custom_source {
+                params["source"] = Value::String(src);
+            }
+            match app.run("recorder.export", params) {
+                Ok(reply) => {
+                    let saved = reply["path"].as_str().unwrap_or_default();
+                    let msg = tr!("recorder.exported", path = saved);
+                    if let Some(panel) = &mut app.recorder_panel
+                        && panel.document == document
+                    {
+                        panel.feedback = Some((false, msg));
+                    }
+                }
+                Err(e) => {
+                    if let Some(panel) = &mut app.recorder_panel
+                        && panel.document == document
+                    {
+                        panel.feedback = Some((true, e));
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::scenario::Harness;
+
+    #[test]
+    fn script_recorder_panel_records_checks_and_replays_in_one_undo_step() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({ "width": 1280, "height": 720 }));
+        h.step(&json!({ "start": "recorder.start" })).unwrap();
+        h.frames(4);
+        assert!(super::available(&h.app), "Script Recorder panel opens via ui.start");
+
+        // Start recording through the panel button.
+        h.step(&json!({ "click": { "handle": "recorder:record" } })).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.recorder.state, solidcraft_engine::recorder::RecorderState::Recording);
+
+        // Model two features while recording.
+        h.app.run("solid.box", json!({ "length": 30, "width": 20, "height": 10, "body_name": "Block" })).unwrap();
+        h.app.run("solid.cylinder", json!({ "diameter": 8, "height": 15, "base": [15, 10, 10], "operation": "join" })).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.recorder.steps.len(), 2);
+
+        // Stop recording and run preflight check from the panel.
+        h.step(&json!({ "click": { "handle": "recorder:stop" } })).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.recorder.state, solidcraft_engine::recorder::RecorderState::Idle);
+        h.step(&json!({ "click": { "handle": "recorder:check" } })).unwrap();
+        h.frames(2);
+        let panel = h.app.recorder_panel.as_ref().unwrap();
+        assert!(panel.preflight_issues.is_empty(), "{:?}", panel.preflight_issues);
+        assert!(panel.feedback.as_ref().is_some_and(|(err, _)| !err), "{:?}", panel.feedback);
+
+        // Undo the two manual steps, then replay from the panel button -> 1 Undo step.
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.features.is_empty());
+
+        h.step(&json!({ "click": { "handle": "recorder:replay" } })).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.features.len(), 2);
+        assert_eq!(h.app.session.undo.len(), 1);
+    }
+
+    #[test]
+    fn script_recorder_panel_fits_small_window_cleanly() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({ "width": 860, "height": 560 }));
+        h.step(&json!({ "start": "recorder.start" })).unwrap();
+        h.frames(4);
+        assert!(super::available(&h.app));
+        // Clicking record and stop still works in compact layout.
+        h.step(&json!({ "click": { "handle": "recorder:record" } })).unwrap();
+        h.frames(2);
+        h.step(&json!({ "click": { "handle": "recorder:stop" } })).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.recorder.state, solidcraft_engine::recorder::RecorderState::Idle);
+    }
+}

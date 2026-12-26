@@ -24,6 +24,7 @@
 
 // QuickJS runs the scripts where rquickjs-sys has bindings for the target; the targets listed here
 // (the same list as the rquickjs dependency's in Cargo.toml) get a runtime that refuses every run.
+mod preflight;
 #[cfg(not(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd")))]
 mod run;
 #[cfg(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd"))]
@@ -34,6 +35,7 @@ mod strip;
 #[cfg(test)]
 mod tests;
 
+pub use preflight::{ArgKey, CallSite, inspect_calls};
 pub use run::TsRuntime;
 pub use strip::{StripError, strip};
 

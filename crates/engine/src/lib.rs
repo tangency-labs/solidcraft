@@ -56,6 +56,7 @@ pub mod pick_pieces;
 pub mod plugin;
 pub mod point_cloud_pick;
 pub mod product_scene;
+pub mod recorder;
 pub mod recovery;
 pub mod render_jobs;
 pub mod render_lights;
@@ -1758,6 +1759,8 @@ pub(crate) struct StudyModelBaseline {
 pub struct Session {
     /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
     pub forms_prototype: Option<Box<forms_prototype::Form>>,
+    /// Live Script Recorder state (kept outside saved designs and undo snapshots, #40611).
+    pub recorder: recorder::Recorder,
     pub doc: Arc<Document>,
     pub model: Model,
     pub undo: Vec<Snapshot>,
@@ -3113,6 +3116,7 @@ impl Session {
             stop: Default::default(),
             is_copy: false,
             copied_at: StepId::next(),
+            recorder: recorder::Recorder::default(),
             parameter_edits: Default::default(),
             stamp_as: None,
             background_checks: false,
@@ -6763,6 +6767,7 @@ impl Session {
         if sectioned {
             before.section = Some(section_before);
         }
+        let undo_len_before = self.undo.len();
         let result = match r {
             Ok((v, live_edit)) => {
                 let mut v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
@@ -6904,6 +6909,9 @@ impl Session {
                     if !ignored.is_empty() {
                         cmd::kept_body::warn(spec.id, &mut v, &self.doc, &ignored);
                     }
+                    let undo_len_after = self.undo.len();
+                    let undo_pushed = undo_len_after > undo_len_before;
+                    self.recorder.note_command(spec, given, changed, hidden, undo_pushed, undo_len_after);
                 }
                 Ok(v)
             }
@@ -7325,6 +7333,7 @@ impl Session {
             parameter_edits: self.parameter_edits.clone(),
             stamp_as: None,
             forms_prototype: self.forms_prototype.clone(),
+            recorder: recorder::Recorder::default(),
             background_checks: false,
             answers_import_checks: false,
             defer_edit_refresh: false,
@@ -7802,6 +7811,7 @@ impl Session {
             command_check: self.command_check.clone(),
             crash_journal: false,
             crash_compute: self.crash_copy_enabled().then(crash::Compute::default),
+            recorder: recorder::Recorder::default(),
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         }
