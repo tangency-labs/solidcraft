@@ -1365,6 +1365,108 @@ fn a_cylinder_tangent_to_a_box_top_splits_it_into_closed_solids() {
     );
 }
 
+/// tangency-labs/solidcraft#41061: a round cut that touches a hole from outside leaves the block
+/// touching itself along the line where they meet, and the record writes that line as two edges,
+/// each with one round wall on both of its sides. A line that touches the same hole and crosses
+/// the round cut then parts a wedge from the block, which meets the rest along the two lines
+/// only: two solids, in whichever order the cuts are made. The slice took the two edges as they
+/// were, so the walls held the wedge to the block and both came back as one solid.
+///
+/// The hole (r 2.5) stands at the origin and the round cut (r 3) touches it at `contact`; the
+/// line touches it a quarter turn on. The wedge's section is the trapezoid of the hole's centre,
+/// its foot on the line, the round cut's crossing of the line and its centre, less a quarter of
+/// the hole and the round cut's sector between the two. The kernel's own cylinders have their
+/// seam at angle 0, so the hole's seam lies on the first contact and on none of the others, and
+/// the round cut's on every contact where `seam` is 0.
+#[test]
+fn a_round_cut_and_a_line_that_touch_one_hole_part_the_wedge_between_them() {
+    rig_fixes();
+    let (a, b, h) = (2.5_f64, 3.0_f64, 20.0_f64);
+    let again = |b: &Body| {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let lumps = |b: &Body| -> Vec<f64> {
+        let (rec, _) = b.to_record().unwrap();
+        let mut out: Vec<f64> = rec
+            .material_regions()
+            .iter()
+            .map(|&reg| {
+                let (lump, _) = Body::from_record(&rec.part(&[reg]).unwrap().brep, true).unwrap();
+                valid("lump", &lump);
+                volume(&lump)
+            })
+            .collect();
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    let pi = std::f64::consts::PI;
+    // the round cut's centre is `a` from the line, on the hole's side; it crosses at `half`
+    let half = (b * b - a * a).sqrt();
+    let sector = (a / b).asin();
+    let wedge = h * (a * (2.0 * (a + b) - half) / 2.0 - pi * a * a / 4.0 - b * b * sector / 2.0);
+    // the block's part on the hole's side of the line, less the hole and the round cut there
+    let cut_there = pi * b * b - (b * b * (a / b).acos() - a * half);
+    let rest = h * (60.0 * (30.0 + a) - pi * a * a - cut_there) - wedge;
+    for (contact, seam) in [([1.0, 0.0], 0.0), ([0.0, 1.0], 0.0), ([-1.0, 0.0], 50.0)] {
+        let label = format!("contact {contact:?} seam {seam}");
+        let [x, y]: [f64; 2] = contact;
+        // a quarter turn on: the line's touching point, and its normal away from the hole
+        let foot = [-y, x];
+        let block = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, h]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -5.0], a, 30.0).unwrap();
+        let part = crate::boolean::boolean(block, hole, crate::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (s, c) = f64::to_radians(seam).sin_cos();
+        let axis = [-x * c + y * s, -y * c - x * s, 0.0];
+        let ring = cylinder(
+            [x * (a + b), y * (a + b), 0.0],
+            axis,
+            [-axis[1], axis[0], 0.0],
+            b,
+            [0.0, 360.0],
+            [-5.0, 25.0],
+        );
+        let line = plane(
+            [foot[0] * a, foot[1] * a, 0.0],
+            [-foot[1], foot[0], 0.0],
+            Z,
+            [-90.0, 90.0],
+            [-90.0, 90.0],
+        );
+        let check = |order: &str, got: &Body| {
+            valid(&format!("{label} {order}"), got);
+            let got = lumps(got);
+            assert_eq!(got.len(), 2, "{label} {order}: {got:?}");
+            for (got, want) in got.iter().zip([wedge, rest]) {
+                assert!(rel(*got, want) < 1e-8, "{label} {order}: {got} vs {want}");
+            }
+        };
+        let (_, outside) = split_body(&part, &ring).unwrap().unwrap();
+        let outside = again(&outside);
+        let (above, _) = split_body(&outside, &line).unwrap().unwrap();
+        check("round cut, then line", &above);
+        let (above, _) = split_body(&part, &line).unwrap().unwrap();
+        let (_, above) = split_body(&again(&above), &ring).unwrap().unwrap();
+        check("line, then round cut", &above);
+        // a cut and an intersect with a block on one side of the line part it the same
+        let big = make_box([-40.0, -40.0, -5.0], [80.0, 80.0, 30.0]).unwrap();
+        let (keep, drop) = split_body(&big, &line).unwrap().unwrap();
+        let cut = |tool: Body, op| {
+            crate::boolean::boolean(again(&outside), tool, op)
+                .unwrap()
+                .unwrap()
+        };
+        check("cut", &cut(drop, crate::boolean::BooleanOp::Subtract));
+        check(
+            "intersect",
+            &cut(keep, crate::boolean::BooleanOp::Intersect),
+        );
+    }
+}
+
 /// A 40 x 30 x 20 block whose four corners are cubic splines 2 wide and 1.2 deep (each with
 /// its handles 0.6 of the way to the corner), placed ten metres from the origin along each
 /// axis and turned, then written to the record and read back as the app hands a body over.
