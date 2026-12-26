@@ -8504,8 +8504,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     }
     // Vertices (edge end points) and edges, within 7 and 6 points of the cursor.
     let reach = crate::pick_index::reach(proj, pos, 8.0);
-    // A joint origin takes an edge only right under the pointer: inside a face the face is meant (#18255).
-    let edge_reach = if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) { JOINT_EDGE_REACH } else { 6.0 };
+    // A joint origin takes an edge only right under the pointer: inside a face the face is meant
+    // (#18255). Where none can be, against empty space or with Faces unchecked, it takes one from
+    // as far as any other input (#39869).
+    let face_meant = bestf.is_some() && !app.ui.pick_off.iter().any(|x| x == "faces");
+    let joint = app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps);
+    let edge_reach = if joint && face_meant { JOINT_EDGE_REACH } else { 6.0 };
     #[cfg(test)]
     EDGE_SEARCHES.with(|n| n.set(n.get() + 1));
     let mut bestv = Near::new(all);
@@ -10067,7 +10071,8 @@ pub(crate) fn mark_picked_row(app: &mut SolveApp, sel: &Sel, toggle: bool) -> bo
     true
 }
 
-/// How far from the pointer (screen points) an edge is still taken by a joint origin input.
+/// How far from the pointer (screen points) an edge is still taken by a joint origin input, where a
+/// face under the pointer can be the pick.
 pub(crate) const JOINT_EDGE_REACH: f32 = 3.0;
 
 /// What lights up under the pointer while a tool runs: the nearest hit its click takes.
