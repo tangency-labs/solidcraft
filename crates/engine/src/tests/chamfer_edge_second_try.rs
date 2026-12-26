@@ -14,12 +14,12 @@ fn taken_beside_the_chamfer(
     let half = std::f64::consts::PI / 5.0;
     let draft = draft.to_radians();
     // the corner `k` at the height `z`, and the middle of the first side there
-    let at = |z: f64| apothem + z * draft.tan();
+    let at = |z: f64| apothem + z * draft.det_tan();
     let corner = |k: f64, z: f64| {
-        let (r, a) = (at(z) / half.cos(), half * 2.0f64.mul_add(k, 1.0));
-        [r * a.cos(), r * a.sin(), z]
+        let (r, a) = (at(z) / half.det_cos(), half * 2.0f64.mul_add(k, 1.0));
+        [r * a.det_cos(), r * a.det_sin(), z]
     };
-    let side = |z: f64| [at(z) * (2.0 * half).cos(), at(z) * (2.0 * half).sin(), z];
+    let side = |z: f64| [at(z) * (2.0 * half).det_cos(), at(z) * (2.0 * half).det_sin(), z];
     let ks = [0.0, 1.0, 2.0, 3.0, 4.0];
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -41,11 +41,11 @@ fn taken_beside_the_chamfer(
         bodies[0]["volume_mm3"].as_f64().unwrap()
     };
     let before = volume(&mut s);
-    let z = height - chamfer * draft.cos();
+    let z = height - chamfer * draft.det_cos();
     let (command, params) = last(side(z));
     run(&mut s, command, params);
     let took = before - volume(&mut s);
-    let along = 10.0 * at(z) * half.tan() - upright * (10.0 * half.tan() - 2.0 * std::f64::consts::PI);
+    let along = 10.0 * at(z) * half.det_tan() - upright * (10.0 * half.det_tan() - 2.0 * std::f64::consts::PI);
     (took, along, (std::f64::consts::FRAC_PI_2 + draft) / 2.0)
 }
 
@@ -61,7 +61,7 @@ fn a_second_chamfer_beside_the_first_on_a_drafted_tray_builds() {
     let (took, along, turn) = taken_beside_the_chamfer([23.6864, 7.1017, 0.5, 6.4557, 1.3124], Some(2.8954), |edge| {
         ("solid.chamfer", json!({"edges": [edge], "distance": d}))
     });
-    let want = d * d * turn.sin() / 2.0 * along;
+    let want = d * d * turn.det_sin() / 2.0 * along;
     assert!(rel(took, want) < 0.01, "{took} against {want}");
 }
 
@@ -76,6 +76,6 @@ fn a_curvature_round_beside_a_chamfer_on_a_drafted_prism_builds() {
     let (took, along, turn) = taken_beside_the_chamfer([24.1043, 5.2296, 0.25, 6.5519, 0.5288], None, |edge| {
         ("solid.fillet", json!({"edges": [edge], "type": "curvature", "radius": r}))
     });
-    let want = r * r * ((turn / 2.0).tan() - turn / 2.0) * along;
+    let want = r * r * ((turn / 2.0).det_tan() - turn / 2.0) * along;
     assert!(rel(took, want) < 0.02, "{took} against {want}");
 }

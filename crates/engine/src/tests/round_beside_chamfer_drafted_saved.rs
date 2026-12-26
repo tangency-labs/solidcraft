@@ -76,11 +76,11 @@ fn a_round_beside_a_chamfer_on_a_drafted_plate_builds_with_certify_geometry_on_a
             run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 8, "operation": "new", "taper": -0.25}));
             // each wall leans in by z tan(0.25 degrees)
             let draft = 0.25_f64.to_radians();
-            let lean = |z: f64| z * draft.tan();
+            let lean = |z: f64| z * draft.det_tan();
             let (x, y) = (50.0 - lean(4.0), 35.0 - lean(4.0));
             run(&mut s, "solid.fillet", json!({"edges": [[x, y, 4], [x, -y, 4], [-x, y, 4], [-x, -y, 4]], "radius": 5}));
             run(&mut s, "solid.chamfer", json!({"edges": [[0, lean(8.0) - 35.0, 8]], "distance": 0.8}));
-            let z = 8.0 - 0.8 * draft.cos();
+            let z = 8.0 - 0.8 * draft.det_cos();
             run(&mut s, "solid.fillet", json!({"edges": [[0, lean(z) - 35.0, z]], "radius": 0.36}));
             let m = run(&mut s, "inspect.measure", json!({}));
             let (volume, faces) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["faces"].as_u64());
