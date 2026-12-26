@@ -3,6 +3,7 @@
 
 use std::f64::consts::PI;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
@@ -313,6 +314,14 @@ fn a_longer_pull_is_the_same_pull() {
     assert_eq!(check(&body, [0.0, 0.0, 5.0]), check(&body, Z));
 }
 
+/// Its square is not a finite number, or is 0, but it has a direction.
+#[test]
+fn a_huge_or_a_tiny_pull_is_a_pull() {
+    let body = arm();
+    assert_eq!(check(&body, [1e308; 3]), check(&body, [1.0; 3]));
+    assert_eq!(check(&body, [0.0, 0.0, 1e-300]), check(&body, Z));
+}
+
 #[test]
 fn bad_input_is_refused() {
     let refused = |body: &Body, pull: [f64; 3], why: &str| match report_body(body, pull, None) {
@@ -368,6 +377,15 @@ fn a_damaged_import_is_never_clear() {
 fn an_import_with_loose_edges_still_adds_up() {
     let body = import(&fixture("crates/kernel-solidcore/tests/fixtures/edges-off-their-faces.step"));
     assert_eq!(totals(&check(&body, Z))[3..], [0.0; 4]);
+}
+
+/// A block 20 × 10 × 30 with one edge 0.002 off, twice what may lie between two edges that meet.
+#[test]
+fn an_outline_with_a_gap_is_unreadable() {
+    let report = check(&import(&fixture("tests/step-regressions/block_edge_off_its_face.step")), Z);
+    let gapped = faces(&report, |f| wholly(f, Reason::Unreadable));
+    assert_eq!(gapped.len(), 2, "{report:#?}");
+    assert_eq!(totals(&report)[3..6], [0.0; 3]);
 }
 
 #[test]
@@ -427,12 +445,23 @@ fn a_stopped_check_ends_without_a_result() {
 /// Says to stop from the `after`-th time it is asked.
 struct StopsLater {
     after: usize,
-    asked: std::sync::atomic::AtomicUsize,
+    asked: AtomicUsize,
+}
+
+impl StopsLater {
+    fn new(after: usize) -> Arc<StopsLater> {
+        Arc::new(StopsLater { after, asked: 0.into() })
+    }
+
+    /// Whether it has said so.
+    fn said(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) > self.after
+    }
 }
 
 impl Watch for StopsLater {
     fn cancelled(&self) -> bool {
-        self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.after
+        self.asked.fetch_add(1, Ordering::Relaxed) >= self.after
     }
     fn progress(&self, _: &'static str, _: usize, _: usize) {}
 }
@@ -443,7 +472,7 @@ fn a_stop_at_any_time_gives_no_result() {
     let body = slanted();
     let (full, mut stops) = (check(&body, Z), 0);
     for after in 0.. {
-        let watch = Arc::new(StopsLater { after, asked: 0.into() });
+        let watch = StopsLater::new(after);
         match watching(watch.clone(), || report_body(&body, Z, None)) {
             Err(KernelError::Stopped(_)) => stops += 1,
             Ok(report) => {
@@ -454,6 +483,32 @@ fn a_stop_at_any_time_gives_no_result() {
         }
     }
     assert!(stops > 10, "{stops}");
+}
+
+/// Asked to stop and out of steps at once, the check was stopped.
+#[test]
+fn a_stop_wins_over_a_spent_limit() {
+    let body = arm();
+    let full = check(&body, Z).steps;
+    for limit in [0, 1, full / 8, full / 2, full - 1] {
+        let mut stops = 0;
+        for after in 0.. {
+            let watch = StopsLater::new(after);
+            match watching(watch.clone(), || report_body(&body, Z, Some(limit))) {
+                Err(KernelError::Stopped(_)) => stops += 1,
+                Ok(report) => {
+                    assert!(report.limit_reached && !watch.said(), "limit {limit}, stop {after}");
+                    break;
+                }
+                other => panic!("{after}: {other:?}"),
+            }
+        }
+        // With no steps at all it asks once for each face's area, once at the first step, and
+        // once more when the limit has ended the work.
+        if limit == 0 {
+            assert_eq!(stops, body.face_count() + 2);
+        }
+    }
 }
 
 #[test]
