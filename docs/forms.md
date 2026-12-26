@@ -400,11 +400,12 @@ and a bump of the rim cannot grow. A round rim with unevenly spaced points
 loses a little size, because its points slide on those straight edges; evenly
 spaced it does not move. Where a rim or crease turns by more than 75 degrees
 it has a corner, and the point there stays, like the corners of a rectangular
-hole. Sheet corners, crease ends, points where creases meet, sharp points and
-the rim of a Form Surface stay too. The rim of a capped opening is a rim, and
-the cap follows it. With soft selection on, the points it reaches move by
-their weights, 256 points at most. With symmetry on, the mirror image of each
-point moves with it.
+hole. Sheet corners, crease ends, points where creases meet, sharp points,
+frozen points and the rim of a Form Surface stay too; the points beside a
+frozen point take it into their average where it is. The rim of a capped
+opening is a rim, and the cap follows it. With soft selection on, the points it
+reaches move by their weights, 256 points at most. With symmetry on, the mirror
+image of each point moves with it.
 
 **Move control points** is on when Smooth opens, whatever the section has.
 With it off the surface points move, and SolidCraft solves for the control
@@ -582,12 +583,12 @@ and a warning that names the Form.
 **Freeze** in the Edit Form panel freezes the selected points; a selected edge
 or face freezes its points. Frozen points are drawn in their own colour and keep
 their place while you shape the rest: drags, numeric moves, Flatten or
-Straighten and Pull move only the other selected points, and soft selection
-holds them like the rim of a Form Surface. On a refined Form, a frozen point
-that a moved coarser point would carry along is held where it is. Freezing holds
-control points, not the surface: the surface through a frozen point still
-follows its free neighbours, and an edit that adds faces at a frozen point keeps
-the point but changes the surface there.
+Straighten, Smooth and Pull move only the points that are not frozen, and soft
+selection holds them like the rim of a Form Surface. On a refined Form, a frozen
+point that a moved coarser point would carry along is held where it is.
+Freezing holds control points, not the surface: the surface through a frozen
+point still follows its free neighbours, and an edit that adds faces at a frozen
+point keeps the point but changes the surface there.
 
 A tool that would move or remove a frozen point, such as Delete of its face, a
 Weld that merges it, Make symmetric or Make circular where it has to move it or
@@ -683,6 +684,27 @@ partitioning the result into selectable CAD cells. Form Pipe follows sketch
 curves or CAD edges, with per-chain overrides, closed loops and supported
 junctions. Sculpting a pipe freezes its cage until explicit regeneration
 replaces it.
+
+Form Pipe finishes the free ends of its path, the ends no other segment meets,
+as **Start** and **End** say: Start where a segment's path begins, End where it
+stops. On one curve the start is where the curve begins; the panel marks the
+start of the selected segment with a dot. **Soft**, the default and the only
+end before, closes an end with one grid of quads that the surface rounds off.
+**Flat** puts the same grid behind a sharp rim, so the end is a flat face.
+**Round** bends the grid onto a half sphere of the pipe's diameter, and
+**Point** draws it into a cone one radius long, to a tip that stays sharp for
+three subdivision levels and is then rounded off a little, so Finish can fit it:
+at the default 0.05 mm it did on pipes of 10, 20, 40 and 80 mm diameter, and
+of 160 mm at subdivision level 5, the sizes measured. Each grid is 2 by 2
+quads at one section segment, 4 by 4 at two, and its middle point has four
+edges whatever the number. Round and Point reach one radius beyond the end of
+the path with their controls; Soft and Flat end at it.
+The surface goes less far than the controls: at one section segment a Point
+reaches about 0.85 of a radius and a Round 0.44, more with more section
+segments. **Open** leaves the end open, and the pipe finishes
+to a surface. A closed loop has no ends, and an end at a junction joins the
+other segments there, so neither reads Start or End. The `form.pipe` command
+takes them as `start` and `end`: `soft`, `flat`, `round`, `point` or `open`.
 
 Form Extrude starts a Form from one closed, flat profile of sketch curves or
 CAD edges and moves it along the normal of its plane: a sketch's own normal,

@@ -50,7 +50,9 @@ use solidcore::offset::offset_executive::p2::{
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
-use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
+use solidcore::offset::offset_faces::{
+    FollowedBlendMark, OffsetFacesExecutive, OffsetFacesRefusal, MARK_KEEP_EDGES,
+};
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
@@ -743,6 +745,27 @@ fn replace_keeping(
     }))
 }
 
+/// [`replace_closed`] of a wall, after the certified heal of fitted curves
+/// (`heal_fitted_curves`): the curve where two offsets of a fitted sheet meet is itself fitted, and
+/// it can kink or draw a turn far smaller than its edge's tolerance, which the check refuses
+/// (tangency-labs/solidcraft#39087). The heal draws such a curve again within that tolerance and
+/// raises none; a wall without one stays as it was made.
+fn replace_wall(
+    k: &mut Kernel,
+    b: &mut Brep,
+    mut made: Brep,
+    expect: Expect,
+) -> solidcore::Result<Result<()>> {
+    // (a failed heal is no change)
+    match solidcore::topology::brep::p3::edit_brep(k, &mut made, |k, b, scope| {
+        solidcore::heal::curve_cusps::heal_fitted_curves(k, b, scope.env)
+    }) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        _ => {}
+    }
+    replace_closed(k, b, made, expect)
+}
+
 /// Puts `made` in `b`'s place once it meets `expect` under the plain call's contract
 /// ([`finish_closed`]: the topology test alone): the proof's volume sign cannot be taken over
 /// an offset surface with no NURBS form (it errors), so a valid result with one is not refused
@@ -1026,14 +1049,33 @@ pub fn offset_faces_with(
     distance: f64,
     contract: Contract,
 ) -> Result<Vec<RoundAxis>> {
+    offset_faces_keeping(body, order, faces, &[], distance, contract)
+}
+
+/// [`offset_faces_with`], the faces `rounds` (indices as `faces` are) being rounds made keeping
+/// the far edges of the faces they are bigger than: one that follows the move, or is picked for
+/// another radius, is put back keeping them where it can be, and rolls past where it cannot, as
+/// every other round does ([`MARK_KEEP_EDGES`]).
+///
+/// # Errors
+/// Those of [`offset_faces_with`]; [`Error::Argument`] for `rounds` naming a face past the
+/// faces, twice, or one the body does not have.
+pub fn offset_faces_keeping(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    rounds: &[usize],
+    distance: f64,
+    contract: Contract,
+) -> Result<Vec<RoundAxis>> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
     let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
-        let picked = match faces_of(b, order, faces) {
-            Ok(f) => f,
-            Err(e) => return Ok(Err(e)),
+        let (picked, rounds) = match (faces_of(b, order, faces), faces_of(b, order, rounds)) {
+            (Ok(f), Ok(r)) => (f, r),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
         // (the input's proof taken where the body holds one that stands; Closed: the topology)
         let expect = Expect::under(k, b, proof, contract)?;
@@ -1130,6 +1172,10 @@ pub fn offset_faces_with(
             // (the general move leaves its B-rep unspecified where it fails: the retries below
             // start from this copy of the body as it was)
             let before = b.clone_standing_for_self()?;
+            // (marked after that copy, so the retries start from a body without marks)
+            for &f in &rounds {
+                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_KEEP_EDGES)?;
+            }
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
@@ -1184,6 +1230,9 @@ pub fn offset_faces_with(
                     .iter()
                     .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
             );
+            if !rounds.is_empty() {
+                FollowedBlendMark::remove_from_topology(b)?;
+            }
         }
         let moved = std::mem::take(b);
         match contract {
@@ -1803,7 +1852,7 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
             }
         }
         match shell_brep_full(k, b, thickness, &[]) {
-            Ok(made) => match replace_closed(k, b, made, expect)? {
+            Ok(made) => match replace_wall(k, b, made, expect)? {
                 Err(refused) if !symmetric => {
                     if thicken_back_from_moved(k, b, thickness, expect)? {
                         Ok(Ok(()))
@@ -1825,7 +1874,7 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
                 )]
                 let against = -thickness;
                 match shell_brep_full(k, b, against, &[]) {
-                    Ok(made) => replace_closed(k, b, made, expect),
+                    Ok(made) => replace_wall(k, b, made, expect),
                     Err(again) if again.is_cancelled() => Err(again),
                     Err(_) => {
                         turn_over_sheet(k, b)?;
@@ -1874,7 +1923,7 @@ fn thicken_back_from_moved(
             // (the moved sheet's edges are new and carry nothing of `b`'s, so without this
             // the walls would not be known by the edges they stand on)
             carry_edge_attributes(k, b, &mut made)?;
-            Ok(replace_closed(k, b, made, expect)?.is_ok())
+            Ok(replace_wall(k, b, made, expect)?.is_ok())
         }
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -1944,7 +1993,7 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
             shell_brep_simple(k, &work, options, &[])
         };
         match made {
-            Ok(hollow) => replace_closed(k, b, hollow, expect),
+            Ok(hollow) => replace_wall(k, b, hollow, expect),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?

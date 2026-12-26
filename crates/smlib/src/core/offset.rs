@@ -183,14 +183,19 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
         return Err(Error::Argument);
     }
     let picked = picked_faces("smlib_offset_faces", body, points, tolerance)?;
-    offset_faces_by_index(body, &picked, distance).map(|(moved, _)| moved)
+    offset_faces_by_index(body, &picked, &[], distance).map(|(moved, _)| moved)
 }
 
 /// [`offset_faces`] of `faces`, indices in the body's own order carried through the copy, for an
 /// application that already knows which faces it means: no point is picked again. Also the
 /// axes of the cylinders, cones, spheres and tori beside them that were extended and are on their
 /// own surface again.
-pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64) -> Result<(Body, Vec<solidcore_ops::offset::RoundAxis>)> {
+pub(crate) fn offset_faces_by_index(
+    body: &Body,
+    faces: &[usize],
+    rounds: &[usize],
+    distance: f64,
+) -> Result<(Body, Vec<solidcore_ops::offset::RoundAxis>)> {
     if faces.len() > crate::MAX_POINTS || !distance_ok(distance) {
         return Err(Error::Argument);
     }
@@ -199,7 +204,7 @@ pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64)
     // Closed: the input's orientation taken as given and the result tested by topology alone;
     // SolidCraft checks the feature's body itself, so neither is proved here as well
     let rounds_kept = ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::offset_faces_with(&w, &order, faces, distance, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::offset_faces_keeping(&w, &order, faces, rounds, distance, solidcore_ops::Contract::Closed)
     })?;
     Ok((w, rounds_kept))
 }

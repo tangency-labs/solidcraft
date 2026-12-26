@@ -1147,6 +1147,40 @@ fn midplane_between_parallel_and_meeting_faces() {
     assert!(on_plane(&q, Vec3::new(40.0, 30.0, 0.0)) && on_plane(&q, Vec3::new(41.0, 31.0, 5.0)), "{q:?}");
 }
 
+/// #36621: planes that meet have two bisectors. XY and a plane 60° to it: the usual midplane halves
+/// the 60°, the other one the 120°. Both hold the line the planes meet along, and the choice
+/// follows the angle, survives saving, and is refused where the planes are parallel.
+#[test]
+fn midplane_can_take_the_other_bisector_of_planes_that_meet() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "60 deg"}));
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "X", "angle": "tilt", "name": "Slope"}));
+    let slope = plane(&s, "Slope").normal();
+    run(&mut s, "construct.plane.midplane", json!({"a": "XY", "b": "Slope", "name": "Near"}));
+    run(&mut s, "construct.plane.midplane", json!({"a": "XY", "b": "Slope", "other_bisector": true, "name": "Far"}));
+    let to_xy = |s: &Session, name: &str| {
+        let m = plane(s, name);
+        assert!(on_plane(&m, Vec3::ZERO) && on_plane(&m, Vec3::new(25.0, 0.0, 0.0)), "{name} holds the X axis: {m:?}");
+        m.normal().dot(Vec3::Z).abs().clamp(0.0, 1.0).det_acos().to_degrees()
+    };
+    assert!((slope.dot(Vec3::Z).abs() - 0.5).abs() < 1e-9, "60° apart: {slope:?}");
+    assert!((to_xy(&s, "Near") - 30.0).abs() < 1e-6 && (to_xy(&s, "Far") - 60.0).abs() < 1e-6);
+    assert!(parallel(plane(&s, "Near").x, Vec3::X) && plane(&s, "Near").normal().dot(plane(&s, "Far").normal()).abs() < 1e-9);
+
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "40 deg"}));
+    assert!((to_xy(&s, "Near") - 20.0).abs() < 1e-6 && (to_xy(&s, "Far") - 70.0).abs() < 1e-6);
+    let opened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert_eq!(opened.find_feature("Far").unwrap().kind, s.doc.find_feature("Far").unwrap().kind, "saved with the feature");
+    assert!(!serde_json::to_string(&opened.find_feature("Near").unwrap().kind).unwrap().contains("other_bisector"), "the usual one, not written");
+
+    let before = s.doc.to_json();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Shelf"}));
+    let error = s.execute("construct.plane.midplane", &json!({"a": "XY", "b": "Shelf", "other_bisector": true})).unwrap_err().to_string();
+    assert!(error.contains("only one midplane"), "{error}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before, "the refusal left nothing behind");
+}
+
 #[test]
 fn plane_through_two_edges() {
     let mut s = part();
