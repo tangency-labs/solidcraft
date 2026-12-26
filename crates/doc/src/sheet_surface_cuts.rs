@@ -33,8 +33,8 @@
 //! through the sheet from face to face (a rounded or chamfered face edge, a drill point, a cut
 //! that stops inside a bend, a bore lying in the sheet that reaches one face or none), a recess or
 //! countersink in a roll or bend, a bore lying in a panel that reaches its edge or ends other than
-//! square to its axis, and, folded, a cut through the sheet's outline at a slant, on a roll or
-//! across a bend (not supported yet).
+//! square to its axis, and, folded, a cut through the sheet's outline at a slant or across a
+//! bend, or on a roll with a wall there that does not run square through it (not supported yet).
 //! A piece a cut parts from a panel that holds none of its joints (a letter's counter, the end
 //! of a flange cut off beside its bend) stays where it was, a loose piece of the sheet: in the
 //! folded body, in the flat and in its DXF. A cut that parts a panel into pieces that each hold
@@ -2836,7 +2836,7 @@ fn onto_panels(
         if sk.unfolded && !plane {
             continue;
         }
-        let slab = Slab::new(&panel.surface, *frame, t);
+        let slab = Slab::new(&panel.surface, *frame, t).within_outline(&panel.region);
         // Where the panel's metal is looked for: an overlap at a corner runs it on past its outline.
         let sight = if plane { with_overlaps(sk, &dev, p, &panel.region, tol)? } else { panel.region.clone() };
         let here =

@@ -1002,6 +1002,119 @@ fn a_ball_stepped_through_a_rolls_face_is_cut_alike_either_side() {
     }
 }
 
+/// A contour flange of a 40 line and a 90 degree arc of radius 20, 60 wide, of the default rule
+/// (2.5 thick): a flat panel x 0..40 and a roll rising from it about the line x = 40, z = 20,
+/// its metal 17.5 to 20 from that axis, ending level with it. Its volume is the flat's
+/// 40 x 60 x 2.5 and the roll's π/4 · (20² − 17.5²) · 60.
+fn rolled_sheet() -> Session {
+    let mut s = session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, -20], "start": [40, 0], "end": [60, -20], "clockwise": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let flange = json!({"type": "contour", "sketch": "Sketch1", "curves": ["l1", "a1"], "distance": 60, "body_name": "Plate"});
+    run(&mut s, "sheet.flange", flange);
+    let v = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0;
+    assert!((exact_volume(&s) - v).abs() < 1e-6 * v, "{} vs {v}", exact_volume(&s));
+    s
+}
+
+/// Through All, up from the XY plane, of what `points` draw on it.
+fn cut_up(s: &mut Session, points: Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    run(s, "sketch.line", json!({"points": points, "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Cut", "operation": "cut", "through_all": true, "flip": true}));
+}
+
+/// The roll of [`rolled_sheet`] after a cut took `angle` of its turn over 20 of its width, square
+/// through: the metal gone is angle · 20 · (20² − 17.5²)/2 = angle · 937.5, and the flat, whose
+/// roll is angle · 18.75 wide (at mid-thickness), loses angle · 18.75 · 20 of its outline's
+/// (40 + 18.75 · π/2) · 60, with no new cut-out. An unfold and a refold keep the volume.
+fn lost_from_the_roll(s: &mut Session, angle: f64) {
+    let want = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0 - angle * 937.5;
+    assert!((exact_volume(s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(s));
+    let (area, cutouts) = flat_outline(s);
+    let flat_want = (40.0 + 18.75 * PI / 2.0) * 60.0 - angle * 18.75 * 20.0;
+    assert!((area - flat_want).abs() < 1e-3 && cutouts == 0, "{area} vs {flat_want}, {cutouts} cut-outs");
+    run(s, "sheet.unfold", json!({}));
+    run(s, "sheet.refold", json!({}));
+    assert!((exact_volume(s) - want).abs() < 1e-6 * want, "refolded: {} vs {want}", exact_volume(s));
+}
+
+/// A square cut up through a roll, out through its end edge: its sides y = 20 and y = 40 stand
+/// square to the roll's axis, and its wall x = 45, which leans, lies inside the roll. That wall is
+/// first met on the face 20 from the axis, at sin θ = 5/20 round from the flat, so the sheet loses
+/// the roll from there to its end at π/2.
+#[test]
+fn a_cut_out_through_the_end_of_a_roll_is_cut_from_it() {
+    let mut s = rolled_sheet();
+    cut_up(&mut s, json!([[45, 20], [65, 20], [65, 40], [45, 40]]));
+    lost_from_the_roll(&mut s, PI / 2.0 - cad_geom::det::asin(0.25));
+}
+
+/// A wall through the roll's axis may run out through the roll's side: a wedge from 30 degrees
+/// round to the end, from the side y = 0 to y = 20, drawn on XZ (its y is −z).
+#[test]
+fn a_wall_through_a_rolls_axis_runs_out_through_its_side() {
+    let mut s = rolled_sheet();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Wedge"}));
+    // From 15 to 25 along the ray 30 degrees round from the flat, then round outside the metal.
+    let points = json!([[47.5, -7.0096189432334], [52.5, 1.650635094611], [70, 1.650635094611], [70, -30], [47.5, -30]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "operation": "cut", "distance": 20, "direction": "positive"}));
+    lost_from_the_roll(&mut s, PI / 3.0);
+}
+
+/// The square cut ending inside the roll is as it was: x = 55 is last met on the face 17.5 from the
+/// axis, at sin θ = 15/17.5, so a cut-out of that turn from asin(1/4) over 20 of the width.
+#[test]
+fn a_cut_ending_inside_a_roll_is_a_cut_out_of_it() {
+    let mut s = rolled_sheet();
+    let v0 = exact_volume(&s);
+    cut_up(&mut s, json!([[45, 20], [55, 20], [55, 40], [45, 40]]));
+    let want = v0 - (cad_geom::det::asin(15.0 / 17.5) - cad_geom::det::asin(0.25)) * 937.5;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    assert_eq!(flat_outline(&mut s).1, 1);
+}
+
+/// A wall that leans where it runs out through a roll's outline is refused, and the roll stays as
+/// it was: the wall x = 45 run on past the side y = 0, and a side slanted in plan where it
+/// leaves by the end.
+#[test]
+fn a_leaning_wall_out_through_a_rolls_outline_is_refused() {
+    for points in [json!([[45, -10], [65, -10], [65, 20], [45, 20]]), json!([[45, 20], [65, 20], [65, 48], [45, 40]])] {
+        let mut s = rolled_sheet();
+        let v = exact_volume(&s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Cut", "operation": "cut", "through_all": true, "flip": true});
+        let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("reaches the edge of") && e.contains("on a roll"), "{points}: {e}");
+        assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "{points}: the sheet changed");
+    }
+}
+
+/// 0.69.0 saved `sheet-cut-to-roll-edge-refused-0.69.0.sc`: [`rolled_sheet`] and the square cut
+/// out through the roll's end, refused. Opened, it is shown as saved, the rebuild says the plate
+/// came out differently, and Undo shows the cut made.
+#[test]
+fn a_cut_out_through_a_roll_refused_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-to-roll-edge-refused-0.69.0.sc");
+    let whole = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((exact_volume(&opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", exact_volume(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!((exact_volume(&opened) - whole).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let want = whole - (PI / 2.0 - cad_geom::det::asin(0.25)) * 937.5;
+    assert!((exact_volume(&opened) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&opened));
+}
+
 /// What a roll can't keep is refused, and the roll stays as it was: a dimple that stops inside
 /// the metal; and on a plate, a drill at a slant through its edge that scoops into its bend and
 /// flange without going through them.
