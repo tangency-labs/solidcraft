@@ -679,7 +679,7 @@ fn a_map_of_a_mesh_body_is_refused_at_once() {
         let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
         progress.cancel();
         let asked = json!({"a": a, "b": b, "map": true, "color": true});
-        let refused = solidcraft_doc::progress::watch(progress, || super::compare_bodies(&mut s, &asked)).unwrap_err().to_string();
+        let refused = solidcraft_doc::progress::watch(progress, || super::compare_bodies(&mut s, &asked, None)).unwrap_err().to_string();
         assert!(refused.contains(&format!("`{mesh}` is a mesh body")), "{refused}");
     }
     assert!(s.undo.len() == undo && s.analysis.is_none());
