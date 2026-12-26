@@ -90,7 +90,7 @@ fn text_arg(args: &[Json], index: usize) -> Result<&str, HostError> {
 impl Script {
     /// Compile once with a generator profile; the matched template is supplied on each call.
     pub fn compile(source: &str, templates: Arc<Vec<Template>>, tables: Arc<BTreeMap<String, Table>>) -> Result<Script, ScriptError> {
-        let mut profile = Profile::new(Limits::generator()).function("refuse", 2, |_, args| {
+        let mut profile = Profile::new(Limits::generator()).maths(det_maths()).function("refuse", 2, |_, args| {
             let kind = text_arg(args, 0)?;
             let message = text_arg(args, 1)?;
             match kind {
@@ -207,4 +207,32 @@ impl Script {
 /// Read a code against `templates` for a script that wants to (shared with the commands).
 pub fn read_code(templates: &[Template], code: &str) -> Result<Option<(usize, Params)>, super::code_template::TemplateError> {
     match_any(templates, code)
+}
+
+/// The host maths for generator scripts, with no platform libm fallback.
+fn det_maths() -> craft_script::Maths {
+    use solidcraft_geom::det;
+    craft_script::Maths {
+        sin: det::sin,
+        cos: det::cos,
+        tan: det::tan,
+        asin: det::asin,
+        acos: det::acos,
+        atan: det::atan,
+        atan2: det::atan2,
+        sinh: det::sinh,
+        cosh: det::cosh,
+        tanh: det::tanh,
+        asinh: det::asinh,
+        acosh: det::acosh,
+        atanh: det::atanh,
+        exp: det::exp,
+        ln: det::ln,
+        log10: det::log10,
+        log: det::log,
+        powf: det::powf,
+        powi: det::powi,
+        cbrt: det::cbrt,
+        hypot: det::hypot,
+    }
 }
