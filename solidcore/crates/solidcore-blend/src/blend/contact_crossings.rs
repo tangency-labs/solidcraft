@@ -1045,9 +1045,9 @@ mod tests {
 
     /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
     /// at z = 0 but for the middle point at z = 2: it reaches z = 1 at (0.5, 0.5) (the quadratic
-    /// Bernstein weight 1/2 of 2) while its four edges stay at z = 0, so its reach box stops
-    /// short of it. The box a side rules faces out by holds that point: a ball touching the
-    /// bulge does not pass the face over.
+    /// Bernstein weight 1/2 of 2) while its four edges stay at z = 0. Its reach box holds that
+    /// point, and so does the box a side rules faces out by: a ball touching the bulge does not
+    /// pass the face over.
     #[test]
     fn a_side_s_box_holds_a_face_that_bulges_between_its_edges() {
         use crate::geom::extent2d::Extent2d;
@@ -1095,7 +1095,7 @@ mod tests {
             create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
         let top = Extent3d::from_point(Point3::new(0.5, 0.5, 1.0));
         let reach = face_reach_box(&k, &b, face).unwrap();
-        assert!(reach.min_distance(&top) > 0.5, "{reach:?}");
+        assert!(reach.min_distance(&top) <= 0.0, "{reach:?}");
         let mut side = Side {
             faces: vec![face],
             steps: vec![0],

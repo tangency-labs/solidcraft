@@ -358,6 +358,7 @@ fn a_copied_offset_curve_is_cut_or_runs_on_as_the_original_does() {
     for sketch in [id, copied] {
         let state = s.model.state();
         let made = &state.sketch(sketch).unwrap().sketch;
+        assert_eq!(made.links.len(), 2, "both offsets were copied");
         for (link, want) in made.links.iter().zip([35.0, 70.0 + 2.5 * std::f64::consts::PI]) {
             let wires = made.link_wires(&link.id).into_iter().map(|w| &made.wires[w]);
             let long: f64 = wires.map(|w| w.pts.windows(2).map(|p| p[0].dist(p[1])).sum::<f64>()).sum();
