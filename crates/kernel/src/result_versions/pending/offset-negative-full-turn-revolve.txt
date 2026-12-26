@@ -1,1 +1,0 @@
-offset: Move and Offset Faces call linear sweeps in the file #35634 changes, never a negative full turn, so no result should change; saved ones are built again once (#35634)
