@@ -961,8 +961,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         position: position.clone(),
                         flip: own_flip.unwrap_or(flip),
                         body: body.clone().map(BodyName),
-                        corner_relief_shape: None,
-                        corner_relief: None,
+                        corner_relief_shape: corner_relief_shape.clone(),
+                        corner_relief: corner_relief.clone(),
                         height_from: height_from.clone(),
                         profile: None,
                         bend_relief_shape: bend_relief_shape.clone(),
@@ -1681,12 +1681,12 @@ fn recognize(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::SheetRecognize { body: BodyName(body), face, skip, bends, rule })
 }
 
-/// Body `body` measured as sheet metal, as Recognize reads it (see `measure_sheet_body`): the
-/// side of the face at `face`, or its larger side, less the faces at `skip`.
+/// Body `body` measured for a rule made from it, as Recognize reads it and refused where Recognize
+/// would refuse it (see `measure_sheet_to_recognize`): the side of the face at `face`, or its larger side, less the faces at `skip`.
 fn measure(s: &Session, cmd: &str, body: &str, face: Option<Vec3>, skip: &[Vec3]) -> Result<solidcraft_doc::SheetMeasure> {
     let state = s.model.state();
     let mb = state.body(body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
-    solidcraft_doc::measure_sheet_body(mb, face, skip, &solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::measure_sheet_to_recognize(mb, face, skip, &solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The rule `name` made from body `body` for Recognize (#6748), added to the design's rules: the
@@ -2122,6 +2122,7 @@ fn pocket_json(p: &solidcraft_doc::sheet::SheetPocket, t: f64, summary: bool) ->
         out["outline_shape"] = json!(summary_outline_shape(&p.region.outer)?);
     } else {
         out["outline"] = json!(p.region.outer.polyline(1e-3).iter().map(pt).collect::<Vec<_>>());
+        out["outline_shape"] = json!(loop_shape(&p.region.outer));
         out["cutouts"] = json!(p.region.holes.iter().map(|h| h.polyline(1e-3).iter().map(pt).collect::<Vec<_>>()).collect::<Vec<_>>());
     }
     Ok(out)
