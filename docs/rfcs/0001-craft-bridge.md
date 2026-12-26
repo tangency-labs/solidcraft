@@ -6,6 +6,7 @@
 | Started | 2026-11-07 |
 | Apps | SolidCraft, CamCraft, PCBCraft |
 | Discussion | the pull request that adds this file, then an issue per phase |
+| Revised by | [RFC 0020](0020-manufacture-workspace.md) for CAM only |
 
 Nothing here is built yet.
 
