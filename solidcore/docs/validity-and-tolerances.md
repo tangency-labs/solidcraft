@@ -521,6 +521,12 @@ and the tolerance pass.
 
 **Open.**
 - Gaps are sampled (20 samples), not enclosed; every growth path of §8 rests on them.
+- A file import raises an edge's tolerance over a trim by a sampled distance, not an enclosed one: for
+  every trim a face is read with (`Kernel::with_sampled_trim_raise`), and, where the faces of a part
+  with very long edges are sewn, for the trims of those edges (`Kernel::with_long_trims_sampled`). A
+  proof fast enough for them removes both.
+- In every command, the proof of a trim of an edge of more than 4,096 knots stops at a number of
+  pieces (`trim_raise_distance`). Where they run out, the raise is the measured one.
 - No growth is recorded on the body. Imported data (the healer, the stitch) grows to the gap; a
   construction refuses a measured gap past the tolerances its two inputs certify
   (`ToleranceGrowthPastBound`, or `EdgeMergeOverreaches` in the imprint), and the lens collapse

@@ -4664,6 +4664,53 @@ fn a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_p
     }
 }
 
+/// [`solidcore_ops::chamfers_cut_past`] counts a chamfer of one edge asked to keep edges that is
+/// wider than a face beside it and cuts past it all the same: here a rail 1 wide and 0.5 high,
+/// chamfered 2, both its faces narrower. A chamfer that fits them (0.25, and 0.5, the side face's
+/// whole height), one asked to roll past, and one ending on a low step's foot are not counted.
+#[test]
+fn chamfers_cut_past_counts_the_chamfers_that_cannot_keep_an_edge() {
+    all_fixes();
+    let cut = |top_from: f64, h: f64, d: f64, overflow: EdgeOverflow| {
+        let b = prism(
+            &[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 10.0),
+                (10.0, 10.0),
+                (10.0, 10.0 + h),
+                (top_from, 10.0 + h),
+                (top_from, 10.0),
+                (0.0, 10.0),
+            ],
+            20.0,
+        );
+        let e = edge_at(&b, [10.0, 10.0 + h, 10.0]);
+        let options = BlendOptions {
+            edge_overflow: overflow,
+            ..BlendOptions::default()
+        };
+        let before = chamfers_cut_past();
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[d],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("rail from {top_from}, h {h}, d {d}: {e:?}"));
+        chamfers_cut_past() - before
+    };
+    assert_eq!(cut(9.0, 0.5, 2.0, EdgeOverflow::KeepEdges), 1);
+    assert_eq!(cut(9.0, 0.5, 2.0, EdgeOverflow::RollPast), 0);
+    assert_eq!(cut(9.0, 0.5, 0.25, EdgeOverflow::KeepEdges), 0);
+    assert_eq!(cut(9.0, 0.5, 0.5, EdgeOverflow::KeepEdges), 0);
+    // the top 5 wide: only the side is narrower, and the chamfer ends on its foot
+    assert_eq!(cut(5.0, 0.5, 2.0, EdgeOverflow::KeepEdges), 0);
+}
+
 /// The same chamfer keeping the foot of a low step, where a notch splits the
 /// step's top edge. It takes `d h / 2` along the picked span only, and the
 /// span past the notch stays sharp.
