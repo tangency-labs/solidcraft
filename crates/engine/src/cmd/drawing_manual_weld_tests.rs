@@ -368,6 +368,140 @@ fn switching_the_drafting_profile_redraws_the_weld_symbol_and_invalidates_the_sc
     assert_ne!(group(&three_mm), iso_mm_items, "length_decimals change redraws the weld symbol");
 }
 
+/// What the first sheet draws of weld annotation `weld` once its fonts and lines are ready.
+fn symbol_items(s: &mut Session, weld: &str) -> Vec<solidcraft_geom::paper::Item> {
+    let (sheet, weld) = (s.drawing("test").unwrap().sheets[0].id, ids::decode(weld).unwrap());
+    let mut answer = crate::drawing_scene::extract(s, sheet).unwrap();
+    while crate::drawing_scene::step(s) || answer.waiting_for_fonts {
+        answer = crate::drawing_scene::extract(s, sheet).unwrap();
+    }
+    let answer = crate::drawing_scene::extract(s, sheet).unwrap();
+    answer.scene.groups.iter().find(|g| g.object == weld && g.kind == ObjectKind::WeldAnnotation).unwrap().items.clone()
+}
+
+/// The open drawing's profile as `drawing.inspect` gives it, under the id `shop`.
+fn shop_copy(s: &mut Session) -> Value {
+    let mut copy = run(s, "drawing.inspect", json!({}))["profile"].clone();
+    (copy["id"], copy["name"]) = (json!("shop"), json!("Shop"));
+    copy
+}
+
+/// #40775: a company's copy of the ASME profile draws the AWS symbols the built-in draws, its
+/// `weld_symbols` alone switches them, and one undo brings each change back.
+#[test]
+fn a_copy_of_the_asme_profile_keeps_its_aws_symbols_under_any_id() {
+    let (mut s, view, top, _) = fixture();
+    let weld = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}))["weld"].clone();
+    let weld = weld.as_str().unwrap();
+    let saved = |s: &Session| s.drawing("test").unwrap().to_json().unwrap();
+    let (iso_drawing, iso) = (saved(&s), symbol_items(&mut s, weld));
+
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    let (asme_drawing, aws) = (saved(&s), symbol_items(&mut s, weld));
+    assert_ne!(aws, iso);
+    let mut shop = shop_copy(&mut s);
+    let set = run(&mut s, "drawing.set", json!({"profile": shop}));
+    assert_eq!((&set["profile"]["id"], &set["profile"]["weld_symbols"]), (&json!("shop"), &json!("aws_a2_4")));
+    assert_eq!(run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": weld}))["drawn_to"], "aws_a2_4_2020");
+    assert_eq!(symbol_items(&mut s, weld), aws, "the copy draws the built-in's symbol");
+    let shop_drawing = saved(&s);
+
+    // Nothing else of the profile changes, so the sheet is drawn again for this field alone.
+    shop["weld_symbols"] = json!("iso2553");
+    run(&mut s, "drawing.set", json!({"profile": shop}));
+    assert_eq!(run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": weld}))["drawn_to"], "iso2553_2019_a");
+    assert_ne!(symbol_items(&mut s, weld), aws);
+
+    for (drawing, items) in [(shop_drawing, &aws), (asme_drawing, &aws), (iso_drawing, &iso)] {
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(saved(&s), drawing);
+        assert_eq!(&symbol_items(&mut s, weld), items);
+    }
+}
+
+/// A drawing 0.73.0 saved (drawing format 34, no `weld_symbols`) opens with the symbols that release
+/// drew by the profile's id: AWS A2.4 with the built-in ASME profile, ISO 2553 with any other, the
+/// drawing's own copy of the ASME profile included. The next save names what it shows.
+#[test]
+fn a_drawing_saved_by_0_73_0_keeps_its_weld_symbols() {
+    let (mut s, view, top, _) = fixture();
+    let weld = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}))["weld"].clone();
+    let weld = weld.as_str().unwrap();
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    let shop = shop_copy(&mut s);
+    for (profile, id, drawn_to, symbols) in [
+        (json!("iso_129_1"), "iso_129_1", "iso2553_2019_a", "iso2553"),
+        (json!("asme_y14_5"), "asme_y14_5", "aws_a2_4_2020", "aws_a2_4"),
+        (shop, "shop", "iso2553_2019_a", "iso2553"),
+    ] {
+        run(&mut s, "drawing.set", json!({"profile": profile}));
+        let mut file: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+        file["format"] = json!(solidcraft_doc::format::DRAWING.format_string(34));
+        file.as_object_mut().unwrap().remove("format_pending");
+        assert!(file["drafting_profile"].as_object_mut().unwrap().remove("weld_symbols").is_some());
+        let opened = Drawing::from_json(&file.to_string()).unwrap();
+        assert!(opened.newer_file.is_none() && opened.load_warnings.is_empty(), "{id}");
+        s.doc_mut().put_drawing(Arc::new(opened));
+
+        let read = run(&mut s, "drawing.inspect", json!({}));
+        assert_eq!((&read["profile"]["id"], &read["profile"]["weld_symbols"]), (&json!(id), &json!(symbols)));
+        assert_eq!(read["profile_differs_from_library"], Value::Null, "{id}");
+        assert_eq!(run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": weld}))["drawn_to"], drawn_to, "{id}");
+        let shown = symbol_items(&mut s, weld);
+        let mut named = read["profile"].clone();
+        named["weld_symbols"] = json!(if symbols == "iso2553" { "aws_a2_4" } else { "iso2553" });
+        run(&mut s, "drawing.set", json!({"profile": named}));
+        assert_ne!(symbol_items(&mut s, weld), shown, "{id}: the other standard draws another symbol");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(symbol_items(&mut s, weld), shown, "{id}");
+        let saved: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+        assert_eq!(saved["drafting_profile"]["weld_symbols"], symbols, "{id}");
+    }
+}
+
+/// RFC 0025 4.6: the profile draws the symbols, and `drawing.check` names each one that differs from
+/// the design's own weld standard, changing nothing.
+#[test]
+fn the_check_names_weld_symbols_that_differ_from_the_designs_standard() {
+    let (mut s, view, top, _) = fixture();
+    let weld = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}))["weld"].clone();
+    let schema = output_schema_for::<crate::schema::drawing_check::CheckResult>();
+    let mut mismatches = |s: &mut Session| -> Vec<String> {
+        let (doc, steps) = (s.doc.clone(), s.undo.len());
+        let reply = run(s, "drawing.check", json!({}));
+        assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+        assert!(Arc::ptr_eq(&s.doc, &doc) && s.undo.len() == steps, "the check changes nothing");
+        let findings = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "weld_standard_mismatch");
+        findings
+            .map(|f| {
+                assert_eq!(f["object"], json!({"kind": "weld_annotation", "id": weld}));
+                f["why"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    };
+    let drawn_to = |s: &mut Session| run(s, MANUAL_WELD_INSPECT, json!({"weld": weld}))["drawn_to"].clone();
+    assert!(mismatches(&mut s).is_empty(), "the design has no standard");
+
+    // An AWS design on the default ISO profile: the sheet stays ISO 2553 and the check says so.
+    run(&mut s, "weld.standard", json!({"standard": "aws_a2_4_2020"}));
+    assert_eq!(drawn_to(&mut s), "iso2553_2019_a");
+    let why = mismatches(&mut s);
+    assert_eq!(why, ["it is drawn to ISO 2553 system A, as the drawing's profile says (weld_symbols), but the design's weld standard is AWS A2.4"]);
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    assert!(mismatches(&mut s).is_empty());
+
+    // An ISO design: the ASME profile differs, and so does the other ISO system, the symbol's own.
+    run(&mut s, "weld.standard", json!({"standard": "iso2553_2019_b"}));
+    let why = mismatches(&mut s);
+    assert_eq!(why, ["it is drawn to AWS A2.4, as the drawing's profile says (weld_symbols), but the design's weld standard is ISO 2553 system B"]);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    let why = mismatches(&mut s);
+    assert_eq!(why, ["it is drawn to ISO 2553 system A, as the symbol says (system_b), but the design's weld standard is ISO 2553 system B"]);
+    run(&mut s, MANUAL_WELD_EDIT, json!({"weld": weld, "set": {"system_b": true}}));
+    assert_eq!(drawn_to(&mut s), "iso2553_2019_b");
+    assert!(mismatches(&mut s).is_empty());
+}
+
 #[test]
 fn move_delete_cascade_and_svg_dxf_export() {
     let (mut s, view, top, _) = fixture();

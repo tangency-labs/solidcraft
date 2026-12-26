@@ -18,12 +18,14 @@ use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::coverage;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::fields::Values;
+use solidcraft_doc::drawing::weld::{WeldAnnotation, drawn_convention};
 use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::{Aabb2, EPS};
 
 use super::CommandSpec;
+use super::weld::AWS;
 use crate::drawing_dimension_paper::{path_over, shares_area};
 use crate::drawing_scene::{SheetObject, SheetScene, Status as ViewStatus, TableState, ViewState};
 use crate::drawing_view::Room;
@@ -46,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Drawing",
     .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature|weld_annotation, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame, datum feature or weld annotation that can't be drawn, a flat pattern view that leaves its perforations' holes out, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), outside_sheet (a view or an automatically placed view label outside the drawing space or over the title block; other objects off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it, or a note whose text, or a parts list whose outline, has a view's lines or fills in it, the note's own view included: a note's leader, a view's blank paper and a view shaded without its edges don't count; why lists the views' ids in numeric order; edge and corner contact is allowed), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too); a frame, datum feature or weld annotation's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
+    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature|weld_annotation, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame, datum feature or weld annotation that can't be drawn, a flat pattern view that leaves its perforations' holes out, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), outside_sheet (a view or an automatically placed view label outside the drawing space or over the title block; other objects off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it, or a note whose text, or a parts list whose outline, has a view's lines or fills in it, the note's own view included: a note's leader, a view's blank paper and a view shaded without its edges don't count; why lists the views' ids in numeric order; edge and corner contact is allowed), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too), weld_standard_mismatch (a weld annotation drawn to another standard than the design's own, set by weld.standard: the drawing's drafting profile chooses ISO 2553 or AWS A2.4 (weld_symbols), and the annotation its ISO system (system_b); a design without a standard has none); a frame, datum feature or weld annotation's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
@@ -459,16 +461,41 @@ fn gdt(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     out
 }
 
-/// The weld annotations in views on `sheets` whose model reference is lost, ambiguous or suppressed.
+/// The weld annotations in views on `sheets` whose model reference is lost, ambiguous or
+/// suppressed, and those drawn to another standard than the design's own.
 fn weld(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let on = |view: u64| d.view(view).map(|v| v.sheet).filter(|sheet| sheets.contains(sheet));
-    d.weld_annotations
-        .iter()
-        .filter_map(|w| {
-            let sheet = on(w.view)?;
-            status_finding(sheet, object(CheckedKind::WeldAnnotation, w.id), s.doc.resolve_weld(&s.model, d, w).0)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for w in d.weld_annotations.iter() {
+        let Some(sheet) = on(w.view) else { continue };
+        let named = object(CheckedKind::WeldAnnotation, w.id);
+        out.extend(status_finding(sheet, named.clone(), s.doc.resolve_weld(&s.model, d, w).0));
+        out.extend(weld_mismatch(s, d, w).map(|why| finding(FindingKind::WeldStandardMismatch, sheet, named, why)));
+    }
+    out
+}
+
+/// Why weld annotation `w` differs from the design's weld standard (RFC 0025 4.6), or none: where
+/// the design has no standard, or the view draws another design, on which no symbol is drawn. The
+/// profile's choice, or the symbol's own system, stands; this only says so.
+fn weld_mismatch(s: &Session, d: &Drawing, w: &WeldAnnotation) -> Option<String> {
+    let design = s.doc.weld_standard.as_deref()?;
+    if crate::drawing_view::centre_on_another_design(d, w.view) {
+        return None;
+    }
+    let profile = d.drafting_profile();
+    let drawn = super::drawing_manual_weld::standard_word(drawn_convention(profile, w.system_b));
+    if drawn == design {
+        return None;
+    }
+    let name = |standard: &str| match standard {
+        AWS => "AWS A2.4",
+        "iso2553_2019_b" => "ISO 2553 system B",
+        _ => "ISO 2553 system A",
+    };
+    // Between ISO 2553's two systems the symbol chooses, not the profile.
+    let by = if drawn == AWS || design == AWS { "as the drawing's profile says (weld_symbols)" } else { "as the symbol says (system_b)" };
+    Some(format!("it is drawn to {}, {by}, but the design's weld standard is {}", name(drawn), name(design)))
 }
 
 /// The title block fields on `sheets` with no value, the cells whose typed text hides one, the

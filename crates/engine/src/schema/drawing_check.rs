@@ -52,6 +52,9 @@ pub enum FindingKind {
     InvalidFrame,
     /// A datum feature whose letters another datum feature has too.
     DuplicateDatum,
+    /// A weld annotation drawn to another weld symbol standard than the design's own
+    /// (`weld.standard`).
+    WeldStandardMismatch,
 }
 
 impl FindingKind {
@@ -72,6 +75,7 @@ impl FindingKind {
         FindingKind::MissingDatum,
         FindingKind::InvalidFrame,
         FindingKind::DuplicateDatum,
+        FindingKind::WeldStandardMismatch,
     ];
 }
 

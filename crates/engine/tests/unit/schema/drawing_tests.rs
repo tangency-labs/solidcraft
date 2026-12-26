@@ -22,6 +22,23 @@ fn profile_settings_accept_ids_or_complete_validated_copies() {
     }
 }
 
+/// A profile record names its weld symbols in the schema's own words, may leave them out as 0.73.0
+/// saved it, and is refused with any other word, by the schema as by the command.
+#[test]
+fn a_profile_record_takes_the_schemas_weld_symbols() {
+    let union = input_schema_for::<ProfileParam>();
+    let record = &union.as_value()["oneOf"][1];
+    assert_eq!(record["properties"]["weld_symbols"]["enum"], json!(["iso2553", "aws_a2_4"]));
+    let mut profile = serde_json::to_value(solidcraft_doc::drafting_profile::DraftingProfile::default()).unwrap();
+    let taken = |profile: &Value| (conforms(union.as_value(), record, profile), serde_json::from_value::<ProfileParam>(profile.clone()).is_ok());
+    for (word, fits) in [(json!("iso2553"), true), (json!("aws_a2_4"), true), (json!("aws_a2_4_2020"), false), (Value::Null, false)] {
+        profile["weld_symbols"] = word;
+        assert_eq!(taken(&profile), (fits, fits), "{profile}");
+    }
+    profile.as_object_mut().unwrap().remove("weld_symbols");
+    assert_eq!(taken(&profile), (true, true), "left out");
+}
+
 #[test]
 fn schemas_and_the_key_check_agree() {
     let create = [

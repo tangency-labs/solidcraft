@@ -4477,8 +4477,9 @@ struct Inputs {
     datums: Vec<Arc<solidcraft_doc::drawing::gdt::DatumFeature>>,
     /// The weld annotations in the views, with what each draws from.
     welds: Vec<Arc<solidcraft_doc::drawing::weld::WeldAnnotation>>,
-    /// The drafting profile id and length decimals when the sheet has weld annotations.
-    weld_profile: Option<(String, u8)>,
+    /// What the drafting profile gives weld annotations, when the sheet has any: the standard they
+    /// are drawn to and the length decimals.
+    weld_profile: Option<(solidcraft_doc::drafting_profile::WeldSymbols, u8)>,
     gdt_standard: solidcraft_geom::gdt::Standard,
     /// Views whose centre references cannot be read from the host design.
     centre_foreign_views: Vec<u64>,
@@ -4706,7 +4707,7 @@ impl Cache {
         let welds: Vec<_> = d.weld_annotations.iter().filter(|w| ids.contains(&w.view)).cloned().collect();
         let weld_profile = (!welds.is_empty()).then(|| {
             let profile = d.drafting_profile();
-            (profile.id.clone(), profile.length_decimals)
+            (profile.weld_symbols, profile.length_decimals)
         });
         let automatic =
             d.views.iter().filter(|view| ids.contains(&view.id)).filter_map(|view| view.centre_marks.clone().map(|rule| (view.id, rule))).collect();
