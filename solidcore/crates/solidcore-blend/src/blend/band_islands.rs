@@ -123,7 +123,7 @@ pub fn bored_beside_holes(
     let mut found: Vec<BandIsland> = Vec::new();
     for &(e, r) in picked {
         let width = band_width(r, wedge_at_middle(k, b, e)?) * BAND_MARGIN;
-        if !(width.is_finite() && width > 0.0) || !is_concave_edge(k, b, e)? {
+        if !(width.is_finite() && width > 0.0 && is_concave_edge(k, b, e)?) {
             continue;
         }
         for face in edge::faces(b, e, None)? {
