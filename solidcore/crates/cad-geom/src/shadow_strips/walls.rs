@@ -18,7 +18,7 @@ use crate::vec_geom::{EPS, Vec3Geom as _};
 
 /// How many of a blocker's outline errors off the wall it is looked up. Closer, a blocker that
 /// ends at the wall could be missed.
-const OFF: f64 = 3.0;
+pub(super) const OFF: f64 = 3.0;
 
 /// A stretch of wall no longer than this is not divided.
 const SHORT: f64 = 0.05;
@@ -103,6 +103,7 @@ pub(super) fn stuck(
             .any(|&e| (height_at(e, right) - height_at(e, left)).abs() > SAME_LIMIT)
             || over.iter().any(|b| !b.level);
         let long = (right - left) * wall.course.scale() > SHORT;
+        out.divided |= sloping && long;
         let parts = if sloping && long { tol.steps.max(1) } else { 1 };
         let width = (right - left) / parts as f64;
         for part in 0..parts {
@@ -145,6 +146,14 @@ pub(super) fn stuck(
         .sum();
     out.unsure = (any - out.blocked).max(0.0);
     Ok(out)
+}
+
+/// The rectangle of the picture the wall's surface lies in: the line or circle it is walked
+/// along, from which every blocker is looked up no further than its offset. `None` when the
+/// wall can't be used.
+pub(super) fn footprint(wall: &Patch, view: &View, tol: &Tolerances) -> Option<[[f64; 2]; 2]> {
+    let (min, max) = Wall::of(wall, view, tol)?.reach(0.0);
+    Some([min, max])
 }
 
 fn count(n: usize) -> u32 {
@@ -639,7 +648,7 @@ impl Tally {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeSet;
     use std::f64::consts::{PI, TAU};
 
@@ -656,7 +665,7 @@ mod tests {
     use crate::vec_geom::Vec3Geom as _;
 
     /// A patch as a caller gives it, its outline no surer than [`SAG`].
-    fn read(patch: Patch) -> Patch {
+    pub(in super::super) fn read(patch: Patch) -> Patch {
         Patch {
             error: SAG,
             ..patch
@@ -664,18 +673,18 @@ mod tests {
     }
 
     /// The wall x = 10 with these corners as (y, z), the material at smaller x.
-    fn wall(corners: &[(f64, f64)]) -> Patch {
+    pub(in super::super) fn wall(corners: &[(f64, f64)]) -> Patch {
         let corners: Vec<Vec3> = corners.iter().map(|&(y, z)| v(10.0, y, z)).collect();
         read(flat(v(1.0, 0.0, 0.0), &corners))
     }
 
     /// A rectangle of the wall x = 10.
-    fn upright_wall(y0: f64, y1: f64, z0: f64, z1: f64) -> Patch {
+    pub(in super::super) fn upright_wall(y0: f64, y1: f64, z0: f64, z1: f64) -> Patch {
         wall(&[(y0, z0), (y1, z0), (y1, z1), (y0, z1)])
     }
 
     /// A level face in front of that wall, over x 10 to 40.
-    fn shelf(face: usize, z: f64, y0: f64, y1: f64, up: bool) -> Patch {
+    pub(in super::super) fn shelf(face: usize, z: f64, y0: f64, y1: f64, up: bool) -> Patch {
         read(Patch {
             face,
             ..rect(z, 10.0, 40.0, y0, y1, up)
@@ -746,7 +755,7 @@ mod tests {
     }
 
     /// A full circle about the Z axis, no further than `within` from it.
-    fn circle(radius: f64, z: f64, within: f64) -> Vec<Vec3> {
+    pub(in super::super) fn circle(radius: f64, z: f64, within: f64) -> Vec<Vec3> {
         let (x, y) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0));
         arc_within(within, v(0.0, 0.0, z), radius, x, y, 0.0, TAU)
     }
