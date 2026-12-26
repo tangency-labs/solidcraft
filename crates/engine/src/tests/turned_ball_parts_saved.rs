@@ -58,6 +58,21 @@ fn turned_ball_parts_joined_by_0_70_0_reopen_as_saved() {
     reopens("whole-0.70.0", ball_without(0.0), 1);
 }
 
+/// Balls of radius 5 and 6.966684857531779 joined, whose circle passes beside a pole of the first,
+/// with a fillet of 0.25 on one piece of their neck, saved by 0.70.0 (#38972). The join is made
+/// with the balls as they lie, so the neck has the edge the fillet is on: the design opens and
+/// rebuilds to the same body, with nothing said.
+#[test]
+fn a_fillet_on_the_neck_of_balls_joined_by_0_70_0_reopens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/balls-neck-fillet-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    holds(&mut s, "shown as saved", 1_578.408_675_485_820_6, 5);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "the same body: {said:?}");
+    holds(&mut s, "rebuilt", 1_578.408_675_485_820_6, 5);
+}
+
 /// Joins that build only with a pole kept off the merged face (#38337): the first ball turned
 /// about z, y and z.
 ///

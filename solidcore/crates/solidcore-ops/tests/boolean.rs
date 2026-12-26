@@ -19676,6 +19676,123 @@ fn balls_a_hair_apart_never_give_an_operand_back() {
     }
 }
 
+/// Balls of radii `r` about (0, 0, 5) and `s` with its centre `d` along the unit vector `n` from
+/// there: the union, the common part and the difference, in both orders, are valid solids with
+/// the volumes worked out here (#33616).
+///
+/// The spheres meet in the plane `h = (d² + r² − s²) / 2d` from the first centre. The common part
+/// is the cap of the first ball past that plane, `r − h` high, and the cap of the second before
+/// it, `s − (d − h)` high; a cap of height `t` of a ball of radius `r` is `π t² (3r − t) / 3`.
+/// For `r = s`, `h = d / 2` and both caps are `t = (2r − d) / 2` high, `3r − t = (4r + d) / 2`, so
+/// the common part is `2 · π (2r − d)² / 4 · (4r + d) / 2 / 3 = π (4r + d)(2r − d)² / 12`. The
+/// union is both balls less the common part and each difference its ball less the common part,
+/// so the union and the common part make both balls together. Where they lie is held the same
+/// way: the first moments (volume times centroid) of the union and the common part add up to
+/// those of the balls about their own centres, and the difference's and the common part's to
+/// the first ball's, so a body moved off its place shows.
+#[allow(clippy::panic)] // a test helper: the failure names its case
+fn balls_apart_are_exact([r, s]: [f64; 2], n: [f64; 3], d: f64) {
+    let ball = |r: f64| 4.0 / 3.0 * PI * r * r * r;
+    let cap = |r: f64, t: f64| PI * t * t * (3.0 * r - t) / 3.0;
+    let h = 0.5 * ((r - s) * (r + s) / d + d);
+    let lens = cap(r, r - h) + cap(s, s - (d - h));
+    let centres = [[0.0, 0.0, 5.0], [d * n[0], d * n[1], 5.0 + d * n[2]]];
+    let slack = 1e-8 * ball(r.max(s)) * (5.0 + r.max(s));
+    for first_a in [true, false] {
+        let what = format!("radii {r} {s}, {d:e} along {n:?}, A first {first_a}");
+        let run = |op: BooleanOp, want: f64| {
+            let a = make_sphere(centres[0], r).unwrap();
+            let b = make_sphere(centres[1], s).unwrap();
+            let (x, y) = if first_a { (a, b) } else { (b, a) };
+            let body = boolean(x, y, op)
+                .unwrap_or_else(|e| panic!("{op:?}, {what}: {e:?}"))
+                .unwrap_or_else(|| panic!("{op:?}, {what}: empty"));
+            assert!(body.is_manifold_solid().unwrap(), "{op:?}, {what}");
+            assert!(
+                body.check(CheckLevel::All).unwrap().is_valid(),
+                "{op:?}, {what}: the body check fails"
+            );
+            let v = body.volume(1e-10).unwrap();
+            assert!(
+                (v - want).abs() <= 1e-9 * ball(r.max(s)),
+                "{op:?}, {what}: {v} against {want}"
+            );
+            let centroid = body.mass_properties(1e-10).unwrap().centroid;
+            (v, centroid.map(|c| v * c))
+        };
+        let (union, union_moment) = run(BooleanOp::Union, ball(r) + ball(s) - lens);
+        let (common, common_moment) = run(BooleanOp::Intersect, lens);
+        let (first, centre) = if first_a {
+            (r, centres[0])
+        } else {
+            (s, centres[1])
+        };
+        let (_, left_moment) = run(BooleanOp::Subtract, ball(first) - lens);
+        assert!(
+            (union + common - ball(r) - ball(s)).abs() <= 2e-9 * ball(r.max(s)),
+            "{what}: {union} and {common} are not both balls"
+        );
+        for axis in 0..3 {
+            let both = ball(r) * centres[0][axis] + ball(s) * centres[1][axis];
+            let off = union_moment[axis] + common_moment[axis] - both;
+            assert!(off.abs() <= slack, "{what}: both balls, axis {axis}: {off}");
+            let off = left_moment[axis] + common_moment[axis] - ball(first) * centre[axis];
+            assert!(
+                off.abs() <= slack,
+                "{what}: the first ball, axis {axis}: {off}"
+            );
+        }
+    }
+}
+
+/// Two equal balls of radius 5 a hair apart, square to their pole axis (y) and slanted to it
+/// ((2, −6, 3) / 7, a unit vector: 4 + 36 + 9 = 49). Along y the circle they meet in runs beside
+/// the poles and the seams of both: at 3e-5 every operation was refused, and most of the others
+/// gave bodies the check fails.
+#[test]
+fn balls_a_hair_apart_are_joined_cut_and_intersected() {
+    all_fixes();
+    for d in [1.1e-5, 1.2e-5, 1.6e-5, 2e-5, 3e-5, 5e-5, 1e-4] {
+        balls_apart_are_exact([5.0; 2], [0.0, 1.0, 0.0], d);
+        balls_apart_are_exact([5.0; 2], [2.0 / 7.0, -6.0 / 7.0, 3.0 / 7.0], d);
+    }
+}
+
+/// Which way two balls lie apart decides nothing: along x, where the circle crosses the seams
+/// beside the poles; along the poles' own axis z, which was right already and stays so; along
+/// (0.6, 0, 0.8), the same; and along (0, 0.96, 0.28).
+#[test]
+fn balls_a_hair_apart_are_alike_in_every_direction() {
+    all_fixes();
+    for n in [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.6, 0.0, 0.8],
+        [0.0, 0.96, 0.28],
+    ] {
+        for d in [1.1e-5, 3e-5, 5e-5] {
+            balls_apart_are_exact([5.0; 2], n, d);
+        }
+    }
+}
+
+/// Balls farther apart than a hair whose circle still passes a pole closely for their size: 1e-4
+/// of the radius, at radii 5 and 50, where the common part and the difference failed the check;
+/// a small pair; and radii 3e-5 apart, whose circle lies a third of the way up the ball
+/// (5 · 3e-5 / 9e-5 = 1.67).
+#[test]
+fn balls_whose_circle_passes_beside_a_pole_are_joined_cut_and_intersected() {
+    all_fixes();
+    for (radii, d) in [
+        ([5.0, 5.0], 1e-3),
+        ([50.0, 50.0], 1e-2),
+        ([0.5, 0.5], 1e-4),
+        ([5.0, 5.0 - 3e-5], 9e-5),
+    ] {
+        balls_apart_are_exact(radii, [0.0, 1.0, 0.0], d);
+    }
+}
+
 /// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
 /// atan(s) about the x axis): the wedge under the half of the top where y < 0, of volume
 /// 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the tolerance of the
