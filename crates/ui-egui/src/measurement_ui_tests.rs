@@ -1264,6 +1264,38 @@ fn a_kept_measurement_is_lit_renamed_picked_again_and_deleted_from_its_list() {
     assert_painted(&mut h, &["KEPT (3)", "Stop gap", "0.300 mm"], &[]);
 }
 
+/// With another row picked in the list, the view lights what that one measures from the first
+/// frame on, never what the row before measured.
+#[test]
+fn picking_another_kept_measurement_lights_it_at_once() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let ids: Vec<_> = h.app.session.doc.measurements.iter().map(|m| m.id).collect();
+    let lit = |h: &Harness| -> Vec<String> {
+        let faces = h.app.highlighted().into_iter().filter_map(|s| if let Sel::Face { body, .. } = s { Some(body) } else { None });
+        faces.collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    };
+    let bodies = [["Pin", "Plate"], ["Plate", "Stop"]];
+    press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    assert_eq!((crate::kept_measurements::chosen(&h), lit(&h)), (Some(ids[0]), bodies[0].map(String::from).to_vec()));
+    for next in [1, 0] {
+        let row = json!({"handle": format!("dialog:list:kept_{}", ids[next])});
+        h.step(&json!({"move": row})).unwrap();
+        let [x, y] = h.at(&row).unwrap();
+        let pos = egui::pos2(x as f32, y as f32);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut events = vec![vec![button(true)], vec![button(false)], vec![], vec![], vec![]];
+        for (i, events) in events.drain(..).enumerate() {
+            h.frame_with(events);
+            let now = crate::kept_measurements::chosen(&h).unwrap();
+            let which = usize::from(now == ids[1]);
+            assert_eq!(lit(&h), bodies[which], "frame {i} with measurement {which} picked");
+        }
+        assert_eq!(crate::kept_measurements::chosen(&h), Some(ids[next]));
+        h.frames(30);
+    }
+}
+
 /// Measure's "Area inside several edges" option (#37717): off, a third pick starts over; on, the
 /// edges round an opening add up to the area inside and the perimeter. It and the spacing option
 /// turn each other off.

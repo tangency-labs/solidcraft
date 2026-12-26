@@ -400,10 +400,13 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
         host.show([Field::content("measure_kept_failed", Content::Error(e))]);
     }
 
-    let lit: Vec<Sel> = match &chosen_row {
-        Some((_, Some(row))) => measured_items(row).iter().flat_map(|sel| crate::viewport::grouped_selection(&app.session, sel)).collect(),
-        _ => Vec::new(),
+    // The row just clicked counts already: the view is painted before the list in the next frame.
+    let next = match clicked.filter(|_| acted.is_none()).and_then(|i| design.measurements.get(i)) {
+        Some(kept) => Some(kept).filter(|kept| picked != Some(kept.id)),
+        None => chosen_row.as_ref().map(|(kept, _)| *kept),
     };
+    let items = next.and_then(shown).map(measured_items).unwrap_or_default();
+    let lit: Vec<Sel> = items.iter().flat_map(|sel| crate::viewport::grouped_selection(&app.session, sel)).collect();
     if app.kept_measurements.lit != lit {
         app.kept_measurements.lit = lit;
         // The view was painted before the list.
@@ -529,6 +532,12 @@ pub(crate) fn settle(h: &mut crate::scenario::Harness) {
 #[cfg(test)]
 pub(crate) fn hold(h: &crate::scenario::Harness) -> Arc<std::sync::Mutex<()>> {
     h.app.kept_measurements.held.clone()
+}
+
+/// The measurement picked in the list.
+#[cfg(test)]
+pub(crate) fn chosen(h: &crate::scenario::Harness) -> Option<ObjectId> {
+    h.app.dialog.as_ref()?.kept_measurements.chosen.as_ref().map(|c| c.id)
 }
 
 /// Whether a measuring runs.
