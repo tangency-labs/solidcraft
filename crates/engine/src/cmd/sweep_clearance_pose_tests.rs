@@ -409,6 +409,38 @@ fn a_sweep_over_a_mesh_stays_within_its_memory_and_time() {
     }
 }
 
+/// A scan of 1000 loose triangles, half of them 2 mm past the side x = 10 of a cube and half as far past
+/// y = 10: its box meets the cube's, so its connected parts are asked for. Each triangle is one, of 6 +
+/// 7 * 3 = 27 numbers, and takes 8 bytes more while they are told apart: 224 bytes. The cube is one part.
+/// The pair is measured where there is that much room beside the triangles of both, and with less it is
+/// not, and never takes more than there is.
+#[test]
+fn loose_triangles_are_told_apart_in_the_room_of_their_pair() {
+    let mut s = Session::default();
+    block(&mut s, "Fixture", "Block", 0.0);
+    let block = s.world_state().unwrap().body("Block").unwrap().clone();
+    let (mut corners, first) = sheets([[12.0, 5.0, 1.0], [12.0, 6.0, 1.0], [12.0, 5.0, 1.005]], 500, Vec3::Z * 0.01);
+    corners.extend(sheets([[5.0, 12.0, 1.0], [6.0, 12.0, 1.0], [5.0, 12.0, 1.005]], 500, Vec3::Z * 0.01).0);
+    let triangles: Vec<[u32; 3]> = first.iter().copied().chain(first.iter().map(|t| t.map(|corner| corner + 1500))).collect();
+    let mut scan = block.clone();
+    (scan.name, scan.body) = ("Scan".into(), solidcraft_kernel::mesh_body(&corners, &triangles).unwrap());
+    let measured = |room: usize| {
+        let _limits = pose_counts::MeshLimitGuard::set(Some((usize::MAX, room)), None);
+        pose_counts::take_mesh_bytes();
+        let seen = between::seen_on_triangles(&block, &scan, 0.1, None);
+        (seen, pose_counts::take_mesh_bytes().1)
+    };
+    let (seen, whole) = measured(usize::MAX);
+    assert!(matches!(seen, Seen::Gap(g) if (g.distance - 2.0).abs() < 1e-9));
+    let sets = whole - 1001 * 216;
+    for room in [sets, sets + 1000 * 224 - 1] {
+        let (seen, taken) = measured(room);
+        assert!(matches!(seen, Seen::Unchecked) && taken == sets, "{room}: {taken}");
+    }
+    let (seen, taken) = measured(sets + 1000 * 224);
+    assert!(matches!(seen, Seen::Gap(g) if (g.distance - 2.0).abs() < 1e-9) && taken == whole, "{taken} {whole}");
+}
+
 /// `Block` (x 20 to 30, y 0 to 10) slides 19.5 mm along -x, 2 mm beside a rail. The design mirrors it
 /// and the rail in x = 0, so its image (x -30 to -20) comes to meet it: 1 mm is left between them at
 /// the end. A part placed twice leaves the image to the design itself, whose frame stands still. One

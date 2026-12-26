@@ -25,6 +25,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -233,7 +234,7 @@ fn same_mesh_body(a: &Body, b: &Body) -> bool {
 }
 
 /// The triangles of `set`, in its order.
-fn triangles(set: &TriangleSet) -> impl Iterator<Item = [Vec3; 3]> {
+fn triangles(set: &TriangleSet) -> impl Iterator<Item = [Vec3; 3]> + Clone {
     (0u32..).map_while(move |t| set.triangle(t))
 }
 
@@ -1175,17 +1176,35 @@ struct Side {
     /// How far they stand off its faces at most.
     off: f64,
     parts: OnceLock<Vec<TrianglePart>>,
+    /// The most room there was when they could not be worked out in it (bytes).
+    too_little: AtomicUsize,
 }
 
 impl Side {
-    /// Its connected parts, worked out once.
-    fn parts(&self) -> &[TrianglePart] {
-        self.parts.get_or_init(|| triangle_parts(triangles(&self.set)))
+    fn new(set: TriangleSet, off: f64) -> Self {
+        Side { set, off, parts: OnceLock::new(), too_little: AtomicUsize::new(0) }
+    }
+
+    /// Its connected parts, worked out once. `None` where that takes more than `room` bytes, which
+    /// is not tried again with no more of it.
+    fn parts(&self, room: usize) -> Option<&[TrianglePart]> {
+        if let Some(parts) = self.parts.get() {
+            return Some(parts);
+        }
+        if room <= self.too_little.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some(parts) = triangle_parts(triangles(&self.set), room) else {
+            self.too_little.store(room, Ordering::Relaxed);
+            return None;
+        };
+        Some(self.parts.get_or_init(|| parts))
     }
 
     /// What it takes (bytes).
     fn bytes(&self) -> usize {
-        self.set.estimated_bytes().saturating_add(self.parts.get().map_or(0, |parts| std::mem::size_of_val(parts.as_slice())))
+        let parts = self.parts.get().map_or(0, |parts| parts.capacity().saturating_mul(std::mem::size_of::<TrianglePart>()));
+        self.set.estimated_bytes().saturating_add(parts)
     }
 }
 
@@ -1211,7 +1230,8 @@ impl MeshSides {
     }
 
     /// The gap of a pair with a mesh body, as [`Self::seen`] tells it. A pair whose triangles take
-    /// more than there is room for is not measured.
+    /// more than there is room for, with their connected parts where those are asked for, is not
+    /// measured.
     fn measure(&mut self, a: &ModelBody, b: &ModelBody) -> Seen {
         let pair = [a.name.as_str(), b.name.as_str()];
         let (Some(of_a), Some(of_b)) = (self.side(a, &pair), self.side(b, &pair)) else { return Seen::Unchecked };
@@ -1245,7 +1265,9 @@ impl MeshSides {
             return Seen::MeshOverlap { off, sure };
         }
         for (outer, bounds, inner) in [(a, of_a, of_b), (b, of_b, of_a)] {
-            match holds(outer, bounds, inner, d.distance > off, ended) {
+            // The connected parts are worked out in what the pair leaves of its room.
+            let room = self.room.pair.saturating_sub(of_a.bytes().saturating_add(of_b.bytes()));
+            match holds(outer, bounds, inner, d.distance > off, room, ended) {
                 Some(true) => return Seen::MeshOverlap { off, sure: d.distance > off },
                 Some(false) => {}
                 None => return Seen::Unchecked,
@@ -1270,7 +1292,7 @@ impl MeshSides {
         } else {
             self.meshed(&b.body, chord)
         };
-        let side = made.map(|(mesh, off)| Arc::new(Side { set: TriangleSet::new(&mesh), off, parts: OnceLock::new() }));
+        let side = made.map(|(mesh, off)| Arc::new(Side::new(TriangleSet::new(&mesh), off)));
         let side = side.filter(|side| side.bytes() <= self.room.pair);
         self.kept.insert(b.name.clone(), Kept { of: b.body.weak_identity(), side: side.clone(), bytes: 0 });
         self.weigh(&b.name);
@@ -1410,9 +1432,9 @@ pub(super) fn closest_triangles(a: &TriangleSet, b: &TriangleSet, mut effort: Ef
 }
 
 /// Whether the body `outer`, whose triangles `bounds` are clear of `inner`'s, holds any of them;
-/// `far`: by more than the two sets stand off the faces. `None`: it cannot be told, or not before
-/// `ended` says so.
-fn holds(outer: &ModelBody, bounds: &Side, inner: &Side, far: bool, ended: impl FnMut() -> bool) -> Option<bool> {
+/// `far`: by more than the two sets stand off the faces. `None`: it cannot be told, or not in
+/// `room` bytes or before `ended` says so.
+fn holds(outer: &ModelBody, bounds: &Side, inner: &Side, far: bool, room: usize, ended: impl FnMut() -> bool) -> Option<bool> {
     let out = bounds.set.bounds();
     if !out.meets(&inner.set.bounds()) {
         return Some(false);
@@ -1421,7 +1443,7 @@ fn holds(outer: &ModelBody, bounds: &Side, inner: &Side, far: bool, ended: impl 
     // longer than one: there is a look at the time after each.
     let each = if outer.body.is_mesh() { bounds.set.len() } else { PAIRS_BETWEEN_LOOKS };
     let effort = Effort::new(NEAREST_PAIRS_TRIED, ended);
-    holds_part(outer, inner.parts().iter().filter(|part| part.within(&out)), far, each, effort)
+    holds_part(outer, inner.parts(room)?.iter().filter(|part| part.within(&out)), far, each, effort)
 }
 
 /// Whether the body `outer` holds one of `parts`, connected parts that its own triangles are clear
