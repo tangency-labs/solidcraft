@@ -1075,9 +1075,13 @@ fn keep_is_off_and_says_why_for_what_a_design_cant_keep() {
     let mut h = plate_pin_and_stop();
     let corner = Sel::Vertex { body: "Plate".into(), point: cad_values::Vec3::new(0.0, 0.0, 10.0) };
     let plane = Sel::Plane { name: "XY".into(), feature: None };
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 20})).unwrap();
+    let cut = Sel::CutFace { body: "Plate".into(), plane: 1, point: cad_values::Vec3::new(5.0, 20.0, 5.0) };
     for (picks, row, why) in [
         (vec![corner.clone()], "measure_item_0_0", "Points can't be kept yet"),
         (vec![plane.clone()], "measure_item_0_0", "Planes, axes and construction points can't be kept yet"),
+        (vec![cut.clone()], "measure_item_0_0", "The cut face of a section can't be kept"),
+        (vec![plane.clone(), cut], "distance", "Planes, axes and construction points can't be kept yet"),
         (vec![corner, plane], "distance", "Points can't be kept yet"),
     ] {
         press(&mut h, "measure:spacing");

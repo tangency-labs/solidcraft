@@ -152,6 +152,7 @@ fn not_kept(why: NotKept) -> &'static str {
         NotKept::Sketch => tr!("measure.keep_no_sketch"),
         NotKept::Construction => tr!("measure.keep_no_construction"),
         NotKept::Mesh => tr!("measure.keep_no_mesh"),
+        NotKept::CutFace => tr!("measure.keep_no_cut_face"),
     }
 }
 

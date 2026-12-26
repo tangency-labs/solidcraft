@@ -1553,6 +1553,8 @@ fn a_sections_cut_face_is_measured_and_never_kept() {
     let e = refusal(&mut s, "measurement.add", json!({"value": "area", "items": [face("Plate", [5.0, 20.0, 5.0])]}));
     assert!(e.contains("at that point"), "the place of the cut is no face of the body: {e}");
     assert!(std::sync::Arc::ptr_eq(&doc, &s.doc), "a refused call changes nothing");
+    let sel: crate::Sel = serde_json::from_value(cut).unwrap();
+    assert_eq!((s.measurement_refusal(&sel), s.measurement_item(&sel)), (Some(crate::NotKept::CutFace), Err(crate::NotKept::CutFace)));
 }
 
 /// A component inside another one is found by its path (its parent is a component, not a placement).
