@@ -738,9 +738,10 @@ pub fn default_sheet_name(name: &str) -> Option<String> {
     Some(tr!("ui.drawing_sheets.default_name", number = number))
 }
 /// A drawing sheet's name as the app shows it. The saved name stays as it is (#28975): files,
-/// scripts and a title block read that one, and so do the fields it is edited in.
+/// scripts and a title block read that one, and so do the fields it is edited in. A sheet someone
+/// called "Body2" keeps that name, so this does not use [`tr_name`].
 pub fn tr_sheet_name(name: &str) -> String {
-    default_sheet_name(name).unwrap_or_else(|| tr_name(name))
+    default_sheet_name(name).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(name).into_owned())
 }
 pub fn tr_diagnostic(text: &str) -> String {
     solidcraft_ui_text::locale().diagnostic(text)
@@ -1354,7 +1355,7 @@ mod tests {
         for (language, want) in [("de", "Blatt 2"), ("fr", "Feuille 2"), ("ja", "シート2"), ("en", "Sheet 2"), ("en-GB", "Sheet 2")] {
             let _language = scope(language);
             assert_eq!(tr_sheet_name("Sheet 2"), want, "{language}");
-            for typed in ["Sheet", "Sheet A", "Sheet 2b", "sheet 2", "Front plate"] {
+            for typed in ["Sheet", "Sheet A", "Sheet 2b", "sheet 2", "Front plate", "Body2", "Sketch1", "Untitled"] {
                 assert_eq!(tr_sheet_name(typed), typed, "{language}: typed");
             }
             assert_eq!(tr_name("Sheet 2"), "Sheet 2", "{language}: a body's name");

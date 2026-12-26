@@ -994,6 +994,7 @@ fn move_to_sheet_keeps_a_view_off_its_own_sheet_and_moves_a_lined_up_view_apart(
 /// same in every language (#28975).
 #[test]
 fn a_default_sheet_name_is_shown_in_the_interface_language_and_saved_as_it_was() {
+    crate::i18n::install();
     let _language = solidcraft_ui_text::scope("de");
     let (mut h, front, pane) = plate_and_detail_sheets();
     // The app bar names the view, not the sheet: a view's own default name is "Sheet 1" too.
