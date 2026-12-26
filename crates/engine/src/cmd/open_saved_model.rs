@@ -1338,33 +1338,40 @@ struct BuildsNow {
     stay: BTreeSet<String>,
 }
 
-/// What a step worked on that the saved model built and that fails in the rebuild.
+/// What a step that the saved model built worked on then, where the rebuild has not that work.
 struct WorkedOn {
     /// Its place in the timeline.
     at: usize,
-    /// The bodies it takes by name and those it changed, made or used up, as they are called now;
-    /// `None` where the file has no state from before or after it.
+    /// The bodies, as they are called now; `None` where the file has no state from before or after it.
     bodies: Option<BTreeSet<String>>,
 }
 
-/// The steps of `opened` that `saved` built and that fail in `model`, the rebuild, with the bodies
-/// each worked on; `now_called` is the name a body has now.
+/// The steps of `opened` that `saved` built, with the bodies each worked on whose work is missing in
+/// `model`, the rebuild. Of a step that fails now those are the bodies it takes by name and those it
+/// changed, made or used up. Of one that still builds they are those it changed, made or used up then
+/// and not now: a Cut with no target picked goes on without a body that is no longer there.
+/// `now_called` is the name a body has now.
 fn worked_on(opened: &Document, saved: &SavedModel, model: &solidcraft_doc::Model, now_called: &dyn Fn(&str) -> String) -> Vec<WorkedOn> {
-    let failing = saved.no_longer_building(opened, model);
-    if failing.is_empty() {
-        return Vec::new();
-    }
+    let built = saved.built_features();
     let after = saved.states_after().unwrap_or_default();
-    let place = |id: u64| opened.features.iter().position(|f| f.id == id);
-    let worked = |(id, before): (u64, Option<Arc<ModelState>>)| {
-        let at = place(id)?;
-        let bodies = before.zip(after.get(at).cloned().flatten()).map(|(before, after)| {
-            let named = opened.features.get(at).map(|f| works_on(&f.kind, &before)).unwrap_or_default();
-            named.into_iter().chain(changed_between(&before, &after)).map(|name| now_called(&name)).collect()
+    let mut before = Some(Arc::new(ModelState::default()));
+    let mut found = Vec::new();
+    for (at, f) in opened.features.iter().enumerate().filter(|(_, f)| built.contains(&f.id)) {
+        let now = after.get(at).cloned().flatten();
+        let states = std::mem::replace(&mut before, now.clone()).zip(now);
+        let Some(result) = model.result(f.id) else { continue };
+        let bodies = states.map(|(before, after)| {
+            let changed = changed_between(&before, &after).into_iter().map(|name| now_called(&name));
+            if result.error.is_some() {
+                changed.chain(works_on(&f.kind, &before).iter().map(|name| now_called(name))).collect()
+            } else {
+                let changes = changed_between(&model.state_before(f.id), &result.state);
+                changed.filter(|name| !changes.contains(name)).collect()
+            }
         });
-        Some(WorkedOn { at, bodies })
-    };
-    failing.into_iter().filter_map(worked).collect()
+        found.push(WorkedOn { at, bodies });
+    }
+    found
 }
 
 /// The bodies that are only in one of the two states or have another shape in the other.
@@ -1377,8 +1384,8 @@ fn changed_between(before: &ModelState, after: &ModelState) -> BTreeSet<String> 
 /// and whose work one of the bodies `shown`, shown as rebuilt, has in it. What else such a step
 /// reached is shown as rebuilt too, so a further step that reached that is one of them.
 ///
-/// Not so a body that a later step had worked on when the design was saved and that step fails now:
-/// the rebuild has not that work, so the body stays as saved. One of a link (`linked`) can't stay, and
+/// Not so a body that a later step had worked on when the design was saved, where the rebuild has not
+/// that work ([`worked_on`]): the body stays as saved. One of a link (`linked`) can't stay, and
 /// one the step itself changes is where the body it used up went.
 fn building_now(
     doc: &Document,
@@ -1392,6 +1399,18 @@ fn building_now(
         return Vec::new();
     }
     let built = saved.built_features();
+    let steps: Vec<_> = model
+        .results
+        .iter()
+        .filter(|r| !r.skipped && r.error.is_none() && !built.contains(&r.id))
+        // One edited since the design opened builds for the edit.
+        .filter(|r| opened.feature(r.id).is_some_and(|f| doc.feature(r.id) == Some(f)))
+        .map(|r| (r, reached(doc, model, r.id)))
+        .filter(|(_, bodies)| !bodies.is_empty())
+        .collect();
+    if steps.is_empty() {
+        return Vec::new();
+    }
     let renames = opened.body_renames_to(doc);
     let worked = worked_on(opened, saved, model, &|name| renames.get(name).cloned().unwrap_or_else(|| name.to_string()));
     let now = model.state();
@@ -1402,16 +1421,8 @@ fn building_now(
         let stays = |name: &&String| !linked(name) && (now.body(name).is_none() || !own.contains(*name)) && later(name);
         bodies.iter().filter(stays).cloned().collect()
     };
-    let mut others: Vec<BuildsNow> = model
-        .results
-        .iter()
-        .filter(|r| !r.skipped && r.error.is_none() && !built.contains(&r.id))
-        // One edited since the design opened builds for the edit.
-        .filter(|r| opened.feature(r.id).is_some_and(|f| doc.feature(r.id) == Some(f)))
-        .map(|r| (r, reached(doc, model, r.id)))
-        .filter(|(_, bodies)| !bodies.is_empty())
-        .map(|(r, bodies)| BuildsNow { name: r.name.clone(), stay: stay_as_saved(r.id, &bodies), bodies })
-        .collect();
+    let mut others: Vec<BuildsNow> =
+        steps.into_iter().map(|(r, bodies)| BuildsNow { name: r.name.clone(), stay: stay_as_saved(r.id, &bodies), bodies }).collect();
     for step in &mut others {
         step.bodies.retain(|name| !step.stay.contains(name));
     }
@@ -3280,6 +3291,9 @@ mod tests {
     /// rebuild has not: it stays as saved, as D does above, and Undo shows the design rebuilt. It is used
     /// up where the later step was suppressed or worked on another body. A fillet of radius 1 on its
     /// edge of 4 takes 4 (1 - pi / 4) = 0.858 of the 64, a shell of 1 open at the top 2 x 2 x 3 = 12.
+    /// A box with no target picked still builds without the tool, on the other bodies it meets or alone.
+    /// Of 1 x 1 x 9 from (11, 11, 11) it adds 8, as 1 of it is in the tool; of 40 on each side from there
+    /// it shares 1 with the tool and 1 with E.
     #[test]
     fn a_tool_later_steps_worked_on_stays_when_its_combine_builds_now() {
         type Then<'a> = &'a dyn Fn(&mut Session, &str);
@@ -3293,8 +3307,12 @@ mod tests {
         let run = |s: &mut Session, command: &str, params: serde_json::Value| {
             s.execute(command, &params).unwrap();
         };
+        let untargeted = |s: &mut Session, operation: &str, [x, y, z]: [f64; 3]| {
+            boxed(s, "E", 5.0, 50.0);
+            run(s, "solid.box", json!({"corner": [11, 11, 11], "length": x, "width": y, "height": z, "operation": operation}));
+        };
         let moved = json!({"bodies": ["B"], "translate": [200, 0, 0], "name": "M"});
-        let cases: [(&str, Then, &[(&str, f64)]); 9] = [
+        let cases: [(&str, Then, &[(&str, f64)]); 12] = [
             ("moved away", &|s, _| run(s, "solid.move", json!({"bodies": ["B"], "translate": [200, 0, 0]})), &[("B", 64.0)]),
             ("scaled", &|s, _| run(s, "solid.scale", json!({"bodies": ["B"], "factor": "2"})), &[("B", 512.0)]),
             // D shares 2 x 2 x 2 with B
@@ -3324,6 +3342,9 @@ mod tests {
                 },
                 &[],
             ),
+            ("a box joined to it, no target", &|s, _| untargeted(s, "join", [1.0, 1.0, 9.0]), &[("B", 72.0), ("E", 125.0)]),
+            ("a box cut from it and E, no target", &|s, _| untargeted(s, "cut", [40.0; 3]), &[("B", 63.0), ("E", 124.0)]),
+            ("a box joined to it and E, no target", &|s, _| untargeted(s, "join", [40.0; 3]), &[("B", 64187.0)]),
             ("another body", &|s, _| boxed(s, "E", 1.0, 50.0), &[("E", 1.0)]),
             ("the linked body moved", &|s, a| run(s, "solid.move", json!({"bodies": [a], "translate": [0, 200, 0]})), &[]),
         ];
@@ -3355,6 +3376,9 @@ mod tests {
                 for body in of(&[(&a, size)]).into_iter().chain(of(rest)) {
                     assert!(shown.contains(&body), "{operation}, {what}: {body:?} of {shown:?}: {said}");
                 }
+                // (D, which a later Join had used up, is there beside it: #41547)
+                let beside = usize::from(*what == "D joined to it");
+                assert_eq!(shown.len(), 1 + rest.len() + beside, "{operation}, {what}: {shown:?}: {said}");
                 assert!(said.contains("C1 failed when this design was saved"), "{operation}, {what}: {said}");
                 let stays = rest.iter().any(|(name, _)| *name == "B");
                 assert_eq!(shown.iter().any(|(name, _)| name == "B"), stays, "{operation}, {what}: {shown:?}: {said}");
