@@ -1313,6 +1313,59 @@ fn round_a_plate_with_three_rounds(plane: &Value, points: &Value) -> Result<Sess
     Ok(s)
 }
 
+/// A plate `x` by `y` with a sharp corner at the origin and the other three rounded by `r`, going
+/// round from the end of the front side, swept round by a box `w` wide (outside the plate where
+/// negative) and `h` high, drawn at the sharp corner on the plane of the front side. The volume.
+fn round_a_plate_from_its_corner([x, y]: [f64; 2], r: [f64; 3], w: f64, h: f64) -> Result<f64, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let q = 1.0 - FRAC_1_SQRT_2;
+    let line = |s: &mut Session, id: &str, a: [f64; 2], b: [f64; 2]| {
+        run(s, "sketch.line", json!({"points": [a, b], "ids": [id], "infer": false}));
+    };
+    let arc = |s: &mut Session, id: &str, a: [f64; 2], through: [f64; 2], b: [f64; 2]| {
+        run(s, "sketch.arc.three_point", json!({"start": a, "through": through, "end": b, "id": id}));
+    };
+    let [a, b, c] = r;
+    line(&mut s, "p0", [0.0, 0.0], [x - a, 0.0]);
+    arc(&mut s, "p1", [x - a, 0.0], [x - q * a, q * a], [x, a]);
+    line(&mut s, "p2", [x, a], [x, y - b]);
+    arc(&mut s, "p3", [x, y - b], [x - q * b, y - q * b], [x - b, y]);
+    line(&mut s, "p4", [x - b, y], [c, y]);
+    arc(&mut s, "p5", [c, y], [q * c, y - q * c], [0.0, y - c]);
+    line(&mut s, "p6", [0.0, y - c], [0.0, 0.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [w, 0], [w, h], [0, h]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_sketch": "Path", "path": path, "operation": "new", "body_name": "S"}))
+        .map_err(|e| e.to_string())?;
+    Ok(measure(&s, "S").volume)
+}
+
+/// The mitre at the corner cuts nothing else away where a side beside it is short: the first
+/// plate has 4 mm of straight side there, and a body 16.16 mm3 too small came out. `s` inside the plate the path
+/// is `P - s (3 pi / 2 + 2)` long. On a plate hardly thicker than two profiles the far side passes
+/// close by the corner: there the sweep may be refused, but never comes out wrong.
+#[test]
+fn a_mitre_beside_a_short_side_cuts_nothing_else() {
+    for (size, r, w, h, may_refuse) in [
+        ([70.0, 60.0], [8.0, 4.0, 56.0], 3.9, 3.2, false),
+        ([70.0, 60.0], [8.0, 4.0, 52.0], -15.0, 3.0, false),
+        ([70.0, 60.0], [8.0, 4.0, 59.0], -15.0, 3.0, false),
+        ([70.0, 4.5], [2.1, 2.1, 2.1], 2.0, 3.0, false),
+        ([70.0, 4.3], [2.1, 2.1, 2.1], 2.0, 3.0, true),
+    ] {
+        let round = 2.0 * (size[0] + size[1]) - (2.0 - 0.5 * PI) * (r[0] + r[1] + r[2]);
+        let want = h * (round * w.abs() - 0.5 * w * w.abs() * (1.5 * PI + 2.0));
+        match round_a_plate_from_its_corner(size, r, w, h) {
+            Ok(got) => assert!((got - want).abs() < want * 1e-6, "{size:?} {w}: {got} vs {want}"),
+            Err(e) => assert!(may_refuse, "{size:?} {w}: {e}"),
+        }
+    }
+}
+
 /// A profile at the sharp corner, wider than the path's rounds: it built a body of 5129.47 mm3
 /// where the same profile drawn across the front side gives 4761.53. It is refused, as before the
 /// sweep could begin at the corner.

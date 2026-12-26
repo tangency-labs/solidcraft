@@ -1207,6 +1207,7 @@ mod imp {
             && along
             && let Some(path) = from_where_it_leaves_the_plane(plane, pieces, path)?
             && let Some((plane, path)) = begun_beside_its_corner(plane, path)?
+            && mitre_cuts_only_the_ends(&plane, pieces, &path)?
         {
             return sweep_naming_folds(&plane, pieces, &path, false);
         }
@@ -1287,17 +1288,88 @@ mod imp {
 
     /// The closed `path` begun at a corner, where the profile on `plane` stands, and the profile
     /// there. A path with no other corner is one smooth run, whose ends would meet at the corner
-    /// unmitred: it is begun a segment later instead, with the profile carried along that segment,
-    /// so the corner lies between two runs and [`cornered`] mitres it. None where that segment is
-    /// neither a line nor an arc, whose motion [`carried_along`] doesn't give.
+    /// unmitred: it is begun instead at the joint furthest from the corner along the path, with the
+    /// profile carried there, so the corner lies between two long runs and [`cornered`] mitres it.
+    /// None where a segment before every such joint is neither a line nor an arc, whose motion
+    /// [`carried_along`] doesn't give, and where the mitre would cut more than the runs' own ends
+    /// ([`mitre_cuts_only_the_ends`]).
     fn begun_beside_its_corner(plane: &Plane, path: Vec<crate::PathSeg>) -> Result<Option<(Plane, Vec<crate::PathSeg>)>> {
         if smooth_runs(&path)?.len() > 1 {
             return Ok(Some((*plane, path)));
         }
-        let Some((first, rest)) = path.split_first() else { return Ok(None) };
-        let Some(along) = carried_along(std::slice::from_ref(first), seg_len(first)) else { return Ok(None) };
-        let later = rest.iter().chain(std::iter::once(first)).copied().collect();
-        Ok(Some((placed(plane, &along), later)))
+        let total: f64 = path.iter().map(seg_len).sum();
+        let mut furthest: Option<(f64, Plane, Vec<crate::PathSeg>)> = None;
+        for k in 1..path.len() {
+            let Some((before, after)) = path.split_at_checked(k) else { break };
+            let along: f64 = before.iter().map(seg_len).sum();
+            let Some(motion) = carried_along(before, along) else { break };
+            let away = along.min(total - along);
+            if furthest.as_ref().is_none_or(|f| away > f.0) {
+                furthest = Some((away, placed(plane, &motion), after.iter().chain(before).copied().collect()));
+            }
+        }
+        Ok(furthest.map(|(_, plane, path)| (plane, path)))
+    }
+
+    /// Whether the mitre at the one corner of `path`, which starts at a smooth joint with the
+    /// profile on `plane`, cuts only the ends of the two runs that meet there. What a mitre cuts
+    /// away ([`mitre_box`]) is a block beside the corner: a run shorter than the profile reaches
+    /// has nothing left to be cut back, and one that starts near the corner, or comes back past it,
+    /// as along the other side of a thin plate, would lose a piece there too, with nothing to say
+    /// so. In a tight round at the corner a part of the profile can also swing past the mitre beside
+    /// the block, and would be left standing. Each run is looked at in sections along it, the block
+    /// taken larger by the distance between the points looked at. False as well where a run's motion isn't known
+    /// ([`carried_along`]).
+    fn mitre_cuts_only_the_ends(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> Result<bool> {
+        const SECTIONS: u32 = 512;
+        const POINTS: u32 = 32;
+        let runs = smooth_runs(path)?;
+        let [first, second] = runs.as_slice() else { return Ok(true) };
+        let (Some(arriving), Some(leaving)) = (path.get(first.clone()), path.get(second.clone())) else { return Ok(false) };
+        let (Some(last), Some(next)) = (arriving.last(), leaving.first()) else { return Ok(false) };
+        let (Some((_, t1)), Some((t2, _))) = (last.tangents(), next.tangents()) else { return Ok(false) };
+        let length = |run: &[crate::PathSeg]| run.iter().map(seg_len).sum::<f64>();
+        let Some(motion) = carried_along(arriving, length(arriving)) else { return Ok(false) };
+        let m = mitre_of(seg_ends(last)?.1, t1, t2)?;
+        let exit = placed(plane, &motion);
+        let entry = turned_plane(&exit, m.at, m.axis, m.turn);
+        let post = corner_mitre_lead(exit.origin, exit.x, exit.y, pieces, m, true);
+        let pre = corner_mitre_lead(entry.origin, entry.x, entry.y, pieces, m, false);
+        let cut_out = mitre_box(exit.origin, exit.x, exit.y, pieces, m.at, t1, m.normal, m.axis, post, arc_spec(last));
+        let cut_in = mitre_box(entry.origin, entry.x, entry.y, pieces, m.at, -t2, -m.normal, m.axis, pre, arc_spec(next));
+        let outline: Vec<Vec<Vec2>> =
+            pieces.iter().map(|x| (0..=POINTS).map(|i| x.seg.point_at(f64::from(i) / f64::from(POINTS))).collect()).collect();
+        let gap = outline.iter().flat_map(|side| side.windows(2)).map(|w| w[0].dist(w[1])).fold(0.0, f64::max);
+        for (route, from, cut, arrives) in [(arriving, plane, &cut_out, true), (leaving, &entry, &cut_in, false)] {
+            let whole = length(route);
+            let step = whole / f64::from(SECTIONS);
+            // the stretch at the corner that the mitre is there to cut
+            let own = 1.1 * cut.back + 3.0 * (step + gap) / m.cos_half;
+            if whole <= own {
+                return Ok(false);
+            }
+            let mut before: Option<Plane> = None;
+            for i in 0..=SECTIONS {
+                let along = step * f64::from(i);
+                let Some(motion) = carried_along(route, along) else { return Ok(false) };
+                let at = placed(from, &motion);
+                let away = if arrives { whole - along } else { along };
+                let wrong = outline.iter().flatten().any(|q| {
+                    let p = at.to_world(*q);
+                    if away > own {
+                        cut.holds(p, gap + before.as_ref().map_or(step, |b| b.to_world(*q).dist(p)))
+                    } else {
+                        // past the mitre and beside the block, as round a tight arc: left standing
+                        (p - cut.at).dot(cut.n) > 1e-6 && !cut.holds(p, 0.0)
+                    }
+                });
+                if wrong {
+                    return Ok(false);
+                }
+                before = Some(at);
+            }
+        }
+        Ok(true)
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
@@ -1556,6 +1628,31 @@ mod imp {
         (behind / m.cos_half) * 1.1 + section_span * 1e-3 + 1e-6
     }
 
+    /// The box a mitre cuts away ([`mitre_box`]), in the corner's frame at `at`: `n` square to the
+    /// mitre's plane, on the side cut away, `u` the corner's axis and `v` square to both.
+    struct MitreBox {
+        at: Vec3,
+        n: Vec3,
+        u: Vec3,
+        v: Vec3,
+        /// From where to where it runs along `u` and `v`.
+        across: [(f64, f64); 2],
+        /// How far it runs along `n` from the mitre's plane.
+        depth: f64,
+        /// How far back along the run the mitre reaches from the corner.
+        back: f64,
+    }
+
+    impl MitreBox {
+        /// Whether `p` lies in the box, or within `margin` of it in each of its directions.
+        fn holds(&self, p: Vec3, margin: f64) -> bool {
+            let d = p - self.at;
+            [(d.dot(self.n), (0.0, self.depth)), (d.dot(self.u), self.across[0]), (d.dot(self.v), self.across[1])]
+                .into_iter()
+                .all(|(x, (from, to))| x >= from - margin && x <= to + margin)
+        }
+    }
+
     /// What a mitre cuts away: a box on the `+cut_normal` side of the plane through `at` square
     /// to the unit `cut_normal`, fitted tightly in the corner's orthonormal frame
     /// `(cut_normal, axis, cut_normal × axis)` around the corner section (`pieces` in
@@ -1563,7 +1660,7 @@ mod imp {
     /// crossing back to the mitre plane. Sizing in the corner frame keeps an out-of-plane profile
     /// offset along `axis` from bloating the box across the path's plane (#13543, #23185).
     #[allow(clippy::too_many_arguments)]
-    fn mitre_cutter(
+    fn mitre_box(
         origin: Vec3,
         x: Vec3,
         y: Vec3,
@@ -1574,7 +1671,7 @@ mod imp {
         axis: Vec3,
         lead: f64,
         adjacent_arc: Option<(Vec3, Vec3, f64)>,
-    ) -> Result<Brep> {
+    ) -> MitreBox {
         let n = cut_normal;
         let u = axis;
         let v = n.cross(u);
@@ -1629,9 +1726,26 @@ mod imp {
         let pad_v = 0.05 * (v_max - v_min).max(0.0) + 0.05 * (lead + back) + arc_pad_v + 1e-3;
         let pad_n = 0.05 * n_max.max(0.0) + arc_pad_n + 1e-3;
 
-        let (u0, u1) = (u_min - pad_u, u_max + pad_u);
-        let (v0, v1) = (v_min - pad_v, v_max + pad_v);
-        let depth = n_max + pad_n;
+        let across = [(u_min - pad_u, u_max + pad_u), (v_min - pad_v, v_max + pad_v)];
+        MitreBox { at, n, u, v, across, depth: n_max + pad_n, back }
+    }
+
+    /// The solid a mitre cuts away: [`mitre_box`]'s.
+    #[allow(clippy::too_many_arguments)]
+    fn mitre_cutter(
+        origin: Vec3,
+        x: Vec3,
+        y: Vec3,
+        pieces: &[Piece],
+        at: Vec3,
+        dir: Vec3,
+        cut_normal: Vec3,
+        axis: Vec3,
+        lead: f64,
+        adjacent_arc: Option<(Vec3, Vec3, f64)>,
+    ) -> Result<Brep> {
+        let MitreBox { at, n, u, v, across: [(u0, u1), (v0, v1)], depth, .. } =
+            mitre_box(origin, x, y, pieces, at, dir, cut_normal, axis, lead, adjacent_arc);
         let c = [at + u * u0 + v * v0, at + u * u1 + v * v0, at + u * u1 + v * v1, at + u * u0 + v * v1];
         let rect: Vec<Curve> = (0..4).map(|i| Curve::Line { start: p(c[i]), end: p(c[(i + 1) % 4]) }).collect();
         Brep::extrude(&rect, p(n), depth, 0.0, DraftCorner::default(), true).map_err(|e| failed("mitre", e))
