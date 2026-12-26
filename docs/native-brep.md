@@ -47,6 +47,11 @@ shell is closed when every edge its faces use is used at least twice among them.
 **Shells.** A face shell lists oriented faces, and the wire edges embedded in it.
 A wire shell is a connected graph of edges with no faces. A vertex shell is one
 isolated point. One shell record stands for both runtime sides of a shell.
+A shell's faces are joined through edges or vertices: sheets that meet only at a
+vertex (stitched at a point, or one held by the two ends of an edge two others
+share) are one shell, and a sheet shares no edge or vertex with another shell.
+Closed shells of solids that touch may share edges and vertices; a reader gives
+each shell its own copies.
 
 **Oriented faces.** A face is used by one oriented face, or by two in different
 shells with opposite `forward`. `forward` means the face's normal in that shell is

@@ -25,7 +25,7 @@ use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
 use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
-use crate::body::Body;
+use crate::body::{Body, OpsForm};
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
 use crate::{KernelError, OffsetKeptApart, Result, record};
@@ -205,9 +205,47 @@ impl Parts {
         })
     }
 
-    /// The faces in shells: faces joined by an edge are in one shell, shells in the order of their
-    /// first face, each shell's faces in part order.
+    /// The vertices a face's loops pass through, as often as a use starts or ends at one.
+    fn vertices_of(&self, f: &b::Face) -> Result<Vec<usize>> {
+        let mut at = Vec::new();
+        for l in &f.loops {
+            match l {
+                b::Loop::Edges { edges } => {
+                    for u in edges {
+                        let e = self.edges.get(u.edge as usize).ok_or_else(|| invalid("an edge reference"))?;
+                        at.extend(e.vertices.iter().map(|v| *v as usize));
+                    }
+                }
+                b::Loop::Vertex { vertex } => at.push(*vertex as usize),
+            }
+        }
+        Ok(at)
+    }
+
+    /// The faces in shells, shells in the order of their first face, each shell's faces in part
+    /// order: faces joined by an edge are in one shell, and so are sheets (faces joined by edges,
+    /// one of them an edge of one face) that share a vertex. That is the kernel's shell: its walk
+    /// over a shell passes through every use of a vertex, so sheets sewn where they only meet at a
+    /// point, or a third sheet held by the two ends of an edge two others share, are one shell.
+    /// Split by edges alone, their record gave two shells the same vertices, which the kernel
+    /// does not take: a copy of the vertex would part the sheets. Closed shells that only touch at
+    /// a vertex (solids touching) stay shells of their own, each given its own copy of the vertex
+    /// when the kernel reads the record.
     fn shells(&self) -> Result<Vec<Vec<usize>>> {
+        self.joined_through(true)
+    }
+
+    /// The faces in sheets: faces joined by an edge they share are in one sheet, sheets in the
+    /// order of their first face, each sheet's faces in part order. Sheets that share only a
+    /// vertex are two sheets of one shell ([`Parts::shells`]): an operation that sews along edges
+    /// keeps them apart (an offset, an unstitch).
+    fn sheets(&self) -> Result<Vec<Vec<usize>>> {
+        self.joined_through(false)
+    }
+
+    /// The faces in the sets their shared edges join, and with `vertices` the sets that are
+    /// sheets joined where they share a vertex too: [`Parts::shells`], [`Parts::sheets`].
+    fn joined_through(&self, vertices: bool) -> Result<Vec<Vec<usize>>> {
         let n = self.faces.len();
         let mut root: Vec<usize> = (0..n).collect();
         let find = |root: &[usize], mut i: usize| {
@@ -216,17 +254,47 @@ impl Parts {
             }
             i
         };
+        let join = |root: &mut [usize], i: usize, j: usize| {
+            let (a, c) = (find(&*root, i), find(&*root, j));
+            if let Some(g) = root.get_mut(a.max(c)) {
+                *g = a.min(c);
+            }
+        };
         let mut first: Vec<Option<usize>> = vec![None; self.edges.len()];
+        let mut uses = vec![0usize; self.edges.len()];
         for (fi, (f, _)) in self.faces.iter().enumerate() {
             for e in Parts::uses_of(f) {
                 let slot = first.get_mut(e as usize).ok_or_else(|| invalid("an edge reference"))?;
                 match *slot {
                     None => *slot = Some(fi),
-                    Some(other) => {
-                        let (a, c) = (find(&root, other), find(&root, fi));
-                        if let Some(g) = root.get_mut(a.max(c)) {
-                            *g = a.min(c);
-                        }
+                    Some(other) => join(&mut root, other, fi),
+                }
+                if let Some(count) = uses.get_mut(e as usize) {
+                    *count += 1;
+                }
+            }
+        }
+        if vertices {
+            // The sets that are sheets: an edge of theirs bounds one face.
+            let mut sheet = vec![false; n];
+            for (fi, (f, _)) in self.faces.iter().enumerate() {
+                if Parts::uses_of(f).any(|e| uses.get(e as usize) == Some(&1))
+                    && let Some(s) = sheet.get_mut(find(&root, fi))
+                {
+                    *s = true;
+                }
+            }
+            // Joining two sheets makes a sheet, so each set's root stays a sheet's.
+            let mut at: Vec<Option<usize>> = vec![None; self.vertices.len()];
+            for (fi, (f, _)) in self.faces.iter().enumerate() {
+                if !sheet.get(find(&root, fi)).copied().unwrap_or(false) {
+                    continue;
+                }
+                for v in self.vertices_of(f)? {
+                    let slot = at.get_mut(v).ok_or_else(|| invalid("a vertex reference"))?;
+                    match *slot {
+                        None => *slot = Some(fi),
+                        Some(other) => join(&mut root, other, fi),
                     }
                 }
             }
@@ -1186,7 +1254,7 @@ pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<(Body, Vec<Body>)>
 
 /// The root of `k`'s set in the union-find forest `up` (each entry its parent, a root its own),
 /// halving the path on the way: each step points an entry at its grandparent.
-fn root(up: &mut [usize], mut k: usize) -> usize {
+pub(crate) fn root(up: &mut [usize], mut k: usize) -> usize {
     while let Some(&p) = up.get(k).filter(|&&p| p != k) {
         let grand = up.get(p).copied().unwrap_or(p);
         if let Some(slot) = up.get_mut(k) {
@@ -1199,7 +1267,7 @@ fn root(up: &mut [usize], mut k: usize) -> usize {
 
 /// `i`'s and `j`'s sets in `up` joined, under the smaller root, so each set's root is its
 /// smallest member.
-fn join(up: &mut [usize], i: usize, j: usize) {
+pub(crate) fn join(up: &mut [usize], i: usize, j: usize) {
     let (ri, rj) = (root(up, i), root(up, j));
     if let Some(slot) = up.get_mut(ri.max(rj)) {
         *slot = ri.min(rj);
@@ -1757,12 +1825,12 @@ pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Bod
             opened.push(e);
         }
     }
-    let was = parts.shells()?;
+    let was = parts.sheets()?;
     let source = parts.open(&opened)?;
     // The faces left: each set of joined faces holding the first face of a set joined before.
     let firsts: Vec<usize> = was.iter().filter_map(|s| s.first().copied()).collect();
     let (mut left, mut cut_off) = (Vec::new(), Vec::new());
-    for set in parts.shells()? {
+    for set in parts.sheets()? {
         if set.iter().any(|f| firsts.contains(f)) {
             left.extend(set);
         } else {
@@ -2607,7 +2675,7 @@ fn components_apart(e: KernelError, body: &Body, picked: &[usize], distance: f64
     if matches!(e, KernelError::Stopped(_)) {
         return Err(e);
     }
-    let components = Parts::of(body.record(), &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells());
+    let components = Parts::of(body.record(), &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.sheets());
     let components = match components {
         Ok(components) if components.len() > 1 => components,
         _ => return Err(e),
@@ -2840,7 +2908,7 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     }
     // the picked faces in components joined by the edges they share; where they cannot be
     // grouped, all of them moved apart, said
-    let components = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells()).map(|shells| {
+    let components = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.sheets()).map(|shells| {
         shells.into_iter().map(|shell| shell.into_iter().filter_map(|i| picked.get(i).copied()).collect::<Vec<usize>>()).collect::<Vec<_>>()
     });
     let components = match components {
@@ -3093,6 +3161,96 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
 fn sheet_unsewn(pieces: &[(Brep, Vec<FaceProv>)], unchecked: &[Vec<usize>], operands: &[&Body]) -> Result<Body> {
     let (c, faces) = pieces_joined(pieces, unchecked)?;
     Ok(record::attach(c.body()?, &record::counts(operands), faces, &[]))
+}
+
+/// A vertex of a body where sheets that are sewn back apart met: a sheet held to the others by a
+/// vertex alone (stitched at a point, or by the two ends of an edge two others share). Its point,
+/// and the body's faces that use it.
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    pub point: [f64; 3],
+    pub faces: Vec<usize>,
+}
+
+/// [`sheet_of`]'s unsewn body of `pieces` (faces of one body, as their histories name them), each
+/// vertex of `held` one vertex again: in each piece with a face that used it, the kernel finds the
+/// piece's vertex on its point, within `reach` (`solidcore_ops::pick::vertices`), and those
+/// vertices become one. A piece whose corner moved off the point keeps the corner it has, and
+/// nothing else of the pieces is joined: where an extension reaches another sheet, the two stay
+/// as they are. With nothing held, [`sheet_of`] unsewn.
+pub(crate) fn sheet_held(pieces: Vec<(Brep, Vec<FaceProv>)>, held: &[Held], reach: f64, operands: &[&Body]) -> Result<Body> {
+    if held.is_empty() {
+        return sheet_unsewn(&pieces, &[], operands);
+    }
+    let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
+    let (mut parts, offsets) = Parts::joined(&records)?;
+    let mut up: Vec<usize> = (0..parts.vertices.len()).collect();
+    let mut forms: Vec<Option<Option<OpsForm>>> = vec![None; pieces.len()];
+    for h in held {
+        let mut first: Option<usize> = None;
+        for (k, (record, faces)) in pieces.iter().enumerate() {
+            let used = faces.iter().flat_map(|p| p.origins.iter()).any(|o| matches!(o, FaceOrigin::Face { face, .. } if h.faces.contains(face)));
+            if !used {
+                continue;
+            }
+            let Some(slot) = forms.get_mut(k) else { continue };
+            if slot.is_none() {
+                *slot = Some(piece_form(record)?);
+            }
+            let Some(Some(form)) = slot.as_ref() else { continue };
+            let Some(v) = vertex_at(form, record, h.point, reach)? else { continue };
+            let Some(at) = offsets.get(k).map(|o| o[2] + v) else { continue };
+            match first {
+                None => first = Some(at),
+                Some(f) => join(&mut up, f, at),
+            }
+        }
+    }
+    let mut same = |v: &mut u32| -> Result<()> {
+        *v = index(root(&mut up, *v as usize))?;
+        Ok(())
+    };
+    for e in &mut parts.edges {
+        for v in &mut e.vertices {
+            same(v)?;
+        }
+    }
+    for (f, _) in &mut parts.faces {
+        for l in &mut f.loops {
+            if let b::Loop::Vertex { vertex } = l {
+                same(vertex)?;
+            }
+        }
+    }
+    let c = parts.canonical()?;
+    let prov = |part: usize| owner(&offsets, part, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned());
+    let faces = c.faces.iter().map(|p| prov(*p)).collect();
+    Ok(record::attach(c.body()?, &record::counts(operands), faces, &[]))
+}
+
+/// The kernel's form of a piece [`sheet_held`] joins, or `None` where the kernel does not take its
+/// record: then none of its vertices is found, and it stays apart as before. A stop is passed on.
+fn piece_form(record: &Brep) -> Result<Option<OpsForm>> {
+    match Body::from_record(record.clone()).and_then(|b| b.ops_body_result("sew back", || invalid("a mesh"))) {
+        Ok(form) => Ok(Some(form)),
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The index in `record` of its vertex the kernel finds on `point`, within `reach`, through its
+/// form `form` (made from `record`, whose vertices it lists in the record's order); `None` where
+/// no vertex is there or two are. A stop is passed on.
+fn vertex_at(form: &OpsForm, record: &Brep, point: [f64; 3], reach: f64) -> Result<Option<usize>> {
+    let (ops, _) = &**form;
+    match solidcore_ops::pick::vertices(ops, &[point], reach) {
+        Ok(Ok(picked)) => Ok(picked.first().copied().filter(|v| *v < record.vertices.len())),
+        Ok(Err(_)) => Ok(None),
+        Err(e) => match crate::body::ops_failure("sew back", e) {
+            e @ KernelError::Stopped(_) => Err(e),
+            _ => Ok(None),
+        },
+    }
 }
 
 /// The pieces in one record, with the history of each of its faces (`None` where one has none).
@@ -7942,6 +8100,51 @@ mod tests {
         for wall in pieces.iter().chain(rest.as_ref()) {
             assert_eq!(counts(wall), (1, 4, 4, 4));
             assert!(rel(measure(wall).unwrap().area, 50.0) < 1e-9);
+        }
+    }
+
+    /// Three walls 40 long and 20 high from the z axis, to (40, 0), (0, 40) and (-24, -32)
+    /// (#40112), each extruded alone and stitched: the stitch shares the edge on the axis between
+    /// two of them and holds the third by that edge's two vertices alone (its own edge there stays
+    /// open). One shell: 3 faces, 12 - 1 = 11 edges (10 open), 2 + 3 × 2 = 8 vertices, and
+    /// 3 × 40 × 20 = 2400 mm². Turned over, or stitched again on its own, it stays so. With one of
+    /// the two walls that share the edge deleted, the other two are still held by the line's ends:
+    /// one shell of 2 faces, 4 + 4 = 8 edges (all open) and 6 vertices. Split into shells by
+    /// shared edges alone, the held wall was a shell of its own with the same two vertices, and
+    /// the next stitch gave it two of its own (10).
+    #[test]
+    fn walls_held_by_the_ends_of_a_line_stay_one_shell() {
+        use solidcore_record::{Seg2, Vec2};
+        let wall = |x: f64, y: f64| extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(x, y) }]], 0.0, 20.0).unwrap();
+        let walls = [wall(40.0, 0.0), wall(0.0, 40.0), wall(-24.0, -32.0)];
+        let star = stitch(&walls.iter().collect::<Vec<_>>(), 0.0).unwrap();
+        let shape = |b: &Body| (counts(b), b.shell_count());
+        assert_eq!(shape(&star), ((3, 11, 8, 10), 1));
+        for again in [reverse_faces(&star, &[]).unwrap(), stitch(&[&star], 0.0).unwrap()] {
+            assert_eq!(shape(&again), ((3, 11, 8, 10), 1));
+            assert!(rel(measure(&again).unwrap().area, 2400.0) < 1e-9);
+        }
+        let shared = star.record().edges.iter().find(|e| e.uses.len() == 2).unwrap();
+        let two = remove_faces(&star, &[shared.uses[0].face as usize]).unwrap();
+        assert_eq!(shape(&two), ((2, 8, 6, 8), 1));
+        assert!(rel(measure(&two).unwrap().area, 1600.0) < 1e-9);
+    }
+
+    /// Two 10 mm squares that touch at one corner, (10, 10, 0), stitched (#40112): one shell of 2
+    /// faces, 4 + 4 = 8 edges (all open) and 4 + 4 - 1 = 7 vertices, 200 mm². Turned over, or
+    /// stitched again on its own, it stays so.
+    #[test]
+    fn squares_stitched_at_a_corner_stay_one_shell() {
+        let square = |x: f64| {
+            let corners = [Vec2::new(x, x), Vec2::new(x + 10.0, x), Vec2::new(x + 10.0, x + 10.0), Vec2::new(x, x + 10.0)];
+            patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap()
+        };
+        let both = stitch(&[&square(0.0), &square(10.0)], 0.0).unwrap();
+        let shape = |b: &Body| (counts(b), b.shell_count());
+        assert_eq!(shape(&both), ((2, 8, 7, 8), 1));
+        for again in [reverse_faces(&both, &[]).unwrap(), stitch(&[&both], 0.0).unwrap()] {
+            assert_eq!(shape(&again), ((2, 8, 7, 8), 1));
+            assert!(rel(measure(&again).unwrap().area, 200.0) < 1e-9);
         }
     }
 
