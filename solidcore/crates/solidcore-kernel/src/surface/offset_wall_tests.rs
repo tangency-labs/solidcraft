@@ -769,6 +769,26 @@ fn a_cone_walls_mid_surface_is_the_coaxial_cone_of_its_half_angle_with_the_apex_
 }
 
 #[test]
+fn a_round_walls_mid_surface_is_the_coaxial_cylinder_seamed_across_from_the_mid_point() {
+    // a plate of radii 200 and 204 about z, its mid point on y: the cylinder of radius 202, its
+    // generator on the far side of the axis, at y = -202
+    let s = Implicit::Cone {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        radius: 200.0,
+        tan_angle: 0.0,
+    };
+    let r = mid_revolution(&s, Point3::new(0.0, 202.0, 45.0), [-4.0, 94.0]).unwrap();
+    assert_eq!((r.origin, r.axis), (Point3::ZERO, Vec3::Z));
+    let Profile::Line { start, end } = r.profile else {
+        panic!("{r:?}")
+    };
+    for (p, z) in [(start, -4.0), (end, 94.0)] {
+        assert!(p.distance(Point3::new(0.0, -202.0, z)) < 1e-12, "{p:?}");
+    }
+}
+
+#[test]
 fn a_torus_walls_mid_surface_is_the_torus_of_its_ring_through_the_mid_point() {
     // a ring of radius 30 about z through (0, 0, -2); the mid point 7 from the ring, off its
     // plane: rho = 30 + sqrt(40), h = 3

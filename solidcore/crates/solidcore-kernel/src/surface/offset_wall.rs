@@ -407,7 +407,9 @@ pub struct Revolution {
 ///   cone of the same half-angle through `mid`, its radius at `o` the distance `rho` of `mid`
 ///   from the axis less `tan s`, `s = (mid - o) . a`: the apex moves along the axis. Its
 ///   generator runs over `along` (distances from `o` along `a`), held on the open side of the
-///   apex;
+///   apex. A cylinder is the cone of half-angle 0; its generator, and so the seam of the
+///   surface it makes, lies across the axis from `mid`, clear of the wall there: a curved
+///   plate's sheet is then one face;
 /// - about a torus's ring (centre `c`, axis `a`, major radius `R`): the torus of the same ring
 ///   through `mid`, its minor radius the distance of `mid` from the ring,
 ///   `sqrt((rho - R)^2 + h^2)`, `h = (mid - c) . a`: its whole tube circle.
@@ -453,6 +455,7 @@ pub fn mid_revolution(surface: &Implicit, mid: Point3, along: [f64; 2]) -> Optio
             if !(x0.is_finite() && x1.is_finite() && x1 > x0) {
                 return None;
             }
+            let out = if tan_angle == 0.0 { -out } else { out };
             let at = |x: f64| origin + axis * x + out * (r0 + tan_angle * x).max(0.0);
             Some(Revolution {
                 origin,

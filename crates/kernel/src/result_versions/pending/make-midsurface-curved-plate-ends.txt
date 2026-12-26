@@ -1,0 +1,1 @@
+make: Midsurface builds the halfway sheet of a curved plate whose ends are cut upright, slanted or stepped, where it left the plate out, and joins a wall standing across a curved plate to it (#40146)
