@@ -642,6 +642,65 @@ fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explic
     );
 }
 
+/// An existing sheet sketch crosses the front view. Shift takes both ends, Esc drops
+/// the uncommitted line, and the next click chooses the side in one undoable step.
+#[test]
+fn shift_click_a_sheet_sketch_for_a_section_then_cancel_or_choose_the_side() {
+    use solidcraft_engine::doc::drawing::view::ViewKind;
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let sheet = active_sheet(&h.app).unwrap();
+    h.app.run("drawing.sketch.create", json!({"owner": solidcraft_engine::doc::ids::encode(sheet)})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[100,180],[180,180]], "infer": false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    settle(&mut h);
+    let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    for cancel in [true, false] {
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        h.frames(3);
+        h.step(&json!({"click": on_screen(140.0, 180.0), "shift": true})).unwrap();
+        assert_eq!(h.app.session.undo.len(), undo);
+        if cancel {
+            h.step(&json!({"key": "Escape"})).unwrap();
+            assert!(!crate::drawing_workspace::placing_section(&h.app));
+            assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
+    click_paper(&mut h, 140.0, 230.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let view = drawing.views.iter().find(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).unwrap();
+    assert!(drawing.view_centre(view.id).unwrap().y > 180.0);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(!crate::drawing_workspace::placing_section(&h.app));
+    let after = h.app.session.doc.to_json();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), after);
+}
+
+/// Shift held from the first click, away from any straight line: the click starts the cut where it
+/// was, as without Shift, and the second one is held level with it.
+#[test]
+fn a_shift_click_away_from_a_line_starts_the_section_there() {
+    use solidcraft_engine::doc::drawing::view::ViewKind;
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let undo = h.app.session.undo.len();
+    assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+    h.frames(3);
+    // The front view is 50 mm wide about x = 140, so both clicks are beside it.
+    h.step(&json!({"click": on_screen(105.0, 182.0), "shift": true})).unwrap();
+    h.step(&json!({"click": on_screen(175.0, 184.0), "shift": true})).unwrap();
+    assert_eq!(h.app.session.undo.len(), undo, "nothing is made before the side is chosen");
+    click_paper(&mut h, 140.0, 230.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let made: Vec<_> = drawing.views.iter().filter(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).collect();
+    assert_eq!(made.len(), 1, "the three clicks make one section view");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(!crate::drawing_workspace::placing_section(&h.app));
+}
+
 /// The click that makes a section or a detail view is the tool's own: it never also selects the view
 /// under it, nor opens that view's options. Both tools put themselves away on that click, so the page
 /// asks whether they are in hand before they run, as it asks every other tool. A new detail opens its

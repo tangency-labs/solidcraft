@@ -347,6 +347,15 @@ fn frame(origin: [f64; 3], axis: [f64; 3], x: [f64; 3]) -> b::Frame {
     b::Frame { origin, x_axis: x, y_axis: cross(axis, x) }
 }
 
+/// The frame of conic `i`: its own Y axis from `y` where the arrays carry one, so that a body's
+/// circles are the same after it is written and read, else [`frame`]'s.
+fn conic_frame(origin: [f64; 3], axis: [f64; 3], x: [f64; 3], y: &[f64], i: usize) -> Res<b::Frame> {
+    if y.is_empty() {
+        return Ok(frame(origin, axis, x));
+    }
+    Ok(b::Frame { origin, x_axis: x, y_axis: v3(y, i, "conic")? })
+}
+
 // ---- Geometry ---------------------------------------------------------------------------
 
 /// The schema record of each face's surface, in face order, and its NURBS form when the arrays give
@@ -624,14 +633,24 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 let (o, d) = (v3(flat.f(EDGE_LINE_ORIGIN), lines, "line")?, v3(flat.f(EDGE_LINE_DIRECTION), lines, "line")?);
                 lines += 1;
                 // The C side maps a line's trims onto the line's STEP parameter, the record's.
-                (b::Curve::Line { start: o, end: [o[0] + d[0], o[1] + d[1], o[2] + d[2]] }, None, r, Some([1.0, 0.0]))
+                // Its second point lies as far on as the edge needs to keep its direction: one
+                // direction from the first, and further only where rounding would move the edge's end.
+                let n = cad_geom::forms::line_reach(o, d, r);
+                (
+                    b::Curve::Line { start: o, end: [o[0] + d[0] * n, o[1] + d[1] * n, o[2] + d[2] * n] },
+                    None,
+                    [r[0] / n, r[1] / n],
+                    Some([1.0 / n, 0.0]),
+                )
             }
             CURVE_CIRCLE => {
-                let f = frame(
+                let f = conic_frame(
                     v3(flat.f(EDGE_CIRCLE_CENTER), circles, "circle")?,
                     v3(flat.f(EDGE_CIRCLE_AXIS), circles, "circle")?,
                     v3(flat.f(EDGE_CIRCLE_REF_DIRECTION), circles, "circle")?,
-                );
+                    flat.f(EDGE_CIRCLE_Y_AXIS),
+                    circles,
+                )?;
                 let radius = at(flat.f(EDGE_CIRCLE_RADIUS), circles, "circle")?;
                 circles += 1;
                 // A circle with its NURBS form is parameterised on it: its range and the trims
@@ -644,11 +663,13 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 }
             }
             CURVE_ELLIPSE => {
-                let f = frame(
+                let f = conic_frame(
                     v3(flat.f(EDGE_ELLIPSE_CENTER), ellipses, "ellipse")?,
                     v3(flat.f(EDGE_ELLIPSE_AXIS), ellipses, "ellipse")?,
                     v3(flat.f(EDGE_ELLIPSE_REF_DIRECTION), ellipses, "ellipse")?,
-                );
+                    flat.f(EDGE_ELLIPSE_Y_AXIS),
+                    ellipses,
+                )?;
                 let radii = [at(flat.f(EDGE_ELLIPSE_X_RADIUS), ellipses, "ellipse")?, at(flat.f(EDGE_ELLIPSE_Y_RADIUS), ellipses, "ellipse")?];
                 ellipses += 1;
                 let form = (forms.get(e) == Some(&1)).then(&mut next_nurbs).transpose()?.map(|n| n.record());

@@ -185,6 +185,8 @@ mod shell_circle_to_slot;
 mod shell_leaning_loft;
 #[path = "../shell_leaning_rim.rs"]
 mod shell_leaning_rim;
+#[path = "../shell_leg_beside_slot.rs"]
+mod shell_leg_beside_slot;
 #[path = "../shell_narrow_faces.rs"]
 mod shell_narrow_faces;
 #[path = "../shell_rib_at_width.rs"]

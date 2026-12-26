@@ -1,1 +1,0 @@
-split: Extrude To Next stops on surfaces of revolution drawn with a spline or an arc whose centre is off the axis
