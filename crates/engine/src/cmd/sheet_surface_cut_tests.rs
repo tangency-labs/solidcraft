@@ -675,6 +675,13 @@ fn a_narrow_strip_of_the_flange_beside_two_cuts_stays() {
         let want = whole - (strip + 30.0) * each_mm - 30.0 * 25.0 * 2.0 - strip * (low - 5.0) * 2.0;
         assert!((exact_volume(&s) - want).abs() < 1e-3, "{strip} wide from {low}: {} vs {want}", exact_volume(&s));
     }
+    // A round hole first, down through the bend and the flange, and then the box: the strip 1 mm
+    // wide between the hole and the sheet's side stays. The volume is worked out apart from the
+    // kernel; 0.73.0 left the strip's 42 mm³ less.
+    let mut s = bend_of(2.0, 0.44, 3.0);
+    run(&mut s, "solid.cylinder", json!({"radius": 2.586, "height": 70, "base": [3.586, 1.321, -10], "axis": "Z", "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -5, -10], "length": 5, "width": 10, "height": 19, "operation": "cut"}));
+    assert!((exact_volume(&s) - 16916.6848).abs() < 1e-3, "beside a hole: {}", exact_volume(&s));
 }
 
 /// Two box cuts side by side along a bend and then a hole through it that ends at their edge,
