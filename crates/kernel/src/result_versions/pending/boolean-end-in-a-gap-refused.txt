@@ -1,0 +1,1 @@
+boolean: a cut or join that ends between a loose edge and its face, further apart than the edge's tolerance covers, is refused, where its result was wrong

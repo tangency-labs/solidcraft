@@ -278,6 +278,16 @@ pub fn largest_gap(b: &Brep) -> std::result::Result<Option<Gap>, Mismatch> {
 
 pub use solidcore::eval::agreement::Gap;
 
+/// Pairs of points that should be one, an edge's and that of a face it bounds, further apart than
+/// the kernel takes for one point, along the edges whose tolerance is `least` or more
+/// ([`solidcore::eval::agreement::uncovered`]). Call on a record its structural validation accepted.
+///
+/// # Errors
+/// A record too deep to convert, or a point that cannot be evaluated.
+pub fn uncovered(b: &Brep, least: f64) -> std::result::Result<Vec<[[f64; 3]; 2]>, Mismatch> {
+    with_view(b, |view| solidcore::eval::agreement::uncovered(view, least))
+}
+
 /// `f` on the record as the agreement check reads it (its curves, surfaces and pcurves in the
 /// kernel's evaluation types); a record too deep to convert is refused as unevaluable.
 fn with_view<T>(

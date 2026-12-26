@@ -485,6 +485,70 @@ fn a_box_has_no_flat_corners() {
     ));
 }
 
+/// A box's top plane 0.6 mm above its edges, whose tolerance is 1 mm: the agreement check takes it,
+/// and all four edges have points 0.6 mm from the plane, past the half of 1 mm the kernel takes for
+/// one point. At 0.4 mm there is none, nor where the edges measured are only those of more tolerance.
+#[test]
+fn points_past_half_their_edges_tolerance_are_uncovered() {
+    use solidcore_record::brep::Surface;
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let with_top_up = |up: f64| {
+        let (mut record, _) = b.to_record().unwrap();
+        for e in &mut record.edges {
+            e.tolerance = 1.0;
+        }
+        for v in &mut record.vertices {
+            v.tolerance = 1.0;
+        }
+        let mut moved = 0;
+        for f in &mut record.faces {
+            match &mut f.surface {
+                Surface::Plane {
+                    origin,
+                    u_axis,
+                    v_axis,
+                } if u_axis[2] == 0.0 && v_axis[2] == 0.0 && origin[2] > 15.0 => {
+                    origin[2] += up;
+                    moved += 1;
+                }
+                Surface::PlaneThrough {
+                    origin,
+                    u_point,
+                    v_point,
+                } if origin[2] > 15.0 && u_point[2] > 15.0 && v_point[2] > 15.0 => {
+                    for p in [origin, u_point, v_point] {
+                        p[2] += up;
+                    }
+                    moved += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(moved, 1, "the top");
+        crate::record_check::agreement(&record).unwrap();
+        record
+    };
+    let apart = crate::record_check::uncovered(&with_top_up(0.6), 1.0).unwrap();
+    // Both ends and the points between, on each of the four edges.
+    assert_eq!(apart.len(), 4 * 17);
+    for [p, q] in apart {
+        assert!(
+            (p[2] - 30.0).abs() < 1e-9 && (q[2] - 30.6).abs() < 1e-9,
+            "{p:?} {q:?}"
+        );
+        assert!(
+            (p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9,
+            "{p:?} {q:?}"
+        );
+    }
+    assert!(crate::record_check::uncovered(&with_top_up(0.4), 1.0)
+        .unwrap()
+        .is_empty());
+    assert!(crate::record_check::uncovered(&with_top_up(0.6), 1.5)
+        .unwrap()
+        .is_empty());
+}
+
 /// A box's faces are rectangles: no loop crosses itself, and an index past the record's faces is
 /// an argument error. (A bow-tie loop is SolidCraft's Delete Face heal that grows a wall past a
 /// round, tested where the heal is built, T-3331.)

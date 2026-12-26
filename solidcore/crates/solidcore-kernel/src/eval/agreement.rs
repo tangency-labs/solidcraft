@@ -353,6 +353,62 @@ pub fn largest_gap(brep: &View<'_>) -> Result<Option<Gap>> {
     Ok(largest)
 }
 
+/// Points along each use that [`uncovered`] measures, its two ends among them.
+const UNCOVERED_SAMPLES: usize = 17;
+
+/// Pairs of points that should be one, an edge's and that of a face it bounds, yet lie further
+/// apart than the kernel takes for one point: than the zone of the edge's tolerance, half of it
+/// ([`zone_tolerance`](crate::curve::from_parameters::zone_tolerance)). Only edges whose tolerance
+/// is `least` or more are measured. A tolerance [`check`] accepts can leave such a pair: it holds
+/// the gap to the whole of it.
+///
+/// # Errors
+/// A point that cannot be evaluated, or a reference past the record's lists.
+pub fn uncovered(brep: &View<'_>, least: f64) -> Result<Vec<[[f64; 3]; 2]>> {
+    let mut apart = Vec::new();
+    for (fi, f) in brep.faces.iter().enumerate() {
+        for (li, l) in f.loops.iter().enumerate() {
+            let Loop::Edges(uses) = l else { continue };
+            for (position, u) in uses.iter().enumerate() {
+                let at = Record::Use {
+                    face: index(fi),
+                    r#loop: index(li),
+                    position: index(position),
+                };
+                let e = brep
+                    .edges
+                    .get(u.edge as usize)
+                    .ok_or_else(|| unevaluable(at, "edge reference"))?;
+                if e.tolerance < least {
+                    continue;
+                }
+                let zone = crate::curve::from_parameters::zone_tolerance(e.tolerance);
+                let curve = CurveEval::new(e.curve).map_err(|err| unevaluable(at, err))?;
+                let surface = SurfaceEval::new(f.surface).map_err(|err| unevaluable(at, err))?;
+                let [t0, t1] = e.interval;
+                let last = UNCOVERED_SAMPLES - 1;
+                for k in 0..=last {
+                    let t = if k == last {
+                        t1
+                    } else {
+                        t0 + (t1 - t0) * (k as f64 / last as f64)
+                    };
+                    let (Some(p), Some(q)) = (
+                        curve.point(t),
+                        on_pcurve(u.pcurve, t).and_then(|uv| surface.point(uv)),
+                    ) else {
+                        return Err(unevaluable(at, format!("no point at {t}")));
+                    };
+                    if p.dist(q) > zone {
+                        apart.push([[p.x, p.y, p.z], [q.x, q.y, q.z]]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(apart)
+}
+
 /// A distance [`largest_gap`] measured: between which points, how far, against which tolerance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gap {

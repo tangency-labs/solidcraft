@@ -391,6 +391,10 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
                     Some(token) => solidcore_ops::cancel::within(&token, read),
                     None => read(),
                 }?;
+                // Sewn from loose faces, a part's vertices can get more tolerance than a body may
+                // have. A kept import and a saved design read it back at that limit: so does the
+                // file, or its first import is refused and its next one is a sound part.
+                part.body = crate::native::as_stored_within_tolerance_limit(part.body).map_err(|e| Failure { read: true, msg: e.to_string() })?;
                 if let Some(note) = missing_note(&part, &read) {
                     part.body = part.body.with_import_note(note);
                 }
@@ -568,7 +572,13 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     if *m == IDENTITY {
         return Ok(body.clone());
     }
-    let moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    let mut moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    // A placement that scales the part scales its tolerances, which can pass the most a body may
+    // have: held to it here too, as the part is where it is read. (A rigid one keeps them, and its
+    // record is made only when it is first read.)
+    if crate::placement::Rigid::of_matrix(m).is_none() {
+        moved = crate::native::as_stored_within_tolerance_limit(moved)?;
+    }
     // A move keeps which shell encloses the others: a part whose SMLib form has that order proven
     // gives its copy the form at once, on this worker, rather than have it proven again by casting
     // rays when the copy is first sent to SMLib.

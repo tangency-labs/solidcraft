@@ -255,3 +255,25 @@ fn a_loose_step_part_saved_by_an_older_version_can_be_measured() {
         }
     });
 }
+
+/// `scaled-lid-0.72.0.sc`, saved by SolidCraft 0.72.0 right after `file.insert_step`: a cube of side
+/// 30 mm, scaled there by its assembly, whose lid's plane falls 0.9 mm under the lid's edges at one
+/// side: 900 (30 - 0.45) = 26595 mm³, the lid's edges taken square to its plane moving that by
+/// 900 x 0.9 x 0.03² at most. 0.72.0 cut everything above z = 29.4 off it into a box 29.4 high without
+/// a word, though the lid is under 29.4 over a third of the cube: 45 mm³ too much. That cut is
+/// refused, and the part is still one that measures, as opened and computed again.
+#[test]
+fn a_scaled_loose_part_saved_by_0_72_0_measures_and_is_not_cut_wrong() {
+    solidcraft_kernel::forget_recent_step_imports();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/scaled-lid-0.72.0.sc");
+    let mut s = crate::session();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let cut = json!({"length": 32, "width": 32, "height": 5, "corner": [-1, -1, 29.4], "operation": "cut", "targets": ["Cube"]});
+    for when in ["as opened", "computed again"] {
+        assert!(s.execute("solid.box", &cut).is_err(), "{when}: cut between the lid and its edges");
+        let m = s.execute("inspect.measure", &json!({})).unwrap();
+        let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap_or_else(|| panic!("{when}: {m}"));
+        assert!((volume - 26595.0).abs() <= 900.0 * 0.9 * 0.03 * 0.03, "{when}: {volume}");
+        s.execute("timeline.compute_all", &json!({})).unwrap();
+    }
+}

@@ -12,9 +12,11 @@ pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all
 pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
 
 mod smlib {
+    use solidcore_record::Vec3;
+    use solidcraft_geom::prelude::*;
     use solidcraft_smlib::{BooleanOp, CheckLevel};
 
-    use crate::body::Body;
+    use crate::body::{Body, PointClass};
     use crate::history::History;
     use crate::native::{
         body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand, smlib_shared_operand_ordered,
@@ -183,6 +185,7 @@ mod smlib {
             let made = attempt();
             match &made {
                 Ok(Some(body)) => {
+                    ends_in_a_gap(&[a, b])?;
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
                     AHEAD.with(|h| {
                         if let Some(h) = h.borrow_mut().as_mut() {
@@ -191,13 +194,21 @@ mod smlib {
                     });
                     return made;
                 }
-                Ok(None) => return made,
+                Ok(None) => {
+                    ends_in_a_gap(&[a, b])?;
+                    return made;
+                }
                 Err(e) if stopped(e) => return made,
                 Err(_) => {}
             }
         }
         let made = settled(&[a, b], attempt, passes);
-        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
+        if lost(&made) {
+            return Err(lost_material());
+        }
+        let made = made.map_err(|e| naming_a_fold(e, &[a, b]))?;
+        ends_in_a_gap(&[a, b])?;
+        Ok(made)
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -245,6 +256,51 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// The refusal of an answer made of `operands` where one of them ends between an edge of another
+    /// and a face that edge bounds, at points that should be one and lie further apart than the
+    /// kernel takes for one ([`solidcore_ops::record_check::uncovered`]). The edge is then on one
+    /// side of that operand and the face on the other: the answer follows the edge, and where the
+    /// loose edges are cut away with it, no check of the answer can tell. Only a body's loosest edges
+    /// are measured, where they are looser than the body itself or have the most tolerance a body
+    /// may have: an edge stated with more is read back at that
+    /// ([`crate::native::within_tolerance_limit`]), which may not cover its gap, and a copy of the
+    /// part scaled down has the tolerance and the gap scaled alike, so it is covered no better. A
+    /// gap or a point that cannot be measured says nothing here.
+    fn ends_in_a_gap(operands: &[&Body]) -> Result<()> {
+        let most = solidcraft_smlib::flat::MAX_TOLERANCE;
+        for (i, body) in operands.iter().enumerate() {
+            if body.is_mesh() {
+                continue;
+            }
+            let record = body.kernel_record();
+            let loosest = record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max).min(most);
+            if loosest < most && loosest <= record.tolerance {
+                continue;
+            }
+            let Ok(gaps) = solidcore_ops::record_check::uncovered(record, loosest) else { continue };
+            if gaps.is_empty() {
+                continue;
+            }
+            let points: Vec<Vec3> = gaps.iter().flatten().map(|p| Vec3::from(*p)).collect();
+            for (_, other) in operands.iter().enumerate().filter(|(k, _)| *k != i) {
+                let classes = match other.classify_points(&points) {
+                    Ok(classes) => classes,
+                    Err(e) if stopped(&e) => return Err(e),
+                    Err(_) => continue,
+                };
+                let parted = |c: &[PointClass]| matches!(c, [PointClass::Inside, PointClass::Outside] | [PointClass::Outside, PointClass::Inside]);
+                if let Some([p, q]) = classes.chunks_exact(2).position(parted).and_then(|k| gaps.get(k)) {
+                    let gap = Vec3::from(*p).dist(Vec3::from(*q));
+                    let [x, y, z] = p;
+                    return Err(KernelError::Failed(format!(
+                        "SMLib boolean: near ({x:.2}, {y:.2}, {z:.2}) an edge of one body lies {gap:.3} mm off its face, and the other body ends between the two, so the result would be wrong there. Make the other body end further from that edge"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `e`, with what to change where the kernel refused a union for lost material
@@ -501,7 +557,12 @@ mod smlib {
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
         let made = settled(bodies, || solidcore_ops::session::settling_poles(contacts, integrates), passes);
-        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
+        if lost(&made) {
+            return Err(lost_material());
+        }
+        let made = made.map_err(|e| naming_a_fold(e, bodies))?;
+        ends_in_a_gap(bodies)?;
+        Ok(made)
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
