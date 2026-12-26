@@ -47,8 +47,6 @@ const MAX_FACES: usize = 50_000;
 const MAX_STATIONS: usize = 200_000;
 /// Most edges one pick list may name (the full list always fits the station budget).
 const MAX_PICKS: usize = 512;
-/// Samples used to find the edge nearest a picked point (as in `surfaces::edge_near`).
-const PICK_SAMPLES: usize = 32;
 
 /// What a seam measurement is asked and answers, as values: the interface's.
 pub use solidcraft_kernel_api::continuity::{
@@ -101,7 +99,7 @@ pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
         for pick in picks {
             let index = match *pick {
                 EdgePick::Index(index) => index,
-                EdgePick::Point(p) => nearest_edge(&record.edges, p, reach)?,
+                EdgePick::Point(p) => nearest_among(record.edges.iter().enumerate(), p, reach)?,
             };
             if !two_sided(&adjacent, index) {
                 return Err(KernelError::Invalid(format!("edge {index} of this body is not a seam between two faces")));
@@ -116,7 +114,7 @@ pub fn pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
 }
 
 /// [`pick_edges`] of a body another kernel holds, as solidcore finds them on the record, but from
-/// the body's topology and its kernel's edge curves ([`Body::edge_curve`]): no record is made
+/// the body's topology and its kernel's exact edge curves ([`Body::edge_alone`]): no record is made
 /// when its kernel gives both.
 fn held_pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
     let topology = body.topology();
@@ -132,12 +130,12 @@ fn held_pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
         return Ok((0..edges).filter(|&i| two_sided(i)).collect());
     }
     let reach = body.size() * 0.05 + 1e-6;
-    let curves: Vec<Option<crate::body::EdgeCurve>> = (0..edges).map(|i| body.edge_curve(i)).collect();
+    let curves: Vec<(usize, b::Edge)> = (0..edges).filter_map(|i| Some((i, body.edge_alone(i)?))).collect();
     let mut out: Vec<usize> = Vec::new();
     for pick in picks {
         let index = match *pick {
             EdgePick::Index(index) => index,
-            EdgePick::Point(p) => nearest_held_edge(&curves, p, reach)?,
+            EdgePick::Point(p) => nearest_among(curves.iter().map(|(i, e)| (*i, e)), p, reach)?,
         };
         if !two_sided(index) {
             return Err(KernelError::Invalid(format!("edge {index} of this body is not a seam between two faces")));
@@ -148,26 +146,6 @@ fn held_pick_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
     }
     out.sort_unstable();
     Ok(out)
-}
-
-/// [`nearest_edge`] over edge curves a body's kernel gave ([`held_pick_edges`]): the same samples.
-fn nearest_held_edge(curves: &[Option<crate::body::EdgeCurve>], p: Vec3, reach: f64) -> Result<usize> {
-    let mut best: Option<(f64, usize)> = None;
-    for (index, curve) in curves.iter().enumerate() {
-        let Some(curve) = curve else { continue };
-        let [t0, t1] = curve.interval();
-        for k in 0..=PICK_SAMPLES {
-            let Some(q) = curve.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
-            let d = q.dist(p);
-            if d.is_finite() && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, index));
-            }
-        }
-    }
-    match best {
-        Some((d, index)) if d <= reach => Ok(index),
-        _ => Err(KernelError::Invalid(format!("no edge of the body is within {reach:.3} mm of ({}, {}, {})", p.x, p.y, p.z))),
-    }
 }
 
 /// Sample the two-sided seams `edges` of `body` (indices in display-mesh order; empty: every
@@ -376,29 +354,14 @@ fn two_sided(adjacent: &[Vec<usize>], index: usize) -> bool {
     adjacent.get(index).is_some_and(|faces| faces.len() == 2)
 }
 
-/// The index of the edge whose curve comes nearest `p`, within `reach`.
-fn nearest_edge(edges: &[b::Edge], p: Vec3, reach: f64) -> Result<usize> {
-    nearest_among(edges.iter().enumerate(), p, reach)
-}
-
-/// [`nearest_edge`] among some of a body's edges, each with its index.
+/// The index of the edge nearest `p` of some of a body's edges, each with its index, within `reach`:
+/// by the distance to each edge's own curve ([`crate::surfaces::nearest_edge_of`]), not to points
+/// taken along it, which on a long edge lie farther from a point on it than a short edge beside it
+/// does.
 fn nearest_among<'e>(edges: impl Iterator<Item = (usize, &'e b::Edge)>, p: Vec3, reach: f64) -> Result<usize> {
-    let mut best: Option<(f64, usize)> = None;
-    for (index, edge) in edges {
-        let Ok(curve) = ExactCurve::read(edge.parameters()) else { continue };
-        let [t0, t1] = edge.interval;
-        for k in 0..=PICK_SAMPLES {
-            let Some(q) = curve.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
-            let d = q.dist(p);
-            if d.is_finite() && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, index));
-            }
-        }
-    }
-    match best {
-        Some((d, index)) if d <= reach => Ok(index),
-        _ => Err(KernelError::Invalid(format!("no edge of the body is within {reach:.3} mm of ({}, {}, {})", p.x, p.y, p.z))),
-    }
+    crate::surfaces::nearest_edge_of(edges, p, reach)
+        .map(|(_, index)| index)
+        .ok_or_else(|| KernelError::Invalid(format!("no edge of the body is within {reach:.3} mm of ({}, {}, {})", p.x, p.y, p.z)))
 }
 
 fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityTolerances) -> Result<ContinuityReport> {
@@ -841,6 +804,47 @@ mod tests {
         let large = between_failure("between", declined(solidcore_ops::continuity::TOO_MANY_STATIONS));
         assert!(matches!(&large, KernelError::TooLarge(words) if words.contains("fewer samples")), "{large:?}");
         assert!(matches!(between_failure("between", declined("other")), KernelError::Failed(_)));
+    }
+
+    /// A point pick takes the edge it lies on, however far that edge's sampled points are
+    /// (solidcraft#40234). The thin parallelogram (0, 0), (100, 0), (100.1, 0.1), (0.1, 0.1) in the
+    /// XY plane and the pick (1.5625, 0, 0) on its lower edge: that edge at 33 even steps comes no
+    /// nearer than 1.5625, half a step, and both edges at (0.1, 0.1) as near as
+    /// sqrt(1.4625² + 0.1²) = 1.4659. The pick is on the lower edge of the sheet, and of the prism
+    /// over it, and off the others: 0.1 from the upper one, 1.5625 / sqrt(2) = 1.1049 from the slanted.
+    #[test]
+    fn a_pick_on_a_long_edge_takes_it_not_the_short_one_beside_it() {
+        use solidcore_record::{Loop2, Region2, Vec2};
+        let corners = [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.1, 0.1), Vec2::new(0.1, 0.1)];
+        let sides: Vec<Seg2> = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
+        let region = Region2 { outer: Loop2 { segs: sides.clone() }, holes: Vec::new() };
+        let pick = Vec3::new(1.5625, 0.0, 0.0);
+        // the edges of `body` that hold `pick`, by their ends
+        let holding = |body: &Body| -> Vec<usize> {
+            let record = body.record();
+            let at = |v: u32| Vec3::from(record.vertices[v as usize].point);
+            let on = |e: &b::Edge| {
+                let [p, q] = e.vertices.map(at);
+                p.y.abs() < 1e-9 && q.y.abs() < 1e-9 && p.z.abs() < 1e-9 && q.z.abs() < 1e-9
+            };
+            record.edges.iter().enumerate().filter(|(_, e)| on(e)).map(|(i, _)| i).collect()
+        };
+        let sheet = crate::patch_region(&Plane::XY, &region).unwrap();
+        let lower = holding(&sheet);
+        assert_eq!(lower.len(), 1, "{lower:?}");
+        assert_eq!(pick_open_edges(&sheet, &[EdgePick::Point(pick)]).unwrap(), lower);
+        let prism = crate::extrude(&Plane::XY, &[region], 0.0, 1.0).unwrap().remove(0);
+        let lower = holding(&prism);
+        assert_eq!(lower.len(), 1, "{lower:?}");
+        assert_eq!(pick_edges(&prism, &[EdgePick::Point(pick)]).unwrap(), lower);
+
+        // Less than half a step from a corner of a box, the corner was each of its edges' nearest
+        // sample: every pick there took the first of the three.
+        let body = box_body();
+        let by_corner = [Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.0, 0.1, 0.0), Vec3::new(0.0, 0.0, 0.1)];
+        let far = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, 0.0, 5.0)];
+        let taken = |at: Vec3| pick_edges(&body, &[EdgePick::Point(at)]).unwrap();
+        assert_eq!(by_corner.map(taken), far.map(taken));
     }
 
     #[test]

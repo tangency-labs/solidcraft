@@ -687,10 +687,15 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
 /// point off them, one whose nearest point lies inside it comes before one whose nearest point is
 /// an end; else the first.
 pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
+    nearest_edge_of(record.edges.iter().enumerate(), p, reach)
+}
+
+/// [`nearest_record_edge`] among some of a body's edges, each with its index.
+pub(crate) fn nearest_edge_of<'e>(edges: impl Iterator<Item = (usize, &'e b::Edge)>, p: Vec3, reach: f64) -> Option<(f64, usize)> {
     // As near: within a billionth of the body's size.
     let on = reach * 2e-8 + 1e-9;
     let mut best: Option<(f64, bool, usize)> = None;
-    for (i, e) in record.edges.iter().enumerate() {
+    for (i, e) in edges {
         let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
         if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
             best = Some((d, inside, i));
