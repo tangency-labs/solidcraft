@@ -173,6 +173,30 @@ fn an_edge_running_the_other_way_is_paired_end_to_nearer_end() {
     assert!((area - 50.0).abs() <= 1e-6, "{area}");
 }
 
+/// Two edges of different lengths, the second reversed and shifted along the first: (0, 0) to
+/// (10, 0) and (12, 5) to (9, 5), in z = 0 (#35705). The first's end is a little nearer the
+/// second's end than its start, but the two ends together are nearer crosswise, so the blend
+/// pairs (0, 0) with (9, 5) and (10, 0) with (12, 5): the flat quadrilateral between them, of
+/// area 65 / 2, not a strip twisted through itself.
+#[test]
+fn reversed_edges_of_different_lengths_pair_both_ends_with_their_nearer_ends() {
+    let (a, ao) = sheet(
+        line([0.0, -10.0, 0.0], [10.0, -10.0, 0.0]),
+        line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+    );
+    let ea = edge_through(&a, &ao, [5.0, 0.0, 0.0]);
+    let (b, bo) = sheet(
+        line([12.0, 5.0, 0.0], [9.0, 5.0, 0.0]),
+        line([12.0, 15.0, 0.0], [9.0, 15.0, 0.0]),
+    );
+    let eb = edge_through(&b, &bo, [10.5, 5.0, 0.0]);
+    let (a, b) = ((a, ao, ea), (b, bo, eb));
+    let (blend, _) =
+        blend_edges(side(&a, Continuity::G0), side(&b, Continuity::G0), &how()).unwrap();
+    let area = blend.area(1e-10).unwrap();
+    assert!((area - 32.5).abs() <= 1e-6, "{area}");
+}
+
 /// A curved sheet: the ruled sheet between two parabolic arcs, the same arc at y = 0 and
 /// y = 10, crowning 2 above the line from `x0` to `x0 + 10`.
 fn arch(x0: f64) -> (Body, Order) {

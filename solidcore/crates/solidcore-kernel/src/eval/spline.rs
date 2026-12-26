@@ -221,8 +221,16 @@ impl EvalCurve {
     /// Past the knot range by no more than rounding, `t` is the range's end; farther out,
     /// `None`.
     pub fn derivatives(&self, t: f64, order: usize) -> Option<Vec<Vec3>> {
+        self.derivatives_from(t, order, false)
+    }
+
+    /// [`EvalCurve::derivatives`] from the side of `t` named where `t` is a knot: with `below`,
+    /// those of the span that ends there (the curve as it arrives at `t`), else of the span
+    /// that starts there. Elsewhere the two are the same.
+    #[must_use]
+    pub fn derivatives_from(&self, t: f64, order: usize, below: bool) -> Option<Vec<Vec3>> {
         let t = onto_knots(&self.knots, self.degree, self.ctrl.len(), t)?;
-        self.derivs_from(t, order, Side::Left)
+        self.derivs_from(t, order, if below { Side::Right } else { Side::Left })
     }
 
     /// The homogeneous Bézier control points of the curve's piece over `[ta, tb]`, which lies
@@ -461,6 +469,9 @@ pub struct Nurbs {
     /// NLib's surface and its Euclidean net, `None` when the data are malformed (nothing
     /// then evaluates).
     nl: Option<(NlSurface, EuclidNet)>,
+    /// Cached projection search grid ([`super::uv::Starts`]), built lazily on first projection so
+    /// repeated [`super::SurfaceEval::project`] / [`super::uv::project`] calls reuse one grid.
+    starts: uv::Starts,
 }
 
 impl Nurbs {
@@ -505,6 +516,10 @@ impl Nurbs {
     /// Whole-surface certified bounds for pole classification ([`super::collapse`]).
     pub(super) fn collapse_bounds(&self) -> super::collapse::CollapseBounds {
         self.collapse_bounds
+    }
+    /// Lazily populated projection search grid shared by repeated projections onto this surface.
+    pub(super) fn starts(&self) -> &uv::Starts {
+        &self.starts
     }
 }
 
@@ -594,6 +609,7 @@ impl EvalSurface {
             closed,
             collapse_bounds,
             nl,
+            starts: uv::Starts::default(),
         }))
     }
 

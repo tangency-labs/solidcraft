@@ -11,15 +11,18 @@
 //! moves are displacements in that body's frame.
 
 use serde_json::Value;
-use solidcraft_doc::{BodyName, EditFaceBase, EditField, EditKnots, FacePick, FeatureKind, NetCounts};
+use solidcraft_doc::{BodyName, DrivenMove, DrivenPoint, EditFaceBase, EditField, EditKnots, FacePick, FeatureKind, NetCounts, PointExpr};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use super::features::add_feature;
+use crate::forms_prototype::NetPick;
+use crate::kernel::nets::{FieldLocks, PointMove, WeightedMove};
 use crate::params::bad;
 use crate::schema::control_net::Uv;
 use crate::schema::edit_face::{
-    BODY, EditFaceInFormParams, EditFaceParams, EditFaceResult, FACE, LOCKS, MOVES, edit_face_pick, field_locks, point_moves,
+    BODY, EditFaceInFormParams, EditFaceParams, EditFaceResult, EditMove, FACE, LOCKS, MAX_MOVED_POINTS, MOVES, MoveBy, MoveInFormParams,
+    MovedPoints, edit_face_pick, field_locks, point_moves,
 };
 use crate::schema::net_edits::RebuildFace;
 use crate::schema::{TypedContract, output_schema_for};
@@ -27,6 +30,7 @@ use crate::{EngineError, Result, Session};
 
 const EDIT_FACE_CONTRACT: TypedContract<EditFaceParams> = TypedContract::new();
 const IN_FORM_CONTRACT: TypedContract<EditFaceInFormParams> = TypedContract::new();
+const MOVE_IN_FORM_CONTRACT: TypedContract<MoveInFormParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("surface.edit_face", "Edit Face", crate::checked!("surface.edit_face", edit_face))
@@ -36,8 +40,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EditFaceResult>)
         .params(concat!(
             "face: [x,y,z] a point on the face | {\"name\": face name from model.faces}; body?: name (narrows the pick to its \
-         faces); moves: [{at: [i, j] the point's u and v index in the face's net (inspect.control_net), by: [x,y,z] its \
-         displacement in mm, in the body's frame}] (1…4096); locks?: {u_min?, u_max?, v_min?, v_max?: free (default) | g0 \
+         faces); moves: [{at: [i, j] the point's u and v index in the face's net (inspect.control_net) | row: i every point of a u index | \
+         column: j every point of a v index | region: [[i, j], [i, j]] every point between two corners, by: [x,y,z] its \
+         displacement in the body's frame, each a number in mm or a length expression (kept, so the edit follows the \
+         design's parameters), falloff?: {radius: steps on the net (0…4096), shape?: smooth (default) | linear} the points around \
+         move too, less at each step, none that a lock holds}] (1…4096, a point in two of them takes both); locks?: {u_min?, u_max?, v_min?, v_max?: free (default) | g0 \
          (the side's edge stays) | g1 (and the tangent across it) | g2 (and the curvature)}, u_min being net row 0",
             feature_common_doc!(),
             ". Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
@@ -66,6 +73,19 @@ pub static COMMANDS: &[CommandSpec] = &[
              one point): drag, Smooth and Freeze its points; the cage's topology stays the net's. Finish Form adds the Edit \
              Face (surface.edit_face) with each point's move, the neighbours following; Cancel Form changes nothing",
         ),
+    CommandSpec::new("form.edit_face.move", "Move Points by Expression", crate::checked!("form.edit_face.move", move_in_form))
+        .noundo()
+        .doc_only()
+        .icon("move")
+        .contract(&MOVE_IN_FORM_CONTRACT)
+        .output(output_schema_for::<crate::schema::forms_prototype::Reply>)
+        .params(
+            "vertices: [point numbers in the Form]; by: [x,y,z] numbers in mm or length expressions, along axes; weights?: 0..1 for each \
+             point, how much of the move it takes (1); axes?: three unit directions at right angles, in the world (X, Y, Z); points?: \
+             surface (default: the points on the surface, as a drag moves them) | control; positions?: [[x,y,z]] where each point goes \
+             first, in the world (a turn or scale made in the same step). Only while Edit Face is open in Form \
+             mode: Finish keeps the expressions in the Edit Face, so it follows the design's parameters. One Form undo step",
+        ),
 ];
 
 /// The u and v counts as the design keeps them.
@@ -82,18 +102,98 @@ pub(super) fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
     let moves = point_moves(p.get("moves")).ok_or_else(|| bad(cmd, MOVES))?;
     let locks = field_locks(p.get("locks")).ok_or_else(|| bad(cmd, LOCKS))?;
     let (picked, _) = picked_face(s, cmd, body, &face)?;
-    edit_picked(s, p, picked, &moves, locks)
+    let moves = moved_points(cmd, &picked.2, picked.3, moves, locks)?;
+    let (fixed, driven) = split_moves(s, cmd, moves)?;
+    edit_picked(s, p, picked, &fixed, driven, locks)
+}
+
+/// Points of a net, each with how much of a displacement it takes.
+type WeightedPoints = Vec<([usize; 2], f64)>;
+
+/// `moves` of face `fi` of `mb`, each with the points it takes on the net: a point, a whole row or
+/// column or a region, and those its falloff reaches (none that `locks` hold).
+fn moved_points(
+    cmd: &str,
+    mb: &solidcraft_doc::ModelBody,
+    fi: usize,
+    moves: Vec<EditMove>,
+    locks: FieldLocks,
+) -> Result<Vec<(WeightedPoints, MoveBy)>> {
+    let single = |m: &EditMove| match m.pick {
+        NetPick::Point(at) if m.falloff.is_none() => Some(at),
+        _ => None,
+    };
+    // Single points need no net here: the edit reads it and checks them.
+    if let Some(points) = moves.iter().map(single).collect::<Option<Vec<_>>>() {
+        return Ok(points.into_iter().zip(moves).map(|(at, m)| (vec![(at, 1.0)], m.by)).collect());
+    }
+    let net = crate::kernel::nets::edit_net(&mb.body, fi, usize::MAX).map_err(|why| bad(cmd, format!("{why} ({})", why.code())))?;
+    let [rows, cols] = net.count;
+    let mut total = 0usize;
+    moves
+        .into_iter()
+        .map(|EditMove { pick, by, falloff }| {
+            let points = pick.points(net.count, &net.ties).ok_or_else(|| {
+                bad(cmd, format!("`moves` names a point, row, column or region outside the face's net, which has {rows} rows and {cols} columns"))
+            })?;
+            let points: WeightedPoints = match falloff {
+                None => points.into_iter().map(|at| (at, 1.0)).collect(),
+                Some(falloff) => {
+                    let picks: Vec<[usize; 2]> = points.into_iter().collect();
+                    crate::kernel::nets::soft_points(net.count, &net.ties, &picks, falloff, locks)
+                        .map_err(|why| bad(cmd, format!("{why} ({})", why.code())))?
+                }
+            };
+            total = total.saturating_add(points.len());
+            if total > MAX_MOVED_POINTS {
+                return Err(bad(cmd, format!("`moves` names more than {MAX_MOVED_POINTS} points in all")));
+            }
+            Ok((points, by))
+        })
+        .collect()
+}
+
+/// The moves given as numbers, and those given as expressions, points that move by the same
+/// expressions together.
+fn split_moves(s: &Session, cmd: &str, moves: Vec<(WeightedPoints, MoveBy)>) -> Result<(Vec<PointMove>, Vec<DrivenMove>)> {
+    let mut fixed = Vec::new();
+    let mut driven: Vec<DrivenMove> = Vec::new();
+    let mut places: std::collections::HashMap<[String; 3], usize> = std::collections::HashMap::new();
+    for (points, by) in moves {
+        match by {
+            MoveBy::Fixed(by) => fixed.extend(points.into_iter().map(|(at, weight)| PointMove { at, by: by.map(|c| c * weight) })),
+            driven_by @ MoveBy::Driven(_) => {
+                let by = driven_by.exprs(&s.doc);
+                let points: Option<Vec<DrivenPoint>> = points.into_iter().map(|(at, weight)| driven_point(at, weight)).collect();
+                let points = points.ok_or_else(|| bad(cmd, "a moved point is outside the net"))?;
+                let place = *places.entry(by.each_ref().map(|e| e.to_string())).or_insert(driven.len());
+                match driven.get_mut(place) {
+                    Some(group) => group.points.extend(points),
+                    None => driven.push(DrivenMove { by, points }),
+                }
+            }
+        }
+    }
+    Ok((fixed, driven))
+}
+
+/// Net point `at` as a driven move keeps it.
+fn driven_point(at: [usize; 2], weight: f64) -> Option<DrivenPoint> {
+    let [i, j] = at.map(|n| u32::try_from(n).ok());
+    Some(DrivenPoint { at: [i?, j?], weight })
 }
 
 /// The Edit Face of face `fi` of the model body `mb` (`model_name`, picked at `at` in its own
-/// frame), made by `moves` held by `locks`: `surface.edit_face` once the face is found, and
-/// Finish of Form-mode Edit Face on the face it was opened on.
+/// frame), made by `moves` and the `driven` ones given as expressions, held by `locks`:
+/// `surface.edit_face` once the face is found, and Finish of Form-mode Edit Face on the face it
+/// was opened on.
 fn edit_picked(
     s: &mut Session,
     p: &Value,
     (model_name, at, mb, fi): (String, Vec3, solidcraft_doc::ModelBody, usize),
-    moves: &[crate::kernel::nets::PointMove],
-    locks: crate::kernel::nets::FieldLocks,
+    moves: &[PointMove],
+    driven: Vec<DrivenMove>,
+    locks: FieldLocks,
 ) -> Result<Value> {
     let cmd = "surface.edit_face";
     let freeform = p.get("freeform").and_then(Value::as_bool).unwrap_or(false);
@@ -102,11 +202,18 @@ fn edit_picked(
     // the field the moves make on it.
     let refusal = |why: &dyn std::fmt::Display, code: &str| bad(cmd, format!("{why} ({code})"));
     let net = crate::kernel::nets::edit_net(&mb.body, fi, usize::MAX).map_err(|why| refusal(&why, why.code()))?;
-    let field = crate::kernel::nets::face_field(&mb.body, fi, moves, locks).map_err(|why| refusal(&why, why.code()))?;
-    if field.is_zero() {
+    // The driven points take part as moves of nothing: a point outside the net or held by a lock is
+    // refused whatever its expression comes to now.
+    let mut asked = moves.to_vec();
+    asked.extend(driven.iter().flat_map(|d| &d.points).map(|p| PointMove { at: p.at.map(|n| n as usize), by: [0.0; 3] }));
+    let field = crate::kernel::nets::face_field(&mb.body, fi, &asked, locks).map_err(|why| refusal(&why, why.code()))?;
+    // A driven move may come to nothing now and to something once its parameter changes.
+    if driven.is_empty() && field.is_zero() {
         return Err(bad(cmd, "the moves move nothing"));
     }
-    let largest_move_mm = field.vectors.iter().map(|v| v.iter().map(|c| c * c).sum::<f64>().sqrt()).fold(0.0, f64::max);
+    let now = driven.iter().map(|d| driven_now(s, cmd, d)).collect::<Result<Vec<_>>>()?;
+    let whole = crate::kernel::nets::field_plus(&field, &now).map_err(|why| refusal(&why, why.code()))?;
+    let largest_move_mm = whole.vectors.iter().map(|v| v.iter().map(|c| c * c).sum::<f64>().sqrt()).fold(0.0, f64::max);
     let kind = FeatureKind::EditFace {
         body: BodyName::from(model_name.clone()),
         face: FacePick(at),
@@ -118,6 +225,7 @@ fn edit_picked(
         },
         made_on: EditFaceBase { degree: net_counts(net.degree), count: net_counts(net.count), same_sense: net.same_sense },
         freeform,
+        driven,
     };
     let mut out = add_feature(s, p, kind)?;
     let after = s.model.state();
@@ -133,6 +241,35 @@ fn edit_picked(
         o.insert("largest_move_mm".into(), json(serde_json::to_value(largest_move_mm))?);
     }
     Ok(out)
+}
+
+/// A driven move with the value its expressions have now.
+fn driven_now(s: &Session, cmd: &str, d: &DrivenMove) -> Result<WeightedMove> {
+    let by: &PointExpr = &d.by;
+    let v = s.doc.eval_point(by).map_err(|e| bad(cmd, format!("`moves`: {e}")))?;
+    Ok(WeightedMove { points: d.points.iter().map(|p| (p.at.map(|n| n as usize), p.weight)).collect(), by: [v.x, v.y, v.z] })
+}
+
+/// `form.edit_face.move`: points of the open Edit Face moved by expressions that Finish keeps.
+fn move_in_form(s: &mut Session, p: &Value) -> Result<Value> {
+    let p: MoveInFormParams = crate::schema::read("", p)?;
+    let cmd = "form.edit_face.move";
+    let axes = match p.axes {
+        None => [Vec3::X, Vec3::Y, Vec3::Z],
+        Some(axes) => {
+            let axes = axes.map(|[x, y, z]| Vec3::new(x, y, z));
+            let frame = crate::doc::forms::Placement { origin: Vec3::ZERO, axes };
+            frame.validate().map_err(|_| bad(cmd, "`axes` must be three unit directions at right angles, right-handed"))?;
+            axes
+        }
+    };
+    let weights = p.weights.unwrap_or_else(|| vec![1.0; p.vertices.len()]);
+    let control = p.points.unwrap_or_default() == MovedPoints::Control;
+    let by = p.by.exprs(&s.doc);
+    let form = s.forms_prototype.as_deref_mut().ok_or_else(|| bad(cmd, "no Form is being edited"))?;
+    form.require_editable()?;
+    form.move_by_expressions(&s.doc, &p.vertices, &weights, by, axes, control, p.positions.as_deref())?;
+    Ok(form.inspect())
 }
 
 /// `form.edit_face`: Form mode opened on face `face`'s control net (Edit Face in Form mode). The
@@ -252,23 +389,39 @@ pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Va
     // Where the points are now, the Form's placement included (a move of every point is kept as
     // the Form's placement, not in its cage), read back in the body's own frame.
     let placed: Vec<Vec3> = form.control_positions().into_iter().map(|p| source.frame.local_point(p)).collect();
-    let moves: Vec<Value> = source
+    let moves: Vec<PointMove> = source
         .point_of
         .iter()
         .enumerate()
         .filter_map(|(n, &id)| {
             let (now, then) = (placed.get(id)?, source.start.get(id)?);
-            let by = *now - *then;
+            // The moves given as expressions are kept as such, below.
+            let by = *now - *then - form.driven_offset(id);
             // An unmoved point read back through a turned placement is off by round-off only.
             let moved = by.x.abs().max(by.y.abs()).max(by.z.abs()) > 1e-9;
-            moved.then(|| serde_json::json!({"at": [n / source.count[1], n % source.count[1]], "by": by}))
+            moved.then(|| PointMove { at: [n / source.count[1], n % source.count[1]], by: [by.x, by.y, by.z] })
         })
         .collect();
-    if moves.is_empty() {
+    let driven = form
+        .driven
+        .iter()
+        .map(|shift| {
+            // Each net point takes the share of the cage point that stands for it.
+            let shares: std::collections::HashMap<usize, f64> = shift.shares.iter().copied().collect();
+            let points = source
+                .point_of
+                .iter()
+                .enumerate()
+                .filter_map(|(n, id)| driven_point([n / source.count[1], n % source.count[1]], *shares.get(id)?))
+                .collect();
+            DrivenMove { by: shift.by.clone(), points }
+        })
+        .collect::<Vec<_>>();
+    if moves.is_empty() && driven.is_empty() {
         return Err(bad("form.prototype.commit", "no point of the face was moved: move one, or Cancel"));
     }
     let (body, at) = (source.body.clone(), Vec3::new(source.face[0], source.face[1], source.face[2]));
-    let mut params = serde_json::json!({"face": source.face, "body": source.body, "moves": moves, "freeform": source.freeform});
+    let mut params = serde_json::json!({"face": source.face, "body": source.body, "freeform": source.freeform});
     if let Some(map) = params.as_object_mut() {
         if !source.locks.is_null() {
             map.insert("locks".into(), source.locks.clone());
@@ -280,13 +433,12 @@ pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Va
     // The face the Form was opened on, in its model body, found again by its point in the body's
     // own frame: never looked up again among the placed bodies, where a moved occurrence puts it
     // somewhere else.
-    let moves = point_moves(params.get("moves")).ok_or_else(|| bad("form.prototype.commit", MOVES))?;
     let locks = field_locks(params.get("locks")).ok_or_else(|| bad("form.prototype.commit", LOCKS))?;
     let model = s.model.state();
     let mb = model.body(&body).ok_or_else(|| bad("form.prototype.commit", format!("no body `{body}`")))?.clone();
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad("form.prototype.commit", solidcraft_doc::appearance::one_face_problem(&body, at, &held)))?;
-    let reply = edit_picked(s, &params, (body, at, mb, fi), &moves, locks)?;
+    let reply = edit_picked(s, &params, (body, at, mb, fi), &moves, driven, locks)?;
     s.forms_prototype = None;
     Ok(reply)
 }
@@ -325,8 +477,8 @@ pub(super) fn picked_face(
             RebuildFace::Point(at) => {
                 let picked = crate::frames::picked_world(*at, 0);
                 let seen = picked.unwrap_or(*at);
-                let b = super::net_edits::face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
-                    .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
+                let visible = || world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name));
+                let b = super::net_edits::face_near(visible(), seen).ok_or_else(|| super::net_edits::no_face_near(cmd, visible(), seen))?;
                 let own = match picked {
                     Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
                     None => *at,
@@ -342,6 +494,9 @@ pub(super) fn picked_face(
         }
     };
     let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
+    if mb.body.is_mesh() {
+        return Err(super::net_edits::mesh_has_no_faces(cmd, &shown));
+    }
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
     Ok(((model_name, at, mb, fi), shown))

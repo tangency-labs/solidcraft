@@ -1,1 +1,0 @@
-make: construction axes, planes and points, holes, Forms and pipes find an edge named on a piece of a pattern copy's round wall when that wall is whole again, where the name was lost before (#9267)

@@ -448,7 +448,7 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   because not every such endpoint lists models (Qwen's has no model list). For these agents
   SolidCraft runs the conversation itself, with the same tools, limits and questions as for a
   coding agent, and no cap on model requests per message (Stop ends it). **Request timeout** is how long one model request may
-  take: 300 s by default, from 30 s to an hour. A slow local model (a large model on modest
+  take: 300 s by default, from 30 s to a day. A slow local model (a large model on modest
   hardware, or a long message with many tool results) may need more; raise it here or in the
   endpoint's entry under **Agents**, where a change applies from the next request. A request that
   runs out of time ends the message with the limit it hit and where to raise it. **Reasoning
@@ -598,6 +598,15 @@ load servers you configured for them:
   reading order, and under it each numbered group with the faces, edges, features and bodies in
   it; what **Attach selection** adds is listed apart, as not placed in the message.
   **Cancel**, or **OK** with nothing picked, adds nothing.
+- **Save notes:** off by default, and a choice of each design. Ticked, each message that changes
+  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and the
+  features and parameters the agent changed. The notes are saved in the design file, so whoever
+  gets the file gets them too. Unticking stops new notes and keeps the old ones. To take them out,
+  open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while the design
+  has some, with their number), and save the design. It undoes as one step. The version before a
+  save stays beside the design as its `.bak` file, which holds the notes until you save again. A
+  component saved to its own part file, and a package without history, take no notes along; a
+  package with history takes the design's own.
 
 ## Custom instructions
 
@@ -683,7 +692,17 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
 - **No crash reports,** whatever the permissions. Crash reports can hold other designs and file
   paths.
 - **Not the rest of the app.** It can't click the interface, change settings, quit, or drive the
-  chat itself.
+  chat itself, whatever the permissions. So it can't save, switch, rename, import or delete a
+  settings profile or a saved layout, reset the toolbar or the app bar, or set the defaults of new
+  windows; it can list them. Nor can it use the commands that set a preference: the graphics
+  preset, ambient occlusion, the shadow's style, the scale bar, the view angles, quick
+  measurement, dimensions on a click, the origin axes across the view, how isolated-away parts
+  show, the view navigator, the floating or compact layout, the ribbon as tabs only, where the
+  history sits, and projecting a face's edges into a new sketch. It can change what the window
+  shows, as you can with one click: the camera, the grid, the visual style, the shadow on or off,
+  perspective, the navigation bar, which parts are isolated or hidden, which panels, views and
+  windows are open and where, and what a click selects. SolidCraft starts the next time with much
+  of this as it was left, whoever changed it.
 - **Its own tools stay off where we can turn them off.** SolidCraft declares no file system and
   no terminal to the agent, runs it in an empty working folder of its own, and asks the Claude
   Code adapter for a session with none of its own tools but the one that ends plan mode, its read

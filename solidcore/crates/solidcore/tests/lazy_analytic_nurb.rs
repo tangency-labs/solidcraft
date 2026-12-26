@@ -262,3 +262,27 @@ fn an_offset_extends_a_lazy_base_as_a_made_one() {
     assert!(!want.starts_with("Err"), "the made base extends: {want}");
     assert_eq!(extended(&lazy), want);
 }
+
+/// A cone of no angle that already made its NURB is named a cylinder like one that did not:
+/// [`Surface::kind`] answers the kind made with the NURB, so the name has to be on that one.
+#[test]
+fn a_cone_of_no_angle_is_named_a_cylinder_after_its_nurb_is_made() {
+    let k = Kernel::default();
+    let (o, x, y) = (
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let named = |s: &Surface| matches!(s.kind(), SurfaceKind::Cone(c) if c.cylinder);
+    for evaluated in [false, true] {
+        let cone = Cone::new_bounded(o, x, y, 2.0, 2.0, 0.0, 270.0, 3.0, false, false, false);
+        let mut s = Surface::from(cone);
+        if evaluated {
+            s.kind_with_nurb(&k).unwrap();
+        }
+        assert!(!named(&s), "evaluated {evaluated}: the fixture is a cone");
+        assert!(s.name_cylinder(), "evaluated {evaluated}");
+        assert!(named(&s), "evaluated {evaluated}: still a cone");
+        assert!(!s.name_cylinder(), "evaluated {evaluated}: named twice");
+    }
+}
