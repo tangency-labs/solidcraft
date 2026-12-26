@@ -5080,3 +5080,13 @@ fn constraints_project_preselected_external_edges_and_vertices() {
         panic!("expected spline");
     }
 }
+
+#[test]
+fn cut_with_nothing_selected_names_itself_and_points_to_trim() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    s.execute("select.clear", &json!({})).unwrap();
+    let said = s.execute("sketch.cut", &json!({})).unwrap_err().to_string();
+    assert!(said.starts_with("Cut: select") && said.contains("Trim") && !said.contains("sketch.copy"), "{said}");
+}

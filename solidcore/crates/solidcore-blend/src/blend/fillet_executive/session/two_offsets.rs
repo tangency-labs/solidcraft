@@ -31,6 +31,8 @@ use crate::geom::tol::zone_tol3d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::math::det;
+use crate::query::api_queries::edge_bounding_box;
+use crate::query::edge::calculate_tight_bounding_box;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::query::tangent_edge::{tangent_all_along, Tangency};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
@@ -1026,32 +1028,74 @@ fn steady_beside_planes<C: PartialEq>(
     Ok(out)
 }
 
-/// Whether an edge of `edges` off the chain `on_chain` (indices into `edges`) has a face one of
-/// the chain's edges has: another blend of the call shares a face with the chain.
+/// How far from its edge a chamfer of `size` is taken to reach at the wedge `wedge`: its
+/// larger setback; `None` for a size that states no setbacks there (a knife edge's angle or
+/// chord).
+fn chamfer_reach(size: ChamferSize, wedge: f64) -> Option<f64> {
+    let [a, b] = match size {
+        ChamferSize::Distances(d) => d,
+        _ => ChamferDefinition::new(size, wedge).ok()?.setbacks(),
+    };
+    Some(a.max(b)).filter(|r| r.is_finite())
+}
+
+/// Whether a band of the chain `on_chain` (indices into `edges`) can meet the band of another
+/// of `edges` on a face both lie on: an edge not on the chain shares a face with the chain's,
+/// and lies near enough to one of its edges. Two edges are apart where their boxes are
+/// further from each other than twice the sum of their reaches ([`chamfer_reach`]; twice, as
+/// a band on one offset reaches further where its faces' wedge is sharper than the measured
+/// one): the rims of two pins along a bar share the bar's face and no band of one comes near
+/// the other's (#37481). An edge with no stated reach is near.
 ///
 /// # Errors
 ///
-/// Those of the topology reads.
+/// Those of the topology reads and the edges' boxes.
 fn shares_a_face_with_another(
+    k: &Kernel,
     b: &crate::Brep,
     edges: &[EdgeId],
     on_chain: &[usize],
+    sizes: &[ChamferSize],
+    wedges: &[f64],
 ) -> Result<bool> {
-    let mut chain_faces = Vec::new();
-    for &i in on_chain {
-        if let Some(&id) = edges.get(i) {
-            chain_faces.extend(edge::faces(b, id, None)?);
-        }
-    }
+    let reach = |i: usize| -> Result<Option<f64>> {
+        let size = value(OP_ALONG, sizes, i)?;
+        Ok(wedges.get(i).and_then(|&w| chamfer_reach(size, w)))
+    };
     for (i, &id) in edges.iter().enumerate() {
         if on_chain.contains(&i) {
             continue;
         }
-        if edge::faces(b, id, None)?
-            .iter()
-            .any(|f| chain_faces.contains(f))
-        {
-            return Ok(true);
+        let faces = edge::faces(b, id, None)?;
+        for &own in on_chain {
+            let Some(&own_id) = edges.get(own) else {
+                continue;
+            };
+            if !edge::faces(b, own_id, None)?
+                .iter()
+                .any(|f| faces.contains(f))
+            {
+                continue;
+            }
+            let (Some(r), Some(own_r)) = (reach(i)?, reach(own)?) else {
+                return Ok(true);
+            };
+            let margin = 2.0 * (r + own_r);
+            let other_box = edge_bounding_box(k, b, id, false)?;
+            if edge_bounding_box(k, b, own_id, false)?.are_disjoint(&other_box, margin) {
+                continue;
+            }
+            // the box of a spline's control points can reach well past the edge: the edges'
+            // own boxes decide, and an edge without one is near
+            let (Some(own_box), Some(other_box)) = (
+                calculate_tight_bounding_box(k, b, own_id)?,
+                calculate_tight_bounding_box(k, b, id)?,
+            ) else {
+                return Ok(true);
+            };
+            if !own_box.are_disjoint(&other_box, margin) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -2135,12 +2179,12 @@ impl FilletSession<'_> {
                 // The chain keeps its one offset there, as before.
                 let mut runs_out = false;
                 // COMPROMISE (T-7073): a chain that shares a face with another blend of the call
-                // keeps its one offset, as before. The check that bands sharing a face stay
-                // apart (`BandsClearOtherRails`) does not yet see a band held station by
-                // station reach into another's (fillets/18823-…-s1p9-top4p98-d0p4: the chain's
-                // band, 0.4 off its straight edge, reaches 0.010 into the window chamfer's, and
-                // it built)
-                if shares_a_face_with_another(target, edges, &on_chain)? {
+                // near enough for their bands to meet keeps its one offset, as before. The check
+                // that bands sharing a face stay apart (`BandsClearOtherRails`) does not yet see
+                // a band held station by station reach into another's
+                // (fillets/18823-…-s1p9-top4p98-d0p4: the chain's band, 0.4 off its straight
+                // edge, reaches 0.010 into the window chamfer's, and it built)
+                if shares_a_face_with_another(k, target, edges, &on_chain, sizes, &wedges)? {
                     runs_out = true;
                 }
                 // COMPROMISE (T-7073): a chain of more than one edge keeps its one offset, as

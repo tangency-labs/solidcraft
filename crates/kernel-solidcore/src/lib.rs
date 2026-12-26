@@ -892,6 +892,7 @@ pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_relimited;
 pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_connected;
 pub use surfaces::loft_sheet_space_with_rails;
