@@ -43,6 +43,47 @@ fn deleting_ball_corner_rounds_saved_by_0_69_0_reopens_as_the_sharp_cube() {
     near(cube(&mut opened), "rebuilt");
 }
 
+/// The design of `delete-rim-over-a-sharp-upright-0.73.0.sc`: the 60 x 40 x 25 block (Block), its
+/// upright edge at (0, 0) rounded 4 (Upright), its top edges rounded 2 all the way round (Rim), and
+/// Delete Face of the rim's five rounds (Unround): the four straight ones and the one round the
+/// rounded corner. Each is picked at the middle of its arc, `sqrt(2)` in from both of its rails.
+fn block_rim_deleted(s: &mut Session) {
+    let h = 2f64.sqrt();
+    let (low, z) = (2.0 - h, 23.0 + h);
+    let corner = 4.0 - (2.0 + h) / h;
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 25, "name": "Block"}));
+    run(s, "solid.fillet", json!({"edges": [[0, 0, 12.5]], "radius": 4, "name": "Upright"}));
+    run(s, "solid.fillet", json!({"edges": [[30, 0, 25], [30, 40, 25], [0, 20, 25], [60, 20, 25], [1.6, 0.8, 25]], "radius": 2, "name": "Rim"}));
+    let picks = json!([[30, low, z], [30, 40.0 - low, z], [low, 20, z], [60.0 - low, 20, z], [corner, corner, z]]);
+    run(s, "face.delete", json!({"faces": picks, "name": "Unround"}));
+}
+
+/// #41139: SolidCraft 0.73.0 saved `delete-rim-over-a-sharp-upright-0.73.0.sc` from the design
+/// above. Over the three sharp upright edges the rim's rounds meet at mitres, edges where they are
+/// not tangent. 0.73.0's chain removal refused a chain with such a join, and Delete Face fell back
+/// to healing by extending the neighbours: the block with its one upright round,
+/// `60000 - (1 - pi/4) 4^2 25`, and 7 faces (its CLI measured both when saving the fixture). This
+/// build's chain removal takes the mitres itself (the offset family's pending result version,
+/// `offset-round-chain-across-a-mitre.txt`), so the saved Delete Face is rebuilt once on open.
+/// Both paths give that block, so the open says nothing, leaves nothing unsaved, and the design
+/// built fresh here is the same block.
+#[test]
+fn deleting_a_rim_mitred_over_sharp_uprights_saved_by_0_73_0_reopens_as_the_same_block() {
+    let block = 60_000.0 - (1.0 - std::f64::consts::PI / 4.0) * 16.0 * 25.0;
+    let near = |(v, faces): (f64, u64), what: &str| assert!(rel(v, block) < 1e-9 && faces == 7, "{what}: {v} with {faces} faces");
+    let mut fresh = Session::default();
+    block_rim_deleted(&mut fresh);
+    near(cube(&mut fresh), "built here");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-rim-over-a-sharp-upright-0.73.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    near(cube(&mut opened), "shown as 0.73.0 saved it");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "the same block: {said:?}");
+    near(cube(&mut opened), "rebuilt");
+}
+
 /// Box (0, 0, -10) to (20, 20, 0), the triangle (0, 0), (12, 8), (0, 18) extruded 5 on it (Rib),
 /// the rib's foot edges through (6, 13, 0) and then (6, 4, 0) rounded 1, and Delete Face of the
 /// first round.

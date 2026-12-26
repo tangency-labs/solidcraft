@@ -1,0 +1,1 @@
+offset: Delete Face takes a chain of rounds that meet at a mitre off by fillet removal, and a shell takes such a rim off its cavity (#41139)
