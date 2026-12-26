@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.parting_draft.enlarge_angles_tip": "Adds material. For each side, multiply its height by the tangent of its angle. Both sides grow by the larger amount at the parting line.",
+    "ui.parting_draft.other_side": "Other side",
+    "ui.parting_draft.other_side_tip": "The first angle applies on the side the plane normal points to. Enter an angle greater than 0° and less than 45° for the opposite side. Leave blank to use the first angle on both sides.",
+    "ui.parting_draft.same_angle": "Same angle"
+  },
+  "ar": {
+    "ui.parting_draft.enlarge_angles_tip": "يضيف مادة. اضرب ارتفاع كل جانب في ظل زاويته. يزداد حجم الجانبين بالمقدار الأكبر عند خط الفصل.",
+    "ui.parting_draft.other_side": "الجانب الآخر",
+    "ui.parting_draft.other_side_tip": "تُطبَّق الزاوية الأولى على الجانب الذي يشير إليه العمودي على المستوى. أدخل زاوية أكبر من 0° وأقل من 45° للجانب المقابل. اترك الحقل فارغًا لاستخدام الزاوية الأولى على الجانبين.",
+    "ui.parting_draft.same_angle": "الزاوية نفسها"
+  },
+  "de": {
+    "ui.parting_draft.enlarge_angles_tip": "Fügt Material hinzu. Multiplizieren Sie für jede Seite die Höhe mit dem Tangens des zugehörigen Winkels. Beide Seiten wachsen an der Trennlinie um den größeren Wert.",
+    "ui.parting_draft.other_side": "Andere Seite",
+    "ui.parting_draft.other_side_tip": "Der erste Winkel gilt auf der Seite, in die die Ebenennormale zeigt. Für die andere Seite einen Winkel über 0° und unter 45° eingeben. Leer lassen, um den ersten Winkel für beide Seiten zu verwenden.",
+    "ui.parting_draft.same_angle": "Gleicher Winkel"
+  },
+  "he": {
+    "ui.parting_draft.enlarge_angles_tip": "מוסיף חומר. לכל צד מכפילים את הגובה שלו בטנגנס הזווית שלו. שני הצדדים גדלים בקו החלוקה לפי הערך הגדול מבין השניים.",
+    "ui.parting_draft.other_side": "הצד השני",
+    "ui.parting_draft.other_side_tip": "הזווית הראשונה חלה בצד שאליו מצביע הנורמל למישור. לצד השני יש להזין זווית גדולה מ־0° וקטנה מ־45°. כדי להשתמש בזווית הראשונה בשני הצדדים, יש להשאיר את השדה ריק.",
+    "ui.parting_draft.same_angle": "אותה זווית"
+  },
+  "ja": {
+    "ui.parting_draft.enlarge_angles_tip": "材料を追加します。各側の高さにその側の角度の正接を掛けます。パーティングラインでは両側とも大きい方の値だけ広がります。",
+    "ui.parting_draft.other_side": "反対側",
+    "ui.parting_draft.other_side_tip": "最初の角度は平面の法線が向く側に適用されます。反対側には 0° より大きく 45° 未満の角度を入力します。空欄にすると両側に最初の角度を適用します。",
+    "ui.parting_draft.same_angle": "同じ角度"
+  },
+  "ko": {
+    "ui.parting_draft.enlarge_angles_tip": "재료를 추가합니다. 각 쪽의 높이에 해당 각도의 탄젠트를 곱합니다. 파팅 라인에서 양쪽 모두 두 값 중 큰 값만큼 커집니다.",
+    "ui.parting_draft.other_side": "반대쪽",
+    "ui.parting_draft.other_side_tip": "첫 번째 각도는 평면의 법선이 가리키는 쪽에 적용됩니다. 반대쪽에는 0°보다 크고 45°보다 작은 각도를 입력하세요. 비워 두면 양쪽에 첫 번째 각도가 적용됩니다.",
+    "ui.parting_draft.same_angle": "같은 각도"
+  },
+  "vi": {
+    "ui.parting_draft.enlarge_angles_tip": "Thêm vật liệu. Với mỗi phía, nhân chiều cao với tang của góc ở phía đó. Cả hai phía đều mở rộng tại đường phân khuôn theo giá trị lớn hơn.",
+    "ui.parting_draft.other_side": "Phía còn lại",
+    "ui.parting_draft.other_side_tip": "Góc thứ nhất áp dụng cho phía mà pháp tuyến của mặt phẳng hướng tới. Nhập góc lớn hơn 0° và nhỏ hơn 45° cho phía đối diện. Để trống để dùng góc thứ nhất cho cả hai phía.",
+    "ui.parting_draft.same_angle": "Cùng góc"
+  },
+  "zh": {
+    "ui.parting_draft.enlarge_angles_tip": "添加材料。将每侧的高度乘以该侧角度的正切值。两侧在分型线处均按较大的值向外扩展。",
+    "ui.parting_draft.other_side": "另一侧",
+    "ui.parting_draft.other_side_tip": "第一个角度用于平面法线指向的一侧。请为另一侧输入大于 0° 且小于 45° 的角度。留空时，两侧均使用第一个角度。",
+    "ui.parting_draft.same_angle": "相同角度"
+  }
+}

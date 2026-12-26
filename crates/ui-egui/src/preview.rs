@@ -176,6 +176,9 @@ pub struct Built {
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
+    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
+    /// the Hole window shows it.
+    pub hole_past_body: Option<String>,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
     /// The smallest and largest radius a fillet used when it reduced one too large for its edges
@@ -447,6 +450,8 @@ pub struct PreviewState {
     pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the previewed feature warns of while it builds (see [`Built::warning`]).
     pub warning: Option<String>,
+    /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
+    pub hole_past_body: Option<String>,
     /// A preview is being computed.
     pub busy: bool,
     /// Extent of the preview scene.
@@ -734,6 +739,7 @@ impl PreviewState {
         self.refused = None;
         self.plugin_view = None;
         self.warning = None;
+        self.hole_past_body = None;
         self.applied = None;
         self.stopped = None;
         self.placed = None;
@@ -875,6 +881,7 @@ impl PreviewState {
                 self.error = b.error;
                 self.refused = b.refused;
                 self.warning = b.warning;
+                self.hole_past_body = b.hole_past_body;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
@@ -930,6 +937,7 @@ impl PreviewState {
                 self.error = Some(e);
                 self.refused = None;
                 self.warning = None;
+                self.hole_past_body = None;
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
@@ -998,6 +1006,7 @@ impl PreviewState {
             }
             self.refused = None;
             self.warning = None;
+            self.hole_past_body = None;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
@@ -1742,6 +1751,16 @@ fn places_components(command: &str, params: &Value) -> bool {
         })
 }
 
+/// Whether `command` splits a body by planes into all its pieces, which Keep One Piece then picks
+/// from: an edit of a split reads like a new one.
+fn offers_trim_pieces(command: &str, params: &Value) -> bool {
+    let split = match command {
+        "timeline.redefine" => params.get("params").filter(|_| params.get("command").and_then(Value::as_str) == Some("solid.split_body")),
+        _ => (command == "solid.split_body").then_some(params),
+    };
+    split.is_some_and(|p| p.get("trim_planes").is_some() && p.get("trim_piece").is_none())
+}
+
 /// Evaluate the commands on the scratch session and build the preview scene.
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
@@ -1791,7 +1810,11 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
     // design with components placed away from their frames is shown here too, and still says
     // whether a copy meets its body: without it the dialog never set its operation, and OK set
     // it unseen (#34433).
-    if let Some(job) = crate::dialogs_assembly::world_preview(s, cmds, colors) {
+    // The pieces to keep come from the evaluation, which only the whole preview below hands on;
+    // it draws them where the view shows them.
+    if !cmds.iter().any(|(command, params)| offers_trim_pieces(command, params))
+        && let Some(job) = crate::dialogs_assembly::world_preview(s, cmds, colors)
+    {
         let job = job.map(|mut b| {
             if let Some(p) = mirror_of(cmds) {
                 b.mirror_meets = s.mirror_meets(p).ok().flatten().map(|meets| (mirror_key(p), meets));
@@ -1896,6 +1919,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    // Read from the result, as a timeline edit's reply carries no warning.
+    let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
+    b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -1917,12 +1943,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             b.flange_corners = crate::dialogs_sheet::flange_corner_sources(&p.before, &p.after, editing);
             b.flange_faces = flange_faces(&p.after, &b.flange_corners);
         }
-        let split = if command == "timeline.redefine" && params["command"] == "solid.split_body" {
-            params.get("params")
-        } else {
-            (command == "solid.split_body").then_some(params)
-        };
-        if split.is_some_and(|p| p.get("trim_planes").is_some() && p.get("trim_piece").is_none())
+        if offers_trim_pieces(command, params)
             && let Some(evaluation) = evaluated.as_mut()
             && let Some(pieces) = editing.into_iter().chain(features()).find_map(|id| result(id)?.plane_trim_pieces.get(&id))
         {
@@ -2205,6 +2226,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         error: None,
         refused: None,
         warning: None,
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2308,6 +2330,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         error: None,
         refused: None,
         warning: None,
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2828,6 +2851,7 @@ fn build_scene(
         error: None,
         refused: None,
         warning: None,
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -3245,7 +3269,8 @@ mod tests {
         assert!(dialogs::apply_commands(app, &d).is_err());
         let commands = dialogs::preview_commands(app, &d).unwrap();
         assert!(commands[0].1.get("trim_piece").is_none());
-        let mut built = compute_whole(&app.session, &commands, super::colors(app), &[]).unwrap();
+        // As the window computes it: the design has a copy placed 40 mm along Y.
+        let mut built = compute(&app.session, &commands, super::colors(app)).unwrap();
         let evaluation = built.evaluated.as_mut().unwrap();
         evaluation.revision = app.session.revision;
         assert_eq!(evaluation.trim_pieces.len(), 3);
@@ -3264,6 +3289,13 @@ mod tests {
         let apply = dialogs::apply_commands(app, &d).unwrap();
         assert_eq!(apply, dialogs::preview_commands(app, &d).unwrap());
         assert_eq!(apply[0].1["trim_piece"]["sides"], json!([true, false]));
+        // With its piece picked, only that piece is left, x 2 to 7, in both places, 40 apart along Y.
+        let kept = compute(&app.session, &apply, super::colors(app)).unwrap();
+        assert!(kept.error.is_none() && kept.evaluated.is_none());
+        let (min, max) = (kept.bounds.min, kept.bounds.max);
+        for (got, want) in [(min.x, 2.0), (max.x, 7.0), (min.y, 0.0), (max.y, 44.0)] {
+            assert!((got - want).abs() < 1e-6, "{min:?} to {max:?}");
+        }
         let mut changed = d;
         changed.inputs[1].items.swap(0, 1);
         assert!(dialogs::apply_commands(app, &changed).is_err(), "changing plane order invalidates the pick");
@@ -3562,6 +3594,7 @@ mod tests {
             error: None,
             refused: None,
             warning: None,
+            hole_past_body: None,
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
