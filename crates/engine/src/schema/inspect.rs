@@ -79,6 +79,130 @@ pub struct BodyListParams {
     pub body: String,
 }
 
+/// Default loop-joining tolerance for `model.section`, in mm.
+pub const DEFAULT_SECTION_TOLERANCE_MM: f64 = 1e-4;
+/// Minimum loop-joining tolerance accepted by `model.section`, in mm.
+pub const MIN_SECTION_TOLERANCE_MM: f64 = 1e-6;
+/// Maximum loop-joining tolerance accepted by `model.section`, in mm.
+pub const MAX_SECTION_TOLERANCE_MM: f64 = 1.0;
+/// Maximum JSON reply size for `model.section`, in bytes (900 KiB, inside the 1 MiB IPC cap).
+pub const MAX_SECTION_REPLY_BYTES: usize = 900 * 1024;
+
+/// Cut an exact body with a plane without modifying the design, returning closed outer and hole
+/// loops in the plane's 2D coordinates (mm).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ModelSectionParams {
+    /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
+    #[schemars(length(min = 1, max = 512))]
+    pub body: String,
+    /// The section plane: `XY`, `XZ` or `YZ` (or `Top`, `Front`, `Right`), a construction plane's
+    /// name or feature id, or an explicit `{"origin"?, "normal"}` or
+    /// `{"origin"?, "x_dir", "y_dir"}` plane.
+    pub plane: super::types::PlaneParam,
+    /// Optional offset along the plane's unit normal, in mm (finite, magnitude below 1e9).
+    /// Default: 0.
+    #[serde(default, deserialize_with = "section_offset", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "section_offset_schema")]
+    pub offset_mm: Option<f64>,
+    /// Optional loop-joining tolerance, in mm (1e-6 to 1.0). Default: 1e-4.
+    #[serde(default, deserialize_with = "section_tolerance", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "section_tolerance_schema")]
+    pub tolerance_mm: Option<f64>,
+}
+
+fn section_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let value = Value::deserialize(d)?;
+    value
+        .as_f64()
+        .and_then(params::finite)
+        .map(Some)
+        .ok_or_else(|| D::Error::custom(whole("`offset_mm` must be a finite number between -1e9 and 1e9")))
+}
+
+fn section_offset_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Optional offset along the plane's unit normal, in mm (finite, magnitude below 1e9). Default: 0.",
+        "type": "number",
+        "exclusiveMinimum": -1e9,
+        "exclusiveMaximum": 1e9
+    })
+}
+
+fn section_tolerance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let value = Value::deserialize(d)?;
+    match value.as_f64() {
+        Some(tol) if tol.is_finite() && (MIN_SECTION_TOLERANCE_MM..=MAX_SECTION_TOLERANCE_MM).contains(&tol) => Ok(Some(tol)),
+        _ => Err(D::Error::custom(whole("`tolerance_mm` must be a number between 1e-6 and 1.0"))),
+    }
+}
+
+fn section_tolerance_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Optional loop-joining tolerance in mm (1e-6 to 1.0). Default: 1e-4.",
+        "type": "number",
+        "minimum": MIN_SECTION_TOLERANCE_MM,
+        "maximum": MAX_SECTION_TOLERANCE_MM
+    })
+}
+
+/// Exact planar section of a body in the section plane's 2D coordinates (mm).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ModelSection {
+    /// The queried body's world-space name.
+    pub body: String,
+    /// The resolved world-space plane frame: a 2D point `(u, v)` maps to
+    /// `origin + u * x_dir + v * y_dir` in world mm.
+    pub plane: SectionPlane,
+    /// The loop-joining tolerance used, in mm.
+    pub tolerance_mm: f64,
+    /// Closed section regions (empty when the plane misses the body). Outer loops run
+    /// counter-clockwise in `(x_dir, y_dir)` and holes run clockwise.
+    pub regions: Vec<SectionRegion>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// The resolved world-space frame of a section plane (mm).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SectionPlane {
+    /// Origin of the section plane in world mm.
+    pub origin: [f64; 3],
+    /// In-plane +X unit vector in world space.
+    pub x_dir: [f64; 3],
+    /// In-plane +Y unit vector in world space.
+    pub y_dir: [f64; 3],
+    /// Unit normal (`x_dir × y_dir`) in world space.
+    pub normal: [f64; 3],
+}
+
+/// One connected planar section region: a counter-clockwise outer loop minus clockwise holes.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SectionRegion {
+    /// Closed outer boundary loop as ordered exact segments in plane 2D coordinates (mm).
+    pub outer: Vec<SectionSegment>,
+    /// Closed inner hole loops as ordered exact segments in plane 2D coordinates (mm).
+    pub holes: Vec<Vec<SectionSegment>>,
+}
+
+/// One exact 2D segment in a section plane's `(x_dir, y_dir)` coordinates (mm, radians).
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SectionSegment {
+    /// Straight segment from `a` to `b`.
+    Line { a: [f64; 2], b: [f64; 2] },
+    /// Circular arc sweeping `sweep_rad` radians (positive counter-clockwise) from `start_rad`
+    /// about `center`. A full circle has `|sweep_rad| = 2π`.
+    Arc { center: [f64; 2], radius: f64, start_rad: f64, sweep_rad: f64 },
+    /// Cubic Bézier curve.
+    Cubic { p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2] },
+    /// Rational quadratic Bézier (exact conic arc) from `a` to `b` with control `apex` and weight `weight`.
+    Conic { a: [f64; 2], apex: [f64; 2], b: [f64; 2], weight: f64 },
+    /// Higher-degree Bézier curve (`degree = points.len() - 1`).
+    Bezier { points: Vec<[f64; 2]> },
+}
+
 /// Maximum points in one exact classification or distance request.
 pub const MAX_CLASSIFY_POINTS: usize = 256;
 

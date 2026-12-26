@@ -207,6 +207,33 @@ material, positive outside it (including holes) and zero on the boundary at the
 body's modelling tolerance. At a shared edge or vertex the result identifies
 one incident face. Mesh bodies and open surfaces return an error.
 
+## Sectioning a body on a plane
+
+The read-only command `model.section` cuts an exact B-rep body with a plane without
+modifying the design and returns its closed cross-section regions (outer loops and
+holes) in the plane's 2D coordinates. For example, to query a clamp body at height
+`Z = 5 mm`:
+
+```json
+{"body":"Clamp","plane":"XY","offset_mm":5.0}
+```
+
+`body` is the body's world-space name (including a placed copy's name). `plane`
+accepts any standard plane selector (`"XY"`, `"XZ"`, `"YZ"`, a construction plane
+name or feature id, or `{"origin"?, "normal"}` / `{"origin"?, "x_dir", "y_dir"}`).
+Optional `offset_mm` shifts the plane along its unit normal (default `0`), and
+optional `tolerance_mm` sets the loop-joining tolerance in `1e-6..=1.0` mm (default
+`1e-4`).
+
+The reply is `{body, plane: {origin, x_dir, y_dir, normal}, tolerance_mm, regions}`.
+Each region has a counter-clockwise `outer` loop and clockwise `holes` in the
+plane's `(x_dir, y_dir)` frame (`world(u, v) = origin + u * x_dir + v * y_dir`),
+built from exact segments (`line`, `arc`, `cubic`, `conic`, `bezier`). Some curved
+cuts are refused because the kernel only returns curves it can read exactly. When
+the plane misses the body, `regions` is `[]`. Mesh bodies return an error.
+Read-only plugin entries can call `model.section` through `commands.run` without
+an extra command-group grant.
+
 ## Installing
 
 **Install plugin…** in **Preferences > Plugins** (desktop only) picks a plugin `.zip`.
@@ -2073,7 +2100,7 @@ values always take precedence. Automated imports therefore do not depend on earl
   rebuilds a design's history can check it the way it would with the app's command line: it stages
   a design file it made with `evaluate.stage` (1 MiB per call, no limit in all), and `evaluate.run`
   opens that design in a private session, apart from every open design and every file, and runs one
-  of `document.inspect`, `inspect.measure`, `model.edges`, `model.faces` or `timeline.roll_to` on
+  of `document.inspect`, `inspect.measure`, `model.edges`, `model.faces`, `model.section` or `timeline.roll_to` on
   it, returning the command's JSON reply (or `{"error": "..."}` when the command fails). Staging
   again starts a new design; `evaluate.reset` discards it, and nothing outlives the import. The
   session reads no files, not even fonts or linked designs, and runs no command that writes; its

@@ -632,6 +632,11 @@ mesh.section_stack .plane<SketchPlane>.origin<PointExpr3>[] LengthExpr
 mesh.section_stack .spacing LengthExpr
 mesh.section_stack .to LengthExpr
 model.control_net .face Point3
+model.section .plane<Plane>.origin PointExpr3
+model.section .plane<Plane>.origin<PointExpr3>.x LengthExpr
+model.section .plane<Plane>.origin<PointExpr3>.y LengthExpr
+model.section .plane<Plane>.origin<PointExpr3>.z LengthExpr
+model.section .plane<Plane>.origin<PointExpr3>[] LengthExpr
 note.add .anchor Point3
 note.update .anchor Point3
 occurrence.align .from<AlignPick> Point3

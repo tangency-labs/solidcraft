@@ -19,14 +19,15 @@ use crate::schema::inspect::{
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
-    ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DiskStamp, DocInfoParams, DocInfoResult,
-    DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
-    FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
-    KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
-    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
-    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
-    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
-    SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
+    ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DEFAULT_SECTION_TOLERANCE_MM, DiskStamp,
+    DocInfoParams, DocInfoResult, DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam,
+    DocumentRevisionParams, DocumentSketch, FaceCone, FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind,
+    KernelCounts, KernelCurveKind, KernelEdgeCurves, KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MAX_SECTION_REPLY_BYTES,
+    MAX_SECTION_TOLERANCE_MM, MIN_SECTION_TOLERANCE_MM, MaterialAssignParams, MaterialAssignResult, MaterialListParams, MaterialListResult,
+    MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges, ModelFace,
+    ModelFaces, ModelSection, ModelSectionParams, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SectionPlane,
+    SectionRegion, SectionSegment, SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire,
+    SplineTangentHandle, SurfaceType, SurfaceTypesParams, SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -38,6 +39,7 @@ const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = Type
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
 const BODY_LIST_CONTRACT: TypedContract<BodyListParams> = TypedContract::new();
+const MODEL_SECTION_CONTRACT: TypedContract<ModelSectionParams> = TypedContract::new();
 const THREADS_CONTRACT: TypedContract<ModelThreadsParams> = TypedContract::new();
 const BODY_FEATURES_CONTRACT: TypedContract<BodyFeaturesParams> = TypedContract::new();
 const MEASURE_CONTRACT: TypedContract<MeasureParams> = TypedContract::new();
@@ -180,6 +182,18 @@ pub static COMMANDS: &[CommandSpec] = &[
          surface_type (plane|cylinder|cone|sphere|torus|spline|other), cone? ({apex, axis, half_angle_deg}), sphere? ({center, radius}), \
          torus? ({center, axis, major, minor})",
     ),
+    CommandSpec::new("model.section", "Section Body", crate::checked!("model.section", model_section))
+        .icon("inspect")
+        .noundo()
+        .read_only()
+        .contract(&MODEL_SECTION_CONTRACT)
+        .output(output_schema_for::<ModelSection>)
+        .params(
+            "body: name of an exact body (including a placed copy's name); plane: XY|XZ|YZ|construction plane|{origin?, normal|x_dir+y_dir}; \
+             offset_mm?: offset along plane normal (mm, default 0); tolerance_mm?: loop-joining tolerance (1e-6..=1.0 mm, default 1e-4) → \
+             {body, plane: {origin, x_dir, y_dir, normal}, tolerance_mm, regions: [{outer, holes}]} of exact closed 2D loops (line|arc|cubic|conic|bezier) \
+             in plane coordinates; empty regions when the plane misses the body. Mesh bodies refused. Read-only",
+        ),
     CommandSpec::new("model.threads", "List Threads", crate::checked!("model.threads", model_threads))
         .icon("inspect")
         .noundo()
@@ -1252,6 +1266,99 @@ fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
     let b = body_of(&st, p, "model.faces")?;
     let faces = face_rows(b)?;
     reply("model.faces", ModelFaces { body: b.name.clone(), faces, param_warnings: Vec::new() })
+}
+
+fn clean_vec3(v: Vec3) -> [f64; 3] {
+    [v.x + 0.0, v.y + 0.0, v.z + 0.0]
+}
+
+fn clean_vec2(v: cad_values::Vec2) -> [f64; 2] {
+    [v.x + 0.0, v.y + 0.0]
+}
+
+fn map_section_segment(seg: cad_values::Seg2) -> SectionSegment {
+    match seg {
+        cad_values::Seg2::Line { a, b } => SectionSegment::Line { a: clean_vec2(a), b: clean_vec2(b) },
+        cad_values::Seg2::Arc { center, radius, start, sweep } => {
+            SectionSegment::Arc { center: clean_vec2(center), radius, start_rad: start + 0.0, sweep_rad: sweep + 0.0 }
+        }
+        cad_values::Seg2::Cubic { p0, p1, p2, p3 } => {
+            SectionSegment::Cubic { p0: clean_vec2(p0), p1: clean_vec2(p1), p2: clean_vec2(p2), p3: clean_vec2(p3) }
+        }
+        cad_values::Seg2::Conic { a, apex, b, w } => SectionSegment::Conic { a: clean_vec2(a), apex: clean_vec2(apex), b: clean_vec2(b), weight: w },
+        cad_values::Seg2::Bezier { n, p } => {
+            let count = usize::from(n).saturating_add(1).min(p.len());
+            SectionSegment::Bezier { points: p.iter().take(count).copied().map(clean_vec2).collect() }
+        }
+    }
+}
+
+/// Read-only exact planar section of a body at a plane (optionally offset along its normal).
+fn model_section(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "model.section";
+    let args: ModelSectionParams = crate::schema::read(cmd, p)?;
+    if args.body.is_empty() || args.body.len() > 512 {
+        return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
+    }
+    let offset_mm = args.offset_mm.unwrap_or(0.0);
+    if crate::params::finite(offset_mm).is_none() {
+        return Err(bad(cmd, "`offset_mm` must be a finite number between -1e9 and 1e9"));
+    }
+    let tolerance_mm = args.tolerance_mm.unwrap_or(DEFAULT_SECTION_TOLERANCE_MM);
+    if !tolerance_mm.is_finite() || !(MIN_SECTION_TOLERANCE_MM..=MAX_SECTION_TOLERANCE_MM).contains(&tolerance_mm) {
+        return Err(bad(cmd, "`tolerance_mm` must be a number between 1e-6 and 1.0"));
+    }
+    let st = s.world_state()?;
+    let b = st.body(&args.body).ok_or_else(|| bad(cmd, format!("no body `{}`", args.body)))?;
+    if b.body.is_mesh() {
+        return Err(bad(cmd, "body section requires an exact body; mesh bodies are not supported"));
+    }
+    let mut plane_ref = super::features::plane_param(s, Some(&args.plane.0), cmd)?;
+    if offset_mm != 0.0 {
+        plane_ref = solidcraft_doc::PlaneRef::Offset { base: Box::new(plane_ref), distance: solidcraft_doc::Expr::new(format!("{offset_mm} mm")) };
+    }
+    let vals = s.doc.evaluation_values();
+    let plane = s.placed_document().resolve_plane_in(&vals, &plane_ref, 0, 0, Some(&*st)).map_err(|e| bad(cmd, e.to_string()))?;
+    let raw_regions = solidcraft_kernel::plane_section_regions(&b.body, &plane, tolerance_mm).map_err(|e| match e {
+        solidcraft_kernel::KernelError::Invalid(message) => bad(cmd, message),
+        e => e.into(),
+    })?;
+    let regions = raw_regions
+        .into_iter()
+        .map(|r| SectionRegion {
+            outer: r.outer.segs.into_iter().map(map_section_segment).collect(),
+            holes: r.holes.into_iter().map(|h| h.segs.into_iter().map(map_section_segment).collect()).collect(),
+        })
+        .collect();
+    let warnings_reserve = if s.param_check == crate::schema::ParamCheck::Warn {
+        let issues = crate::schema::issues(cmd, p);
+        if issues.is_empty() {
+            0
+        } else {
+            let messages: Vec<String> = issues.into_iter().map(|i| i.message).collect();
+            serde_json::to_vec(&messages).map_err(|e| bad(cmd, e.to_string()))?.len() + 18
+        }
+    } else {
+        0
+    };
+    let budget = MAX_SECTION_REPLY_BYTES.saturating_sub(warnings_reserve);
+    let result = ModelSection {
+        body: b.name.clone(),
+        plane: SectionPlane {
+            origin: clean_vec3(plane.origin),
+            x_dir: clean_vec3(plane.x),
+            y_dir: clean_vec3(plane.y),
+            normal: clean_vec3(plane.normal()),
+        },
+        tolerance_mm,
+        regions,
+        param_warnings: Vec::new(),
+    };
+    let value = reply(cmd, result)?;
+    if serde_json::to_vec(&value).map_err(|e| bad(cmd, e.to_string()))?.len() > budget {
+        return Err(bad(cmd, "section reply exceeds the 900 KiB budget"));
+    }
+    Ok(value)
 }
 
 /// Every face of `b` as `model.faces` lists it; `model.select` reads the same rows.
