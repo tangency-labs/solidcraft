@@ -4927,6 +4927,71 @@ fn a_coil_of_no_pitch_or_too_few_turns_is_refused_saying_so() {
     run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 0.001, "pitch": 8, "section_size": 4}));
 }
 
+/// A refused coil names the value at fault: a height of nothing (not a revolutions count the
+/// user never gave), the revolutions or the size it was given, and the revolutions it could not
+/// sweep. The same inputs are refused and the same inputs build.
+#[test]
+fn a_refused_coil_names_the_value_at_fault() {
+    let mut s = Session::default();
+    let base = json!({"diameter": 40, "section_size": 4});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    for (extra, want) in [
+        (json!({"height": 0, "pitch": 5}), "the coil's height must be more than 0 mm (`height` is 0 mm)"),
+        (json!({"height": -20, "pitch": 5}), "the coil's height must be more than 0 mm (`height` is -20 mm)"),
+        (
+            json!({"height": 20, "pitch": -5}),
+            "`height` (20 mm) and `pitch` (-5 mm) must have the same sign: their quotient is the revolutions, here -4",
+        ),
+        (
+            json!({"height": 3, "pitch": 5, "height_measure": "overall"}),
+            "the coil's overall height must be more than its section size (the overall height less the section size, the height its turns climb, is -1 mm)",
+        ),
+        (json!({"revolutions": 0, "pitch": 5}), "the coil's revolutions must be more than 0 (they were 0)"),
+        (json!({"revolutions": 1501, "pitch": 5}), "a coil makes at most 1500 revolutions (it was given 1501)"),
+        (json!({"diameter": 0, "revolutions": 3, "pitch": 5}), "the coil diameter must be more than 0 mm (it was given 0 mm)"),
+        (json!({"section_size": 0, "revolutions": 3, "pitch": 5}), "the coil section size must be more than 0 mm (it was given 0 mm)"),
+        (
+            json!({"diameter": 20, "section_size": 2, "revolutions": 900, "pitch": 5}),
+            "a coil of 900 revolutions is more than the sweep can build at this size",
+        ),
+    ] {
+        let p = with(extra);
+        let e = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(e.contains(want), "{p}: {e}");
+        assert!(!e.contains("diameter, section size and revolutions must be positive") && !e.contains("helix: turns must be in"), "{p}: {e}");
+    }
+    assert!(s.doc.features.is_empty());
+    // A height and a pitch that point the same way are still a coil.
+    run(&mut s, "solid.coil", with(json!({"height": -20, "pitch": -5})));
+}
+
+/// A coil refused for its height says the lengths it was given in millimetres, also in an inch
+/// design (20 in is 508 mm), and with square ends it names the section's extent along the axis, which
+/// the overall height is measured by there, not the section size.
+#[test]
+fn a_refused_coil_names_its_lengths_in_millimetres_and_the_extent_square_ends_use() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let e = s.execute("solid.coil", &json!({"diameter": 4, "section_size": 0.4, "height": 20, "pitch": -5})).unwrap_err().to_string();
+    assert!(e.contains("`height` (508 mm) and `pitch` (-127 mm) must have the same sign"), "{e}");
+    let mut mm = Session::default();
+    let square = json!({"diameter": 40, "section_size": 4, "height": 1, "pitch": 120, "height_measure": "overall", "end_cut": "square"});
+    let e = mm.execute("solid.coil", &square).unwrap_err().to_string();
+    assert!(e.contains("more than the section's extent along the axis") && !e.contains("more than its section size"), "{e}");
+    let mut axial = square.clone();
+    if let Some(o) = axial.as_object_mut() {
+        o.remove("end_cut");
+    }
+    let e = mm.execute("solid.coil", &axial).unwrap_err().to_string();
+    assert!(e.contains("more than its section size"), "{e}");
+}
+
 /// Revolutions, height and pitch all given: the height must be their product. It used to be
 /// dropped, so a coil asked to be 30 mm tall came out 20 mm.
 #[test]

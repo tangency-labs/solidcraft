@@ -2445,7 +2445,7 @@
   "dialog.no_shown_body_show_one": "Không có thân khối đang hiển thị để thay đổi: hãy hiển thị một thân khối",
   "dialog.pattern_sketch_not_object": "Hãy chọn thân khối hoặc tính năng: bản phác thảo không phải là cả hai. Lặp lại các đường cong của nó bằng Mảng hoặc Lấy đối xứng trong chính bản phác thảo, hoặc đùn khối nó trước.",
   "dialog.preview_alignment_on_hover": "Xem trước căn chỉnh khi di chuột",
-  "dialog.primitive_point_tip": "Một điểm điền vào X, Y và Z: nhấp vào đây, sau đó nhấp vào một đỉnh, cạnh hoặc bề mặt của mô hình, một điểm của bản phác thảo, hoặc gốc tọa độ.",
+  "dialog.primitive_point_tip": "Một điểm điền vào X, Y và Z: nhấp vào đây, sau đó nhấp vào một đỉnh, cạnh hoặc bề mặt của mô hình, một điểm hoặc đường của bản phác thảo, hoặc gốc tọa độ.",
   "dialog.reference_edge_tip": "Một cạnh thẳng của bề mặt đã chọn, từ đó đo khoảng cách bên dưới: nhấp vào đây, sau đó nhấp vào cạnh.",
   "dialog.right_click_pick": "Chọn {input} trước",
   "dialog.secondary_alignment_origins_required": "Chọn gốc trên mặt, đường tròn, mặt phẳng hoặc trục để dùng căn chỉnh phụ.",
