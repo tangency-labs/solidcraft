@@ -4037,7 +4037,9 @@ fn distinct_job_labels(app: &SolveApp, mut entries: Vec<(String, String)>) -> Ve
         {
             let place = solidcraft_engine::find_command(id).and_then(crate::workspace::destination).map_or_else(
                 || id.to_owned(),
-                |(tab, panel)| format!("{} › {}", app.tr_label(crate::workspace::tab_label(tab)), app.tr_label(panel)),
+                |(tab, panel)| {
+                    format!("{} › {}", app.tr_label(crate::workspace::tab_label(tab)), app.tr_label(crate::workspace::panel_label(tab, panel)))
+                },
             );
             *label = format!("{label} ({place})");
         }

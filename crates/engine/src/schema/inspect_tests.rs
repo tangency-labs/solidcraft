@@ -1145,6 +1145,21 @@ fn command_list_reports_default_ribbon_placements() {
         "tab": "Model", "group": "Sketch", "label": "New Sketch", "in_menu": false
     })));
     assert_eq!(entry("sketch.create")["label"], "Create Sketch");
+    // Both tabs display as Annotate, with the same names for the same tools.
+    for (id, group, label) in [
+        ("annotation.frame.add", "PMI", "Tolerance"),
+        ("annotation.datum.add", "PMI", "Datum"),
+        ("drawing.gdt", "PMI", "Tolerance"),
+        ("drawing.datum", "PMI", "Datum"),
+    ] {
+        let ribbon = &entry(id)["ribbon"];
+        assert!(
+            ribbon.as_array().unwrap().contains(&json!({
+                "tab": "Annotate", "group": group, "label": label, "in_menu": false
+            })),
+            "{id}: {ribbon}"
+        );
+    }
     assert!(entry("parameters.change")["ribbon"].as_array().unwrap().iter().any(|p| p["group"] == "Configure"));
     assert_eq!(entry("sketch.solve")["ribbon"], json!([]));
 }
@@ -1155,6 +1170,7 @@ fn every_default_ribbon_button_is_in_the_command_list() {
     let specs = crate::command_specs();
     for section in crate::ribbon::SECTIONS {
         let (commands, promoted) = crate::ribbon::layout(section.tab, section.panel, &specs).unwrap();
+        let group = crate::ribbon::panel_label(section.tab, section.panel);
         for command in commands.iter().take(promoted) {
             let entry = list.as_array().unwrap().iter().find(|c| c["id"] == command.id).unwrap();
             let placements = entry["ribbon"].as_array().unwrap();
@@ -1163,11 +1179,11 @@ fn every_default_ribbon_button_is_in_the_command_list() {
                     p["tab"].as_str().unwrap().eq_ignore_ascii_case(match section.tab {
                         "DRAWING PARTS" => "Parts & Tables",
                         tab => tab.strip_prefix("DRAWING ").unwrap_or(tab),
-                    }) && p["group"].as_str().unwrap().eq_ignore_ascii_case(section.panel)
+                    }) && p["group"].as_str().unwrap().eq_ignore_ascii_case(group)
                         && p["label"] == crate::ribbon::ribbon_button_label(command)
                         && p["in_menu"] == false
                 }),
-                "{} in {}/{}: {placements:?}",
+                "{} in {}/{} (displayed as {group}): {placements:?}",
                 command.id,
                 section.tab,
                 section.panel

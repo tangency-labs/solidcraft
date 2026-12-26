@@ -20,7 +20,7 @@ impl CommandCatalog {
 }
 
 /// Internal ribbon names use capitals and spaces. Keep command punctuation, turn spaces
-/// into underscores and escape other bytes (for example the ampersand in Drawing's GD&T).
+/// into underscores and escape other bytes (for example an ampersand).
 fn segment(key: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -377,7 +377,7 @@ impl<'a> Section<'a> {
             self.activation = self.activation.or(expanded.activation);
             self.sets.push(Node {
                 id: expanded.id,
-                kind: NodeKind::Menu { label: heading(self.app, panel), icon: None, children: expanded.sets },
+                kind: NodeKind::Menu { label: heading(self.app, workspace::panel_label(tab, panel)), icon: None, children: expanded.sets },
                 hints: Hints::default(),
             });
         }
@@ -403,7 +403,7 @@ impl<'a> Section<'a> {
                 });
             }
         }
-        let name = if exit { msg("ui.ribbon_exit") } else { heading(self.app, panel) };
+        let name = if exit { msg("ui.ribbon_exit") } else { heading(self.app, workspace::panel_label(tab, panel)) };
         Ok((group(self.id, GroupPurpose::Section, Some(name), self.sets), self.activation))
     }
 

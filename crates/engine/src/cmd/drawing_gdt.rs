@@ -76,10 +76,10 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(DATUM_REMOVE, "Remove Datum Feature", crate::checked!("drawing.gdt.datum.remove", datum_remove))
         .icon("delete").in_drawing().doc_only().contract(&DATUM_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("datum: id → removed, and needs_attention: the frames that name its letters, which stay and need attention. One undo step."),
-    CommandSpec::new(STANDARD, "Set GD&T Standard", crate::checked!("drawing.gdt.standard", standard))
+    CommandSpec::new(STANDARD, "Set PMI Standard", crate::checked!("drawing.gdt.standard", standard))
         .icon("edit").in_drawing().doc_only().contract(&STANDARD_CONTRACT).output(output_schema_for::<StandardResult>)
-        .params("standard: iso|asme → the drawing's GD&T standard, saved with it, and needs_attention: frames it refuses (concentricity and symmetry are ISO only). Unset, a drawing on an ISO 216 A-size first sheet reads as ISO, any other as ASME; once it has a dimension, a frame or a datum it keeps the one it reads in when its paper changes. One undo step if changed."),
-    CommandSpec::new(CHOICES, "GD&T Choices", crate::checked!("drawing.gdt.choices", choices_of))
+        .params("standard: iso|asme → the drawing's PMI standard, saved with it, and needs_attention: frames it refuses (concentricity and symmetry are ISO only). Unset, a drawing on an ISO 216 A-size first sheet reads as ISO, any other as ASME; once it has a dimension, a frame or a datum it keeps the one it reads in when its paper changes. One undo step if changed."),
+    CommandSpec::new(CHOICES, "PMI Choices", crate::checked!("drawing.gdt.choices", choices_of))
         .icon("inspect").in_drawing().noundo().doc_only().contract(&CHOICES_CONTRACT).output(output_schema_for::<ChoicesResult>)
         .params("pick: surface (an edge or a face) | diameter (a cylinder's or a circular edge's diameter dimension, which also takes runout, of the surface it measures) | size (any other size dimension); characteristic → the drawing's standard, each characteristic with why_not when the pick or standard refuses it, the options (diameter, material, projected, datums) with why_not, needs_datum, the datum letters on the drawing and the next free one. Read-only."),
 ];

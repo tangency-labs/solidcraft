@@ -9,8 +9,6 @@
     "End of Jog": "Final del graó",
     "FINISH ANNOTATE": "ACABAR L'ANOTACIÓ",
     "FINISH ASSEMBLE": "ACABAR EL MUNTATGE",
-    "GD&T": "GD&T",
-    "Gd&t": "GD&T",
     "Head clearance": "Folgança del cap",
     "Jog Line": "Línia del graó",
     "MARKUP": "MARCATGE",
@@ -118,7 +116,7 @@
     "cmd.component_split_all": "Dividir en fitxers de peça",
     "cmd.document.certify_geometry": "Certificar la geometria",
     "cmd.drawing.datum": "Element de referència",
-    "cmd.drawing.gdt.choices": "Opcions de GD&T",
+    "cmd.drawing.gdt.choices": "Opcions de PMI",
     "cmd.drawing.gdt.datum.add": "Afegir un element de referència",
     "cmd.drawing.gdt.datum.edit": "Editar l'element de referència",
     "cmd.drawing.gdt.datum.inspect": "Inspeccionar l'element de referència",
@@ -127,7 +125,7 @@
     "cmd.drawing.gdt.frame.edit": "Editar el marc de control geomètric",
     "cmd.drawing.gdt.frame.inspect": "Inspeccionar el marc de control geomètric",
     "cmd.drawing.gdt.frame.remove": "Treure el marc de control geomètric",
-    "cmd.drawing.gdt.standard": "Definir la norma de GD&T",
+    "cmd.drawing.gdt.standard": "Definir la norma de PMI",
     "cmd.drawing.object.move": "Moure al full",
     "cmd.drawing_hardware_callout_add": "Afegir una crida de cargoleria"
   }

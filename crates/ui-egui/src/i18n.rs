@@ -2094,7 +2094,7 @@ mod tests {
         wanted.push(crate::toolbar_custom::WORKSPACE);
         for section in crate::workspace::SECTIONS {
             wanted.push(section.tab);
-            wanted.push(section.panel);
+            wanted.push(crate::workspace::panel_label(section.tab, section.panel));
         }
         for spec in solidcraft_engine_app::command_specs() {
             wanted.push(spec.tab);

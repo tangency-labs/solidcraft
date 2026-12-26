@@ -1088,6 +1088,19 @@ design, which then keeps a copy of its own. It is an app setting, not part of a 
 - **Elsewhere:** rule library, sheet metal style library.
 - **For translators:** "personal" as in the user's own, not private or confidential.
 
+### PMI (product and manufacturing information)
+
+The information a design carries for making and checking a part beyond its nominal shape, such as dimensions, tolerances, datums and notes.
+
+- **In SolidCraft:** the **PMI** group on the Annotate tab, on the model and on a drawing; the `pmi`
+  option of STEP import and export; **Set PMI Standard** (`drawing.gdt.standard`). A tool in the
+  group is named for what it adds: **Tolerance**, **Datum**.
+- **Don't use:** GD&T for a group, an option or a message. Command ids keep `gdt`, and the command
+  search finds the tools by GD&T and GDT.
+- **Elsewhere:** geometric dimensioning and tolerancing (GD&T) in ASME Y14.5 and geometrical product
+  specification (GPS) in ISO standards each cover a part of it.
+- **For translators:** keep the abbreviation PMI. It covers more than geometric tolerances.
+
 ### pose (of a flexible occurrence)
 
 The arrangement of the components inside one flexible occurrence of a linked subassembly.

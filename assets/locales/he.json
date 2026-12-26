@@ -1537,7 +1537,7 @@
   "cmd.drawing.dimension.from_model.planned": "מידות מודל",
   "cmd.drawing.dimension.suggest": "הצעת מידות",
   "cmd.drawing.dimension.tidy": "סידור מידות",
-  "cmd.drawing.gdt": "מידות וסבולות גאומטריות",
+  "cmd.drawing.gdt": "מסגרת בקרת מאפיין",
   "cmd.drawing.hatch": "הצלבה",
   "cmd.drawing.note.chamfer": "הערת פאזה",
   "cmd.drawing.parts_list.renumber": "מספור מחדש",

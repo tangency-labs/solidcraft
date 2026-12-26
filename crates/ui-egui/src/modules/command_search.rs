@@ -48,6 +48,10 @@ pub fn score(q: &str, s: &str) -> u32 {
 /// Words people look for a command by that its name doesn't hold (file formats, what it is for).
 fn keywords(id: &str) -> &'static str {
     match id {
+        "annotation.frame.add" | "drawing.gdt" => {
+            "pmi product and manufacturing information iso gps gd&t gdt geometric tolerance feature control frame"
+        }
+        "annotation.datum.add" | "drawing.datum" => "pmi product and manufacturing information iso gps gd&t gdt datum feature",
         "file.save_mesh" => "export stl 3mf mesh 3d print printing slicer",
         "file.export" => "export stl 3mf obj step urdf sdf gazebo mjcf mujoco mesh 3d print",
         "file.export_step" => "stp cad",
@@ -170,7 +174,7 @@ impl Ranking {
                 let (label, tab, panel) = (
                     solidcraft_ui_text::tr_command(c.id, info.label),
                     solidcraft_ui_text::tr_label(crate::workspace::tab_label(home_tab)),
-                    solidcraft_ui_text::tr_label(home_panel),
+                    solidcraft_ui_text::tr_label(crate::workspace::panel_label(home_tab, home_panel)),
                 );
                 let place = (!home_tab.is_empty()).then_some((tab, panel));
                 let s = command_score(&q, label)
@@ -394,7 +398,7 @@ impl CommandSearch {
                     .flat_map(|((tab, panel), (shown_tab, shown_panel))| {
                         [
                             super::command_catalog::label(crate::workspace::tab_label(tab), shown_tab),
-                            super::command_catalog::label(panel, shown_panel),
+                            super::command_catalog::label(crate::workspace::panel_label(tab, panel), shown_panel),
                         ]
                     })
                     .collect();

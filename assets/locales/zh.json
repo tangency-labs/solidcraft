@@ -1537,7 +1537,7 @@
   "cmd.drawing.dimension.from_model.planned": "模型尺寸",
   "cmd.drawing.dimension.suggest": "建议",
   "cmd.drawing.dimension.tidy": "整理",
-  "cmd.drawing.gdt": "几何尺寸与公差",
+  "cmd.drawing.gdt": "几何公差框格",
   "cmd.drawing.hatch": "剖面线",
   "cmd.drawing.note.chamfer": "倒角注释",
   "cmd.drawing.parts_list.renumber": "重新编号",
