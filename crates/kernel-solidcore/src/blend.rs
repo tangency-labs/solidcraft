@@ -372,6 +372,8 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 ///
 /// Several edges with a boss on a wall that a round takes whole ([`takes_a_wall_with_a_boss`]):
 /// all of that with the boss joined to the round, and where it is refused, with the boss left loose.
+/// A boss left loose that runs into the round at the wall's foot ([`runs_into_a_loose_piece`]) is
+/// refused: that material would be there twice.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
@@ -381,11 +383,35 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
             fillet_removing_as_asked(body, edges, radius, turn)
         };
         return match with(solidcore_ops::WallBoss::Joined) {
-            Err(_) if !cancelled() => with(solidcore_ops::WallBoss::Loose),
+            Err(_) if !cancelled() => {
+                let (made, gone) = with(solidcore_ops::WallBoss::Loose)?;
+                match runs_into_a_loose_piece(body, &made)? {
+                    Some(at) => Err(feature_lost((solidcore_ops::BandFeatureKind::Boss, at))),
+                    None => Ok((made, gone)),
+                }
+            }
             made => made,
         };
     }
     fillet_removing_as_asked(body, edges, radius, turn)
+}
+
+/// Where a piece that the rounds cut loose from `before` runs through a face of `made`
+/// ([`crate::validity::crossing`]). `None` where they cut nothing loose, where `before` crosses itself
+/// already, or where it cannot be told; the error where the work was stopped.
+fn runs_into_a_loose_piece(before: &Body, made: &Body) -> Result<Option<[f64; 3]>> {
+    if made.material_region_count() <= before.material_region_count() {
+        return Ok(None);
+    }
+    let crosses = |b: &Body| crate::watch::under_stop(|| crate::validity::crossing(b));
+    let at = match crosses(made) {
+        Ok(Some(found)) if matches!(crosses(before), Ok(None)) => Some(found.at),
+        _ => None,
+    };
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    Ok(at)
 }
 
 /// Whether a boss stands on a wall that a round of `edges` takes whole

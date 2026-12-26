@@ -3095,6 +3095,29 @@ fn rounds_wider_than_a_low_step_keep_the_boss_on_its_wall() {
     }
 }
 
+/// #40639: both edges of a wall 2.944 mm high rounded 3.324 mm, with a boss on it that leans 8.8
+/// degrees. The outside round cuts the boss loose, and the inside round's fill runs through it: as
+/// one body in two pieces that material counts twice (6693.2460 mm³, where the rounded step and what
+/// stands out of the wall are 6693.0948 together). Refused, naming the boss.
+#[test]
+fn a_boss_cut_loose_that_the_inside_round_runs_into_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+    let outline = json!([[0, 0], [20, 0], [20, 12.9441], [11.6613, 12.9441], [11.6613, 10], [0, 10]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+    let boss = json!({"base": [21.4594, 8.7931, 11.1103], "axis": [-0.15008, 0.98826, -0.02861], "radius": 0.7087, "height": 10.4, "operation": "join", "targets": ["P"]});
+    run(&mut s, "solid.cylinder", boss);
+    let before = volume(&mut s);
+    let refused = s
+        .execute("solid.fillet", &json!({"body": "P", "edges": [[0.31, 11.6613, 12.9441], [0.31, 11.6613, 10]], "radius": 3.3236}))
+        .expect_err("the boss and the inside round share material")
+        .to_string();
+    assert!(refused.contains("would remove the boss inside its band"), "{refused}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part stays as it was");
+}
+
 /// `fillet-boss-on-low-step-0.73.0.sc` was saved by SolidCraft 0.73.0 (#40639): the part of
 /// [`boss_on_a_low_step`] with its top edge alone rounded, the boss loose beside the round. Opened
 /// now, P is said to have come out differently and is kept as saved, in two pieces; Undo shows the
