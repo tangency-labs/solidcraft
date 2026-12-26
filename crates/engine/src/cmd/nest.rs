@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use solidcraft_feature_fabrication::nest::{
-    AttachedPath, LayerRole, NestPart, SheetResult, SheetSpec, auto_rotations_for, load_dxf_part, nest_parts,
+    AttachedPath, LayerRole, NestPart, SheetResult, SheetSpec, auto_rotations_for, infer_layer_role, nest_parts, parse_dxf_part,
 };
 use solidcraft_geom::prelude::*;
 
@@ -19,12 +19,12 @@ const DEFAULT_HEIGHT_MM: f64 = 2500.0;
 const DEFAULT_MARGIN_MM: f64 = 10.0;
 const DEFAULT_SPACING_MM: f64 = 5.0;
 const FLATTEN_MM: f64 = 0.25;
+const MAX_DXF_BYTES: usize = 64 << 20;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sheet.nest", "2D Nesting Studio", crate::checked!("sheet.nest", run))
     .at("NESTING", "NESTING")
-    .icon("sheet_metal")
+    .icon("sheet")
     .noundo()
-    .read_only()
     .params(
         "width_mm?: sheet width (default 1250); height_mm?: sheet height (default 2500); \
          thickness_mm?: sheet metal thickness (default 2.0); \
@@ -135,7 +135,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let id = if shown.regions.len() == 1 { sk.body.clone() } else { format!("{}#{}", sk.body, region_idx + 1) };
             let rots = rotations_deg.clone().unwrap_or_else(|| auto_rotations_for(&contour));
-            parts.push(NestPart { id, contour, quantity: qty, rotations_deg: rots, attached });
+            parts.push(NestPart { id, contour, outer_is_envelope: false, quantity: qty, rotations_deg: rots, attached });
         }
     }
 
@@ -158,8 +158,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             let id = std::path::Path::new(path_str).file_stem().and_then(|s| s.to_str()).unwrap_or("DXF").to_string();
-            let mut part = load_dxf_part(path_str, id, qty, rotations_deg.as_deref().unwrap_or(&[]), &role_overrides)
-                .map_err(|e| bad("sheet.nest", e.to_string()))?;
+            let bytes =
+                solidcraft_io::vfs::read(path_str, MAX_DXF_BYTES).map_err(|e| bad("sheet.nest", format!("could not read DXF `{path_str}`: {e}")))?;
+            let text = std::str::from_utf8(&bytes).map_err(|e| bad("sheet.nest", format!("DXF `{path_str}` is not valid UTF-8: {e}")))?;
+            let mut part = parse_dxf_part(text, path_str, id, qty, rotations_deg.as_deref().unwrap_or(&[]), &role_overrides)
+                .map_err(|e| bad("sheet.nest", e))?;
             if rotations_deg.is_none() {
                 part.rotations_deg = auto_rotations_for(&part.contour);
             }
@@ -176,12 +179,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut exported_files: Vec<String> = Vec::new();
     if let Some(export_dir) = p.get("export_dir").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
         let dir = std::path::Path::new(export_dir);
-        std::fs::create_dir_all(dir).map_err(|e| bad("sheet.nest", format!("could not create export directory `{export_dir}`: {e}")))?;
         for sr in &result.sheets {
             let file_path = dir.join(format!("nest-sheet-{}.dxf", sr.index + 1));
+            let file_str = file_path.display().to_string();
             let content = write_sheet_dxf(&sheet, sr);
-            std::fs::write(&file_path, content).map_err(|e| bad("sheet.nest", format!("could not write `{}`: {e}", file_path.display())))?;
-            exported_files.push(file_path.display().to_string());
+            solidcraft_io::vfs::write(&file_str, content.as_bytes()).map_err(|e| bad("sheet.nest", format!("could not write `{file_str}`: {e}")))?;
+            exported_files.push(file_str);
         }
     }
 
@@ -267,9 +270,21 @@ fn write_sheet_dxf(sheet: &SheetSpec, result: &SheetResult) -> String {
     push_poly(&mut out, "SHEET", &[[0.0, 0.0], [sheet.width, 0.0], [sheet.width, sheet.height], [0.0, sheet.height]], true);
     for pl in &result.placements {
         for a in &pl.attached {
-            push_poly(&mut out, &a.layer, &a.points, a.closed);
+            // Preserve the user's selected role when the original layer name would infer differently.
+            let layer = if infer_layer_role(&a.layer) == a.role {
+                a.layer.as_str()
+            } else {
+                match a.role {
+                    LayerRole::Cut => "CUT",
+                    LayerRole::Attach => "MARK",
+                    LayerRole::Ignore => continue,
+                }
+            };
+            push_poly(&mut out, layer, &a.points, a.closed);
         }
-        push_poly(&mut out, "OUTLINE", &pl.contour, true);
+        if !pl.outer_is_envelope {
+            push_poly(&mut out, "OUTLINE", &pl.contour, true);
+        }
     }
     let _ = writeln!(out, "0\nENDSEC\n0\nEOF");
     out

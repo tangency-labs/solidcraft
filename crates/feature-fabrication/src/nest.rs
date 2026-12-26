@@ -47,16 +47,10 @@ impl LayerRole {
 /// Suggests a [`LayerRole`] from a DXF layer name using common sheet-metal/CAD conventions.
 pub fn infer_layer_role(layer: &str) -> LayerRole {
     let up = layer.trim().to_ascii_uppercase();
-    if ["DEFPOINTS", "DIM", "TITLE", "BORDER", "FRAME", "CONSTRUCT", "HIDDEN", "NOTE", "TEXT_INFO", "ANNOTATION"]
-        .iter()
-        .any(|k| up.contains(k))
-    {
+    if ["DEFPOINTS", "DIM", "TITLE", "BORDER", "FRAME", "CONSTRUCT", "HIDDEN", "NOTE", "TEXT_INFO", "ANNOTATION"].iter().any(|k| up.contains(k)) {
         return LayerRole::Ignore;
     }
-    if ["BEND", "ETCH", "MARK", "ENGRAVE", "SCRIBE", "ROLL", "FORM", "CENTER", "CENTRE", "AXIS", "TEXT", "HARDWARE"]
-        .iter()
-        .any(|k| up.contains(k))
-    {
+    if ["BEND", "ETCH", "MARK", "ENGRAVE", "SCRIBE", "ROLL", "FORM", "CENTER", "CENTRE", "AXIS", "TEXT", "HARDWARE"].iter().any(|k| up.contains(k)) {
         return LayerRole::Attach;
     }
     LayerRole::Cut
@@ -229,11 +223,7 @@ pub fn auto_rotations_for(contour: &[[f64; 2]]) -> Vec<f64> {
             return vec![0.0, 90.0];
         }
     }
-    if n <= 24 {
-        (0..24).map(|k| f64::from(k) * 15.0).collect()
-    } else {
-        vec![0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0]
-    }
+    if n <= 24 { (0..24).map(|k| f64::from(k) * 15.0).collect() } else { vec![0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] }
 }
 
 /// Loads an ASCII DXF file's `LWPOLYLINE`, `LINE`, `CIRCLE`, and `ARC` entities from disk into a
@@ -325,9 +315,7 @@ pub fn parse_dxf_part(
                 continue;
             }
             // Treat polylines whose first and last vertex coincide as closed even if flag 70 is 0.
-            let is_closed = closed
-                || (pts.len() >= 3
-                    && pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= 0.05));
+            let is_closed = closed || (pts.len() >= 3 && pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= 0.05));
             if role == LayerRole::Cut && is_closed && pts.len() >= 3 {
                 if pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= 1e-4) {
                     pts.pop();
@@ -478,8 +466,7 @@ pub fn parse_dxf_part(
                 }
                 chain.extend(seg.into_iter().skip(1));
             }
-            let closed = chain.len() >= 3
-                && chain.first().zip(chain.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= tol);
+            let closed = chain.len() >= 3 && chain.first().zip(chain.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= tol);
             if closed {
                 chain.pop();
                 if chain.len() >= 3 {
@@ -614,10 +601,7 @@ impl SheetResult {
 
     /// Total laser/plasma pierce points on this sheet (real outer contours + attached CUT paths).
     pub fn pierce_count(&self) -> usize {
-        self.placements
-            .iter()
-            .map(|pl| usize::from(!pl.outer_is_envelope) + pl.attached.iter().filter(|a| a.role == LayerRole::Cut).count())
-            .sum()
+        self.placements.iter().map(|pl| usize::from(!pl.outer_is_envelope) + pl.attached.iter().filter(|a| a.role == LayerRole::Cut).count()).sum()
     }
 }
 
@@ -729,22 +713,14 @@ pub fn nest_parts(sheet: &SheetSpec, parts: &[NestPart]) -> Result<NestResult> {
 
 /// Nests `parts` while calling `on_progress(placed_or_skipped, total_copies)` after each copy.
 /// Returning `false` from `on_progress` stops early and returns the partial result built so far.
-pub fn nest_parts_with_progress(
-    sheet: &SheetSpec,
-    parts: &[NestPart],
-    mut on_progress: impl FnMut(usize, usize) -> bool,
-) -> Result<NestResult> {
+pub fn nest_parts_with_progress(sheet: &SheetSpec, parts: &[NestPart], mut on_progress: impl FnMut(usize, usize) -> bool) -> Result<NestResult> {
     nest_parts_live(sheet, parts, |done, total, _| on_progress(done, total))
 }
 
 /// Nests `parts` while streaming `(placed_or_skipped, total_copies, partial_sheets)` after each
 /// copy so UIs can render parts appearing on the sheets in real time. Returning `false` stops
 /// early and returns the partial result built so far.
-pub fn nest_parts_live(
-    sheet: &SheetSpec,
-    parts: &[NestPart],
-    mut on_step: impl FnMut(usize, usize, &[SheetResult]) -> bool,
-) -> Result<NestResult> {
+pub fn nest_parts_live(sheet: &SheetSpec, parts: &[NestPart], mut on_step: impl FnMut(usize, usize, &[SheetResult]) -> bool) -> Result<NestResult> {
     sheet.validate()?;
     let usable_w = sheet.width - 2.0 * sheet.margin_x;
     let usable_h = sheet.height - 2.0 * sheet.margin_y;
@@ -805,10 +781,7 @@ pub fn nest_parts_live(
 
     'outer: for part in &prepared {
         if part.orientations.is_empty() {
-            let reason = format!(
-                "Too large for sheet ({:.1}×{:.1} mm > usable {:.1}×{:.1} mm)",
-                part.bbox_w, part.bbox_h, usable_w, usable_h
-            );
+            let reason = format!("Too large for sheet ({:.1}×{:.1} mm > usable {:.1}×{:.1} mm)", part.bbox_w, part.bbox_h, usable_w, usable_h);
             for _ in 0..part.quantity {
                 unplaced.push(part.id.clone());
                 unplaced_reasons.push(UnplacedPart { id: part.id.clone(), reason: reason.clone() });
@@ -893,10 +866,7 @@ pub fn nest_parts_live(
                     start_sheet = sheet_idx;
                 } else {
                     unplaced.push(part.id.clone());
-                    unplaced_reasons.push(UnplacedPart {
-                        id: part.id.clone(),
-                        reason: "Could not fit on an empty sheet".into(),
-                    });
+                    unplaced_reasons.push(UnplacedPart { id: part.id.clone(), reason: "Could not fit on an empty sheet".into() });
                 }
             }
             done_copies += 1;
@@ -1120,7 +1090,14 @@ mod tests {
     #[test]
     fn packs_four_rectangles_with_exact_margin_and_spacing() {
         let sheet = SheetSpec { width: 220.0, height: 220.0, margin_x: 10.0, margin_y: 10.0, spacing: 10.0, max_sheets: None };
-        let parts = vec![NestPart { id: "Plate".into(), contour: rect(95.0, 95.0), outer_is_envelope: false, quantity: 4, rotations_deg: vec![0.0], attached: Vec::new() }];
+        let parts = vec![NestPart {
+            id: "Plate".into(),
+            contour: rect(95.0, 95.0),
+            outer_is_envelope: false,
+            quantity: 4,
+            rotations_deg: vec![0.0],
+            attached: Vec::new(),
+        }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert_eq!(res.unplaced.len(), 0);
         assert_eq!(res.sheets.len(), 1);
@@ -1132,7 +1109,14 @@ mod tests {
     #[test]
     fn rotates_long_bar_to_fit_sheet() {
         let sheet = SheetSpec { width: 100.0, height: 300.0, margin_x: 5.0, margin_y: 5.0, spacing: 2.0, max_sheets: None };
-        let parts = vec![NestPart { id: "Bar".into(), contour: rect(250.0, 20.0), outer_is_envelope: false, quantity: 1, rotations_deg: vec![0.0, 90.0], attached: Vec::new() }];
+        let parts = vec![NestPart {
+            id: "Bar".into(),
+            contour: rect(250.0, 20.0),
+            outer_is_envelope: false,
+            quantity: 1,
+            rotations_deg: vec![0.0, 90.0],
+            attached: Vec::new(),
+        }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert!(res.unplaced.is_empty());
         assert_eq!(res.sheets.len(), 1);
@@ -1142,7 +1126,14 @@ mod tests {
     #[test]
     fn spills_excess_parts_onto_second_sheet() {
         let sheet = SheetSpec { width: 100.0, height: 100.0, margin_x: 0.0, margin_y: 0.0, spacing: 0.0, max_sheets: None };
-        let parts = vec![NestPart { id: "Tile".into(), contour: rect(60.0, 60.0), outer_is_envelope: false, quantity: 2, rotations_deg: vec![0.0], attached: Vec::new() }];
+        let parts = vec![NestPart {
+            id: "Tile".into(),
+            contour: rect(60.0, 60.0),
+            outer_is_envelope: false,
+            quantity: 2,
+            rotations_deg: vec![0.0],
+            attached: Vec::new(),
+        }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert!(res.unplaced.is_empty());
         assert_eq!(res.sheets.len(), 2);
@@ -1153,7 +1144,14 @@ mod tests {
     #[test]
     fn respects_max_sheets_cap() {
         let sheet = SheetSpec { width: 100.0, height: 100.0, margin_x: 0.0, margin_y: 0.0, spacing: 0.0, max_sheets: Some(1) };
-        let parts = vec![NestPart { id: "Tile".into(), contour: rect(60.0, 60.0), outer_is_envelope: false, quantity: 3, rotations_deg: vec![0.0], attached: Vec::new() }];
+        let parts = vec![NestPart {
+            id: "Tile".into(),
+            contour: rect(60.0, 60.0),
+            outer_is_envelope: false,
+            quantity: 3,
+            rotations_deg: vec![0.0],
+            attached: Vec::new(),
+        }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert_eq!(res.sheets.len(), 1);
         assert_eq!(res.sheets[0].placements.len(), 1);
@@ -1190,7 +1188,14 @@ mod tests {
     #[test]
     fn reports_oversized_parts_as_unplaced() {
         let sheet = SheetSpec { width: 100.0, height: 100.0, margin_x: 5.0, margin_y: 5.0, spacing: 2.0, max_sheets: None };
-        let parts = vec![NestPart { id: "Huge".into(), contour: rect(200.0, 200.0), outer_is_envelope: false, quantity: 1, rotations_deg: vec![0.0, 90.0], attached: Vec::new() }];
+        let parts = vec![NestPart {
+            id: "Huge".into(),
+            contour: rect(200.0, 200.0),
+            outer_is_envelope: false,
+            quantity: 1,
+            rotations_deg: vec![0.0, 90.0],
+            attached: Vec::new(),
+        }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert!(res.sheets.is_empty());
         assert_eq!(res.unplaced, vec!["Huge".to_string()]);
@@ -1210,16 +1215,7 @@ mod tests {
         assert_eq!(auto_rotations_for(&rect(100.0, 50.0)), vec![0.0, 90.0]);
         assert_eq!(auto_rotations_for(&l_bracket()).len(), 24);
         // 8-vertex slightly chamfered wide rectangle must NOT be mistaken for a circle.
-        let chamfered_rect = vec![
-            [1.0, 0.0],
-            [1619.0, 0.0],
-            [1620.0, 1.0],
-            [1620.0, 919.0],
-            [1619.0, 920.0],
-            [1.0, 920.0],
-            [0.0, 919.0],
-            [0.0, 1.0],
-        ];
+        let chamfered_rect = vec![[1.0, 0.0], [1619.0, 0.0], [1620.0, 1.0], [1620.0, 919.0], [1619.0, 920.0], [1.0, 920.0], [0.0, 919.0], [0.0, 1.0]];
         let rots = auto_rotations_for(&chamfered_rect);
         assert!(rots.contains(&90.0), "expected 90 deg rotation for chamfered rectangle, got {rots:?}");
     }

@@ -30,27 +30,25 @@ use crate::ui_kit::{self, Button};
 /// Rotation preset choices. Index `0` (`Auto (optimize)`) selects optimal angles per part.
 const ROTATION_LABELS: [&str; 5] = ["Auto (optimize)", "0°", "0° / 90°", "0° / 90° / 180° / 270°", "45° step"];
 
-const MATERIAL_PRESETS: [(&str, f64); 5] = [
-    ("S235JR", 7850.0),
-    ("AISI 304", 7930.0),
-    ("AISI 316L", 7980.0),
-    ("Al 5052", 2680.0),
-    ("Galvanized", 7850.0),
-];
+const MATERIAL_PRESETS: [(&str, f64); 5] =
+    [("S235JR", 7850.0), ("AISI 304", 7930.0), ("AISI 316L", 7980.0), ("Al 5052", 2680.0), ("Galvanized", 7850.0)];
 
 const CURRENCIES: [&str; 3] = ["€", "$", "₺"];
 
 fn material_density_kg_m3(material: &str) -> f64 {
+    if let Some((_, d)) = MATERIAL_PRESETS.iter().find(|(name, _)| name.eq_ignore_ascii_case(material.trim())) {
+        return *d;
+    }
     let up = material.to_ascii_uppercase();
     if up.contains("316") {
         7980.0
     } else if up.contains("304") || up.contains("AISI") || up.contains("INOX") || up.contains("STAINLESS") {
         7930.0
-    } else if up.contains("AL") || up.contains("5052") || up.contains("6061") {
+    } else if up.contains("ALUMIN") || up.contains("5052") || up.contains("6061") || up.starts_with("AL ") || up == "AL" {
         2680.0
-    } else if up.contains("BRASS") || up.contains("PIRINC") {
+    } else if up.contains("BRASS") {
         8500.0
-    } else if up.contains("COPPER") || up.contains("BAKIR") {
+    } else if up.contains("COPPER") {
         8960.0
     } else {
         7850.0
@@ -60,11 +58,7 @@ fn material_density_kg_m3(material: &str) -> f64 {
 /// Extracts a part quantity from common Turkish/English DXF naming patterns such as
 /// `"1882-R1-S10; 2mm - AISI316L - 2 ADET"`, `"bracket_5_pcs"`, `"plate 4 pieces"`, `"qty 3"`.
 fn parse_quantity_from_name(name: &str) -> Option<usize> {
-    let tokens: Vec<String> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let tokens: Vec<String> = name.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()).collect();
     let suffix_words = ["adet", "adt", "tane", "pcs", "pc", "piece", "pieces", "unit", "units", "ea"];
     let prefix_words = ["qty", "adet", "pcs"];
 
@@ -115,8 +109,7 @@ fn parse_thickness_mm_from_text(text: &str) -> Option<f64> {
                 i += 1;
             }
             let rest = &lower[i..];
-            let followed_by_mm = rest.starts_with("mm")
-                && rest.as_bytes().get(2).is_none_or(|c| !c.is_ascii_alphabetic());
+            let followed_by_mm = rest.starts_with("mm") && rest.as_bytes().get(2).is_none_or(|c| !c.is_ascii_alphabetic());
             let preceded_by_t = start > 0 && {
                 let prev = lower[..start].trim_end();
                 let pb = prev.as_bytes();
@@ -466,6 +459,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         if let Ok(outcome) = job.rx.try_recv() {
             let elapsed = job.started.elapsed().as_secs_f32();
+            let was_cancelled = job.cancel.load(Ordering::Relaxed);
             panel.job = None;
             match outcome {
                 Ok((res, dims, thicknesses)) => {
@@ -476,11 +470,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     } else {
                         format!("{:.2} m", res.total_cut_length_mm() / 1000.0)
                     };
-                    panel.status = Some(format!(
-                        "Nested onto {} sheet(s) — {:.1}% utilization — cut {cut_str} ({elapsed:.2}s).",
-                        res.sheets.len(),
-                        res.total_utilization_pct
-                    ));
+                    panel.status = Some(if was_cancelled {
+                        format!("Cancelled — partial layout on {} sheet(s) ({elapsed:.2}s).", res.sheets.len())
+                    } else {
+                        format!(
+                            "Nested onto {} sheet(s) — {:.1}% utilization — cut {cut_str} ({elapsed:.2}s).",
+                            res.sheets.len(),
+                            res.total_utilization_pct
+                        )
+                    });
                     panel.last_result = Some(result_to_json(&res));
                     panel.last_sheet_dims = dims;
                     panel.last_sheet_thicknesses = thicknesses;
@@ -1205,114 +1203,108 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 
                     std::thread::spawn(move || {
                         let single_stock = enabled_stock.len() == 1;
-                        let run_group = |group_t: f64,
-                                         group_parts: Vec<NestPart>,
-                                         progress_done: &std::sync::atomic::AtomicUsize,
-                                         stream_preview: bool|
-                         -> Result<(Vec<SheetResult>, Vec<(f64, f64)>, Vec<f64>, Vec<String>, Vec<_>), String> {
-                            let mut last_push = std::time::Instant::now() - std::time::Duration::from_secs(1);
-                            let mut g_sheets: Vec<SheetResult> = Vec::new();
-                            let mut g_dims: Vec<(f64, f64)> = Vec::new();
-                            let mut g_thicknesses: Vec<f64> = Vec::new();
-                            let mut g_area = 0.0_f64;
-                            let mut remaining_parts = group_parts;
-                            let mut last_unplaced: Vec<String> = Vec::new();
-                            let mut last_unplaced_reasons = Vec::new();
-                            let mut prev_done = 0usize;
+                        let run_group =
+                            |group_t: f64,
+                             group_parts: Vec<NestPart>,
+                             progress_done: &std::sync::atomic::AtomicUsize,
+                             stream_preview: bool|
+                             -> Result<(Vec<SheetResult>, Vec<(f64, f64)>, Vec<f64>, Vec<String>, Vec<_>), String> {
+                                let mut last_push = std::time::Instant::now() - std::time::Duration::from_secs(1);
+                                let mut g_sheets: Vec<SheetResult> = Vec::new();
+                                let mut g_dims: Vec<(f64, f64)> = Vec::new();
+                                let mut g_thicknesses: Vec<f64> = Vec::new();
+                                let mut g_area = 0.0_f64;
+                                let mut remaining_parts = group_parts;
+                                let mut last_unplaced: Vec<String> = Vec::new();
+                                let mut last_unplaced_reasons = Vec::new();
+                                let mut prev_done = 0usize;
 
-                            for row in &enabled_stock {
-                                if remaining_parts.is_empty() || cancel_bg.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let cap = if row.quantity > 0 {
-                                    Some(row.quantity)
-                                } else if single_stock {
-                                    global_max_sheets
-                                } else {
-                                    None
-                                };
-                                let spec = SheetSpec {
-                                    width: row.width,
-                                    height: row.height,
-                                    margin_x,
-                                    margin_y,
-                                    spacing,
-                                    max_sheets: cap,
-                                };
-                                let step_res = nest_parts_live(&spec, &remaining_parts, |done, _tot, sheets| {
-                                    let delta = done.saturating_sub(prev_done);
-                                    prev_done = done;
-                                    let global_done = progress_done.fetch_add(delta, Ordering::Relaxed) + delta;
-                                    if let Ok(mut g) = progress_bg.lock() {
-                                        *g = (global_done.min(total), total);
+                                for row in &enabled_stock {
+                                    if remaining_parts.is_empty() || cancel_bg.load(Ordering::Relaxed) {
+                                        break;
                                     }
-                                    // Adaptive preview throttling: keep small jobs snappy while avoiding
-                                    // costly full-sheet JSON clones every 60ms on 40–100+ sheet runs.
-                                    let total_sheets_now = g_sheets.len() + sheets.len();
-                                    let interval_ms = if total_sheets_now >= 40 {
-                                        450
-                                    } else if total_sheets_now >= 10 {
-                                        200
+                                    let cap = if row.quantity > 0 {
+                                        Some(row.quantity)
+                                    } else if single_stock {
+                                        global_max_sheets
                                     } else {
-                                        60
+                                        None
                                     };
-                                    if stream_preview
-                                        && (last_push.elapsed() >= std::time::Duration::from_millis(interval_ms) || global_done >= total)
-                                    {
-                                        last_push = std::time::Instant::now();
-                                        let mut preview_sheets = g_sheets.clone();
-                                        let base_idx = preview_sheets.len();
-                                        let mut denom = g_area;
-                                        for s in sheets {
-                                            let mut sc = s.clone();
-                                            sc.index = base_idx + sc.index;
-                                            denom += spec.width * spec.height;
-                                            preview_sheets.push(sc);
+                                    let spec = SheetSpec { width: row.width, height: row.height, margin_x, margin_y, spacing, max_sheets: cap };
+                                    let step_res = nest_parts_live(&spec, &remaining_parts, |done, _tot, sheets| {
+                                        let delta = done.saturating_sub(prev_done);
+                                        prev_done = done;
+                                        let global_done = progress_done.fetch_add(delta, Ordering::Relaxed) + delta;
+                                        if let Ok(mut g) = progress_bg.lock() {
+                                            *g = (global_done.min(total), total);
                                         }
-                                        let used: f64 = preview_sheets.iter().map(|s| s.used_area).sum();
-                                        let util = if denom > 0.0 { (used / denom) * 100.0 } else { 0.0 };
-                                        let partial = sheets_to_json(&preview_sheets, util, &[]);
-                                        if let Ok(mut s) = snapshot_bg.try_lock() {
-                                            *s = Some(partial);
+                                        // Adaptive preview throttling: keep small jobs snappy while avoiding
+                                        // costly full-sheet JSON clones every 60ms on 40–100+ sheet runs.
+                                        let total_sheets_now = g_sheets.len() + sheets.len();
+                                        let interval_ms = if total_sheets_now >= 40 {
+                                            450
+                                        } else if total_sheets_now >= 10 {
+                                            200
+                                        } else {
+                                            60
+                                        };
+                                        if stream_preview
+                                            && (last_push.elapsed() >= std::time::Duration::from_millis(interval_ms) || global_done >= total)
+                                        {
+                                            last_push = std::time::Instant::now();
+                                            let mut preview_sheets = g_sheets.clone();
+                                            let base_idx = preview_sheets.len();
+                                            let mut denom = g_area;
+                                            for s in sheets {
+                                                let mut sc = s.clone();
+                                                sc.index = base_idx + sc.index;
+                                                denom += spec.width * spec.height;
+                                                preview_sheets.push(sc);
+                                            }
+                                            let used: f64 = preview_sheets.iter().map(|s| s.used_area).sum();
+                                            let util = if denom > 0.0 { (used / denom) * 100.0 } else { 0.0 };
+                                            let partial = sheets_to_json(&preview_sheets, util, &[]);
+                                            if let Ok(mut s) = snapshot_bg.try_lock() {
+                                                *s = Some(partial);
+                                            }
                                         }
-                                    }
-                                    !cancel_bg.load(Ordering::Relaxed)
-                                });
-                                match step_res {
-                                    Err(e) => return Err(e.to_string()),
-                                    Ok(res) => {
-                                        prev_done = 0;
-                                        let base_idx = g_sheets.len();
-                                        for mut s in res.sheets {
-                                            s.index = base_idx + s.index;
-                                            g_dims.push((spec.width, spec.height));
-                                            g_thicknesses.push(group_t);
-                                            g_area += spec.width * spec.height;
-                                            g_sheets.push(s);
+                                        !cancel_bg.load(Ordering::Relaxed)
+                                    });
+                                    match step_res {
+                                        Err(e) => return Err(e.to_string()),
+                                        Ok(res) => {
+                                            prev_done = 0;
+                                            let base_idx = g_sheets.len();
+                                            for mut s in res.sheets {
+                                                s.index = base_idx + s.index;
+                                                g_dims.push((spec.width, spec.height));
+                                                g_thicknesses.push(group_t);
+                                                g_area += spec.width * spec.height;
+                                                g_sheets.push(s);
+                                            }
+                                            let mut unplaced_counts: BTreeMap<String, usize> = BTreeMap::new();
+                                            for id in &res.unplaced {
+                                                *unplaced_counts.entry(id.clone()).or_insert(0) += 1;
+                                            }
+                                            last_unplaced = res.unplaced;
+                                            last_unplaced_reasons = res.unplaced_reasons;
+                                            remaining_parts = remaining_parts
+                                                .into_iter()
+                                                .filter_map(|mut p| {
+                                                    let rem = unplaced_counts.get(&p.id).copied().unwrap_or(0);
+                                                    if rem > 0 {
+                                                        p.quantity = rem;
+                                                        Some(p)
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .collect();
                                         }
-                                        let mut unplaced_counts: BTreeMap<String, usize> = BTreeMap::new();
-                                        for id in &res.unplaced {
-                                            *unplaced_counts.entry(id.clone()).or_insert(0) += 1;
-                                        }
-                                        last_unplaced = res.unplaced;
-                                        last_unplaced_reasons = res.unplaced_reasons;
-                                        remaining_parts = remaining_parts
-                                            .into_iter()
-                                            .filter_map(|mut p| {
-                                                let rem = unplaced_counts.get(&p.id).copied().unwrap_or(0);
-                                                if rem > 0 {
-                                                    p.quantity = rem;
-                                                    Some(p)
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .collect();
                                     }
                                 }
-                            }
-                            Ok((g_sheets, g_dims, g_thicknesses, last_unplaced, last_unplaced_reasons))
-                        };
+                                Ok((g_sheets, g_dims, g_thicknesses, last_unplaced, last_unplaced_reasons))
+                            };
 
                         let progress_done = std::sync::atomic::AtomicUsize::new(0);
                         let group_outcomes: Vec<Result<_, String>> = if groups.len() > 1 {
@@ -1327,10 +1319,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                         scope.spawn(move || run_group(gt, gp, pd, stream))
                                     })
                                     .collect();
-                                handles
-                                    .into_iter()
-                                    .map(|h| h.join().unwrap_or_else(|_| Err("Nesting worker thread panicked.".into())))
-                                    .collect()
+                                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("Nesting worker thread panicked.".into()))).collect()
                             })
                         } else {
                             groups.into_iter().map(|(gt, gp)| run_group(gt, gp, &progress_done, true)).collect()
@@ -1366,12 +1355,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 
                         let total_used: f64 = all_sheets.iter().map(|s| s.used_area).sum();
                         let total_utilization_pct = if total_sheet_area > 0.0 { (total_used / total_sheet_area) * 100.0 } else { 0.0 };
-                        let final_res = NestResult {
-                            sheets: all_sheets,
-                            unplaced: all_unplaced,
-                            unplaced_reasons: all_unplaced_reasons,
-                            total_utilization_pct,
-                        };
+                        let final_res =
+                            NestResult { sheets: all_sheets, unplaced: all_unplaced, unplaced_reasons: all_unplaced_reasons, total_utilization_pct };
                         let _ = tx.send(Ok((final_res, all_dims, all_thicknesses)));
                     });
                     panel.error = None;
@@ -1531,7 +1516,7 @@ fn collect_parts(app: &SolveApp, panel: &NestingPanel, rotations: Option<&[f64]>
             }
             let id = if shown.regions.len() == 1 { sk.body.clone() } else { format!("{}#{}", sk.body, region_idx + 1) };
             let rots = rotations.map_or_else(|| auto_rotations_for(&contour), |r| r.to_vec());
-            parts.push(NestPart { id, contour, quantity: qty, rotations_deg: rots, attached });
+            parts.push(NestPart { id, contour, outer_is_envelope: false, quantity: qty, rotations_deg: rots, attached });
         }
     }
 
@@ -1546,8 +1531,7 @@ fn collect_parts(app: &SolveApp, panel: &NestingPanel, rotations: Option<&[f64]>
                 overrides.insert(layer.to_ascii_uppercase(), role);
             }
         }
-        let mut part = load_dxf_part(&entry.path, entry.name.clone(), qty, rotations.unwrap_or(&[]), &overrides)
-            .map_err(|e| e.to_string())?;
+        let mut part = load_dxf_part(&entry.path, entry.name.clone(), qty, rotations.unwrap_or(&[]), &overrides).map_err(|e| e.to_string())?;
         if rotations.is_none() {
             part.rotations_deg = auto_rotations_for(&part.contour);
         }
@@ -1639,7 +1623,7 @@ fn ensure_part_preview(app: &SolveApp, panel: &mut NestingPanel, key: &str) {
                 }
                 panel.preview_cache.insert(
                     key.to_string(),
-                    Ok(NestPart { id: body_name.to_string(), contour, quantity: 1, rotations_deg: vec![0.0], attached }),
+                    Ok(NestPart { id: body_name.to_string(), contour, outer_is_envelope: false, quantity: 1, rotations_deg: vec![0.0], attached }),
                 );
                 return;
             }
@@ -1725,13 +1709,7 @@ fn paint_part_preview(ui: &mut egui::Ui, part: &NestPart, height: f32) {
             .map(|a| solidcraft_feature_fabrication::nest::polyline_length_mm(&a.points, a.closed))
             .sum::<f64>();
     let info = format!("{pw:.1} × {ph:.1} mm  |  Cut: {:.2} m  |  Holes/Lines: {}", cut_mm / 1000.0, part.attached.len());
-    painter.text(
-        pos2(rect.center().x, rect.bottom() - 10.0),
-        egui::Align2::CENTER_CENTER,
-        info,
-        egui::FontId::proportional(10.0),
-        t.text_dim,
-    );
+    painter.text(pos2(rect.center().x, rect.bottom() - 10.0), egui::Align2::CENTER_CENTER, info, egui::FontId::proportional(10.0), t.text_dim);
 }
 
 fn paint_sheet_preview(ui: &mut egui::Ui, panel: &NestingPanel, sheet_json: &Value, dims: (f64, f64)) {
@@ -1772,12 +1750,7 @@ fn paint_sheet_preview(ui: &mut egui::Ui, panel: &NestingPanel, sheet_json: &Val
     let Some(placements) = sheet_json["placements"].as_array() else { return };
     for (i, pl) in placements.iter().enumerate() {
         let color = palette[i % palette.len()];
-        let pts: Vec<Pos2> = pl["contour"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| Some(to_screen(p[0].as_f64()?, p[1].as_f64()?)))
-            .collect();
+        let pts: Vec<Pos2> = pl["contour"].as_array().into_iter().flatten().filter_map(|p| Some(to_screen(p[0].as_f64()?, p[1].as_f64()?))).collect();
         if pts.len() >= 3 {
             let mut closed = pts.clone();
             closed.push(pts[0]);
@@ -1788,22 +1761,15 @@ fn paint_sheet_preview(ui: &mut egui::Ui, panel: &NestingPanel, sheet_json: &Val
         for a in pl["attached"].as_array().into_iter().flatten() {
             let role = a["role"].as_str().unwrap_or("cut");
             let closed = a["closed"].as_bool().unwrap_or(false);
-            let a_pts: Vec<Pos2> = a["points"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| Some(to_screen(p[0].as_f64()?, p[1].as_f64()?)))
-                .collect();
+            let a_pts: Vec<Pos2> =
+                a["points"].as_array().into_iter().flatten().filter_map(|p| Some(to_screen(p[0].as_f64()?, p[1].as_f64()?))).collect();
             if a_pts.len() >= 2 {
                 let mut draw_pts = a_pts;
                 if closed {
                     draw_pts.push(draw_pts[0]);
                 }
-                let stroke = if role == "attach" {
-                    Stroke::new(1.0, Color32::from_rgb(220, 38, 38))
-                } else {
-                    Stroke::new(1.0, color.gamma_multiply(0.85))
-                };
+                let stroke =
+                    if role == "attach" { Stroke::new(1.0, Color32::from_rgb(220, 38, 38)) } else { Stroke::new(1.0, color.gamma_multiply(0.85)) };
                 painter.add(egui::Shape::line(draw_pts, stroke));
             }
         }
@@ -1955,11 +1921,7 @@ fn generate_pdf_report(
     let cut_cost = time_hr * machine_rate_per_hour;
     let gas_cost = time_hr * gas_cost_per_hour;
     let load_cost = sheet_count * load_cost_per_sheet;
-    let mat_cost = if use_sheet_price {
-        sheet_count * sheet_price
-    } else {
-        weight_kg * material_price_per_kg
-    };
+    let mat_cost = if use_sheet_price { sheet_count * sheet_price } else { weight_kg * material_price_per_kg };
     let cur_ascii = match currency {
         "€" => "EUR",
         "$" => "USD",
@@ -2048,14 +2010,7 @@ fn generate_pdf_report(
     page_streams.push(s);
 
     // --- Pages 2..N+1: One vector layout page per sheet ---
-    let palette = [
-        (0.22, 0.52, 0.96),
-        (0.18, 0.63, 0.26),
-        (0.85, 0.47, 0.02),
-        (0.55, 0.36, 0.96),
-        (0.86, 0.27, 0.22),
-        (0.08, 0.72, 0.65),
-    ];
+    let palette = [(0.22, 0.52, 0.96), (0.18, 0.63, 0.26), (0.85, 0.47, 0.02), (0.55, 0.36, 0.96), (0.86, 0.27, 0.22), (0.08, 0.72, 0.65)];
     for sr in &result.sheets {
         let mut p = String::new();
         let header = format!(
@@ -2085,7 +2040,14 @@ fn generate_pdf_report(
         if sheet.margin_x > 0.0 || sheet.margin_y > 0.0 {
             let mx = sheet.margin_x * scale;
             let my = sheet.margin_y * scale;
-            let _ = writeln!(p, "0.70 0.72 0.76 RG 0.5 w [3 3] 0 d {:.2} {:.2} {:.2} {:.2} re S [] 0 d", ox + mx, oy + my, draw_w - 2.0 * mx, draw_h - 2.0 * my);
+            let _ = writeln!(
+                p,
+                "0.70 0.72 0.76 RG 0.5 w [3 3] 0 d {:.2} {:.2} {:.2} {:.2} re S [] 0 d",
+                ox + mx,
+                oy + my,
+                draw_w - 2.0 * mx,
+                draw_h - 2.0 * my
+            );
         }
 
         for (i, pl) in sr.placements.iter().enumerate() {

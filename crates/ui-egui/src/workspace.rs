@@ -812,7 +812,7 @@ pub struct SpecialtyTab {
 pub const SPECIALTY_TABS: &[SpecialtyTab] = &[
     SpecialtyTab { tab: "SHEET METAL", icon: "sheet" },
     SpecialtyTab { tab: "WELDMENTS", icon: "frame_member" },
-    SpecialtyTab { tab: "NESTING", icon: "sheet_metal" },
+    SpecialtyTab { tab: "NESTING", icon: "sheet" },
 ];
 
 /// A tab's row in the toolbar menu: the icon of the command that leads the tab (Model › Create ›
