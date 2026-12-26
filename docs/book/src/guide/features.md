@@ -815,8 +815,9 @@ delete one. They are saved with the design. Scripts use `inspect.section.save` (
 sound, for example an imported part or one an operation fails on. Pick bodies and press **Check**,
 or press it with nothing picked to check the whole design, hidden bodies too. A body picked before
 you open the window is checked at once. The check runs on a copy beside the window, and **Cancel**
-stops it and keeps what it found. The button goes once everything was checked, and comes back when
-you change the picks, the limit or the design.
+stops it and keeps what it found, also on the body it was at. In the browser version the page
+itself does the check, so press **Check** there for picked bodies too. The button goes once
+everything was checked, and comes back when you change the picks, the limit or the design.
 
 The answer is one line:
 
@@ -829,10 +830,10 @@ The answer is one line:
 
 The list below it has the errors first, then open edges, edges shared by more than two faces, tiny
 edges and faces, and edges that lie off their faces. **Tiny is below** sets what counts as tiny:
-the length of an edge, or the width of a face. Click a row to see its face or edge in the view.
-The list shows 200 rows at most and says how many there are; for one body it has the first 200
-findings. **Copy as table** puts what is listed, and the rows past the 200, on the clipboard for a
-spreadsheet, in millimetres.
+the length of an edge, or the width of a face. Click a row to see its face or edge in the view; a
+hidden body shows while its row is selected. The list shows the first 200 rows and says how many
+there are in all. **Copy as table** copies every row for a spreadsheet, in millimetres, also those
+the list has no room for. Of one body at most 200 findings are listed and copied.
 
 Whether a tiny face is a fault or wanted is for you to say. **Check Body** changes nothing;
 **Repair part** is offered under the list when a listed body with an error is one that command is
