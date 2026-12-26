@@ -1797,7 +1797,15 @@ pub fn iso_fill(
             let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
             let refine = refinable(&spans, wanted, shared, quilt.unknowns);
             if !wanted.iter().any(|w| *w) || (must && !refine) {
-                let quilt = crowned(quilt, &stations, spec, size)?;
+                let unknowns = quilt.unknowns;
+                let quilt = match crowned(quilt, &stations, spec, size) {
+                    // Finer spaces have rows for the crown on both sides of every break.
+                    Err(SplineError::Unsupported(_)) if spec.crease_free && refinable(&spans, [true; 2], shared, unknowns) => {
+                        halve(&mut extra, &mut spans, &spaces, [true; 2], shared);
+                        continue;
+                    }
+                    made => made?,
+                };
                 let report = if spec.crown == 0.0 {
                     report
                 } else {
@@ -2647,7 +2655,8 @@ fn crowned(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, size: f64) ->
 /// control points on its line is what joins the two sides: its move becomes the average of the
 /// rows' beside it that leaves the line as many times faster than it comes to it as the fill does
 /// ([`knot_line_ratio`]). Rows the conditions hold, and lines the loop itself turns at, are left.
-/// So is a fill of degree one, whose rows all lie on knot lines.
+/// So is a fill of degree one, whose rows all lie on knot lines. Refused where the conditions hold
+/// the rows on both sides of a line the crown moves: tangent there, the crown would be flattened.
 fn crease_free(quilt: &Quilt, moved: &mut std::collections::HashMap<usize, Vec3>, angle_tol: f64) -> SplineResult<()> {
     for (k, patch) in quilt.patches.iter().enumerate() {
         for d in 0..2 {
@@ -2680,6 +2689,9 @@ fn crease_free(quilt: &Quilt, moved: &mut std::collections::HashMap<usize, Vec3>
                         (by, patch.weight(i, j) / span)
                     };
                     let ((a, wa), (b, wb)) = (beside(row - 1, x - before), beside(row + 1, after - x));
+                    if a == Vec3::ZERO && b == Vec3::ZERO {
+                        return Err(SplineError::Unsupported("a crown kept tangent across a break with no room beside it".into()));
+                    }
                     let wa = wa * (r0 * (1.0 - t) + r1 * t);
                     moved.insert(*id, (a * wa + b * wb) * (1.0 / (wa + wb)));
                 }
