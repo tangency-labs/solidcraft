@@ -1510,3 +1510,75 @@ fn balls_are_not_read_again_where_that_changes_nothing() {
         assert_eq!(own.any(), !short.is_empty());
     }
 }
+
+/// A kernel that has already numbered `bodies` B-reps.
+fn having_numbered(bodies: u64) -> Kernel {
+    let mut k = fresh();
+    for _ in 0..bodies {
+        solidcore::topology::brep::p3::notify_serial(&mut k.context, &mut Brep::new()).unwrap();
+    }
+    k
+}
+
+/// `work` with `k` the one idle kernel, so its first call runs on `k`.
+fn on_kernel<T>(k: Kernel, work: impl FnOnce() -> T) -> T {
+    *IDLE.lock().unwrap() = vec![k];
+    work()
+}
+
+/// A blend comes out the same whichever kernels ran the calls before it and how many bodies
+/// each has numbered (tangency-labs/solidcraft#41204). A plate with two edges rounded, mirrored
+/// in place on one kernel, keeps the names that kernel gave its faces; the blend of the upright
+/// edge between the rounds then runs on another. Where that one gave its own working body the
+/// number the plate had, a name meant a face of each and the blend was refused.
+#[test]
+fn a_blend_is_the_same_whatever_its_kernel_has_numbered() {
+    in_own_process(
+        "session::tests::a_blend_is_the_same_whatever_its_kernel_has_numbered",
+        || {
+            use crate::{blend, Blend, Corners};
+            all_fixes();
+            let mirror = [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let edge_at = crate::ball_corner_tests::edge_at;
+            let plate = |k: Kernel| {
+                let b = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+                let rounded = [[0.0, 15.0, 10.0], [20.0, 30.0, 0.0]].map(|p| edge_at(&b, p));
+                blend(&b, Blend::Round, &rounded, &[1.25; 2], &[], Corners::Filled).unwrap();
+                on_kernel(k, || b.transform(&mirror)).unwrap();
+                b
+            };
+            for kind in [Blend::Round, Blend::Chamfer] {
+                let mut volume = None;
+                let mut check = |before: u64, then: u64, alone: bool| {
+                    let what = format!("{kind:?}: {before}, then {then}, workers held: {alone}");
+                    let b = plate(having_numbered(before));
+                    let upright = edge_at(&b, [0.0, 30.0, 5.0]);
+                    let blended = || blend(&b, kind, &[upright], &[1.5], &[], Corners::Filled);
+                    let made = on_kernel(having_numbered(then), || {
+                        if alone {
+                            solidcore::among_workers(blended)
+                        } else {
+                            blended()
+                        }
+                    });
+                    assert!(made.is_ok(), "{what}: {made:?}");
+                    let v = b.volume(1e-12).unwrap();
+                    assert_eq!(*volume.get_or_insert(v), v, "{what}");
+                };
+                for then in 0..14 {
+                    for before in [0, 1, 2, 5, 9] {
+                        // with the kernel's workers free, and held by another call: this one
+                        // then works everything out itself
+                        check(before, then, false);
+                        check(before, then, true);
+                    }
+                }
+            }
+        },
+    );
+}
