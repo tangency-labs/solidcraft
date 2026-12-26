@@ -174,6 +174,7 @@ pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;
 mod sketch2d;
+pub mod step_links;
 mod step_pmi;
 mod svg;
 mod svg_out;
@@ -4827,6 +4828,42 @@ mod tests {
         let iges = String::from_utf8(export(&st, &[], Format::IGES, "ball").unwrap()).unwrap();
         assert!(!iges.contains("186,"), "IGES must not write 186 solid:\n{iges}");
         assert!(iges.contains("514,"), "IGES must write 514 shell:\n{iges}");
+    }
+
+    const LINKED_STEP: &[u8] = b"ISO-10303-21;
+HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;
+DATA;
+#1=PRODUCT('A','Frame','',());
+#2=PRODUCT_DEFINITION_FORMATION('01','',#1);
+#3=PRODUCT_DEFINITION('design','',#2,$);
+#4=PRODUCT('B','Pin','',());
+#5=PRODUCT_DEFINITION_FORMATION('B2','',#4);
+#6=PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('design','',#5,$,(#7));
+#7=DOCUMENT_FILE('parts/pin.step','',$,#8,'',$);
+#8=DOCUMENT_TYPE('digital file');
+#9=NEXT_ASSEMBLY_USAGE_OCCURRENCE('L','Left','',#3,#6,$);
+#10=NEXT_ASSEMBLY_USAGE_OCCURRENCE('R','Right','',#3,#6,$);
+ENDSEC;END-ISO-10303-21;";
+
+    #[test]
+    fn inspect_linked_step_before_any_part_is_available() {
+        let assembly = step_links::inspect(LINKED_STEP, Default::default()).unwrap();
+        assert_eq!(assembly.structure().roots, [0]);
+        assert_eq!(assembly.branch(0).unwrap(), 0..3);
+        assert_eq!(assembly.branch(1).unwrap(), 1..2);
+        assert!(assembly.branch(3).is_err());
+        let rows = assembly.instances();
+        assert_eq!(rows[1].definition, rows[2].definition);
+        assert_ne!(rows[1].occurrence, rows[2].occurrence);
+        assert_eq!(assembly.revision(rows[1].definition), Some("B2"));
+        assert_eq!(assembly.documents(rows[1].definition).next().unwrap().path, "parts/pin.step");
+        for limits in [
+            step_links::Limits { bytes: LINKED_STEP.len() - 1, ..Default::default() },
+            step_links::Limits { entities: 9, ..Default::default() },
+            step_links::Limits { references: 3, ..Default::default() },
+        ] {
+            assert!(step_links::inspect(LINKED_STEP, limits).is_err());
+        }
     }
 
     /// A frame holding a plate and two posts, whose solids carry the names of the last feature
