@@ -1365,6 +1365,65 @@ fn undo_after_opening_never_brings_a_doubled_body_back() {
     crate::wait_for_kept_designs();
 }
 
+/// So it is in a design whose step has an older version's name for the top of a block, as a piece of the
+/// round beside it (#36528): undoing a box added while the design was still rebuilding brings neither
+/// the second Block nor the old name back.
+#[test]
+fn undo_with_a_face_named_by_an_older_version_never_brings_a_doubled_body_back() {
+    use solidcraft_doc::{FeatureKind, newer_file::RawFeature};
+    let dir = tempfile::tempdir().unwrap();
+    let boxes = |other: f64| {
+        let mut s = Session::default();
+        for (name, corner, size) in [("Other", 100, [10.0, 10.0, other]), ("Block", 0, [10.0, 20.0, 30.0]), ("Long", 200, [40.0, 30.0, 10.0])] {
+            let [length, width, height] = size;
+            let made = json!({"body_name": name, "corner": [corner, 0, 0], "length": length, "width": width, "height": height, "operation": "new"});
+            s.execute("solid.box", &made).unwrap();
+        }
+        s.execute("solid.fillet", &json!({"edges": [[240, 15, 10]], "radius": 2})).unwrap();
+        let copy = json!({"faces": [[220, 15, 10]], "distance": 0, "body": "Long", "body_name": "Copy", "name": "Copied"});
+        s.execute("surface.offset", &copy).unwrap();
+        s
+    };
+    let (first, taller) = (boxes(10.0), boxes(20.0));
+    let mut unread = (*first.doc).clone();
+    unread.features[1].kind = FeatureKind::NewerFileFeature { raw: RawFeature(Box::new(json!({"type": "gyroid_lattice"}))) };
+    let mut older = Session::opened(unread, None);
+    crate::cmd::open_saved_model::keep_saved_model(&mut older, &first.model.saved(&first.doc).unwrap());
+    let mut back = (*older.doc).clone();
+    for i in [0, 1] {
+        back.features[i].kind = taller.doc.features[i].kind.clone();
+    }
+    let names = |s: &Session| s.doc.find_feature("Copied").unwrap().face_names.clone();
+    assert_eq!(names(&first), ["F3:+z"]);
+    back.features.iter_mut().find(|f| f.name == "Copied").unwrap().face_names = vec!["F4:blend(F3:+x|F3:+z)#3".into()];
+    back.rounds_named_before = true;
+    let path = with_stale_model(dir.path(), "named.sc", &back, &older.model.saved(&older.doc).unwrap());
+    let holds = |s: &Session, want: &[&str], other: f64, said: &str| {
+        let state = s.model.state();
+        let mut bodies: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+        bodies.sort_unstable();
+        assert_eq!(bodies, want, "{said}");
+        assert!((volume(s, "Block") - 6000.0).abs() < 1e-6 && (volume(s, "Other") - other).abs() < 1e-6, "{:?}: {said}", volumes(s));
+        assert_eq!(names(s), ["F3:+z"], "{said}");
+        // The top without the 2 mm of the round: 38 x 30 mm^2.
+        let area = solidcraft_kernel::measure(&state.body("Copy").unwrap().body).unwrap().area;
+        assert!((area - 1140.0).abs() < 1e-6, "{area}: {said}");
+    };
+    let mut window = windowed();
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    let added = json!({"body_name": "Added", "corner": [300, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"});
+    window.execute("solid.box", &added).unwrap();
+    let said = window.settle_recheck(true).join("\n");
+    holds(&window, &["Added", "Block", "Copy", "Long", "Other"], 1000.0, &said);
+    // The rebuilt Other first, then without the box.
+    window.execute("edit.undo", &json!({})).unwrap();
+    holds(&window, &["Added", "Block", "Copy", "Long", "Other"], 2000.0, &said);
+    window.execute("edit.undo", &json!({})).unwrap();
+    holds(&window, &["Block", "Copy", "Long", "Other"], 2000.0, &said);
+    assert!(window.undo.is_empty());
+    crate::wait_for_kept_designs();
+}
+
 /// Where the feature now builds another shape, the body as it was saved stays, and hides it.
 #[test]
 fn a_body_an_older_version_kept_hides_one_that_came_out_differently() {
