@@ -17206,7 +17206,8 @@ fn join_adds_nothing_note(st: &ModelState, check: &str) -> String {
 
 thread_local! {
     /// What the feature being evaluated says about targets it found joined into another body
-    /// ([`joined_into`]); [`eval_feature`] adds them to its warning.
+    /// ([`joined_into`]), or that an intersect only touched; [`eval_feature`] adds them to its
+    /// warning.
     static JOINED_TARGETS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The heals of the import being evaluated, as its fingerprint has them
     /// ([`ImportDigests::heals`]); set by [`Model::evaluate`] for that one feature.
@@ -17811,6 +17812,8 @@ fn apply_traced_with(
             enum CutOutcome {
                 Replace(Box<Traced>, Option<Traced>),
                 Remove(Option<Traced>),
+                /// An intersect whose tools touch the target and share no material with it.
+                OnlyTouched,
             }
             // Capture before dispatch: the document's validation guard is thread-local.
             let cut_validation = EVAL_VALIDATION.get();
@@ -17862,20 +17865,30 @@ fn apply_traced_with(
                     (result, _) => result?,
                 };
                 if op == Operation::Intersect && acc.as_ref().is_none_or(|b| b.body.face_count() == 0) {
-                    // A tool that meets the body yet leaves nothing is a failed boolean, not an empty result.
-                    let mut met = false;
+                    // A tool that meets the body yet leaves nothing is a failed boolean, not an
+                    // empty result, unless the two are proved to touch only: one side of a block
+                    // parted along the tip of its notch lies against a tool over the other (#38620).
+                    let (mut met, mut touched) = (false, false);
                     if !named && !target.body.is_mesh() {
                         for t in local_tools {
-                            if meets_for_modelling(&target.body, &t.body)? {
+                            if !meets_for_modelling(&target.body, &t.body)? {
+                                continue;
+                            }
+                            if kernel::interiors_disjoint(&target.body, &t.body) != Some(true) {
+                                // The proof gives no answer when it is cancelled.
+                                if kernel::watch::cancelled() || kernel::stop_token().is_some_and(|token| token.is_cancelled()) {
+                                    return Err(DocError::Kernel(kernel::KernelError::Stopped("intersect: cancelled".into())));
+                                }
                                 met = true;
                                 break;
                             }
+                            touched = true;
                         }
                     }
                     if named || met {
                         return Err(empty_intersection(f, &[target.name.as_str()]));
                     }
-                    return Ok(CutOutcome::Remove(None));
+                    return Ok(if touched { CutOutcome::OnlyTouched } else { CutOutcome::Remove(None) });
                 }
                 match acc {
                     Some(b) => Ok(CutOutcome::Replace(Box::new(b), removed)),
@@ -17898,6 +17911,7 @@ fn apply_traced_with(
             // for a target the cut took whole, after every other body.
             let mut kept: std::collections::BTreeMap<String, Traced> = std::collections::BTreeMap::new();
             let mut kept_whole: Vec<(ModelBody, Traced)> = Vec::new();
+            let mut only_touched: Vec<String> = Vec::new();
             for ((ti, _), outcome) in jobs.into_iter().zip(outcomes) {
                 #[cfg(test)]
                 cost_tests::count(|c| c.cut += 1);
@@ -17918,11 +17932,19 @@ fn apply_traced_with(
                         }
                         remove.push(ti);
                     }
+                    CutOutcome::OnlyTouched => {
+                        only_touched.extend(state.bodies.get(ti).map(|b| format!("`{}`", b.name)));
+                        remove.push(ti);
+                    }
                 }
             }
             if op == Operation::Intersect && target_idx.iter().all(|i| remove.contains(i)) {
                 let names: Vec<&str> = target_idx.iter().filter_map(|i| state.bodies.get(*i)).map(|b| b.name.as_str()).collect();
                 return Err(empty_intersection(f, &names));
+            }
+            if !only_touched.is_empty() {
+                let note = format!("the intersect removes all of {}, which it only touches", only_touched.join(", "));
+                JOINED_TARGETS.with(|n| n.borrow_mut().push(note));
             }
             let mut i = 0;
             state.bodies.retain(|_| {
@@ -37708,7 +37730,18 @@ fn chamfer_with(
             }
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
             // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // So too where it names a distance by an angle that does not build: the kernel names its
+            // estimate there, not a size it built.
+            Err(kernel::KernelError::TooLarge(why))
+                if EVAL_VALIDATION.get() != kernel::Validation::Off
+                    && (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) =>
+            {
+                if let (Some(fits), kernel::ChamferSide::Angle(a)) = (kernel::named_fit(&why), s)
+                    && kernel::chamfer_angle_builds(b, edges, fits, a, first)
+                {
+                    return Err(kernel::KernelError::TooLarge(why).into());
+                }
+                let why = if kernel::names_largest_fit(&why) { kernel::without_fit_note(&why).to_string() } else { why };
                 let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),

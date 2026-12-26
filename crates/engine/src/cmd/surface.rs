@@ -88,25 +88,25 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extrude")
         .contract(&SURFACE_EXTRUDE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; closed profiles and closed loops of curves only, a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls these are; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as solid.extrude's walls are; false: a wall per span, as surface extrudes saved before it keep). A surface body: walls only, no caps", feature_common_doc!())),
+        .params(concat!("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; closed profiles and closed loops of curves only, a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls these are; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as solid.extrude's walls are; false: a wall per span, as surface extrudes saved before it keep); omit_construction?: bool (default true: a construction curve is not swept into a wall, alone or with other curves, and a pick of only those says why nothing was built; false: construction curves are swept, as features saved before this keep). A surface body: walls only, no caps", feature_common_doc!())),
     CommandSpec::new("surface.revolve", "Surface Revolve", crate::checked!("surface.revolve", surface_revolve)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_revolve")
         .contract(&SURFACE_REVOLVE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); axis: sketch line id|x|y|X|Y|Z|{type: world, axis: X|Y|Z}|{sketch, curve} (a line of another sketch, followed in that sketch)|construction axis name|{origin, dir} (origin: numbers or length expressions, followed when parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); angle?: expr (default 360 deg; positive turns the curves towards the sketch normal's side, whichever way the axis points); angle2?: expr (the other side); symmetric?: bool; faced?: bool (default true: each face faces the side Surface Extrude's would, the curve's direction crossed with the sketch normal, so out of a profile; false: each face along its surface's own normal, as surface revolves saved before it keep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are; false: a wall per span, as surface revolves saved before it keep); stays_surface?: bool (default true: a full turn that closes the walls is a closed surface body, which Stitch makes a solid; false: it becomes a solid, as surface revolves saved before it keep). A surface body, no caps", feature_common_doc!())),
+        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); axis: sketch line id|x|y|X|Y|Z|{type: world, axis: X|Y|Z}|{sketch, curve} (a line of another sketch, followed in that sketch)|construction axis name|{origin, dir} (origin: numbers or length expressions, followed when parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); angle?: expr (default 360 deg; positive turns the curves towards the sketch normal's side, whichever way the axis points); angle2?: expr (the other side); symmetric?: bool; faced?: bool (default true: each face faces the side Surface Extrude's would, the curve's direction crossed with the sketch normal, so out of a profile; false: each face along its surface's own normal, as surface revolves saved before it keep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are; false: a wall per span, as surface revolves saved before it keep); omit_construction?: bool (default true: a construction curve is not turned into a wall, alone or with other curves, and a pick of only those says why nothing was built; false: construction curves are turned, as features saved before this keep); stays_surface?: bool (default true: a full turn that closes the walls is a closed surface body, which Stitch makes a solid; false: it becomes a solid, as surface revolves saved before it keep). A surface body, no caps", feature_common_doc!())),
     CommandSpec::new("surface.sweep", "Surface Sweep", crate::checked!("surface.sweep", surface_sweep)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_sweep")
         .contract(&SURFACE_SWEEP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation direction; false: a wall per span, as surface sweeps saved before it keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body, no caps", feature_common_doc!())),
+        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation direction; false: a wall per span, as surface sweeps saved before it keep); omit_construction?: bool (default true: a construction curve is not swept as a profile, alone or with other curves; the path and the rails are followed either way; a pick of only construction profiles says why nothing was built; false: construction profile curves are swept, as features saved before this keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body, no caps", feature_common_doc!())),
     CommandSpec::new("surface.loft", "Surface Loft", crate::checked!("surface.loft", surface_loft)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; a planar sketch's open curves are taken only where `curves` lists them, its closed profile by default; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors? (as solid.loft; sketch sections, both ends g0: planar ones, and open ones drawn in 3D sketches, those without rails; closed sections with a 3D sketch curve take none yet; on open sections each connector also splits the sections into strips that pair), leave? (as solid.loft; planar sketch sections only, both ends g0); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact, and so is a loft with connectors, which is never blended); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep); keep_between?: [first, last] (two section indices counted from 0 in `sections` order, first before last: the loft still runs through every section, shaped by all of them, but keeps only its part between those two, each wall cut back exactly to where they lie on it; not where the sections are blended through sampled points or follow a centerline). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
+        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; a planar sketch's open curves are taken only where `curves` lists them, its closed profile by default; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors? (as solid.loft; sketch sections, both ends g0: planar ones, and open ones drawn in 3D sketches, those without rails; closed sections with a 3D sketch curve take none yet; on open sections each connector also splits the sections into strips that pair), leave? (as solid.loft; planar sketch sections only, both ends g0); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); omit_construction?: bool (default true: a construction curve is not part of a section, alone or with other curves, and a section of only those says why nothing was built; false: construction curves are lofted, as surface lofts saved before this keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact, and so is a loft with connectors, which is never blended); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep); keep_between?: [first, last] (two section indices counted from 0 in `sections` order, first before last: the loft still runs through every section, shaped by all of them, but keeps only its part between those two, each wall cut back exactly to where they lie on it; not where the sections are blended through sampled points or follow a centerline). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -402,7 +402,8 @@ fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "not supported yet: `to_next` to both sides (`direction: symmetric`)"));
     }
     let whole_curves = whole_curves(p, cmd)?;
-    add_feature(s, p, FeatureKind::SurfaceExtrude { sketch: SketchId(sketch), profiles, curves, extent, to_next, whole_curves })
+    let omit_construction = omit_construction(p, cmd)?;
+    add_feature(s, p, FeatureKind::SurfaceExtrude { sketch: SketchId(sketch), profiles, curves, extent, to_next, whole_curves, omit_construction })
 }
 
 /// A body by name, and points on some of its faces (none: all of them).
@@ -601,8 +602,18 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
             faced,
             stays_surface,
             whole_curves,
+            omit_construction: omit_construction(p, cmd)?,
         },
     )
+}
+
+/// `omit_construction` (default true): a construction curve is not built into the surface; false
+/// keeps building one, as features saved before it have.
+pub(super) fn omit_construction(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("omit_construction") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`omit_construction` must be true or false")),
+    }
 }
 
 /// `whole_curves` (default true): each run of spans of one spline or ellipse is one wall; false
@@ -674,6 +685,7 @@ fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
             spline_as_samples: false,
             stays_surface: stays_surface(p, cmd)?,
             whole_curves: whole_curves(p, cmd)?,
+            omit_construction: omit_construction(p, cmd)?,
             edge_path_stays,
         },
     )
@@ -779,6 +791,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
             }
         }
     };
+    let omit_construction = omit_construction(p, cmd)?;
     Ok(FeatureKind::SurfaceLoft {
         sections,
         continuity,
@@ -796,6 +809,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         sampled_ends,
         sampled_sections,
         keep_between,
+        omit_construction,
     })
 }
 
@@ -2404,6 +2418,37 @@ mod tests {
         let mut bare = p.clone();
         bare.as_object_mut().unwrap().remove("hold");
         assert!(s2.execute("surface.fillet", &bare).unwrap_err().to_string().contains("radius"));
+    }
+
+    /// A hold line's sketch corner rounded (#38030): the line takes in the arc drawn there. The
+    /// sheets above, the line y = 3 to 3.1 at x = 0 and back, so each keeps 200 - 61 = 139. The
+    /// corner turns by 2 atan(0.01), and a round of radius 200 lies r^2 (tan t - t) = 0.01333
+    /// below it, t being half the turn: 278.0267 in all.
+    #[test]
+    fn surface_fillet_follows_a_hold_line_whose_corner_is_rounded_later() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hold"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 3], [0, 3.1]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 3.1], [10, 3]], "ids": ["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let hold = json!({"sketch": "Hold", "curves": ["a", "b"]});
+        run(&mut s, "surface.fillet", json!({"a": {"body": "A", "point": [0, 8, 0]}, "b": {"body": "B", "point": [0, 0, 8]}, "hold": hold}));
+        let (sharp, _) = flats(&mut s, "A");
+        assert!((sharp - 278.0).abs() < 0.01, "{sharp}");
+        run(&mut s, "sketch.edit", json!({"sketch": "Hold"}));
+        run(&mut s, "sketch.fillet", json!({"a": "a", "b": "b", "radius": 200}));
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+        let curves = s.doc.features.iter().find_map(|f| match &f.kind {
+            FeatureKind::SurfaceFillet { hold: Some(line), .. } => Some(line.curves.len()),
+            _ => None,
+        });
+        assert_eq!(curves, Some(3));
+        let (rounded, _) = flats(&mut s, "A");
+        assert!((rounded - 278.0267).abs() < 0.01, "{rounded}");
     }
 
     /// The plane faces' area of `body`, and how many it has.
@@ -5511,6 +5556,275 @@ mod tests {
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["nope"], "distance": 4})).is_err());
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 0})).is_err());
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 4, "through_all": true})).is_err());
+    }
+
+    /// #17176: a construction curve is a helper line. A new surface leaves it out, whether it is
+    /// picked on its own or together with ordinary curves, and says so when nothing remains to
+    /// build. Marking a curve construction later takes its wall away. A feature saved before
+    /// (no `omit_construction`, including a design saved by 0.69.0) still builds those walls,
+    /// and an edit of it keeps them.
+    #[test]
+    fn a_construction_curve_does_not_become_a_surface() {
+        let faces = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().body.face_count();
+        // A 10 by 20 rectangle (perimeter 60) and two construction lines of length 6 that do not
+        // meet it. Extruded 5: the rectangle's walls are 300, and each helper line would add 30.
+        let rectangle = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a1"]}));
+            run(s, "sketch.line", json!({"points": [[10, 0], [10, 20]], "ids": ["a2"]}));
+            run(s, "sketch.line", json!({"points": [[10, 20], [0, 20]], "ids": ["a3"]}));
+            run(s, "sketch.line", json!({"points": [[0, 20], [0, 0]], "ids": ["a4"]}));
+            run(s, "sketch.line", json!({"points": [[2, 5], [8, 5]], "ids": ["c1"]}));
+            run(s, "sketch.line", json!({"points": [[2, 15], [8, 15]], "ids": ["c2"]}));
+            run(s, "sketch.construction", json!({"curves": ["c1", "c2"], "value": true}));
+            run(s, "sketch.finish", json!({}));
+        };
+        let curves = json!(["a1", "a2", "a3", "a4", "c1", "c2"]);
+        let mut s = Session::default();
+        rectangle(&mut s);
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": curves, "distance": 5, "body_name": "Sheet", "name": "Walls"}));
+        assert_eq!(faces(&s, "Sheet"), 4, "the helper lines are not walls");
+        assert!((area(&s, "Sheet") - 300.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let recorded = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Walls").unwrap()["omit_construction"].clone();
+        assert_eq!(recorded, json!(true), "a new feature records that it leaves construction out");
+        // Marking one ordinary edge construction takes only that wall away (length 10, height 5).
+        run(&mut s, "sketch.construction", json!({"sketch": "S", "curves": ["a1"], "value": true}));
+        assert_eq!(faces(&s, "Sheet"), 3);
+        assert!((area(&s, "Sheet") - 250.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        // When every picked curve is construction, the feature says why nothing was built.
+        run(&mut s, "sketch.construction", json!({"sketch": "S", "curves": ["a2", "a3", "a4"], "value": true}));
+        let id = s.doc.find_feature("Walls").unwrap().id;
+        let err = s.model.result(id).unwrap().error.as_deref().unwrap_or("no error").to_string();
+        assert!(err.contains("every picked curve is construction geometry"), "{err}");
+        assert!(s.model.state().body("Sheet").is_none(), "a failed feature leaves no sheet");
+
+        // A pick of only the helper lines is refused the same way, and adds no feature.
+        let mut only = Session::default();
+        rectangle(&mut only);
+        let before = only.doc.features.len();
+        let err = only
+            .execute("surface.extrude", &json!({"sketch": "S", "curves": ["c1", "c2"], "distance": 5, "body_name": "Sheet"}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("every picked curve is construction geometry"), "{err}");
+        assert_eq!(only.doc.features.len(), before);
+        assert!(only.model.state().body("Sheet").is_none());
+        // A curve the sketch does not have is still reported as that curve.
+        let missing = only.execute("surface.extrude", &json!({"sketch": "S", "curves": ["nope"], "distance": 5})).unwrap_err().to_string();
+        assert!(missing.contains("curve `nope`"), "{missing}");
+
+        // Asked to keep them, the helper lines are walls: 4 + 2 faces, area 300 + 2 * 6 * 5.
+        let mut kept = Session::default();
+        rectangle(&mut kept);
+        run(
+            &mut kept,
+            "surface.extrude",
+            json!({"sketch": "S", "curves": curves, "distance": 5, "omit_construction": false, "body_name": "Sheet", "name": "Walls"}),
+        );
+        assert_eq!(faces(&kept, "Sheet"), 6);
+        assert!((area(&kept, "Sheet") - 360.0).abs() < 1e-6, "{}", area(&kept, "Sheet"));
+
+        // A design saved by 0.69.0 has no field, and still has the helper lines' walls. Editing
+        // it (the dialog sends no `omit_construction`) keeps them: the same walls, a new height.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/construction-surfaces-0.69.0.sc");
+        let mut old = Session::default();
+        let opened = old.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(opened["errors"], 0, "{opened}");
+        assert_eq!(faces(&old, "Sheet"), 6, "a design saved before keeps the helper lines' walls");
+        assert!((area(&old, "Sheet") - 360.0).abs() < 1e-6, "{}", area(&old, "Sheet"));
+        run(
+            &mut old,
+            "timeline.redefine",
+            json!({"feature": "Walls", "command": "surface.extrude", "params": {"sketch": "S", "curves": ["a1", "a2", "a3", "a4", "c1", "c2"], "distance": 6, "body_name": "Sheet"}}),
+        );
+        assert_eq!(faces(&old, "Sheet"), 6, "an edit keeps the walls the feature has");
+        assert!((area(&old, "Sheet") - 432.0).abs() < 1e-6, "{}", area(&old, "Sheet"));
+
+        // The other surface builders follow the same rule. A revolve of a line at radius 10,
+        // height 10, through 90°, is a quarter cylinder of area 50π. A construction line at
+        // radius 3 is not part of it.
+        let mut turned = Session::default();
+        run(&mut turned, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut turned, "sketch.line", json!({"points": [[0, 0], [0, 10]], "ids": ["ax"]}));
+        run(&mut turned, "sketch.line", json!({"points": [[10, 0], [10, 10]], "ids": ["wall"]}));
+        run(&mut turned, "sketch.line", json!({"points": [[3, 0], [3, 4]], "ids": ["c"]}));
+        run(&mut turned, "sketch.construction", json!({"curves": ["c"], "value": true}));
+        run(&mut turned, "sketch.finish", json!({}));
+        run(&mut turned, "surface.revolve", json!({"sketch": "S", "curves": ["wall", "c"], "axis": "ax", "angle": "90 deg", "body_name": "Turned"}));
+        assert_eq!(faces(&turned, "Turned"), 1);
+        let quarter = 50.0 * std::f64::consts::PI;
+        assert!((area(&turned, "Turned") - quarter).abs() < 1e-3 * quarter, "{}", area(&turned, "Turned"));
+        let err =
+            turned.execute("surface.revolve", &json!({"sketch": "S", "curves": ["c"], "axis": "ax", "angle": "90 deg"})).unwrap_err().to_string();
+        assert!(err.contains("every picked curve is construction geometry"), "{err}");
+
+        // A sweep follows a construction path. The profile's construction line is not a wall.
+        // The profile is 10 long and the path is 20, so the one wall has area 200.
+        let mut swept = Session::default();
+        run(&mut swept, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut swept, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["wall"]}));
+        run(&mut swept, "sketch.line", json!({"points": [[0, 4], [6, 4]], "ids": ["c"]}));
+        run(&mut swept, "sketch.construction", json!({"curves": ["c"], "value": true}));
+        run(&mut swept, "sketch.finish", json!({}));
+        run(&mut swept, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut swept, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["up"]}));
+        run(&mut swept, "sketch.construction", json!({"curves": ["up"], "value": true}));
+        run(&mut swept, "sketch.finish", json!({}));
+        run(&mut swept, "surface.sweep", json!({"sketch": "S", "curves": ["wall", "c"], "path_sketch": "P", "path": ["up"], "body_name": "Swept"}));
+        assert_eq!(faces(&swept, "Swept"), 1);
+        assert!((area(&swept, "Swept") - 200.0).abs() < 1e-6, "{}", area(&swept, "Swept"));
+
+        // A loft section drops a construction curve that does not meet the section, and lofts the
+        // line that remains. Two lines of length 10, 10 apart, rule a wall of area 100.
+        let mut lofted = Session::default();
+        run(&mut lofted, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut lofted, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+        run(&mut lofted, "sketch.line", json!({"points": [[0, 5], [4, 5]], "ids": ["c"]}));
+        run(&mut lofted, "sketch.construction", json!({"curves": ["c"], "value": true}));
+        run(&mut lofted, "sketch.finish", json!({}));
+        run(&mut lofted, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "B"}));
+        run(&mut lofted, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["b"]}));
+        run(&mut lofted, "sketch.finish", json!({}));
+        run(
+            &mut lofted,
+            "surface.loft",
+            json!({"sections": [{"sketch": "A", "curves": ["a", "c"]}, {"sketch": "B", "curves": ["b"]}], "body_name": "Lofted"}),
+        );
+        assert_eq!(faces(&lofted, "Lofted"), 1);
+        assert!((area(&lofted, "Lofted") - 100.0).abs() < 1e-6, "{}", area(&lofted, "Lofted"));
+        let err = lofted
+            .execute("surface.loft", &json!({"sections": [{"sketch": "A", "curves": ["c"]}, {"sketch": "B", "curves": ["b"]}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("every picked curve is construction geometry"), "{err}");
+
+        // A boundary through only construction curves says why. One ordinary curve and one
+        // construction curve is not rebuilt as a one-sided patch.
+        let mut patch = Session::default();
+        run(&mut patch, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut patch, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+        run(&mut patch, "sketch.line", json!({"points": [[0, 5], [10, 5]], "ids": ["c1"]}));
+        run(&mut patch, "sketch.line", json!({"points": [[0, 8], [10, 8]], "ids": ["c2"]}));
+        run(&mut patch, "sketch.construction", json!({"curves": ["c1", "c2"], "value": true}));
+        run(&mut patch, "sketch.finish", json!({}));
+        let only_patch = patch.execute("surface.boundary", &json!({"sketch": "S", "curves": ["c1", "c2"]})).unwrap_err().to_string();
+        assert!(only_patch.contains("every picked curve is construction geometry"), "{only_patch}");
+        let mixed = patch.execute("surface.boundary", &json!({"sketch": "S", "curves": ["a", "c1"]})).unwrap_err().to_string();
+        assert!(mixed.contains("cannot be a side of this boundary"), "{mixed}");
+
+        // A network of curves follows the same rule. Two parallel lines 10 mm long and 10 mm
+        // apart rule a wall of area 100. A construction line between them is not a third curve:
+        // mixing it in is refused, and a network of only construction lines says why. Asked to
+        // keep construction curves, the line at y = 5 with the one at y = 0 is a wall of area 50.
+        // A design that never saved the field still has that wall, and an edit that leaves the
+        // choice out keeps it. A curve the sketch does not have is still reported as that curve.
+        let mut net = Session::default();
+        run(&mut net, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut net, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+        run(&mut net, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["b"]}));
+        run(&mut net, "sketch.line", json!({"points": [[0, 5], [10, 5]], "ids": ["c1"]}));
+        run(&mut net, "sketch.line", json!({"points": [[0, 8], [10, 8]], "ids": ["c2"]}));
+        run(&mut net, "sketch.construction", json!({"curves": ["c1", "c2"], "value": true}));
+        run(&mut net, "sketch.finish", json!({}));
+        let before = net.doc.features.len();
+        let only_net = net.execute("surface.boundary", &json!({"sketch": "S", "u": ["c1", "c2"]})).unwrap_err().to_string();
+        assert!(only_net.contains("every picked curve is construction geometry"), "{only_net}");
+        assert_eq!(net.doc.features.len(), before);
+        let mixed_net = net.execute("surface.boundary", &json!({"sketch": "S", "u": ["a", "c1"]})).unwrap_err().to_string();
+        assert!(mixed_net.contains("cannot be a side of this boundary"), "{mixed_net}");
+        assert_eq!(net.doc.features.len(), before);
+        run(&mut net, "surface.boundary", json!({"sketch": "S", "u": ["a", "b"], "body_name": "Open", "name": "OpenNet"}));
+        assert_eq!(faces(&net, "Open"), 1);
+        assert!((area(&net, "Open") - 100.0).abs() < 1e-6, "{}", area(&net, "Open"));
+        let saved: Value = serde_json::from_str(&net.doc.to_json()).unwrap();
+        let recorded = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "OpenNet").unwrap()["omit_construction"].clone();
+        assert_eq!(recorded, json!(true));
+        run(
+            &mut net,
+            "surface.boundary",
+            json!({"sketch": "S", "u": ["a", "c1"], "omit_construction": false, "body_name": "Kept", "name": "KeptNet"}),
+        );
+        assert_eq!(faces(&net, "Kept"), 1);
+        assert!((area(&net, "Kept") - 50.0).abs() < 1e-6, "{}", area(&net, "Kept"));
+        let mut old: Value = serde_json::from_str(&net.doc.to_json()).unwrap();
+        let kept = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "KeptNet").unwrap();
+        kept.as_object_mut().unwrap().remove("omit_construction");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        assert!((area(&reopened, "Kept") - 50.0).abs() < 1e-6, "a network saved before keeps the construction side");
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature": "KeptNet", "command": "surface.boundary", "params": {"sketch": "S", "u": ["a", "c1"], "body_name": "Kept"}}),
+        );
+        assert!((area(&reopened, "Kept") - 50.0).abs() < 1e-6, "an edit keeps the side the network has");
+        let asked = reopened
+            .execute(
+                "timeline.redefine",
+                &json!({"feature": "KeptNet", "command": "surface.boundary", "params": {"sketch": "S", "u": ["a", "c1"], "omit_construction": true, "body_name": "Kept"}}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(asked.contains("cannot be a side of this boundary"), "{asked}");
+        assert!((area(&reopened, "Kept") - 50.0).abs() < 1e-6, "a refused edit leaves the network as it was");
+        let mut gone: Value = serde_json::from_str(&net.doc.to_json()).unwrap();
+        let open = gone["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "OpenNet").unwrap();
+        open["u"][0]["curves"][0] = json!("gone");
+        let missing = Session::new(solidcraft_doc::Document::from_json(&gone.to_string()).unwrap());
+        let id = missing.doc.find_feature("OpenNet").unwrap().id;
+        let err = missing.model.result(id).unwrap().error.as_deref().unwrap_or("no error");
+        assert!(err.contains("curve `gone`") && !err.contains("construction geometry"), "{err}");
+
+        // Editing handles of a surface loft follow the loft as it is stored. The first section is
+        // a 10 mm line meeting a 6 mm construction line, so the outline is 16 mm when construction
+        // curves are kept and 10 mm when they are left out. The second section is a 16 mm line,
+        // 10 mm away, so the kept loft is a wall of area 160. The dialog sends no choice: the
+        // handles of the stored loft stay 16 mm. A new loft's handles, and an explicit true, are
+        // 10 mm. An explicit false stays 16 mm.
+        let mut lofted = Session::default();
+        run(&mut lofted, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut lofted, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+        run(&mut lofted, "sketch.line", json!({"points": [[10, 0], [16, 0]], "ids": ["c"]}));
+        run(&mut lofted, "sketch.construction", json!({"curves": ["c"], "value": true}));
+        run(&mut lofted, "sketch.finish", json!({}));
+        run(&mut lofted, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "B"}));
+        run(&mut lofted, "sketch.line", json!({"points": [[0, 0], [16, 0]], "ids": ["b"]}));
+        run(&mut lofted, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "A", "curves": ["a", "c"]}, {"sketch": "B", "curves": ["b"]}]);
+        run(&mut lofted, "surface.loft", json!({"sections": sections, "omit_construction": false, "body_name": "Lofted", "name": "Loft"}));
+        assert!((area(&lofted, "Lofted") - 160.0).abs() < 1e-6, "{}", area(&lofted, "Lofted"));
+        let mut legacy: Value = serde_json::from_str(&lofted.doc.to_json()).unwrap();
+        legacy["features"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["name"] == "Loft")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("omit_construction");
+        let legacy = Session::new(solidcraft_doc::Document::from_json(&legacy.to_string()).unwrap());
+        let params = json!({"sections": sections});
+        // The outline's length, and how far it reaches along the section. The far point of a
+        // joined line is not labeled with that line's name, so the length is what shows the
+        // construction line is part of the handle.
+        let span = |h: &solidcraft_doc::LoftHandles| h.sections[0].lengths.last().copied().unwrap_or(f64::NAN);
+        let reach = |h: &solidcraft_doc::LoftHandles| h.sections[0].outline.iter().map(|p| p.at[0]).fold(f64::NAN, f64::max);
+        let is = |h: &solidcraft_doc::LoftHandles, want: f64| (span(h) - want).abs() < 1e-6 && (reach(h) - want).abs() < 1e-6;
+        let stored = legacy.loft_handles_of("Loft").unwrap();
+        assert!(is(&stored, 16.0), "{stored:?}");
+        let edited = legacy.loft_handles_editing(Some("Loft"), "surface.loft", &params, None).unwrap();
+        assert!(is(&edited, 16.0), "{edited:?}");
+        let fresh = legacy.loft_handles("surface.loft", &params).unwrap();
+        assert!(is(&fresh, 10.0), "{fresh:?}");
+        let mut drop_it = params.clone();
+        drop_it["omit_construction"] = json!(true);
+        let dropped = legacy.loft_handles_editing(Some("Loft"), "surface.loft", &drop_it, None).unwrap();
+        assert!(is(&dropped, 10.0), "{dropped:?}");
+        let mut keep_it = params.clone();
+        keep_it["omit_construction"] = json!(false);
+        let kept_handles = legacy.loft_handles_editing(Some("Loft"), "surface.loft", &keep_it, None).unwrap();
+        assert!(is(&kept_handles, 16.0), "{kept_handles:?}");
     }
 
     /// Surface Extrude of a fit spline through five points is one wall over the whole curve, as

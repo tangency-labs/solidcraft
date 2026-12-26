@@ -1127,6 +1127,10 @@ pub struct SurfaceLoftParams {
     /// surface's normal, as surface lofts saved before it build.
     #[serde(default)]
     pub faced: Option<bool>,
+    /// Default true: a construction curve is not part of a section. False lofts one, as surface
+    /// lofts saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     /// Ends above g0 through planar sketch sections leave towards the next section's centre,
     /// sampled, as surface lofts saved before #20545 build them. Default: false, each such end
     /// square to its section's plane, meeting the straight extrusion of the section with the

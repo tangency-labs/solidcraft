@@ -1895,6 +1895,14 @@ pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -
     refused("extend surface")
 }
 
+/// Where the sheet `out`, extended from `body`, now runs through another of its own faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extension_crossings(_body: &Body, _out: &Body) -> Result<Vec<Vec3>> {
+    refused("extend surface")
+}
+
 /// [`extend_surface`] up to a whole body, with the target body's faces grown to meet it: the
 /// extended surface and the grown target.
 ///
@@ -2383,6 +2391,11 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, crate::Ke
 /// Always, in the stub build.
 pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Option<f64>) -> Result<FitSearch> {
     refused("chamfer max why")
+}
+
+/// Whether the chamfer of a distance a refusal named and an angle builds: none does in the stub.
+pub fn chamfer_angle_builds(_body: &Body, _edges: &[Vec3], _distance: f64, _angle: f64, _first: impl Into<FirstFace>) -> bool {
+    false
 }
 
 /// `chamfer_sides_max`, with what the search found when nothing builds.
