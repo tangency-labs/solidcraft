@@ -661,6 +661,7 @@ fn room_reason(r: NoRoomReason) -> Option<RoomReason> {
         | NoRoomReason::OverflowWithConcaveBlend
         | NoRoomReason::OverflowWithRollover
         | NoRoomReason::OverflowWithGlobalMerge => R::RailLeavesFace,
+        NoRoomReason::ChamferOffsetsUnavailable => R::ChamferOffsetsUnavailable,
         NoRoomReason::FaceConsumed => R::FaceConsumed,
         NoRoomReason::BandsOverlap => R::BandsOverlap,
         NoRoomReason::BallsFold => R::BallsFold,
@@ -12336,6 +12337,24 @@ fn chamfer_sides_once(
         }
         Ok(None) | Err(_) => {}
     }
+    match chamfer_sides_on_pieces(body, order, edges, along, distance, second, contract) {
+        Err(e) => Err(narrow_angle_fit(
+            body, order, edges, along, second, contract, e,
+        )?),
+        made => made,
+    }
+}
+
+/// Use the same seam handling for the requested size and for each distance we verify.
+fn chamfer_sides_on_pieces(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+) -> Result<()> {
     let size = match second {
         ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
         ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
@@ -12351,34 +12370,18 @@ fn chamfer_sides_once(
                 ..
             },
         ) if split_by_seams(body, order, edges, &reaches)? => e,
-        Err(e) => {
-            return Err(narrow_angle_fit(
-                body, order, edges, along, second, contract, e,
-            )?);
-        }
-        Ok(()) => return Ok(()),
+        other => return other,
     };
     match run(PieceLength::AnyConcave) {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Err(e) => Err(narrow_angle_fit(
-            body,
-            order,
-            edges,
-            along,
-            second,
-            contract,
-            larger_fit(refused, e),
-        )?),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(e) => Err(larger_fit(refused, e)),
         made => made,
     }
 }
 
-/// When a fixed-angle refusal names the exact section's open limit (`builds: false`), check that
-/// distance on a copy through the rest of the solver (up to three tightening passes). If a
-/// downstream check refuses at a smaller distance, verify that smaller distance instead; if the
-/// named distance builds cleanly, keep it; if it does not build, clear `size` to `0.0` (matching
-/// `verify_estimate`) so callers never offer an unverified distance that fails on retry.
-#[allow(clippy::too_many_arguments)]
+/// Verify a fixed-angle distance estimate on a copy, whatever check supplied it. A later
+/// check may tighten the distance without changing why the original request was refused.
+/// Leave the distance unnamed if none of the three probes builds.
 fn narrow_angle_fit(
     body: &Body,
     order: Option<&crate::Order>,
@@ -12388,34 +12391,28 @@ fn narrow_angle_fit(
     contract: Contract,
     mut refused: Error,
 ) -> Result<Error> {
-    if estimated_sizes() {
+    if estimated_sizes() || !matches!(second, ChamferSecond::Angle(_)) {
         return Ok(refused);
     }
-    let ChamferSecond::Angle(angle) = second else {
+    let Error::TooLarge {
+        size,
+        kind: FitKind::Distance,
+        builds: false,
+        below,
+        ..
+    } = &mut refused
+    else {
         return Ok(refused);
     };
-    if !matches!(
-        refused,
-        Error::TooLarge {
-            kind: FitKind::Distance,
-            why: Some(RoomReason::RailLeavesFace),
-            builds: false,
-            ..
-        }
-    ) {
+    if !size_ok(*size) {
         return Ok(refused);
     }
+    let mut estimate = *size;
+    *size = 0.0;
+    *below = None;
     for _ in 0..3 {
-        let Error::TooLarge {
-            size: fit,
-            kind: FitKind::Distance,
-            at,
-            face,
-            why,
-            builds: false,
-            below: _,
-        } = refused
-        else {
+        // Probe the six decimals the refusal names, including any rounding up.
+        let Ok(fit) = format!("{estimate:.6}").parse::<f64>() else {
             break;
         };
         if !size_ok(fit) {
@@ -12428,97 +12425,36 @@ fn narrow_angle_fit(
             }
             None => (body.copy()?, None),
         };
-        let next_size = ChamferSize::DistanceAngle {
-            distance: fit,
-            angle,
-        };
         let attempt = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
-                let first = chamfer_sides_session(
+                chamfer_sides_on_pieces(
                     &probe,
                     probe_order.as_ref(),
                     edges,
                     along,
-                    (fit, second, next_size),
+                    fit,
+                    second,
                     contract,
-                    PieceLength::Short,
-                );
-                match first {
-                    Err(
-                        e @ Error::TooLarge {
-                            why: Some(RoomReason::RailLeavesFace),
-                            ..
-                        },
-                    ) if split_by_seams(
-                        &probe,
-                        probe_order.as_ref(),
-                        edges,
-                        &vec![next_size.right_wedge_reach(); edges.len()],
-                    )? =>
-                    {
-                        match chamfer_sides_session(
-                            &probe,
-                            probe_order.as_ref(),
-                            edges,
-                            along,
-                            (fit, second, next_size),
-                            contract,
-                            PieceLength::AnyConcave,
-                        ) {
-                            Err(ce @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(ce),
-                            Err(ce) => Err(larger_fit(e, ce)),
-                            ok => ok,
-                        }
-                    }
-                    other => other,
-                }
+                )
             })
         });
         match attempt {
-            Ok(()) => return Ok(refused),
+            Ok(()) => {
+                *size = fit;
+                break;
+            }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
             }
-            Err(
-                smaller @ Error::TooLarge {
-                    size: next,
-                    kind: FitKind::Distance,
-                    ..
-                },
-            ) if size_ok(next) && next < fit => {
-                refused = smaller;
-            }
-            Err(_) => {
-                return Ok(Error::TooLarge {
-                    size: 0.0,
-                    kind: FitKind::Distance,
-                    at,
-                    face,
-                    why,
-                    builds: false,
-                    below: None,
-                });
-            }
+            Err(Error::TooLarge {
+                size: next,
+                kind: FitKind::Distance,
+                ..
+            }) if size_ok(next) && next < fit && !reads_alike(next, fit) => estimate = next,
+            Err(_) => break,
         }
     }
-    match refused {
-        Error::TooLarge {
-            kind: FitKind::Distance,
-            at,
-            face,
-            why,
-            ..
-        } => Ok(Error::TooLarge {
-            size: 0.0,
-            kind: FitKind::Distance,
-            at,
-            face,
-            why,
-            builds: false,
-            below: None,
-        }),
-        other => Ok(other),
-    }
+    Ok(refused)
 }
 
 /// [`chamfer_sides_impl`]'s kernel session on `body`, the pieces of `length` taken off the seams

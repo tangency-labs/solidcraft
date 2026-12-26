@@ -1277,24 +1277,40 @@ impl FilletSession<'_> {
         edge: EdgeId,
         face: Option<crate::topology::FaceId>,
     ) -> SolidError {
+        self.refuse_section(
+            edge,
+            face,
+            chamfer_section::SectionFailure::MissingFoot(
+                "Fillet Error: the chamfer's line would run through a face beside its edge",
+            ),
+        )
+    }
+
+    fn refuse_section(
+        &mut self,
+        edge: EdgeId,
+        face: Option<crate::topology::FaceId>,
+        reason: chamfer_section::SectionFailure,
+    ) -> SolidError {
+        use crate::blend::chamfer_section::SectionFailure;
         use crate::blend::fillet_executive::NoRoomReason;
         use crate::error::blend::BlendFailure;
 
+        let (why, detail) = match reason {
+            SectionFailure::MissingFoot(text) => (NoRoomReason::RailLeavesFace, text),
+            SectionFailure::Offsets(text) => (NoRoomReason::ChamferOffsetsUnavailable, text),
+        };
         let object = |e| FilletObject::Topology(FilletBody::Target, e);
         let error = &mut self.executive.error;
         error.note_edge_error(
             Some(object(EntityRef::Edge(edge))),
             FilStatus::Failure,
             FilletErrorType::NoRoom,
-            Some("Fillet Error: the chamfer's line would run through a face beside its edge"),
+            Some(detail),
         );
-        error.no_room = Some(NoRoomReason::RailLeavesFace);
+        error.no_room = Some(why);
         error.side_face = face.map(|f| object(EntityRef::Face(f)));
-        SolidError::blend_at(
-            OP_ALONG,
-            BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
-            EntityRef::Edge(edge),
-        )
+        SolidError::blend_at(OP_ALONG, BlendFailure::NoRoom(why), EntityRef::Edge(edge))
     }
 
     /// No section at the requested angle. The fit is a scale of the first
@@ -1305,8 +1321,8 @@ impl FilletSession<'_> {
         uses: [EdgeuseId; 2],
         wedge: f64,
         bends: [f64; 2],
-        distance: f64,
-        angle: f64,
+        (distance, angle): (f64, f64),
+        reason: chamfer_section::SectionFailure,
     ) -> Result<T> {
         let (limit, on) = chamfer_section::angle_limit(wedge, bends, distance, angle)?;
         let target = &*self.objects.target;
@@ -1326,7 +1342,7 @@ impl FilletSession<'_> {
             );
             self.executive.fit_open_limit = limit / distance;
         }
-        Err(self.larger_than_face(edge, face))
+        Err(self.refuse_section(edge, face, reason))
     }
 
     /// The offsets, in the order of the edge uses `uses`, of knife edge `id`'s chamfer of
@@ -2402,14 +2418,19 @@ impl FilletSession<'_> {
                                 // Refused.
                                 return Err(size_invalid(id));
                             }
-                            chamfer_section::Section::NoChamfer(_) => {
-                                // A fixed angle leaves the first foot along one ray. Where
-                                // it misses even the continued support, crossing a trim or
-                                // seam cannot help. Straight offsets would move the foot.
+                            chamfer_section::Section::NoChamfer(reason) => {
+                                // Straight offsets would move the foot, whether the ray misses
+                                // the other face or the two feet give no usable offsets.
                                 if let ChamferSize::DistanceAngle { distance, angle } = size {
                                     let uses = if on_second { [u1, u0] } else { [u0, u1] };
-                                    return self
-                                        .refuse_angle(id, uses, wedge, bends, distance, angle);
+                                    return self.refuse_angle(
+                                        id,
+                                        uses,
+                                        wedge,
+                                        bends,
+                                        (distance, angle),
+                                        reason,
+                                    );
                                 }
                                 // For distances keep the straight section unless its foot
                                 // lands on the very face that blocks the requested chamfer.

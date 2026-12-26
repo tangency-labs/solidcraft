@@ -38,7 +38,15 @@ pub(crate) const STRAIGHT: f64 = 1e-12;
 type V = [f64; 2];
 
 /// Why a setback has no foot: the face's circle is not that far across.
-const LONGER_THAN_ACROSS: &str = "a setback is longer than the face's curve is across";
+const LONGER_THAN_ACROSS: SectionFailure =
+    SectionFailure::MissingFoot("a setback is longer than the face's curve is across");
+
+/// Whether a section lacks a foot or its two feet give no usable offsets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SectionFailure {
+    MissingFoot(&'static str),
+    Offsets(&'static str),
+}
 
 fn invalid(why: &'static str) -> SolidError {
     SolidError::invalid_input(OP, why)
@@ -50,7 +58,7 @@ pub(crate) enum Section {
     /// The offsets `r_1`, `r_2` of the chamfer, the first along support 1.
     Fits([f64; 2]),
     /// No chamfer of these sizes on the section, and why.
-    NoChamfer(&'static str),
+    NoChamfer(SectionFailure),
 }
 
 fn dot(a: V, b: V) -> f64 {
@@ -183,13 +191,15 @@ fn stand_off(
     b: &Support,
     fa: f64,
     fb: f64,
-) -> std::result::Result<[f64; 2], &'static str> {
+) -> std::result::Result<[f64; 2], SectionFailure> {
     let (ma, mb) = (a.inward(fa), b.inward(fb));
     // r_a m_a - r_b m_b = F_b - F_a
     let rhs = sub(b.point(fb), a.point(fa));
     let det = cross(ma, scale(mb, -1.0));
     if !(det.is_finite() && det.abs() > 1e-12) {
-        return Err("the chamfer's normals at its feet are parallel");
+        return Err(SectionFailure::Offsets(
+            "the chamfer's normals at its feet are parallel",
+        ));
     }
     Ok([cross(rhs, scale(mb, -1.0)) / det, cross(ma, rhs) / det])
 }
@@ -208,9 +218,9 @@ fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -
     // towards the other face). A positive offset is taken as before.
     let stands_off = |f: &Support, r: f64| r > 0.0 || (r < 0.0 && 1.0 - f.kappa * r > 0.0);
     if !(ra.is_finite() && rb.is_finite() && stands_off(a, ra) && stands_off(b, rb)) {
-        return Section::NoChamfer(
+        return Section::NoChamfer(SectionFailure::Offsets(
             "the chamfer's distances fold on the faces' curves: its feet leave the wedge",
-        );
+        ));
     }
     // The offsets are held as the setbacks on the straight section that give them
     // (`ChamferDefinition::of_offsets`): `(r_b + r_a cos w) / sin w` and `(r_a + r_b cos w) /
@@ -219,9 +229,9 @@ fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -
     let (s, c) = sin_cos;
     let held = [(rb + ra * c) / s, (ra + rb * c) / s];
     if !held.iter().all(|d| d.is_finite() && *d > 0.0) {
-        return Section::NoChamfer(
+        return Section::NoChamfer(SectionFailure::Offsets(
             "the chamfer's offsets put a setback on the straight section behind the edge",
-        );
+        ));
     }
     Section::Fits([ra, rb])
 }
@@ -291,9 +301,9 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
             };
             let from = a.point(fa);
             let Some(db) = ray_meets(&b, from, a.leaving(fa, angle)) else {
-                return Ok(Section::NoChamfer(
+                return Ok(Section::NoChamfer(SectionFailure::MissingFoot(
                     "the chamfer's line does not meet the other face",
-                ));
+                )));
             };
             (fa, db)
         }
@@ -315,9 +325,9 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
                         grown += 1;
                     }
                     _ => {
-                        return Ok(Section::NoChamfer(
+                        return Ok(Section::NoChamfer(SectionFailure::MissingFoot(
                             "the chamfer's chord does not fit the faces",
-                        ));
+                        )));
                     }
                 }
             }
@@ -476,9 +486,9 @@ pub(crate) fn knife(kappa: [f64; 2], distances: [f64; 2]) -> Result<Section> {
         Ok([ra, rb]) if ra.is_finite() && rb.is_finite() && ra > 0.0 && rb > 0.0 => {
             Section::Fits([ra, rb])
         }
-        Ok(_) => Section::NoChamfer(
+        Ok(_) => Section::NoChamfer(SectionFailure::Offsets(
             "the knife edge's chamfer would stand off a face on its far side: its feet cross",
-        ),
+        )),
         Err(why) => Section::NoChamfer(why),
     })
 }
@@ -674,7 +684,7 @@ mod tests {
     fn fits(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> [f64; 2] {
         match offsets(wedge, kappa, size).unwrap() {
             Section::Fits(r) => r,
-            Section::NoChamfer(why) => panic!("no chamfer: {why}"),
+            Section::NoChamfer(why) => panic!("no chamfer: {why:?}"),
         }
     }
 

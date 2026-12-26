@@ -28,6 +28,7 @@ pub const fn no_room_class(reason: NoRoomReason) -> ErrorKind {
         // a weld bead larger than its faces take: the error names the size that builds
         R::BeadCutsFace => ErrorKind::FilletTooLarge,
         R::BreaksThrough => ErrorKind::BreaksThrough,
+        R::ChamferOffsetsUnavailable => ErrorKind::ChamferOffsetFolds,
         R::CliffBoundaryBranches => ErrorKind::CliffOverflowShape,
         R::CliffBoundaryClosed => ErrorKind::CliffOverflowShape,
         R::CliffBoundaryLeavesAlongNoSideEdge => ErrorKind::CliffOverflowShape,
@@ -102,6 +103,8 @@ pub enum NoRoomReason {
     /// it through an inner face: the blend would break through a wall into the hollow
     /// behind (a round on a wall thinner than it reaches; not the fork's, WR-707, #2299).
     BreaksThrough,
+    /// Both chamfer feet exist, but their normals give no usable pair of offsets.
+    ChamferOffsetsUnavailable,
     /// A cliff overflow's fillet boundary branches on a face (WR-631).
     CliffBoundaryBranches,
     /// A cliff overflow's fillet boundary closes on one face (WR-631).
