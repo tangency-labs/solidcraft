@@ -1018,7 +1018,16 @@ fn own_record_and_body_is_bit_identical_to_the_double_clone_and_check() {
         assert_eq!(body.size.to_bits(), old_body.size.to_bits(), "{name}: size");
         assert_eq!(body.holds_kernel_form(), old_body.holds_kernel_form(), "{name}: kernel form");
         assert_eq!((body.color(), body.paint(), body.face_sources(), body.unchecked_faces()), (None, None, None, Vec::new()), "{name}: bare");
-        assert_ne!(body.solid_id(), src.solid_id(), "{name}: own allocation");
+        // Only ready, checked geometry can be shared. The saved record owns its face storage.
+        if matches!(src.record, crate::body::RecordCell::Ready(_)) && !src.is_mesh() {
+            assert_eq!(body.solid_id(), src.solid_id(), "{name}: share checked geometry");
+        } else {
+            assert_ne!(body.solid_id(), src.solid_id(), "{name}: independently validated geometry");
+        }
+        if !record.faces.is_empty() {
+            assert_ne!(record.faces.as_ptr(), body.record().faces.as_ptr(), "{name}: separate persisted faces");
+            assert_ne!(record.faces.as_ptr(), src.record().faces.as_ptr(), "{name}: separate source faces");
+        }
     }
 }
 
@@ -1049,7 +1058,7 @@ fn records_from_bodies_matches_the_previous_path_exactly() {
 }
 
 /// Counts, not times: before, a ready body's import cloned its record twice and checked it once;
-/// now it clones twice (the record and the body are two owners) and checks nothing again. A body
+/// now only the persisted copy is made and the body shares its checked record. A body
 /// whose record is not ready is checked as before (#27257).
 #[test]
 fn records_from_bodies_checks_a_ready_record_once_not_again() {
@@ -1064,7 +1073,7 @@ fn records_from_bodies_checks_a_ready_record_once_not_again() {
         let after = crate::body::path_counts::take();
         assert_eq!(before, (1, 2), "{name}: before (record checks, record clones)");
         if matches!(src.record, crate::body::RecordCell::Ready(_)) {
-            assert_eq!(after, (0, 2), "{name}: after");
+            assert_eq!(after, (0, 1), "{name}: after");
             ready += 1;
         } else {
             assert_eq!(after, (1, 2), "{name}: a record not ready is checked as before");
