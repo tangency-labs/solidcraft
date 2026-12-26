@@ -2145,6 +2145,49 @@ fn a_kept_measurement_follows_a_moved_part_past_placements_that_come_or_go_with_
     }
 }
 
+/// The ways to a moved part are only looked through up to a number of placements. Beyond it a
+/// second way can be out of sight, so the one way found is not taken for the only one: the
+/// measurement keeps its old way, where nothing is any more, and is lost.
+#[test]
+fn a_kept_measurement_takes_no_way_out_of_a_search_that_stopped_short() {
+    use solidcraft_doc::Occurrence;
+    use solidcraft_doc::measurements::{KeptMeasurement, MeasuredItem};
+    // In component 1 the part, component 5, goes by its occurrence 20 from component 2 to
+    // component 3. Component 4 holds `rows` of component 6, each with 300 of component 7.
+    let after = |cells: &[u64], rows: u64| {
+        let placed = |id: u64, component: u64, parent: u64| Occurrence {
+            id,
+            component,
+            parent,
+            name: format!("C{component}:{id}"),
+            transform: solidcraft_doc::IDENTITY,
+            base_transform: None,
+            grounded: false,
+            bom_type: None,
+            expressed_moves: Vec::new(),
+        };
+        let mut d = solidcraft_doc::Document::default();
+        d.occurrences.extend([placed(20, 5, 3), placed(10, 1, 0)]);
+        // The walk goes through the last placed first: component 2, one of component 3, then 4.
+        let (last, others) = cells.split_last().unwrap();
+        d.occurrences.extend(others.iter().map(|id| placed(*id, 3, 1)));
+        d.occurrences.extend([placed(13, 4, 1), placed(*last, 3, 1), placed(11, 2, 1)]);
+        d.occurrences.extend((0..rows).map(|i| placed(1000 + i, 6, 4)));
+        d.occurrences.extend((0..300).map(|i| placed(5000 + i, 7, 6)));
+        let item = MeasuredItem { kind: "face".into(), component: 5, path: vec![10, 11, 20], ..MeasuredItem::default() };
+        let id = solidcraft_doc::ids::ObjectId::numbered(1);
+        d.measurements.push(KeptMeasurement { id, name: "Area 1".into(), value: "area".into(), items: vec![item] });
+        let all = d.occurrences.iter().map(|o| o.id).collect();
+        super::tree::reroute_measurements(&mut d, 1, &[20].into(), &[(0, 2, 3)], &all, &all);
+        assert_eq!(d.occurrences[0].parent, 3, "the part stays where the design has it now");
+        d.measurements[0].items[0].path.clone()
+    };
+    assert_eq!(after(&[12], 1), [10, 12, 20], "the one way there is");
+    assert_eq!(after(&[14, 12], 1), [10, 11, 20], "two ways");
+    const { assert!(400 * 300 > solidcraft_doc::MAX_PLACEMENTS) };
+    assert_eq!(after(&[14, 12], 400), [10, 11, 20], "two ways, one of them out of sight");
+}
+
 /// A design holds at most 10 000 joints. When the linked design replaces a joint by another,
 /// the one here goes and the new one takes its place: the count does not grow, so a design
 /// that is full takes the update. Here one joint of the design's own, 9 998 suppressed copies of

@@ -482,9 +482,11 @@ pub(super) fn admit(top_name: &str, source: &SourceTree) -> Result<()> {
 /// way down to them as it is now, where there was one way before and there is one now.
 /// `moved_parents` has each one's place in the list, the component it was in and the one it is in.
 /// The list has the occurrences gained and still those that go: the ways before are through those
-/// that `was` there, the ways now through those `placed`. With several ways, which of the placements
-/// was measured can't be told: the measurement keeps its way, which is no longer there, and is lost.
-fn reroute_measurements(
+/// that `was` there, the ways now through those `placed`. With several ways, or in a component with
+/// more placements than are looked through, where one more way can be out of sight, which of the
+/// placements was measured can't be told: the measurement keeps its way, which is no longer there,
+/// and is lost.
+pub(super) fn reroute_measurements(
     d: &mut Document,
     top: u64,
     moved: &BTreeSet<u64>,
@@ -497,7 +499,7 @@ fn reroute_measurements(
     }
     let ways = |d: &Document, without: &BTreeSet<u64>| {
         let mut ways: BTreeMap<u64, Option<Vec<u64>>> = BTreeMap::new();
-        for (_, path, _) in d.placements_within(top) {
+        for (_, path, _) in d.all_placements_within(top)? {
             if path.iter().any(|id| without.contains(id)) {
                 continue;
             }
@@ -505,7 +507,7 @@ fn reroute_measurements(
                 ways.entry(id).and_modify(|way| *way = None).or_insert(Some(path));
             }
         }
-        ways
+        Some(ways)
     };
     let now = ways(d, &(was - placed));
     let place = |d: &mut Document, old: bool| {
@@ -518,6 +520,7 @@ fn reroute_measurements(
     place(d, true);
     let before = ways(d, &(placed - was));
     place(d, false);
+    let (Some(before), Some(now)) = (before, now) else { return };
     for item in d.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
         let Some(last) = item.path.iter().rposition(|id| moved.contains(id)) else { continue };
         let Some((down, below)) = item.path.split_at_checked(last + 1) else { continue };
