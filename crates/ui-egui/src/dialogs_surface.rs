@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
-    AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode, SurfaceFilletType,
+    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode,
+    SurfaceFilletType,
 };
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
@@ -121,11 +122,12 @@ crate::dialog_descriptor::dialog_descriptors! {
         // `ctype`: an index into [`crate::dialogs::CHAMFER_TYPES`]; `distance2` and `angle` are
         // sent for their type only.
         Chamfer("surface.chamfer", "cmd.surface_chamfer", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
-            FeatureKind::SurfaceChamfer { distance, distance2, angle, flip, trim, extend, .. }) {
+            FeatureKind::SurfaceChamfer { distance, distance2, angle, reference, flip, trim, extend, .. }) {
             distance: String = "2 mm".into() => distance.to_string(),
             ctype: usize = 0 => if distance2.is_some() { 1 } else { usize::from(angle.is_some()) * 2 },
             distance2: String = "2 mm".into() => distance2.as_ref().map_or_else(|| "2 mm".into(), |d| d.to_string()),
             angle: String = "45 deg".into() => angle.as_ref().map_or_else(|| "45 deg".into(), |a| a.to_string()),
+            reference: usize = 0 => CHAMFER_REFERENCES.iter().position(|(_, _, r)| r == reference).unwrap_or(0),
             flip: bool = false => *flip,
             trim: usize = 0 => trim_index(trim),
             extend: bool = false => *extend,
@@ -138,6 +140,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             }
             if *ctype > 0 {
                 p["flip"] = json!(flip);
+                if let Some((_, word, _)) = CHAMFER_REFERENCES.get(*reference).filter(|_| *reference > 0) {
+                    p["reference"] = json!(word);
+                }
             }
             trim_params(p, *trim)
         };
@@ -179,6 +184,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// How smoothly each end meets its section's extrusion or the face beside its
                 /// edges (#20545), [first, last].
                 continuity: [Continuity; 2],
+                /// The two sections, counted from 0, the loft is kept between (#36116); `None`
+                /// keeps the whole loft.
+                keep_between: Option<[usize; 2]>,
                 /// The edited loft's sections that are more than one picked profile.
                 stored: Vec<StoredSection>,
             },
@@ -332,6 +340,36 @@ pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuit
     let offered = Construction::LoftEnds.offered();
     continuity_row_noted(host, "Start continuity", &format!("{id}_cont0"), first, &offered, note);
     continuity_row_noted(host, "End continuity", &format!("{id}_cont1"), last, &offered, note);
+}
+
+/// The Surface Loft's "keep part between sections" rows (#36116): a toggle, and while it is on the
+/// two sections, counted from 1 for the user and stored from 0. `picks`, the section picks, bounds
+/// the steppers (each section is at least one pick); the command checks the real section count.
+pub(crate) fn loft_keep_rows(host: &mut impl ToolBody, keep_between: &mut Option<[usize; 2]>, picks: usize) -> bool {
+    let mut on = keep_between.is_some();
+    render(
+        host,
+        [Field::toggle("sl_keep_between", "ui.surface_loft_keep_between", &mut on)
+            .with_help(solidcraft_ui_text::tr_by_id("ui.surface_loft_keep_between_tip"))],
+    );
+    match (on, *keep_between) {
+        (false, _) => {
+            *keep_between = None;
+            false
+        }
+        (true, keep) => {
+            let [first, second] = keep.unwrap_or([0, 1]);
+            let top = u32::try_from(picks.max(second + 1).max(2)).unwrap_or(u32::MAX);
+            let mut from = u32::try_from(first + 1).unwrap_or(1);
+            let mut to = u32::try_from(second + 1).unwrap_or(2);
+            let mut enter =
+                render(host, [Field::numeric("sl_keep_from", Numeric::Unsigned("ui.surface_loft_keep_from", &mut from, 1..=top, 1.0, ""))]);
+            enter |= render(host, [Field::numeric("sl_keep_to", Numeric::Unsigned("ui.surface_loft_keep_to", &mut to, 1..=top, 1.0, ""))]);
+            let index = |n: u32| usize::try_from(n.max(1) - 1).unwrap_or_default();
+            *keep_between = Some([index(from), index(to)]);
+            enter
+        }
+    }
 }
 
 /// [`continuity_row`] with a feature's own line under the orders' hover lines (what a patch does
@@ -499,6 +537,14 @@ fn trim_index(trim: &solidcraft_engine::doc::FilletTrim) -> usize {
         FilletTrim::None => 2,
     }
 }
+
+/// The surfaces a two-sided Surface Chamfer's first distance can be along (#32436), each with its
+/// word in the command.
+const CHAMFER_REFERENCES: [(&str, &str, ChamferReference); 3] = [
+    ("ui.surface_chamfer_reference_up", "upward", ChamferReference::Upward),
+    ("ui.surface_fillet_first", "first", ChamferReference::First),
+    ("ui.surface_fillet_second", "second", ChamferReference::Second),
+];
 
 /// The cross-sections Surface Fillet's Type row offers, as Fillet names them (#32435).
 const SURFACE_FILLET_TYPES: [(&str, SurfaceFilletType); 3] = [
@@ -723,7 +769,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
-        "surface.loft" => Surf::Loft { rail_fit: 0, rail_type: 0, continuity: [Continuity::G0; 2], stored: Vec::new() },
+        "surface.loft" => Surf::Loft { rail_fit: 0, rail_type: 0, continuity: [Continuity::G0; 2], keep_between: None, stored: Vec::new() },
         "surface.offset_curve" => {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
         }
@@ -777,7 +823,7 @@ pub(crate) fn rows(
             }
             enter |= fillet_trim_rows(host, trim, extend);
         }
-        Surf::Chamfer { distance, ctype, distance2, angle, flip, trim, extend } => {
+        Surf::Chamfer { distance, ctype, distance2, angle, reference, flip, trim, extend } => {
             render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &crate::dialogs::CHAMFER_TYPES)]);
             enter |= render(host, [Field::positive("distance", if *ctype == 0 { "Distance" } else { "Distance 1" }, distance, "")]);
             match *ctype {
@@ -786,6 +832,8 @@ pub(crate) fn rows(
                 _ => {}
             }
             if *ctype > 0 {
+                let labels = CHAMFER_REFERENCES.map(|(label, ..)| label);
+                render(host, [Field::choice("ch_reference", "ui.surface_chamfer_reference", reference, &labels)]);
                 render(host, [Field::toggle("flip", "Flip", flip)]);
             }
             enter |= fillet_trim_rows(host, trim, extend);
@@ -1004,13 +1052,18 @@ pub(crate) fn rows(
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
         Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
-        Surf::Loft { rail_fit, rail_type, continuity, .. } => {
+        Surf::Loft { rail_fit, rail_type, continuity, keep_between, .. } => {
             crate::dialogs_sweep::rail_type_row(host, "sl", rail_type);
             // A centerline carries the sections as they are: it has no fit.
             if !crate::dialogs_sweep::is_centerline(*rail_type) {
                 crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
             }
             loft_continuity_rows(host, "sl", continuity, Some(tr!("ui.surface_loft_continuity_tip")));
+            // A loft along a centerline is not cut at its sections.
+            if !crate::dialogs_sweep::is_centerline(*rail_type) {
+                let picks = inputs.first().map_or(0, |sections| sections.items.len());
+                enter |= loft_keep_rows(host, keep_between, picks);
+            }
         }
         Surf::SplitFace { direction, keep_direction } => {
             if let Some(tool) = inputs.get_mut(SPLIT_TOOL) {
@@ -1561,7 +1614,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit, rail_type, continuity, stored } => {
+        Surf::Loft { rail_fit, rail_type, continuity, keep_between, stored } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
@@ -1599,6 +1652,17 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             // Each end's continuity, as the dialog shows it (#20545).
             p["continuity"] = json!(continuity.map(Continuity::as_str));
+            if let Some([first, second]) = *keep_between
+                && !crate::dialogs_sweep::is_centerline(*rail_type)
+            {
+                if second >= count {
+                    return Err(format!("there is no section {} to keep the loft up to: it has {count}", second + 1));
+                }
+                if first >= second {
+                    return Err("keep the loft between two different sections, the first one before the second".into());
+                }
+                p["keep_between"] = json!([first, second]);
+            }
             ("surface.loft", p)
         }
         Surf::Blend { continuity, bulge, stitch } => {
@@ -2328,7 +2392,19 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, centerline, continuity, crown, connectors, leave, sampled_sections, .. } => {
+        FeatureKind::SurfaceLoft {
+            sections,
+            rails,
+            rail_fit,
+            centerline,
+            continuity,
+            crown,
+            connectors,
+            leave,
+            sampled_sections,
+            keep_between,
+            ..
+        } => {
             // What the dialog does not show is kept as it was: each end's crown, a loft saved
             // before #32055 sampling its 3D sketch sections (so an edit, a rename too, leaves its
             // surface as it was), and the connectors and end leaves the canvas handles edit
@@ -2357,7 +2433,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rail_rows, s.active_sketch)).collect();
             let rail_type = crate::dialogs_sweep::rail_type_index(centerline.is_some());
             let stored = sections.iter().filter_map(|sec| StoredSection::of(app, sec)).collect();
-            (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit), rail_type, continuity: *continuity, stored }, fill)
+            (
+                Surf::Loft {
+                    rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit),
+                    rail_type,
+                    continuity: *continuity,
+                    keep_between: *keep_between,
+                    stored,
+                },
+                fill,
+            )
         }
         FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, .. } => {
             let sels = sheet_sels(app, sketch.0, profiles.as_ref(), curves);

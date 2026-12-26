@@ -3892,7 +3892,7 @@ fn surface_fillet_and_chamfer_sizes_are_lengths_in_the_design_unit() {
 #[test]
 fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
     use crate::dialogs_surface::Surf;
-    use solidcraft_engine::doc::{BodyName, FaceAt, FeatureKind, FilletTrim, IDENTITY, Position};
+    use solidcraft_engine::doc::{BodyName, ChamferReference, FaceAt, FeatureKind, FilletTrim, IDENTITY, Position};
     let mut app = app_with(json!([
         {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"A"}},
         {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"B"}},
@@ -3942,12 +3942,13 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         p,
         json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true})
     );
-    let chamfer = FeatureKind::SurfaceChamfer {
+    let mut chamfer = FeatureKind::SurfaceChamfer {
         a,
         b,
         distance: "2 mm".into(),
         distance2: None,
         angle: Some("30 deg".into()),
+        reference: ChamferReference::Upward,
         flip: true,
         trim: FilletTrim::None,
         extend: false,
@@ -3955,13 +3956,28 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         up: None,
     };
     let (k, (id, p)) = edit(&chamfer);
-    assert!(matches!(k, Surf::Chamfer { ctype: 2, flip: true, trim: 2, .. }));
+    assert!(matches!(k, Surf::Chamfer { ctype: 2, reference: 0, flip: true, trim: 2, .. }));
     assert_eq!(id, "surface.chamfer");
     assert_eq!(
         p,
         json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]},
                "distance":"2 mm", "angle":"30 deg", "flip":true, "trim":"none", "extend":false})
     );
+    // The surface the first distance is along comes back, and is sent (#32436).
+    for (saved, index, word) in [(ChamferReference::First, 1, "first"), (ChamferReference::Second, 2, "second")] {
+        if let FeatureKind::SurfaceChamfer { reference, .. } = &mut chamfer {
+            *reference = saved;
+        }
+        let (k, (_, p)) = edit(&chamfer);
+        assert!(matches!(k, Surf::Chamfer { reference, .. } if reference == index), "{k:?}");
+        assert_eq!(p["reference"], json!(word));
+    }
+    // With one distance both sides are alike: none is sent.
+    if let FeatureKind::SurfaceChamfer { angle, .. } = &mut chamfer {
+        *angle = None;
+    }
+    let (k, (_, p)) = edit(&chamfer);
+    assert!(matches!(k, Surf::Chamfer { ctype: 0, reference: 2, .. }) && p.get("reference").is_none(), "{k:?}: {p}");
 }
 
 /// #30367: Surface Fillet's hold line is picked in its dialog as sketch curves, sent as
@@ -6043,7 +6059,7 @@ fn midplane_asks_for_two_planes_then_builds_the_one_between_them() {
     h.app.start("construct.plane.midplane");
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Midplane));
+    assert!(matches!(d.kind, Kind::Midplane { other_bisector: false }));
     assert_eq!(d.inputs.len(), 2);
     let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
     assert!(!status.contains("is required"), "{status}");
@@ -6055,6 +6071,34 @@ fn midplane_asks_for_two_planes_then_builds_the_one_between_them() {
         solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|(_, name, _)| name != "Shelf").expect("the midplane");
     assert!(pl.normal().cross(Vec3::Z).len() < 1e-6, "{pl:?}");
     assert!((pl.origin.z - 10.0).abs() < 1e-6, "{pl:?}");
+}
+
+/// #36621: Midplane's Other bisector row previews and builds the plane that halves the larger
+/// angle, and Edit Feature opens with it ticked.
+#[test]
+fn midplane_other_bisector_row_builds_and_reopens() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("construct.plane.at_angle", json!({"base":"XY","axis":"X","angle":"60 deg","name":"Slope"})).unwrap();
+    h.app.start("construct.plane.midplane");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Plane { name: "Slope".into(), feature: None }];
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:checkbox:Other bisector"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let (id, pl) = solidcraft_engine::view::construction_planes(&h.app.session)
+        .into_iter()
+        .find(|(_, name, _)| name != "Slope")
+        .map(|(id, _, pl)| (id, pl))
+        .expect("the midplane");
+    assert!((pl.normal().dot(Vec3::Z).abs() - 0.5).abs() < 1e-9, "60° from XY: {pl:?}");
+    h.app.edit_feature(id);
+    h.settle();
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Midplane { other_bisector: true }));
 }
 
 /// Offset Plane through a point: a vertex picked as well as the plane puts the plane through
@@ -6652,7 +6696,7 @@ fn plane_tool_opens_as_the_method_its_picks_call_for() {
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "Shelf".into(), feature: None });
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Midplane), "a second plane chooses Midplane: {d:?}");
+    assert!(matches!(d.kind, Kind::Midplane { other_bisector: false }), "a second plane chooses Midplane: {d:?}");
     assert_eq!(d.items(), vec![Sel::Plane { name: "XY".into(), feature: None }, Sel::Plane { name: "Shelf".into(), feature: None }]);
     // Clicking Shelf again takes it out: one plane chooses Offset Plane again.
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "Shelf".into(), feature: None });
@@ -6663,7 +6707,7 @@ fn plane_tool_opens_as_the_method_its_picks_call_for() {
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "Shelf".into(), feature: None });
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Midplane), "{d:?}");
+    assert!(matches!(d.kind, Kind::Midplane { other_bisector: false }), "{d:?}");
     let commands = apply_commands(&h.app, d).unwrap();
     assert_eq!(commands[0].0, "construct.plane.midplane", "OK runs the method's own command");
     h.step(&json!({"key":"Enter"})).unwrap();
@@ -7946,6 +7990,52 @@ fn section_stack_takes_the_mesh_and_a_plane_and_sketches_each_section() {
     let d = h.app.dialog.as_ref().expect("the Section Stack dialog again");
     let Kind::MeshSectionStack { spacing, from, to, .. } = &d.kind else { panic!("{:?}", d.kind) };
     assert_eq!((spacing.as_str(), from.as_str(), to.as_str()), ("10 mm", "", ""));
+}
+
+/// Extruding a stack of an open mesh makes no slab where a section does not close: the status
+/// line says how many, and why. The section at the stack's end never has one, and is not reported.
+#[test]
+fn section_stack_says_how_many_sections_it_could_not_extrude() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let body = solidcraft_engine::kernel::box_solid(solidcraft_kernel::api::Vec3::ZERO, solidcraft_kernel::api::Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    for open in [false, true] {
+        // Open: the face at x = 10 is left out, so every section across it is an open outline.
+        let triangles: Vec<u32> = mesh
+            .triangles
+            .iter()
+            .filter(|t| !open || !t.iter().all(|i| mesh.positions.get(*i as usize).is_some_and(|p| (p.x - 10.).abs() < 1e-6)))
+            .flatten()
+            .copied()
+            .collect();
+        let mut doc = Document::default();
+        doc.add_feature(
+            FeatureKind::MeshImport {
+                file: "box.stl".into(),
+                meshes: vec![MeshData {
+                    name: "Mesh".into(),
+                    positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                    triangles: triangles.into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
+                }],
+            },
+            Some("Imported mesh"),
+        )
+        .unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.session = solidcraft_engine_app::session_new(doc);
+        h.app.status = None;
+        let reply = h.app.run("mesh.section_stack", json!({"body": "Mesh", "plane": "XY", "spacing": "10 mm", "extrude": true})).unwrap();
+        let status = h.app.status.clone().map(|(text, _, error)| (text, error));
+        if open {
+            let said = "Section Stack: sections drawn but not extruded: 3. no closed outline to extrude";
+            assert_eq!(status, Some((said.to_string(), false)), "{reply}");
+        } else {
+            assert_eq!(status, None, "{reply}");
+        }
+    }
 }
 
 /// Direct calls, previews and dialog apply all use the one source-bound naming scheme.
