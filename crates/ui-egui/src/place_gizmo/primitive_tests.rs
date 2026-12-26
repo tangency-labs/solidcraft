@@ -1026,6 +1026,51 @@ fn a_toruss_radii_are_pulled_and_its_ring_stays_open() {
     }
 }
 
+/// The box a wedge is made in, and the four sides of its small face, which keeps some area or
+/// closes to an edge.
+#[test]
+fn a_wedges_seven_sizes_are_pulled_each_alone() {
+    const SIZES: [(&str, &str); 7] =
+        [("length", "40"), ("width", "30"), ("height", "20"), ("top_x_min", "10"), ("top_x_max", "30"), ("top_z_min", "5"), ("top_z_max", "15")];
+    let read = |h: &Harness| SIZES.map(|(key, _)| mm(h, key));
+    let mut h = sized("solid.wedge", &SIZES);
+    assert_eq!(arrows(&mut h), ["height", "length", "top_x_max", "top_x_min", "top_z_max", "top_z_min", "width"]);
+    // Each wall by itself, the small face past the box too.
+    for (i, wall, to, is) in [
+        (0, [40.0, 0.0, 10.0], [50.0, 0.0, 10.0], 50.0),
+        (1, [20.0, 30.0, 10.0], [20.0, 40.0, 10.0], 40.0),
+        (2, [20.0, 0.0, 20.0], [20.0, 0.0, 30.0], 30.0),
+        (3, [10.0, 30.0, 10.0], [-5.0, 30.0, 10.0], -5.0),
+        (4, [30.0, 30.0, 10.0], [25.0, 30.0, 10.0], 25.0),
+        (5, [20.0, 30.0, 5.0], [20.0, 30.0, 2.0], 2.0),
+        (6, [20.0, 30.0, 15.0], [20.0, 30.0, 25.0], 25.0),
+    ] {
+        let mut expected = read(&h);
+        pull(&mut h, SIZES[i].0, wall, to);
+        expected[i] = is;
+        assert_eq!(read(&h), expected, "{}", SIZES[i].0);
+        set_size(&mut h, SIZES[i].0, SIZES[i].1);
+        h.settle();
+    }
+    pull(&mut h, "top_x_max", [30.0, 30.0, 10.0], [35.0, 30.0, 10.0]);
+    ok(&mut h);
+    let (volume, low, high) = measured(&mut h);
+    // Between 40 × 20 and 25 × 10, 30 mm apart, by the area halfway (32.5 × 15).
+    let expected = 30.0 / 6.0 * (800.0 + 4.0 * 32.5 * 15.0 + 250.0);
+    assert!((volume - expected).abs() < 1e-3, "{volume} {expected}");
+    assert!(near(low, [0.0; 3], 1e-6) && near(high, [40.0, 30.0, 20.0], 1e-6), "{low:?} {high:?}");
+    // Edit Feature: a side stops at the one across, where the face is an edge, and then the other
+    // two may not meet as well.
+    let (name, _) = last(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    pull(&mut h, "top_x_min", [10.0, 30.0, 10.0], [60.0, 30.0, 10.0]);
+    assert_eq!([mm(&h, "top_x_min"), mm(&h, "top_x_max")], [35.0, 35.0]);
+    pull(&mut h, "top_z_max", [35.0, 30.0, 15.0], [35.0, 30.0, -20.0]);
+    assert!(mm(&h, "top_z_max") > 5.0 && mm(&h, "top_z_max") < 8.0, "{}", size_text(&h, "top_z_max"));
+    ok(&mut h);
+}
+
 #[test]
 fn a_box_placed_by_its_centre_or_on_a_face_grows_from_there() {
     let mut h = sized("solid.box", &[("length", "20"), ("width", "20"), ("height", "20")]);
@@ -1149,12 +1194,13 @@ fn every_shapes_pull_goes_back_with_escape_and_its_window_with_one_undo() {
 /// A wall of each shape as its window opens, by the size it moves: where it is and where it is
 /// pulled, and the size (mm) before and after.
 type Pull = (&'static str, &'static str, [f64; 3], [f64; 3], f64, f64);
-const SHAPES: [Pull; 5] = [
+const SHAPES: [Pull; 6] = [
     ("solid.box", "height", [10.0, 10.0, 20.0], [10.0, 10.0, 30.0], 20.0, 30.0),
     ("solid.cylinder", "height", [0.0, 0.0, 20.0], [0.0, 0.0, 30.0], 20.0, 30.0),
     ("solid.cone", "height", [0.0, 0.0, 20.0], [0.0, 0.0, 30.0], 20.0, 30.0),
     ("solid.sphere", "diameter", [10.0, 0.0, 0.0], [15.0, 0.0, 0.0], 20.0, 30.0),
     ("solid.torus", "minor", [20.0, 0.0, 5.0], [20.0, 0.0, 8.0], 5.0, 8.0),
+    ("solid.wedge", "top_z_max", [10.0, 20.0, 0.0], [10.0, 20.0, 10.0], 0.0, 10.0),
 ];
 
 /// In a component that is placed turned every shape lies turned, and so do its walls and arrows.
@@ -1184,14 +1230,18 @@ fn the_arrows_of_every_shape_in_a_turned_component_stand_on_its_walls() {
 /// A shape made with no place, so at its component's origin and along its axes, and a wall there
 /// with the way its arrow points.
 type Turned = (&'static str, &'static str, &'static str, [f64; 3], [f64; 3]);
-const TURNED: [Turned; 6] = [
+const TURNED: [Turned; 9] = [
     ("solid.box", r#"{"length": 40, "width": 30, "height": 20}"#, "height", [20.0, 15.0, 20.0], [0.0, 0.0, 1.0]),
     ("solid.cylinder", r#"{"radius": 10, "height": 30}"#, "height", [0.0, 0.0, 30.0], [0.0, 0.0, 1.0]),
     ("solid.cone", r#"{"radius": 10, "top_radius": 4, "height": 30}"#, "height", [0.0, 0.0, 30.0], [0.0, 0.0, 1.0]),
     ("solid.sphere", r#"{"center": [5, 0, 10], "diameter": 20}"#, "diameter", [15.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
     ("solid.torus", r#"{"major": 20, "minor": 5}"#, "minor", [20.0, 0.0, 5.0], [0.0, 0.0, 1.0]),
     ("solid.torus", r#"{"major": 20, "minor": 5}"#, "major", [25.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+    ("solid.wedge", WEDGE, "width", [25.0, 30.0, 6.0], [0.0, 1.0, 0.0]),
+    ("solid.wedge", WEDGE, "top_x_min", [10.0, 30.0, 6.0], [-1.0, 0.0, 0.0]),
+    ("solid.wedge", WEDGE, "top_z_max", [25.0, 30.0, 8.0], [0.0, 0.0, 1.0]),
 ];
+const WEDGE: &str = r#"{"length": 40, "width": 30, "height": 20, "top_x_min": 10, "top_x_max": 40, "top_z_min": 4, "top_z_max": 8}"#;
 
 /// Where walls lie close together no arrow covers another: each is taken at its tip and moves its
 /// own size alone.
@@ -1231,8 +1281,15 @@ fn every_arrow_of_a_small_shape_can_be_taken() {
 }
 
 type Small = (&'static str, usize, &'static [(&'static str, &'static str)]);
-const SMALL: [Small; 2] =
-    [("solid.cone", 3, &[("diameter", "4"), ("top_diameter", "2"), ("height", "2")]), ("solid.torus", 2, &[("major", "3"), ("minor", "1")])];
+const SMALL: [Small; 3] = [
+    ("solid.cone", 3, &[("diameter", "4"), ("top_diameter", "2"), ("height", "2")]),
+    ("solid.torus", 2, &[("major", "3"), ("minor", "1")]),
+    (
+        "solid.wedge",
+        7,
+        &[("length", "4"), ("width", "3"), ("height", "2"), ("top_x_min", "1"), ("top_x_max", "3"), ("top_z_min", "0.5"), ("top_z_max", "1.5")],
+    ),
+];
 
 /// The size pulled last has its value beside the arrow: read while it is pulled, typed over after.
 #[test]
@@ -1387,9 +1444,14 @@ fn the_arrows_of_a_cylinder_on_a_face_of_a_moved_component_stand_at_the_cylinder
 #[test]
 fn size_arrows_leave_the_window_and_the_marker_alone() {
     for (w, tall) in [(1280, 720), (960, 600)] {
-        for (cmd, key) in
-            [("solid.box", "length"), ("solid.cylinder", "height"), ("solid.sphere", "diameter"), ("solid.cone", "height"), ("solid.torus", "major")]
-        {
+        for (cmd, key) in [
+            ("solid.box", "length"),
+            ("solid.cylinder", "height"),
+            ("solid.sphere", "diameter"),
+            ("solid.cone", "height"),
+            ("solid.torus", "major"),
+            ("solid.wedge", "length"),
+        ] {
             let mut h = sized(cmd, &[]);
             h.app.preferences.placement_handles = true;
             h.step(&json!({"call": "ui.resize", "params": {"width": w, "height": tall}})).unwrap();

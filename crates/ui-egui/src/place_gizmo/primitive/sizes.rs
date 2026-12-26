@@ -4,8 +4,8 @@
 //! lists its walls.
 //!
 //! What stays in place as a size changes: a box's corner (its centre, or the side on its face,
-//! when that places it), the axis and the bottom of a cylinder or a cone, and the centre of a
-//! sphere or a torus.
+//! when that places it), a wedge's likewise, the axis and the bottom of a cylinder or a cone, and
+//! the centre of a sphere or a torus.
 
 use cad_values::Vec3;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -104,9 +104,41 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, side: Side<'_>) -> Vec<Size> {
         "solid.cone" => shape.cone(),
         "solid.sphere" => shape.sphere(),
         "solid.torus" => shape.torus(),
+        "solid.wedge" => shape.wedge(),
         _ => None,
     };
     if done.is_some() { shape.sizes } else { Vec::new() }
+}
+
+/// A box, or the box a wedge is made in: the point that places it, the axes its length, width and
+/// height run along, and how much of each lies behind that point.
+struct Block {
+    point: Vec3,
+    axes: [Vec3; 3],
+    behind: [f64; 3],
+    sizes: [f64; 3],
+}
+
+impl Block {
+    const KEYS: [&'static str; 3] = ["length", "width", "height"];
+
+    /// The point `along` (mm from the corner, along each axis).
+    fn at(&self, along: [f64; 3]) -> Vec3 {
+        (0..3).fold(self.point, |p, i| p + self.axes[i] * (along[i] - self.behind[i] * self.sizes[i]))
+    }
+
+    /// The wall the size `i` moves, its arrow standing at `across` along the other two axes. A
+    /// size that lies all behind the point moves the wall at the corner.
+    fn wall(&self, i: usize, across: [f64; 3]) -> (Vec3, Vec3, f64) {
+        let mut along = across;
+        along[i] = self.behind[i] * self.sizes[i];
+        let (dir, share) = match self.behind[i] {
+            0.5 => (self.axes[i], 0.5),
+            1.0 => (-self.axes[i], 1.0),
+            _ => (self.axes[i], 1.0),
+        };
+        (self.at(along), dir, share)
+    }
 }
 
 /// The open shape while its walls are listed.
@@ -138,7 +170,7 @@ impl<'a> Shape<'a> {
     /// Lists the wall of the field `key`; none when the dialog has no such field.
     fn add(&mut self, key: &'static str, (base, dir, share): (Vec3, Vec3, f64), range: Range) {
         let Some(text) = text(self.d, key) else { return };
-        let mm = value(self.app, self.d, key).filter(|v| *v >= 0.0 || range.low < 0.0);
+        let mm = self.value(key).filter(|v| *v >= range.low.min(0.0));
         let plain = mm.is_some() && solidcraft_engine::doc::expr::is_literal(text);
         self.sizes.push(Size { key, base, dir, share, range, mm, plain });
     }
@@ -152,9 +184,14 @@ impl<'a> Shape<'a> {
         Some(())
     }
 
-    /// The size in the field `key` without its sign, zero while it holds none.
+    /// The length in the field `key`, none while it does not evaluate.
+    fn value(&self, key: &str) -> Option<f64> {
+        value(self.app, self.d, key)
+    }
+
+    /// [`Shape::value`] without its sign, zero while there is none.
     fn size(&self, key: &str) -> f64 {
-        super::size(self.app, self.d, key)
+        self.value(key).map_or(0.0, f64::abs)
     }
 
     /// The typed or saved placement under `key`, in the world. Edit Feature gives it as saved, in
@@ -187,39 +224,62 @@ impl<'a> Shape<'a> {
         }
     }
 
-    fn box_(&mut self) -> Option<()> {
+    /// The box of the open Box or Wedge, `corner` and `turn` as its feature saved them. One that
+    /// is new, given a place and `upright` is made square to the world where its component is
+    /// turned by quarter turns (`frames`); any other stands along its component's own axes.
+    fn block(&self, corner: Option<&PointExpr>, turn: Option<Mat>, upright: bool) -> Option<Block> {
         const WORLD: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
-        let (saved, turn) = match self.saved {
+        let mut axes = WORLD.map(|a| apply_vector(&self.frame, turn.map_or(a, |t| apply_vector(&t, a))));
+        let given = self.at.is_some() || ["corner", "center"].iter().any(|k| self.d.extra.contains_key(*k));
+        if upright && self.saved.is_none() && given && axes.iter().all(|a| WORLD.iter().any(|w| super::square_to(*a, *w))) {
+            axes = WORLD;
+        }
+        let (point, behind) = match self.at {
+            // A picked place measures along the world's axes: a turned shape has no arrows on it.
+            Some(_) if axes.iter().zip(WORLD).any(|(a, w)| a.dist(w) > 1e-9) => return None,
+            Some((p, n)) => (p, WORLD.map(|a| crate::dialogs::box_behind(n, a))),
+            None if self.d.extra.contains_key("center") => (self.placed_point("center", corner)?, [0.5; 3]),
+            None => (self.placed_point("corner", corner)?, [0.0; 3]),
+        };
+        Some(Block { point, axes, behind, sizes: Block::KEYS.map(|k| self.size(k)) })
+    }
+
+    fn box_(&mut self) -> Option<()> {
+        let (corner, turn) = match self.saved {
             Some(FeatureKind::Box { corner, turn, .. }) => (Some(corner), *turn),
             _ => (None, None),
         };
-        let mut axes = WORLD.map(|a| apply_vector(&self.frame, turn.map_or(a, |t| apply_vector(&t, a))));
-        // A new box that is given a place is made square to the world where its component is
-        // turned by quarter turns (`frames`), else along the component's own axes.
-        let given = self.at.is_some() || ["corner", "center"].iter().any(|k| self.d.extra.contains_key(*k));
-        if self.saved.is_none() && given && axes.iter().all(|a| WORLD.iter().any(|w| super::square_to(*a, *w))) {
-            axes = WORLD;
+        let block = self.block(corner, turn, true)?;
+        for (i, key) in Block::KEYS.into_iter().enumerate() {
+            self.add(key, block.wall(i, block.sizes.map(|v| v * 0.5)), Range::ABOVE_ZERO);
         }
-        // How much of each size lies behind the point that stays in place.
-        let (point, behind) = match self.at {
-            // A picked place measures along the world's axes: a turned box has no arrows on it.
-            Some(_) if axes.iter().zip(WORLD).any(|(a, w)| a.dist(w) > 1e-9) => return None,
-            Some((p, n)) => (p, WORLD.map(|a| crate::dialogs::box_behind(n, a))),
-            None if self.d.extra.contains_key("center") => (self.placed_point("center", saved)?, [0.5; 3]),
-            None => (self.placed_point("corner", saved)?, [0.0; 3]),
+        Some(())
+    }
+
+    /// The box's sizes, the length and the height on the big face (at no width) and the width on
+    /// the small one, and the small face's four sides, which may lie beyond the box. The small
+    /// face may close to an edge, not to a point.
+    fn wedge(&mut self) -> Option<()> {
+        let (corner, turn) = match self.saved {
+            Some(FeatureKind::Wedge { corner, turn, .. }) => (Some(corner), *turn),
+            _ => (None, None),
         };
-        const KEYS: [&str; 3] = ["length", "width", "height"];
-        let sizes = KEYS.map(|k| self.size(k));
-        // The way from that point to the middle of the box, along each axis.
-        let middle: [Vec3; 3] = std::array::from_fn(|i| axes[i] * (sizes[i] * (0.5 - behind[i])));
-        for (i, key) in KEYS.into_iter().enumerate() {
-            let base = (0..3).filter(|j| *j != i).fold(point, |p, j| p + middle[j]);
-            let (dir, share) = match behind[i] {
-                0.5 => (axes[i], 0.5),
-                1.0 => (-axes[i], 1.0),
-                _ => (axes[i], 1.0),
-            };
-            self.add(key, (base, dir, share), Range::ABOVE_ZERO);
+        let block = self.block(corner, turn, false)?;
+        let [length, width, height] = block.sizes;
+        let [x0, x1, z0, z1] = ["top_x_min", "top_x_max", "top_z_min", "top_z_max"].map(|k| self.value(k).unwrap_or(0.0));
+        let small = [(x0 + x1) * 0.5, width, (z0 + z1) * 0.5];
+        let big = [length * 0.5, 0.0, height * 0.5];
+        self.add("length", block.wall(0, big), Range::ABOVE_ZERO);
+        // Standing with its small face on the point, the wedge grows at the big one.
+        self.add("width", block.wall(1, if block.behind[1] > 0.5 { big } else { small }), Range::ABOVE_ZERO);
+        self.add("height", block.wall(2, big), Range::ABOVE_ZERO);
+        let sides = [("top_x_min", "top_x_max", 0, (x0, x1), z1 - z0), ("top_z_min", "top_z_max", 2, (z0, z1), x1 - x0)];
+        for (min, max, i, (low, high), across) in sides {
+            let mut from = small;
+            from[i] = 0.0;
+            let (base, axis, ends) = (block.at(from), block.axes[i], across > POINT);
+            self.add(min, (base, -axis, -1.0), Range { low: f64::NEG_INFINITY, high, ends });
+            self.add(max, (base, axis, 1.0), Range { low, high: f64::INFINITY, ends });
         }
         Some(())
     }
@@ -233,7 +293,7 @@ impl<'a> Shape<'a> {
 
     /// The length in the field `key` and the way it runs: along the axis, or against it below zero.
     fn run(&self, key: &str) -> (f64, f64) {
-        let length = value(self.app, self.d, key).unwrap_or(0.0);
+        let length = self.value(key).unwrap_or(0.0);
         (length, if length < 0.0 { -1.0 } else { 1.0 })
     }
 
