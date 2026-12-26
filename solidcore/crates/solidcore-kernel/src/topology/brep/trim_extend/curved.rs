@@ -376,11 +376,17 @@ fn trim_on_surface(
         domain,
         counts,
         curves,
+        run_on: Vec::new(),
         tol,
     };
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(tol);
-    let Built { face, edges, added } = build_into(k, &mut nb, g)?;
+    let Built {
+        face,
+        edges,
+        added,
+        run_on,
+    } = build_into(k, &mut nb, g)?;
     // built facing the surface's normal (`build_into`): turned over (its surface's u and v
     // swapped) where that is not the way the old face faced
     if old_same == flip {
@@ -398,6 +404,7 @@ fn trim_on_surface(
         face,
         edges,
         added,
+        run_on,
     })
 }
 
@@ -1249,6 +1256,7 @@ mod tests {
                     OrientType::Same,
                 ),
             ],
+            run_on: Vec::new(),
             tol: TOL,
         };
         let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
@@ -1605,6 +1613,7 @@ mod tests {
                     orientation,
                 })
                 .collect(),
+            run_on: Vec::new(),
             tol: TOL,
         };
         let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();

@@ -2,8 +2,8 @@
 //! plane face since the skin makes flat walls planes, trimmed by its edges. Extending an edge by
 //! 5 mm grows the trim within the plane: the picked edge moves 5 mm outward (a curved one is
 //! offset by 5 mm), its neighbours carried along their end tangents to meet it. A rectangle, a
-//! trapezoid, and a sheet with one arc edge; a neighbour that leaves its corner along the picked
-//! edge's own line cannot meet the moved edge and is refused.
+//! trapezoid, and a sheet with one arc edge; at a neighbour that leaves its corner along the
+//! picked edge's own line the moved edge ends square to itself.
 
 #![allow(
     clippy::unwrap_used,
@@ -225,15 +225,15 @@ fn a_curved_edge_is_offset_and_its_neighbours_meet_it() {
 }
 
 /// The quarter sheet's side x = 0: the arc leaves its corner (0, 5) along that side's own line,
-/// so carried along its end tangent it never meets the side moved out: refused, not guessed.
+/// so carried along its end tangent it never meets the side moved out, which ends there square
+/// to itself: from (-5, 0), where the bottom carried on meets it, to (-5, 5).
 #[test]
-fn a_neighbour_along_the_picked_edge_s_line_is_refused() {
-    let (body, order) = quarter();
-    let edge = edge_through(&body, &order, [0.0, 2.5, 0.0]);
-    assert!(matches!(
-        extend_sheet(&body, &order, edge, 5.0, Continuation::Natural),
-        Err(Error::Unsupported(_))
-    ));
+fn a_side_beside_a_tangent_neighbour_ends_square() {
+    grows(
+        "the quarter sheet",
+        quarter(),
+        &[([0.0, 2.5, 0.0], [[-5.0, 0.0, 0.0], [5.0, 10.0, 0.0]])],
+    );
 }
 
 /// On a plane every continuation is the plane itself: Tangent and Curvature give Natural's sheet.
