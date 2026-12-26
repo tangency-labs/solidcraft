@@ -1,1 +1,0 @@
-boolean: a join, cut or intersection that evaluates an offset surface at a pole of its base reads the one-sided limit there (#13610)

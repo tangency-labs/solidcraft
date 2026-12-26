@@ -1,1 +1,0 @@
-boolean: reuse a drifted planar edge when an imprinted curve matches its UV trim within the B-rep tolerance and lies inside its stored edge tolerance (#32553)

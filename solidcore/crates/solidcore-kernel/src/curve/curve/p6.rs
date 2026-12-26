@@ -698,6 +698,30 @@ impl Curve {
                 let ez = rx * x.z.abs() + ry * y.z.abs();
                 lo = Point3::new(o.x - ex, o.y - ey, o.z - ez);
                 hi = Point3::new(o.x + ex, o.y + ey, o.z + ez);
+                // An arc lies in its whole ellipse's box and in the hull of its piece's
+                // control points over `interval` too, so in what the two share. Without the
+                // piece, a short arc of a large circle (a gear's tooth tip on its outer
+                // circle) has the whole part's box and is never told apart (#32127).
+                let piece = self.piece_hull_points(interval).and_then(|points| {
+                    let slack = points.iter().fold(0.0_f64, |m, &(_, e)| m.max(e));
+                    let mut bounds =
+                        crate::nurbs::nurbs_crv::points_box(points.iter().map(|&(p, _)| p))?;
+                    bounds.expand_absolute(slack);
+                    Some(bounds)
+                });
+                if let Some(piece) = piece {
+                    let (p_lo, p_hi) = (piece.min(), piece.max());
+                    let shared_lo =
+                        Point3::new(lo.x.max(p_lo.x), lo.y.max(p_lo.y), lo.z.max(p_lo.z));
+                    let shared_hi =
+                        Point3::new(hi.x.min(p_hi.x), hi.y.min(p_hi.y), hi.z.min(p_hi.z));
+                    if shared_lo.x <= shared_hi.x
+                        && shared_lo.y <= shared_hi.y
+                        && shared_lo.z <= shared_hi.z
+                    {
+                        (lo, hi) = (shared_lo, shared_hi);
+                    }
+                }
             }
             _ => return None,
         }
@@ -3271,5 +3295,52 @@ mod tests {
         assert!((lo6.x - 60.0).abs() < 1e-12 && (hi6.x - 70.0).abs() < 1e-12);
         assert!(boxes_apart(lo2, hi2, lo6, hi6, 1e-3));
         assert!(!boxes_apart(lo2, hi2, lo6, hi6, 35.0));
+    }
+
+    /// Two short arcs on opposite sides of one large circle (the tooth tips of a gear on its
+    /// outer circle, #32127) have boxes apart: each arc's box is its own piece's, not the
+    /// whole circle's. The box still holds every point of its arc.
+    #[test]
+    fn interval_hull_box_of_a_short_arc_is_the_arcs_not_its_circles() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::create_canonical_circle(&k, &Axis2Placement::IDENTITY, 38.0, None, None)
+                .unwrap(),
+        );
+        let natural = circle.natural_interval();
+        let turn = natural.length();
+        let arc = |from: f64, to: f64| {
+            Extent1d::from_min_max(natural.min() + from * turn, natural.min() + to * turn)
+        };
+        let (near, far) = (arc(0.0, 0.01), arc(0.5, 0.51));
+        let (n_lo, n_hi) = circle.interval_hull_box(&k, &near).unwrap();
+        let (f_lo, f_hi) = circle.interval_hull_box(&k, &far).unwrap();
+        assert!(
+            boxes_apart(n_lo, n_hi, f_lo, f_hi, 1e-3),
+            "{n_lo:?} {n_hi:?} {f_lo:?} {f_hi:?}"
+        );
+        assert!(
+            n_hi.x - n_lo.x < 1.0 && n_hi.y - n_lo.y < 3.0,
+            "{n_lo:?} {n_hi:?}"
+        );
+        for (ivl, lo, hi) in [(near, n_lo, n_hi), (far, f_lo, f_hi)] {
+            for i in 0..=16 {
+                let p = circle
+                    .evaluate_point(&k, ivl.min() + ivl.length() * f64::from(i) / 16.0)
+                    .unwrap();
+                for (c, l, h) in [(p.x, lo.x, hi.x), (p.y, lo.y, hi.y), (p.z, lo.z, hi.z)] {
+                    assert!(
+                        l - 1e-12 <= c && c <= h + 1e-12,
+                        "{p:?} outside {lo:?} {hi:?}"
+                    );
+                }
+            }
+        }
+        // The whole circle keeps its whole box.
+        let (w_lo, w_hi) = circle.interval_hull_box(&k, &natural).unwrap();
+        assert!((w_hi.x - w_lo.x - 76.0).abs() < 1e-9 && (w_hi.y - w_lo.y - 76.0).abs() < 1e-9);
     }
 }

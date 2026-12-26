@@ -48,6 +48,9 @@ pub struct MeetingEdge {
     pub interval: [f64; 2],
     /// Its points at the chord tolerance asked for, from its start to its end.
     pub points: Vec<Vec3>,
+    /// Whether it runs along an edge the first body already has (it ends on the second there), so
+    /// only the second body's imprint shows it. These come after the others.
+    pub on_own_edge: bool,
 }
 
 /// An offset of a curve along a face (`offset_on_face`).
@@ -63,6 +66,33 @@ pub struct FaceOffset {
     /// From an edge: the edge's point nearest the point asked, where the link finds the edge
     /// again next time (so it follows the edge as the model changes).
     pub edge_at: Option<Vec3>,
+    /// From curves: the side of them that was asked for (before any flip), which
+    /// [`OffsetToward::Side`] asks for again wherever the curves go. None from an edge, and where
+    /// a point lies on the left of some of the curves and on the right of others.
+    pub side: Option<CurveSide>,
+}
+
+/// A side of a curve lying on a face, seen along the curve's direction with the normal of the
+/// face's surface (`S_u x S_v`) pointing up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveSide {
+    Left,
+    Right,
+}
+
+/// The side of curves lying on a face that their offset goes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OffsetToward {
+    /// The side of each curve that this point of the face is on.
+    Point(Vec3),
+    /// This side of every curve, which stays the same side however the curves move.
+    Side(CurveSide),
+}
+
+impl From<Vec3> for OffsetToward {
+    fn from(point: Vec3) -> Self {
+        Self::Point(point)
+    }
 }
 
 /// The direction a ruled strip leaves its edge.
@@ -109,7 +139,8 @@ pub enum ExtendMode {
     /// The surface itself, continued.
     #[default]
     Natural,
-    /// Continued tangent to the surface across the edge (G1).
+    /// Continued flat, tangent to the surface across the edge (G1): straight along the
+    /// surface's tangent there, never bending.
     Tangent,
     /// Continued keeping the surface's curvature across the edge (G2).
     Curvature,
@@ -134,6 +165,28 @@ pub struct RepairOptions {
 }
 /// The inner loops Untrim takes away: [`crate::modelling::UntrimHoles`], named here too.
 pub use crate::modelling::UntrimHoles;
+
+/// What Untrim does with a face's outer boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UntrimOuter {
+    /// Kept as it is.
+    Kept,
+    /// Back on the surface's natural bounds: a free-form surface's own, an analytic surface's the
+    /// face's own span.
+    Span,
+    /// As [`UntrimOuter::Span`], and a surface of revolution (a cylinder, cone, sphere, torus)
+    /// grown past the face's span to its full turn, and to its poles, wherever it closes; a
+    /// direction that doesn't close (a cylinder's height) keeps the span (#34053).
+    Full,
+}
+
+impl From<bool> for UntrimOuter {
+    /// `true`: [`UntrimOuter::Span`] (what `outer` asked before [`UntrimOuter::Full`]); `false`:
+    /// [`UntrimOuter::Kept`].
+    fn from(outer: bool) -> Self {
+        if outer { Self::Span } else { Self::Kept }
+    }
+}
 
 /// What the offset is taken from.
 #[derive(Clone, Copy, Debug)]
@@ -193,6 +246,42 @@ pub struct ExtendOptions<'a, B> {
     /// exclusive): 0 continues the surface tangent to it; positive turns the strip toward the
     /// side the face's normal points to, negative away. The other modes ignore it.
     pub angle: f64,
+}
+
+/// What is said of [`ExtendNote::TangentFollowsSurface`]: a tangent extension that could not run
+/// off flat and follows the surface instead, bending with it.
+pub const TANGENT_FOLLOWS_THE_SURFACE: &str =
+    "Tangent could not run off flat from these edges (flat strips off them would not meet), so the extension follows the surface and bends with it";
+
+/// What a caller may want to say about a surface extension that built (`extend_surface_noted`).
+/// A copy of solidcore's, which the adapter converts.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ExtendNote {
+    /// The distance is met at the middle of the side the edge runs along only, not all along the
+    /// edge: the face is its surface's whole box, its rows across that side are not one row
+    /// moved, and the edge's offset across the surface could not be built at that distance (it
+    /// folds over itself, leaves the surface, or the surface cannot be continued under it), so the
+    /// surface grew past the side by one step, as before.
+    MiddleOnly {
+        /// The picked point of the edge.
+        at: Vec3,
+        /// The longest distance the offset is built to, where the kernel names one.
+        uniform_up_to: Option<f64>,
+        /// Why the offset across the surface was not built, in the kernel's words.
+        why: String,
+    },
+    /// The extension of a one-face sheet could not be checked for running back through the face
+    /// it extends (#34464): the reads that look for that crossing failed, so the extension is
+    /// built as it was before the check, unchecked rather than shown to pass.
+    SelfCrossingUnchecked {
+        /// Why the check could not be made, in the kernel's words.
+        why: String,
+    },
+    /// A tangent extension of an edge trimmed within a curved surface could not run off flat
+    /// (flat strips off the picked edges would not meet), so the trim grew along the surface
+    /// instead and the extension bends with it.
+    TangentFollowsSurface,
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
@@ -270,18 +359,40 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// The sections are spaced as before #33625, by the distances between their homogeneous
+    /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
+    /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
+    pub homogeneous_spacing: bool,
+    /// An end above `g0` between two circles leaves by the distances between their arcs' control
+    /// points, as before #38055, so a loft made then keeps the shape it had, creased at the arcs'
+    /// ends. Off, it leaves by the distances between the circles' points: round about one axis.
+    pub control_point_ends: bool,
+    /// Where an open section has fewer curves than another, its longest is cut in half, and of two
+    /// equally long ones always the last. Off, the rounding of their lengths says which, as before
+    /// #38790, so a loft made then keeps its shape, but one moved by a hair can come out as another.
+    /// Closed sections are matched the old way whatever it says.
+    pub steady_halves: bool,
 }
 
 impl Default for LoftShape {
     fn default() -> Self {
-        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [crate::Continuity::G0; 2], draft: [0.0; 2] }
+        Self {
+            connectors: Vec::new(),
+            leave: [LoftLeave::default(); 2],
+            continuity: [crate::Continuity::G0; 2],
+            draft: [0.0; 2],
+            homogeneous_spacing: false,
+            control_point_ends: false,
+            steady_halves: false,
+        }
     }
 }
 
 impl LoftShape {
-    /// Whether it changes nothing: no connector, both ends at their default and at `g0`.
+    /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
+    /// sections spaced as a new loft's.
     pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends()
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing
     }
 
     /// Whether both ends only pass through their sections (`g0`).
@@ -350,8 +461,9 @@ pub struct Boundary {
     pub order: crate::Continuity,
 }
 
-/// A fillet radius along an edge: a clamped B-spline of the position along it (0 at one end, 1
-/// at the other), given by its degree, knots and control radii. The radius is a smooth curve
+/// A fillet radius along an edge, or a chain of edges (`HeldKernel::fillet_variable`): a clamped
+/// B-spline of the position along it (0 at the end the round starts from, 1 at the other), given
+/// by its degree, knots and control radii. The radius is a smooth curve
 /// shaped by its control radii, each pulling it toward itself near its Greville position.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RadiusSpline {
@@ -376,15 +488,36 @@ impl RadiusSpline {
             let (a, b) = (at(i.saturating_sub(1)), at((i + 1).min(n - 1)));
             if b.0 > a.0 { (b.1 - a.1) / (b.0 - a.0) } else { 0.0 }
         };
+        RadiusSpline::hermite(pts, &(0..n).map(slope).collect::<Vec<_>>())
+    }
+
+    /// The C¹ cubic spline through (position, radius) points with those slopes at them.
+    fn hermite(pts: &[(f64, f64)], slopes: &[f64]) -> RadiusSpline {
         let mut knots = vec![0.0; 4];
-        let mut radii = vec![at(0).1];
-        for i in 0..n - 1 {
-            let ((t0, r0), (t1, r1)) = (at(i), at(i + 1));
+        let mut radii: Vec<f64> = pts.first().map(|p| p.1).into_iter().collect();
+        for (i, (ends, along)) in pts.windows(2).zip(slopes.windows(2)).enumerate() {
+            let ([(t0, r0), (t1, r1)], [s0, s1]) = (ends, along) else { continue };
             let h = t1 - t0;
-            radii.extend([r0 + slope(i) * h / 3.0, r1 - slope(i + 1) * h / 3.0, r1]);
-            knots.extend(if i + 2 == n { vec![1.0; 4] } else { vec![t1; 3] });
+            radii.extend([r0 + s0 * h / 3.0, r1 - s1 * h / 3.0, *r1]);
+            knots.extend(if i + 2 == pts.len() { vec![1.0; 4] } else { vec![*t1; 3] });
         }
         RadiusSpline { degree: 3, knots, radii }
+    }
+
+    /// The slope at each of `pts` (three or more, in order of position) of the parabola through it
+    /// and its two neighbours, an end's of the one through the three points at that end.
+    fn parabola_slopes(pts: &[(f64, f64)]) -> Vec<f64> {
+        let last = pts.len().saturating_sub(1);
+        (0..=last)
+            .map(|i| {
+                let k = i.clamp(1, last.saturating_sub(1).max(1));
+                let (Some(&(t0, r0)), Some(&(t1, r1)), Some(&(t2, r2))) = (pts.get(k - 1), pts.get(k), pts.get(k + 1)) else { return 0.0 };
+                let (first, second) = ((r1 - r0) / (t1 - t0), (r2 - r1) / (t2 - t1));
+                let bend = (second - first) / (t2 - t0);
+                let t = pts.get(i).map_or(t1, |p| p.0);
+                first + bend * (2.0 * t - t0 - t1)
+            })
+            .collect()
     }
 
     /// [`RadiusSpline::through`] (position, radius) points in any order, checked: 2 to 100 of
@@ -403,6 +536,91 @@ impl RadiusSpline {
             return Err(crate::KernelError::Invalid("give the radius at both ends of the edge".into()));
         }
         Ok(RadiusSpline::through(&pts, smooth))
+    }
+
+    /// The law through some of the `points` (each `[position, radius, reach]`, in order of position
+    /// from 0 to 1; `reach` how far the round's edge lies from the rounded edge there) that keeps
+    /// the round's edge within `tolerance` of all of them, and half-way between neighbours: a C¹
+    /// cubic with the points' own slopes where that can, else straight between points. `None` where
+    /// the 100 control radii a law may have are too few for either. The round's edge moves with the
+    /// radius in proportion to `reach` over it. Half-way, the radius is the neighbours' middle less
+    /// what the points' bend there takes off it, by the lesser of their bends at the two: none
+    /// beside a corner. (Against the middle alone, a smooth law of points further apart than the
+    /// tolerance's chord missed however many it ran through, and came out as straight pieces.)
+    pub fn following(points: &[[f64; 3]], tolerance: f64) -> crate::error::Result<Option<RadiusSpline>> {
+        const MOST: usize = 100;
+        let ordered = points.windows(2).all(|w| matches!(w, [a, b] if a[0] < b[0]));
+        let ends = points.first().map(|p| p[0]) == Some(0.0) && points.last().map(|p| p[0]) == Some(1.0);
+        if points.len() < 2 || !ordered || !ends || !points.iter().flatten().all(|x| x.is_finite()) || points.iter().any(|p| p[1] <= 0.0) {
+            return Err(crate::KernelError::Invalid("a law's points run in order of position from 0 to 1, each with a radius".into()));
+        }
+        let point = |i: usize| points.get(i).copied().unwrap_or_default();
+        let last = points.len() - 1;
+        // The points' second divided difference at each inner one: half the law's second derivative.
+        let bend = |i: usize| -> Option<f64> {
+            let [a, b, c] = points.get(i.checked_sub(1)?..=i + 1)? else { return None };
+            Some(((c[1] - b[1]) / (c[0] - b[0]) - (b[1] - a[1]) / (b[0] - a[0])) / (c[0] - a[0]))
+        };
+        let half_way = |i: usize| -> [f64; 3] {
+            let (a, b) = (point(i), point(i + 1));
+            let bend = match (bend(i), bend(i + 1)) {
+                (Some(p), Some(q)) if p * q <= 0.0 => 0.0,
+                (Some(p), Some(q)) => {
+                    if p.abs() <= q.abs() {
+                        p
+                    } else {
+                        q
+                    }
+                }
+                (p, q) => p.or(q).unwrap_or(0.0),
+            };
+            let h = b[0] - a[0];
+            [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]) - 0.25 * bend * h * h, 0.5 * (a[2] + b[2])]
+        };
+        for smooth in [true, false] {
+            // A cubic span takes three control radii, a straight one one.
+            let most = if smooth { (MOST - 1) / 3 + 1 } else { MOST };
+            // Which points the law runs through: five evenly, then in each round the worst missed
+            // between each two.
+            let mut through: Vec<usize> = (0..=4).map(|k| k * last / 4).collect();
+            through.dedup();
+            if smooth && through.len() < 3 {
+                continue;
+            }
+            loop {
+                let pts: Vec<(f64, f64)> = through.iter().map(|&i| (point(i)[0], point(i)[1])).collect();
+                let law = if smooth { RadiusSpline::hermite(&pts, &RadiusSpline::parabola_slopes(&pts)) } else { RadiusSpline::through(&pts, false) };
+                let off = |[t, r, reach]: [f64; 3]| (law.eval(t) - r).abs() * reach / r;
+                let mut missed = false;
+                let mut add = Vec::new();
+                for ends in through.windows(2) {
+                    let [from, to] = ends else { continue };
+                    let mut worst: Option<(f64, usize)> = None;
+                    for i in *from..*to {
+                        let (a, middle) = (point(i), half_way(i));
+                        // A miss half-way is mended by the end of its own stretch the law does not run through.
+                        for (e, at) in [(off(a), i), (off(middle), if i > *from { i } else { i + 1 })] {
+                            if e.is_nan() || e > tolerance {
+                                missed = true;
+                                if at > *from && at < *to && worst.is_none_or(|(w, _)| e > w) {
+                                    worst = Some((e, at));
+                                }
+                            }
+                        }
+                    }
+                    add.extend(worst.map(|(_, i)| i));
+                }
+                if !missed && law.radii.iter().all(|r| *r > 0.0) {
+                    return Ok(Some(law));
+                }
+                if add.is_empty() || through.len() + add.len() > most {
+                    break;
+                }
+                through.extend(add);
+                through.sort_unstable();
+            }
+        }
+        Ok(None)
     }
 
     /// Greville abscissae: where each control radius sits along the edge.
@@ -497,18 +715,6 @@ impl RadiusSpline {
     }
 }
 
-impl From<&RadiusSpline> for crate::RadiusLaw {
-    fn from(s: &RadiusSpline) -> Self {
-        crate::RadiusLaw { degree: s.degree, knots: s.knots.clone(), radii: s.radii.clone() }
-    }
-}
-
-impl From<crate::RadiusLaw> for RadiusSpline {
-    fn from(l: crate::RadiusLaw) -> Self {
-        RadiusSpline { degree: l.degree, knots: l.knots, radii: l.radii }
-    }
-}
-
 /// The radius a fillet taper gives one edge: its positions from `start`. (Not
 /// [`crate::modelling::Taper`], a tapered extrusion.)
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -523,6 +729,16 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+}
+
+/// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
+/// the piece of its path (one drawn curve) and the fraction (0 to 1) of that piece in the path's
+/// direction, each span of the piece an equal share.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpaceLoftPoint {
+    pub at: Vec3,
+    pub piece: usize,
+    pub fraction: f64,
 }
 
 /// What a search for the largest blend size that fits found: the largest size it built, with its
@@ -664,6 +880,9 @@ pub struct FillOptions {
     /// The depth (measured from the deeper toe along the depth normal, or from the chord);
     /// `None` fills the whole channel.
     pub depth: Option<f64>,
+    /// The face's toes run out this far past each toe along its side, a circle tangent to the
+    /// side and to the face; `None` keeps them sharp. Not with [`Contour::ConvexBlended`].
+    pub run_out: Option<f64>,
 }
 
 /// What a caller may want to report about a channel fill that built. A copy of solidcore's,
@@ -1040,4 +1259,763 @@ pub struct BoundaryCurve<'a, B> {
     pub source: CurveSource<'a, B>,
     pub continuity: crate::Continuity,
     pub strength: f64,
+}
+
+/// What a caller may want to say about a boundary surface that built (`boundary_surface_noted`),
+/// of a curve with G1 or G2, by its label.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoundaryNote {
+    /// At its full length the tangent across this curve turns the surface back over itself beside
+    /// it, so that Stitch would refuse it: the surface was built with this tangent strength there.
+    Eased { label: String, strength: f64 },
+    /// The surface turns back over itself beside this curve, and Stitch refuses it: no shorter
+    /// tangent tried cured it, or the tangent strength was the user's own.
+    TurnsBack { label: String },
+}
+
+/// The kind of surface a face lies on, as a person modelling would name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceKind {
+    Plane,
+    Cylinder,
+    Cone,
+    Sphere,
+    Torus,
+    /// A B-spline or NURBS surface, or a revolution of a spline.
+    Freeform,
+}
+
+/// What `heal_tolerance_defects` did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToleranceHeal {
+    /// Edges whose tolerance tightened around their original curves.
+    pub tightened_edges: usize,
+    /// Vertices whose tolerance tightened around their original points.
+    pub tightened_vertices: usize,
+    /// Edges squeezed into one of their vertices.
+    pub squeezed_edges: usize,
+    /// Edges re-ended at a vertex a squeeze kept.
+    pub re_ended_edges: usize,
+    /// Sliver faces between two coincident edges removed.
+    pub collapsed_faces: usize,
+    /// Consecutive coincident edge hairpins folded.
+    pub folded_hairpins: usize,
+    /// Valid-length edges whose degenerate UV trims were rebuilt.
+    pub rebuilt_trims: usize,
+    /// Pieces of no length cut out of edge curves.
+    pub cut_pieces: usize,
+    /// The largest certified distance any of those edits moved the part's boundary, mm.
+    pub largest_bound: f64,
+    /// Failed tests of the check before (the one that decided the heal) and after (SMLib's
+    /// check of the healed body as kept).
+    pub failed: [usize; 2],
+    /// For each face of the healed part, the face of the part it was.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body as kept (`failing_check`): what
+    /// it fails, `None` when it passes. A caller that checks the same body reads it here
+    /// rather than checking again.
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl ToleranceHeal {
+    /// The heal in a line, for an import note or a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.tightened_edges > 0 {
+            done.push(format!("tolerances tightened on {} edges and {} vertices", self.tightened_edges, self.tightened_vertices));
+        }
+        if self.squeezed_edges > 0 {
+            done.push(format!("{} edges shorter than their tolerance collapsed into their vertices", self.squeezed_edges));
+        }
+        if self.collapsed_faces > 0 {
+            done.push(format!("{} sliver faces between coincident edges removed", self.collapsed_faces));
+        }
+        if self.folded_hairpins > 0 {
+            done.push(format!("{} coincident edge hairpins folded", self.folded_hairpins));
+        }
+        if self.rebuilt_trims > 0 {
+            done.push(format!("{} degenerate UV trims rebuilt", self.rebuilt_trims));
+        }
+        if self.cut_pieces > 0 {
+            done.push(format!("{} curve pieces of no length cut out", self.cut_pieces));
+        }
+        format!(
+            "{} (nothing moved more than {:.2e} mm; no tolerance raised); SMLib's check fails {} tests, was {}",
+            done.join(", "),
+            self.largest_bound,
+            self.failed[1],
+            self.failed[0]
+        )
+    }
+}
+
+/// What `heal_curve_cusps` did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CurveCuspHeal {
+    /// 3D edge curves trimmed to their edge intervals.
+    pub trimmed_edges: usize,
+    /// Edges split at interior cusps or sharp ends.
+    pub split_edges: usize,
+    /// Edges whose 3D curves were smoothly refitted within tolerance.
+    pub refit_edges: usize,
+    /// 2D UV trim curves rebuilt smoothly within tolerance.
+    pub healed_trims: usize,
+    /// Largest certified gap between a rebuilt UV trim and its 3D edge curve, mm.
+    pub largest_gap: f64,
+    /// Failed tests before (the deciding check) and after (SMLib's check of the healed body).
+    pub failed: [usize; 2],
+    /// For each face of the healed part, the face of the part it was.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body as kept (`None` when it passes).
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl CurveCuspHeal {
+    /// The curve-cusp heal in a line, for an import note or a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.trimmed_edges > 0 {
+            done.push(format!("{} edge curves trimmed", self.trimmed_edges));
+        }
+        if self.split_edges > 0 {
+            done.push(format!("{} cusp edges split", self.split_edges));
+        }
+        if self.refit_edges > 0 {
+            done.push(format!("{} cusp edges refitted within tolerance", self.refit_edges));
+        }
+        if self.healed_trims > 0 {
+            done.push(format!("{} UV trims rebuilt", self.healed_trims));
+        }
+        format!(
+            "{} (max trim gap {:.2e} mm; no tolerance raised); SMLib's check fails {} tests, was {}",
+            done.join(", "),
+            self.largest_gap,
+            self.failed[1],
+            self.failed[0]
+        )
+    }
+}
+
+/// What `repair_bad_gaps` did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GapRepair {
+    /// Vertices moved onto the center of their incident curve ends.
+    pub moved_vertices: usize,
+    /// Edges whose tolerances were grown to a certified edge-to-face gap bound.
+    pub grown_edges: usize,
+    /// Vertices whose tolerances were grown to cover certified vertex gaps or incident edge
+    /// tolerances.
+    pub grown_vertices: usize,
+    /// Edges whose 3D curve endpoints were snapped onto their vertices (with rebuilt UV trims).
+    pub snapped_edges: usize,
+    /// Edgeuses whose stale UV trim curves were rebuilt on failing loops.
+    pub rebuilt_trims: usize,
+    /// The largest certified gap covered, mm.
+    pub largest_gap: f64,
+    /// The largest entity record tolerance set, mm.
+    pub largest_tolerance: f64,
+    /// Failed tests of the check before (the one that decided the repair) and after (SMLib's
+    /// check of the repaired body as kept).
+    pub failed: [usize; 2],
+    /// SMLib's check of the repaired body as kept (`failing_check`): what
+    /// it fails, `None` when it passes.
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl GapRepair {
+    /// The bad-gap repair in a line, for a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.moved_vertices > 0 {
+            done.push(format!("{} vertices re-centered", self.moved_vertices));
+        }
+        if self.grown_edges > 0 {
+            done.push(format!("{} edges covered", self.grown_edges));
+        }
+        if self.grown_vertices > 0 {
+            done.push(format!("{} vertices covered", self.grown_vertices));
+        }
+        if self.snapped_edges > 0 {
+            done.push(format!("{} edges snapped", self.snapped_edges));
+        }
+        if self.rebuilt_trims > 0 {
+            done.push(format!("{} trims rebuilt", self.rebuilt_trims));
+        }
+        format!(
+            "{} (largest certified gap {:.2e} mm, largest tolerance {:.2e} mm); SMLib's check fails {} tests, was {}",
+            done.join(", "),
+            self.largest_gap,
+            self.largest_tolerance,
+            self.failed[1],
+            self.failed[0]
+        )
+    }
+}
+
+/// What `heal_periodic_seams` did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeamHeal {
+    /// Periodic faces whose seam was rotated or reseamed clear of non-seam boundaries.
+    pub moved_seams: usize,
+    /// Partial analytic faces rebuilt on an open NURBS form with no seam.
+    pub opened_analytics: usize,
+    /// Periodic faces split cleanly at a new or relocated seam edge.
+    pub split_seams: usize,
+    /// Failed tests of SMLib's check before and after the heal.
+    pub failed: [usize; 2],
+    /// For each face of the healed body, the face index of the input body it came from.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body as kept (`failing_check`): what
+    /// it fails, `None` when it passes.
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl SeamHeal {
+    /// The periodic-seam heal in a line, for a repair report or import note.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.moved_seams > 0 {
+            done.push(format!("{} seams moved", self.moved_seams));
+        }
+        if self.opened_analytics > 0 {
+            done.push(format!("{} partial faces opened", self.opened_analytics));
+        }
+        if self.split_seams > 0 {
+            done.push(format!("{} faces split at seam", self.split_seams));
+        }
+        format!(
+            "{} (check fails {} tests now, was {})",
+            if done.is_empty() { "repaired".into() } else { done.join(", ") },
+            self.failed[1],
+            self.failed[0],
+        )
+    }
+}
+
+/// What `heal_face_loops` did: face loops SMLib's check refuses as running the wrong way or
+/// enclosing no area, fixed without moving any geometry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoopHeal {
+    /// Loops of no area removed: each ran along its edges there and back, edges no other face
+    /// uses.
+    pub dropped_loops: usize,
+    /// Faces whose outer loop was not listed first, and now is.
+    pub reordered_faces: usize,
+    /// Failed tests of SMLib's check before and after the heal.
+    pub failed: [usize; 2],
+    /// For each face of the healed body, the face index of the input body it came from.
+    pub face_source: Vec<usize>,
+    /// SMLib's check of the healed body as kept (`failing_check`): what
+    /// it fails, `None` when it passes.
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl LoopHeal {
+    /// The face-loop heal in a line, for a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.dropped_loops > 0 {
+            done.push(format!("{} face loops of no area removed", self.dropped_loops));
+        }
+        if self.reordered_faces > 0 {
+            done.push(format!("{} faces with their outer loop put first", self.reordered_faces));
+        }
+        format!(
+            "{} (check fails {} tests now, was {})",
+            if done.is_empty() { "repaired".into() } else { done.join(", ") },
+            self.failed[1],
+            self.failed[0],
+        )
+    }
+}
+
+/// A face rebuilt so SMLib takes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RebuiltFace {
+    /// Its index in the body before the repair.
+    pub face: usize,
+    pub surface: SurfaceKind,
+    /// Why SMLib refused it before.
+    pub why: String,
+}
+
+/// A face SMLib refuses that the repair could not rebuild.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefusedFace {
+    pub face: usize,
+    pub surface: SurfaceKind,
+    pub why: String,
+}
+
+/// Two free edges sewn into one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SewnGap {
+    /// The faces on either side, by index before the repair.
+    pub faces: [usize; 2],
+    /// The widest distance between the two edges, mm.
+    pub gap: f64,
+    /// A point halfway along the first edge.
+    pub at: Vec3,
+}
+
+/// A loop of free edges no pair explains: a face is missing there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hole {
+    /// The faces around it, by index before the repair.
+    pub faces: Vec<usize>,
+    /// A point halfway along each of its edges: Patch's `edges`.
+    pub edges: Vec<Vec3>,
+    /// How a patch meets the faces around it: G0 (the plane they lie in) or G1 (curved neighbours).
+    pub continuity: crate::continuity::Continuity,
+    /// The patch was made and sewn in.
+    pub patched: bool,
+    /// Why it was not, when it was asked for.
+    pub why: Option<String>,
+}
+
+/// What a repair did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepairReport {
+    pub rebuilt: Vec<RebuiltFace>,
+    pub refused: Vec<RefusedFace>,
+    pub sewn: Vec<SewnGap>,
+    pub holes: Vec<Hole>,
+    /// Faces before and after.
+    pub faces: [usize; 2],
+    /// The largest edge tolerance before and after, mm.
+    pub largest_edge_tolerance: [f64; 2],
+    /// The result is a closed solid.
+    pub closed: bool,
+    /// Whether SMLib takes the result as it is.
+    pub modelling: bool,
+    /// The tolerance-scale defects SMLib's check fails that were healed first
+    /// (`heal_tolerance_defects`); face indices after it are the healed part's.
+    pub healed: Option<ToleranceHeal>,
+    /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
+    /// repaired within `gap`.
+    pub gap_repaired: Option<GapRepair>,
+    /// B-spline curve cusps and spurious UV trim curvature failures (`SmBSplineCurve::Test #13`
+    /// and `#14`) healed without raising tolerances.
+    pub cusp_healed: Option<CurveCuspHeal>,
+    /// Periodic-surface seam defects (`SmFace::Test #36`, `#29`, `#31`, `SmVertexuse::Test #5`)
+    /// healed without growing tolerances.
+    pub seam_healed: Option<SeamHeal>,
+    /// Face loops running the wrong way or enclosing no area (`SmTrimmingTools::Test #3`, `#4`)
+    /// healed without moving geometry.
+    pub loop_healed: Option<LoopHeal>,
+    /// The heal of those defects failed inside the kernel (a panic it caught), and this is
+    /// why: the repair went on without it, from the part as it was.
+    pub heal_failed: Option<String>,
+    /// The part was a closed solid inside out (its volume proved negative): its faces were
+    /// turned over, so that it faces outward (#21738).
+    pub reoriented: bool,
+    /// SMLib's check of the repaired body as kept (`failing_check`): what
+    /// it fails, `None` when it passes or when SMLib refuses the body outright ([`Self::modelling`]
+    /// is `false`).
+    pub check: Option<crate::CheckFailure>,
+}
+
+impl RepairReport {
+    /// Whether the repair changed anything.
+    pub fn changed(&self) -> bool {
+        self.reoriented
+            || self.healed.is_some()
+            || self.gap_repaired.is_some()
+            || self.cusp_healed.is_some()
+            || self.seam_healed.is_some()
+            || self.loop_healed.is_some()
+            || !self.rebuilt.is_empty()
+            || !self.sewn.is_empty()
+            || self.holes.iter().any(|h| h.patched)
+    }
+}
+
+/// Most control points of one Bézier chain edge.
+pub const MAX_CHAIN_POINTS: usize = 3 * 1024 + 1;
+/// Highest degree of a Bézier chain's pieces.
+pub const MAX_CHAIN_DEGREE: usize = 9;
+
+/// A boundary edge.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EdgeSpec {
+    Line {
+        a: Vec3,
+        b: Vec3,
+    },
+    /// A circular arc from `a` to `b` through `mid`.
+    Arc {
+        a: Vec3,
+        b: Vec3,
+        mid: Vec3,
+    },
+    /// A chain of Bézier pieces of degree `degree` (1…[`MAX_CHAIN_DEGREE`]): `degree`·n + 1
+    /// control points (n ≥ 1); the curve passes through `ctrl[0]`, `ctrl[degree]`, …
+    /// `ctrl[degree·n]`. For curves with no exact line, arc or conic form, such as a font's
+    /// outline (cubic) or a cut-out edge traced across a sheet metal bend.
+    Chain {
+        degree: usize,
+        ctrl: std::sync::Arc<[Vec3]>,
+    },
+}
+
+impl EdgeSpec {
+    /// The same edge, run the other way.
+    pub fn reversed(&self) -> EdgeSpec {
+        match self {
+            EdgeSpec::Line { a, b } => EdgeSpec::Line { a: *b, b: *a },
+            EdgeSpec::Arc { a, b, mid } => EdgeSpec::Arc { a: *b, b: *a, mid: *mid },
+            EdgeSpec::Chain { degree, ctrl } => EdgeSpec::Chain { degree: *degree, ctrl: ctrl.iter().rev().copied().collect() },
+        }
+    }
+}
+
+/// A face's surface.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SurfSpec {
+    /// The plane of the boundary.
+    Plane,
+    /// The surface the line `a`→`b` sweeps turning `angle` about the axis.
+    Revolved { a: Vec3, b: Vec3, axis_origin: Vec3, axis: Vec3, angle: f64 },
+    /// The surface an arc sweeps moving along `dir`.
+    Extruded { a: Vec3, b: Vec3, mid: Vec3, dir: Vec3 },
+    /// The straight lines joining equal parameters of two Bézier chains of one degree with the
+    /// same number of pieces, `a` and `b` running the same way; both chains lie on it as
+    /// boundary edges.
+    Ruled { a: EdgeSpec, b: EdgeSpec },
+}
+
+/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceSpec {
+    pub loops: Vec<Vec<EdgeSpec>>,
+    pub surface: SurfSpec,
+    pub probe: Option<(Vec3, Vec3)>,
+}
+
+/// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
+/// the faces of the input deleted beyond the pick, with why. `added` is empty when the pick
+/// healed on its own. Generic over the build's body.
+#[derive(Clone, Debug)]
+pub struct Grown<B> {
+    pub body: B,
+    pub added: Vec<usize>,
+    pub growth: Option<Growth>,
+}
+
+/// A uniform prism along a plane's normal, read off a body's record: its levels above the plane
+/// and its section in the plane's coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrismSection {
+    /// The levels of its bottom and its top cap above the plane (`lo < hi`).
+    pub lo: f64,
+    pub hi: f64,
+    /// Its section, exact: lines and arcs, the outer loop counter-clockwise, the holes clockwise.
+    pub region: crate::record::Region2,
+    /// How far the levels and section may be off the body's caps, including frame conversion.
+    pub tolerance: f64,
+}
+
+/// How points of the target body are projected onto the base surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MorphProjection {
+    /// Closest-point (normal) projection onto the base surface.
+    Normal,
+    /// Parallel projection along a fixed direction vector.
+    Direction([f64; 3]),
+}
+
+/// How offsets from the base surface are carried onto the target surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MorphMapMode {
+    /// Preserve signed normal distance along the target surface's unit normal.
+    NormalToNormal,
+    /// Preserve the 3D offset vector directly (`P + (S_target - S_base)`).
+    Translate,
+}
+
+/// Options for a morph (the adapter's `morph_surface`, solidcore's `morph_by_surface`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorphOptions {
+    /// Projection onto the base surface.
+    pub projection: MorphProjection,
+    /// Mapping from the base surface to the target surface.
+    pub map_mode: MorphMapMode,
+    /// Deformation scale factor (`1.0` = full target, `0.0` = identity).
+    pub scale: f64,
+    /// Reverse the normalized `u` parameter between base and target surfaces.
+    pub flip_u: bool,
+    /// Reverse the normalized `v` parameter between base and target surfaces.
+    pub flip_v: bool,
+    /// Swap normalized `(u, v)` between base and target surfaces.
+    pub swap_uv: bool,
+    /// Refitting tolerance in millimetres.
+    pub tolerance: f64,
+    /// Optional subset of target face record indices to deform. `None` or empty deforms the whole body.
+    pub faces: Option<Vec<usize>>,
+}
+
+impl Default for MorphOptions {
+    fn default() -> Self {
+        Self {
+            projection: MorphProjection::Normal,
+            map_mode: MorphMapMode::NormalToNormal,
+            scale: 1.0,
+            flip_u: false,
+            flip_v: false,
+            swap_uv: false,
+            tolerance: 1e-2,
+            faces: None,
+        }
+    }
+}
+
+/// Most guide rails a loft takes. solidcore states the same limit (`solidcore::sweep::loft_rails`);
+/// kernel-api does not depend on solidcore, so the number is repeated here.
+pub const MAX_LOFT_RAILS: usize = 16;
+
+/// Most triangles in one mesh body.
+pub const MAX_TRIANGLES: usize = 20_000_000;
+
+/// Most curves in one direction of a boundary network: solidcore's
+/// (`solidcore::nurbs::network::MAX_NETWORK_CURVES`), repeated here since kernel-api does not depend
+/// on solidcore; solidcore's adapter checks the two agree when it builds.
+pub const MAX_NETWORK_CURVES: usize = 64;
+
+/// A corner's default setback: this times its round's radius along each edge. It must reach
+/// past where the rounds meet without one (the radius, at a square corner), and the kernel's own
+/// patch bulges past the faces beyond about twice the radius; one and a half leaves the patch a
+/// side as long as the round's section is wide, with room either way.
+pub const DEFAULT_SETBACK_FACTOR: f64 = 1.5;
+/// What a refusal of a setback too short for its corner says before the least that builds (mm).
+pub const SETBACK_AT_LEAST: &str = "the smallest setback that builds is ";
+/// The most turns a helical sweep takes: solidcore's, repeated here; solidcore's adapter checks
+/// the two agree when it builds.
+pub const MAX_HELIX_TURNS: f64 = 1500.0;
+
+/// Most iso curves each way an iso grid draws across one face.
+pub const MAX_ISO_COUNT: usize = 100;
+
+/// Most points picking the edges of one curve of a boundary surface.
+pub const MAX_EDGE_PICKS: usize = 10_000;
+/// Most edges one fillet or chamfer blends in one step (#35335): SMLib's blend takes this many
+/// (`MAX_POINTS`, as for Shell's faces, #28161), and solidcore's adapter checks the two agree when
+/// it builds. A pattern of studs has thousands of edges to round; it stays a limit because input
+/// is hostile.
+pub const MAX_BLEND_EDGES: usize = 4096;
+/// Most sketch curves one curve of a boundary surface chains.
+pub const MAX_CHAIN_CURVES: usize = 1000;
+/// The smallest tangent strength of a G1 or G2 curve of a boundary network: solidcore's,
+/// repeated here; solidcore's adapter checks the two agree when it builds.
+pub const MIN_TANGENT_STRENGTH: f64 = 0.1;
+/// The largest tangent strength of a G1 or G2 curve of a boundary network: solidcore's,
+/// repeated here; solidcore's adapter checks the two agree when it builds.
+pub const MAX_TANGENT_STRENGTH: f64 = 3.0;
+
+/// The direction a set of faces runs straight along, as `straight_direction` finds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Straight {
+    /// Every face runs straight along the unit `direction` within the zone tolerance.
+    /// `direction` is in a canonical sense (its largest component positive); `by` says which
+    /// faces gave it (indices into the faces passed).
+    Along {
+        /// The unit direction, in its canonical sense.
+        direction: [f64; 3],
+        /// Which faces gave it.
+        by: StraightBy,
+    },
+    /// The faces give no direction: no two planes among them are proved apart, and none is a
+    /// cylinder.
+    Undetermined,
+    /// Face `face` (an index into the faces passed) strays across the first direction tried by
+    /// more than the zone tolerance, and no other candidate proves every face straight. A face
+    /// with no band (a ruled spline net) that strays while some candidate is inside every band
+    /// proves nothing, and gives [`Straight::Undecided`] instead.
+    NotStraight {
+        /// The face, as an index into the faces passed.
+        face: usize,
+    },
+    /// No bound is proved for face `face` (an index into the faces passed) along the first
+    /// direction tried, and no other candidate proves every face straight.
+    Unproved {
+        /// The face, as an index into the faces passed.
+        face: usize,
+    },
+    /// No candidate proves every face straight, and the search for a direction inside every
+    /// plane's and cylinder's band was not decided: there may be a direction that does. Not a
+    /// refusal of the faces; the caller reports it as its own.
+    Undecided,
+}
+
+/// Where a [`Straight::Along`] direction comes from: indices into the faces passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StraightBy {
+    /// The cross product of two plane normals.
+    Planes(usize, usize),
+    /// A cylinder's axis.
+    Axis(usize),
+    /// A direction inside every plane's and cylinder's band, found near the first candidate when
+    /// that one is outside a band.
+    Bands,
+}
+
+/// How far a free-form boundary may be replaced by lines and arcs where a caller needs lines and
+/// arcs only (sheet metal's flat patterns, mm).
+pub const PLANAR_FIT_TOL: f64 = 1e-3;
+
+/// What an extrude To Next found (the kernel's `extrude_to_next`), over its body `B`. Bodies are
+/// named by their position in the bodies given.
+#[derive(Clone, Debug)]
+pub enum ToNextEnd<B> {
+    /// Every part of the profile ends at the first face it meets: the kept solid, the bodies its
+    /// ends lie on, and whether it started inside their material (and ends where it leaves it).
+    Stopped {
+        /// The kept solid; its history is over `[prism, bodies…]`.
+        body: Box<B>,
+        /// The bodies the ends lie on, least first.
+        hit: Vec<usize>,
+        /// The profile started inside the bodies' material.
+        inside: bool,
+    },
+    /// Part of the profile meets no body: `near` lies on the far end of that part.
+    Missed {
+        /// A point on the far end of the part that meets nothing.
+        near: Vec3,
+    },
+    /// Part of the profile runs on past the side of body `body`, beyond its face `face`, which
+    /// faces away from the start somewhere.
+    RunsOnPast {
+        /// The body.
+        body: usize,
+        /// Its face.
+        face: usize,
+    },
+    /// Whether face `face` of body `body` faces the start all over is not proved.
+    Unproved {
+        /// The body.
+        body: usize,
+        /// Its face.
+        face: usize,
+    },
+    /// Part of the profile starts inside a body and part outside.
+    Mixed,
+    /// No solid body lies in the prism's way.
+    NoBody,
+}
+
+/// The largest length or distance a build takes (mm, exclusive): a revolve-to-plane tool or a
+/// half-space box past it is refused, and the refusal names it in the design's unit.
+pub const BUILD_PARAMETER_LIMIT: f64 = 1e7;
+
+/// Where primitives start their circles (radians from the frame's x axis).
+pub const SEAM_ANGLE: f64 = 0.6131;
+
+/// A revolve to the extremum of signed distance from the target plane
+/// (`revolve_plane::sweep_to_plane`), and which side of the plane the profile starts on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extremum {
+    /// Radians, in `(0, 2π)`.
+    pub radians: f64,
+    /// The profile starts on the positive side of the plane.
+    pub start_positive: bool,
+}
+
+/// What a revolve to a plane builds when neither half-turn through the axis lands its end cap on
+/// the plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fallback {
+    /// Sweep to this extremum and trim.
+    Extremum(Extremum),
+    /// The plane is nearer the profile than a revolve can build.
+    TooClose,
+    /// The profile already lies in the plane.
+    ProfileInPlane,
+    /// The orbit never meets the plane.
+    OutOfReach,
+}
+
+/// How to revolve one outer loop onto a target plane (`revolve_plane::sweep_to_plane`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SweepToPlane {
+    /// The plane contains the axis. `attempts` are `(radians, end cap faces the positive
+    /// normal)`. `fallback` is used when neither end cap lands on the plane.
+    ThroughAxis {
+        /// The two candidate sweeps.
+        attempts: [(f64, bool); 2],
+        /// Used when neither attempt's end cap is on the plane.
+        fallback: Fallback,
+    },
+    /// Sweep to this extremum of signed distance.
+    Extremum(Extremum),
+    /// Every point of the profile is on the axis.
+    OnAxis,
+    /// The profile already lies in the plane.
+    ProfileInPlane,
+    /// The plane is nearer the profile than a revolve can build.
+    TooClose,
+    /// The orbit never meets the plane.
+    OutOfReach,
+    /// The axis direction is zero or not finite.
+    Invalid,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RadiusSpline;
+
+    fn law(n: u32, radius: impl Fn(f64) -> f64) -> Vec<[f64; 3]> {
+        (0..=n).map(|i| f64::from(i) / f64::from(n)).map(|s| [s, radius(s), radius(s)]).collect()
+    }
+
+    /// A law followed through some of its points keeps within the tolerance of all of them: a
+    /// straight one by its ends, a parabola, a corner and an arc (radius 26 over a chord of 20)
+    /// through more, in no more control radii than a round's law may have.
+    #[test]
+    fn a_law_followed_keeps_within_the_tolerance_of_its_points() {
+        let parabola = |s: f64| 2.0 + 8.0 * (s - 0.5) * (s - 0.5);
+        let corner = |s: f64| 2.0 + (s - 0.37).abs();
+        for (name, pts) in [
+            ("straight", law(128, |s| 2.0 + 2.0 * s)),
+            ("parabola", law(128, parabola)),
+            ("corner", law(100, corner)),
+            ("arc", law(128, |s: f64| 28.0 - (676.0 - (20.0 * s - 10.0) * (20.0 * s - 10.0)).sqrt())),
+        ] {
+            let spline = RadiusSpline::following(&pts, 1e-3).unwrap().unwrap();
+            assert!(spline.radii.len() <= 100, "{name}: {} control radii", spline.radii.len());
+            for [s, r, _] in pts {
+                let got = spline.eval(s);
+                assert!((got - r).abs() <= 1e-3 + 1e-12, "{name} at {s}: {got} vs {r}");
+            }
+        }
+    }
+
+    /// A smooth law read at points so far apart that it bends off the straight line between two by
+    /// more than the tolerance is still a smooth one, near the law between the points too: the
+    /// arch 5 - 10.4 (s - 1/2)² at 57 points bends 10.4 / 56² / 4 = 8e-4 off, times the 2 its edge
+    /// lies out per radius. A corner stays one of straight pieces, or cubics that keep to it.
+    #[test]
+    fn a_smooth_law_of_points_far_apart_stays_smooth() {
+        let arch = |s: f64| 5.0 - 10.4 * (s - 0.5) * (s - 0.5);
+        let pts: Vec<[f64; 3]> = law(56, arch).into_iter().map(|[s, r, _]| [s, r, 2.0 * r]).collect();
+        let spline = RadiusSpline::following(&pts, 1e-3).unwrap().unwrap();
+        assert_eq!(spline.degree, 3, "{} control radii", spline.radii.len());
+        for s in (0..=1000).map(|i| f64::from(i) / 1000.0) {
+            assert!((spline.eval(s) - arch(s)).abs() <= 5e-4 + 1e-12, "at {s}: {} vs {}", spline.eval(s), arch(s));
+        }
+        let corner = |s: f64| 2.0 + (s - 0.4).abs();
+        let spline = RadiusSpline::following(&law(50, corner), 1e-3).unwrap().unwrap();
+        for s in (0..=1000).map(|i| f64::from(i) / 1000.0) {
+            assert!((spline.eval(s) - corner(s)).abs() <= 2e-3, "at {s}: {} vs {}", spline.eval(s), corner(s));
+        }
+    }
+
+    /// A law that turns more often than 100 points can follow gives none; points out of order,
+    /// and radii that are not positive, are refused.
+    #[test]
+    fn a_law_that_bends_too_often_is_not_followed() {
+        let saw = law(1000, |s| 2.0 + f64::from((s * 1000.0).round() as u32 % 2));
+        assert!(RadiusSpline::following(&saw, 1e-3).unwrap().is_none());
+        assert!(RadiusSpline::following(&[[0.5, 1.0, 1.0], [0.0, 1.0, 1.0]], 1e-3).is_err());
+        assert!(RadiusSpline::following(&[[0.0, 1.0, 1.0], [1.0, 0.0, 0.0]], 1e-3).is_err());
+        assert!(RadiusSpline::following(&[[0.0, 1.0, 1.0], [0.9, 1.0, 1.0]], 1e-3).is_err());
+    }
 }

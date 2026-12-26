@@ -261,17 +261,12 @@ fn group_by_targets(tools: Vec<Traced>, shown: &ModelState, scope: &[String]) ->
     if targets.len() < 2 || tools.len() < 2 {
         return Ok(vec![tools]);
     }
-    let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
     let mut met: Vec<Vec<usize>> = vec![Vec::new(); tools.len()];
     for (ti, target) in targets.iter().enumerate() {
-        let mut at = 0;
-        for chunk in bodies.chunks(1024) {
-            for (k, hit) in target.body.meets_each(chunk)?.into_iter().enumerate() {
-                if hit && let Some(m) = met.get_mut(at + k) {
-                    m.push(ti);
-                }
+        for (tool, hits) in tools.iter().zip(&mut met) {
+            if super::meets_for_modelling(&target.body, &tool.body)? {
+                hits.push(ti);
             }
-            at += chunk.len();
         }
     }
     let mut groups: BTreeMap<Vec<usize>, Vec<Traced>> = BTreeMap::new();
@@ -351,4 +346,29 @@ fn refuse_free_form_cell(ss: &SolvedSketch) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raised_cells_group_by_each_contained_target_region() {
+        let cube = |origin: Vec3, span: f64| kernel::box_solid(origin, origin + Vec3::new(span, span, span)).unwrap();
+        let mut shown = ModelState::default();
+        let mut tools = Vec::new();
+        for (name, x) in [("A", 0.0), ("B", 40.0)] {
+            let remote = cube(Vec3::new(x, 20.0, 0.0), 5.0);
+            let inner = cube(Vec3::new(x + 2.0, 2.0, 2.0), 6.0);
+            let target = kernel::join_apart(&[remote, inner]).unwrap().unwrap();
+            assert_eq!(target.material_region_count(), 2);
+            shown.bodies.push(ModelBody::new(name.into(), target, 1));
+            tools.push(Traced::unnamed(cube(Vec3::new(x, 0.0, 0.0), 10.0)));
+        }
+
+        // Each cell encloses one region of a different target, without boundary contact.
+        // Packing them into one tool would join both targets to that tool.
+        let groups = group_by_targets(tools, &shown, &["A".into(), "B".into()]).unwrap();
+        assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    }
 }

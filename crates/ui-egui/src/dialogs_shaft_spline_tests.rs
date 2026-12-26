@@ -753,3 +753,34 @@ fn a_saved_spline_opens_again_with_each_chamfer_type() {
         }
     }
 }
+
+/// Owner, 2026-12-17: a mode switch keeps what was typed. A Type switch keeps each row the two
+/// kinds share with the same meaning (teeth, diameters, rounds, fit), as typed; a row still at
+/// the dialog's start value keeps the new kind's own, and rows the kinds do not share (module,
+/// tooth width, flank angle, an involute's side clearance) stay with their kind.
+#[test]
+fn a_type_switch_keeps_the_rows_typed_that_both_kinds_have() {
+    let doc = Document::new("spline");
+    let mut s = Spline::new(&doc);
+    s.kind = 1;
+    for (key, text) in [("teeth", "8"), ("major_diameter", "32 mm"), ("root_round", "0.2 mm"), ("tooth_width", "7 mm"), ("side_clearance", "0.08 mm")]
+    {
+        s.set(key, text);
+    }
+    s.kind = 2;
+    s.switched_from(1, &doc);
+    for (key, text) in [("teeth", "8"), ("major_diameter", "32 mm"), ("root_round", "0.2 mm"), ("side_clearance", "0.08 mm")] {
+        assert_eq!(s.value(key), text, "Straight -> Serration: {key}");
+    }
+    assert_eq!(s.value("minor_diameter"), "18.8 mm", "untyped: the serration's own");
+    assert_eq!(s.value("flank_angle"), "90 deg");
+    s.set("teeth", "40");
+    s.kind = 0;
+    s.switched_from(2, &doc);
+    assert_eq!(s.value("teeth"), "40", "Serration -> Involute: the teeth");
+    assert_eq!(s.value("side_clearance"), "0.06 mm", "an involute's side clearance means another thing");
+    assert_eq!(s.value("module"), "1.5 mm");
+    s.kind = 1;
+    s.switched_from(0, &doc);
+    assert_eq!((s.value("teeth"), s.value("tooth_width"), s.value("major_diameter")), ("40", "7 mm", "32 mm"), "back on Straight");
+}

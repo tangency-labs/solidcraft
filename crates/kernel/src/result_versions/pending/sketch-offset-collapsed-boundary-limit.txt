@@ -1,1 +1,0 @@
-sketch: a sketch link that intersects or projects onto an offset surface takes the one-sided limit at a pole of its base (#13610)

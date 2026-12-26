@@ -89,7 +89,9 @@ impl Session {
         }
         #[cfg(test)]
         probe(doc.occurrences.len() + doc.components.len());
-        let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
+        // Welded parts move as one: each weld between two placements is a rigid joint of the chain.
+        let welded = doc.weld_joints(&self.model.state(), &[]);
+        let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).chain(&welded).collect();
         let mut by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut around: HashMap<u64, Vec<u64>> = HashMap::new();
         for id in std::iter::once(dragged).chain(joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence])) {

@@ -1,1 +1,0 @@
-boolean: a ball joined to a round post whose wall runs through the ball's pole is built at sizes where it was refused (#31802)

@@ -5,6 +5,7 @@ use solidcraft_geom::bspline::CurveN;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::curves::{RationalCurveRef, RimPiece};
+use solidcraft_kernel::api::record::brep::Curve;
 use std::sync::Arc;
 
 /// A fitted restriction as the kernel's rim gap proofs borrow it.
@@ -195,6 +196,39 @@ impl EdgeCurve {
         placed.bounds = corners.into_iter().collect();
         placed.placement = placement.clone();
         Ok(placed)
+    }
+
+    /// The fraction at `distance` mm of exact arc length from the edge's start, or from its end.
+    /// `None` when the edge is shorter than that.
+    pub fn fraction_at_distance(&self, mut distance: f64, from_end: bool) -> Result<Option<f64>> {
+        let pieces = self.rational_pieces()?;
+        let (mut at, stop) = if from_end { (1.0, 0.0) } else { (0.0, 1.0) };
+        while at != stop {
+            // Pieces of the two incident charts overlap: follow the one that runs on furthest.
+            let far = |range: &[f64; 2]| range[usize::from(!from_end)];
+            let (range, curve) = pieces
+                .iter()
+                .filter(|(range, _)| (range[0] - 1e-12..=range[1] + 1e-12).contains(&at))
+                .min_by(|(a, _), (b, _)| (far(a) - stop).abs().total_cmp(&(far(b) - stop).abs()))
+                .filter(|(range, _)| (far(range) - at).abs() > 1e-12)
+                .ok_or_else(|| invalid("source edge has no fitted curve at the requested distance"))?;
+            let ([first, last], [start, end]) = match curve.knots.as_slice() {
+                [start, .., end] if end > start => (*range, [*start, *end]),
+                _ => return Err(invalid("source edge has an invalid parameter interval")),
+            };
+            let parameter = |fraction: f64| start + (end - start) * ((fraction - first) / (last - first)).clamp(0.0, 1.0);
+            let span = [parameter(at).min(parameter(far(range))), parameter(at).max(parameter(far(range)))];
+            let form = Curve::RationalSpline { knots: curve.knots.clone(), homogeneous: curve.ctrl.clone() };
+            let length = solidcraft_kernel::curves::arc_length(&form, Some(span)).map_err(|error| invalid(error.to_string()))?;
+            if distance <= length {
+                let sample = solidcraft_kernel::curves::point_at_arc_length(&form, Some(span), from_end, distance)
+                    .map_err(|error| invalid(error.to_string()))?;
+                return Ok(Some(first + (last - first) * (sample.parameter - start) / (end - start)));
+            }
+            distance -= length;
+            at = if (far(range) - stop).abs() <= 1e-12 { stop } else { far(range) };
+        }
+        Ok(None)
     }
 
     pub fn bounds(&self) -> solidcraft_geom::Aabb3 {

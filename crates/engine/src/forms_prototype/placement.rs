@@ -82,16 +82,20 @@ impl Form {
             .collect()
     }
     pub fn set(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool) -> Result<()> {
+        // Moving every point places the whole Form, frozen points included.
         if self.try_rigid(indices, positions, checkpoint, false)? {
             return Ok(());
         }
-        self.set_local(indices, &self.local_targets(positions), checkpoint)
+        let (indices, positions) = self.without_frozen(indices, positions)?;
+        self.set_local(&indices, &self.local_targets(&positions), checkpoint)
     }
     pub fn set_surface(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool) -> Result<()> {
+        // Moving every point places the whole Form, frozen points included.
         if self.try_rigid(indices, positions, checkpoint, true)? {
             return Ok(());
         }
-        self.set_surface_local(indices, &self.local_targets(positions), checkpoint)
+        let (indices, positions) = self.without_frozen(indices, positions)?;
+        self.set_surface_local(&indices, &self.local_targets(&positions), checkpoint)
     }
     fn try_rigid(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, surface: bool) -> Result<bool> {
         if self.profile.is_some() {
@@ -139,17 +143,21 @@ impl Form {
             }
         }
         if let Some(symmetry) = &mut definition.symmetry {
-            let skewed = "this scale would skew the mirror plane; disable symmetry before applying it";
-            if symmetry.normal.is_some() {
-                let plane = symmetry.plane().map_err(error)?.mapped(local).ok_or_else(|| error(skewed))?;
-                *symmetry = Symmetry::of(plane, std::mem::take(&mut symmetry.partners));
+            let skewed = if symmetry.circular.is_some() {
+                "this scale would skew the circular symmetry; disable symmetry before applying it"
+            } else {
+                "this scale would skew the mirror plane; disable symmetry before applying it"
+            };
+            if symmetry.normal.is_some() || symmetry.circular.is_some() {
+                let map = symmetry.map().map_err(error)?.mapped(local).ok_or_else(|| error(skewed))?;
+                *symmetry = Symmetry::of(map, std::mem::take(&mut symmetry.partners));
             } else {
                 let axis = [Vec3::X, Vec3::Y, Vec3::Z].get(symmetry.axis).copied().ok_or_else(|| error("invalid symmetry axis"))?;
                 symmetry.origin *= solidcraft_kernel::form_maths::component_along(local(axis), axis);
             }
-            let plane = symmetry.plane().map_err(error)?;
+            let map = symmetry.map().map_err(error)?;
             for (i, &j) in symmetry.partners.iter().enumerate() {
-                if plane.reflect(definition.cage.point(i).map_err(error)?).dist(definition.cage.point(j).map_err(error)?) > 2e-6 {
+                if map.point(definition.cage.point(i).map_err(error)?, 1).dist(definition.cage.point(j).map_err(error)?) > 2e-6 {
                     return Err(error(skewed));
                 }
             }
@@ -161,6 +169,7 @@ impl Form {
             return Err(error("scaled Form controls must remain within 100000 mm"));
         }
         definition.placement = placement;
-        self.adopt_definition(definition, checkpoint)
+        // Scaling the whole Form moves its frozen points with it.
+        self.adopt_definition(definition, checkpoint, false)
     }
 }

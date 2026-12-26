@@ -1,1 +1,0 @@
-offset: a Move or Offset Face whose put-back re-blends a constant-radius round or chamfer with exact section symmetry checks one section and lifts it along the edge instead of solving every station, so those faces move by rounding (#25587)

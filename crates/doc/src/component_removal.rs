@@ -44,7 +44,7 @@ impl Document {
     }
 
     /// The joints held from a Capture Position marker at or after the history marker.
-    fn joints_waiting_for_marker(&self) -> Vec<u64> {
+    pub fn joints_waiting_for_marker(&self) -> Vec<u64> {
         let Some(marker) = self.marker else { return Vec::new() };
         self.assembly
             .joints
@@ -70,22 +70,32 @@ impl Document {
 
     /// Drop everything the design records by body name for the deleted bodies `gone`: materials,
     /// appearances, offsets, print faces, plastic rules, collision shapes, edge display and the
-    /// configuration columns. A later body may take one of those names and must start without
+    /// configuration columns, and its place in a body folder or the browser's order. A later body may take one of those names and must start without
     /// them. The caller leaves out the names a remaining body still holds.
     pub fn forget_bodies(&mut self, gone: &BTreeSet<String>) {
         self.body_offsets.retain(|name, _| !gone.contains(name));
         self.drop_body_records(gone);
         self.remove_configuration_bodies(gone);
+        let gone_item = |e: &crate::BrowserEntry| e.as_item().is_some_and(|k| gone.contains(k));
+        for g in self.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {
+            g.items.retain(|e| !gone_item(e));
+        }
+        for list in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")).map(|(_, v)| v) {
+            list.retain(|e| !gone_item(e));
+        }
+        self.browser_order.retain(|key, list| !key.ends_with("/bodies") || !list.is_empty());
     }
 
     fn drop_body_records(&mut self, gone: &BTreeSet<String>) {
         self.materials.retain(|name, _| !gone.contains(name));
         self.file_materials.retain(|name, _| !gone.contains(name));
         self.appearances.bodies.retain(|name, _| !gone.contains(name));
+        self.identification.bodies.retain(|name, _| !gone.contains(name));
         self.appearances.faces.retain(|face| !gone.contains(&face.body));
         self.collision_shapes.retain(|name, _| !gone.contains(name));
         self.edgeless_bodies.retain(|name| !gone.contains(name));
         self.triangle_edge_bodies.retain(|name| !gone.contains(name));
+        self.massless_bodies.retain(|name| !gone.contains(name));
         self.print_faces.retain(|name, _| !gone.contains(name));
         self.plastic.assigned.retain(|name, _| !gone.contains(name));
     }
@@ -210,6 +220,11 @@ impl Document {
         self.body_components.retain(|_, c| !inside.contains(c));
         // A part's images and decals go with it: with the component gone they have no place to show.
         self.canvases.retain(|c| !removed_components.contains(&c.component));
+        // So do its annotation planes and the notes written on the part or on one of those planes.
+        let gone_planes: BTreeSet<u64> = self.annotations.planes.iter().filter(|p| removed_components.contains(&p.component)).map(|p| p.id).collect();
+        self.annotations.planes.retain(|p| !gone_planes.contains(&p.id));
+        self.annotations.standards.retain(|c, _| !removed_components.contains(c));
+        self.notes.retain(|n| !removed_components.contains(&n.component) && !n.plane.is_some_and(|p| gone_planes.contains(&p)));
         let surviving: BTreeSet<String> =
             self.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(self.body_components.keys().cloned()).collect();
         {
@@ -241,6 +256,7 @@ impl Document {
             }
         }
         self.components.retain(|c| !removed_components.contains(&c.id));
+        self.identification.assemblies.retain(|id, _| !removed_components.contains(id));
         for c in self.components.iter_mut() {
             if let Some(up) = kept_up.get(&c.id) {
                 c.parent = *up;
@@ -301,38 +317,48 @@ impl Document {
             return Ok((Vec::new(), BTreeSet::new()));
         }
         let joints_before: BTreeSet<u64> = self.assembly.joints.iter().map(|j| j.id).collect();
-        let component_of: std::collections::HashMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.component)).collect();
+        // Which listings of each pattern's `components` copy from a removed seed, read before any
+        // is changed: a component listed twice (#34451) loses only the listing of the one removed.
+        let lost_listings: std::collections::HashMap<u64, Vec<bool>> = self
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FeatureKind::Pattern { components, seeds, .. } if seeds.iter().any(|s| occurrences.contains(s)) => {
+                    let lost = (0..components.len())
+                        .map(|l| self.pattern_seed_at(components, seeds, l).is_some_and(|o| occurrences.contains(&o.id) && seeds.contains(&o.id)))
+                        .collect();
+                    Some((f.id, lost))
+                }
+                _ => None,
+            })
+            .collect();
         let mut doomed = Vec::new();
         let mut copies_gone = BTreeSet::new();
         for f in &mut self.features {
             let FeatureKind::Pattern { components, occurrences: copies, seeds, .. } = &mut f.kind else { continue };
-            let lost: BTreeSet<u64> = seeds
-                .iter()
-                .filter(|seed| occurrences.contains(*seed))
-                .filter_map(|seed| component_of.get(seed).copied())
-                .filter(|c| components.contains(c))
-                .collect();
-            if lost.is_empty() {
+            let Some(lost) = lost_listings.get(&f.id) else { continue };
+            if !lost.iter().any(|l| *l) {
                 continue;
             }
-            if components.iter().all(|c| lost.contains(c)) {
+            if lost.iter().all(|l| *l) {
                 doomed.push(f.id);
                 continue;
             }
-            // Each component's copies are a block of the same length, in the order of `components`;
+            // Each listing's copies are a block of the same length, in the order of `components`;
             // a copy in no block is not kept, as `reconcile_component_patterns` drops it.
             let per = copies.len().checked_div(components.len()).unwrap_or(0);
             let mut kept_copies = Vec::new();
             for (i, copy) in copies.iter().enumerate() {
-                match components.get(i.checked_div(per).unwrap_or(usize::MAX)) {
-                    Some(component) if !lost.contains(component) => kept_copies.push(*copy),
+                match i.checked_div(per).and_then(|listing| lost.get(listing)) {
+                    Some(false) => kept_copies.push(*copy),
                     _ => {
                         copies_gone.insert(*copy);
                     }
                 }
             }
             *copies = kept_copies;
-            components.retain(|c| !lost.contains(c));
+            let mut listing = lost.iter();
+            components.retain(|_| listing.next().is_some_and(|l| !*l));
             seeds.retain(|seed| !occurrences.contains(seed));
         }
         let deleted = if doomed.is_empty() { Vec::new() } else { self.delete_features(&doomed)? };
@@ -376,6 +402,7 @@ impl Document {
             tree.flexible.retain(|occurrence, _| !occurrences.contains(occurrence));
             tree.nested.retain(|occurrence| !occurrences.contains(occurrence));
         }
+        self.remove_configuration_occurrences(occurrences);
         self.occurrences.retain(|o| !occurrences.contains(&o.id));
         if !joints.is_empty() {
             let removed: Vec<u64> = joints.iter().copied().collect();

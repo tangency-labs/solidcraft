@@ -195,9 +195,58 @@ fn strings_are_utf8(version: &str) -> bool {
 }
 
 /// The DXF file `bytes` as text for the reader: a binary DXF read into ASCII groups, any other
-/// file as text (bytes that are not UTF-8 replaced, as before).
+/// file as text (see [`ascii_to_text`]).
 pub fn dxf_text_from_bytes(bytes: &[u8]) -> Result<String> {
-    if is_binary_dxf(bytes) { binary_to_text(bytes) } else { Ok(String::from_utf8_lossy(bytes).into_owned()) }
+    if is_binary_dxf(bytes) { binary_to_text(bytes) } else { Ok(ascii_to_text(bytes)) }
+}
+
+/// An ASCII DXF's bytes as text. A drawing older than AutoCAD 2007 (`$ACADVER` before AC1021)
+/// stores its text in the code page its header declares (`$DWGCODEPAGE`), as a binary one does,
+/// so a line that is not UTF-8 is read in that page (`Müller` in Windows-1252, not `M\u{FFFD}ller`).
+/// A line that is UTF-8 stays as it is, and without a known code page bytes that are not UTF-8
+/// are replaced.
+fn ascii_to_text(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let Some(page) = declared_code_page(bytes) else { return String::from_utf8_lossy(bytes).into_owned() };
+    let mut out = String::with_capacity(bytes.len());
+    // A line break is never a trail byte of the double-byte pages, so a line decodes on its own.
+    let mac = crate::carriage_return_ends_lines(bytes);
+    for line in bytes.split_inclusive(|b| *b == b'\n' || (mac && *b == b'\r')) {
+        match std::str::from_utf8(line) {
+            Ok(text) => out.push_str(text),
+            Err(_) => out.push_str(&page.decode_without_bom_handling(line).0),
+        }
+    }
+    out
+}
+
+/// The code page an ASCII DXF's header declares for its text, unless its version stores UTF-8.
+/// Only the first section is looked at: the header is the file's first section, and a file
+/// without one stops at the end of its first.
+fn declared_code_page(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    // A group code reads as the ASCII reader reads it: `009` is 9.
+    let group = |code: &[u8]| std::str::from_utf8(code).ok().and_then(|c| c.parse::<i32>().ok());
+    let mut lines = crate::byte_lines(bytes).map(<[u8]>::trim_ascii);
+    let (mut page, mut utf8_version) = (None, false);
+    while let (Some(code), Some(value)) = (lines.next(), lines.next()) {
+        match (group(code), value) {
+            (Some(0), b"ENDSEC") => break,
+            (Some(9), b"$DWGCODEPAGE") => {
+                if let (Some(3), Some(name)) = (lines.next().and_then(group), lines.next()) {
+                    page = std::str::from_utf8(name).ok().and_then(code_page);
+                }
+            }
+            (Some(9), b"$ACADVER") => {
+                if let (Some(1), Some(version)) = (lines.next().and_then(group), lines.next()) {
+                    utf8_version = std::str::from_utf8(version).is_ok_and(strings_are_utf8);
+                }
+            }
+            _ => {}
+        }
+    }
+    page.filter(|_| !utf8_version)
 }
 
 #[cfg(test)]
@@ -351,6 +400,39 @@ pub(crate) mod tests {
         assert!(drawing("DOS437", b"M\xfcller").contains("\n1\nM\u{fffd}ller\n"));
     }
 
+    /// An ASCII DXF reads its text in the declared code page too: AutoCAD writes a release 2004 or
+    /// older drawing's `Müller` as the Windows-1252 byte `FC`, which is not UTF-8.
+    #[test]
+    fn an_ascii_dxf_reads_text_in_its_declared_code_page() {
+        let drawing = |header: &str, label: &[u8]| {
+            let mut bytes = format!("0\r\nSECTION\r\n2\r\nHEADER\r\n{header}0\r\nENDSEC\r\n0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nTEXT\r\n10\r\n0\r\n20\r\n0\r\n40\r\n2\r\n1\r\n").into_bytes();
+            bytes.extend_from_slice(label);
+            bytes.extend_from_slice(b"\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n");
+            dxf_text_from_bytes(&bytes).unwrap()
+        };
+        let page = |version: &str, page: &str| format!("9\r\n$ACADVER\r\n1\r\n{version}\r\n9\r\n$DWGCODEPAGE\r\n3\r\n{page}\r\n");
+        let text = drawing(&page("AC1015", "ANSI_1252"), b"M\xfcller");
+        assert!(text.contains("\r\n1\r\nMüller\r\n"), "{text:?}");
+        let geom = crate::read_dxf(&text).unwrap();
+        assert!(matches!(geom.as_slice(), [crate::Geom2::Text { text, .. }] if text == "Müller"), "{geom:?}");
+        // The page of another script, and one the drawing declares before its version.
+        assert!(drawing(&page("AC1009", "ANSI_1251"), b"\xcf\xe8\xf2").contains("\r\n1\r\nПит\r\n"));
+        assert!(drawing("9\r\n$DWGCODEPAGE\r\n3\r\nANSI_1252\r\n", b"M\xfcller").contains("Müller"), "no version");
+        // A line that is UTF-8 stays UTF-8 beside one that is not.
+        let mixed = drawing(&page("AC1015", "ANSI_1252"), b"\xc3\x98\r\n3\r\nM\xfc");
+        assert!(mixed.contains("\r\n1\r\n\u{d8}\r\n3\r\nM\u{fc}\r\n"), "{mixed:?}");
+        // Text of AutoCAD 2007 or later is UTF-8 whatever page it declares, and an unknown or
+        // missing page reads as before.
+        assert!(drawing(&page("AC1021", "ANSI_1252"), b"M\xfcller").contains("M\u{fffd}ller"));
+        assert!(drawing(&page("AC1015", "DOS437"), b"M\xfcller").contains("M\u{fffd}ller"));
+        assert!(drawing("", b"M\xfcller").contains("M\u{fffd}ller"));
+        assert!(drawing(&page("AC1015", "ANSI_1252"), "Müller".as_bytes()).contains("Müller"), "UTF-8 stays UTF-8");
+        // Group codes the ASCII reader takes as the same number (`009`, `003`, `001`) read the same here.
+        let padded = |version: &str, page: &str| format!("009\r\n$ACADVER\r\n001\r\n{version}\r\n009\r\n$DWGCODEPAGE\r\n003\r\n{page}\r\n");
+        assert!(drawing(&padded("AC1015", "ANSI_1252"), b"M\xfcller").contains("Müller"), "padded codes, old version");
+        assert!(drawing(&padded("AC1021", "ANSI_1252"), b"M\xfcller").contains("M\u{fffd}ller"), "padded codes, UTF-8 version");
+    }
+
     #[test]
     fn a_damaged_binary_dxf_is_an_error_not_a_crash() {
         let whole = sample(true);
@@ -378,5 +460,19 @@ pub(crate) mod tests {
             }
             let _ = binary_to_text(&b);
         }
+    }
+
+    #[test]
+    fn an_old_ascii_dxf_with_carriage_return_line_ends_keeps_its_code_page() {
+        let mut bytes = b"0\rSECTION\r2\rHEADER\r9\r$ACADVER\r1\rAC1015\r9\r$DWGCODEPAGE\r3\rANSI_1252\r0\rENDSEC\r1\rM".to_vec();
+        bytes.extend([0xfc]);
+        bytes.extend(b"ller\r0\rEOF\r");
+        let text = dxf_text_from_bytes(&bytes).unwrap();
+        assert!(text.contains("\rM\u{fc}ller\r"), "{text:?}");
+        // A CR and LF further down the header is one line end, not two.
+        let at = bytes.windows(8).position(|w| w == b"SECTION\r").unwrap() + 8;
+        bytes.insert(at, b'\n');
+        let text = dxf_text_from_bytes(&bytes).unwrap();
+        assert!(text.contains("\rM\u{fc}ller\r"), "{text:?}");
     }
 }

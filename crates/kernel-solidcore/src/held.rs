@@ -353,25 +353,9 @@ pub(crate) fn mesh_of(
     })
 }
 
-/// Where the record of held bodies was read, and how often ([`record_reads`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RecordReads {
-    /// Records made from held bodies: one for each body whose record was read.
-    pub conversions: u64,
-    /// Reads of a held body's record, a body's first included.
-    pub reads: u64,
-    /// By the line that read: `(file, line, reads, conversions)`, by file and line.
-    pub sites: Vec<RecordReadSite>,
-}
-
-/// One line that read the record of held bodies ([`RecordReads::sites`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordReadSite {
-    pub file: &'static str,
-    pub line: u32,
-    pub reads: u64,
-    pub conversions: u64,
-}
+/// Where the record of held bodies was read, and how often ([`record_reads`]): kernel-api's values,
+/// so a build with no kernel names them too.
+pub use solidcraft_kernel_api::held::{RecordReadSite, RecordReads};
 
 static SITES: Mutex<BTreeMap<(&'static str, u32), (u64, u64)>> = Mutex::new(BTreeMap::new());
 
@@ -567,6 +551,87 @@ mod tests {
         }
     }
 
+    /// A held body's probe is its kernel's: a kernel that gives no probe session refuses it as
+    /// not supported, naming itself, without reading the body back as a record (no solidcore
+    /// form is made to answer for it) and without running the caller's session.
+    #[test]
+    fn a_probe_of_a_held_body_its_kernel_gives_no_session_for_is_refused_naming_it() {
+        use solidcraft_kernel_api::Probes;
+        let (_, held) = held_box();
+        let mut ran = false;
+        let e = crate::backend::Solidcore
+            .probe(&held, "wall scan", |p| {
+                ran = true;
+                p.zone_tolerance()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not supported") && e.contains("wall scan") && e.contains("loopback"), "{e}");
+        assert!(!ran, "the session ran on another kernel's form");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the probe read the record: {:?}", record_reads().sites);
+        assert!(!held.holds_kernel_form(), "the probe made a solidcore form of the body");
+    }
+
+    /// A kernel that gives a probe session answers the caller's session with its own answers,
+    /// and its body is still never read back as a record.
+    #[test]
+    fn a_probe_of_a_held_body_is_answered_by_its_kernels_session() {
+        use solidcraft_kernel_api::{BodyProbe, PointMaterial, ProbeHit, Probes, WallQuery, WallScan};
+        struct Session;
+        struct Solid;
+        impl PointMaterial for Solid {
+            fn material_at(&mut self, _p: [f64; 3], _tolerance: f64) -> Option<bool> {
+                Some(true)
+            }
+        }
+        impl BodyProbe for Session {
+            fn zone_tolerance(&mut self) -> f64 {
+                0.125
+            }
+            fn ray_hits(&mut self, _origin: [f64; 3], _direction: [f64; 3]) -> Option<Vec<ProbeHit>> {
+                Some(vec![ProbeHit { face: Some(3), point: [1.0, 2.0, 3.0], distance: 4.0 }])
+            }
+            fn outward_normal(&mut self, _face: usize, _p: [f64; 3]) -> Option<[f64; 3]> {
+                None
+            }
+            fn lies_on_face(&mut self, _face: usize, _p: [f64; 3], _tolerance: f64) -> bool {
+                false
+            }
+            fn classifier(&mut self) -> Box<dyn PointMaterial + '_> {
+                Box::new(Solid)
+            }
+            fn wall_scan(&mut self, _q: &WallQuery) -> Option<WallScan> {
+                None
+            }
+        }
+        #[derive(Debug)]
+        struct Prober(Brep);
+        impl HeldBody for Prober {
+            fn backend(&self) -> BackendId {
+                BackendId("prober")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn probe(&self, _call: &'static str, f: &mut dyn FnMut(&mut dyn BodyProbe)) -> Option<Result<(), BackendError>> {
+                f(&mut Session);
+                Some(Ok(()))
+            }
+        }
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = Body::held(Arc::new(Prober(solid.record().clone())));
+        let (tolerance, hits, inside) = crate::backend::Solidcore
+            .probe(&held, "wall scan", |p| (p.zone_tolerance(), p.ray_hits([0.0; 3], [0.0, 0.0, 1.0]), p.classifier().material_at([0.0; 3], 0.0)))
+            .unwrap();
+        assert_eq!(tolerance, 0.125);
+        assert_eq!(hits, Some(vec![ProbeHit { face: Some(3), point: [1.0, 2.0, 3.0], distance: 4.0 }]));
+        assert_eq!(inside, Some(true));
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the probe read the record: {:?}", record_reads().sites);
+    }
+
     fn held_box() -> (Body, Body) {
         let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let held = Body::held(Arc::new(Loopback(solid.record().clone())));
@@ -620,6 +685,15 @@ mod tests {
         let (a, b) = (crate::measure_mass(&solid).unwrap(), crate::measure_mass(&held).unwrap());
         assert_eq!(a.volume.to_bits(), b.volume.to_bits());
         assert!(held.held_record_reads().is_some_and(|(made, _)| made));
+        let expected = solid.faces(0.01).unwrap();
+        let received = held.faces(0.01).unwrap();
+        assert_eq!((received.len(), held.edge_count(), held.vertex_count()), (6, 12, 8));
+        for (index, (got, want)) in received.iter().zip(&expected).enumerate() {
+            assert_eq!(got.index, index);
+            assert!((got.area - want.area).abs() < 1e-8, "{got:?} vs {want:?}");
+            assert!(got.centroid.dist(want.centroid) < 1e-8, "{got:?} vs {want:?}");
+            assert_eq!(got.plane_normal, want.plane_normal, "face {index}");
+        }
     }
 
     #[test]
@@ -643,8 +717,19 @@ mod tests {
             fn as_any(&self) -> &dyn std::any::Any {
                 self
             }
+            fn meets(&self, _other: &dyn HeldBody, _tol: f64) -> Option<Result<bool, BackendError>> {
+                Some(Ok(true))
+            }
         }
         let held = Body::held(Arc::new(Refuses));
+        let faces = held.faces(0.01);
+        assert!(faces.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{faces:?}");
+        // Deriving the contact reach needs a size. An unavailable record must
+        // be reported on the first attempt as well as on later calls.
+        for _ in 0..2 {
+            let contact = held.meets(&held);
+            assert!(contact.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{contact:?}");
+        }
         assert!(held.record().faces.is_empty());
         assert!(crate::measure_mass(&held).is_err());
         let refused = crate::boolean(&held, &held_box().0, crate::BoolOp::Union);
@@ -1113,6 +1198,82 @@ mod tests {
         assert!(refusing.held_record_reads().is_some_and(|(made, _)| made), "the refusal had the record answer");
     }
 
+    /// Many points measured together on a body another kernel holds are its kernel's answers,
+    /// asked once a point as [`Body::face_distances_near`] asks it (#28832 review): the same faces
+    /// and distances as each point's own call, and the same face a point lies on or lies within
+    /// reach of, with no record made. A point the kernel gives no answer for is measured on the
+    /// record with the others, in its place.
+    #[test]
+    fn a_held_bodys_faces_at_many_points_are_its_kernels_point_by_point() {
+        use cad_geom::det::DetMath;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        #[derive(Debug)]
+        struct Counted {
+            solid: Body,
+            asked: AtomicUsize,
+            /// The kernel answers no point further along x than this one: the record does.
+            answers_to: f64,
+        }
+        impl HeldBody for Counted {
+            fn backend(&self) -> BackendId {
+                BackendId("counted")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.solid.record().clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn tolerance(&self) -> Option<f64> {
+                Some(self.solid.tolerance())
+            }
+            fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::topology::of_record(self.solid.record())))
+            }
+            fn face_distances(&self, point: [f64; 3], reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+                self.asked.fetch_add(1, Relaxed);
+                if point[0] > self.answers_to {
+                    return None;
+                }
+                let near = self.solid.face_distances_near(Vec3::from(point), reach);
+                Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
+            }
+        }
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let drilled = crate::boolean(&block, &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        // On, near and off the hole's wall and its rims, then the block's corners, a side, just
+        // over its top and away from it.
+        let mut pts: Vec<Vec3> = (0..80)
+            .map(|k: i32| {
+                let (t, d) = (f64::from(k) / 80.0 * std::f64::consts::TAU, [0.0, 1e-9, 1e-4, 0.03, 0.5][k as usize % 5]);
+                Vec3::new(5.0 + (3.0 + d) * t.det_cos(), 5.0 + (3.0 + d) * t.det_sin(), 30.0 * f64::from(k % 7) / 6.0)
+            })
+            .collect();
+        pts.extend([Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0), Vec3::new(0.0, 15.0, 15.0), Vec3::new(5.0, 15.0, 30.01), Vec3::new(50.0, 50.0, 50.0)]);
+        let tol = 0.05;
+        // Every point answered by the kernel, then those past x = 5 by the record.
+        for answers_to in [f64::INFINITY, 5.0] {
+            let kernel = Arc::new(Counted { solid: drilled.clone(), asked: AtomicUsize::new(0), answers_to });
+            let held = Body::held(kernel.clone());
+            let one: Vec<Vec<(usize, f64)>> = pts.iter().map(|p| held.face_distances_near(*p, tol).unwrap()).collect();
+            assert_eq!(kernel.asked.load(Relaxed), pts.len(), "answers_to {answers_to}");
+            let all = held.face_distances_near_each(&pts, tol, |near| near).unwrap();
+            assert_eq!(kernel.asked.load(Relaxed), 2 * pts.len(), "answers_to {answers_to}: the kernel asked once a point");
+            assert_eq!(all, one, "answers_to {answers_to}");
+            let at: Vec<Option<usize>> = pts.iter().map(|p| held.face_at_point(*p).unwrap()).collect();
+            let near: Vec<Option<(f64, usize)>> = pts.iter().map(|p| held.face_and_dist_at(*p, tol)).collect();
+            assert_eq!(held.faces_at_points(&pts).unwrap(), at, "answers_to {answers_to}");
+            assert_eq!(held.faces_and_dists_at(&pts, tol).unwrap(), near, "answers_to {answers_to}");
+            // Solidcore's own answers on the same shape.
+            assert_eq!(near, drilled.faces_and_dists_at(&pts, tol).unwrap(), "answers_to {answers_to}");
+            let (on, within) = (at.iter().flatten().count(), near.iter().flatten().count());
+            assert!(on > 20 && within > on && within < pts.len(), "answers_to {answers_to}: {on} on a face, {within} within reach");
+            let made = held.held_record_reads().is_some_and(|(made, _)| made);
+            assert_eq!(made, answers_to.is_finite(), "answers_to {answers_to}: {:?}", record_reads().sites);
+        }
+    }
+
     /// A body another kernel holds is shown and picked from that kernel's own answers: its
     /// triangles, its box and size, a ray's faces and a point's side. Its record is
     /// never made, so nothing of solidcore runs on it.
@@ -1450,5 +1611,96 @@ mod tests {
             assert_eq!(got.face_sources(), want.face_sources(), "piece {i}");
             assert_eq!(got.regularization_protected, want.regularization_protected, "piece {i}");
         }
+    }
+
+    /// A held box that names its faces, edges and vertices by ids offset from the record's
+    /// (faces from 100, edges from 1000, vertices from 5000) and measures its faces itself: a
+    /// held kernel whose ids are its own, so a canonical index taken for a kernel id finds no
+    /// face. Its record is made only when read.
+    #[derive(Debug)]
+    struct OffsetBox(StubBox);
+
+    const FACE_ID: u64 = 100;
+    const EDGE_ID: u64 = 1000;
+    const VERTEX_ID: u64 = 5000;
+
+    impl HeldBody for OffsetBox {
+        fn backend(&self) -> BackendId {
+            BackendId("offset")
+        }
+        fn export(&self) -> Result<Exported, BackendError> {
+            self.0.export()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn counts(&self) -> Option<(usize, usize)> {
+            self.0.counts()
+        }
+        fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+            use solidcraft_kernel_api::{HeldLoop, HeldShell};
+            let mut t = solidcraft_kernel_api::topology::of_record(&self.0.record);
+            for r in &mut t.regions {
+                for s in &mut r.shells {
+                    match s {
+                        HeldShell::Faces { faces, wires } => {
+                            faces.iter_mut().for_each(|f| f.0 += FACE_ID);
+                            wires.iter_mut().for_each(|e| *e += EDGE_ID);
+                        }
+                        HeldShell::Wire { edges } => edges.iter_mut().for_each(|e| *e += EDGE_ID),
+                        HeldShell::Vertex { vertex } => *vertex += VERTEX_ID,
+                    }
+                }
+            }
+            for f in &mut t.faces {
+                f.id += FACE_ID;
+                for l in &mut f.loops {
+                    match l {
+                        HeldLoop::Edges(uses) => uses.iter_mut().for_each(|u| u.0 += EDGE_ID),
+                        HeldLoop::Vertex(v) => *v += VERTEX_ID,
+                    }
+                }
+            }
+            for e in &mut t.edges {
+                e.id += EDGE_ID;
+                e.vertices = e.vertices.map(|v| v + VERTEX_ID);
+            }
+            Some(Ok(t))
+        }
+        fn face_area(&self, face: u64, _accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
+            // Its own face `face - FACE_ID`: the box's extent along the two axes in its plane.
+            let area = face.checked_sub(FACE_ID).and_then(|f| usize::try_from(f).ok()).and_then(|f| self.0.plane(f)).map(|(axis, _, _)| {
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                (self.0.hi[u] - self.0.lo[u]) * (self.0.hi[v] - self.0.lo[v])
+            });
+            Some(Ok(area))
+        }
+    }
+
+    /// What List Faces reads ([`Body::face_area`]) of a body another kernel holds is that kernel's
+    /// area, the face found by the kernel's own id (offset from the record's here), with no record
+    /// made: every face of a 1 x 2 x 3 box, whose faces' areas are 6, 3 and 2 in pairs.
+    #[test]
+    fn list_faces_areas_of_a_held_body_come_from_its_kernel_by_its_own_ids() {
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let Ok(stub) = held_stub_box(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0)) else { panic!("stub box") };
+        let inner = stub.held_body().and_then(|h| h.as_any().downcast_ref::<StubBox>()).unwrap();
+        let held = Body::held(Arc::new(OffsetBox(StubBox {
+            record: inner.record.clone(),
+            faces: inner.faces.clone(),
+            edges: inner.edges.clone(),
+            ..*inner
+        })));
+        let mut seen = Vec::new();
+        for f in 0..solid.face_count() {
+            let want = solid.face_area(f).unwrap().unwrap();
+            let got = held.face_area(f).unwrap().unwrap();
+            assert!((got - want).abs() <= 1e-9 * want, "face {f}: {got} for solidcore's {want}");
+            seen.push(got.round() as i64);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [2, 2, 3, 3, 6, 6]);
+        assert_eq!(held.face_area(solid.face_count()).unwrap(), None, "past the faces");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 }

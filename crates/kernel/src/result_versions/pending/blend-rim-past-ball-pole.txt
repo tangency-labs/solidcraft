@@ -1,1 +1,0 @@
-blend: fillet run-out fill using offset face mating does not keep a standalone closed edge whole whose offset runs round the other side of a face's UV space (#31454)

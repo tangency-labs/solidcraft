@@ -8,7 +8,7 @@
 use cad_values::Vec2;
 use solidcraft_doc::drawing::hatch::{Invalid, Pattern};
 use solidcraft_kernel::api::record::profile::line_family::{LineFamily, MAX_DASHES};
-use solidcraft_kernel::hatch::MAX_FAMILIES;
+use solidcraft_kernel::hatch::max_families;
 
 use crate::{IoError, Result};
 
@@ -96,7 +96,7 @@ pub fn read_pat(bytes: &[u8], options: PatImportOptions) -> Result<Vec<Pattern>>
             ));
         } else {
             let (pattern, _) = current.as_mut().ok_or_else(|| invalid(line_number, "family appears before a pattern header"))?;
-            if pattern.families.len() >= MAX_FAMILIES {
+            if pattern.families.len() >= max_families() {
                 return Err(invalid(line_number, "more than 64 families in one pattern"));
             }
             pattern.families.push(read_family(content, line_number, factor)?);
