@@ -371,9 +371,10 @@ pub(super) fn heal(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Opt
                         continue;
                     }
                     let Some(edge) = meeting(&mut shared, &mut asm, (own, across), x, y, mid, tol)? else { return Ok(None) };
-                    // Held no tighter than the edge it replaces, whose faces may meet only within
-                    // that, and its corners no tighter than it: they are on both faces within
-                    // `tol`, and a pcurve is proved within half its edge's tolerance.
+                    // The edge and its corners take over the tolerance of the edge replaced, whose faces
+                    // may meet only within that, but at most `2 * tol`: the new edge is on both faces
+                    // within `tol`, and a pcurve is proved within half its edge's tolerance, so a very
+                    // loose edge is replaced by a tighter one.
                     let was = asm.edges.get(u.edge as usize).map_or(0.0, |e| e.tolerance).min(2.0 * tol);
                     if let Some(e) = asm.edges.get_mut(edge.edge as usize) {
                         e.tolerance = e.tolerance.max(was);
