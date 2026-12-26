@@ -1629,6 +1629,13 @@ pub struct OpenParams {
     /// the command line and headless servers refuse it. Default: false.
     #[serde(default)]
     pub new_tab: Option<bool>,
+    /// true opens the file in a tab of its own behind the one shown (with or without `new_tab`):
+    /// the shown design, its tab and its camera stay as they are, and the reply adds
+    /// `background: true` and the design's `document_id`. A design already open in a tab stays
+    /// where it is, shown or not. Only a window with design tabs has them: the command line and
+    /// headless servers refuse it. Default: false.
+    #[serde(default)]
+    pub background: Option<bool>,
     /// For a STEP, IGES, FreeCAD, Rhino or glTF file only (refused for any other): which way is up
     /// in the file. Default: z for STEP, IGES, FreeCAD and Rhino, y for glTF.
     #[serde(default)]
@@ -2127,14 +2134,20 @@ pub enum OpenResult {
 pub struct OpenReply {
     #[serde(flatten)]
     pub opened: OpenResult,
-    /// True when the window opened the design behind the one shown: the in-app Assistant, with
-    /// Follow tabs opened by the Assistant off, goes on with it in its background tab, where
-    /// commands that need the design on screen are refused. Left out when the design is shown.
+    /// True when the window opened the design behind the one shown: asked for with
+    /// `background: true`, or the in-app Assistant, with Follow tabs opened by the Assistant off,
+    /// goes on with it in its background tab, where commands that need the design on screen are
+    /// refused. Left out when the design is shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
-    /// With `background`: why the design is not shown and what that means for the next commands.
+    /// For the Assistant's `background`: why the design is not shown and what that means for the
+    /// next commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Asked for with `background: true`: the design's id, as `document.list` gives it, so the
+    /// caller can name it with `document`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
 }
 
 /// List the designs that apps which crashed, or closed with unsaved changes, autosaved. Nothing is

@@ -2598,9 +2598,13 @@ impl SolveApp {
         {
             return Err(documents::per_tab_cycle_refusal(id));
         }
-        // `new_tab`: the design opens in a tab of its own and the active one stays as it was.
-        if matches!(id, "file.new" | "doc.open") && documents::take_new_tab(&mut params) {
-            return documents::run_in_new_tab(self, id, params);
+        // `new_tab`: the design opens in a tab of its own and the active one stays as it was;
+        // `background`: that tab opens behind the shown one.
+        if matches!(id, "file.new" | "doc.open") {
+            let background = documents::take_background(&mut params);
+            if documents::take_new_tab(&mut params) || background {
+                return documents::run_in_new_tab(self, id, params, background);
+            }
         }
         // The editor's own marker moves come through here, so only Undo, Redo and Play close it.
         if matches!(id, "edit.undo" | "edit.redo" | "timeline.play") {

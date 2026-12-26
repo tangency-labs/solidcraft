@@ -63,6 +63,15 @@ await app.request("document.import", {text: kept.text, name: "Bracket"});
 The 16 MiB limit on parameters applies to `document.import`'s `text`. A design that links other
 design files keeps those links as paths; the files themselves are not in `text`.
 
+A page that keeps several designs open can work on those it does not show. A design opens in a
+tab behind the one shown, which stays as it is, and is put back into that tab without showing it;
+the tab keeps its `document_id`:
+
+```js
+const {document_id} = await app.request("engine.execute", {command: "file.new", params: {background: true}});
+await app.request("document.import", {document: document_id, text: kept.text});
+```
+
 ## Verify a browser build
 
 Build the app with `trunk build` in `apps/solidcraft-web`, then run from the repository root:

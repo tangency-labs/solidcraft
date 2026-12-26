@@ -147,6 +147,9 @@ pub struct Request {
     /// An open (`doc.open` with `new_tab`) that gets a tab of its own, even where a blank design
     /// would be replaced.
     pub new_tab: bool,
+    /// An open (`doc.open` with `background`) into a tab of its own behind the shown design, which
+    /// stays shown; the reply names the design.
+    pub background: bool,
     /// Interactive Insert Design reads the saved configuration rows before inserting anything.
     pub(crate) choose_configuration: bool,
     /// A change of configuration is only for the assembly shown when the picker was requested.
@@ -193,6 +196,7 @@ impl Request {
             print: false,
             sheet_batch: None,
             new_tab: false,
+            background: false,
             choose_configuration: false,
             configuration_document: None,
             confined_active_design: false,
@@ -1256,6 +1260,7 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
     if request.kind != Kind::Open || request.plugin_import {
         return None;
     }
+    let mut behind = None;
     let reused: Result<Option<(String, bool)>, String> = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
         solidcraft_engine::io::vfs::check(&request.path).map_err(|e| e.to_string())?;
         // Let the command validate import-specific options, even for an existing tab. The
@@ -1281,11 +1286,40 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             return Ok(None);
         }
         let pending_edit = app.edit_in_place.pending_matches(&design);
+        // Asked for behind the shown design: the tab that has it stays where it is.
+        if request.background {
+            behind = crate::documents::reuse_path_behind(app, &design, request_read_only)?.map(|reply| (reply, design));
+            return Ok(None);
+        }
         let reused = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| {
             crate::documents::reuse_path_read_only(app, &design, request_read_only)
         })?;
         Ok(reused.then_some((design, pending_edit)))
     });
+    if let (Ok(None), Some((mut reply, design))) = (&reused, behind) {
+        // A drawing file joins its design where that design is, and no tab or sheet is shown for it.
+        if solidcraft_engine::io::is_drawing_path(&request.path) {
+            let params = json!({"path": request.path});
+            let shown = crate::documents::tab_for_path(app, &design) == Some(app.docs.current_tab());
+            let joined = match crate::documents::session_at_mut(app, &design) {
+                Some(s) if !shown => s.execute("drawing.open_file", &params).map_err(|e| e.to_string()),
+                _ => app.run("drawing.open_file", params),
+            };
+            match joined {
+                Ok(joined) => {
+                    app.home.add_recent(&request.path);
+                    reply["drawing_file"] = joined;
+                }
+                Err(e) => {
+                    app.set_status(e.clone(), true);
+                    request.answer(Err(e.clone()));
+                    return Some(Err(e));
+                }
+            }
+        }
+        request.answer(Ok(reply));
+        return Some(Ok(()));
+    }
     match reused {
         Ok(None) => None,
         Ok(Some((design, pending_edit))) => {
@@ -1423,6 +1457,11 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     // A value that is no boolean stays in the options, for the engine's own check of them.
     let new_tab =
         id == "doc.open" && matches!(options.get("new_tab"), Some(serde_json::Value::Bool(_))) && options.remove("new_tab") == Some(json!(true));
+    // So is `background`: a tab of its own, behind the shown design.
+    let background = id == "doc.open"
+        && matches!(options.get("background"), Some(serde_json::Value::Bool(_)))
+        && options.remove("background") == Some(json!(true));
+    let new_tab = new_tab || background;
     let opens_own_tab = kind == Kind::Open && (new_tab || new_tab_at.is_some());
     let background_open = kind == Kind::Open && req.chat_turn.is_some() && !app.preferences.agent_follow_opened_tabs;
     let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !background_open).then(|| app.docs.active_tab());
@@ -1453,6 +1492,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         print: false,
         sheet_batch: None,
         new_tab,
+        background,
         choose_configuration: false,
         configuration_document: None,
         confined_active_design,
@@ -2765,6 +2805,10 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     {
         return Land::Now;
     }
+    // Asked for behind the shown design: it goes there whatever the person is doing.
+    if r.request.kind == Kind::Open && r.request.background {
+        return if app.docs.save_prompt_busy() { Land::Wait } else { Land::Behind };
+    }
     let agent_background_open = r.request.kind == Kind::Open
         && r.request.chat_turn.is_some()
         && !app.preferences.agent_follow_opened_tabs
@@ -2845,6 +2889,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
     let request = &running.request;
     let key = format!("file:{}", request.serial);
     let uid = made.session.uid;
+    let document_id = made.session.document_id.clone();
     // The design keeps the folders its caller may use, as one shown at once does (`land_now`).
     app.docs.opening_scope = request.link_scope();
     let opened = match request.new_tab_at {
@@ -2873,6 +2918,9 @@ fn behind(app: &mut SolveApp, mut running: Running) {
                 crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
                 // Not shown: the reply says so, so the next refused command is no surprise.
                 mark_opened_behind(&mut result);
+            }
+            if request.background {
+                crate::documents::mark_behind(&mut result, &document_id, true);
             }
             // A recovered design takes its entry with it into the background tab: saved there
             // first, so the old entry can go without the design being lost to a crash.

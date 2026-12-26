@@ -109,6 +109,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<OpenParams>(),
         &[
+            "background",
             "body_index",
             "color",
             "component_bodies",

@@ -24,6 +24,13 @@ pub struct NewDesignParams {
     /// design tabs has them: the command line and headless servers refuse it. Default: false.
     #[serde(default)]
     pub new_tab: Option<bool>,
+    /// true opens the new design in a tab of its own behind the one shown (with or without
+    /// `new_tab`): the shown design, its tab and its camera stay as they are, and commands after
+    /// this one still act on the shown design unless they name the new one with `document`. The
+    /// reply adds `background: true`. Only a window with design tabs has them: the command line
+    /// and headless servers refuse it. Default: false.
+    #[serde(default)]
+    pub background: Option<bool>,
 }
 
 /// What `file.new` returns.
@@ -31,9 +38,13 @@ pub struct NewDesignParams {
 pub struct NewDesignResult {
     /// The new design's name: the `name` given, else "Untitled".
     pub name: String,
-    /// With `new_tab`: the new design's id, as `document.list` and `document.revision` give it.
+    /// With `new_tab` or `background`: the new design's id, as `document.list` and
+    /// `document.revision` give it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
+    /// With `background`: true, the design opened behind the one shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

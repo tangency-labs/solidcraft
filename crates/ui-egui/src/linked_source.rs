@@ -2256,7 +2256,7 @@ mod tests {
         // Part changes while the assembly tab is in the background.
         save_part(&part, [10.0, 20.0, 30.0], true);
 
-        let reply = crate::documents::run_in_new_tab(&mut app, "doc.open", json!({"path": assy, "read_only": true})).unwrap();
+        let reply = crate::documents::run_in_new_tab(&mut app, "doc.open", json!({"path": assy, "read_only": true}), false).unwrap();
         assert_eq!(reply["read_only"], json!(true));
         assert!(app.session.read_only);
         assert!(app.file_load.idle(), "switching into reused tab as read-only must not start unasked link updates");
