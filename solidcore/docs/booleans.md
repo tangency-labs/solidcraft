@@ -152,6 +152,9 @@ where vertices were made one, between two faces that each have more edges (`Clos
 into the vertex or kept, and deleted in that last try, which also leaves out the crossings with a plane
 that the first one added. Where none stands, the answer is the
 first, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`).
+Every other operation, a fillet or a shell, and the combines inside it, is done as before there was a
+choice (`choosing_as_before`). Only a draft that is refused so is done once more, with every choice made
+(`choosing_all_where_refused`): one that cuts a hair into a hole builds only then (#35332).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,

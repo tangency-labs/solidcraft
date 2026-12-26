@@ -516,12 +516,20 @@ fn settled<T>(
 /// further tries do the operation once, without the other readings of contacts, splits, poles and
 /// spheres, so that the tries don't multiply.
 /// `stands` is asked only where a choice came into it. It is to be `true` for stopped work, which is
-/// then passed on and not tried again.
+/// then passed on and not tried again. Inside an operation done [as before](choosing_as_before)
+/// `attempt` runs once.
 pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    if CHOICES.with(Cell::get) == Choices::Before {
+        return attempt();
+    }
     let own = CONTACTS.with(|c| c.borrow().clone());
     let mut choosing = |by: &ContactReadings, further: bool| {
         let readings = own.clone().choosing_as(by);
-        let run = || reading_contacts(readings, &mut attempt);
+        let run = || {
+            choices_as(Choices::Settling, || {
+                reading_contacts(readings, &mut attempt)
+            })
+        };
         let answer = if further { trying_once(run) } else { run() };
         // (whether it stands may be asked by work that fails in its own words)
         (answer, take_failure_detail(), take_failure_code())
@@ -552,6 +560,78 @@ pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -
         }
     }
     put_back(kept)
+}
+
+/// Runs `f`, an operation that is no combine of the caller's own (a fillet, a shell), choosing as
+/// every operation did before there was a choice ([`ContactReadings::choosing_as_before`]), and the
+/// combines inside it so too: [`settling_choices`] does them once. Such an operation goes on to its
+/// own next way where a combine inside it is refused; built by another choice instead, a post's rim
+/// beside the round of a boss's foot came out open (tangency-labs/solidcraft#35339). Inside a
+/// combine that is settling its choices, `f` runs as that combine reads.
+pub fn choosing_as_before<T>(f: impl FnOnce() -> T) -> T {
+    if CHOICES.with(Cell::get) != Choices::Open {
+        return f();
+    }
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let before = own.choosing_as(&ContactReadings::choosing_as_before());
+    choices_as(Choices::Before, || with_readings(before, f))
+}
+
+/// `attempt`, an operation that is no combine of the caller's own, with
+/// [`settling_crossings`] around it. Done [as before](choosing_as_before) and refused, where a
+/// choice makes a difference in it, it is done once more with every choice made: a draft that cuts
+/// a hair into a hole builds only so (tangency-labs/solidcraft#35332). That answer counts only
+/// where it is no refusal; else the first one stands, with its failure's words and code.
+///
+/// # Errors
+/// What the first `attempt` was refused for; [`Error::Cancelled`] or [`Error::OutOfFuel`] where
+/// either was stopped.
+pub fn choosing_all_where_refused<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let stopped = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
+    let first = settling_crossings(&mut attempt);
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let again = CHOICES.with(Cell::get) == Choices::Before
+        && own.chose_apart()
+        && first.as_ref().is_err_and(|e| !stopped(e));
+    if !again {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let made = trying_once(|| {
+        choices_as(Choices::Settling, || {
+            reading_contacts(own.choosing_as(&ContactReadings::default()), attempt)
+        })
+    });
+    if made.as_ref().map_or_else(stopped, |_| true) {
+        return made;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// Who says how this thread's calls choose ([`settling_choices`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choices {
+    /// Nobody yet.
+    Open,
+    /// A combine that settles its choices.
+    Settling,
+    /// An operation done as before there was a choice ([`choosing_as_before`]).
+    Before,
+}
+
+/// Runs `f` with this thread's choices said by `who`, putting back who said them after it, also
+/// when `f` panics.
+fn choices_as<R>(who: Choices, f: impl FnOnce() -> R) -> R {
+    struct Restore(Choices);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CHOICES.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CHOICES.with(|c| c.replace(who)));
+    f()
 }
 
 /// While held, the crossings the first try of [`settling_choices`] adds are noted for its further
@@ -1364,6 +1444,8 @@ thread_local! {
     static FIRST_CROSSINGS: std::cell::RefCell<Option<AddedCrossings>> = const { std::cell::RefCell::new(None) };
     /// Whether this thread's calls are a further try of [`settling_choices`] ([`further_try`]).
     static FURTHER_TRY: Cell<bool> = const { Cell::new(false) };
+    /// Who says how this thread's calls choose ([`choosing_as_before`]).
+    static CHOICES: Cell<Choices> = const { Cell::new(Choices::Open) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
     /// How this thread's calls read contacts ([`settling_contacts`]).

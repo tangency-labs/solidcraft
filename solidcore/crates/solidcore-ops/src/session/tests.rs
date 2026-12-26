@@ -1732,3 +1732,57 @@ fn balls_are_not_read_again_where_that_changes_nothing() {
         assert_eq!(own.any(), !short.is_empty());
     }
 }
+
+/// Inside an operation done as before there was a choice, a combine runs once, choosing so; inside
+/// a combine that settles its choices, such an operation runs as the combine reads. Refused where a
+/// choice made a difference, the operation may ask to be done once more with every choice made, and
+/// its first refusal stands where that is refused too.
+#[test]
+fn an_operation_that_is_no_combine_chooses_as_before() {
+    let otherwise = || CONTACTS.with(|c| c.borrow().choose_otherwise());
+    let settle = || CONTACTS.with(|c| c.borrow().late_steps().settle(1, 0));
+    let tries = std::cell::RefCell::new(Vec::new());
+    let combine = || {
+        settling_choices(
+            || {
+                settle();
+                tries.borrow_mut().push(otherwise());
+            },
+            |()| false,
+        );
+    };
+    choosing_as_before(combine);
+    assert_eq!(tries.take(), [false]);
+
+    combine();
+    let alone = tries.take();
+    assert!(alone.len() > 1 && !alone[0] && alone[1], "{alone:?}");
+    settling_choices(
+        || {
+            settle();
+            choosing_as_before(|| tries.borrow_mut().push(otherwise()));
+        },
+        |()| false,
+    );
+    assert_eq!(tries.take(), alone);
+
+    let refused = |all: bool| {
+        choosing_as_before(|| {
+            choosing_all_where_refused(|| {
+                settle();
+                tries.borrow_mut().push(otherwise());
+                if !otherwise() {
+                    Err(Error::Argument)
+                } else if all {
+                    Ok(())
+                } else {
+                    Err(Error::Empty)
+                }
+            })
+        })
+    };
+    assert!(refused(true).is_ok());
+    assert_eq!(tries.take(), [false, true]);
+    assert!(matches!(refused(false), Err(Error::Argument)));
+    assert_eq!(tries.take(), [false, true]);
+}

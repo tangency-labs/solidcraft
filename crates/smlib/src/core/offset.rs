@@ -12,7 +12,7 @@
 
 use super::Body;
 use super::blend::{pick_miss, points_ok, tolerance_ok};
-use super::call::ops_as;
+use super::call::{ops_as, ops_once};
 use crate::{Error, Result, ShellRules};
 
 /// Application errors for ops' offset refusals: specialised wall answers keep
@@ -378,6 +378,7 @@ fn draft_ok(neutral_origin: [f64; 3], neutral_normal: [f64; 3], pull: [f64; 3], 
 fn drafted(body: &Body, faces: &[usize], neutral_origin: [f64; 3], neutral_normal: [f64; 3], pull: [f64; 3], angle: f64) -> Result<Body> {
     const CALL: &str = "smlib_draft";
     let (w, order) = ordered_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::draft(&w, &order, faces, neutral_origin, neutral_normal, pull, angle))?;
+    let draft = || solidcore_ops::offset::draft(&w, &order, faces, neutral_origin, neutral_normal, pull, angle);
+    ops_once(CALL, &[("brep", body)], offset_error, || solidcore_ops::session::choosing_all_where_refused(draft))?;
     Ok(w)
 }

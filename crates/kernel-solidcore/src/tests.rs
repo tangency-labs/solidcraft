@@ -2007,15 +2007,22 @@ fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
     }
 }
 
-/// #41206: a box with one side 0.00002 beside a ball's axis and the next one a fifth of the radius
-/// away from it leaves two corners on the ball just more than the tolerance apart. They were taken
+/// #41206, #41454: a box with one side 0.00002 beside a ball's axis and the next one a tenth to a half
+/// of the radius away from it leaves two corners on the ball just more than the tolerance apart. They were taken
 /// for one once something was added to the tolerance for rounding, and the cut was refused.
 ///
 /// The box takes half the cap past `x = a`, and a slab as thick as the side is off the axis on the
 /// cap's flat middle section.
 #[test]
 fn a_box_side_a_hair_beside_a_balls_axis_builds() {
-    for (r, a, op) in [(100.0_f64, 20.0_f64, BoolOp::Intersect), (300.0, 60.0, BoolOp::Cut), (196.73, 39.346, BoolOp::Intersect)] {
+    let parts = [
+        (100.0_f64, 20.0_f64, BoolOp::Intersect),
+        (300.0, 60.0, BoolOp::Cut),
+        (196.73, 39.346, BoolOp::Intersect),
+        (60.0, 7.422, BoolOp::Intersect),
+        (60.0, 32.701, BoolOp::Intersect),
+    ];
+    for (r, a, op) in parts {
         let off = 2e-5;
         let cap = PI * (r - a) * (r - a) * (2.0 * r + a) / 3.0;
         let section = r * r * (a / r).det_acos() - a * (r * r - a * a).sqrt();
