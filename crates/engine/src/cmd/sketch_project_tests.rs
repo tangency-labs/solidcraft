@@ -3260,6 +3260,37 @@ fn intersection_curve_of_two_sketch_curves() {
     assert!(e.to_string().contains("parallel"), "{e}");
 }
 
+/// Two circles of diameter 20 about the origin, on XY and on XZ: their walls x² + y² = 100 and
+/// x² + z² = 100 meet in y = z and y = -z, two ellipses of half axes 10 and 10√2 that cross at
+/// (±10, 0, 0). Each is a closed curve of its own, 4 · 10√2 · E(1/2) = 76.40396 long.
+#[test]
+fn intersection_curve_of_two_equal_circles_is_two_whole_ellipses() {
+    use solidcraft_kernel::curves::arc_length;
+
+    let mut s = Session::default();
+    let mut circle = |plane: &str| {
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": plane}));
+        let id = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        id
+    };
+    let (top, side) = (circle("XY"), circle("XZ"));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.intersection_curve", json!({"a": {"sketch": "XY", "curve": top}, "b": {"sketch": "XZ", "curve": side}}));
+
+    let st = s.model.state();
+    let wires = &st.sketch(id).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 2);
+    for side in [1.0, -1.0] {
+        let flat: Vec<_> = wires.iter().filter(|w| w.pts.iter().all(|p| (p.y - side * p.z).abs() < 1e-4)).collect();
+        let [w] = flat[..] else { panic!("{} curves in y = {side} z", flat.len()) };
+        let length: f64 = w.exact.iter().map(|c| arc_length(&c.curve, Some(c.interval)).unwrap()).sum();
+        let gap = w.pts[0].dist(w.pts[w.pts.len() - 1]);
+        assert!((length - 76.40396).abs() < 1e-3 && gap < 1e-5, "{length} long, open by {gap}");
+    }
+}
+
 #[test]
 fn isoparametric_curves_of_a_cylinder() {
     let mut s = Session::default();
