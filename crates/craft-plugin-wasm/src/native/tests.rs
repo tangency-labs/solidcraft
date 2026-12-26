@@ -3633,10 +3633,13 @@ fn ui_v2_toolbar_enabled_binding_describes_and_runs() {
     );
     let component = wat::parse_str(source).unwrap();
     check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let before_v2 = cache().describe_calls.load(Ordering::Relaxed);
     let (_, described) = crate::describe_ui(App::default(), &manifest, &component);
     assert_eq!(described.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    assert_eq!(cache().describe_calls.load(Ordering::Relaxed), before_v2 + 1);
     let (_, result) = crate::run(App::default(), &manifest, &component, "make", &json!({}));
     result.unwrap();
+    assert_eq!(cache().describe_calls.load(Ordering::Relaxed), before_v2 + 1);
 }
 
 // Extend the existing text fixture; wat::parse_str builds it in the test, with no
@@ -3710,4 +3713,86 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
     let mut app = App::default();
     run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
+}
+
+#[test]
+fn panel_describe_is_cached_per_component_and_preserves_entry_fuel_budget() {
+    let (package, version) = API.split_once('@').unwrap();
+    let base = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    // Both describe and execute run ~60,000 fuel of guest work under a 100,000-fuel limit:
+    // together they exceed 100,000, so execute only succeeds when describe does not drain its budget.
+    let burn_loop = |iters: u32| {
+        format!(
+            "(local $n i32) i32.const {iters} local.set $n \
+             (loop $burn local.get $n i32.const 1 i32.sub local.tee $n br_if $burn)"
+        )
+    };
+    let heavy_component = |describe_iters: u32| {
+        let src = base
+            .replace(
+                "(func (export \"describe\") (result i32) i32.const 3000)",
+                &format!("(func (export \"describe\") (result i32) {} i32.const 3000)", burn_loop(describe_iters)),
+            )
+            .replace(
+                "(func $execute (;3;) (type 1) (param i32 i32 i32 i32) (result i32)\n      call $box",
+                &format!("(func $execute (;3;) (type 1) (param i32 i32 i32 i32) (result i32)\n      {}\n      call $box", burn_loop(12_000)),
+            );
+        wat::parse_str(src).unwrap()
+    };
+
+    let manifest = panel_manifest();
+    assert_eq!(manifest.runtime.as_ref().unwrap().limits.fuel, 100_000);
+
+    let comp_a = heavy_component(12_000);
+    let calls = || cache().describe_calls.load(Ordering::Relaxed);
+    let before = calls();
+
+    // First call populates the cache and still gives execute its full 100,000-fuel budget.
+    let (app, res) = crate::run(App::default(), &manifest, &comp_a, "make", &json!({}));
+    res.unwrap();
+    assert_eq!((app.value, app.commits), (1, 1));
+    assert_eq!(calls(), before + 1);
+
+    // Second call hits the cache: guest ui-provider.describe is not invoked again.
+    let (app, res) = crate::run(App::default(), &manifest, &comp_a, "make", &json!({}));
+    res.unwrap();
+    assert_eq!((app.value, app.commits), (1, 1));
+    assert_eq!(calls(), before + 1);
+
+    // A manifest mismatch against the same cached component still fails validation.
+    let mut altered_manifest = manifest.clone();
+    altered_manifest.runtime.as_mut().unwrap().ui.as_mut().unwrap().panels[0].title = "Other".into();
+    let (_, err) = crate::run(App::default(), &altered_manifest, &comp_a, "make", &json!({}));
+    assert!(matches!(err, Err(HostError::InvalidManifest { field, .. }) if field == "runtime.ui"));
+    assert_eq!(calls(), before + 1);
+
+    // An entry that genuinely exceeds the 100,000-fuel limit is still stopped even on a cache hit.
+    let mut tight_manifest = manifest.clone();
+    tight_manifest.runtime.as_mut().unwrap().limits.fuel = 50_000;
+    let (_, err) = crate::run(App::default(), &tight_manifest, &comp_a, "make", &json!({}));
+    assert!(matches!(err, Err(HostError::Exhausted { limit, allowed }) if limit == "fuel" && allowed == 50_000));
+    assert_eq!(calls(), before + 1);
+
+    // Pre-warming via describe_ui avoids any describe call during subsequent run calls.
+    let comp_b = heavy_component(12_001);
+    let (_, described) = crate::describe_ui(App::default(), &manifest, &comp_b);
+    described.unwrap();
+    assert_eq!(calls(), before + 2);
+    let (_, res) = crate::run(App::default(), &manifest, &comp_b, "make", &json!({}));
+    res.unwrap();
+    assert_eq!(calls(), before + 2);
+
+    // An updated component whose describe mismatches the manifest is refused and never cached.
+    let bad_comp = wat::parse_str(base.replace("\"Jobs\"", "\"Evil\"")).unwrap();
+    for step in 1..=2 {
+        let (_, err) = crate::run(App::default(), &manifest, &bad_comp, "make", &json!({}));
+        assert!(matches!(err, Err(HostError::InvalidManifest { field, .. }) if field == "runtime.ui"));
+        assert_eq!(calls(), before + 2 + step);
+    }
 }
