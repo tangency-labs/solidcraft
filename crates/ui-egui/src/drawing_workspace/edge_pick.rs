@@ -17,6 +17,7 @@ use solidcraft_engine::{
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
+use super::centre_mark::markable;
 use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
@@ -32,10 +33,22 @@ pub(super) struct Hover {
     /// since, as Update draws a held drawing's, may show other lines there.
     drawn: u64,
     at: Vec2,
+    want: Want,
     /// Whether places of a flat pattern view's flat were picked too ([`pick_with_flat`]).
     flat: bool,
     prefer_hidden: bool,
     hit: Option<(u64, Picked)>,
+}
+
+/// Which of the strokes within the pick band a pick takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Want {
+    /// The nearest.
+    Nearest,
+    /// The nearest circle or arc with a centre to mark ([`markable`]), or when there is
+    /// none the nearest stroke: a filleted edge draws several strokes almost on top of each other,
+    /// and the nearest may be an outline.
+    Centre,
 }
 
 /// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
@@ -249,6 +262,20 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
     pick_line(app, sheet, point, band, draw, false)
 }
 
+/// [`pick`], taking among the lines within `band` the one `want` says.
+pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, want: Want) -> Result<Option<(u64, Picked)>, String> {
+    if want == Want::Nearest {
+        return pick(app, sheet, point, band, draw);
+    }
+    let hits = drawing_scene::lines_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
+    let mut hits = hits.into_iter().map(picked);
+    let Some(nearest) = hits.next() else { return Ok(None) };
+    if markable(app, nearest.0, &nearest.1) {
+        return Ok(Some(nearest));
+    }
+    Ok(Some(hits.find(|(view, line)| markable(app, *view, line)).unwrap_or(nearest)))
+}
+
 fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, prefer_hidden: bool) -> Result<Option<(u64, Picked)>, String> {
     let line = if prefer_hidden {
         drawing_scene::line_preferring_hidden(&mut app.session, sheet, point, band, draw)
@@ -257,12 +284,16 @@ fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool,
     } else {
         drawing_scene::line_shown_at(&mut app.session, sheet, point, band)
     };
-    let Some(hit) = line.map_err(|error| error.to_string())? else { return Ok(None) };
+    Ok(line.map_err(|error| error.to_string())?.map(picked))
+}
+
+/// The view a line was found on, and the line as the drawing tools name it.
+fn picked(hit: drawing_scene::LineHit) -> (u64, Picked) {
     let of = match hit.source {
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
     };
-    Ok(Some((
+    (
         hit.view,
         Picked {
             body: hit.body.body,
@@ -275,7 +306,7 @@ fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool,
             round: None,
             ends: None,
         },
-    )))
+    )
 }
 
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
@@ -329,15 +360,21 @@ pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, pa
 /// The edge a click at `point` would pick, kept while the pointer rests there. None when the tool
 /// picks nothing more (`more` false), where a click places what it picked instead.
 pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
-    hovered_in(app, at, sheet, point, band, more, false)
+    hovered_want(app, at, sheet, point, band, more, Want::Nearest)
+}
+
+/// [`hovered`], taking among the lines within `band` the one `want` says.
+pub(super) fn hovered_want(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, want: Want) -> Option<(u64, Picked)> {
+    hovered_in(app, at, sheet, point, band, more, want, false)
 }
 
 /// [`hovered`], with a flat pattern view's places too ([`pick_with_flat`]): the Dimension tool's.
 pub(super) fn hovered_with_flat(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
-    hovered_in(app, at, sheet, point, band, more, true)
+    hovered_in(app, at, sheet, point, band, more, Want::Nearest, true)
 }
 
-fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, flat: bool) -> Option<(u64, Picked)> {
+#[allow(clippy::too_many_arguments)]
+fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, want: Want, flat: bool) -> Option<(u64, Picked)> {
     if !more {
         app.drawing_workspace.edge_hover = None;
         return None;
@@ -354,6 +391,7 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
         // as drawn when it was picked.
         .filter(|h| {
             h.sheet == sheet
+                && h.want == want
                 && h.revision == revision
                 && h.drawn == drawn
                 && h.flat == flat
@@ -361,8 +399,9 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
                 && h.hit.is_some()
                 && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
-    let looked_up = |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick(app, sheet, point, band, false) };
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
+    let looked_up =
+        |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick_want(app, sheet, point, band, false, want) };
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, want, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);
     hit

@@ -4797,6 +4797,10 @@ pub struct HoleRecord {
     /// A drilled circle's wall has a point-based role in place of a sketch curve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) drill_role: Option<String>,
+    /// A cut across a bend, whose walls builds before this record named from geometry: those
+    /// names stay theirs as former names (see `lineage::Operand::Grown`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unnamed_before: bool,
 }
 
 /// The sketch frame of a cap of panel `i` of a sheet developed as `dev`, whose chart `frame` puts
