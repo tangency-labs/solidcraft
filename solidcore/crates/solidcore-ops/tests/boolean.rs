@@ -12930,6 +12930,96 @@ fn cylinder_cut_end_face_tangent_to_cavity_cylinder() {
     }
 }
 
+/// tangency-labs/solidcraft#40994: two crossing cylinders whose radii and whose axes are each
+/// just under the intersection's tolerance (5e-6) apart meet in the two ellipses of equal ones.
+/// Those lie on the first wall and up to both differences together, 9.8e-6, off the second.
+/// Where the second's seam put the point asked of an ellipse there, the ellipse was left out as
+/// outside the face: with the second cylinder turned so, the intersection was the whole first
+/// cylinder (1103.566 for 321.261 mm³ in the first row), and the difference was refused. Turned
+/// all round, in either order, near the origin and away from it. By hand: the second cylinder
+/// holds the one on the first's level that is thinner by the miss `d` and lies in the one
+/// thicker by it, so what the two share is between the equal pairs of the least and of the
+/// greatest of those radii, 16 r³ / (3 sin).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands (the turned seams) and checks, not ops computing geometry
+fn crossing_cylinders_a_hair_from_equal_share_the_same_wherever_the_seam_is() {
+    all_fixes();
+    let rod = |at: [f64; 3], axis: [f64; 3], radius: f64, seam: f64| {
+        let circle = [Curve::Arc {
+            center: std::array::from_fn(|i| at[i] - 3.0 * radius * axis[i]),
+            axis,
+            reference: [0.0, 0.0, 1.0],
+            radius,
+            start: seam,
+            end: seam + TAU,
+        }];
+        extrude(
+            &circle,
+            axis,
+            6.0 * radius,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let away = [1000.0, -2000.0, 500.0];
+    let rows = [
+        // the issue's pair, and one thinner and lower
+        (3.92_f64, 4.911e-6, 4.911e-6_f64, [0.0, 1.0, 0.0], [0.0; 3]),
+        (7.0, -4.9e-6, -4.9e-6, [0.6, 0.8, 0.0], away),
+        // the walls farthest apart on the other side
+        (5.0, 4.0e-6, -4.0e-6, [-0.6, 0.8, 0.0], [0.0; 3]),
+        // only just past the tolerance together
+        (5.0, 3.0e-6, 2.1e-6, [0.0, 1.0, 0.0], away),
+        // within it together, as before
+        (5.0, 2.0e-6, 2.0e-6, [0.0, 1.0, 0.0], [0.0; 3]),
+    ];
+    for (r, wider, d, axis, at) in rows {
+        let other = r + wider;
+        let shared = |radius: f64| 16.0 * radius * radius * radius / (3.0 * axis[1]);
+        let least = shared(r.min(other - d.abs()));
+        let most = shared(r.max(other + d.abs()));
+        let whole = 6.0 * PI * r * r * r;
+        let slack = 1e-7 * whole;
+        for turn in 0..8_u8 {
+            let seam = TAU * f64::from(turn) / 8.0;
+            let first = || rod(at, [1.0, 0.0, 0.0], r, 0.6131);
+            let second = || rod([at[0], at[1], at[2] + d], axis, other, seam);
+            for (what, out, low, high) in [
+                (
+                    "shared",
+                    boolean(first(), second(), BooleanOp::Intersect),
+                    least,
+                    most,
+                ),
+                (
+                    "shared, the other way round",
+                    boolean(second(), first(), BooleanOp::Intersect),
+                    least,
+                    most,
+                ),
+                (
+                    "cut",
+                    boolean(first(), second(), BooleanOp::Subtract),
+                    whole - most,
+                    whole - least,
+                ),
+            ] {
+                let id = format!("r {r} wider {wider:e} miss {d:e} at {at:?} {turn}: {what}");
+                let out = out.unwrap_or_else(|e| panic!("{id}: {e}")).unwrap();
+                let report = out.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{id}: {}", report.text);
+                let got = volume(&out);
+                assert!(
+                    got >= low - slack && got <= high + slack,
+                    "{id}: {got} outside [{low}, {high}]"
+                );
+            }
+        }
+    }
+}
+
 /// solidcraft#28439: two large crossing cylinders whose radii differ by 4 parts in 10^9
 /// (5000 mm along X and 4999.99998 mm along Y, both 30000 mm long) intersect and cut cleanly
 /// without failing SMLib's `Test #36` ("Face Surface Seam has suspicious Edge near seam").

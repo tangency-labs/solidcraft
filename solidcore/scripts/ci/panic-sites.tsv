@@ -1011,11 +1011,11 @@ crates/solidcore-kernel/src/query/tess.rs	TessSrfCache::implant_uv_segment	Vec::
 crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::apply	Vec::insert	1	proven	insert(k, k_pole)	work.get(k)? established k < len without an intervening mutation. Initial capacity reserves input.len() + insertions.len() using checked_add and try_reserve_exact, and exactly one pole is added per insertion.
 crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::new	Vec::insert	1	proven	insert(at, t)	at = k.checked_add(1)?; the preceding guard rejects at > knots.len(), and knots.try_reserve(1) succeeds before insertion.
 crates/solidcore-kernel/src/surface/bspline_coincide/exact_verify.rs	sort_and_dedup_exact	Vec::insert	1	proven	insert(lo, v)	lo starts at 0 and the binary search keeps lo <= hi <= out.len() (hi starts at out.len(), lo only grows to mid + 1 <= hi), so lo is never past the end.
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	1	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	2	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	3	proven	(ii + cnt - 1) % cnt	cnt >= 2: the function returns above when it is less
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	with_capacity	1	proven	Vec::with_capacity(6)	constant capacity
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	with_capacity	2	proven	Vec::with_capacity(cnt)	cnt = xsect_angle.len(), an in-memory Vec
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	int-rem	1	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	int-rem	2	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	int-rem	3	proven	(ii + cnt - 1) % cnt	cnt >= 2: the function returns above when it is less
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	with_capacity	1	proven	Vec::with_capacity(6)	constant capacity
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	with_capacity	2	proven	Vec::with_capacity(cnt)	cnt = xsect_angle.len(), an in-memory Vec
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	1	proven	remove(j)	j is from enumerate() over the same Vec, with no intervening mutation
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	2	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	3	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five

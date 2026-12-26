@@ -61,6 +61,7 @@
 //! intersection, which traced the thin lens between the end circles' crossings.
 //! No input-driven recursion is introduced.
 
+use super::p2::Lies;
 use super::{Cone, ConeStepInversion};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
@@ -634,7 +635,7 @@ fn add_plane_ellipses(k: &Kernel, out: &mut SurfaceIntersection, curves: Vec<Cur
 }
 
 /// `sm_GetEllipseTrimIntervals` ([`super::p2::ellipse_trim_intervals`]) with the
-/// ellipse's angular interval.
+/// ellipse's angular interval, and how the ellipse lies to the wall.
 fn ellipse_trim_intervals(
     k: &Kernel,
     center: Point3,
@@ -646,8 +647,9 @@ fn ellipse_trim_intervals(
     cone: &Cone,
     domain: &Extent2d,
     tol: f64,
+    lies: Lies,
 ) -> Result<Vec<Extent1d>> {
-    super::p2::ellipse_trim_intervals(
+    super::p2::ellipse_trim_intervals_on(
         k,
         center,
         x,
@@ -659,6 +661,7 @@ fn ellipse_trim_intervals(
         cone,
         domain,
         tol,
+        lies,
     )
 }
 
@@ -1012,6 +1015,7 @@ impl Cone {
                 self,
                 &self.rev().base().natural_uv_domain(),
                 tol,
+                Lies::OnWall,
             )?;
             for interval in intervals {
                 let curves = plane.make_new_plane_ellipse_in_contact(
@@ -1721,9 +1725,32 @@ fn add_ellipse_intervals_trimmed_to_two_cones(
     degenerate: &mut Vec<Curve>,
 ) -> Result<()> {
     let zero_ang = EFF_ZERO * 100.0 * (1.0 + 360.0);
-    let intervals = ellipse_trim_intervals(k, center, x, y, rx, ry, angles, cone, domain, tol)?;
-    let other_intervals =
-        ellipse_trim_intervals(k, center, x, y, rx, ry, angles, other, other_domain, tol)?;
+    let intervals = ellipse_trim_intervals(
+        k,
+        center,
+        x,
+        y,
+        rx,
+        ry,
+        angles,
+        cone,
+        domain,
+        tol,
+        Lies::OnWall,
+    )?;
+    let other_intervals = ellipse_trim_intervals(
+        k,
+        center,
+        x,
+        y,
+        rx,
+        ry,
+        angles,
+        other,
+        other_domain,
+        tol,
+        Lies::Beside,
+    )?;
     for interval in intervals {
         for other_interval in &other_intervals {
             for intersection in interval.intersect_periodic(other_interval, 360.0, false)? {
@@ -2023,6 +2050,55 @@ mod tests {
                     angle_in_sweep(&cone, Vec3::Z, direction, 3.6e-8).unwrap(),
                     end == 450.0,
                     "gap={gap}, end={end}"
+                );
+            }
+        }
+    }
+
+    /// tangency-labs/solidcraft#40994: cylinders about z and about y, their radii (5) and their
+    /// axes 4.9e-6 apart with a tolerance of 5e-6, meet in two whole ellipses wherever the
+    /// second's seam is: two full turns about the first's axis. With the seam opposite the side where the walls
+    /// are 9.8e-6 apart, none was left.
+    #[test]
+    fn near_equal_cylinders_meet_in_both_ellipses_wherever_the_seam_is() {
+        let k = Kernel::default();
+        let rod = |origin: Vec3, x: Vec3, y: Vec3, radius: f64| {
+            let mut c = Cone::new_cylinder_bounded(
+                origin, x, y, radius, 0.0, 360.0, 40.0, false, false, false,
+            );
+            c.make_nurb(&k).unwrap();
+            c
+        };
+        let first = rod(Vec3::new(0.0, 0.0, -20.0), Vec3::X, Vec3::Y, 5.0);
+        let domain = first.rev().base().natural_uv_domain();
+        for (wider, miss) in [(4.9e-6, 4.9e-6), (4.9e-6, -4.9e-6), (-4.9e-6, 4.9e-6)] {
+            for turn in 0..36_u8 {
+                let (s, c) = det::sin_cos(PI * f64::from(turn) / 18.0);
+                let (x, y) = (Vec3::new(c, 0.0, s), Vec3::new(s, 0.0, -c));
+                let origin = Vec3::new(miss, -20.0, 0.0);
+                let second = rod(origin, x, y, 5.0 + wider);
+                let over = second.rev().base().natural_uv_domain();
+                let (more, found) = first
+                    .intersect_with_cone(&k, &domain, &second, &over, Some(5e-6))
+                    .unwrap();
+                assert!(!more, "{wider:e} {miss:e} {turn}");
+                // the turn each curve makes about the first's axis, in steps of its parameter
+                let mut swept = 0.0;
+                for curve in &found.curves_3d {
+                    let over = curve.natural_interval();
+                    let at = |i: u8| {
+                        let t = over.min() + f64::from(i) / 64.0 * over.length();
+                        curve.evaluate_point(&k, t).unwrap()
+                    };
+                    for i in 0..64 {
+                        let (p, q) = (at(i), at(i + 1));
+                        let (cross, dot) = (p.x * q.y - p.y * q.x, p.x * q.x + p.y * q.y);
+                        swept += det::atan2(cross, dot).abs();
+                    }
+                }
+                assert!(
+                    (swept - 4.0 * PI).abs() < 1e-6,
+                    "{wider:e} {miss:e} {turn}: {swept}"
                 );
             }
         }
