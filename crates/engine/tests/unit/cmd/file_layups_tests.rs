@@ -32,9 +32,10 @@ const TABLE: &str = "\
 /// Layer `n` with one ply of 0.125 mm at `degrees`, after `#before`.
 fn layer(n: u64, before: u64, degrees: f64) -> String {
     let at = 1000 * n;
-    format!("#{at}=PLY_LAMINATE_SEQUENCE_DEFINITION('L{n}','',#11,#9);\n#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#{before},#{at},$);\n", at + 1)
-        + &format!(
-            "#{n}102=PRODUCT('PLY-{n}','Ply {n}','',(#8));\n#{n}103=PRODUCT_DEFINITION_FORMATION('','',#{n}102);\n\
+    let link = at + 1;
+    format!(
+        "#{at}=PLY_LAMINATE_SEQUENCE_DEFINITION('L{n}','',#11,#9);\n#{link}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#{before},#{at},$);\n\
+         #{n}102=PRODUCT('PLY-{n}','Ply {n}','',(#8));\n#{n}103=PRODUCT_DEFINITION_FORMATION('','',#{n}102);\n\
          #{n}104=PRODUCT_DEFINITION('','',#{n}103,#9);\n#{n}105=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#{at},#{n}104,$);\n\
          #{n}106=MAKE_FROM_USAGE_OPTION('','','',#{n}104,#522,1,'',#502);\n\
          #{n}107=PROPERTY_DEFINITION('thickness','',#{n}104);\n#{n}108=REPRESENTATION('thickness',(#{n}109),#5);\n\
@@ -43,14 +44,14 @@ fn layer(n: u64, before: u64, degrees: f64) -> String {
          #{n}111=PROPERTY_DEFINITION('orientation','',#{n}104);\n#{n}112=PLY_ANGLE_REPRESENTATION('',(#{n}113),#5);\n\
          #{n}113=MEASURE_REPRESENTATION_ITEM('angle',PLANE_ANGLE_MEASURE({degrees:?}),#530);\n\
          #{n}114=PROPERTY_DEFINITION_REPRESENTATION(#{n}111,#{n}112);\n#{n}115=PLY_ORIENTATION_ANGLE('','',#510,#{n}112);\n"
-        )
+    )
 }
 
 /// The washer's table with four plies at `angles`.
 fn laminate(angles: [f64; 4]) -> String {
     let mut out = TABLE.to_string();
     for (n, degrees) in (1..).zip(angles) {
-        out += &layer(n, if n == 1 { 500 } else { 1000 * (n - 1) }, degrees);
+        out.push_str(&layer(n, if n == 1 { 500 } else { 1000 * (n - 1) }, degrees));
     }
     out
 }
@@ -126,12 +127,12 @@ fn a_files_plies_are_listed_in_order_with_the_import_and_later() {
 /// these 4 plies is a finding, and a stated 4 is none.
 #[test]
 fn a_swapped_ply_and_a_wrong_count_show() {
-    let (_, reply, _) = inserted("swapped", &(laminate([0.0, -45.0, 45.0, 90.0]) + &stated_plies(5)));
+    let (_, reply, _) = inserted("swapped", &(laminate([0.0, -45.0, 45.0, 90.0]) + stated_plies(5).as_str()));
     let part = &reply["file_layups"]["parts"][0];
     assert_eq!((angles(part), part["tables"][0]["thickness"].as_f64()), (vec![0.0, -45.0, 45.0, 90.0], Some(0.5)));
     assert_eq!(part["counts"], json!([{"what": "plies", "stated": 5, "read": 4}]));
     assert_eq!(part["findings"], json!([{"kind": "count_differs", "detail": "the file states 5 plies, and 4 were read"}]));
-    let (_, reply, _) = inserted("counted", &(laminate([0.0, -45.0, 45.0, 90.0]) + &stated_plies(4)));
+    let (_, reply, _) = inserted("counted", &(laminate([0.0, -45.0, 45.0, 90.0]) + stated_plies(4).as_str()));
     assert_eq!(finding_kinds(&reply["file_layups"]["parts"][0]), Vec::<&str>::new());
 }
 
@@ -170,31 +171,38 @@ fn areas_with_a_rule_are_listed_with_their_places() {
     assert_eq!(reply["file_layups"]["parts"][0]["areas"], want);
 }
 
+/// The body that the command `id` adds to the design.
+fn added(s: &mut Session, id: &str, p: Value) -> String {
+    let names = |s: &mut Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let before = names(s);
+    run(s, id, p);
+    let new: Vec<String> = names(s).into_iter().filter(|n| !before.contains(n)).collect();
+    assert_eq!(new.len(), 1, "{id}: {new:?}");
+    new[0].clone()
+}
+
 /// The mirror image of a part gets a message and no table, asked for alone or beside its original,
 /// which keeps its own. A copy that is only moved has the table too, and so has a second mirror
 /// image, which turns as the original does.
 #[test]
 fn a_mirrored_part_gets_a_message_and_no_table() {
     let (mut s, _, body) = inserted("mirrored", &laminate([0.0, 45.0, -45.0, 90.0]));
-    let made = |r: &Value| r["bodies"].as_array().or(r["created_bodies"].as_array()).unwrap()[0].as_str().unwrap().to_string();
-    let mirror = json!({"bodies": [body], "plane": {"origin": [50.0, 0.0, 0.0], "normal": [1.0, 0.0, 0.0]}});
-    let image = made(&run(&mut s, "solid.mirror", mirror));
-    let r = run(&mut s, "inspect.layups", json!({}));
-    let part = &r["parts"][0];
-    assert_eq!((part["bodies"].as_array().unwrap().len(), angles(part)), (1, vec![0.0, 45.0, -45.0, 90.0]), "{r}");
+    let mirror = |of: &str, origin: [f64; 3], normal: [f64; 3]| json!({"bodies": [of], "plane": {"origin": origin, "normal": normal}});
+    let image = added(&mut s, "solid.mirror", mirror(&body, [50.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+    let both = run(&mut s, "inspect.layups", json!({}));
+    let part = &both["parts"][0];
+    assert_eq!((&part["bodies"], angles(part)), (&json!([body]), vec![0.0, 45.0, -45.0, 90.0]), "{both}");
     assert_eq!(finding_kinds(part), ["mirrored_part"]);
     assert!(part["findings"][0]["detail"].as_str().unwrap().contains(&image), "{part}");
     let alone = run(&mut s, "inspect.layups", json!({"body": image}));
     let part = &alone["parts"][0];
     assert_eq!((&part["tables"], &part["bodies"], finding_kinds(part)), (&json!([]), &json!([image]), vec!["mirrored_part"]));
-    // The image's image.
-    let mirror = json!({"bodies": [image], "plane": {"origin": [0.0, 50.0, 0.0], "normal": [0.0, 1.0, 0.0]}});
-    let twice = made(&run(&mut s, "solid.mirror", mirror));
-    let alone = run(&mut s, "inspect.layups", json!({"body": twice}));
-    assert_eq!((angles(&alone["parts"][0]), finding_kinds(&alone["parts"][0])), (vec![0.0, 45.0, -45.0, 90.0], vec![]));
-    let moved = made(&run(&mut s, "solid.move", json!({"bodies": [body], "translate": [0.0, 0.0, 30.0], "copy": true})));
-    let alone = run(&mut s, "inspect.layups", json!({"body": moved}));
-    assert_eq!((angles(&alone["parts"][0]), finding_kinds(&alone["parts"][0])), (vec![0.0, 45.0, -45.0, 90.0], vec![]));
+    let twice = added(&mut s, "solid.mirror", mirror(&image, [0.0, 50.0, 0.0], [0.0, 1.0, 0.0]));
+    let moved = added(&mut s, "solid.move", json!({"bodies": [body], "translate": [0.0, 0.0, 30.0], "copy": true}));
+    for copy in [twice, moved] {
+        let alone = run(&mut s, "inspect.layups", json!({"body": copy}));
+        assert_eq!((angles(&alone["parts"][0]), finding_kinds(&alone["parts"][0])), (vec![0.0, 45.0, -45.0, 90.0], vec![]), "{copy}");
+    }
 }
 
 /// The list is made from the file's text in the design, so it is there after saving and opening,
