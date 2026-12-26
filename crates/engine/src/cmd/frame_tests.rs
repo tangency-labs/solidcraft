@@ -2905,7 +2905,7 @@ fn offset_corner(corner: &str, size: f64, offset: [f64; 2], lines: &[(&str, [f64
 #[test]
 fn an_auto_corner_cuts_to_a_tube_offset_from_its_line() {
     let ell = [("a", [0.0, 0.0], [300.0, 0.0]), ("b", [300.0, 0.0], [300.0, 300.0])];
-    for (size, off) in [(40.0, 0.0), (40.0, 25.0), (40.0, 60.0), (40.0, 100.0), (50.0, 30.0), (60.0, 40.0)] {
+    for (size, off) in [(40.0, 0.0), (40.0, 25.0), (40.0, 60.0), (40.0, 100.0), (40.0, 200.0), (50.0, 30.0), (60.0, 40.0)] {
         let (auto, over) = offset_corner("auto", size, [off, 0.0], &ell);
         let (butt, _) = offset_corner("butt", size, [off, 0.0], &ell);
         assert!(over.abs() < 1e-3, "{size} {off}: {over}");
