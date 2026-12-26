@@ -5,6 +5,10 @@ use cad_values::Vec2;
 
 use crate::vec_geom::Vec2Geom;
 
+/// How far to the side a way off the end may go, for each unit ahead, and still mean the tangent
+/// start: the tangent of the largest angle that does. 1 is 45 degrees; 60 would be 3f64.sqrt().
+const SIDE_PER_AHEAD: f64 = 1.0;
+
 /// How an arc starts at the end of a curve, against the direction the curve arrives there in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ArcStart {
@@ -18,16 +22,17 @@ pub enum ArcStart {
 }
 
 impl ArcStart {
-    /// The start nearest to leaving along `toward` from the end of a curve that arrives there
-    /// along `along` (any lengths). Halfway between two is the tangent. Backwards is no start of
-    /// its own, since an arc leaving that way folds back onto the curve in a cusp: it takes the
-    /// square start on its side, the left one straight back. None when either has no direction.
+    /// The start meant by leaving along `toward` from the end of a curve that arrives there along
+    /// `along` (any lengths): the tangent up to and including the angle of [`SIDE_PER_AHEAD`],
+    /// else the square one on that side. Backwards is no start of its own, since an arc leaving
+    /// that way folds back onto the curve in a cusp: it takes the square start on its side, the
+    /// left one straight back. None when either has no direction.
     pub fn toward(along: Vec2, toward: Vec2) -> Option<ArcStart> {
         let (ahead, left) = (along.dot(toward), along.cross(toward));
         if !(ahead.is_finite() && left.is_finite()) || (ahead == 0.0 && left == 0.0) {
             return None;
         }
-        Some(if ahead >= left.abs() {
+        Some(if left.abs() <= ahead * SIDE_PER_AHEAD {
             ArcStart::Tangent
         } else if left >= 0.0 {
             ArcStart::Left

@@ -104,7 +104,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEXT_SEGMENT_CONTRACT)
         .output(output_schema_for::<NextSegmentResult>)
-        .params("kind?: line | arc (default: the other of the two) → kind?: while the window's Line tool draws a chain with its option for arcs by pointer direction on, the next segment is that; after an arc it is a line again. Never edits the design: to draw such an arc, sketch.arc.tangent with direction"),
+        .params("kind?: line | arc (default: the other of the two) → kind?, switched? (whether the window's Line tool switched): while the window's Line tool draws a chain with its option for arcs by pointer direction on, the next segment is that; after an arc it is a line again. Never edits the design: to draw such an arc, sketch.arc.tangent with direction"),
     CommandSpec::new("sketch.circle.two_tangent", "2-Tangent Circle", crate::checked!("sketch.circle.two_tangent", circle_tan_tan))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -1706,7 +1706,7 @@ pub fn tangent_arc_starts_at(sk: &Sketch, start: &str) -> bool {
 /// The window switches its Line tool; the engine only checks what was asked.
 fn next_segment(_s: &mut Session, p: &Value) -> Result<Value> {
     let kind = SegmentKind::read(p.get("kind")).map_err(|why| bad("sketch.line.next_segment", why))?;
-    reply(NextSegmentResult { kind, param_warnings: Vec::new() })
+    reply(NextSegmentResult { kind, switched: None, param_warnings: Vec::new() })
 }
 
 fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {

@@ -799,6 +799,10 @@ pub struct NextSegmentResult {
     /// What was asked for; left out when the call asked for the other of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<SegmentKind>,
+    /// Whether the window's Line tool switched; left out where there is no window. False when the
+    /// next segment is that already, or when there is nothing to switch (the status line says why).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switched: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

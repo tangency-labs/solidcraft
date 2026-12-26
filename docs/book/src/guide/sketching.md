@@ -189,10 +189,13 @@ Feature Options in the Sketch Palette while the Line tool runs. A **Next segment
 there: with a segment drawn, choose **Arc**, then move the pointer off the chain's last point.
 Moving on straight ahead makes the arc tangent to the line; moving off to one side makes it leave
 the line square, on that side, with a Perpendicular constraint. The choice holds however far you
-go on. To choose again, move back onto the point and leave it another way. Click where the arc
-ends, and the tool goes back to lines; Esc before that click drops only the arc. To switch without
-the palette, give **Switch Line and Arc** a key in File › Keyboard Shortcuts. After an arc, the
-next arc is always tangent.
+go on. To choose again, move back onto the point and leave it another way. If the pointer has not
+been on the point since you chose Arc, the preview changes with the side the pointer is on, and a
+click draws the arc it shows. Click where the arc ends, and the tool goes back to lines; Esc or a
+right-click before that click drops only the arc, and the next one ends the chain. To switch
+without the palette, give **Switch Line and Arc** a key in File › Keyboard Shortcuts: a function
+key, or a combination with Ctrl/Cmd or Alt/Option. A single character is typed into the value box
+beside the pointer instead. After an arc, the next arc is always tangent.
 
 Tools with several variants (line and midpoint line; two-point, three-point, centre and rounded
 rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar button with a

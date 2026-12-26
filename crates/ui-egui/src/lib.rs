@@ -2812,6 +2812,7 @@ impl SolveApp {
                 }
                 r
             }
+            Some("sketch.line.next_segment") => r.map(|v| sketch_line_arc::command_ran(self, v)),
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
             Some("view.set_compass") => r.and_then(|v| documents::set_compass(self, v)),
             Some(view) if view.starts_with("tab.view.") => r.and_then(|v| documents::view_command(self, view, v)),
@@ -3008,10 +3009,6 @@ impl SolveApp {
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
-                "sketch.line.next_segment" => {
-                    let arc = v.get("kind").and_then(Value::as_str).map(|kind| kind == "arc");
-                    crate::sketch_line_arc::choose_next(self, arc);
-                }
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
