@@ -14504,7 +14504,10 @@ mod tests {
         #[test]
         fn a_loft_to_a_round_edge_cannot_keep_a_part_between_sections() {
             let (mut s, edge) = ring(HOME);
-            let (middle, _) = circle(&mut s, Place { o: Vec3::new(0.0, 0.0, 20.0), ..HOME }, 50.0);
+            run(&mut s, "sketch.create", json!({"plane": HOME.plane(20.0), "name": "Middle"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 50}));
+            run(&mut s, "sketch.finish", json!({}));
+            let middle = json!({"sketch": "Middle"});
             let (last, _) = circle(&mut s, Place { o: Vec3::new(0.0, 0.0, 40.0), ..HOME }, 60.0);
             let mut p = json!({"sections": [edge, middle, last], "body_name": "L", "keep_between": [0, 1]});
             let e = s.execute("surface.loft", &p).expect_err("a part kept").to_string();
