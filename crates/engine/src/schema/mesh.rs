@@ -44,8 +44,8 @@ pub struct MeshConvertParams {
     /// fins taken out, faces that meet part way along an edge split there, edges of more than two
     /// triangles left with two, every sheet turned outward, holes filled over their own corners,
     /// loose debris taken out. A mesh the repair cannot close is refused, with the edges left. By
-    /// the standard method, a repaired mesh refused for open edges gives way to the mesh as given.
-    /// Default: false, the mesh as it is.
+    /// the standard method, a repaired mesh refused for open edges gives way to the mesh as
+    /// given, and the feature says so. Default: false, the mesh as it is.
     #[serde(default)]
     pub repair: Option<bool>,
     /// The solid takes the mesh body's place and name. False keeps the mesh and adds the solid

@@ -1,0 +1,1 @@
+boolean: a sheet metal cut's outline in a bend no longer doubles back where a corner falls just beside one of the rim's points, and a cut that touches the sheet's edge or another cut at a point shares one vertex with it (#31849)

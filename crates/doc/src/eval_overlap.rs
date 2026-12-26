@@ -97,7 +97,11 @@ pub(super) enum Settlement {
 pub(super) enum Outcome {
     Passed,
     Refused(Box<Carried>),
-    Cancelled { from: usize },
+    /// The second try of a refused feature ended ([`Pending::retry`]): what it made.
+    Retried(Arc<super::Primed>),
+    Cancelled {
+        from: usize,
+    },
 }
 
 /// A batch of checks' stop and progress, shared by the checks and the window's operations row.
@@ -196,6 +200,8 @@ pub(super) struct Checks {
     held: Vec<(usize, CacheEntry)>,
     /// Features whose check refused their bodies, to fail again as it did.
     refused: HashMap<usize, Failure>,
+    /// A refusal left to whoever settles the batch after the evaluation ([`Checks::settle`]).
+    waiting: Option<Box<Refused>>,
     /// The batch's stop and progress, shared with the window once the evaluation returns.
     cancel: Arc<CheckCancel>,
     /// The check threads running beside the evaluation, against [`Checks::most`].
@@ -295,6 +301,7 @@ impl Checks {
             running: VecDeque::new(),
             held: Vec::new(),
             refused: HashMap::new(),
+            waiting: None,
             cancel: Arc::new(CheckCancel::new()),
             threads: Threads::new(most),
         }
@@ -364,6 +371,10 @@ impl Checks {
         failure: Failure,
         check: impl FnOnce() -> kernel::Result<()> + Send + 'static,
     ) -> kernel::Result<()> {
+        // Built on bodies a check refused: it does not stand, whatever its own check would say.
+        if self.waiting.is_some() {
+            return Ok(());
+        }
         self.cancel.check_started();
         // The thread the check runs on, held until it ends (or given back if it cannot start).
         // None is free while the checks of several bodies hold the rest: it runs here, as when
@@ -411,6 +422,10 @@ impl Checks {
 
     /// Stores the cache entry of feature `index` once no check before it, or of it, is running.
     pub fn store(&mut self, index: usize, entry: CacheEntry, cache: &Mutex<EvalCache>, kept: &KeptSlot) {
+        // Nothing from a refused feature on is kept.
+        if self.waiting.as_ref().is_some_and(|r| r.index <= index) {
+            return;
+        }
         if self.running.front().is_some_and(|r| r.index <= index) {
             self.held.push((index, entry));
         } else {
@@ -420,20 +435,25 @@ impl Checks {
 
     /// Takes the checks that ended (all of them with `wait`, or while too many run), in order:
     /// the first that refused, with what it puts back. Cache entries are stored as the checks
-    /// before them pass.
-    pub fn settle(&mut self, wait: bool, cache: &Mutex<EvalCache>, kept: &KeptSlot) -> Option<Settlement> {
+    /// before them pass. With `hold`, a refusal is not given but kept for the first call without
+    /// it: a window's evaluation leaves it to be tried again beside the window
+    /// ([`super::Model::retry_beside`]).
+    pub fn settle(&mut self, wait: bool, hold: bool, cache: &Mutex<EvalCache>, kept: &KeptSlot) -> Option<Settlement> {
         // Cancelled: wait for the checks to notice (when the caller waits, or once they have all
         // ended), drop what they held, and tell the model to check those features again.
         if self.cancel.cancelled() {
             if !(wait || self.ended()) {
                 return None;
             }
-            let from = self.running.front().map_or(0, |r| r.index);
+            let from = self.waiting.take().map(|r| r.index).or(self.running.front().map(|r| r.index)).unwrap_or(0);
             while let Some(r) = self.running.pop_front() {
                 let _ = r.done.join();
             }
             self.held.clear();
             return Some(Settlement::Cancelled { from });
+        }
+        if self.waiting.is_some() {
+            return if hold { None } else { self.waiting.take().map(Settlement::Refused) };
         }
         while let Some(front) = self.running.front() {
             if !(wait || self.running.len() > self.most || front.done.is_finished()) {
@@ -457,13 +477,12 @@ impl Checks {
                 self.cancel.refused();
                 self.running.clear();
                 self.held.retain(|(i, _)| *i < r.index);
-                return Some(Settlement::Refused(Box::new(Refused {
-                    index: r.index,
-                    id: r.id,
-                    key: r.key,
-                    saved: r.saved,
-                    failure: Failure { error, ..r.failure },
-                })));
+                let refused = Box::new(Refused { index: r.index, id: r.id, key: r.key, saved: r.saved, failure: Failure { error, ..r.failure } });
+                if hold {
+                    self.waiting = Some(refused);
+                    return None;
+                }
+                return Some(Settlement::Refused(refused));
             }
             let upto = self.running.front().map_or(usize::MAX, |next| next.index);
             for (i, entry) in std::mem::take(&mut self.held) {
@@ -513,9 +532,9 @@ impl Checks {
         self.refused.insert(index, failure);
     }
 
-    /// A check is still running.
+    /// A check is still running, or refused a feature and is not settled yet.
     pub fn running(&self) -> bool {
-        !self.running.is_empty()
+        !self.running.is_empty() || self.waiting.is_some()
     }
 
     /// Every check started has ended (its thread is done): settling them waits for nothing.
@@ -546,6 +565,8 @@ pub(super) struct Pending {
     state: Mutex<PendingState>,
     /// Woken when the settling ends ([`PendingState::Settling`]).
     settled: std::sync::Condvar,
+    /// The second try of a refused feature ([`Pending::retry`]), not a batch of checks.
+    retry: bool,
     /// The batch's stop and progress, reachable while `Checks` is being settled outside the lock.
     cancel: Arc<CheckCancel>,
 }
@@ -567,7 +588,36 @@ impl std::fmt::Debug for Pending {
 impl Pending {
     pub fn new(checks: Checks) -> Arc<Pending> {
         let cancel = checks.cancel.clone();
-        Arc::new(Pending { state: Mutex::new(PendingState::Running(checks)), settled: std::sync::Condvar::new(), cancel })
+        Arc::new(Pending { state: Mutex::new(PendingState::Running(checks)), settled: std::sync::Condvar::new(), retry: false, cancel })
+    }
+
+    /// The second try of a feature its check refused, `made` on a thread of its own: it runs, is
+    /// cancelled and is settled as a batch of one check. Cancelled, it leaves the results from
+    /// `from` on to be evaluated again. `None` when no thread could start.
+    pub fn retry(from: usize, made: impl FnOnce() -> super::Primed + Send + 'static) -> Option<Arc<Pending>> {
+        let cancel = Arc::new(CheckCancel::new());
+        cancel.check_started();
+        let pending =
+            Arc::new(Pending { state: Mutex::new(PendingState::Settling), settled: std::sync::Condvar::new(), retry: true, cancel: cancel.clone() });
+        let ended = pending.clone();
+        kernel::kernel_thread("feature-retry")
+            .spawn(move || {
+                let made = kernel::guard("the second try", || Ok(cancel.stop.within(made)));
+                cancel.finished();
+                let outcome = match made {
+                    Ok(made) if !cancel.cancelled() => Outcome::Retried(Arc::new(made)),
+                    _ => Outcome::Cancelled { from },
+                };
+                *ended.state.lock().unwrap_or_else(|e| e.into_inner()) = PendingState::Ended(outcome);
+                ended.settled.notify_all();
+            })
+            .ok()?;
+        Some(pending)
+    }
+
+    /// This is a second try ([`Pending::retry`]) that has not ended.
+    pub fn retrying(&self) -> bool {
+        self.retry && !matches!(&*self.state.lock().unwrap_or_else(|e| e.into_inner()), PendingState::Ended(_))
     }
 
     /// (run number, checks done, checks started, cancelling, how long the batch has run), or
@@ -623,7 +673,7 @@ impl Pending {
                 return None;
             };
             drop(state);
-            let outcome = match checks.settle(true, cache, kept) {
+            let outcome = match checks.settle(true, false, cache, kept) {
                 Some(Settlement::Refused(r)) => {
                     let r = *r;
                     Outcome::Refused(Box::new(Carried { id: r.id, key: r.key, failure: r.failure }))
@@ -695,6 +745,7 @@ mod tests {
             running: VecDeque::new(),
             held: Vec::new(),
             refused: HashMap::new(),
+            waiting: None,
             cancel: Arc::new(CheckCancel::new()),
             threads: Threads::new(4),
         }
@@ -761,7 +812,7 @@ mod tests {
         c.store(1, entry(11), &cache, &kept);
         c.store(2, entry(12), &cache, &kept);
         assert!(cache.lock().unwrap().is_empty(), "held while the checks run");
-        let Settlement::Refused(refused) = c.settle(true, &cache, &kept).expect("the second check refuses") else {
+        let Settlement::Refused(refused) = c.settle(true, false, &cache, &kept).expect("the second check refuses") else {
             panic!("the second check refuses")
         };
         let refused = *refused;
@@ -774,7 +825,7 @@ mod tests {
         }
         c.refuse(1, refused.failure);
         assert!(c.refused(1).is_some() && c.refused(1).is_none());
-        assert!(c.settle(true, &cache, &kept).is_none());
+        assert!(c.settle(true, false, &cache, &kept).is_none());
     }
 
     /// The batch counts the checks started and ended, for the operations panel's row.
@@ -789,7 +840,7 @@ mod tests {
         assert!(c.start(1, 101, 11, saved(), failure(), later(Ok(()))).is_ok());
         let (_, done, total, cancelling, _) = c.cancel.progress();
         assert_eq!((done, total, cancelling), (0, 2, false), "started, not ended");
-        assert!(c.settle(true, &cache, &kept).is_none());
+        assert!(c.settle(true, false, &cache, &kept).is_none());
         let (_, done, total, cancelling, _) = c.cancel.progress();
         assert_eq!((done, total, cancelling), (2, 2, false));
     }
@@ -815,7 +866,7 @@ mod tests {
         assert_eq!((c.cancel.progress().1, c.cancel.progress().2, c.cancel.progress().3), (0, 1, false));
         c.cancel.cancel();
         assert!(c.cancel.cancelled(), "the row says it is stopping");
-        let Settlement::Cancelled { from } = c.settle(true, &cache, &kept).expect("cancelled") else { panic!("cancelled") };
+        let Settlement::Cancelled { from } = c.settle(true, false, &cache, &kept).expect("cancelled") else { panic!("cancelled") };
         assert_eq!(from, 0);
         assert!(cache.lock().unwrap().is_empty(), "the held result is dropped, to be checked again");
         assert!(!c.running());
@@ -893,6 +944,141 @@ mod tests {
         out
     }
 
+    /// A successful deferred cut still benefits from the recipe cache, but
+    /// another rigor or a request to check each step must do its own work.
+    #[test]
+    fn a_checked_cut_is_reused_only_in_its_own_validation_mode_and_rigor() {
+        use cad_values::Vec3;
+        use kernel::{Validation, rigor::Rigor};
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(8.0, 8.0, 8.0)).unwrap();
+        let mut target = ModelBody::new("Block".into(), block, 1);
+        target.made = crate::lineage::Made::Before;
+        let tool = kernel::box_solid(Vec3::new(4.0, 4.0, 4.0), Vec3::new(12.0, 12.0, 12.0)).unwrap();
+        let tools = [crate::lineage::box_tool(tool).with_recipe(Some(7))];
+        let cut = |rigor, mode| {
+            kernel::with_rigor(rigor, || kernel::validating(mode, || target.cut(&tools, kernel::BoolOp::Cut, mode).unwrap().unwrap().body))
+        };
+        let (fast, deferred) = cut(Rigor::Fast, Validation::EachFeature);
+        assert!(deferred);
+        kernel::check_kept(&fast).unwrap();
+        let (again, deferred) = cut(Rigor::Fast, Validation::EachFeature);
+        assert!(!deferred && again.same_shape(&fast));
+        let (certified, deferred) = cut(Rigor::Certified, Validation::EachFeature);
+        assert!(deferred && !certified.same_shape(&fast));
+        kernel::check_kept(&certified).unwrap();
+        let (step, deferred) = cut(Rigor::Certified, Validation::EachStep);
+        assert!(!deferred && !step.same_shape(&certified));
+        assert!(cut(Rigor::Certified, Validation::EachStep).0.same_shape(&step));
+        // With checks off, an edit elsewhere takes the cut made with checks off.
+        let (off, deferred) = cut(Rigor::Fast, Validation::Off);
+        assert!(!deferred && !off.same_shape(&fast));
+        assert!(cut(Rigor::Fast, Validation::Off).0.same_shape(&off));
+    }
+
+    /// A window's evaluation never builds a refused cut a second time itself: the second try runs
+    /// beside it and counts as a running check, and the evaluation that takes its outcome builds
+    /// nothing. It ends as the evaluation that waited. An edit made meanwhile stops the second try.
+    #[test]
+    fn a_windows_second_try_of_a_refused_cut_is_made_beside_it() {
+        use super::super::Model;
+        kernel::rigor::following_designs(|| {
+            let mut doc = refused_join();
+            doc.certify_geometry = false;
+            let kind = |operation| crate::FeatureKind::Box {
+                corner: crate::point_expr(cad_values::Vec3::new(15.0, 25.0, 5.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(kind(crate::Operation::Cut), Some("Cut")).unwrap();
+            // A feature after it: its evaluation goes on whether or not the check has refused.
+            doc.add_feature(kind(crate::Operation::NewBody), Some("Beside")).unwrap();
+            let doc = Arc::new(doc);
+            let mut waited = Model::new();
+            waited.evaluate(&doc);
+            let built = |m: &Model| m.cache.lock().unwrap().built;
+            let settled = |m: &mut Model| {
+                let began = std::time::Instant::now();
+                while !m.settle_feature_checks(false) {
+                    assert!(began.elapsed().as_secs() < 300 && m.checking_features());
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            let mut shown = Model::new();
+            shown.set_background_checks(true);
+            shown.evaluate(&doc);
+            if !shown.checking_features() {
+                return; // One core: the checks run in line.
+            }
+            assert_eq!(built(&shown), 3, "each feature once");
+            settled(&mut shown);
+            let mut edited = shown.clone();
+            assert!(shown.retry_beside(&doc) && shown.checking_features());
+            assert!(shown.saved(&doc).is_none(), "no model is kept while the second try runs");
+            settled(&mut shown);
+            assert!(!shown.retry_beside(&doc), "it was made: the evaluation is owed");
+            let before = built(&shown);
+            shown.evaluate(&doc);
+            assert_eq!(built(&shown), before, "the evaluation only takes what was made beside it");
+            assert!(!shown.checking_features() && !shown.settle_feature_checks(false));
+            assert_eq!(outcome_of(&shown), outcome_of(&waited));
+
+            assert!(edited.retry_beside(&doc));
+            let retry = edited.feature_checks.clone().unwrap();
+            let mut shorter = (*doc).clone();
+            shorter.features.truncate(1);
+            edited.evaluate(&shorter);
+            assert!(retry.cancelled() || !retry.retrying(), "the edit stops it, or it had ended");
+            assert!(edited.results.len() == 1 && !edited.is_stale());
+        });
+    }
+
+    /// A fast refusal must rebuild the cut exactly once at certified rigor. The
+    /// rejected boolean must not satisfy that retry from the target's recipe cache.
+    #[test]
+    fn a_refused_cut_retries_once_and_still_refuses_the_bad_block() {
+        use super::super::Model;
+        kernel::rigor::following_designs(|| {
+            let mut doc = refused_join();
+            doc.certify_geometry = false;
+            let cut = doc
+                .add_feature(
+                    crate::FeatureKind::Box {
+                        corner: crate::point_expr(cad_values::Vec3::new(15.0, 25.0, 5.0)),
+                        length: "10".into(),
+                        width: "10".into(),
+                        height: "10".into(),
+                        operation: crate::Operation::Cut,
+                        centred: false,
+                        turn: None,
+                    },
+                    Some("Cut"),
+                )
+                .unwrap();
+            let mut reference = None;
+            for (certified, background) in [(true, false), (false, false), (false, true)] {
+                doc.certify_geometry = certified;
+                let mut m = Model::new();
+                m.set_validation(kernel::Validation::EachFeature);
+                m.set_background_checks(background);
+                m.evaluate(&doc);
+                if m.settle_feature_checks(true) {
+                    m.evaluate(&doc);
+                }
+                assert!(!m.checking_features());
+                let message = m.result(cut).unwrap().error.as_deref().expect("bad cut accepted");
+                assert!(message.contains("check refuses the result"), "{message}");
+                let built = m.cache.lock().unwrap().built;
+                assert_eq!(built, if certified { 2 } else { 3 }, "one import, one cut, and only fast retries");
+                let outcome = outcome_of(&m);
+                assert_eq!(&outcome, reference.get_or_insert_with(|| outcome.clone()));
+            }
+        });
+    }
+
     /// The window's evaluation shows its results before the checks of its last features end
     /// (`Model::set_background_checks`). Settled, and evaluated again where a check refused,
     /// it ends with the results, errors and warnings of the evaluation that waited for them,
@@ -964,7 +1150,7 @@ mod tests {
         assert!(c.start(1, 101, 11, saved(), failure(), later(Ok(()))).is_ok());
         c.store(1, entry(11), &cache, &kept);
         c.store(2, entry(12), &cache, &kept);
-        assert!(c.settle(true, &cache, &kept).is_none());
+        assert!(c.settle(true, false, &cache, &kept).is_none());
         assert_eq!(cache.lock().unwrap().len(), 3);
     }
 
@@ -997,7 +1183,7 @@ mod tests {
         };
         assert!(c.start(1, 101, 11, saved(), failure(), check).is_ok());
         c.store(1, entry(11), &cache, &kept);
-        let Settlement::Refused(refused) = c.settle(true, &cache, &kept).expect("refused") else { panic!("refused") };
+        let Settlement::Refused(refused) = c.settle(true, false, &cache, &kept).expect("refused") else { panic!("refused") };
         assert_eq!((refused.index, &refused.failure.error), (0, &KernelError::Failed("refused".into())));
         assert!(!c.running() && cache.lock().unwrap().is_empty());
         let _ = go.send(());
@@ -1007,7 +1193,7 @@ mod tests {
         let again = c.detach(&ModelState::default(), &after).unwrap();
         assert!(c.start(1, 101, 11, saved(), failure(), move || super::super::run_kept(again, Vec::new(), &Threads::new(0))).is_ok());
         c.store(1, entry(11), &cache, &kept);
-        assert!(c.settle(true, &cache, &kept).is_none());
+        assert!(c.settle(true, false, &cache, &kept).is_none());
         assert_eq!(cache.lock().unwrap().len(), 1);
         assert!(!c.cancel.cancelled(), "a refusal does not cancel the batch");
     }
@@ -1042,9 +1228,9 @@ mod tests {
             let r = seen.recv().unwrap();
             assert!(r.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "by batch {by_batch}: {r:?}");
             if by_batch {
-                assert!(matches!(c.settle(true, &cache, &kept), Some(Settlement::Cancelled { from: 0 })));
+                assert!(matches!(c.settle(true, false, &cache, &kept), Some(Settlement::Cancelled { from: 0 })));
             } else {
-                assert!(matches!(c.settle(true, &cache, &kept), Some(Settlement::Refused(_))));
+                assert!(matches!(c.settle(true, false, &cache, &kept), Some(Settlement::Refused(_))));
             }
         }
     }
@@ -1198,11 +1384,11 @@ mod tests {
                 assert_eq!(pool.take(10).count(), 3usize.saturating_sub(k), "{} checks running", k + 1);
             }
             drop(release);
-            assert!(c.settle(true, &cache, &kept).is_none());
+            assert!(c.settle(true, false, &cache, &kept).is_none());
             assert_eq!(pool.take(10).count(), 4, "the ended checks gave theirs back");
             let panics = || -> kernel::Result<()> { panic!("a check that panics") };
             assert!(c.start(5, 105, 5, saved(), failure(), panics).is_ok());
-            assert!(c.settle(true, &cache, &kept).is_some(), "the panic refuses the feature");
+            assert!(c.settle(true, false, &cache, &kept).is_some(), "the panic refuses the feature");
             assert_eq!(pool.take(10).count(), 4, "a check that panicked gave its thread back");
         }
 
@@ -1245,7 +1431,7 @@ mod tests {
             assert!(c.start(3, 103, 3, saved(), failure(), sends(&tx, Ok(()))).is_ok());
             assert_ne!(rx.recv().unwrap(), here);
             drop(release);
-            assert!(c.settle(true, &cache, &kept).is_none());
+            assert!(c.settle(true, false, &cache, &kept).is_none());
             assert_eq!(pool.held(), (0, 0));
         }
     }
