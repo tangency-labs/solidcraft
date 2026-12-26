@@ -1469,3 +1469,101 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
         );
     }
 }
+
+/// An upright cylinder r 20 on the origin and one r 10 leaning 1 in 20 toward +X from (24, 0,
+/// -20), joined and cut to the heights 0 to 10. `upright` and `leaning` are where their seams are,
+/// in degrees from +X about each one's axis: at 0 and 180 each lies inside the other cylinder.
+fn overlapping_cylinders(upright: f64, leaning: f64) -> Body {
+    let post = seam_at(make_cylinder([0.0; 3], 20.0, 10.0).unwrap(), upright);
+    let other = seam_at(make_cylinder([0.0; 3], 10.0, 50.0).unwrap(), leaning);
+    let lean = rotation([0.0; 3], [0.0, 1.0, 0.0], 0.05_f64.atan()).unwrap();
+    let map = then(&lean, &translation([24.0, 0.0, -20.0]).unwrap()).unwrap();
+    other.transform(&map).unwrap();
+    let joined = boolean(post, other, BooleanOp::Union).unwrap().unwrap();
+    let slab = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
+    boolean(joined, slab, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcraft#39965: a chamfer on the edge where two overlapping cylinders meet has the size asked
+/// wherever their seams are. The edge is 22.35 degrees round the upright cylinder at its lower
+/// end. A chamfer of 4 has its contact line there at 36.2, past a seam at 35.128, which leaves the
+/// face beside the edge a strip that ends short of it. Held at every point it was refused, and one
+/// offset for the whole edge added 38.308. With the seam at 28 that was refused too.
+///
+/// What it adds is integrated without the kernel: the ball that touches both walls, its contacts
+/// the chamfer's size from the line where the tangent planes there meet, and at each height the
+/// area between the walls and the lines from contact to contact.
+#[test]
+fn a_chamfer_between_two_cylinders_has_its_size_where_a_seam_is_near() {
+    all_fixes();
+    let at = [18.5634, 7.4432, 5.0];
+    for (upright, leaning, size, adds) in [
+        // no seam near: right before too
+        (0.0, 180.0, 4.0, 94.637),
+        // the upright cylinder's seam, near the edge and at the contact line
+        (28.0, 180.0, 4.0, 94.637),
+        (31.0, 180.0, 4.0, 94.637),
+        (35.128, 180.0, 4.0, 94.637),
+        (35.128, 180.0, 3.7, 80.814),
+        (35.128, 180.0, 6.0, 202.746),
+        // the leaning one's, whose edge is 130.5 degrees round it
+        (180.0, 120.0, 4.0, 94.637),
+        (180.0, 110.0, 4.0, 94.637),
+        // both
+        (35.128, 110.0, 4.0, 94.637),
+    ] {
+        let b = overlapping_cylinders(upright, leaning);
+        let before = volume(&b);
+        let e = edge_within(&b, at, 1e-2);
+        let (after, _) = blended_edge(&b, Blend::Chamfer, size, e)
+            .unwrap_or_else(|e| panic!("seams at {upright} and {leaning}, {size}: {e}"));
+        let got = after - before;
+        assert!(
+            (got - adds).abs() < 2e-3,
+            "seams at {upright} and {leaning}, {size}: added {got}, not {adds}"
+        );
+    }
+}
+
+/// solidcraft#39965: the two edges between two overlapping cylinders chamfered one after the
+/// other, in either order: each adds what it adds alone ([`a_chamfer_between_two_cylinders_has_its_size_where_a_seam_is_near`]).
+/// A ball that touches both cylinders at a point of the first chamfer's line holds the first
+/// chamfer's size, on the far side of the two cylinders from the second edge. It was read as the
+/// room the second one has: at the first one's size and above, the second was refused held at
+/// every point and made with one offset. With a seam on each face between the edges the first
+/// chamfer's line was on another face, and the second right.
+#[test]
+fn a_second_chamfer_between_two_cylinders_has_its_size_after_the_first() {
+    all_fixes();
+    let edges = [[18.5634, 7.4432, 5.0], [18.5634, -7.4432, 5.0]];
+    for (upright, leaning, sizes, adds) in [
+        // a seam between the edges on both: right before too
+        (180.0, 90.0, [4.0, 4.0], 189.274),
+        (0.0, 90.0, [4.0, 4.0], 189.274),
+        (180.0, 180.0, [4.0, 4.0], 189.274),
+        (0.0, 180.0, [2.0, 2.0], 44.509),
+        (0.0, 180.0, [2.0, 4.0], 116.892),
+        (0.0, 180.0, [4.0, 2.0], 116.892),
+        // the part of the issue: a seam near the edge at +Y too
+        (35.128, 35.128, [4.0, 4.0], 189.274),
+    ] {
+        for [first, second] in [[0, 1], [1, 0]] {
+            let b = overlapping_cylinders(upright, leaning);
+            let before = volume(&b);
+            let mut after = before;
+            for (i, size) in [first, second].into_iter().zip(sizes) {
+                let e = edge_within(&b, edges[i], 1e-2);
+                (after, _) = blended_edge(&b, Blend::Chamfer, size, e).unwrap_or_else(|e| {
+                    panic!("seams at {upright} and {leaning}, {sizes:?}, edge {i}: {e}")
+                });
+            }
+            let got = after - before;
+            assert!(
+                (got - adds).abs() < 4e-3,
+                "seams at {upright} and {leaning}, {sizes:?} from edge {first}: added {got}, not {adds}"
+            );
+        }
+    }
+}

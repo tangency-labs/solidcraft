@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-two-cylinders-beside-a-seam-0.72.0.sc` | SolidCraft contributors | made for the test, not from anyone's model: two overlapping cylinders and a chamfer on the edge between them, saved by the SolidCraft 0.72.0 release | MIT OR Apache-2.0 |

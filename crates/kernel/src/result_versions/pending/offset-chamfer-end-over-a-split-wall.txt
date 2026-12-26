@@ -1,0 +1,1 @@
+offset: a chamfer put back by Move or Offset Faces whose end runs over a seam that splits a cylinder's or cone's wall into two faces has its set size there (#39965)
