@@ -157,6 +157,36 @@ fn saving_keeps_fields_and_sections_this_version_doesnt_know() {
     assert!(crate::newer_file::not_kept(&changed).is_empty());
 }
 
+/// A saved tolerance study's rows have text ids: what a newer version saved on a row stays on it when the
+/// row is moved or renamed here.
+#[test]
+fn unknown_fields_of_a_study_row_follow_it() {
+    let mut design = design();
+    let row = |id: &str| json!({"id": id, "nominal": {"expression": "1 mm"}, "limits": "exact"});
+    let study = json!({
+        "id": 9,
+        "name": "Fit",
+        "variables": [row("a"), row("b"), row("c")],
+        "measures": [{"id": "gap", "name": "Gap", "equation": {"linear": [{"variable": "a", "factor": 1}]}}]
+    });
+    design.tolerance_studies.push(serde_json::from_value(study).unwrap());
+    let mut file = saved(&design);
+    file["format"] = json!(newer());
+    file["tolerance_studies"][0]["variables"][0]["process"] = json!("milled");
+    file["tolerance_studies"][0]["measures"][0]["weight"] = json!(2);
+    let mut opened = Document::from_json(&file.to_string()).unwrap();
+    let study = &mut opened.tolerance_studies[0];
+    study.variables.rotate_left(1);
+    study.variables[0].name = Some("Shim".into());
+    study.measures[0].name = Some("Play".into());
+    let again = saved(&opened);
+    let rows = &again["tolerance_studies"][0]["variables"];
+    assert_eq!((&rows[2]["id"], &rows[2]["process"]), (&json!("a"), &json!("milled")));
+    assert!(rows[0].get("process").is_none() && rows[1].get("process").is_none(), "{rows}");
+    assert_eq!(again["tolerance_studies"][0]["measures"][0]["weight"], 2);
+    assert!(crate::newer_file::not_kept(&opened).is_empty());
+}
+
 #[test]
 fn older_edits_keep_identification_on_the_same_output_without_a_finish() {
     use crate::component_color::Tint;

@@ -869,6 +869,12 @@ timeline.roll_to_start            a marker move; tested in crates/engine/src/cmd
 timeline.step_back                a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.step_forward             a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.use_rebuilt              shows the body the history builds: no new geometry; tested in crates/engine/src/cmd/open_kept_tests.rs
+tolerance.study.create            saves given dimensions and links, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_study_saved_tests.rs
+tolerance.study.edit              changes a saved study, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_study_saved_tests.rs
+tolerance.study.evaluate          read-only sums and limits of given dimensions, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_study_tests.rs
+tolerance.study.inspect           read-only: a saved study and its links: tested in crates/engine/tests/unit/cmd/tolerance_study_saved_tests.rs
+tolerance.study.list              read-only: the saved studies: tested in crates/engine/tests/unit/cmd/tolerance_study_saved_tests.rs
+tolerance.study.remove            removes a saved study, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_study_saved_tests.rs
 ui.appBarCustomize                the view: opens the app bar tray (validation only when called programmatically); tested in crates/engine/src/cmd/edit_tests.rs
 ui.appBarReset                    the view: restores the app bar's default layout; tested in crates/engine/src/cmd/edit_tests.rs
 ui.assistant                      the view: camera, layout, display

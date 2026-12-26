@@ -319,7 +319,7 @@ const MAX_ITEMS: usize = 10_000;
 
 /// `prefix` and the first number from 1 that no name in `taken` has: a default name never repeats
 /// one in use, after a delete either, as joints' and the app's dialogs' default names (#9738).
-fn free_name<'a>(prefix: &str, taken: impl Iterator<Item = &'a str>) -> String {
+pub(super) fn free_name<'a>(prefix: &str, taken: impl Iterator<Item = &'a str>) -> String {
     let taken: BTreeSet<&str> = taken.collect();
     let n = (1..=taken.len() + 1).find(|n| !taken.contains(format!("{prefix}{n}").as_str())).unwrap_or(1);
     format!("{prefix}{n}")

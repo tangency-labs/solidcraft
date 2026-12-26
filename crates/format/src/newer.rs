@@ -90,6 +90,8 @@ enum Kept {
 #[derive(Clone, Debug, PartialEq)]
 enum Anchor {
     Id(u64),
+    /// An id that is text, as drawings and tolerance studies write theirs.
+    Text(String),
     Name(String),
     /// Its place, good only while the list keeps its length.
     Index {
@@ -408,8 +410,16 @@ fn vanished(raw: &Value, known: &Value, path: &Path<'_>, walk: &mut Compare<'_>)
             let mut partners = None;
             let mut items = Vec::new();
             for (at, element) in raw.iter().enumerate() {
-                let anchor = anchor_of(element).unwrap_or(Anchor::Index { at, of: raw.len() });
-                let Some(partner) = walk.lists.find(&mut partners, known, &anchor).and_then(|place| known.get(place)) else { continue };
+                let index = || Anchor::Index { at, of: raw.len() };
+                let mut anchor = anchor_of(element).unwrap_or_else(index);
+                let mut partner = walk.lists.find(&mut partners, known, &anchor).and_then(|place| known.get(place));
+                if partner.is_none() && matches!(anchor, Anchor::Text(_)) {
+                    // Typed reading may have dropped the id itself: then the name or the place still
+                    // tells the element. One that kept a text id is another element.
+                    anchor = name_of(element).unwrap_or_else(index);
+                    partner = walk.lists.find(&mut partners, known, &anchor).and_then(|place| known.get(place)).filter(|p| text_id(p).is_none());
+                }
+                let Some(partner) = partner else { continue };
                 let step = match (element.get("name").and_then(Value::as_str), &anchor) {
                     (Some(name), _) => Step::Name(name),
                     (None, Anchor::Id(id)) => Step::Id(*id),
@@ -430,7 +440,16 @@ fn anchor_of(element: &Value) -> Option<Anchor> {
     if let Some(id) = element.get("id").and_then(Value::as_u64) {
         return Some(Anchor::Id(id));
     }
+    // Before the name: a name can change here while the id stays.
+    text_id(element).map(|id| Anchor::Text(id.to_string())).or_else(|| name_of(element))
+}
+
+fn name_of(element: &Value) -> Option<Anchor> {
     element.get("name").and_then(Value::as_str).map(|name| Anchor::Name(name.to_string()))
+}
+
+fn text_id(element: &Value) -> Option<&str> {
+    element.get("id").and_then(Value::as_str)
 }
 
 /// Where in a list the first element with each id, and the first with each name, is. [`Lists`]
@@ -438,28 +457,30 @@ fn anchor_of(element: &Value) -> Option<Anchor> {
 /// looked through from the start for each element that looks for its partner there.
 struct Partners {
     ids: HashMap<u64, usize>,
+    texts: HashMap<String, usize>,
     names: HashMap<String, usize>,
 }
 
 impl Partners {
     fn of(list: &[Value]) -> Partners {
-        let mut partners = Partners { ids: HashMap::new(), names: HashMap::new() };
+        let mut partners = Partners { ids: HashMap::new(), texts: HashMap::new(), names: HashMap::new() };
         for (at, element) in list.iter().enumerate() {
-            partners.add(at, element.get("id").and_then(Value::as_u64), element.get("name").and_then(Value::as_str));
+            partners.add(at, element.get("id"), element.get("name").and_then(Value::as_str));
         }
         partners
     }
 
     /// Count `id` and `name`, which the element at `at` has, where no element before it has them.
-    fn add(&mut self, at: usize, id: Option<u64>, name: Option<&str>) {
-        if let Some(id) = id {
+    fn add(&mut self, at: usize, id: Option<&Value>, name: Option<&str>) {
+        if let Some(id) = id.and_then(Value::as_u64) {
             self.ids.entry(id).and_modify(|first| *first = (*first).min(at)).or_insert(at);
         }
-        if let Some(name) = name {
-            match self.names.get_mut(name) {
+        for (places, text) in [(&mut self.texts, id.and_then(Value::as_str)), (&mut self.names, name)] {
+            let Some(text) = text else { continue };
+            match places.get_mut(text) {
                 Some(first) => *first = (*first).min(at),
                 None => {
-                    self.names.insert(name.to_string(), at);
+                    places.insert(text.to_string(), at);
                 }
             }
         }
@@ -497,10 +518,12 @@ impl Lists {
         match anchor {
             Anchor::Index { at, of } => (list.len() == *of && *at < list.len()).then_some(*at),
             Anchor::Id(id) if list.len() <= SEARCHED_LEN => list.iter().position(|x| x.get("id").and_then(Value::as_u64) == Some(*id)),
+            Anchor::Text(id) if list.len() <= SEARCHED_LEN => list.iter().position(|x| text_id(x) == Some(id.as_str())),
             Anchor::Name(name) if list.len() <= SEARCHED_LEN => {
                 list.iter().position(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str()))
             }
             Anchor::Id(id) => partners.get_or_insert_with(|| self.take(list)).ids.get(id).copied(),
+            Anchor::Text(id) => partners.get_or_insert_with(|| self.take(list)).texts.get(id).copied(),
             Anchor::Name(name) => partners.get_or_insert_with(|| self.take(list)).names.get(name).copied(),
         }
     }
@@ -707,10 +730,10 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, again: bool, put: &mut
                         // A name put back here is found by the elements after it, as it was when
                         // each of them looked through the list. A short list is looked through
                         // still, and a long one's index learns it.
-                        let id = element.get("id").filter(|_| !had_id).and_then(Value::as_u64);
+                        let id = element.get("id").filter(|_| !had_id).cloned();
                         let name = element.get("name").filter(|_| !had_name).and_then(Value::as_str).map(str::to_owned);
                         if list.len() > SEARCHED_LEN && (id.is_some() || name.is_some()) {
-                            partners.get_or_insert_with(|| put.lists.take(list)).add(place, id, name.as_deref());
+                            partners.get_or_insert_with(|| put.lists.take(list)).add(place, id.as_ref(), name.as_deref());
                         }
                     }
                     (None, Anchor::Index { at, .. }) => put.named.add(format_args!("element {at} of `{path}`")),

@@ -530,6 +530,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 user_parameter_groups: _,
                 // Design notes record changes; they draw nothing.
                 design_notes: _,
+                // Tolerance studies read the design; they draw nothing.
+                tolerance_studies: _,
                 weld_symbol_look: _,
                 next_id,
                 $($field),*

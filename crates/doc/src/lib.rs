@@ -211,6 +211,7 @@ mod tangent_draft;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod tolerance_study;
 pub mod tspline_surface;
 pub mod weld_beads;
 pub mod weld_copy;

@@ -8529,6 +8529,10 @@ pub struct Document {
     /// cannot read routes preserve them even when they add the first joint or origin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cable_routes: Vec<crate::routes::CableRoute>,
+    /// Tolerance studies ([`crate::tolerance_study`]). They read parameters and drawings; nothing in
+    /// the design reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::tolerance_study::deserialize")]
+    pub tolerance_studies: Vec<crate::tolerance_study::ToleranceStudy>,
     /// Sheet metal rules.
     #[serde(default, skip_serializing_if = "crate::sheet::SheetSettings::is_empty")]
     pub sheet: crate::sheet::SheetSettings,
@@ -8739,6 +8743,8 @@ pub enum DesignPart {
     Browser,
     /// [`Document::drawings`].
     Drawings,
+    /// [`Document::tolerance_studies`], and [`Document::next_id`], which a new one takes its id from.
+    ToleranceStudies,
 }
 
 /// Every field, by [`Document::same_apart_from`] with nothing left out.
@@ -9200,6 +9206,7 @@ impl Document {
             .chain(a.exploded.iter().map(|v| v.id))
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
+            .chain(self.tolerance_studies.iter().filter_map(|t| t.id.number()))
             .chain(self.configs.rows.iter().map(|r| r.id))
             .max()
             .unwrap_or(0);
@@ -9234,6 +9241,7 @@ impl Document {
             .chain(a.exploded.iter().map(|v| v.id))
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
+            .chain(self.tolerance_studies.iter().filter_map(|t| t.id.number()))
             .chain(self.configs.rows.iter().map(|r| r.id))
     }
 
@@ -9316,6 +9324,7 @@ impl Document {
             occurrences: Vec::new(),
             assembly: Default::default(),
             cable_routes: Vec::new(),
+            tolerance_studies: Vec::new(),
             sheet: Default::default(),
             plastic: Default::default(),
             configs: Default::default(),
@@ -9811,6 +9820,7 @@ impl Document {
             occurrences,
             assembly,
             cable_routes,
+            tolerance_studies,
             sheet,
             plastic,
             parts,
@@ -9870,8 +9880,8 @@ impl Document {
         (leave(DesignPart::Drawings) || same_drawings())
             && (leave(DesignPart::Render) || std::sync::Arc::ptr_eq(render, &other.render) || *render == other.render)
             && (leave(DesignPart::Appearances) || (*appearances == other.appearances && *identification == other.identification))
-            && (leave(DesignPart::Browser)
-                || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
+            && (leave(DesignPart::Browser) || (*browser_groups == other.browser_groups && *browser_order == other.browser_order))
+            && (leave(DesignPart::Browser) || leave(DesignPart::ToleranceStudies) || *next_id == other.next_id)
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
             && *view_frame == other.view_frame
@@ -9930,6 +9940,7 @@ impl Document {
             && *body_components == other.body_components
             && *body_offsets == other.body_offsets
             && *cable_routes == other.cable_routes
+            && (leave(DesignPart::ToleranceStudies) || *tolerance_studies == other.tolerance_studies)
             && *plugin_data == other.plugin_data
             && *plugin_data_omissions == other.plugin_data_omissions
             && *markup_images == other.markup_images
