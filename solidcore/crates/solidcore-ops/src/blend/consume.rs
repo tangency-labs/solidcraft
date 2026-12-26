@@ -259,7 +259,7 @@ pub(super) fn blend_consuming_faces(
 ///
 /// # Errors
 /// The kernel's errors from the booleans and the volume.
-fn left_of(before: &Body, after: &Body, own: &RunOut) -> Result<f64> {
+pub(super) fn left_of(before: &Body, after: &Body, own: &RunOut) -> Result<f64> {
     let bar = Prism::of(own).body(own)?;
     let Some(taken) = crate::boolean::boolean(before.copy()?, bar, BooleanOp::Intersect)? else {
         return Ok(0.0);
