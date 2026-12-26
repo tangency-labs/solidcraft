@@ -10268,6 +10268,112 @@ fn an_outward_return_keeps_the_rules_gap_from_the_wall_beside() {
     assert_eq!(classes, ["outside", "outside", "outside", "inside"], "{got}");
 }
 
+#[test]
+fn chained_outward_bends_keep_tear_corner_relief_on_bend_two() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "gap": "1 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Sketch1"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({
+            "type": "edge",
+            "height": 50,
+            "angle": "90 deg",
+            "position": "inside",
+            "corner_relief_shape": "tear",
+            "bend_relief_shape": "tear",
+            "edges": [[50, 0, 2], [100, 40, 2], [50, 80, 2], [0, 40, 2]],
+            "then": [{"angle": "90 deg", "height": 30, "flip": true}]
+        }),
+    );
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap_or_default();
+    let shapes: Vec<Value> = saved["features"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f["type"] == "sheet_flange" && f.get("edges").is_some())
+        .map(|f| f["corner_relief_shape"].clone())
+        .collect();
+    assert_eq!(shapes, [json!("tear"), json!("tear")], "bend 2 must keep corner_relief_shape");
+    let sheet = &s.model.state().surface_sheets[0];
+    let torn_bends = sheet
+        .sheet
+        .joints
+        .iter()
+        .filter(|j| {
+            matches!(
+                &j.kind,
+                solidcraft_feature_sheet_metal::JointKind::Bend(b)
+                    if matches!(b.relief.0, solidcraft_feature_sheet_metal::Relief::Tear { .. })
+                        && matches!(b.relief.1, solidcraft_feature_sheet_metal::Relief::Tear { .. })
+            )
+        })
+        .count();
+    assert_eq!(torn_bends, 8, "all 8 bends (4 walls + 4 outward rims) should use Tear relief at their corners");
+    let v = volume(&mut s);
+    assert!((v - 72793.750).abs() < 0.05, "expected tray volume ~72793.750 mm³, got {v:.3}");
+}
+
+#[test]
+fn tear_tray_slightly_off_ninety_degrees_builds() {
+    for (wall_angle, rim_angle, near_ninety) in [
+        ("90 deg", "90.1 deg", false),
+        ("89.9 deg", "90 deg", false),
+        ("90 deg", "1.5708 rad", true),
+        ("1.570796 rad", "90 deg", true),
+        ("89.999 deg", "90 deg", true),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name": "S2",
+                "thickness": "2 mm",
+                "k_factor": 0.44,
+                "bend_radius": "2 mm",
+                "gap": "1 mm",
+                "active": true,
+                "corner_relief_shape": "tear"
+            }),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Sketch1"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "type": "edge",
+                "height": 50,
+                "angle": wall_angle,
+                "position": "inside",
+                "edges": [[50, 0, 2], [100, 40, 2], [50, 80, 2], [0, 40, 2]],
+                "then": [{"angle": rim_angle, "height": 30, "flip": true}]
+            }),
+        );
+        assert!(no_errors_or_warnings(&s), "wall {wall_angle}, rim {rim_angle}: {:?}", s.model.results);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "wall {wall_angle}, rim {rim_angle}: {m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "wall {wall_angle}, rim {rim_angle}: {m}");
+        if near_ninety {
+            let v = volume(&mut s);
+            assert!((v - 72793.750).abs() < 1.0, "wall {wall_angle}, rim {rim_angle}: got {v:.3} vs 72793.750");
+        }
+    }
+}
+
 /// A flange on top of a wall at a Corner Join keeps the join's gap from the wall beside, not the
 /// rule's (#34234). 100 x 80 base, default rule (2.5 mm sheet), walls 30 high turned in on y = 0
 /// and x = 100, the join between them, then a 15 high flange on a wall's top edge. The wall on
@@ -11369,6 +11475,131 @@ fn a_reference_saved_under_a_numbered_piece_of_a_folded_round_cap_finds_that_pie
             assert_eq!(hit.face, *index, "{former} ({}) at {at:?}", names[*index]);
         }
     }
+}
+
+/// A plate `length` (100) x 60 x 2.5 extruded and turned into a sheet by Recognize Sheet Metal, with
+/// one flange 20 mm down each of its two ends `x = 0` and `x = length`. Returns the flange.
+fn recognized_u(s: &mut Session) -> u64 {
+    let sketch = run(s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(s, "sketch.dimension", json!({"entities": ["l1"], "value": "length = 100"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": sketch, "distance": 2.5, "body_name": "U"}));
+    run(s, "sheet.recognize", json!({"body": "U"}));
+    run(s, "sheet.flange", json!({"edges": [[0, 30, 0], [100, 30, 0]], "height": 20}))["feature"].as_u64().unwrap()
+}
+
+/// Whether the sketch `id` is attached to its face, and where its plane is.
+fn attached_at(s: &Session, id: u64) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
+    match s.placed_document().sketch_face_attachment(id, &s.model) {
+        solidcraft_doc::FaceAttachmentStatus::Healthy { plane, .. } => Some((plane.origin, plane.normal())),
+        _ => None,
+    }
+}
+
+/// #38345: the wings one flange bends up from two edges of a recognized plate shared their names
+/// (`F4:top`) and were told apart by a number, so no sketch could be attached to them. Each is named
+/// by the edge it was bent up from: every flat face of the U takes a sketch, and when the plate
+/// grows from 100 to 120 mm the sketches on the wing at its far end move by those 20 mm and the
+/// others stay.
+#[test]
+fn both_wings_of_one_flange_on_a_recognized_plate_take_sketches_that_follow_them() {
+    let mut s = Session::default();
+    recognized_u(&mut s);
+    let mut on = Vec::new();
+    for (index, point, normal) in flat_face_points(&s) {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": point, "body": "U", "index": index}}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(made["attachment"], "exact_face", "face {index} at {point:?}");
+        let id = made["sketch"].as_u64().unwrap();
+        let (origin, _) = attached_at(&s, id).unwrap_or_else(|| panic!("face {index} at {point:?}"));
+        on.push((id, point, normal, origin));
+    }
+    let across = |x: f64| on.iter().filter(|(_, p, n, _)| n.x.abs() > 0.5 && (p.x - x).abs() < 10.0).count();
+    assert_eq!((across(0.0), across(100.0)), (2, 2), "the two sides of each wing: {on:?}");
+
+    run(&mut s, "parameters.change", json!({"name": "length", "expression": "120"}));
+    for (id, point, normal, before) in &on {
+        let (origin, way) = attached_at(&s, *id).unwrap_or_else(|| panic!("the sketch at {point:?}"));
+        assert!(way.dot(*normal) > 1.0 - 1e-9, "{point:?}: {way:?}");
+        if normal.x.abs() > 0.5 {
+            let moved = if point.x > 50.0 { 20.0 } else { 0.0 };
+            assert!((origin.x - before.x - moved).abs() < 1e-9, "{point:?} moved from {before:?} to {origin:?}");
+        }
+    }
+}
+
+/// #38345: with one of the two wings taken out of the flange, a sketch on the other stays on it, and
+/// the sketch that was on the lost wing says so and never moves to the one left. Its edge put back,
+/// it is on its wing again.
+#[test]
+fn a_sketch_on_a_wing_of_a_recognized_plate_never_moves_to_the_other_wing() {
+    let mut s = Session::default();
+    let flange = recognized_u(&mut s);
+    let [near, far] = [0, 100].map(|x| {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [x, 30, -10]}}));
+        run(&mut s, "sketch.finish", json!({}));
+        made["sketch"].as_u64().unwrap()
+    });
+    let (at_near, at_far) = (attached_at(&s, near).unwrap(), attached_at(&s, far).unwrap());
+    let edges = |s: &Session| s.doc.feature(flange).map(|f| serde_json::to_value(&f.kind).unwrap()["edges"].clone()).unwrap();
+    let both = edges(&s);
+    run(&mut s, "timeline.edit", json!({"feature": flange, "set": {"edges": [both[0]]}}));
+    assert_eq!(attached_at(&s, near), Some(at_near), "the wing left keeps its sketch");
+    assert_eq!(attached_at(&s, far), None, "its wing is gone");
+    run(&mut s, "timeline.edit", json!({"feature": flange, "set": {"edges": both}}));
+    assert_eq!((attached_at(&s, near), attached_at(&s, far)), (Some(at_near), Some(at_far)));
+}
+
+/// #38345: a copied component's sketches are on the copy's wings, each on the wing its original is on.
+#[test]
+fn a_copy_of_a_recognized_plate_keeps_the_sketches_on_its_wings() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": part}));
+    recognized_u(&mut s);
+    let originals = [0, 100].map(|x| {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [x, 30, -10]}}));
+        run(&mut s, "sketch.finish", json!({}));
+        made["sketch"].as_u64().unwrap()
+    });
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copied = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 200, 0]}))["component"].as_u64().unwrap();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    let copies: Vec<u64> = s.doc.features.iter().filter(|f| f.component == copied && attached_at(&s, f.id).is_some()).map(|f| f.id).collect();
+    assert_eq!(copies.len(), 2, "both sketches on wings are attached in the copy");
+    for (original, copy) in originals.into_iter().zip(copies) {
+        let ((from, way), (to, copy_way)) = (attached_at(&s, original).unwrap(), attached_at(&s, copy).unwrap());
+        assert!(to.dist(from + cad_values::Vec3::Y * 200.0) < 1e-9 && copy_way.dot(way) > 1.0 - 1e-9, "{from:?} to {to:?}");
+    }
+}
+
+/// #38345: a design saved before held the faces of such wings by their numbers (`F4:top#1` on the
+/// wing at `x = 0`, `F4:top#2` on the one at `x = 100`). Each still finds its own wing, wherever the
+/// saved point lies now.
+#[test]
+fn a_reference_saved_under_a_numbered_wing_of_a_recognized_plate_finds_that_wing() {
+    let mut s = Session::default();
+    let flange = recognized_u(&mut s);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let state = reopened.model.state();
+    let names = solidcraft_doc::naming::face_names(&state.bodies[0]);
+    let (left, right) = (cad_values::Vec3::new(0.0, 30.0, -10.0), cad_values::Vec3::new(100.0, 30.0, -10.0));
+    let mut found = Vec::new();
+    for (role, places) in [("top", [1, 2]), ("bottom", [1, 2]), ("far", [1, 2]), ("end0", [1, 2]), ("end1", [1, 2])] {
+        for (place, x) in places.into_iter().zip([0.0, 100.0]) {
+            let saved = format!("F{flange}:{role}#{place}");
+            let hits =
+                [left, right].map(|at| solidcraft_doc::naming::locate_face(&state, &saved, at).unwrap_or_else(|| panic!("{saved}: {names:?}")).face);
+            assert_eq!(hits[0], hits[1], "{saved} is one face: {names:?}");
+            let b = state.bodies[0].body.face_boxes().unwrap()[hits[0]];
+            assert!((b.min.x - x).abs() < 10.0 && (b.max.x - x).abs() < 10.0, "{saved} is on the wing at {x}: {b:?}");
+            found.push(hits[0]);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    assert_eq!(found.len(), 10, "{names:?}");
 }
 
 /// A 60 x 40 base with a 30 mm flange up its far long edge (y = 40); its thickness.
@@ -16556,6 +16787,23 @@ fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     assert_eq!(in_return(&mut s), "inside", "kept as it was saved");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
+}
+
+/// A tray 0.70.0 saved under a sheet metal rule with Tear corner relief opens as it was saved and says it came
+/// out differently; Undo shows the rebuilt one, whose outward rim bends now keep the relief at the corners.
+#[test]
+fn a_saved_tray_with_tear_relief_opens_as_saved_and_says_it_rebuilds_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tray-tear-rule.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-tray-tear-rule-0.70.0.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    let kept = volume(&mut s);
+    assert!((kept - 72_684.137).abs() < 1e-2, "kept as it was saved: {kept} mm³");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 72_793.750).abs() < 1e-2, "rebuilt with the relief: {rebuilt} mm³");
 }
 
 #[test]
