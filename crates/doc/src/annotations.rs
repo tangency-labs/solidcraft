@@ -237,6 +237,30 @@ impl Annotations {
         })
     }
 
+    /// Follow simultaneous body renames (old name to new) in what frames, datums and surface textures
+    /// are on, and in the faces planes lie on, as a drawing's references do.
+    pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
+        let follow = |body: &mut String| {
+            if let Some(&new) = renames.get(body.as_str()) {
+                *body = new.to_string();
+            }
+        };
+        for plane in &mut self.planes {
+            if let PlaneSource::Face { face, .. } = &mut plane.on {
+                follow(&mut face.body);
+            }
+            let frames = plane.frames.iter_mut().map(|f| &mut f.controls);
+            let datums = plane.datums.iter_mut().map(|d| &mut d.controls);
+            for controls in frames.chain(datums).chain(plane.textures.iter_mut().map(|t| &mut t.controls)) {
+                match controls {
+                    ModelControls::Face { face, .. } => follow(&mut face.body),
+                    ModelControls::Edge { edge, .. } => follow(&mut edge.body),
+                    ModelControls::Dimension { .. } => {}
+                }
+            }
+        }
+    }
+
     /// Every id the annotations use: planes, frames, datums and textures.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.planes.iter().flat_map(|p| {

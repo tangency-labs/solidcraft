@@ -434,7 +434,8 @@ fn a_surface_texture_keeps_the_records_rules() {
     valid.validate().unwrap();
     // A texture alone is nothing STEP's semantic PMI can hold.
     let mut only = valid.clone();
-    (only.planes[0].frames.clear(), only.planes[0].datums.clear());
+    only.planes[0].frames.clear();
+    only.planes[0].datums.clear();
     assert!(valid.has_pmi() && !only.has_pmi());
     let refused = |change: &dyn Fn(&mut crate::annotations::ModelTexture), why: &str| {
         let mut broken = valid.clone();

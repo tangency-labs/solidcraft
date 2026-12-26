@@ -916,7 +916,7 @@ fn a_surface_texture_stays_0_8_um_in_inches_and_after_saving_and_is_one_undo_ste
     let (before, steps) = (s.doc.clone(), s.undo.len());
     let tried = run(&mut s, "annotation.texture.add", params.clone());
     assert_eq!((tried["dry_run"].as_bool(), tried["status"].as_str()), (Some(true), Some("ok")), "{tried}");
-    assert_eq!((s.undo.len(), &*s.doc == &*before), (steps, true), "a dry run changes nothing");
+    assert_eq!((s.undo.len(), *s.doc == *before), (steps, true), "a dry run changes nothing");
 
     params["dry_run"] = json!(false);
     let added = run(&mut s, "annotation.texture.add", params);
@@ -1048,6 +1048,8 @@ fn annotation_check_finds_two_values_of_one_parameter_on_one_face() {
         (top, at_most("Ra", 1.6), Some("Ra at most 1.6 µm (maximum rule)")),
         (top, iso(json!([line("Ra", "upper", 0.8, "sixteen_percent")])), Some("Ra at most 0.8 µm (16% rule)")),
         (top, iso(json!([line("Rz", "upper", 6.3, "median"), line("Ra", "lower", 1.0, "maximum")])), Some("Ra at least 1 µm (maximum rule)")),
+        // One indication refuses an upper and a lower limit with different rules, and so do two textures.
+        (top, iso(json!([line("Ra", "lower", 0.2, "median")])), Some("Ra at least 0.2 µm (median rule)")),
         (top, asme("microinch", json!({"parameter": "Ra", "maximum": 32})), Some("Ra at most 32 µin")),
         (top, at_most("Ra", 0.8), None),
         (top, at_most("Rz", 6.3), None),
@@ -1075,6 +1077,72 @@ fn annotation_check_finds_two_values_of_one_parameter_on_one_face() {
         run(&mut s, "annotation.texture.edit", json!({"texture": added["id"], "set": {"indication": at_most("Ra", 0.8)}}));
         assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
     }
+}
+
+/// Two textures that contradict each other are found whatever a third one on the face says, and in
+/// any order. An ASME maximum of 0.8 µm agrees with ISO's 0.8 µm by either rule, but the two ISO ones
+/// contradict each other. At least 0.2 µm agrees with at most 0.3 µm, and at most 0.1 µm with neither.
+#[test]
+fn annotation_check_finds_contradicting_textures_in_any_order() {
+    let ra = |tolerance: &str, limit_um: f64, acceptance: &str| {
+        let line = json!({"parameter": "Ra", "tolerance": tolerance, "limit_um": limit_um, "acceptance": acceptance});
+        json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "any_process"})
+    };
+    let asme = json!({"specification": {"standard": "asme_y14_36_2018", "unit": "micrometre", "lines": [{"parameter": "Ra", "maximum": 0.8}]}, "kind": "any_process"});
+    // Three textures, and the pairs of them that contradict each other.
+    let by_rule = ([asme, ra("upper", 0.8, "maximum"), ra("upper", 0.8, "sixteen_percent")], vec![[1, 2]]);
+    let by_value = ([ra("lower", 0.2, "maximum"), ra("upper", 0.1, "maximum"), ra("upper", 0.3, "maximum")], vec![[0, 1], [1, 2]]);
+    for (textures, pairs) in [by_rule, by_value] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut s = model_fixture();
+            let ids = order.map(|i| textured(&mut s, json!([10, 20, 30]), textures[i].clone()).1["id"].clone());
+            // A texture is told of when it contradicts an earlier one: the first of those.
+            let told: Vec<(Value, Value)> = (0..3)
+                .filter_map(|later| {
+                    let first = (0..later).find(|&n| pairs.iter().any(|p| p.contains(&order[later]) && p.contains(&order[n])))?;
+                    Some((ids[later].clone(), ids[first].clone()))
+                })
+                .collect();
+            assert!(!told.is_empty());
+            let checked = run(&mut s, "annotation.check", json!({}));
+            let findings = checked["findings"].as_array().unwrap();
+            assert_eq!(findings.len(), told.len(), "{order:?}: {checked}");
+            for (later, first) in &told {
+                let found = findings.iter().find(|f| f["object"]["id"] == *later).unwrap_or_else(|| panic!("{order:?}: {later} in {checked}"));
+                assert_eq!(found["kind"], "conflicting_texture");
+                assert!(found["why"].as_str().unwrap().contains(&format!("surface texture {first} on the same face")), "{order:?}: {found}");
+            }
+        }
+    }
+}
+
+/// A body given another name keeps what is on it: a datum, a frame on a face and one on an edge, a
+/// surface texture, and an annotation plane on its face. Undo and redo keep them too.
+#[test]
+fn renaming_a_body_keeps_the_annotations_on_it() {
+    let mut s = model_fixture();
+    let (plane, texture) = textured(&mut s, json!([10, 20, 30]), at_most("Ra", 0.8));
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}));
+    for controls in [json!({"face": [10, 0, 15]}), json!({"edge": {"edge": [40, 0, 30]}})] {
+        let flat = json!({"plane": plane, "controls": controls, "at": [50, 20], "characteristic": "flatness", "tolerance_mm": 0.1});
+        let straight = json!({"plane": plane, "controls": controls, "at": [50, 20], "characteristic": "straightness", "tolerance_mm": 0.1});
+        run(&mut s, "annotation.frame.add", if controls.get("face").is_some() { flat } else { straight });
+    }
+    run(&mut s, "annotation.plane.add", json!({"on": {"face": [40, 20, 30]}}));
+    let whole = |s: &mut Session, body: &str| {
+        assert_eq!(run(s, "annotation.check", json!({}))["findings"], json!([]), "{body}");
+        let planes = run(s, "annotation.plane.list", json!({}));
+        assert!(planes["planes"].as_array().unwrap().iter().all(|p| p["status"] == "ok"), "{planes}");
+        let now = run(s, "annotation.texture.inspect", json!({"texture": texture["id"]}));
+        assert_eq!((&now["status"], &now["references"][0]["body"]), (&json!("ok"), &json!(body)), "{now}");
+    };
+    whole(&mut s, "Box");
+    run(&mut s, "body.rename", json!({"body": "Box", "name": "Housing"}));
+    whole(&mut s, "Housing");
+    run(&mut s, "edit.undo", json!({}));
+    whole(&mut s, "Box");
+    run(&mut s, "edit.redo", json!({}));
+    whole(&mut s, "Housing");
 }
 
 /// A texture on another component's body is found as a frame there is.

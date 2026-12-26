@@ -143,16 +143,19 @@ struct Limit {
 }
 
 impl Limit {
-    /// Whether no surface keeps both, or they ask for different things of the same parameter.
+    /// Whether no surface keeps both, or they ask for different things of the same parameter: another
+    /// value, or another acceptance rule, which one indication refuses for an upper and a lower limit
+    /// too ([`Indication::validate`]).
     fn conflicts(&self, other: &Limit) -> bool {
         // Two values are one when they differ by no more than converting a unit rounds.
         let slack = 1e-9 * self.um.max(other.um);
-        if self.upper == other.upper {
-            (self.um - other.um).abs() > slack || matches!((self.rule, other.rule), (Some(a), Some(b)) if a != b)
+        let values = if self.upper == other.upper {
+            (self.um - other.um).abs() > slack
         } else {
             let (lower, upper) = if self.upper { (other.um, self.um) } else { (self.um, other.um) };
             lower > upper + slack
-        }
+        };
+        values || matches!((self.rule, other.rule), (Some(a), Some(b)) if a != b)
     }
 }
 
@@ -201,37 +204,35 @@ fn limits(indication: &Indication) -> Vec<Limit> {
     }
 }
 
-/// What a limit is on: a face of the model (its occurrence path, then its body's index and its own),
-/// a parameter, and whether it is the upper one.
-type LimitOn<'a> = (&'a [u64], (usize, usize), &'static str, bool);
+/// What a limit is on: a face of the model (its occurrence path, then its body's index and its own)
+/// and a parameter.
+type LimitOn<'a> = (&'a [u64], (usize, usize), &'static str);
 
 /// The surface textures that ask of a parameter something else than an earlier one, in plane order,
-/// on the same face of the model now does: by texture, why, once for each parameter. A texture whose
-/// face isn't found as one face is on none.
+/// on the same face of the model now does: by texture, why, once for each parameter, with the first
+/// it contradicts. Each is read against all the earlier ones, so two that contradict each other are
+/// found whatever a third one says. A texture whose face isn't found as one face is on none.
 pub(super) fn conflicts(s: &Session) -> BTreeMap<u64, Vec<String>> {
-    // The first limit given on a face, for a parameter and a sense, and the texture that gives it.
-    let mut first: BTreeMap<LimitOn<'_>, (u64, Limit)> = BTreeMap::new();
+    // The limits given on a face for a parameter, each with the first texture that gives it.
+    let mut given: BTreeMap<LimitOn<'_>, Vec<(u64, Limit)>> = BTreeMap::new();
     let mut out: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for texture in s.doc.annotations.planes.iter().flat_map(|p| &p.textures) {
         let ModelControls::Face { face, .. } = &texture.controls else { continue };
         let Some(found) = s.doc.found_face(&s.model, face) else { continue };
         let mut told: Vec<&str> = Vec::new();
         for limit in limits(&texture.indication) {
-            let key = |upper| (face.path.as_slice(), found, limit.parameter, upper);
-            let earlier = [limit.upper, !limit.upper]
-                .into_iter()
-                .filter_map(|upper| first.get(&key(upper)))
-                .find(|(id, other)| *id != texture.id && limit.conflicts(other));
-            if let Some((id, other)) = earlier {
-                if !told.contains(&limit.parameter) {
-                    told.push(limit.parameter);
-                    out.entry(texture.id).or_default().push(format!(
-                        "it asks for {} {}, and surface texture {id} on the same face for {}",
-                        limit.parameter, limit.text, other.text
-                    ));
-                }
-            } else {
-                first.entry(key(limit.upper)).or_insert((texture.id, limit));
+            let earlier = given.entry((face.path.as_slice(), found, limit.parameter)).or_default();
+            if !told.contains(&limit.parameter)
+                && let Some((id, other)) = earlier.iter().find(|(id, other)| *id != texture.id && limit.conflicts(other))
+            {
+                told.push(limit.parameter);
+                out.entry(texture.id)
+                    .or_default()
+                    .push(format!("it asks for {} {}, and surface texture {id} on the same face for {}", limit.parameter, limit.text, other.text));
+            }
+            // One given before contradicts the same ones.
+            if !earlier.iter().any(|(_, other)| (other.upper, other.um, other.rule) == (limit.upper, limit.um, limit.rule)) {
+                earlier.push((texture.id, limit));
             }
         }
     }
