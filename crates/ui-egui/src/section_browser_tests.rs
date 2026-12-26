@@ -1829,6 +1829,32 @@ fn a_sections_menus_look_at_its_cut() {
     assert!(faces_the_cut(&h, true, home.distance), "a saved section: {:?}", h.app.cam);
 }
 
+/// A cut face that is selected (#6620) is what Look At faces, not the section picked before it, and
+/// Look At Section in its menu faces the same plane; both from the other side when asked again.
+#[test]
+fn look_at_faces_a_selected_cut_face_as_look_at_section_does() {
+    let mut h = front_cut();
+    let home = h.app.cam;
+    click(&mut h, "row:Section 1");
+    h.step(&json!({"click": {"world": [10, 15, 10]}})).unwrap();
+    let selected = h.app.session.selection.clone();
+    assert!(matches!(selected[..], [solidcraft_engine::Sel::CutFace { .. }]), "{selected:?}");
+    wait(&mut h, "it is found", |h| crate::cut_face::lit(&h.app, &selected[0]) != 0);
+    assert!(crate::section_look_at::picked(&h.app).is_none(), "the section's row is let go");
+    for front in [true, false] {
+        crate::viewport::look_at_selection(&mut h.app);
+        h.frames(2);
+        assert!(faces_the_cut(&h, front, home.distance), "Look At, front {front}: {:?}", h.app.cam);
+    }
+    h.app.cam = home;
+    h.frames(2);
+    let labels = menu_at(&mut h, [30.0, 15.0, 10.0]);
+    assert_eq!(labels.iter().filter(|l| *l == "Look At Section").count(), 1, "{labels:?}");
+    pick(&mut h, "Look At Section");
+    assert!(faces_the_cut(&h, true, home.distance), "Look At Section: {:?}", h.app.cam);
+    assert_eq!(h.app.session.selection, selected, "the cut face stays selected");
+}
+
 /// A section beside the model cuts nothing: with a panel over half of the view, Look At keeps the
 /// same point of its plane however often it is asked, where a cut goes to the free half (#40157).
 #[test]
