@@ -1,0 +1,1 @@
+exchange: a part whose edges lie a little too far off a face for the trims the kernel attaches is read with the accuracy they need, so it is checked and joined where it was refused (#38418)

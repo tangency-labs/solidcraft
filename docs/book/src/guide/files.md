@@ -280,6 +280,12 @@ with a `slicer`, which sends without a dialog. They can start only the slicers i
 list and programs you added under **Custom…**; any other program path is refused, and an AI agent's
 request to save a mesh or send it to a slicer asks first and names the slicer.
 
+The bodies of one placed component go to the slicer as one object, each body a part of it, so a
+print-in-place design keeps its parts where they are. Tick **Each body as its own object** (3MF only)
+to send every body as an object of its own instead, laid on its own print face, which the slicer can
+then move, turn and arrange apart. The window remembers it for the next send. Scripts pass
+`objects: "body"` to `file.send_to_slicer`.
+
 **The Linux Flatpak can't open slicers installed on your computer.** It runs in a sandbox, and a
 program added with **Custom…** is started inside that sandbox too. An AppImage slicer doesn't open
 there, because the sandbox has no FUSE, even though SolidCraft says the file was sent
@@ -612,8 +618,11 @@ limit is raised.
 A larger file is refused before it is read, and the message says how to raise the limit. In the
 desktop app you can raise both:
 
-- **Preferences › General › Largest file to open** sets each limit in MB, from its default up to
-  16 GB (16384 MB). It is kept between runs; Restore page defaults on the General page puts back 512 MB
+- **Preferences › General › File size limits** sets each limit in MB, from its default up to
+  16 GB (16384 MB). **STEP and import** also controls how much data the FreeCAD reader can
+  keep while opening a file. Even a small compressed file can reach that limit. When you
+  can raise it, **Open import settings** in the error takes you to the highlighted field.
+  The setting is kept between runs; Restore page defaults on the General page puts back 512 MB
   and 256 MB.
 - **`--max-file-size SIZE`** at launch (`solidcraft --max-file-size 2GB big-assembly.step`) raises
   both limits for that run only, over the preference, without saving anything. SIZE is a number

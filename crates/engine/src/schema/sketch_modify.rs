@@ -60,7 +60,10 @@ pub(crate) const MAX_BREAK_POINTS: usize = 1_000;
 /// The most corners one fillet or chamfer takes.
 const MAX_CORNERS: usize = 500;
 /// The most curves one offset takes.
-const MAX_OFFSET_CURVES: usize = 500;
+pub(crate) const MAX_OFFSET_CURVES: usize = 2_000;
+/// The most separate chains those curves may form. Each is offset on its own through the whole
+/// sketch, so the time grows with their number much faster than with the curves in one outline.
+pub(crate) const MAX_OFFSET_CHAINS: usize = 500;
 
 type Read<T> = Result<T, String>;
 
@@ -738,7 +741,8 @@ impl ChamferDistanceAngleParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = offset_required)]
 pub struct OffsetParams {
-    /// The curves to offset, 1 to 500 ids (one id is taken as a list of one).
+    /// The curves to offset, 1 to 2000 ids (one id is taken as a list of one), in at most 500
+    /// separate chains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub curves: Option<Vec<String>>,
