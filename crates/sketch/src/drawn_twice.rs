@@ -78,13 +78,14 @@ pub(crate) struct Drawings {
 
 impl Drawings {
     /// Finds the curves that run along the others within [`APART`]. Lines and arcs without a
-    /// free-form curve among them count only when `straight`: they are cut exactly where they
-    /// cross, so their areas are mostly found with both drawings. `None` where nothing is drawn
-    /// twice.
+    /// free-form curve among them are cut exactly where they cross, so their areas are mostly
+    /// found with both drawings. They count only when `straight`, or as an outline whose corners
+    /// are too near the other's to be told apart ([`corners_at_the_others`]). `None` where nothing
+    /// is drawn twice.
     pub(crate) fn new(sk: &Sketch, curves: &[usize], straight: bool) -> Option<Drawings> {
         let mut drawn: Vec<Drawn> = curves.iter().map(|&ci| Drawn::new(sk, ci)).collect();
         let finite = |d: &Drawn| d.pieces.iter().all(|s| s.bounds.min.is_finite() && s.bounds.max.is_finite());
-        if drawn.len() < 2 || !(straight || drawn.iter().any(Drawn::free_form)) || !drawn.iter().all(finite) {
+        if drawn.len() < 2 || !drawn.iter().all(finite) {
             return None;
         }
         note_neighbours(&mut drawn)?;
@@ -107,7 +108,7 @@ impl Drawings {
         let free = |i: &usize| straight || drawn.get(*i).is_some_and(Drawn::free_form);
         let again: Vec<(Vec<usize>, bool)> = outlines(&drawn, |d| !d.kept)
             .into_iter()
-            .filter(|group| group.iter().any(free))
+            .filter(|group| group.iter().any(free) || corners_at_the_others(&drawn, group))
             .map(|group| {
                 let crosses = crosses_the_others(&drawn, &group);
                 (group, crosses)
@@ -174,6 +175,22 @@ fn crosses_the_others(drawn: &[Drawn], group: &[usize]) -> bool {
         }
     }
     false
+}
+
+/// Whether the curves of `group` make a closed outline with each corner within
+/// [`ENDPOINT_JOIN_TOL`] of a corner that stays: the search takes such ends for one point, and
+/// goes from one drawing over to the other there.
+fn corners_at_the_others(drawn: &[Drawn], group: &[usize]) -> bool {
+    let of_group = |i: usize| group.contains(&i);
+    let ends_at = |d: &Drawn, p: Vec2, tol: f64| d.ends.iter().any(|q| q.dist(p) <= tol);
+    group.iter().all(|&i| {
+        let Some(d) = drawn.get(i) else { return false };
+        d.ends.len() == 2
+            && d.ends.iter().all(|&p| {
+                d.near.iter().any(|&j| j != i && of_group(j) && drawn.get(j).is_some_and(|o| ends_at(o, p, SAME_POINT)))
+                    && neighbours(drawn, d).any(|k| ends_at(k, p, ENDPOINT_JOIN_TOL + SAME_POINT))
+            })
+    })
 }
 
 fn keep(drawn: &mut [Drawn], which: &[usize], kept: bool) {
@@ -262,8 +279,11 @@ fn beside_the_others(drawn: &[Drawn], i: usize, lies: impl Fn(&Seg2, &[Seg2], f6
 /// Whether the curve at `i` is left out and one that stays ended there and now ends at nothing.
 fn opens_a_corner(drawn: &[Drawn], i: usize) -> bool {
     let Some(d) = drawn.get(i).filter(|d| !d.kept) else { return false };
+    // A closed curve ends at itself.
+    let closed = |k: &Drawn| matches!(k.ends.as_slice(), [a, b] if a.dist(*b) <= NODE_TOL);
     d.ends.iter().any(|p| {
         neighbours(drawn, d)
+            .filter(|k| !closed(k))
             .any(|k| k.ends.iter().filter(|q| q.dist(*p) <= ENDPOINT_JOIN_TOL).any(|q| !neighbours(drawn, k).any(|o| o.passes(*q, NODE_TOL))))
     })
 }
