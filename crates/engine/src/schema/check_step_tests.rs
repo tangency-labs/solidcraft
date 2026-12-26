@@ -294,7 +294,7 @@ fn a_damaged_file_gets_a_report_and_no_crash() {
 fn the_open_design_stays_as_it_is() {
     let dir = folder("design");
     let mut s = strict();
-    let mut run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0, 0, 0]}));
     let design = dir.join("block.sc").to_string_lossy().to_string();
     run(&mut s, "file.save_as", json!({"path": design}));
