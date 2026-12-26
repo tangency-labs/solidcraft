@@ -427,7 +427,8 @@ fn nearest_along((a, fa): (&DistanceShape, Feature), (b, fb): (&DistanceShape, F
             Some(b.project(fb, center, &mut Hint::default())?.dist(center) - radius)
         };
         let dips = dips(&gap, range, SPINE_SAMPLES);
-        let inside = -1e-12 * a.body.size().max(b.body.size()).max(1.0);
+        // One that only touches a ball may read as this far in.
+        let inside = -SAME_GAP * a.body.size().max(b.body.size()).max(1.0);
         if dips.iter().any(|&(_, gap)| gap < inside) {
             return Vec::new();
         }
@@ -584,7 +585,7 @@ fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, sear
                 }
             }
         }
-        Ok(best.map(|bd| BodyDistance { exact: bd.distance <= nearest_open, ..bd }))
+        Ok(best.map(|bd| BodyDistance { exact: bd.distance <= nearest_open + same_gap, ..bd }))
     })?;
     // The exact minimum lies within the chords of the mesh's; an answer outside that went astray.
     let chords = a.chord + b.chord + 1e-9 * a.body.size().max(b.body.size()).max(1.0);
