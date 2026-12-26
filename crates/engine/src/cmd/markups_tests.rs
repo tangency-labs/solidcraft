@@ -1109,6 +1109,8 @@ fn listing_kept_measurements_stops_when_it_is_cancelled() {
     let stopped = solidcraft_doc::progress::watch(progress, || s.execute("measurement.list", &json!({})));
     assert!(matches!(stopped, Err(crate::EngineError::Cancelled(_))), "{stopped:?}");
     assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+}
+
 /// The farthest distance of two meshes is between two of their corners. It is exact when every
 /// corner was compared, as of two boxes, and not when only some were, as of a fine sphere.
 #[test]
