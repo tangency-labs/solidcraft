@@ -155,4 +155,40 @@ mod tests {
             assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, before {volume}");
         }
     }
+
+    /// #39912, two turns that 0.71.0 builds and that were refused for a while. A six-sided prism
+    /// turned half a degree about a line 3.6 degrees off its own: some walls leave its sides at so
+    /// small an angle that whether they cross there can be read either way. A box turned half a
+    /// turn: a crossing ends beside a point where two faces touch. The volumes agree with the
+    /// integral of `r` times the angle covered over the axis' half plane.
+    #[test]
+    fn a_prism_barely_turned_and_a_box_turned_by_half_build() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let v = solidcore_record::Vec3::new;
+        let corners = [
+            [-2.0409360540014703, -11.17782872201477],
+            [-4.12517631682163, -7.567818691629543],
+            [-8.29365684246195, -7.567818691629542],
+            [-10.37789710528211, -11.17782872201477],
+            [-8.293656842461951, -14.787838752399995],
+            [-4.12517631682163, -14.787838752399995],
+        ];
+        let at = |i: usize| Vec2::new(corners[i % 6][0], corners[i % 6][1]);
+        let outer = Loop2 { segs: (0..6).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect() };
+        let plane = Plane { origin: v(0.0, 0.0, -9.370544855661388), ..Plane::XY };
+        let prism = crate::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, 4.352245072170822).unwrap().remove(0);
+        let [x, y, z] = [-9.134874684420163, -0.981397064132512, 9.419634131287669];
+        let [l, w, h] = [3.8382992700545264, 2.6856626838307442, 5.889100546662163];
+        let block = crate::box_solid(v(x, y, z), v(x + l, y + w, z + h)).unwrap();
+        let off = v(-0.06236464738682151, -0.00991619716189536, 1.0);
+        let across = v(-0.7733033999794424, 0.15119474250481918, -0.18454061399790334);
+        for (body, point, axis, degrees, volume) in
+            [(prism, v(-6.2594165796417895, -11.16782872201477, 0.0), off, 0.5_f64, 197.02480), (block, v(0.0, 0.0, 0.0), across, 180.0, 1168.67464)]
+        {
+            let motion = SolidMotion::Turn { point, axis, angle: degrees.to_radians() };
+            let swept = crate::swept_volume(&body, &motion).unwrap();
+            let measured = crate::measure(&swept).unwrap().volume;
+            assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, integrated {volume}");
+        }
+    }
 }
