@@ -6231,7 +6231,7 @@ fn shell_tracing_regions(
         r => return r,
     };
     let wall = -options.offset.distance;
-    let mut tries = |kernel: &mut Kernel| {
+    let tries = |kernel: &mut Kernel| {
         for (keep, trace) in [(true, false), (false, true)] {
             if !(keep && dropped || trace && met) {
                 continue;
@@ -6255,7 +6255,7 @@ fn shell_tracing_regions(
         }
         Ok(None)
     };
-    match super::second_try::within_its_work(kernel, REGION_TRIES_POLLS, &mut tries)? {
+    match super::second_try::within_its_work(kernel, REGION_TRIES_POLLS, tries)? {
         Some(Some(made)) => Ok(made),
         _ => Err(refused),
     }
