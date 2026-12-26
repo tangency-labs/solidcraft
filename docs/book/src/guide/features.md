@@ -249,6 +249,14 @@ stops at neither. **Extrude arrow stops at faces** (Preferences › Tools, on by
 the face stops off; the arrow then moves in round steps only, as before. The distance stays a number; to follow the face when the model changes, use
 **To Object** or **Through All**.
 
+While the window of a **Box**, **Cylinder** or **Sphere** is open, for a new shape or in Edit
+Feature, an arrow stands on each wall a size moves: Length, Width and Height of a box, Diameter (or
+Radius) and Height of a cylinder, Diameter of a sphere. Pull it and the wall follows the pointer in
+the same round steps; Alt or Ctrl pulls freely. The box's corner (or its center, when that places
+it), the cylinder's axis and bottom and the sphere's center stay where they are. The value shows
+beside the arrow, where you can type it too, and Esc during a pull puts it back. A size that holds
+a parameter's name or a formula has no arrow, so a pull never replaces it.
+
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making
 the far end smaller. For example, a 10 × 10 mm square extruded 10 mm with `taper: "5 deg"`

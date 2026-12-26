@@ -11,7 +11,6 @@
 
 use cad_values::Vec3;
 use egui::{Id, Pos2};
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 
 use super::{ArrowLine, ArrowLook, BoxPlace, Wall};

@@ -248,11 +248,15 @@ fn keep_now(d: &mut Dialog, before: Values) {
 }
 
 /// Esc while a size arrow is pulled: the dialog's values from before the press come back, with no
-/// step for Undo, and the arrow rests until the button comes up. False when none is pulled.
+/// step for Undo, and the arrow rests until the button comes up. False when none is pulled. While
+/// it rests Esc does nothing more: egui may lay out the frame of the press twice, and the second
+/// time must not close the window.
 pub(crate) fn cancel_pull(d: &mut Dialog) -> bool {
     let track = &mut d.drag_undo;
-    if track.pull != Pull::Held {
-        return false;
+    match track.pull {
+        Pull::None => return false,
+        Pull::TakenBack => return true,
+        Pull::Held => {}
     }
     let Some(before) = track.pressed.take() else { return false };
     track.pull = Pull::TakenBack;

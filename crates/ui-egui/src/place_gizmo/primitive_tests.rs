@@ -795,3 +795,403 @@ fn editing_a_tilted_cylinder_follows_its_moved_reference_edge() {
         assert_eq!(references[0].distance.to_string(), "30 mm", "strict {strict}");
     }
 }
+
+// The size arrows (#41195): one on each wall a size of the open Box, Cylinder or Sphere moves.
+
+/// An empty design with `cmd`'s window open, its `fields` typed, seen from above and the front
+/// right, near enough for the arrows to snap to whole millimetres.
+fn sized(cmd: &str, fields: &[(&str, &str)]) -> Harness {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    start(&mut h, cmd);
+    for (key, text) in fields {
+        set_size(&mut h, key, text);
+    }
+    h.settle();
+    look(&mut h);
+    h
+}
+
+fn look(h: &mut Harness) {
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.settle();
+}
+
+fn set_size(h: &mut Harness, key: &str, text: &str) {
+    let Some(Kind::Primitive { fields, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a primitive's window") };
+    fields.iter_mut().find(|f| f.0 == key).unwrap_or_else(|| panic!("no field {key}")).1 = text.into();
+}
+
+fn size_text(h: &Harness, key: &str) -> String {
+    let Some(Kind::Primitive { fields, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("a primitive's window") };
+    fields.iter().find(|f| f.0 == key).unwrap_or_else(|| panic!("no field {key}")).1.clone()
+}
+
+fn mm(h: &Harness, key: &str) -> f64 {
+    value(h, &size_text(h, key))
+}
+
+/// The size arrows drawn in the last frame, by name.
+fn arrows(h: &mut Harness) -> Vec<String> {
+    let r = h.call("ui.handles", json!({"prefix": "size:"}));
+    let mut names: Vec<String> =
+        r["result"].as_array().into_iter().flatten().filter_map(|x| Some(x["name"].as_str()?.strip_prefix("size:")?.to_string())).collect();
+    names.sort();
+    names
+}
+
+/// The arrow `key` and the screen point that pulls its wall from `wall` to `to` (world points).
+fn pull_points(h: &mut Harness, key: &str, wall: [f64; 3], to: [f64; 3]) -> ([f64; 2], [f64; 2]) {
+    let tip = h.at(&json!({"handle": format!("size:{key}")})).unwrap_or_else(|e| panic!("the {key} arrow: {e}"));
+    let (from, to) = (h.at(&json!({"world": wall})).unwrap(), h.at(&json!({"world": to})).unwrap());
+    (tip, [tip[0] + to[0] - from[0], tip[1] + to[1] - from[1]])
+}
+
+fn pull(h: &mut Harness, key: &str, wall: [f64; 3], to: [f64; 3]) {
+    let (from, to) = pull_points(h, key, wall, to);
+    h.step(&json!({"drag": [from, to], "steps": 12})).unwrap();
+    h.settle();
+}
+
+fn pointer(h: &mut Harness, at: [f64; 2], press: Option<bool>) {
+    let pos = egui::pos2(at[0] as f32, at[1] as f32);
+    let mut events = vec![egui::Event::PointerMoved(pos)];
+    if let Some(pressed) = press {
+        events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+    }
+    h.frame_with(events);
+    h.frame();
+}
+
+fn escape(h: &mut Harness) {
+    let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![key(true)]);
+    h.frame_with(vec![key(false)]);
+}
+
+/// The only body's volume and the corners of its bounds.
+fn measured(h: &mut Harness) -> (f64, Vec3, Vec3) {
+    let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let b = st.bodies.last().expect("a body").mesh().bounds();
+    (volume, b.min, b.max)
+}
+
+fn near(a: Vec3, b: [f64; 3], tol: f64) -> bool {
+    a.dist(Vec3::new(b[0], b[1], b[2])) < tol
+}
+
+#[test]
+fn pulling_a_boxs_top_moves_the_top_alone_in_a_new_box_and_in_edit_feature() {
+    let mut h = sized("solid.box", &[("length", "40"), ("width", "30"), ("height", "20")]);
+    assert_eq!(arrows(&mut h), ["height", "length", "width"]);
+    pull(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, 30.0]);
+    assert!((mm(&h, "height") - 30.0).abs() < 1e-9, "the field follows the top: {}", size_text(&h, "height"));
+    assert_eq!((size_text(&h, "length").as_str(), size_text(&h, "width").as_str()), ("40", "30"));
+    ok(&mut h);
+    let (volume, low, high) = measured(&mut h);
+    assert!((volume - 36_000.0).abs() < 1e-3, "{volume}");
+    assert!(near(low, [0.0; 3], 1e-6) && near(high, [40.0, 30.0, 30.0], 1e-6), "{low:?} {high:?}");
+    // The same in Edit Feature, on the two side faces, as one step of Undo each time.
+    let (name, _) = last(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    let undo = h.app.session.undo.len();
+    pull(&mut h, "length", [40.0, 15.0, 15.0], [50.0, 15.0, 15.0]);
+    pull(&mut h, "width", [25.0, 30.0, 15.0], [25.0, 20.0, 15.0]);
+    ok(&mut h);
+    let (_, low, high) = measured(&mut h);
+    assert!(near(low, [0.0; 3], 1e-6) && near(high, [50.0, 20.0, 30.0], 1e-6), "{low:?} {high:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+/// The wall stays under the pointer, so a diameter grows by twice the way and a radius by the way.
+#[test]
+fn pulling_a_cylinders_side_or_a_sphere_keeps_its_axis_or_centre() {
+    let mut h = sized("solid.cylinder", &[("diameter", "20"), ("height", "30")]);
+    assert_eq!(arrows(&mut h), ["diameter", "height"]);
+    let right = h.app.cam.basis().0;
+    let out = |r: f64, z: f64| [right.x * r, right.y * r, z];
+    pull(&mut h, "diameter", out(10.0, 15.0), out(15.0, 15.0));
+    assert!((mm(&h, "diameter") - 30.0).abs() < 1e-9, "{}", size_text(&h, "diameter"));
+    pull(&mut h, "height", [0.0, 0.0, 30.0], [0.0, 0.0, 20.0]);
+    ok(&mut h);
+    let (_, low, high) = measured(&mut h);
+    assert!(near(low, [-15.0, -15.0, 0.0], 0.05) && near(high, [15.0, 15.0, 20.0], 0.05), "{low:?} {high:?}");
+    // Edit Feature shows a radius: the same way, half the number.
+    let (name, _) = last(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    set_size_kind(&mut h, "radius", "15");
+    assert_eq!(arrows(&mut h), ["height", "radius"]);
+    pull(&mut h, "radius", out(15.0, 10.0), out(20.0, 10.0));
+    assert!((mm(&h, "radius") - 20.0).abs() < 1e-9, "{}", size_text(&h, "radius"));
+
+    let mut h = sized("solid.sphere", &[("diameter", "20")]);
+    assert_eq!(arrows(&mut h), ["diameter"]);
+    pull(&mut h, "diameter", out(10.0, 0.0), out(15.0, 0.0));
+    ok(&mut h);
+    let (_, low, high) = measured(&mut h);
+    assert!(near(low, [-15.0; 3], 0.1) && near(high, [15.0; 3], 0.1), "{low:?} {high:?}");
+}
+
+/// The round size as a radius or a diameter, as the window's Size choice leaves it.
+fn set_size_kind(h: &mut Harness, key: &'static str, text: &str) {
+    let Some(Kind::Primitive { fields, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a primitive's window") };
+    *fields.iter_mut().find(|f| matches!(f.0, "diameter" | "radius")).expect("a round size") = (key, text.into());
+    h.settle();
+}
+
+#[test]
+fn a_box_placed_by_its_centre_or_on_a_face_grows_from_there() {
+    let mut h = sized("solid.box", &[("length", "20"), ("width", "20"), ("height", "20")]);
+    h.app.dialog.as_mut().unwrap().extra.insert("center".into(), json!(["5", "0", "0"]));
+    h.settle();
+    pull(&mut h, "length", [15.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+    assert!((mm(&h, "length") - 30.0).abs() < 1e-9, "both sides move: {}", size_text(&h, "length"));
+    ok(&mut h);
+    let (_, low, high) = measured(&mut h);
+    assert!(near(low, [-10.0, -10.0, -10.0], 1e-6) && near(high, [20.0, 10.0, 10.0], 1e-6), "{low:?} {high:?}");
+    // Hanging under a face: the bottom moves, down, and the other sizes both ways.
+    let mut h = sized("solid.box", &[("length", "20"), ("width", "20"), ("height", "20")]);
+    let Some(Kind::Primitive { at, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a primitive's window") };
+    *at = Some((Vec3::ZERO, Some(Vec3::new(0.0, 0.0, -1.0))));
+    h.settle();
+    pull(&mut h, "height", [0.0, 0.0, -20.0], [0.0, 0.0, -30.0]);
+    pull(&mut h, "width", [0.0, 10.0, -15.0], [0.0, 15.0, -15.0]);
+    ok(&mut h);
+    let (_, low, high) = measured(&mut h);
+    assert!(near(low, [-10.0, -15.0, -30.0], 1e-6) && near(high, [10.0, 15.0, 0.0], 1e-6), "{low:?} {high:?}");
+}
+
+/// A pull never replaces a parameter's name or a formula by a number: such a field has no arrow.
+#[test]
+fn a_size_that_is_a_formula_has_no_arrow_and_stays() {
+    let mut h = sized("solid.box", &[("length", "40"), ("width", "30"), ("height", "20")]);
+    h.app.run("parameters.add", json!({"name": "h", "expression": "40 mm"})).unwrap();
+    for text in ["h / 2", "h", "depth = 20"] {
+        set_size(&mut h, "height", text);
+        h.settle();
+        assert_eq!(arrows(&mut h), ["length", "width"], "{text}");
+    }
+    set_size(&mut h, "height", "h / 2");
+    h.settle();
+    // The other arrows stand at half the height the formula gives.
+    pull(&mut h, "length", [40.0, 15.0, 10.0], [30.0, 15.0, 10.0]);
+    ok(&mut h);
+    let (_, kind) = last(&h);
+    let FeatureKind::Box { length, height, .. } = &kind else { panic!("a Box: {kind:?}") };
+    assert_eq!((value(&h, length), height.to_string().as_str()), (30.0, "h / 2"));
+    // A number again: the arrow is back.
+    let mut h = sized("solid.box", &[("height", "abc")]);
+    assert_eq!(arrows(&mut h), ["length", "width"]);
+    set_size(&mut h, "height", "12.5 mm");
+    h.settle();
+    assert_eq!(arrows(&mut h), ["height", "length", "width"]);
+}
+
+#[test]
+fn escape_during_a_pull_puts_the_size_back_and_keeps_the_window() {
+    let mut h = sized("solid.box", &[("length", "40"), ("width", "30"), ("height", "20")]);
+    let (from, to) = pull_points(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, 30.0]);
+    let middle = [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0];
+    pointer(&mut h, from, None);
+    pointer(&mut h, from, Some(true));
+    pointer(&mut h, middle, None);
+    pointer(&mut h, to, None);
+    assert!((mm(&h, "height") - 30.0).abs() < 1e-9, "{}", size_text(&h, "height"));
+    escape(&mut h);
+    assert_eq!(size_text(&h, "height"), "20", "as it was, to the letter");
+    // Still pressed: the arrow rests until the button comes up, and Esc has nothing more to do.
+    escape(&mut h);
+    pointer(&mut h, middle, None);
+    assert_eq!(size_text(&h, "height"), "20");
+    pointer(&mut h, middle, Some(false));
+    h.settle();
+    assert!(h.app.dialog.is_some() && h.app.session.doc.features.is_empty());
+    // Pull again, OK, and one Undo takes the shape away.
+    pull(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, 30.0]);
+    ok(&mut h);
+    assert!((measured(&mut h).0 - 36_000.0).abs() < 1e-3);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.features.is_empty(), "the window is one step");
+    // Without a pull Esc closes the window, as ever.
+    start(&mut h, "solid.box");
+    escape(&mut h);
+    assert!(h.app.dialog.is_none());
+}
+
+/// The size pulled last has its value beside the arrow: read while it is pulled, typed over after.
+#[test]
+fn the_pulled_size_is_shown_and_typed_beside_its_arrow() {
+    let mut h = sized("solid.box", &[("length", "40"), ("width", "30"), ("height", "20")]);
+    let field = egui::Id::unique("sc_canvas_value");
+    assert!(h.ctx.read_response(field).is_none(), "nothing pulled yet: the view stays clear");
+    let (from, to) = pull_points(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, 30.0]);
+    pointer(&mut h, from, None);
+    pointer(&mut h, from, Some(true));
+    pointer(&mut h, [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0], None);
+    pointer(&mut h, to, None);
+    let shown = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value beside the arrow");
+    let tip = crate::scenario::handle_at("size:height").expect("the arrow");
+    assert!(!shown.contains(tip) && shown.distance_to_pos(tip) < 60.0, "{shown:?} {tip:?}");
+    pointer(&mut h, to, Some(false));
+    h.settle();
+    assert!(h.ctx.memory(|m| m.has_focus(field)), "a number typed now is the size's");
+    h.step(&json!({"text": "45"})).unwrap();
+    h.settle();
+    assert_eq!(mm(&h, "height"), 45.0);
+    let typed = crate::scenario::handle_at("size:height").expect("the arrow follows the number");
+    assert!(typed.y < tip.y, "{typed:?} {tip:?}");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert!((measured(&mut h).0 - 54_000.0).abs() < 1e-3);
+}
+
+/// Without Ctrl/Cmd a pull lands on the grid's step, as Extrude's arrow does; with it, anywhere.
+/// It never reaches zero.
+#[test]
+fn a_pull_snaps_and_stops_above_zero() {
+    let mut h = sized("solid.box", &[("length", "40"), ("width", "30"), ("height", "20")]);
+    let step = crate::canvas::snap_step(h.app.cam.half_height(), solidcraft_engine::view::GridDrawContext::default());
+    let off = step * 2.3;
+    let (from, to) = pull_points(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, 20.0 + off]);
+    h.step(&json!({"drag": [from, to]})).unwrap();
+    h.settle();
+    let snapped = mm(&h, "height");
+    assert!((snapped / step - (snapped / step).round()).abs() < 1e-6, "{snapped} on {step}");
+    set_size(&mut h, "height", "20");
+    h.settle();
+    h.step(&json!({"drag": [from, to], "ctrl": true})).unwrap();
+    h.settle();
+    let free = mm(&h, "height");
+    assert!((free - 20.0 - off).abs() < 0.2 * step && (free - snapped).abs() > 1e-6, "{free}, asked {}", 20.0 + off);
+    for ctrl in [false, true] {
+        set_size(&mut h, "height", "20");
+        h.settle();
+        let (from, to) = pull_points(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, -40.0]);
+        h.step(&json!({"drag": [from, to], "ctrl": ctrl})).unwrap();
+        h.settle();
+        assert!(mm(&h, "height") > 0.0, "{}", size_text(&h, "height"));
+    }
+}
+
+/// Seen from above the height's arrow points at the viewer: it is not drawn, and the others are.
+#[test]
+fn an_arrow_pointing_at_the_viewer_is_not_drawn() {
+    let mut h = sized("solid.box", &[]);
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    assert_eq!(arrows(&mut h), ["length", "width"]);
+    let mut h = sized("solid.cylinder", &[]);
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    assert_eq!(arrows(&mut h), ["diameter"]);
+    // Other shapes keep to their window for now.
+    for cmd in ["solid.cone", "solid.torus", "solid.wedge", "solid.coil"] {
+        assert!(arrows(&mut sized(cmd, &[])).is_empty(), "{cmd}");
+    }
+}
+
+/// The arrows follow the shape's own axes: a tilted cylinder, and a box in a component that is
+/// placed turned, whose saved numbers are the component's.
+#[test]
+fn the_arrows_of_a_tilted_cylinder_and_a_turned_box_follow_the_shape() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    let made = h.app.run("solid.cylinder", json!({"diameter": 20, "height": 30, "base": [5, 0, 0], "axis": [0.6, 0, 0.8]})).unwrap();
+    let name = made["name"].as_str().unwrap().to_string();
+    h.settle();
+    look(&mut h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    pull(&mut h, "height", [23.0, 0.0, 24.0], [29.0, 0.0, 32.0]);
+    assert!((mm(&h, "height") - 40.0).abs() < 1e-9, "{}", size_text(&h, "height"));
+    ok(&mut h);
+    let f = h.app.session.doc.find_feature(&name).expect("the cylinder");
+    let FeatureKind::Cylinder { base, axis, .. } = &f.kind else { panic!("a Cylinder: {:?}", f.kind) };
+    assert!(near(point(&h, base), [5.0, 0.0, 0.0], 1e-9));
+    assert!(near(point(&h, axis), [0.6, 0.0, 0.8], 1e-12));
+
+    // The component takes its point (x, y, z) to (60 - y, 10 + x, z).
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("component.create", json!({"name": "A", "grounded": false, "activate": true})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [0, -1, 0, 60, 1, 0, 0, 10, 0, 0, 1, 0]})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let (name, kind) = last(&h);
+    let FeatureKind::Box { corner, turn, .. } = &kind else { panic!("a Box: {kind:?}") };
+    let saved = (point(&h, corner), *turn);
+    let (_, low, high) = measured(&mut h);
+    h.settle();
+    look(&mut h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    let dialog = h.app.dialog.as_ref().expect("Edit Feature");
+    let sizes = super::sizes(&h.app, dialog, &|_, _| Some(Vec3::X));
+    // Each wall is a side of the box where it stands in the world.
+    for s in &sizes {
+        let wall = s.base + s.dir * (s.mm.expect("a number") * s.share);
+        let inside = |p: Vec3| {
+            [(p.x, low.x, high.x), (p.y, low.y, high.y), (p.z, low.z, high.z)].iter().all(|(v, lo, hi)| (lo - 1e-6..=hi + 1e-6).contains(v))
+        };
+        assert!(inside(wall) && !inside(wall + s.dir * 0.01) && inside(s.base), "{}: {wall:?} in {low:?} {high:?}", s.key);
+    }
+    let length = sizes[0];
+    let end = length.base + length.dir * 40.0;
+    let to = length.base + length.dir * 50.0;
+    pull(&mut h, "length", [end.x, end.y, end.z], [to.x, to.y, to.z]);
+    ok(&mut h);
+    let f = h.app.session.doc.find_feature(&name).expect("the box");
+    let FeatureKind::Box { corner, length, turn, .. } = &f.kind else { panic!("a Box: {:?}", f.kind) };
+    assert_eq!((point(&h, corner), *turn, value(&h, length)), (saved.0, saved.1, 50.0));
+}
+
+/// On a window of 1280 × 720 and of 960 × 600 the arrows and the value stay off the command's
+/// window and the placement marker, and the marker still takes its own drag.
+#[test]
+fn size_arrows_leave_the_window_and_the_marker_alone() {
+    for (w, tall) in [(1280, 720), (960, 600)] {
+        for (cmd, key) in [("solid.box", "length"), ("solid.cylinder", "height"), ("solid.sphere", "diameter")] {
+            let mut h = sized(cmd, &[]);
+            h.app.preferences.placement_handles = true;
+            h.step(&json!({"call": "ui.resize", "params": {"width": w, "height": tall}})).unwrap();
+            look(&mut h);
+            let tip = h.at(&json!({"handle": format!("size:{key}")})).unwrap();
+            h.step(&json!({"drag": [tip, [tip[0] + 9.0, tip[1] - 9.0]]})).unwrap();
+            h.settle();
+            let window = h.app.viewport.dialog_rect.expect("the command's window");
+            let shown = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value");
+            let marker = crate::scenario::handle_at("primitive:position").expect("the marker");
+            assert!(!shown.intersects(window) && !shown.contains(marker), "{cmd} at {w}: {shown:?} on {window:?} or {marker:?}");
+            for name in arrows(&mut h) {
+                let tip = crate::scenario::handle_at(&format!("size:{name}")).expect("the arrow");
+                assert!(tip.distance(marker) > super::super::look::MARKER_CLEAR, "{cmd} at {w}: {name} {tip:?} on the marker {marker:?}");
+            }
+            assert!(super::super::drawn_at(marker), "a press on the marker is the marker's");
+        }
+    }
+}
+
+/// A click where an arrow stands picks what is under it, as where the size is a formula and has no
+/// arrow: the cylinder's Face takes the place clicked.
+#[test]
+fn a_click_on_a_size_arrow_still_picks_under_it() {
+    let place = |diameter: &str, click: Option<[f64; 2]>| {
+        let mut h = plate();
+        h.app.preferences.placement_handles = false;
+        start(&mut h, "solid.cylinder");
+        set_size(&mut h, "diameter", diameter);
+        h.settle();
+        let at = click.unwrap_or_else(|| h.at(&json!({"handle": "size:diameter"})).expect("the arrow"));
+        h.step(&json!({"click": at})).unwrap();
+        h.settle();
+        assert_eq!(size_text(&h, "diameter"), diameter);
+        let Some(Kind::Primitive { at: Some((p, _)), .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("placed on the face") };
+        (at, *p)
+    };
+    let (at, on_the_arrow) = place("20", None);
+    let (_, without_one) = place("10 * 2", Some(at));
+    assert!(on_the_arrow.dist(without_one) < 1e-6 && on_the_arrow.dist(Vec3::ZERO) > 5.0, "{on_the_arrow:?} {without_one:?}");
+}
