@@ -34,6 +34,7 @@ pub mod drawing_revision_paper;
 pub mod drawing_scene;
 mod drawing_table_paper;
 pub mod drawing_view;
+pub mod drawn_annotations;
 pub mod easyprint;
 mod edit_start;
 mod failure_codes;
@@ -2174,6 +2175,11 @@ pub struct Session {
     /// The curvature combs `inspect.curvature_comb` shows, for the viewport to draw; `None` when
     /// the analysis is off. View state: not part of the design and not an undo step.
     pub comb: Option<Arc<CombView>>,
+    /// Which annotations drawn in STEP files the view shows, by Import feature
+    /// (`annotation.graphics.visibility`). View state: not part of the design and not an undo step.
+    pub(crate) drawn_shown: std::collections::BTreeMap<u64, drawn_annotations::DrawnShown>,
+    /// Those files' drawings as far as they are read, shared by the copies of the session.
+    pub(crate) drawn: Arc<drawn_annotations::Kept>,
     /// What a Thickness analysis measured, one map a body's display mesh, kept while that mesh
     /// lives ([`Session::thickness_map`]). View state: not part of the design and not an undo step.
     /// Shared with the worker that measures them in the desktop app ([`Session::start_thickness_job`]).
@@ -3261,6 +3267,8 @@ impl Session {
             isocurves: Vec::new(),
             control_nets: Vec::new(),
             comb: None,
+            drawn_shown: Default::default(),
+            drawn: Default::default(),
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
@@ -7478,6 +7486,8 @@ impl Session {
             isocurves: Vec::new(),
             control_nets: Vec::new(),
             comb: None,
+            drawn_shown: Default::default(),
+            drawn: self.drawn.clone(),
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
@@ -7597,6 +7607,7 @@ impl Session {
         copy.thickness_limits.clone_from(&self.thickness_limits);
         copy.section_hatch = self.section_hatch;
         copy.isocurves.clone_from(&self.isocurves);
+        copy.drawn_shown.clone_from(&self.drawn_shown);
         copy.surface_types = self.surface_types;
         copy.colored_components = self.colored_components;
         copy
@@ -7770,6 +7781,8 @@ impl Session {
             isocurves: Vec::new(),
             control_nets: Vec::new(),
             comb: None,
+            drawn_shown: Default::default(),
+            drawn: Default::default(),
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,

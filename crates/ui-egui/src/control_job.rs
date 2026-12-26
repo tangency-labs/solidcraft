@@ -355,6 +355,10 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     if matches!(id, "edit.undo" | "edit.redo") || (id == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true)) {
         return true;
     }
+    // The copy reads the drawings of the STEP files; what it read is there when the command runs here.
+    if id == "annotation.graphics.visibility" {
+        return true;
+    }
     let area = id.split('.').next().unwrap_or_default();
     AHEAD_AREAS.contains(&area)
         && !["export", "import", "save", "library"].iter().any(|w| id.contains(w))

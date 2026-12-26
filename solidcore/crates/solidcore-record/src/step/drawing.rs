@@ -10,9 +10,56 @@ use super::model::{Frame, P3};
 pub struct Drawings {
     /// Those that can be read.
     pub drawings: Vec<Drawing>,
+    /// The parts they are on, each once ([`Drawing::part`]).
+    pub parts: Vec<DrawnPart>,
     /// One line for each drawing left out, each view, link or plane that cannot be followed and
     /// each limit reached.
     pub not_read: Vec<String>,
+}
+
+/// A part of the file that drawings are on: their coordinates are in its axes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawnPart {
+    /// Its solids and surface models (entity numbers), without any that another part has too.
+    pub solids: Vec<u64>,
+    /// Its axes are the file's: no assembly of the file places it.
+    pub is_root: bool,
+}
+
+/// The lines and filled triangles of one drawing, mm in the axes of its part.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DrawnLines {
+    /// The points the others name by their place here.
+    pub points: Vec<P3>,
+    /// Straight pieces; a circle is a ring of them.
+    pub lines: Vec<[u32; 2]>,
+    /// Filled triangles.
+    pub triangles: Vec<[u32; 3]>,
+}
+
+impl DrawnLines {
+    fn point(&self, at: u32) -> Option<P3> {
+        self.points.get(at as usize).copied()
+    }
+
+    /// How many straight pieces and triangles it has.
+    pub fn pieces(&self) -> usize {
+        self.lines.len() + self.triangles.len()
+    }
+
+    /// The ends of its straight pieces.
+    pub fn segments(&self) -> impl Iterator<Item = [P3; 2]> + '_ {
+        self.lines
+            .iter()
+            .filter_map(|[a, b]| Some([self.point(*a)?, self.point(*b)?]))
+    }
+
+    /// The corners of its triangles.
+    pub fn corners(&self) -> impl Iterator<Item = [P3; 3]> + '_ {
+        self.triangles
+            .iter()
+            .filter_map(|[a, b, c]| Some([self.point(*a)?, self.point(*b)?, self.point(*c)?]))
+    }
 }
 
 /// One drawn annotation.
@@ -27,6 +74,9 @@ pub struct Drawing {
     pub kind: String,
     /// The saved views that show it, by name.
     pub views: Vec<String>,
+    /// The part it is on, by its place in [`Drawings::parts`]. `None` where the file has several
+    /// it could be on and does not say which, so its place in the assembly is not known.
+    pub part: Option<usize>,
     /// The annotation plane the file puts it on, `x` its reading direction, in mm in the part's
     /// axes; its lines may lie in front of or behind it. For one with a place only, the place.
     /// `None` where the file gives neither.

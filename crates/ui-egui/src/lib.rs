@@ -334,6 +334,7 @@ mod drawing_revision_tag_tool_panel;
 pub mod drawing_sheet_page;
 mod drawing_tool_panel;
 pub mod drawing_workspace;
+pub(crate) mod drawn_annotations;
 pub(crate) mod edge_detail;
 #[cfg(test)]
 mod file_load_ui_tests;
@@ -1128,6 +1129,8 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
+    /// The annotations STEP files draw ([`drawn_annotations`]).
+    pub(crate) drawn: drawn_annotations::DrawnAnnotations,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
     /// Check Drawing checking beside the window ([`drawing_check_job`]).
@@ -1730,6 +1733,7 @@ impl SolveApp {
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
+            drawn: drawn_annotations::DrawnAnnotations::default(),
             drawing_job: None,
             drawing_check: None,
             drawing_check_dropped: None,
@@ -5342,6 +5346,8 @@ impl SolveApp {
         if !self.tree.picked_joints.is_empty() {
             v.extend(joint_references::references_of(self, self.tree.picked_joints.iter().copied()));
         }
+        // So does a drawing of a STEP file with the faces it points to (#36564).
+        v.extend(drawn_annotations::lit_faces(self).iter().cloned());
         v
     }
 
@@ -6494,6 +6500,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        drawn_annotations::tick(self, ctx);
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);

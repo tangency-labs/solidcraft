@@ -4163,9 +4163,11 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Group { id, scope } => doc.browser_groups.iter().any(|g| g.id == *id && crate::browser::scope_shows(app, scope, g.component)),
         Target::Folder { component: id, folder, scope } => {
             // The Annotations folder (RFC 0025) is there while the component has an annotation plane.
-            // Notes alone show the root's (they are design-wide).
-            let annotations =
-                folder == "annotations" && (doc.annotations.planes.iter().any(|p| p.component == *id) || (*id == 0 && !doc.notes.is_empty()));
+            // Notes alone show the root's (they are design-wide), and drawings of a STEP file its own.
+            let annotations = folder == "annotations"
+                && (doc.annotations.planes.iter().any(|p| p.component == *id)
+                    || (*id == 0 && !doc.notes.is_empty())
+                    || crate::drawn_annotations::any(app, *id));
             // the design's weld folders are there while it has a weld (W41)
             let welds = ["welds", "weld_symbols"].contains(&folder.as_str()) && *id == 0 && !doc.welds.is_empty();
             let canvases = folder == "canvases" && *id == 0 && !doc.canvases.is_empty();

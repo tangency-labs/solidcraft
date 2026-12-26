@@ -1,4 +1,4 @@
-//! Contract and reply of `annotation.graphics.list` in `cmd/annotation_graphics.rs`, and the count
+//! Contracts and replies of `annotation.graphics.*` in `cmd/annotation_graphics.rs`, and the count
 //! of drawn annotations `file.insert_step` and `doc.open` give with `pmi: true`.
 
 use schemars::JsonSchema;
@@ -12,6 +12,50 @@ pub struct GraphicsListParams {
     /// Only this Import feature's (default: every STEP import's).
     #[serde(default)]
     pub feature: Option<u64>,
+}
+
+/// What `annotation.graphics.visibility` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct GraphicsVisibilityParams {
+    /// Whether to show them.
+    pub visible: bool,
+    /// Only this Import feature's (default: every STEP import's).
+    #[serde(default)]
+    pub feature: Option<u64>,
+    /// Only those one saved view of the file shows, by its name.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Only these, by entity number, 1..10000.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 10000))]
+    pub items: Option<Vec<u64>>,
+}
+
+/// What `annotation.graphics.visibility` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GraphicsVisibilityResult {
+    pub visible: bool,
+    pub imports: Vec<ImportDrawings>,
+    /// One line for each import whose drawings cannot be read, with why.
+    pub not_read: Vec<String>,
+}
+
+/// How many drawings of one import are shown. Left out while its file is still being read.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ImportDrawings {
+    /// The Import feature.
+    pub feature: u64,
+    /// Those shown now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shown: Option<usize>,
+    /// Those the view can show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub of: Option<usize>,
+    /// Those it cannot show: the file has several parts they could be on and does not say which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_part: Option<usize>,
 }
 
 /// What `annotation.graphics.list` returns.
@@ -68,6 +112,8 @@ pub struct Drawing {
     /// Its lines and triangles; left out when the file gives a place for it and no drawing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drawn: Option<Drawn>,
+    /// Whether the view shows it.
+    pub shown: bool,
 }
 
 /// A face of the file, and the face of the design that came from it.

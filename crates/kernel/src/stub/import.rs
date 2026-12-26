@@ -412,6 +412,16 @@ pub fn step_read_drawings(text: &str) -> Result<solidcraft_kernel_api::record::s
     Err(KernelError::Failed(format!("STEP drawings: {NO_KERNEL}")))
 }
 
+/// The annotations a STEP file draws, with their lines: none in the stub build, which reads no STEP.
+///
+/// # Errors
+/// Always, in the stub build: it reads no STEP.
+pub fn step_read_drawn_lines(
+    text: &str,
+) -> Result<(solidcraft_kernel_api::record::step::drawing::Drawings, Vec<solidcraft_kernel_api::record::step::drawing::DrawnLines>)> {
+    Err(KernelError::Failed(format!("STEP drawings: {NO_KERNEL}")))
+}
+
 /// A STEP file being read a piece at a time: none in the stub build, which reads no STEP
 /// ([`StepReading::new`] refuses).
 pub struct StepReading(super::Never);

@@ -27,7 +27,7 @@ use crate::{KernelError, Result};
 pub use checks::HealedBody;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
-pub use drawings::step_read_drawings;
+pub use drawings::{step_read_drawings, step_read_drawn_lines};
 use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
@@ -1590,10 +1590,11 @@ impl Reader {
     }
 
     /// Planned-solid indices (a node's `bodies` after the walk) as body indices and the STEP
-    /// item of each, and the planned solids that failed, at their place among `planned`.
+    /// item of each, and the planned solids that failed, at their place among the solids of
+    /// `planned`: an annotation's drawing is none and takes no place.
     fn remap(&self, planned: &[usize]) -> (Vec<usize>, Vec<u64>, Vec<LeftOut>) {
         let (mut bodies, mut items, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
-        for (at, i) in planned.iter().enumerate() {
+        for i in planned {
             let Some(p) = self.plan.get(*i) else { continue };
             match self.made.get(*i).copied().flatten() {
                 Some(b) => {
@@ -1601,7 +1602,7 @@ impl Reader {
                     items.push(self.bodies.get(b).map_or(p.item, |b| b.source_item));
                 }
                 None if self.draws(p.item) => {}
-                None => left_out.push(LeftOut { at, item: p.item }),
+                None => left_out.push(LeftOut { at: bodies.len() + left_out.len(), item: p.item }),
             }
         }
         (bodies, items, left_out)

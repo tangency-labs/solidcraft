@@ -1,9 +1,9 @@
 //! Drawn annotations read from small files written here, whose boxes and counts follow from their
 //! coordinates.
 
-use solidcore_record::step::drawing::{DataKind, Drawing, DrawingData, Drawings};
+use solidcore_record::step::drawing::{DataKind, Drawing, DrawingData, Drawings, DrawnLines, DrawnPart};
 
-use super::{MAX_DEPTH, MAX_DRAWINGS, MAX_LINES, MAX_TEXT, read};
+use super::{CIRCLE_PIECES, MAX_DEPTH, MAX_DRAWINGS, MAX_LINES, MAX_PIECES, MAX_TEXT, read, read_lines};
 use crate::p21;
 
 /// One flatness frame (#10) and one datum (#20), both drawn, on one annotation plane at z = 5 whose
@@ -45,12 +45,24 @@ const DRAWN: &str = "#10=DRAUGHTING_CALLOUT('Flatness.1',(#11));\n\
     #92=(CHARACTERIZED_OBJECT('','')CHARACTERIZED_REPRESENTATION()DRAUGHTING_MODEL()REPRESENTATION('Front',(#93,#10,#20,#75),#80));\n\
     #93=CAMERA_MODEL_D3('Front camera',#74,$);\n";
 
-fn drawings(entities: &str) -> Drawings {
+fn exchange(entities: &str) -> p21::Exchange {
     let text = format!(
         "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t','',(''),(''),'','','');\n\
          FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{entities}ENDSEC;\nEND-ISO-10303-21;\n"
     );
-    read(&p21::parse(&text).unwrap())
+    p21::parse(&text).unwrap()
+}
+
+fn drawings(entities: &str) -> Drawings {
+    read(&exchange(entities))
+}
+
+/// The lines of each drawing of a file, which it lists the same with them and without.
+fn lines(entities: &str) -> Vec<DrawnLines> {
+    let ex = exchange(entities);
+    let (list, lines) = read_lines(&ex);
+    assert_eq!((&list, list.drawings.len()), (&read(&ex), lines.len()));
+    lines
 }
 
 /// [`DRAWN`] with `from` replaced by `to`, which must be in it.
@@ -88,6 +100,75 @@ fn a_drawing_says_what_it_is_where_it_lies_and_what_it_draws() {
     assert_eq!((drawn.min, drawn.max), ([0.0, 0.0, 0.0], [8.0, 2.0, 0.0]));
 }
 
+/// The lines and triangles lie where the box says, joined as the file joins them.
+#[test]
+fn the_lines_of_a_drawing_are_the_files_in_their_place() {
+    let [frame, datum] = lines(DRAWN).try_into().unwrap();
+    let corners = [[10.0, 20.0, 5.0], [18.0, 20.0, 5.0], [10.0, 22.0, 5.0], [18.0, 22.0, 5.0]];
+    // The line set first, then the strip 1 2 4 3 with points of its own.
+    assert_eq!(frame.points, [corners[0], corners[1], corners[2], corners[3], corners[0], corners[1], corners[3], corners[2]]);
+    assert_eq!(frame.lines, [[0, 1], [1, 2], [2, 3]]);
+    assert_eq!(frame.triangles, [[4, 5, 6], [6, 5, 7]]);
+    assert_eq!((datum.points.len(), datum.lines.len(), datum.triangles.as_slice()), (3, 0, &[[0, 1, 2]][..]));
+}
+
+/// A circle is a closed ring of straight pieces with every corner on it, and costs their number.
+#[test]
+fn a_circle_is_drawn_as_a_ring() {
+    let circle = with("#11=TESSELLATED_ANNOTATION_OCCURRENCE('',(),#12)", "#11=ANNOTATION_CURVE_OCCURRENCE('',(),#100)")
+        + "#100=GEOMETRIC_CURVE_SET('',(#102));\n#102=CIRCLE('',#104,2.);\n#104=AXIS2_PLACEMENT_3D('',#60,#72,#71);\n";
+    let ring = lines(&circle).swap_remove(0);
+    assert_eq!((ring.points.len(), ring.lines.len()), (CIRCLE_PIECES as usize, CIRCLE_PIECES as usize));
+    assert_eq!((ring.lines[0], ring.lines.last()), ([0, 1], Some(&[CIRCLE_PIECES - 1, 0])));
+    for [x, y, z] in &ring.points {
+        assert!((x - 10.0).abs() < 1e-12 && ((y - 20.0).hypot(z - 5.0) - 2.0).abs() < 1e-12, "{x} {y} {z}");
+    }
+    let many = MAX_PIECES / CIRCLE_PIECES as usize + 1;
+    let read = drawings(&circle.replace("(#102)", &format!("({})", vec!["#102"; many].join(","))));
+    let why = format!("drawing `Flatness.1` (#10): the file's drawings have more than {MAX_PIECES} pieces of line");
+    assert_eq!((items(&read), read.not_read), (vec![20], vec![why]));
+}
+
+/// Two parts, #500 with the solid #510 and #600 with #610 and a shape mapped into it (#611). An
+/// assembly #400 places the second. The first is in the context of [`DRAWN`]'s drawings.
+const PARTS: &str = "#400=PRODUCT_DEFINITION('','',$,$);\n#401=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#400,#600,$);\n\
+    #500=PRODUCT_DEFINITION('','',$,$);\n#501=PRODUCT_DEFINITION_SHAPE('','',#500);\n#502=SHAPE_REPRESENTATION('',(),#80);\n\
+    #503=SHAPE_DEFINITION_REPRESENTATION(#501,#502);\n#504=SHAPE_REPRESENTATION_RELATIONSHIP('','',#502,#505);\n\
+    #505=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#510),#80);\n#510=MANIFOLD_SOLID_BREP('',#99);\n\
+    #600=PRODUCT_DEFINITION('','',$,$);\n#601=PRODUCT_DEFINITION_SHAPE('','',#600);\n\
+    #602=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#610,#612),#89);\n#603=SHAPE_DEFINITION_REPRESENTATION(#601,#602);\n\
+    #610=MANIFOLD_SOLID_BREP('',#99);\n#611=MANIFOLD_SOLID_BREP('',#99);\n#612=MAPPED_ITEM('',#613,#74);\n\
+    #613=REPRESENTATION_MAP(#74,#614);\n#614=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#611),#80);\n\
+    #89=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#81))REPRESENTATION_CONTEXT('',''));\n";
+
+/// A drawing is on the part whose shape shares its context, or else on the one that has the
+/// aspects it is linked to; between several placed parts nothing is guessed.
+#[test]
+fn a_drawing_is_on_the_part_of_its_context_or_of_its_links() {
+    let on = |entities: &str| {
+        let read = drawings(entities);
+        let of = |at: usize| read.drawings[at].part.map(|part| read.parts[part].clone());
+        [of(0), of(1)]
+    };
+    let part = |solids: &[u64], is_root| Some(DrawnPart { solids: solids.to_vec(), is_root });
+    let one = DRAWN.to_owned() + PARTS;
+    assert_eq!(on(&one), [part(&[510], true), part(&[510], true)]);
+    // The shape of the other part, with what is mapped into it.
+    let other = one.replace("(#10,#20,#75),#80)", "(#10,#20,#75),#89)").replace("(#93,#10,#20,#75),#80)", "(#93,#10,#20,#75),#89)");
+    assert_eq!(on(&other), [part(&[610, 611], false), part(&[610, 611], false)]);
+    // Both in one context: the frame's aspect is of #600, and the datum's of no part.
+    let shared = one.replace("#610,#612),#89", "#610,#612),#80").replace("#31=SHAPE_ASPECT('','',#34,.T.)", "#31=SHAPE_ASPECT('','',#601,.T.)");
+    assert_eq!(on(&shared), [part(&[610, 611], false), None]);
+    // Nothing places either: the axes of both are the file's.
+    let roots = shared.replace("#401=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#400,#600,$);\n", "");
+    assert_eq!(on(&roots), [part(&[610, 611], true), part(&[], true)]);
+    // A solid two parts have says of neither where it is.
+    let both = one.replace("(#510),#80)", "(#510,#611),#80)");
+    assert_eq!(on(&both), [part(&[510], true), part(&[510], true)]);
+    // A file with no part at all.
+    assert_eq!(on(DRAWN), [part(&[], true), part(&[], true)]);
+}
+
 /// The context of the model a drawing is in gives its unit, for its coordinates, the places of its
 /// sets and its plane alike.
 #[test]
@@ -101,6 +182,9 @@ fn a_drawing_in_inches_comes_in_millimetres() {
         assert!((got - inches * 25.4).abs() < 1e-9, "{got} for {inches} in");
     }
     assert_eq!(frame.plane.unwrap().origin, [0.0, 0.0, 5.0 * 25.4]);
+    let inch = with("#81=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n", inch);
+    let [x, y, z] = lines(&inch)[0].points[1];
+    assert!((x - 18.0 * 25.4).abs() < 1e-9 && (y - 20.0 * 25.4).abs() < 1e-9 && (z - 5.0 * 25.4).abs() < 1e-9, "{x} {y} {z}");
 }
 
 /// A set placed inside a placed set takes both placements, the inner one first, each once.
@@ -154,6 +238,27 @@ fn a_placeholder_is_a_place_without_a_drawing() {
     assert_eq!((items(&read), read.not_read.len()), (vec![10, 20], 0));
     let frame = &read.drawings[0];
     assert_eq!((&frame.drawn, frame.plane.unwrap().origin, frame.data.len()), (&None, [10.0, 20.0, 5.0], 1));
+
+    // A place that does not read is said, and the annotation stays listed. The next one in the set
+    // that reads is taken.
+    let broken = place.replace("'datum',(#13)", "'datum',(#99)");
+    let read = drawings(&broken);
+    let why = "drawing `Flatness.1` (#10): its place cannot be read: #99 is not in the file";
+    assert_eq!((items(&read), read.not_read), (vec![10, 20], vec![why.into()]));
+    let read = drawings(&broken.replace("(#99)", "(#99,#13)"));
+    assert_eq!((read.drawings[0].plane.unwrap().origin, read.not_read.len()), ([10.0, 20.0, 5.0], 0));
+}
+
+/// A view shows what it names and what lies on the planes it names, each once.
+#[test]
+fn a_view_shows_what_it_names_and_what_lies_on_its_planes() {
+    for named in ["(#93,#10,#20,#75)", "(#93,#10,#75)", "(#93,#75)", "(#93,#75,#75,#20)"] {
+        let read = drawings(&DRAWN.replace("(#93,#10,#20,#75)", named));
+        let views: Vec<_> = read.drawings.iter().map(|d| d.views.join(", ")).collect();
+        assert_eq!((views, read.not_read.len()), (vec!["Front".to_string(); 2], 0), "{named}");
+    }
+    let read = drawings(&with("(#93,#10,#20,#75)", "(#93,#10)"));
+    assert_eq!((read.drawings[0].views.len(), read.drawings[1].views.len()), (1, 0));
 }
 
 /// An annotation no callout holds (AP203, and AP242 files that list occurrences in the model) is
@@ -250,6 +355,22 @@ fn every_limit_is_said_once() {
     let why = "drawing `Flatness.1` (#10): the file's drawings take too much work to read: this one and the 1 after it are left out";
     assert_eq!((items(&read), read.not_read), (vec![], vec![why.into()]));
 
+    // Lists that name many entities in two places, on an aspect no drawing is linked to, and a set
+    // that many placeholders share: the work counts before it is done.
+    let list = |id: &str, n: usize| vec![id; n].join(",");
+    for record in ["GEOMETRIC_ITEM_SPECIFIC_USAGE", "DRAUGHTING_MODEL_ITEM_ASSOCIATION"] {
+        let wide = format!("#200={record}('','',({}),#90,({}));\n", list("#34", 10_000), list("#20", 10_000));
+        let read = drawings(&(DRAWN.to_owned() + &wide));
+        assert_eq!((items(&read), read.not_read), (vec![], vec![why.into()]), "{record}");
+    }
+    let shared: String = (0..1_000).map(|i| format!("#{}=ANNOTATION_PLACEHOLDER_OCCURRENCE('',(),#200,.ANNOTATION_TEXT.,1.);\n", 1000 + i)).collect();
+    let shared = format!("{shared}#200=GEOMETRIC_SET('',({}));\n#201=ANNOTATION_PLANE('',(),#73,({}));\n", list("#83", 25_000), {
+        (0..1_000).map(|i| format!("#{}", 1000 + i)).collect::<Vec<_>>().join(",")
+    });
+    let read = drawings(&(DRAWN.to_owned() + &shared + "#83=CARTESIAN_POINT('',(0.,0.,0.));\n"));
+    let [why] = read.not_read.as_slice() else { panic!("{:?}", read.not_read) };
+    assert!(why.contains("take too much work to read") && (2..200).contains(&read.drawings.len()), "{why}: {}", read.drawings.len());
+
     let links: String = (0..MAX_LINES + 5).map(|i| format!("#{}=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#30,#90,#99);\n", 1000 + i)).collect();
     let read = drawings(&(DRAWN.to_owned() + &links));
     assert_eq!((items(&read), read.not_read.len()), (vec![10, 20], MAX_LINES + 1));
@@ -283,15 +404,17 @@ fn points_are_capped_over_the_whole_file() {
 #[test]
 fn hostile_records_never_panic() {
     let read_all = |text: &str| -> Vec<Drawing> { drawings(text).drawings };
-    for (at, _) in DRAWN.match_indices(['#', '(', '\'']) {
+    let whole = DRAWN.to_owned() + PARTS;
+    for (at, _) in whole.match_indices(['#', '(', '\'']) {
         for put in ["$", "#10", "#12", "()", "*", "1.E400"] {
-            let rest = &DRAWN[at + 1..];
+            let rest = &whole[at + 1..];
             let end = rest.find([',', ')', '\'']).unwrap_or(0);
-            let text = format!("{}{put}{}", &DRAWN[..at], &rest[end..]);
+            let text = format!("{}{put}{}", &whole[..at], &rest[end..]);
             // The parser may refuse the whole file, which is no matter here.
             let file = format!("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{text}ENDSEC;\nEND-ISO-10303-21;\n");
             if let Ok(ex) = p21::parse(&file) {
-                assert!(read(&ex).drawings.len() <= 3);
+                let (list, lines) = read_lines(&ex);
+                assert!(list.drawings.len() <= 3 && list.drawings.len() == lines.len());
             }
         }
     }
@@ -318,7 +441,17 @@ fn the_nist_files_draw_as_many_annotations_as_their_records_say() {
     let (mut ap242, mut ap203, mut graphics_only) = ([0; 3], [0; 3], [0; 3]);
     for path in paths {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let read = read(&p21::parse(&String::from_utf8_lossy(&std::fs::read(&path).unwrap())).unwrap());
+        let (read, lines) = read_lines(&p21::parse(&String::from_utf8_lossy(&std::fs::read(&path).unwrap())).unwrap());
+        for (d, lines) in read.drawings.iter().zip(&lines) {
+            let Some(drawn) = &d.drawn else { continue };
+            assert!(!lines.lines.is_empty() || !lines.triangles.is_empty(), "{name} #{}", d.item);
+            for (at, (min, max)) in drawn.min.iter().zip(&drawn.max).enumerate() {
+                let inside = |p: &[f64; 3]| (min - 1e-9..=max + 1e-9).contains(&p[at]);
+                assert!(lines.points.iter().all(inside), "{name} #{}", d.item);
+            }
+            // Every one of these files is of parts that no assembly places.
+            assert!(d.part.is_some_and(|part| read.parts[part].is_root), "{name} #{}", d.item);
+        }
         assert_eq!(read.not_read, Vec::<String>::new(), "{name}");
         let drawn = read.drawings.iter().filter(|d| d.drawn.is_some());
         let row = [read.drawings.len(), drawn.clone().count(), drawn.filter(|d| !d.data.is_empty()).count()];

@@ -1,7 +1,7 @@
 //! The annotations a STEP file draws. They are no bodies: the import counts them in one line, and
 //! [`step_read_drawings`] says what each one is.
 
-use solidcore_record::step::drawing::Drawings;
+use solidcore_record::step::drawing::{Drawings, DrawnLines};
 use solidcore_step::drawing;
 
 use super::p21::{self, Exchange};
@@ -13,6 +13,13 @@ pub fn step_read_drawings(text: &str) -> Result<Drawings> {
     let _span = solidcraft_profile::span("kernel", "step_read_drawings");
     let ex = p21::parse(text).map_err(|e| KernelError::Invalid(format!("STEP drawings: the file does not read: {e}")))?;
     Ok(drawing::read(&ex))
+}
+
+/// [`step_read_drawings`], with the lines and triangles of each drawing.
+pub fn step_read_drawn_lines(text: &str) -> Result<(Drawings, Vec<DrawnLines>)> {
+    let _span = solidcraft_profile::span("kernel", "step_read_drawn_lines");
+    let ex = p21::parse(text).map_err(|e| KernelError::Invalid(format!("STEP drawings: the file does not read: {e}")))?;
+    Ok(drawing::read_lines(&ex))
 }
 
 /// What an import says of the annotations `ex` draws.

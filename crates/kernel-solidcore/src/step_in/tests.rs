@@ -4446,6 +4446,16 @@ fn ap242_drawn_annotations_are_counted_in_one_line_and_are_no_missing_parts() {
     assert_eq!((tray.bodies.len(), tray.bodies[0].name.as_str(), tray.warnings.len()), (1, "Tray", 0));
     let error = step_import_selection_shared(&text, Some(2)).expect_err("a drawing is no body").to_string();
     assert!(error.contains("body_index 2") && error.contains("the file draws"), "{error}");
+
+    // A product that lists a drawing, a solid that cannot be read and one that can: the solid left
+    // out is the first of the product's two. Its place says which stored body each one is, so the
+    // drawing takes none.
+    let broken = "#771=TESSELLATED_SOLID('',(#784),$);\n#784=COMPLEX_TRIANGULATED_FACE('',#780,4,(),$,(),(),((1,2,99)),());\n";
+    let text = plain.replace("'',(#770),#20)", "'',(#810,#771,#770),#20)").replace(TAIL, &format!("{drawn}{broken}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    let [node] = imp.tree.as_slice() else { panic!("{:?}", imp.tree) };
+    assert_eq!((node.bodies.as_slice(), node.items.as_slice()), (&[0][..], &[770][..]), "{:?}", imp.warnings);
+    assert_eq!(node.left_out, [LeftOut { at: 0, item: 771 }]);
 }
 
 #[test]

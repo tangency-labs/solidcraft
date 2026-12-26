@@ -126,21 +126,26 @@ pub(crate) fn drawn_triangles(ex: &Exchange, e: &Entity, len: f64) -> R<Tessella
 }
 
 /// The points the lines of a drawing's `TESSELLATED_CURVE_SET` run through, in millimetres, each of
-/// the file's once. `p` is its coordinates and its lines, each a list of indices.
-pub(crate) fn drawn_lines(ex: &Exchange, p: &[Param], len: f64) -> R<Vec<Vec3>> {
+/// the file's once, and the lines' straight pieces between them. `p` is its coordinates and its
+/// lines, each a list of indices.
+pub(crate) fn drawn_lines(ex: &Exchange, p: &[Param], len: f64) -> R<(Vec<Vec3>, Vec<[u32; 2]>)> {
     let mut reader = Reader { ex, len, out: Tessellation::default(), points: Vec::new(), index: HashMap::new(), full: false };
     let (id, points) = reader.coordinates(p.first())?;
     let corners = Corners { list: id, points, pnindex: &[], pnmax: points.len() };
+    let mut pieces = Vec::new();
     for line in list(p.get(1))? {
-        let line = list(Some(line))?;
-        if line.len() < 2 {
+        let [first, rest @ ..] = list(Some(line))? else { return Err("tessellated line must have at least two indices".into()) };
+        if rest.is_empty() {
             return Err("tessellated line must have at least two indices".into());
         }
-        for corner in line {
-            reader.vertex(&corners, corner)?;
+        let mut from = reader.vertex(&corners, first)?;
+        for corner in rest {
+            let to = reader.vertex(&corners, corner)?;
+            pieces.push([from, to]);
+            from = to;
         }
     }
-    Ok(reader.out.positions)
+    Ok((reader.out.positions, pieces))
 }
 
 fn unsupported(e: &Entity) -> String {

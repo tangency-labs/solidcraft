@@ -12,13 +12,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use solidcore_record::step::drawing::{DataKind, Drawing, DrawingData, Drawings, Drawn};
+use solidcore::math::det;
+use solidcore_record::step::drawing::{DataKind, Drawing, DrawingData, Drawings, Drawn, DrawnLines};
 use solidcore_record::step::model::Frame;
 
-use crate::geom::{Curve, P3, Placement, dot, sub};
+use crate::geom::{Curve, P3, Placement, add, dot, scale, sub};
 use crate::p21::{Entity, Exchange, Param};
 use crate::read::{R, Reader, Units};
 use crate::{tessellated, units};
+
+mod parts;
+
+use parts::Parts;
 
 /// Most drawings read from one file.
 const MAX_DRAWINGS: usize = 10_000;
@@ -26,6 +31,11 @@ const MAX_DRAWINGS: usize = 10_000;
 const MAX_POINTS: usize = 1_000_000;
 /// Most triangles in the drawings of one file.
 const MAX_TRIANGLES: usize = 2_000_000;
+/// Most straight pieces of line in the drawings of one file, a circle counted as
+/// [`CIRCLE_PIECES`].
+const MAX_PIECES: usize = 2_000_000;
+/// The straight pieces a full circle or ellipse is shown with.
+const CIRCLE_PIECES: u32 = 64;
 /// Deepest nesting of sets in one drawing.
 const MAX_DEPTH: usize = 32;
 /// Longest name kept, in characters.
@@ -33,7 +43,7 @@ const MAX_TEXT: usize = 1_000;
 /// The work one file's drawings may cost, in list entries looked at. Drawings may share what they
 /// hold, so the file's size does not bound the work.
 const MAX_STEPS: usize = 20_000_000;
-/// What one item of a set costs, and one view or one face of a drawing.
+/// What one item of a set costs, or one pair a record links, and one view or one face of a drawing.
 const ITEM_STEPS: usize = 8;
 const LINK_STEPS: usize = 20;
 /// Most lines of [`Drawings::not_read`].
@@ -105,6 +115,18 @@ fn data_kind(e: &Entity) -> Option<DataKind> {
 
 /// The annotations `ex` draws.
 pub fn read(ex: &Exchange) -> Drawings {
+    read_with(ex, |_| {})
+}
+
+/// The annotations `ex` draws, as [`read`] has them, and the lines and triangles of each.
+pub fn read_lines(ex: &Exchange) -> (Drawings, Vec<DrawnLines>) {
+    let mut all = Vec::new();
+    let drawings = read_with(ex, |lines| all.push(lines));
+    (drawings, all)
+}
+
+/// [`read`], with the lines of each drawing it reads handed to `keep`.
+fn read_with(ex: &Exchange, mut keep: impl FnMut(DrawnLines)) -> Drawings {
     let mut file = File::new(ex);
     let mut drawings = Vec::new();
     let annotations = std::mem::take(&mut file.annotations);
@@ -113,7 +135,10 @@ pub fn read(ex: &Exchange) -> Drawings {
     }
     for (at, (id, held)) in annotations.iter().take(MAX_DRAWINGS).enumerate() {
         match file.drawing(*id, held) {
-            Ok(drawing) => drawings.push(drawing),
+            Ok((drawing, lines)) => {
+                drawings.push(drawing);
+                keep(lines);
+            }
             Err(why) => {
                 let left = annotations.len().min(MAX_DRAWINGS) - at;
                 if file.steps == 0 {
@@ -131,7 +156,15 @@ pub fn read(ex: &Exchange) -> Drawings {
     if file.unsaid > 0 {
         file.not_read.push(format!("{} more lines like these are not listed", file.unsaid));
     }
-    Drawings { drawings, not_read: file.not_read }
+    Drawings { drawings, parts: file.parts.found, not_read: file.not_read }
+}
+
+/// The points, pieces of line and triangles the drawings of one file may still have.
+#[derive(Clone, Copy)]
+struct Room {
+    points: usize,
+    pieces: usize,
+    triangles: usize,
 }
 
 /// A file's records about its drawings, and what may still be read.
@@ -152,11 +185,11 @@ struct File<'a> {
     /// Shape aspect relationships, relating → related, and those to a datum the other way round.
     related: HashMap<u64, Vec<u64>>,
     datum_features: HashMap<u64, Vec<u64>>,
+    parts: Parts,
     /// The units of each context read so far, and of the file's first for a drawing in none.
     units: HashMap<u64, Units>,
     fallback: Option<u64>,
-    points: usize,
-    triangles: usize,
+    left: Room,
     steps: usize,
     not_read: Vec<String>,
     /// Lines over [`MAX_LINES`].
@@ -175,10 +208,10 @@ impl<'a> File<'a> {
             usages: HashMap::new(),
             related: HashMap::new(),
             datum_features: HashMap::new(),
+            parts: Parts::default(),
             units: HashMap::new(),
             fallback: None,
-            points: MAX_POINTS,
-            triangles: MAX_TRIANGLES,
+            left: Room { points: MAX_POINTS, pieces: MAX_PIECES, triangles: MAX_TRIANGLES },
             steps: MAX_STEPS,
             not_read: Vec::new(),
             unsaid: 0,
@@ -197,6 +230,7 @@ impl<'a> File<'a> {
         let (mut models, mut linked) = (Vec::new(), Vec::new());
         let mut view_names = HashMap::new();
         for (&id, e) in &ex.entities {
+            file.parts.take(ex, e);
             if e.has("DRAUGHTING_MODEL") {
                 models.push(id);
             } else if e.has("ANNOTATION_PLANE") {
@@ -212,8 +246,11 @@ impl<'a> File<'a> {
                 linked.push(id);
             } else if e.has("GEOMETRIC_ITEM_SPECIFIC_USAGE") || e.has("ITEM_IDENTIFIED_REPRESENTATION_USAGE") {
                 let p = own(e, "ITEM_IDENTIFIED_REPRESENTATION_USAGE", 0);
-                for aspect in refs(p.get(2)) {
-                    file.usages.entry(aspect).or_default().extend(refs(p.get(4)));
+                // Over the limit it is left out; the first drawing says so.
+                if file.pairs(p.get(2), p.get(4)).is_ok() {
+                    for aspect in refs(p.get(2)) {
+                        file.usages.entry(aspect).or_default().extend(refs(p.get(4)));
+                    }
                 }
             } else if e.has("GLOBAL_UNIT_ASSIGNED_CONTEXT") {
                 file.fallback = file.fallback.or(Some(id));
@@ -242,6 +279,10 @@ impl<'a> File<'a> {
                 annotation.entry(*occurrence).or_insert(*id);
             }
         }
+        let mut parts = std::mem::take(&mut file.parts);
+        // Over the limit nothing is read, which is said once.
+        let _ = parts.follow(ex, |n| file.step(n));
+        file.parts = parts;
         file.read_models(&models, &view_names, &mut annotation);
         file.read_links(&linked, &mut annotation);
         file.annotations = callouts.into_iter().collect();
@@ -311,11 +352,9 @@ impl<'a> File<'a> {
                 }
             }
             let mut shown: BTreeSet<u64> = items.iter().filter_map(|i| annotation.get(i)).copied().collect();
-            if shown.is_empty() {
-                // A view may list only the planes its annotations lie on.
-                let listed: BTreeSet<u64> = items.iter().copied().collect();
-                shown = listed.iter().filter_map(|i| on_plane.get(i)).flatten().map(|e| annotation.get(e).copied().unwrap_or(*e)).collect();
-            }
+            // A plane a view lists shows the annotations that lie on it.
+            let planes: BTreeSet<u64> = items.iter().copied().filter(|i| on_plane.contains_key(i)).collect();
+            shown.extend(planes.iter().filter_map(|i| on_plane.get(i)).flatten().map(|e| annotation.get(e).copied().unwrap_or(*e)));
             // Over the limit nothing is read, which is said once.
             if self.step(shown.len().saturating_mul(LINK_STEPS + name.len())).is_err() {
                 return;
@@ -339,6 +378,10 @@ impl<'a> File<'a> {
                 *lost_models.entry(model).or_default() += 1;
             }
             let context = model.and_then(|m| ex.get(m)).and_then(|m| own(m, "REPRESENTATION", 0).get(2)).and_then(Param::as_ref_id);
+            // Over the limit it is left out; the first drawing says so.
+            if self.pairs(p.get(2), p.get(4)).is_err() {
+                continue;
+            }
             for item in refs(p.get(4)) {
                 match ex.get(item) {
                     None => self.say(format!("link #{id}: the annotation it names, #{item}, is not in the file")),
@@ -366,9 +409,9 @@ impl<'a> File<'a> {
         }
     }
 
-    /// Takes `n` steps of the work one file may cost.
+    /// Takes `n` steps of the work one file may cost. Once it is used up, nothing more is read.
     fn step(&mut self, n: usize) -> R<()> {
-        match self.steps.checked_sub(n) {
+        match self.steps.checked_sub(n).filter(|_| self.steps > 0) {
             Some(left) => {
                 self.steps = left;
                 Ok(())
@@ -378,6 +421,11 @@ impl<'a> File<'a> {
                 Err("the file's drawings take too much work to read".into())
             }
         }
+    }
+
+    /// Takes the work of putting each entity `a` names with each one `b` names, before it is done.
+    fn pairs(&mut self, a: Option<&Param>, b: Option<&Param>) -> R<()> {
+        self.step(refs(a).count().saturating_mul(refs(b).count()).saturating_mul(ITEM_STEPS))
     }
 
     /// `text` as it is kept: cut, and said so, when it is longer than [`MAX_TEXT`] characters.
@@ -398,17 +446,22 @@ impl<'a> File<'a> {
     }
 
     /// The first of an annotation, its occurrences and its plane that a draughting model holds
-    /// gives the units; the file's first context gives them for a drawing in no model.
-    fn units_of(&mut self, id: u64, held: &[u64], plane: Option<u64>) -> Units {
-        let context = std::iter::once(&id).chain(held).chain(&plane).find_map(|i| self.contexts.get(i)).copied().or(self.fallback);
-        let Some(context) = context else { return Units::default() };
+    /// gives the context.
+    fn context_of(&self, id: u64, held: &[u64], plane: Option<u64>) -> Option<u64> {
+        std::iter::once(&id).chain(held).chain(&plane).find_map(|i| self.contexts.get(i)).copied()
+    }
+
+    /// The units of `context`; the file's first context gives them for a drawing in no model.
+    fn units_of(&mut self, context: Option<u64>) -> Units {
+        let Some(context) = context.or(self.fallback) else { return Units::default() };
         *self.units.entry(context).or_insert_with(|| units::context(self.ex, context).units)
     }
 
-    fn drawing(&mut self, id: u64, held: &[u64]) -> R<Drawing> {
+    fn drawing(&mut self, id: u64, held: &[u64]) -> R<(Drawing, DrawnLines)> {
         let ex = self.ex;
         let plane = std::iter::once(&id).chain(held).find_map(|i| self.planes.get(i)).copied();
-        let units = self.units_of(id, held, plane);
+        let context = self.context_of(id, held, plane);
+        let units = self.units_of(context);
         let mut frame = None;
         if let Some(plane) = plane {
             match plane_frame(&Reader::new(ex, units), ex, plane) {
@@ -416,9 +469,17 @@ impl<'a> File<'a> {
                 Err(why) => self.say(format!("{}: its annotation plane #{plane} cannot be read: {why}", self.called(id))),
             }
         }
-        let (points, triangles) = (self.points, self.triangles);
-        let mut walk =
-            Walk { reader: Reader::new(ex, units), file: self, path: Vec::new(), placed: Vec::new(), extent: Extent::new(frame), drawn: [0; 4] };
+        let before = self.left;
+        let mut walk = Walk {
+            reader: Reader::new(ex, units),
+            file: self,
+            path: Vec::new(),
+            placed: Vec::new(),
+            extent: Extent::new(frame),
+            lines: 0,
+            circles: 0,
+            shape: DrawnLines::default(),
+        };
         let (mut name, mut kind, mut place) = (ex.get(id).map(name_of).unwrap_or(""), "", None);
         let mut has_drawing = false;
         let mut read = Ok(());
@@ -439,7 +500,21 @@ impl<'a> File<'a> {
                 kind = ex.get(set).map(name_of).unwrap_or("");
             }
             if is_placeholder(e) {
-                place = place.or_else(|| placeholder_frame(&walk.reader, ex, set));
+                if place.is_some() {
+                    continue;
+                }
+                let elements = ex.get(set).map_or(0, |e| refs(own(e, "GEOMETRIC_SET", 1).first()).count());
+                read = walk.file.step(elements.saturating_mul(ITEM_STEPS));
+                if read.is_err() {
+                    break;
+                }
+                match placeholder_frame(&walk.reader, ex, set) {
+                    Ok(at) => place = at,
+                    Err(why) => {
+                        let line = format!("{}: its place cannot be read: {why}", walk.file.called(id));
+                        walk.file.say(line);
+                    }
+                }
                 continue;
             }
             has_drawing = true;
@@ -448,24 +523,28 @@ impl<'a> File<'a> {
                 break;
             }
         }
-        let Walk { extent, drawn: [points_used, lines, circles, triangles_used], .. } = walk;
+        let Walk { extent, lines, circles, shape, .. } = walk;
         if let Err(why) = read {
             // What a drawing left out used is free again; the work it took is not.
-            (self.points, self.triangles) = (points, triangles);
+            self.left = before;
             return Err(why);
         }
         let drawn = match (has_drawing, extent.boxed()) {
             (false, _) => None,
             (true, None) => {
-                (self.points, self.triangles) = (points, triangles);
+                self.left = before;
                 return Err("it has no lines and no triangles".into());
             }
-            (true, Some((min, max, size))) => Some(Drawn { points: points_used, lines, circles, triangles: triangles_used, min, max, size }),
+            (true, Some((min, max, size))) => {
+                let points = before.points - self.left.points;
+                Some(Drawn { points, lines, circles, triangles: shape.triangles.len(), min, max, size })
+            }
         };
         let what = format!("drawing #{id}");
         let (name, kind) = (self.text(&what, name), self.text(&what, kind));
         let linked = self.links.remove(&id).unwrap_or_default();
-        let faces = self.faces(&linked)?;
+        let (faces, on) = self.faces(&linked)?;
+        let part = self.parts.of(context, &on);
         let mut data: Vec<DrawingData> = Vec::new();
         let mut said = HashSet::new();
         for item in linked.into_iter().filter(|item| said.insert(*item)) {
@@ -475,26 +554,29 @@ impl<'a> File<'a> {
             }
         }
         let plane = if drawn.is_some() { frame } else { place.or(frame) };
-        Ok(Drawing { item: id, name, kind, views: self.views.remove(&id).unwrap_or_default(), plane, drawn, faces, data })
+        let views = self.views.remove(&id).unwrap_or_default();
+        Ok((Drawing { item: id, name, kind, views, part, plane, drawn, faces, data }, shape))
     }
 
-    /// The faces the shape aspects and requirements `linked` are on, a group's members' too.
-    fn faces(&mut self, linked: &[u64]) -> R<Vec<u64>> {
+    /// The faces the shape aspects and requirements `linked` are on, a group's members' too, and
+    /// the parts that have those aspects.
+    fn faces(&mut self, linked: &[u64]) -> R<(Vec<u64>, BTreeSet<u64>)> {
         let ex = self.ex;
-        let mut faces = BTreeSet::new();
+        let (mut faces, mut on) = (BTreeSet::new(), BTreeSet::new());
         let mut seen = HashSet::new();
         let mut queue = linked.to_vec();
         while let Some(id) = queue.pop() {
             if !seen.insert(id) {
                 continue;
             }
+            let geometry = self.usages.get(&id).map_or(0, Vec::len);
+            let next: usize = [&self.related, &self.datum_features].into_iter().filter_map(|m| m.get(&id)).map(Vec::len).sum();
+            self.step((1 + geometry + next).saturating_mul(LINK_STEPS))?;
             let geometry = self.usages.get(&id).map_or(&[][..], Vec::as_slice);
             faces.extend(geometry.iter().filter(|g| ex.get(**g).is_some_and(|g| g.name().ends_with("FACE"))));
-            let next = [&self.related, &self.datum_features].into_iter().filter_map(|m| m.get(&id)).flatten();
-            let before = queue.len();
-            queue.extend(next);
-            let cost = (1 + geometry.len() + (queue.len() - before)).saturating_mul(LINK_STEPS);
+            queue.extend([&self.related, &self.datum_features].into_iter().filter_map(|m| m.get(&id)).flatten());
             if let Some(e) = ex.get(id) {
+                on.extend(parts::part_of(ex, e));
                 match data_kind(e) {
                     // (name, description, magnitude, what it is on)
                     Some(DataKind::Tolerance) => queue.extend(refs(own(e, "GEOMETRIC_TOLERANCE", 0).get(3))),
@@ -507,9 +589,8 @@ impl<'a> File<'a> {
                     _ => {}
                 }
             }
-            self.step(cost)?;
         }
-        Ok(faces.into_iter().collect())
+        Ok((faces.into_iter().collect(), on))
     }
 }
 
@@ -535,15 +616,26 @@ fn plane_frame(reader: &Reader, ex: &Exchange, id: u64) -> R<Frame> {
     reader.frame(at).map(frame_of)
 }
 
-/// Where a placeholder's set `id` puts it.
-fn placeholder_frame(reader: &Reader, ex: &Exchange, id: u64) -> Option<Frame> {
-    let e = ex.get(id)?;
-    let mut elements = refs(own(e, "GEOMETRIC_SET", 1).first());
-    elements.find_map(|i| {
-        let e = ex.get(i)?;
-        let at = if e.name() == "AXIS2_PLACEMENT_3D" { i } else { position_of(e)? };
-        reader.frame(at).ok().map(frame_of)
-    })
+/// Where a placeholder's set `id` puts it: the first placement in it that reads. `None` when it
+/// holds none, and why when the ones it holds do not read.
+fn placeholder_frame(reader: &Reader, ex: &Exchange, id: u64) -> R<Option<Frame>> {
+    let e = ex.get(id).ok_or_else(|| format!("#{id} is not in the file"))?;
+    let mut broken = None;
+    for i in refs(own(e, "GEOMETRIC_SET", 1).first()) {
+        let at = match ex.get(i) {
+            None => Err(format!("#{i} is not in the file")),
+            Some(e) if e.name() == "AXIS2_PLACEMENT_3D" => reader.frame(i),
+            Some(e) => match position_of(e) {
+                Some(at) => reader.frame(at),
+                None => continue,
+            },
+        };
+        match at {
+            Ok(at) => return Ok(Some(frame_of(at))),
+            Err(why) => broken = broken.or(Some(why)),
+        }
+    }
+    broken.map_or(Ok(None), Err)
 }
 
 /// The box of a drawing in the part's axes, and its extent on its plane.
@@ -606,8 +698,11 @@ struct Walk<'a, 'f> {
     /// The placements of the sets being read, the outermost first.
     placed: Vec<Placement>,
     extent: Extent,
-    /// Points, lines, circles and triangles so far.
-    drawn: [usize; 4],
+    /// Lines and circles so far, as the file gives them.
+    lines: usize,
+    circles: usize,
+    /// What the drawing looks like, in the part's axes.
+    shape: DrawnLines,
 }
 
 impl Walk<'_, '_> {
@@ -638,11 +733,13 @@ impl Walk<'_, '_> {
         if e.has("TESSELLATED_CURVE_SET") {
             let p = own(e, "TESSELLATED_CURVE_SET", 1);
             self.entries(p.get(1))?;
-            let points = tessellated::drawn_lines(ex, p, len).map_err(|why| format!("#{id}: {why}"))?;
-            self.count(points.len(), 0)?;
-            points.into_iter().for_each(|p| self.point([p.x, p.y, p.z]));
-            let [_, lines, ..] = &mut self.drawn;
-            *lines += p.get(1).and_then(Param::as_list).map_or(0, <[Param]>::len);
+            let lines = p.get(1).and_then(Param::as_list).unwrap_or(&[]);
+            let pieces = lines.iter().filter_map(Param::as_list).map(|line| line.len().saturating_sub(1)).fold(0, usize::saturating_add);
+            self.count(0, pieces, 0)?;
+            let (points, pieces) = tessellated::drawn_lines(ex, p, len).map_err(|why| format!("#{id}: {why}"))?;
+            self.count(points.len(), 0, 0)?;
+            self.draw(points.into_iter().map(|p| [p.x, p.y, p.z]), pieces, []);
+            self.lines += lines.len();
             return Ok(());
         }
         if e.has("TRIANGULATED_SURFACE_SET") || e.has("COMPLEX_TRIANGULATED_SURFACE_SET") {
@@ -650,8 +747,8 @@ impl Walk<'_, '_> {
                 self.entries(Some(p))?;
             }
             let read = tessellated::drawn_triangles(ex, e, len).map_err(|why| format!("#{id}: {why}"))?;
-            self.count(read.positions.len(), read.triangles.len())?;
-            read.positions.into_iter().for_each(|p| self.point([p.x, p.y, p.z]));
+            self.count(read.positions.len(), 0, read.triangles.len())?;
+            self.draw(read.positions.into_iter().map(|p| [p.x, p.y, p.z]), [], read.triangles);
             return Ok(());
         }
         let members = [("TESSELLATED_GEOMETRIC_SET", 1), ("GEOMETRIC_SET", 1), ("GEOMETRIC_CURVE_SET", 1), ("ANNOTATION_FILL_AREA", 1)]
@@ -668,17 +765,18 @@ impl Walk<'_, '_> {
         match e.name() {
             "CARTESIAN_POINT" => {
                 let p = self.reader.point(id)?;
-                self.count(1, 0)?;
-                self.point(p);
+                self.count(1, 0, 0)?;
+                self.draw([p], [], []);
             }
             "POLYLINE" => {
                 self.entries(e.params().get(1))?;
                 let curve = self.reader.curve(id)?;
                 let Curve::Polyline(points) = curve.as_ref() else { return Err(format!("#{id} is no line")) };
-                self.count(points.len(), 0)?;
-                points.iter().for_each(|p| self.point(*p));
-                let [_, lines, ..] = &mut self.drawn;
-                *lines += 1;
+                self.count(points.len(), points.len().saturating_sub(1), 0)?;
+                // As many as the limit on points lets by.
+                let ends = 1..u32::try_from(points.len()).unwrap_or(0);
+                self.draw(points.iter().copied(), ends.map(|to| [to - 1, to]), []);
+                self.lines += 1;
             }
             "CIRCLE" | "ELLIPSE" => {
                 let curve = self.reader.curve(id)?;
@@ -690,9 +788,15 @@ impl Walk<'_, '_> {
                 let middle = self.place(at.origin);
                 let half = |p: P3| sub(self.place(p), middle);
                 let (a, b) = (half(at.at(a, 0.0, 0.0)), half(at.at(0.0, b, 0.0)));
+                self.count(0, CIRCLE_PIECES as usize, 0)?;
                 self.extent.add(middle, a, b);
-                let [_, _, circles, _] = &mut self.drawn;
-                *circles += 1;
+                let first = self.next();
+                self.shape.points.extend((0..CIRCLE_PIECES).map(|i| {
+                    let (sin, cos) = det::sin_cos(std::f64::consts::TAU * f64::from(i) / f64::from(CIRCLE_PIECES));
+                    add(middle, add(scale(a, cos), scale(b, sin)))
+                }));
+                self.shape.lines.extend((0..CIRCLE_PIECES).map(|i| [first + i, first + (i + 1) % CIRCLE_PIECES]));
+                self.circles += 1;
             }
             // Where a set lies, not what it draws.
             "AXIS2_PLACEMENT_3D" | "PLANAR_BOX" | "PLANE" => {}
@@ -711,13 +815,16 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    fn count(&mut self, points: usize, triangles: usize) -> R<()> {
-        self.file.points = self.file.points.checked_sub(points).ok_or_else(|| format!("the file's drawings have more than {MAX_POINTS} points"))?;
-        self.file.triangles =
-            self.file.triangles.checked_sub(triangles).ok_or_else(|| format!("the file's drawings have more than {MAX_TRIANGLES} triangles"))?;
-        let [p, _, _, t] = &mut self.drawn;
-        *p += points;
-        *t += triangles;
+    /// Takes room for `points`, `pieces` of line and `triangles`.
+    fn count(&mut self, points: usize, pieces: usize, triangles: usize) -> R<()> {
+        let left = &mut self.file.left;
+        for (left, n, most, what) in [
+            (&mut left.points, points, MAX_POINTS, "points"),
+            (&mut left.pieces, pieces, MAX_PIECES, "pieces of line"),
+            (&mut left.triangles, triangles, MAX_TRIANGLES, "triangles"),
+        ] {
+            *left = left.checked_sub(n).ok_or_else(|| format!("the file's drawings have more than {most} {what}"))?;
+        }
         Ok(())
     }
 
@@ -726,8 +833,26 @@ impl Walk<'_, '_> {
         self.placed.iter().rev().fold(p, |[x, y, z], at| at.at(x, y, z))
     }
 
-    fn point(&mut self, p: P3) {
-        self.extent.add(self.place(p), [0.0; 3], [0.0; 3]);
+    /// The place the next point of the drawing gets. The limits keep it in range.
+    fn next(&self) -> u32 {
+        u32::try_from(self.shape.points.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Draws `lines` and `triangles` over `points` of the item being read, by their places there.
+    fn draw(
+        &mut self,
+        points: impl IntoIterator<Item = P3>,
+        lines: impl IntoIterator<Item = [u32; 2]>,
+        triangles: impl IntoIterator<Item = [u32; 3]>,
+    ) {
+        let first = self.next();
+        for p in points {
+            let p = self.place(p);
+            self.extent.add(p, [0.0; 3], [0.0; 3]);
+            self.shape.points.push(p);
+        }
+        self.shape.lines.extend(lines.into_iter().map(|line| line.map(|i| first.saturating_add(i))));
+        self.shape.triangles.extend(triangles.into_iter().map(|t| t.map(|i| first.saturating_add(i))));
     }
 }
 
