@@ -4371,3 +4371,90 @@ fn a_rods_round_saved_by_0_72_0_as_a_conic_opens_the_same() {
     assert!((rebuilt - want).abs() < 1e-3, "{rebuilt} for {want}");
     assert!(body(&s).is_manifold_solid().unwrap());
 }
+
+/// The volume of the rod of [`blended_rod`], 25 by 90 with a straight wall, whose sketch plane is
+/// `tilt` off square to its axis, its rim blended by 1 mm with `command`: the sketch's rectangle turned
+/// by `tilt` about its corner on the axis, less the rim's square corner (a half of a square for a
+/// chamfer, a square less a quarter of a circle for a round), each its area times the way of its
+/// centroid round the axis (Pappus). The rectangle's sliver past the axis, 90 `tilt` wide, counts for
+/// less than 1e-6 mm³.
+fn tilted_rod_volume(tilt: f64, command: &str) -> f64 {
+    let (sin, cos) = (tilt.det_atan().det_sin(), tilt.det_atan().det_cos());
+    let swept = |area: f64, out: f64, up: f64| 2.0 * PI * area * (out * cos - up * sin);
+    // the corner's area, and how far its centroid lies in from its two sides
+    let (area, inside) = if command == "solid.fillet" { (1.0 - PI / 4.0, (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI)) } else { (0.5, 1.0 / 3.0) };
+    swept(25.0 * 90.0, 12.5, 45.0) - swept(area, 25.0 - inside, 90.0 - inside)
+}
+
+/// #39425: the same rod with its sketch plane 1e-7 to 1e-6 off square, as directions rounded to 6
+/// decimals are. Up to 4e-7 its ends were planes that leant as the sketch does, and the round between
+/// one and the wall was a conic that chance decided whether it could be certified; above, an end is a
+/// cone nearly flat, on which a round's two feet came out at distances from its centre 4e-9 apart, more
+/// than an arc's radii may. All of these tilts but the last were refused for one or both blends.
+#[test]
+fn a_rods_rim_is_blended_where_its_sketch_plane_leans_up_to_a_millionth() {
+    let mut wrong = Vec::new();
+    for tilt in [
+        2e-7,
+        2.1544346900318838e-7,
+        2.3713737056616548e-7,
+        2.4e-7,
+        3.4807005884284105e-7,
+        3.7e-7,
+        4.5e-7,
+        4.6415888336127784e-7,
+        5e-7,
+        7e-7,
+        8.254041852680183e-7,
+        9.085175756516868e-7,
+        1e-6,
+    ] {
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let want = tilted_rod_volume(tilt, command);
+            // an end made a plane lies within the tolerance, 1e-5, of the one the sketch sweeps
+            let within = PI * 25.0 * 25.0 * 1e-5;
+            match blended_rod([25.0, 90.0], 0.0, [0.6, 0.8], tilt, command) {
+                Ok(v) if (v - want).abs() <= within => {}
+                got => wrong.push(format!("{command}, tilt {tilt:e}: {got:?} for {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #39425: `rod-leaning-end-round-reduced-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI
+/// (`file.save`, without a preview): that rod with its sketch plane 4.5e-7 off square, its rim rounded 1
+/// with the option to reduce a radius that does not fit. 0.72.0 refused 1 and reduced it to 0.536:
+/// 176704.6623 mm³. This build rounds it 1, but the saved round keeps its size until it is given
+/// another.
+#[test]
+fn a_leaning_rods_reduced_round_saved_by_0_72_0_keeps_its_size() {
+    let now = blended_rod([25.0, 90.0], 0.0, [0.6, 0.8], 4.5e-7, "solid.fillet").unwrap();
+    let want = tilted_rod_volume(4.5e-7, "solid.fillet");
+    assert!((now - want).abs() < 1e-2, "at the full radius: {now} for {want}");
+    stays_as_saved_until_its_size_changes("rod-leaning-end-round-reduced-0.72.0.sc", "Rim", 0.536, 176_704.662_255_536_62, now);
+}
+
+/// #39425: a flat end drawn as several lines in a row, in a sketch whose plane leans by up to 3.9e-7,
+/// is one face, as in 0.72.0: its pieces sweep one plane. Each level with its own outer end, they would
+/// be planes up to 8e-6 apart, which don't merge. A 25 by 90 rod and the same with a 10 mm bore.
+#[test]
+fn a_flat_end_drawn_in_pieces_is_one_face_where_the_sketch_plane_leans() {
+    for tilt in [0.0, 1e-9, 2e-7, 3.9e-7_f64] {
+        for (inner, breaks, faces) in [(0.0, &[10.0][..], 3), (0.0, &[20.0, 10.0, 5.0][..], 3), (10.0, &[18.0][..], 4)] {
+            let mut points = vec![[inner, 0.0], [25.0, 0.0], [25.0, 90.0]];
+            points.extend(breaks.iter().map(|r| [*r, 90.0]));
+            points.extend([[inner, 90.0], [inner, 0.0]]);
+            let mut s = Session::default();
+            let plane = json!({"origin": [0, 0, 0], "x_dir": [1.0, 0.0, -tilt], "y_dir": [tilt, 0.0, 1.0]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": "360 deg"}));
+            let made = s.model.state().bodies[0].body.face_count();
+            assert_eq!(made, faces, "tilt {tilt:e}, bore {inner}, broken at {breaks:?}");
+            let want = PI * (625.0 - inner * inner) * 90.0;
+            assert!((volume(&mut s) - want).abs() < 0.5, "tilt {tilt:e}, bore {inner}: {}", volume(&mut s));
+        }
+    }
+}

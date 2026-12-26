@@ -612,6 +612,43 @@ fn join_profile_wire_ends(
     })
 }
 
+/// Not upstream (solidcraft#39425): the end farthest from the axis of the straight run that the line
+/// from `near` out to `far`, square to the axis within `tolerance`, is a piece of: `far` carried on
+/// over each of `lines` that starts there, goes on outward along the same line and is square within
+/// `tolerance` itself, as the sweep judges it: one that is not sweeps a cone, with its own rim. The
+/// pieces of a flat end drawn as several lines then sweep one plane, and their faces merge into one
+/// (`is_topological` takes two planes as one within 5e-4 of the tolerance, the measure here).
+fn outer_end_of_flat_run(
+    lines: &[[Point3; 2]],
+    near: Point3,
+    far: Point3,
+    axis_base: Point3,
+    axis: Vec3,
+    tolerance: f64,
+) -> Point3 {
+    let one_plane = 5.0e-4 * tolerance;
+    let out = |p: Point3| line_point_distance(axis_base, axis, p).0;
+    let height = |p: Point3| (p - axis_base).dot(axis) / axis.length();
+    let mut last = far;
+    // (each step goes outward, so none is taken twice)
+    for _ in 0..lines.len() {
+        let next = lines
+            .iter()
+            .flat_map(|&[p, q]| [(p, q), (q, p)])
+            .find(|&(from, to)| {
+                from.distance(last) <= scaled_zero2(&from, &last)
+                    && out(to) > out(last)
+                    && line_point_distance(near, far - near, to).0 <= one_plane
+                    && (height(to) - height(from)).abs() * out(to) <= tolerance * from.distance(to)
+            });
+        let Some((_, to)) = next else {
+            break;
+        };
+        last = to;
+    }
+    last
+}
+
 impl PrimitiveCreation {
     /// A capped linear sweep between independently placed translated profiles.
     /// Uses the same continuity preparation as a one-repetition linear sweep.
@@ -810,6 +847,15 @@ impl PrimitiveCreation {
             } else {
                 Vec::new()
             };
+        // the profile's lines as they were given: the loop below uses the curves up
+        let mut lines = Vec::new();
+        for curve in curves.iter().flatten() {
+            let k = a.kernel(brep)?;
+            if curve.is_linear(k, EFF_ZERO, false)?.linear {
+                let ends = curve.ends(k)?;
+                lines.push([ends.start, ends.end]);
+            }
+        }
         a.set_editing(brep, true)?;
         for slot in curves.iter_mut() {
             let curve = slot
@@ -845,7 +891,28 @@ impl PrimitiveCreation {
                 tangent /= tangent.length();
                 if tangent.is_perpendicular_to(axis, angle_tol) {
                     let zero = scaled_zero2(&ends.start, &ends.end);
-                    let param = line_closest_point(axis_base, axis, ends.start);
+                    // Not upstream (solidcraft#39425): a line that leans a little sweeps a plane
+                    // square to the axis all the same, level with its end farther from it. Taken
+                    // along the line, the plane leant as much, and its rim, meeting the wall on
+                    // the line's side, missed it across the axis by twice the line's rise. A line
+                    // drawn in pieces sweeps one plane: each is level with the outermost of them.
+                    // A line square but for rounding keeps its frame.
+                    let leans = tangent.dot(axis).abs() > EFF_ZERO * axis.length();
+                    let level = if leans {
+                        let (near, far) = if end_dist > start_dist {
+                            (ends.start, ends.end)
+                        } else {
+                            (ends.end, ends.start)
+                        };
+                        outer_end_of_flat_run(&lines, near, far, axis_base, axis, tolerance)
+                    } else {
+                        ends.start
+                    };
+                    if leans {
+                        let rise = tangent.dot(axis) / axis.length_squared();
+                        tangent = (tangent - axis * rise).unitize()?;
+                    }
+                    let param = line_closest_point(axis_base, axis, level);
                     let origin = axis_base + param * axis;
                     if start_dist > end_dist {
                         tangent *= -1.0;
