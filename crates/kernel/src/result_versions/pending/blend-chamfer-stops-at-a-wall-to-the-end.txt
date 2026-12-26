@@ -1,0 +1,1 @@
+blend: a chamfer that reaches in under a wall running on to the end of the part leaves the material the wall stands on (#41106)

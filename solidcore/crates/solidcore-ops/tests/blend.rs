@@ -38247,7 +38247,9 @@ fn a_knife_edges_chamfer_distances_are_along_its_faces() {
 /// by the boss's wall carried on up into the disc: the boss stays whole.
 mod round_into_wall {
     use super::*;
-    use solidcore_ops::blend::{blend, blend_with, Blend, BlendOptions, Corners};
+    use solidcore_ops::blend::{
+        blend, blend_with, Blend, BlendOptions, Blended, Corners, EdgeOverflow,
+    };
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::{make_cylinder, make_sphere, BooleanOp, CheckLevel};
 
@@ -38542,6 +38544,158 @@ mod round_into_wall {
     /// The bore's radius and the ledge's level of [`lune_ledge`].
     const HOLE: f64 = 10.0;
     const LEDGE: f64 = 3.0;
+
+    /// The chamfer of `edges`, `d` along both faces, at that angle also where a face beside them
+    /// is narrower: what a caller has who does not ask to keep the face's far edge.
+    fn past_the_far_edge(b: &Body, edges: &[usize], d: f64) -> Result<Blended, Error> {
+        let options = BlendOptions {
+            edge_overflow: EdgeOverflow::RollPast,
+            ..BlendOptions::default()
+        };
+        blend_with(
+            b,
+            Blend::Chamfer,
+            edges,
+            &[d],
+            &[],
+            Corners::Filled,
+            options,
+        )
+    }
+
+    /// The chamfer of the edge of `b` at `at`, `d` along both faces, and with the same setbacks
+    /// asked as a distance and an angle: built, valid, one solid of `faces` faces, the volume
+    /// `want`.
+    fn chamfer_stops_at_the_walls(b: &Body, at: [f64; 3], d: f64, want: f64, faces: usize) {
+        use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
+        for by_angle in [false, true] {
+            let case = format!("{at:?} {d} by angle: {by_angle}");
+            let b = b.copy().unwrap();
+            let edge = edge_at(&b, at);
+            if by_angle {
+                let second = ChamferSecond::Angle(std::f64::consts::FRAC_PI_4);
+                chamfer_sides_facing(&b, &[edge], d, second, [0.0, 0.0, 1.0])
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            } else {
+                let made = past_the_far_edge(&b, &[edge], d);
+                assert_eq!(made.unwrap().made.len(), 1, "{case}");
+            }
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{case}");
+            assert_eq!(b.to_record().unwrap().0.faces.len(), faces, "{case}");
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{case}: {got} for {want}");
+        }
+    }
+
+    /// #41106: walls 2 behind a plate's edge that run on to the end of the plate, each along a
+    /// part of the edge, and a chamfer of 4 along it. It takes the triangle of legs 4 but for what
+    /// lies under a wall, the triangle of legs 2: one wall 20 long that reaches the plate's back,
+    /// one from the plate's left end to its middle, and two at the plate's ends 10 apart.
+    #[test]
+    fn a_chamfer_before_a_wall_to_the_end_of_the_plate_stops_at_the_wall() {
+        all_fixes();
+        let parts: [(&[(f64, f64)], usize); 3] = [
+            (&[(10.0, 20.0)], 12),
+            (&[(0.0, 20.0)], 10),
+            (&[(0.0, 15.0), (25.0, 15.0)], 13),
+        ];
+        for (walls, faces) in parts {
+            let mut b = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+            let mut want = 12_000.0 - 40.0 * 8.0;
+            for &(x, long) in walls {
+                let wall = make_box([x, 2.0, 10.0], [long, 28.0, 8.0]).unwrap();
+                b = boolean(b, wall, BooleanOp::Union).unwrap().unwrap();
+                want += long * 28.0 * 8.0 + long * 2.0;
+            }
+            chamfer_stops_at_the_walls(&b, [5.0, 0.0, 10.0], 4.0, want, faces);
+        }
+    }
+
+    /// A wall as long as the plate, 2 behind its edge, is a low step seen from its side: a chamfer
+    /// of 4 not asked to keep the step's foot is cut on past it, as [`solidcore_ops::blend`]'s
+    /// `EdgeOverflow::RollPast` says, and takes the whole triangle of legs 4 (#36390).
+    #[test]
+    fn a_chamfer_before_a_wall_as_long_as_the_edge_is_cut_on_as_past_a_low_step() {
+        all_fixes();
+        let plate = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+        let wall = make_box([0.0, 2.0, 10.0], [40.0, 28.0, 8.0]).unwrap();
+        let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        chamfer_stops_at_the_walls(&b, [5.0, 0.0, 10.0], 4.0, 20_960.0 - 40.0 * 8.0, 9);
+    }
+
+    /// #41106: a post near the edge, on a face where a wall out of the chamfer's reach runs to
+    /// the end of the plate. The post keeps what it stands on: with the chamfer's leg ending `a`
+    /// before the post's axis, the integral of `2 sqrt(r^2 - y^2) (y - a)` from `a` to `r`.
+    #[test]
+    fn a_chamfer_under_a_post_beside_a_wall_to_the_end_stops_at_the_post() {
+        all_fixes();
+        let (r, d) = (6.0_f64, 3.0);
+        let plate = make_box([-30.0, 0.0, -12.0], [60.0, 24.0, 12.0]).unwrap();
+        let post = make_cylinder([-10.0, 7.0, 0.0], r, 8.0).unwrap();
+        let wall = make_box([8.0, 10.0, 0.0], [8.0, 14.0, 8.0]).unwrap();
+        let b = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+        let b = boolean(b, wall, BooleanOp::Union).unwrap().unwrap();
+        let whole = 60.0 * 24.0 * 12.0 + PI * r * r * 8.0 + 8.0 * 14.0 * 8.0;
+        let want = whole - 60.0 * d * d / 2.0 + on_the_post(r, 7.0 - d);
+        chamfer_stops_at_the_walls(&b, [-28.0, 0.0, 0.0], d, want, 13);
+    }
+
+    /// What a chamfer at 45 degrees, its leg ending `a` from the axis of a post of radius `r`,
+    /// leaves under the post.
+    fn on_the_post(r: f64, a: f64) -> f64 {
+        let half = (r * r - a * a).sqrt();
+        2.0 / 3.0 * half * half * half - a * (r * r * (a / r).acos() - a * half)
+    }
+
+    /// #41106: the plate's edge below chamfered in the same step. The upper chamfer stops at the
+    /// wall; the lower one is a whole prism.
+    #[test]
+    fn a_chamfer_that_stops_at_a_wall_leaves_the_one_below_it_whole() {
+        all_fixes();
+        let plate = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+        let wall = make_box([10.0, 2.0, 10.0], [20.0, 28.0, 8.0]).unwrap();
+        let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&b);
+        let both = [0.0, 10.0].map(|z| edge_at(&b, [5.0, 0.0, z]));
+        past_the_far_edge(&b, &both, 4.0).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let (got, want) = (before - volume(&b), 280.0 + 320.0);
+        assert!(rel(got, want) < 1e-9, "took {got} for {want}");
+    }
+
+    /// #41106: stopped anywhere, between the chamfer and what it is given back too, the body is
+    /// as it was.
+    #[test]
+    fn a_stopped_chamfer_before_a_wall_to_the_end_changes_nothing() {
+        use solidcore_ops::cancel::{within, CancelToken};
+        all_fixes();
+        let plate = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+        let wall = make_box([10.0, 2.0, 10.0], [20.0, 28.0, 8.0]).unwrap();
+        let whole = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&whole);
+        let (mut polls, mut stopped) = (1_u64, 0);
+        loop {
+            let b = whole.copy().unwrap();
+            let edge = edge_at(&b, [5.0, 0.0, 10.0]);
+            let token = CancelToken::after_polls(polls);
+            let made = within(&token, || past_the_far_edge(&b, &[edge], 4.0));
+            let took = before - volume(&b);
+            match made {
+                Ok(_) => {
+                    assert!(rel(took, 280.0) < 1e-9, "took {took}");
+                    break;
+                }
+                Err(e) => {
+                    assert!(matches!(e, Error::Cancelled), "{e:?}");
+                    assert!(took.abs() < 1e-9 * before, "after {polls}: took {took}");
+                    stopped += 1;
+                }
+            }
+            polls += 1 + polls / 12;
+        }
+        assert!(stopped > 5, "{stopped}");
+    }
 
     /// (tangency-labs/solidcraft#18424) A plate of radius 20 from z = 0 to 8, bored from
     /// below: a countersink at 45 degrees from radius 13 at z = 0 to [`HOLE`] at z =

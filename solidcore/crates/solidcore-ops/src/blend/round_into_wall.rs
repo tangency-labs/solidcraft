@@ -72,7 +72,7 @@ use solidcore::blend::round_into_wall::{
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, EdgeId};
-use solidcore::{EntityRef, Vec3};
+use solidcore::{Brep, EntityRef, Vec3};
 
 use super::{
     blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
@@ -206,7 +206,7 @@ fn curve(piece: &WallPiece) -> Curve {
 }
 
 /// `profile` swept `distance` along `up`, capped.
-fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
+pub(super) fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
     crate::sweep::extrude(
         profile,
         a3(up),
@@ -435,9 +435,16 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         }
         Err(_) => return Ok(Through::Refused),
     };
+    mark_made(on, &blended, blend)?;
+    Ok(Through::Made)
+}
+
+/// Marks the faces of `on` at `made`, by index in its face list, as blend `blend`'s
+/// ([`IntoWallMade`]).
+pub(super) fn mark_made(on: &Body, made: &[usize], blend: usize) -> Result<()> {
     with_body("blend_into_walls", on, |_, b| {
         let faces = b.face_list().to_vec();
-        for i in &blended {
+        for i in made {
             if let Some(&f) = faces.get(*i) {
                 b.add_attribute(
                     EntityRef::Face(f),
@@ -450,8 +457,30 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
             }
         }
         Ok(Ok::<_, Error>(()))
-    })??;
-    Ok(Through::Made)
+    })?
+}
+
+/// The faces of `b` marked by [`mark_made`], by index in its face list, their marks taken off.
+///
+/// # Errors
+/// The kernel's, taking a mark off.
+pub(super) fn take_marks(b: &mut Brep) -> solidcore::Result<Vec<usize>> {
+    let mut made = Vec::new();
+    for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+        let marks: Vec<AttributeHandle> = b
+            .entity_attributes(EntityRef::Face(f))
+            .iter()
+            .filter(|(_, a)| a.attribute_id() == INTO_WALL_MADE_ID)
+            .map(|&(h, _)| h)
+            .collect();
+        if !marks.is_empty() {
+            made.push(i);
+        }
+        for h in marks {
+            b.remove_attribute(EntityRef::Face(f), h)?;
+        }
+    }
+    Ok(made)
 }
 
 /// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
@@ -853,7 +882,7 @@ enum Built {
 }
 
 /// The rectangle through `corners` as a sweep's profile.
-fn rectangle([c0, c1, c2, c3]: [Vec3; 4]) -> Vec<Curve> {
+pub(super) fn rectangle([c0, c1, c2, c3]: [Vec3; 4]) -> Vec<Curve> {
     [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
         .into_iter()
         .map(|(a, b)| Curve::Line {
@@ -1189,21 +1218,7 @@ fn build(
         if let Err(e) = done(k, b, expect, options.contract)? {
             return Ok(Err(e));
         }
-        let mut made = Vec::new();
-        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
-            let marks: Vec<AttributeHandle> = b
-                .entity_attributes(EntityRef::Face(f))
-                .iter()
-                .filter(|(_, a)| a.attribute_id() == INTO_WALL_MADE_ID)
-                .map(|&(h, _)| h)
-                .collect();
-            if !marks.is_empty() {
-                made.push(i);
-            }
-            for h in marks {
-                b.remove_attribute(EntityRef::Face(f), h)?;
-            }
-        }
+        let made = take_marks(b)?;
         if made.is_empty() {
             return Ok(Ok(None));
         }
