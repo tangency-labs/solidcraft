@@ -17,7 +17,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | `.json` (self-contained plain JSON design) | yes | yes |
 | STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
-| FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns), else solids and sketches, through cadmpeg | |
+| FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
 | Creo `.prt` part, `.asm` assembly (also versioned, `part.prt.3`) | solids cadmpeg can read, through cadmpeg; an assembly's parts and subassemblies from the files beside it, each where the assembly places it (desktop and CLI; the browser reads parts only) | |
 | 3MF, STL, OBJ | mesh bodies | yes |
@@ -64,10 +64,23 @@ rigid, revolute, slider, cylindrical, planar and ball joints (revolute and slide
 the others are written without them, with a warning), each grounded placement fixed to the world, each
 placement of a component as a rigid body, each component's mass, centre of mass and principal inertia from
 its bodies' materials, and a physics scene. Gears between two revolute joints and a rack and pinion become
-PhysX gear and rack-and-pinion joints that couple the two joints. PhysX's gears turn opposite ways and its
-rack moves with the pinion's turn, so gears that turn the same way (an internal gear, or reversed
-gears), a rack that moves against the pinion's turn, other joint kinds, suppressed joints, screws, cams
-and other motion links are left out with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
+PhysX gear and rack-and-pinion joints beside the articulation, which Newton does not read. With
+`couplings: mimic`, each motion link between revolute or slider joints (gears, a rack and pinion, a screw)
+becomes instead a mimic constraint on the joint it drives, inside the articulation, which Newton and Isaac
+Sim both read: the driven joint's value is the ratio times its driver's, with the ratio's sign. Between two
+joints of one kind it is written both as PhysX's mimic and as Newton's (`NewtonMimicAPI`), with MuJoCo's
+equality parameters (`MjcEqualityJointAPI`'s `solref` 0.005 s, critically damped, and a nearly hard
+`solimp`), so a coupling carrying load holds in Newton's MuJoCo solver. A chain of
+links is coupled to its farthest written driver. A driven joint without limits gets its driver's range
+through the link, which PhysX needs before it applies a mimic; `follower_margin` (degrees, or mm for a
+slider) widens it so the driver's own limit stops the pair first. A link whose driver has no limits, or
+whose joints are not in one articulation (PhysX applies a mimic only within one), stays a PhysX coupling
+joint, with a warning. Cams, suppressed joints and links of other joint kinds are left out with a warning.
+For a robot a simulator loads as it is: `floating_base: true` leaves the grounded placements free instead
+of fixed to the world (the articulation stays rooted there); `physics_scene: false` leaves the scene out,
+for an asset loaded into a simulator's own scene; `name` names the root prim; and
+`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). The joints
+keep their names. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
@@ -88,6 +101,11 @@ so a body with round faces is written as its mesh, at the export's Mesh quality,
 colour. A face's own colour is not written. The reply's warnings name each body this applies to.
 FreeCAD files cannot be exported yet: cadmpeg only writes back a FreeCAD file it read. Rhino export is
 not available in the browser yet.
+
+An IGES file can hold only ASCII characters in names. In a body name, any other character, such as `ä` or
+`板`, is written as `_`, and a number is added when another body already has that name in the file: `底板` and
+`盖板` become `__` and `__ (2)`. The reply's warnings give the old and the new name of each body this changes.
+STEP keeps such names as they are.
 
 STEP and IGES are written by SolidCraft's own writers. To compare them with cadmpeg's, turn on
 Preferences › General › Export STEP and IGES with cadmpeg (off by default), or pass `writer: "cadmpeg"`
@@ -136,8 +154,14 @@ Opening a STEP, IGES, FreeCAD, Rhino or Creo file creates a design with the file
 inserting one adds them to the current design. Later features build on them. A FreeCAD file's
 sketches and features are rebuilt as SolidCraft features instead, so its dimensions can be edited;
 when one cannot be, its bodies come in as a base feature with its sketches beside them, and a
-warning says why (Preferences ›
-General › FreeCAD files turns the rebuild off). Preferences › General › Import with cadmpeg (off
+warning says why, naming every feature type that is not rebuilt (Preferences ›
+General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
+object's shape (its BaseFeature) keeps that shape as a base feature when the file stores it as one
+solid, and the features after it are rebuilt on it. A copied object outside a PartDesign body is
+left out, with a warning, when FreeCAD hides it, whatever its type. A copied object that FreeCAD
+shows comes in as its own feature when its type is rebuilt (a Part box, for one); when its type is
+not rebuilt (a solid read from a STEP file, for one), the file's bodies come in as a base feature
+as before. Preferences › General › Import with cadmpeg (off
 by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into B-rep instead of
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.
@@ -251,6 +275,11 @@ bodies as one 3MF object whose parts are those bodies. PrusaSlicer, OrcaSlicer, 
 Cura then load it as one object with a part per body, and each part can take its own filament. The
 design's own bodies, and a component with a single body, stay objects of their own.
 
+A part placed many times is written once in a 3MF: each other placement is an object of its own
+name that places the same mesh, so the file grows with the number of different parts. A placement
+in another colour, a mirrored body, an imported mesh, a body laid on its print face, and every body
+of a 3MF with face tags or a file sent with **Send to Slicer** keep a mesh of their own.
+
 **File → Send to Slicer** (also on the Insert tab's Files panel, and in the right-click menu of a
 body) is the short way: it saves the selected bodies as a 3MF in millimetres, without face tags,
 and sends it to a slicer. It always asks which one and pre-selects the slicer you used last time,
@@ -263,6 +292,12 @@ known slicers only, found in the usual program folders and on `PATH`. It falls b
 with a `slicer`, which sends without a dialog. They can start only the slicers in the
 list and programs you added under **Custom…**; any other program path is refused, and an AI agent's
 request to save a mesh or send it to a slicer asks first and names the slicer.
+
+The bodies of one placed component go to the slicer as one object, each body a part of it, so a
+print-in-place design keeps its parts where they are. Tick **Each body as its own object** (3MF only)
+to send every body as an object of its own instead, laid on its own print face, which the slicer can
+then move, turn and arrange apart. The window remembers it for the next send. Scripts pass
+`objects: "body"` to `file.send_to_slicer`.
 
 **The Linux Flatpak can't open slicers installed on your computer.** It runs in a sandbox, and a
 program added with **Custom…** is started inside that sandbox too. An AppImage slicer doesn't open
@@ -563,7 +598,9 @@ A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, 
 relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft
 bracket.scdwg` or `doc.open`) opens the design it draws, in the tab that already has it open if there
 is one, with the drawing open in Drawing. Saving the design then writes the drawing back to its
-`.scdwg`, not into the design's own file. In Drawing, **Save As** writes the drawing to a new
+`.scdwg`, not into the design's own file. Saving the design to another file (**Save As** outside
+Drawing, or **Save a Copy**) does not change the `.scdwg`, which still draws the original: the new
+file holds the drawing itself. In Drawing, **Save As** writes the drawing to a new
 `.scdwg`. `drawing.save_file` moves a drawing of a design into a `.scdwg` of its own; the design's
 file leaves it out from its next save. In the web app a drawing opened from a `.scdwg` is saved with
 its design.
@@ -594,8 +631,11 @@ limit is raised.
 A larger file is refused before it is read, and the message says how to raise the limit. In the
 desktop app you can raise both:
 
-- **Preferences › General › Largest file to open** sets each limit in MB, from its default up to
-  16 GB (16384 MB). It is kept between runs; Restore page defaults on the General page puts back 512 MB
+- **Preferences › General › File size limits** sets each limit in MB, from its default up to
+  16 GB (16384 MB). **STEP and import** also controls how much data the FreeCAD reader can
+  keep while opening a file. Even a small compressed file can reach that limit. When you
+  can raise it, **Open import settings** in the error takes you to the highlighted field.
+  The setting is kept between runs; Restore page defaults on the General page puts back 512 MB
   and 256 MB.
 - **`--max-file-size SIZE`** at launch (`solidcraft --max-file-size 2GB big-assembly.step`) raises
   both limits for that run only, over the preference, without saving anything. SIZE is a number

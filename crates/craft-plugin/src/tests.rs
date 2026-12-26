@@ -2680,6 +2680,19 @@ fn theme_files_must_be_theme_json() {
 }
 
 #[test]
+fn a_byte_order_mark_is_not_part_of_a_manifest_or_theme_file() {
+    let marked = |bytes: &[u8]| [b"\xEF\xBB\xBF".as_slice(), bytes].concat();
+    let text = serde_json::to_vec(&manifest()).unwrap();
+    assert_eq!(parse_manifest(&marked(&text), "sample").unwrap().id, parse_manifest(&text, "sample").unwrap().id);
+    // An old plugin with the mark is still told what is wrong with it.
+    let mut old = manifest();
+    old["runtime"]["api"] = json!("craft:plugin@0.0.1");
+    let refused = parse_manifest(&marked(&serde_json::to_vec(&old).unwrap()), "sample").unwrap_err();
+    assert!(matches!(refused, HostError::UnsupportedCapability { .. }), "{refused}");
+    theme::check_file("night", &marked(br#"{"format":"solidcraft-theme/1","name":"Night","base":"dark"}"#)).unwrap();
+}
+
+#[test]
 fn a_manifest_without_themes_reads_and_writes_as_before() {
     let legacy = manifest();
     let parsed = parse(&legacy).unwrap();

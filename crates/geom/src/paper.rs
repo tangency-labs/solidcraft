@@ -169,6 +169,8 @@ pub enum ObjectKind {
     FeatureFrame,
     /// A GD&T datum feature: its boxed letters, with the leader to its filled triangle.
     DatumFeature,
+    /// A weld symbol's strokes, fills, lettering and its leader to what it welds.
+    WeldAnnotation,
     /// An export's provenance stamp: the line naming the design version it was made from, drawn
     /// only into an exported file, never on the sheet page.
     Provenance,
@@ -198,6 +200,7 @@ impl ObjectKind {
             ObjectKind::PlacedSymbol => "PLACED_SYMBOL",
             ObjectKind::FeatureFrame => "FEATURE_FRAME",
             ObjectKind::DatumFeature => "DATUM_FEATURE",
+            ObjectKind::WeldAnnotation => "WELD_ANNOTATION",
             ObjectKind::Provenance => "PROVENANCE",
         }
     }
@@ -218,7 +221,8 @@ impl ObjectKind {
             | ObjectKind::ViewLabel
             | ObjectKind::Balloon
             | ObjectKind::FeatureFrame
-            | ObjectKind::DatumFeature => 3,
+            | ObjectKind::DatumFeature
+            | ObjectKind::WeldAnnotation => 3,
             ObjectKind::Note => match of {
                 DrawnFor::View => 3,
                 DrawnFor::Sheet => 5,

@@ -20,11 +20,21 @@
 //! afterwards, the body as it was is joined to the rounded one, which gives the piece back
 //! (solidcraft#38335). The joined body is held to the blend's own result contract.
 //!
+//! A boss with a hole in its top is watched under a round of a concave edge by the hole too, and by
+//! the round over its top: a round that fills the hole, or stays open over the whole boss, is made
+//! once more with every feature kept in the fill ([`with_features_kept_in_fills`]), and covers the
+//! boss with the hole going on up through it (solidcraft#38840). The round of
+//! [`super::carry_on()`] may fill such a hole first, and the finished body is read for it: that
+//! step closes the bores through a tube, and they are opened again after it.
+//!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
 //! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
+use std::cell::Cell;
+
+use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band, BandIsland};
+use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::query::api_queries::face_get_boundary_loops;
@@ -44,6 +54,260 @@ pub enum BandFeatureKind {
     Boss,
 }
 
+thread_local! {
+    /// [`with_bores_unread`] is running on this thread.
+    static BORES_UNREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `f`, with a round it makes that fills a hole in a boss's top built all the same, and one that
+/// loses a boss refused at once, not made again with the boss kept.
+/// For the round of [`super::carry_on()`], which opens the bores through a tube again: the caller
+/// reads the finished body for them ([`lost_beside`]).
+pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            BORES_UNREAD.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(BORES_UNREAD.with(|c| c.replace(true)));
+    f()
+}
+
+/// The hole or boss of `body` beside its edge `edge` (an index in `order.edges`) that `made`,
+/// `body` with that edge rounded, lost: its kind and the middle of its rim. Watched are the bosses
+/// with a hole in their top ([`with_bores_unread`]) within `reach` of the edge, a radius or a
+/// chord's width. `None` where none is lost, or none can be read.
+///
+/// # Errors
+/// A cancellation, and running out of fuel.
+pub fn lost_beside(
+    body: &Body,
+    order: &Order,
+    edge: usize,
+    reach: f64,
+    made: &Body,
+) -> Result<Option<(BandFeatureKind, [f64; 3])>> {
+    let Ok((copy, input)) = body.copy_with_order(order) else {
+        return Ok(None);
+    };
+    let Some(&e) = input.edges.get(edge) else {
+        return Ok(None);
+    };
+    let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
+        let chord = chord_radius(k, b, e, reach)?;
+        islands_in_band(k, b, &[(e, reach), (e, chord)]).map(Some)
+    });
+    let mut islands = match islands {
+        Ok(Some(islands)) => islands,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    islands.retain(|i| i.fills && !i.bores.is_empty());
+    let Some(watch) = watch(&copy, islands, false)? else {
+        return Ok(None);
+    };
+    let lost = lost(made, &watch)?;
+    Ok(lost.first().map(|w| (w.kind, [w.at.x, w.at.y, w.at.z])))
+}
+
+/// What a probe is of its island.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// Its first probe: the island is there.
+    Whole,
+    /// By its far face's rim: a piece of it is.
+    Piece,
+    /// In a hole in a boss's top, or over it ([`BandIsland::bores`]).
+    Bore,
+}
+
+/// A probe of an island in a band, the side it is on before the round, and the middle of the
+/// island's rim.
+#[derive(Clone, Copy)]
+struct Watched {
+    kind: BandFeatureKind,
+    at: Point3,
+    part: Part,
+    /// Its island is a boss with a hole in its top, in a round's fill.
+    bored: bool,
+}
+
+/// The probes of the islands in the bands.
+struct Watch {
+    probes: Vec<Watched>,
+    /// Where each of them is.
+    points: Vec<[f64; 3]>,
+    /// By boss with a hole in its top, its first probe and the points beside it and over it
+    /// ([`BandIsland::brim`]).
+    brims: Vec<(Watched, Vec<[Point3; 2]>)>,
+}
+
+/// `p` as [`Body::classify_points`] takes it.
+fn point(p: &Point3) -> [f64; 3] {
+    [p.x, p.y, p.z]
+}
+
+/// The side a probe was `read` on: `None` where it could not be read.
+///
+/// # Errors
+/// A cancellation, and running out of fuel.
+fn side(read: Option<Result<PointClass>>) -> Result<Option<PointClass>> {
+    match read {
+        Some(Ok(side)) => Ok(Some(side)),
+        Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => Err(e),
+        Some(Err(_)) | None => Ok(None),
+    }
+}
+
+/// The probes of `islands` on `body`, each on the side it must stay on: a hole's in its void, a
+/// boss's in its material; `pieces`, whether the bosses' pieces are watched. `None` where there is
+/// none, or none can be read.
+///
+/// # Errors
+/// A classification's cancellation, and running out of fuel.
+fn watch(body: &Body, islands: Vec<BandIsland>, pieces: bool) -> Result<Option<Watch>> {
+    // all are read in one call: the body is prepared for classifying once, not once a probe
+    let asked: Vec<[f64; 3]> = islands
+        .iter()
+        .flat_map(|i| {
+            std::iter::once(&i.probe)
+                .chain(&i.around)
+                .chain(&i.bores)
+                .chain(i.brim.iter().flatten())
+        })
+        .map(point)
+        .collect();
+    let mut read = match body.classify_points(&asked) {
+        Ok(read) => read.into_iter(),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let mut found = Watch {
+        probes: Vec::new(),
+        points: Vec::new(),
+        brims: Vec::new(),
+    };
+    for island in islands {
+        let first = side(read.next())?;
+        let mut around = Vec::new();
+        for probe in &island.around {
+            // (one on the rim reads On, and a round that only adds never leaves it outside)
+            if matches!(
+                side(read.next())?,
+                Some(PointClass::Inside | PointClass::OnBoundary)
+            ) {
+                around.push(point(probe));
+            }
+        }
+        let mut bores = Vec::new();
+        for probe in &island.bores {
+            if side(read.next())? == Some(PointClass::Outside) && island.fills {
+                bores.push(point(probe));
+            }
+        }
+        let mut brim = Vec::new();
+        for pair in island.brim {
+            if [side(read.next())?, side(read.next())?] == [Some(PointClass::Outside); 2] {
+                brim.push(pair);
+            }
+        }
+        let kind = match first {
+            Some(PointClass::Outside) => BandFeatureKind::Hole,
+            Some(PointClass::Inside) => BandFeatureKind::Boss,
+            _ => continue,
+        };
+        let whole = Watched {
+            kind,
+            at: island.at,
+            part: Part::Whole,
+            bored: !bores.is_empty(),
+        };
+        found.probes.push(whole);
+        found.points.push(point(&island.probe));
+        if pieces && kind == BandFeatureKind::Boss {
+            for probe in around {
+                found.probes.push(Watched {
+                    part: Part::Piece,
+                    ..whole
+                });
+                found.points.push(probe);
+            }
+        }
+        if whole.bored {
+            found.brims.push((whole, brim));
+        }
+        for probe in bores {
+            found.probes.push(Watched {
+                kind: BandFeatureKind::Hole,
+                part: Part::Bore,
+                ..whole
+            });
+            found.points.push(probe);
+        }
+    }
+    Ok((!found.probes.is_empty()).then_some(found))
+}
+
+/// The probes of `watch` that `made` has on the other side, and last a boss `made`'s round is left
+/// open over ([`pitted`]), as a loss of its hole. Only a probe read on the other side is a loss: one
+/// read On, or not read at all, keeps the round as main makes it.
+///
+/// # Errors
+/// A classification's cancellation, and running out of fuel.
+fn lost(made: &Body, watch: &Watch) -> Result<Vec<Watched>> {
+    let read = match made.classify_points(&watch.points) {
+        Ok(read) => read,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    let mut lost = Vec::new();
+    for (&w, now) in watch.probes.iter().zip(read) {
+        let other = match w.kind {
+            BandFeatureKind::Hole => PointClass::Inside,
+            BandFeatureKind::Boss => PointClass::Outside,
+        };
+        if side(Some(now))? == Some(other) {
+            lost.push(w);
+        }
+    }
+    lost.extend(pitted(made, watch)?);
+    Ok(lost)
+}
+
+/// The first of `watch`'s bosses with a hole in its top that `made`'s round has left open over: it
+/// covers most of the points beside the boss, and over most of those none over the boss itself (a
+/// boss that stands partly out of the round differs only where the round meets its top).
+///
+/// # Errors
+/// A classification's cancellation, and running out of fuel.
+fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
+    for (boss, brim) in &watch.brims {
+        let asked: Vec<[f64; 3]> = brim.iter().flatten().map(point).collect();
+        let mut read = match made.classify_points(&asked) {
+            Ok(read) => read.into_iter(),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(_) => continue,
+        };
+        let (mut covered, mut open) = (0_usize, 0_usize);
+        for _ in brim {
+            let (beside, over) = (side(read.next())?, side(read.next())?);
+            if beside == Some(PointClass::Inside) {
+                covered += 1;
+                open += usize::from(over == Some(PointClass::Outside));
+            }
+        }
+        if covered * 2 > brim.len() && open * 2 > covered {
+            return Ok(Some(Watched {
+                part: Part::Bore,
+                ..*boss
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
 /// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
 /// when no island reaches into a band, for the caller to blend as before.
@@ -54,7 +318,9 @@ pub enum BandFeatureKind {
 /// classified again. An island whose first probe is read on the other side was lost: the round is
 /// refused ([`Error::BandFeatureLost`]) and the body left as it was. A boss that lost only a
 /// piece, seen by its other probes, gets it back ([`self`]), and is refused the same way where
-/// that join fails. A probe read On, or one that cannot be read, keeps the round as main makes
+/// that join fails. Where a hole in a boss's top is lost, or the boss, the round is made again
+/// keeping what stands in its fill, and refused where that fails or loses one too; under
+/// [`with_bores_unread`] a lost hole alone lets the round stand. A probe read On, or one that cannot be read, keeps the round as main makes
 /// it. Otherwise the round stands, its refusal included, and `body` holds it, installed only if
 /// nothing changed it since the search began ([`Error::ChangedMeanwhile`]).
 ///
@@ -67,7 +333,7 @@ pub(super) fn round_over(
     edges: &[usize],
     sizes: &[f64],
     options: BlendOptions,
-    normal: impl FnOnce(&Body, &Order) -> Result<super::Blended>,
+    normal: impl Fn(&Body, &Order) -> Result<super::Blended>,
 ) -> Result<Option<super::Blended>> {
     let order = order.cloned().unwrap_or_else(|| body.own_order());
     // first, without a copy: a face the round rolls on that holds more than a plain face's
@@ -92,7 +358,7 @@ pub(super) fn round_over(
         return Ok(None);
     };
     #[cfg(test)]
-    if let Some(edit) = AFTER_SEARCH_COPY.with(std::cell::Cell::take) {
+    if let Some(edit) = AFTER_SEARCH_COPY.with(Cell::take) {
         edit(body);
     }
     let Ok(picks) = super::each_once(&input.edges, edges) else {
@@ -129,50 +395,10 @@ pub(super) fn round_over(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    // each island watched by its probes: a hole's in its void, a boss's in its material. All are
-    // read in one call: the body is prepared for classifying once, not once a probe
-    let asked: Vec<[f64; 3]> = islands
-        .iter()
-        .flat_map(|i| std::iter::once(&i.probe).chain(&i.around))
-        .map(|p| [p.x, p.y, p.z])
-        .collect();
-    let mut read = match copy.classify_points(&asked) {
-        Ok(read) => read.into_iter(),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    // (kind, the island's rim's middle, whether this is its first probe)
-    let mut watched = Vec::new();
-    let mut probes: Vec<[f64; 3]> = Vec::new();
-    for island in islands {
-        let first = read.next();
-        let around: Vec<_> = read.by_ref().take(island.around.len()).collect();
-        let kind = match first {
-            Some(Ok(PointClass::Outside)) => BandFeatureKind::Hole,
-            Some(Ok(PointClass::Inside)) => BandFeatureKind::Boss,
-            Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
-            _ => continue,
-        };
-        watched.push((kind, island.at, true));
-        probes.push([island.probe.x, island.probe.y, island.probe.z]);
-        if !concave || kind != BandFeatureKind::Boss {
-            continue;
-        }
-        for (probe, side) in island.around.iter().zip(around) {
-            match side {
-                // (one on the rim reads On, and a round that only adds never leaves it outside)
-                Ok(PointClass::Inside | PointClass::OnBoundary) => {
-                    watched.push((kind, island.at, false));
-                    probes.push([probe.x, probe.y, probe.z]);
-                }
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-                Ok(_) | Err(_) => {}
-            }
-        }
-    }
-    if watched.is_empty() {
+    // each island watched by its probes: a hole's in its void, a boss's in its material
+    let Some(watch) = watch(&copy, islands, concave)? else {
         return Ok(None);
-    }
+    };
     // the round as before, on a fresh copy (the search above may have built trims on its own),
     // and how often the body had been opened to change when it was taken
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
@@ -181,48 +407,60 @@ pub(super) fn round_over(
         return Err(Error::ChangedMeanwhile);
     }
     let mut made = normal(&plain, &plain_order)?;
-    // only a probe read on the other side is a loss: one read On, or not read at all (a
-    // classification that fails), keeps the round as main makes it
-    let lost = |of: &Body| -> Result<Vec<(BandFeatureKind, Point3, bool)>> {
-        let read = match of.classify_points(&probes) {
-            Ok(read) => read,
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(_) => Vec::new(),
-        };
-        let mut lost = Vec::new();
-        for (&(kind, at, first), now) in watched.iter().zip(read) {
-            let other = match kind {
-                BandFeatureKind::Hole => PointClass::Inside,
-                BandFeatureKind::Boss => PointClass::Outside,
-            };
-            match now {
-                Ok(now) if now == other => lost.push((kind, at, first)),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-                Ok(_) | Err(_) => {}
-            }
-        }
-        Ok(lost)
-    };
     // this refusal is not a kernel call's: the code and words of one that failed on the way (a
     // route of the round given up, the join that was to give a piece back) are not its own
     // (solidcraft#39484)
-    let refused = |kind, at: Point3| {
+    let refused = |w: &Watched| {
         crate::session::failure_back((None, None));
         Error::BandFeatureLost {
-            kind,
-            at: [at.x, at.y, at.z],
+            kind: w.kind,
+            at: [w.at.x, w.at.y, w.at.z],
         }
     };
-    let gone = lost(&plain)?;
-    if let Some(&(kind, at, _)) = gone.iter().find(|&&(_, _, first)| first) {
-        return Err(refused(kind, at));
+    let mut plain = plain;
+    let mut gone = lost(&plain, &watch)?;
+    if let Some(w) = gone.iter().find(|w| w.part == Part::Whole && !w.bored) {
+        return Err(refused(w));
+    }
+    let bores_unread = BORES_UNREAD.with(Cell::get);
+    if bores_unread {
+        gone.retain(|w| w.part != Part::Bore);
+    }
+    // a hole in a boss, or that boss: the round once more with what stands in its fill kept
+    if let Some(w) = gone.iter().find(|w| w.part != Part::Piece).copied() {
+        if bores_unread {
+            return Err(refused(&w));
+        }
+        let (kept, kept_order, kept_seen) = body.copy_counted_with_order(&order)?;
+        if kept_seen != searched {
+            return Err(Error::ChangedMeanwhile);
+        }
+        made = match with_features_kept_in_fills(|| normal(&kept, &kept_order)) {
+            Ok(made) => made,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            // the loss is the refusal, not why it could not be kept
+            Err(_) => return Err(refused(&w)),
+        };
+        gone = lost(&kept, &watch)?;
+        if gone.iter().any(|w| w.part != Part::Piece) {
+            return Err(refused(&w));
+        }
+        plain = kept;
     }
     // a boss that lost only a piece gets it back, or the round is refused
     let plain = match gone.first() {
         None => plain,
-        Some(&(kind, at, _)) => match give_back(&copy, &plain, &mut made.made, options)? {
-            Some(joined) if lost(&joined)?.is_empty() => joined,
-            _ => return Err(refused(kind, at)),
+        Some(w) => match give_back(&copy, &plain, &mut made.made, options)? {
+            Some(joined)
+                if lost(&joined, &watch)?
+                    .iter()
+                    .all(|w| bores_unread && w.part == Part::Bore) =>
+            {
+                joined
+            }
+            _ => return Err(refused(w)),
         },
     };
     // the result installed in one step, and only on the body as it was copied
@@ -332,8 +570,7 @@ fn give_back(
 thread_local! {
     /// An edit of the body made once, right after [`round_over`] took the copy it searches, as
     /// another thread's could be (unit tests only).
-    static AFTER_SEARCH_COPY: std::cell::Cell<Option<fn(&Body)>> =
-        const { std::cell::Cell::new(None) };
+    static AFTER_SEARCH_COPY: Cell<Option<fn(&Body)>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
