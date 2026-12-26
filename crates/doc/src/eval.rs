@@ -37110,6 +37110,12 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
+/// The refusal of a chamfer the kernel could not build beside a round its edge runs on into, where
+/// no smaller size was tried (#40078): what a person can do, in place of the kernel's own words.
+fn not_beside_its_round() -> kernel::KernelError {
+    kernel::KernelError::TooLarge("the chamfer can't be built at this size beside the round its edge runs on into; a smaller one may fit".into())
+}
+
 /// A chamfer, equal or by its second distance or angle, its first distance along the face `first`
 /// says.
 fn chamfer_with(
@@ -37139,8 +37145,11 @@ fn chamfer_with(
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
             // read from the wrapper's error, never from the words (#25053).
             Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                if fit_left_to_certified_run() || unsearched() {
+                if fit_left_to_certified_run() {
                     return Err(e.into());
+                }
+                if unsearched() {
+                    return Err(not_beside_its_round().into());
                 }
                 match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
@@ -37200,8 +37209,11 @@ fn chamfer_with(
             // naming no size (#12906). Where a smaller distance builds, it is refused as
             // too large naming that distance; where none does, the failure stands.
             Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                if fit_left_to_certified_run() || unsearched() {
+                if fit_left_to_certified_run() {
                     return Err(e.into());
+                }
+                if unsearched() {
+                    return Err(not_beside_its_round().into());
                 }
                 match kernel::chamfer_max_why(b, edges, d, None) {
                     Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {

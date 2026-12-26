@@ -35,12 +35,10 @@ fn a_chamfer_0_72_0_made_too_small_beside_a_narrow_round_opens_as_saved() {
     assert!(!said.contains("that fits"), "no size is searched for: {said}");
 }
 
-/// #40078: the same chamfer asked for now, by two distances, by an angle and by one distance, is
-/// refused without a size that fits: none was searched for, as each size tried beside the round takes
-/// long. The bar is left as it was. The same chamfer on the bar's other side edge, which ends at a
-/// corner without a round, still names the largest that fits where it is too large.
-#[test]
-fn a_chamfer_wider_than_its_end_round_is_refused_without_a_search() {
+/// #40078's bar, 16 by 8 with a spline top, its end leaning so that it is `x` further out at one
+/// side of the bar than at its middle, and the end's top edge, picked at `pick`, rounded by `radius`.
+#[track_caller]
+fn bar_with_a_round_end(x: f64, pick: [f64; 3], radius: f64) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [-140, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S0"}));
     run(&mut s, "sketch.spline.control_point", json!({"points": [[-8, 8], [-3.686, 8], [5.271, 8], [8, 7.5]], "degree": 2}));
@@ -48,11 +46,20 @@ fn a_chamfer_wider_than_its_end_round_is_refused_without_a_search() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S0", "distance": 280, "operation": "new", "body_name": "B"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "E"}));
-    let x = 17.320_508_075_688_77;
     run(&mut s, "sketch.line", json!({"points": [[x, -30], [500, -30], [500, 30], [-x, 30], [x, -30]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "E", "distance": 40, "operation": "cut"}));
-    run(&mut s, "solid.fillet", json!({"edges": [[2.104_369_562_412_537, -3.644_875, 8]], "radius": 1}));
+    run(&mut s, "solid.fillet", json!({"edges": [pick], "radius": radius}));
+    s
+}
+
+/// #40078: the same chamfer asked for now, by two distances, by an angle and by one distance, is
+/// refused without a size that fits: none was searched for, as each size tried beside the round takes
+/// long. The bar is left as it was. The same chamfer on the bar's other side edge, which ends at a
+/// corner without a round, still names the largest that fits where it is too large.
+#[test]
+fn a_chamfer_wider_than_its_end_round_is_refused_without_a_search() {
+    let mut s = bar_with_a_round_end(17.320_508_075_688_77, [2.104_369_562_412_537, -3.644_875, 8.0], 1.0);
     let before = volume(&mut s);
     for size in [json!({"distance": 1.2, "distance2": 1.4}), json!({"distance": 0.8, "angle": "60 deg"}), json!({"distance": 1.4})] {
         let mut asked = size.clone();
@@ -63,6 +70,17 @@ fn a_chamfer_wider_than_its_end_round_is_refused_without_a_search() {
     }
     let why = s.execute("solid.chamfer", &json!({"edges": [[-100, -8, 0]], "distance": 40})).unwrap_err().to_string();
     assert!(why.contains("that fits"), "{why}");
+}
+
+/// #40078: beside a round of 2.18 on an end that leans 27 degrees the kernel fails on the chamfer
+/// without calling it too large. The refusal says what to do, not the kernel's status.
+#[test]
+fn a_chamfer_that_fails_beside_its_end_round_says_what_to_do() {
+    let mut s = bar_with_a_round_end(15.252_801_458_285_406, [1.853_151_823_842_267_3, -3.644_875, 8.0], 2.18);
+    let asked = json!({"edges": [[-100, -8, 8]], "distance": 1.183, "angle": "63.6 deg"});
+    let why = s.execute("solid.chamfer", &asked).unwrap_err().to_string();
+    assert!(why.contains("beside the round its edge runs on into; a smaller one may fit"), "{why}");
+    assert!(!why.contains("status"), "{why}");
 }
 
 /// #40078: `chamfer-into-a-round-on-an-arched-bar-0.72.0.sc`, saved by the 0.72.0 release CLI: a bar
