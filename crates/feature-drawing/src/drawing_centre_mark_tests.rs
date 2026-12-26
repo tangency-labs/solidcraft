@@ -202,3 +202,70 @@ fn each_arm_and_line_end_runs_its_own_overshoot() {
         assert!(centre_line_ends(Vec2::ZERO, Vec2::X, [2.0, bad]).is_err(), "past b: {bad}");
     }
 }
+
+/// A cross in a drawing's centre style (#32487). With no gap it is the plain cross to the bit, whatever
+/// the mark size, so a drawing with today's style draws as before. With a gap of 1 and a mark of 2
+/// about a circle of radius 5 at (30, 40): the four arms first, +x, +y, -x, -y, each from 2 out (half
+/// the mark and the gap) to its own overshoot past the circle, then the small cross, 2 across. With no
+/// mark the arms alone, from the gap. A circle too small for the gap keeps the plain cross. A gap or
+/// mark that isn't finite, is negative or is longer than a sheet is refused.
+#[test]
+fn a_styled_cross_has_its_gap_and_mark_size() {
+    let centre = Vec2::new(30.0, 40.0);
+    for mark in [0.0, 3.0] {
+        assert_eq!(
+            styled_strokes(centre, 5.0, [9.0, 1.0, 2.0, 0.0], 0.0, mark).unwrap(),
+            strokes_ends(centre, 5.0, [9.0, 1.0, 2.0, 0.0]).unwrap().to_vec()
+        );
+    }
+    let near = |s: &Seg2, a: (f64, f64), b: (f64, f64)| s.start().dist(Vec2::new(a.0, a.1)) < EPS && s.end().dist(Vec2::new(b.0, b.1)) < EPS;
+    let styled = styled_strokes(centre, 5.0, [2.0, 2.0, 2.0, 4.0], 1.0, 2.0).unwrap();
+    assert_eq!(styled.len(), 6, "{styled:?}");
+    let want = [
+        ((32.0, 40.0), (37.0, 40.0)),
+        ((30.0, 42.0), (30.0, 47.0)),
+        ((28.0, 40.0), (23.0, 40.0)),
+        ((30.0, 38.0), (30.0, 31.0)),
+        ((29.0, 40.0), (31.0, 40.0)),
+        ((30.0, 39.0), (30.0, 41.0)),
+    ];
+    for (stroke, (a, b)) in styled.iter().zip(want) {
+        assert!(near(stroke, a, b), "{stroke:?} should run {a:?} to {b:?}");
+    }
+    let arms = styled_strokes(centre, 5.0, [2.0; 4], 1.0, 0.0).unwrap();
+    assert_eq!(arms.len(), 4, "{arms:?}");
+    assert!(near(&arms[0], (31.0, 40.0), (37.0, 40.0)), "{arms:?}");
+    let small = styled_strokes(centre, 1.0, [0.5; 4], 1.0, 2.0).unwrap();
+    assert_eq!(small, strokes_ends(centre, 1.0, [0.5; 4]).unwrap().to_vec(), "no arm reaches past the gap");
+    for bad in [-1.0, f64::NAN, f64::INFINITY, MAX_SIDE_MM + 1.0] {
+        assert!(styled_strokes(centre, 5.0, [2.0; 4], bad, 2.0).is_err(), "gap {bad}");
+        assert!(styled_strokes(centre, 5.0, [2.0; 4], 1.0, bad).is_err(), "mark {bad}");
+    }
+    assert!(styled_strokes(centre, -1.0, [2.0; 4], 1.0, 2.0).is_err(), "the plain cross's own refusals still hold");
+}
+
+/// A cross turned to lie along an edge (#32487) keeps its strokes in their order, each turned about
+/// the centre: along an edge that falls a half for each one across, the plain cross about (30, 40)
+/// with arms 5 long runs from 5 back along the edge to 5 on, then square to it; the gapped cross's
+/// +x arm runs out along the edge. An edge with no length on paper leaves the cross as it was, and
+/// an arm the turn takes past the scene's limit is refused.
+#[test]
+fn a_turned_cross_lies_along_its_edge_in_the_same_order() {
+    let centre = Vec2::new(30.0, 40.0);
+    let u = Vec2::new(2.0, -1.0) * (1.0 / 5f64.sqrt());
+    let square = Vec2::new(-u.y, u.x);
+    let along = [Vec2::new(0.0, 0.0), Vec2::new(-4.0, 2.0)];
+    let near = |s: &Seg2, a: Vec2, b: Vec2| s.start().dist(a) < EPS && s.end().dist(b) < EPS;
+    let plain = turned_strokes(centre, 3.0, [2.0; 4], 0.0, 3.0, along).unwrap();
+    assert_eq!(plain.len(), 2, "{plain:?}");
+    assert!(near(&plain[0], centre - u * 5.0, centre + u * 5.0), "{plain:?}");
+    assert!(near(&plain[1], centre - square * 5.0, centre + square * 5.0), "{plain:?}");
+    let gapped = turned_strokes(centre, 5.0, [2.0; 4], 1.0, 2.0, along).unwrap();
+    assert_eq!(gapped.len(), 6, "{gapped:?}");
+    assert!(near(&gapped[0], centre + u * 2.0, centre + u * 7.0), "{gapped:?}");
+    let flat = [Vec2::new(3.0, 4.0); 2];
+    assert_eq!(turned_strokes(centre, 3.0, [2.0; 4], 0.0, 3.0, flat), styled_strokes(centre, 3.0, [2.0; 4], 0.0, 3.0));
+    let (edge, uneven) = (Vec2::new(MAX_COORDINATE_MM - 4.0, 0.0), [0.5, 50.0, 0.5, 50.0]);
+    assert!(styled_strokes(edge, 1.0, uneven, 0.0, 3.0).is_ok(), "on the axes its short arms point at the limit");
+    assert!(turned_strokes(edge, 1.0, uneven, 0.0, 3.0, [Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.9)]).is_err(), "turned it doesn't");
+}

@@ -67,6 +67,7 @@ pub mod interval;
 pub mod junction;
 pub mod label_place;
 pub mod lean_geom;
+pub mod line_pair;
 pub mod loop_close;
 pub mod loop_corner;
 pub mod loop_flatten;
