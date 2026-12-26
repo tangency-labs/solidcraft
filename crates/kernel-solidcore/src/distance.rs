@@ -148,6 +148,11 @@ impl<'a> DistanceShape<'a> {
         *slots.get(face)?.get_or_init(|| surface_of(self.body.record(), face))
     }
 
+    /// Whether feature `f` is a face in a plane.
+    fn is_plane(&self, f: Feature) -> bool {
+        matches!(f, Feature::Face(i) if matches!(self.surface(i), Some(FaceSurface::Plane { .. })))
+    }
+
     /// A projected point belongs to a face only when its distance to the trimmed face is
     /// within rounding tolerance. The kernel query respects the outer loop and every hole;
     /// nearby display triangles cannot establish membership at a concave corner.
@@ -564,8 +569,11 @@ fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, sear
                     };
                     let more = if rested || search == Search::RoundsOnly { Vec::new() } else { settle_from_cores(a, xa, b, xb, settled) };
                     // The least of the two features is known where the rounds gave it, or another search
-                    // gave one as near.
-                    let known = settled.least || more.iter().any(|pair| pair.least && pair.distance <= settled.distance + same_gap);
+                    // gave one as near. Two planes come nearest at an edge of one of the faces, and as
+                    // their meshes lie in them, that edge is at the nearest mesh points and is tried too.
+                    let known = settled.least
+                        || (a.is_plane(xa) && b.is_plane(xb))
+                        || more.iter().any(|pair| pair.least && pair.distance <= settled.distance + same_gap);
                     if !known && holds(a, xa, settled.on_a)? && holds(b, xb, settled.on_b)? {
                         // Nothing says how near two features in closed form come where no search found
                         // it. A spline is a fit, and is where it is to the bodies' tolerance.
