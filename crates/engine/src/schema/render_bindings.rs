@@ -232,13 +232,33 @@ pub struct OpticsUnbindParams {
     pub expected_revision: u64,
 }
 
-/// What `render.library.surface.bind` and `render.library.surface.unbind` return.
+/// What `render.library.surface.bind` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SurfaceBindingSaved {
     /// The render setup.
     pub name: String,
     /// The setup as saved, as the render settings commands give it.
     pub setup: Value,
+    /// Always `definition_local_mm`: the maps are placed in the body's own millimetres.
+    pub mapping_space: String,
+    /// Always true: the design's geometry and physical materials don't change.
+    pub geometry_and_physical_materials_unchanged: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `render.library.surface.unbind` returns: `SurfaceBindingSaved` and whether anything was
+/// removed, as `render.optics.unbind` says it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceBindingRemoved {
+    /// The render setup.
+    pub name: String,
+    /// The setup as saved, as the render settings commands give it.
+    pub setup: Value,
+    /// Whether the body had a surface binding to remove. With no `set` patch, `false` leaves the
+    /// setup as it was; a `set` patch is saved either way.
+    pub removed: bool,
     /// Always `definition_local_mm`: the maps are placed in the body's own millimetres.
     pub mapping_space: String,
     /// Always true: the design's geometry and physical materials don't change.
