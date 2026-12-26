@@ -13,6 +13,10 @@ pub const DEFAULT_TOLERANCE_MM: f64 = 0.01;
 pub const MAX_LIMIT_MM: f64 = 1.0e6;
 /// The most findings listed for one body.
 pub const MAX_FINDINGS: usize = 200;
+/// Why a mesh body is not checked.
+pub const MESH_BODY: &str = "a mesh body: only exact bodies are checked";
+/// Why a check was not done, when the work was cancelled.
+pub const CANCELLED: &str = "the check was cancelled";
 
 /// Check whether bodies are sound: what the kernel's own check refuses, faces that cross, open
 /// edges, very short edges, very narrow faces and edges that lie off their faces. It repairs
@@ -36,7 +40,7 @@ pub struct CheckBodyParams {
 
 /// What a finding is. (No doc on the variants: they would make the schema a `oneOf` of constants
 /// instead of a plain `enum`.)
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     Invalid,
@@ -49,7 +53,7 @@ pub enum FindingKind {
 }
 
 /// How much a finding matters: an `error` makes the body unsound, a `note` is worth knowing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Error,
@@ -67,7 +71,7 @@ pub enum Verdict {
 }
 
 /// One finding on a body.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Finding {
     /// What it is: `invalid` (the kernel's check refuses the body), `crossing` (an edge runs
     /// through the inside of a face), `open_edge` (a face on one side only), `crowded_edge` (used
@@ -106,7 +110,7 @@ pub struct Finding {
 }
 
 /// What was found on one body.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CheckedBody {
     /// The body, by name.
     pub body: String,
@@ -124,7 +128,7 @@ pub struct CheckedBody {
 }
 
 /// A body, or a part of its check, that was not done.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct NotChecked {
     /// The body, by name.
     pub body: String,

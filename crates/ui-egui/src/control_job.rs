@@ -428,7 +428,7 @@ fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest
     copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
 }
 
-fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
+pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
     if matches!(

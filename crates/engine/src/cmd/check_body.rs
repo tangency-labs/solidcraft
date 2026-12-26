@@ -19,19 +19,18 @@ use super::CommandSpec;
 use super::compare::caller_cancelled;
 use crate::params::bad;
 use crate::schema::check_body::{
-    CheckBodyParams, CheckBodyResult, CheckedBody, DEFAULT_TINY_MM, DEFAULT_TOLERANCE_MM, Finding, FindingKind, MAX_FINDINGS, MAX_LIMIT_MM,
-    NotChecked, Severity, Verdict,
+    CANCELLED, CheckBodyParams, CheckBodyResult, CheckedBody, DEFAULT_TINY_MM, DEFAULT_TOLERANCE_MM, Finding, FindingKind, MAX_FINDINGS,
+    MAX_LIMIT_MM, MESH_BODY, NotChecked, Severity, Verdict,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "inspect.check_body";
 const CONTRACT: TypedContract<CheckBodyParams> = TypedContract::new();
-/// Why a check was not done, when the work was cancelled.
-const CANCELLED: &str = "the check was cancelled";
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Check Body", crate::checked!("inspect.check_body", check_body))
-    .icon("inspect")
+    .at("SOLID", "INSPECT")
+    .icon("check_body")
     .noundo()
     .read_only()
     .contract(&CONTRACT)
@@ -74,7 +73,7 @@ fn check_body(s: &mut Session, p: &Value) -> Result<Value> {
     for b in picked {
         let mut skipped = |why: String| not_checked.push(NotChecked { body: b.name.clone(), why });
         if b.body.is_mesh() {
-            skipped("a mesh body: only exact bodies are checked".into());
+            skipped(MESH_BODY.into());
         } else if caller_cancelled() {
             skipped(CANCELLED.into());
         } else {

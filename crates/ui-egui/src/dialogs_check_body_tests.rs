@@ -1,0 +1,305 @@
+use super::*;
+use crate::scenario::{self, Harness};
+
+/// A 40 x 30 x 20 mm block with a pad 0.01 mm thick on its front: the pad's four sides are 0.01 mm
+/// wide and the four edges that cross them 0.01 mm long, eight notes under the limit of 0.05 mm.
+fn padded(h: &mut Harness, name: &str, x: f64) {
+    h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": name})).unwrap();
+    let pad = json!({"corner": [x + 10.0, -0.01, 10], "length": 5, "width": 0.01, "height": 5, "operation": "join", "targets": [name]});
+    h.app.run("solid.box", pad).unwrap();
+}
+
+fn plain(h: &mut Harness, name: &str, x: f64) {
+    h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": name})).unwrap();
+}
+
+/// The window opened over the design, with `bodies` picked first.
+fn open(h: &mut Harness, bodies: &[&str]) {
+    h.app.home.open = false;
+    h.app.session.selection = bodies.iter().map(|b| Sel::Body { name: (*b).into() }).collect();
+    h.app.start(COMMAND);
+    h.frames(3);
+}
+
+fn state(h: &Harness) -> &CheckBody {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::CheckBody(c)) => c,
+        other => panic!("the window is open: {other:?}"),
+    }
+}
+
+fn report(h: &Harness) -> &Report {
+    state(h).report.as_ref().expect("a check was asked for")
+}
+
+fn press(h: &mut Harness, handle: &str) {
+    h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+}
+
+const CHECK: &str = "dialog:action:check_body_check";
+const COPY: &str = "dialog:action:check_body_copy";
+
+/// Frames until the check has ended.
+fn ended(h: &mut Harness) {
+    let began = std::time::Instant::now();
+    while report(h).run.is_some() {
+        assert!(began.elapsed().as_secs() < 120, "the check never ended");
+        h.frame();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.frames(2);
+}
+
+fn says(h: &Harness, text: &str) -> bool {
+    h.widget(text).is_some()
+}
+
+/// A click on a row marks its face or edge and brings it into view, and changes neither the
+/// window's pick nor the design. The answer counts the notes, and the limit is what counts as tiny.
+#[test]
+fn a_click_on_a_row_shows_what_it_names() {
+    let mut h = Harness::new();
+    padded(&mut h, "Block", 0.0);
+    open(&mut h, &["Block"]);
+    let design = h.app.session.doc.to_json();
+    assert!(state(&h).report.is_none(), "nothing runs on the page before it is asked for");
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert_eq!(report(&h).answer(), Answer::Usable(8), "{:?}", report(&h));
+    assert!(says(&h, "Usable, 8 notes"));
+    assert!(says(&h, "11 faces, 24 edges"), "what was checked is counted");
+
+    let tiny = &report(&h).groups[Group::Tiny as usize];
+    assert_eq!(tiny.len(), 8);
+    let narrow = tiny.iter().position(|r| r.found.as_ref().is_some_and(|f| f.kind == FindingKind::NarrowFace)).unwrap();
+    let short = tiny.iter().position(|r| r.found.as_ref().is_some_and(|f| f.kind == FindingKind::ShortEdge)).unwrap();
+    for row in [narrow, short] {
+        let far = h.app.cam.distance;
+        press(&mut h, &format!("dialog:row:tiny:{row}"));
+        h.settle();
+        assert_eq!(report(&h).row, Some((Group::Tiny as usize, row)));
+        let [x, y, z] = report(&h).row().unwrap().found.as_ref().unwrap().at.unwrap();
+        let target = h.app.cam.target;
+        assert!((target - Vec3::new(x, y, z)).length() < 3.0, "the view is centred on the row's place: {target:?}, not ({x}, {y}, {z})");
+        assert!(h.app.cam.distance <= far, "the view goes in");
+    }
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Body { name: "Block".into() }], "a row is no pick");
+    assert_eq!(h.app.session.doc.to_json(), design, "the design is only read");
+
+    // The same body with a smaller limit has nothing to list.
+    if let Some(Kind::CheckBody(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        c.tiny = "0.005 mm".into();
+    }
+    h.frames(2);
+    assert!(state(&h).report.is_none(), "an answer for another limit goes");
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert_eq!(report(&h).answer(), Answer::Sound);
+    assert!(says(&h, "Sound") && !says(&h, "Copy as table"), "a sound body has no list");
+}
+
+/// Cancelled between two bodies, the window keeps what the first one's check found and lists the
+/// others as not checked; it never says Sound.
+#[test]
+fn a_cancelled_check_is_not_fully_checked() {
+    let mut h = Harness::new();
+    for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+        plain(&mut h, name, 20.0 * i as f64);
+    }
+    open(&mut h, &[]);
+    press(&mut h, CHECK);
+    while report(&h).answered == 0 {
+        h.frame();
+    }
+    press(&mut h, CHECK);
+    ended(&mut h);
+    let r = report(&h);
+    assert_eq!(r.answer(), Answer::NotFullyChecked);
+    let missing: Vec<&str> = r.not_checked().iter().map(|r| r.body.as_str()).collect();
+    assert!(!missing.is_empty() && ["A", "B", "C"].ends_with(&missing), "{missing:?}");
+    assert_eq!(r.whole[0] + missing.len(), 3);
+    assert!(says(&h, "Not fully checked: the check was canceled") && !says(&h, "Sound"));
+
+    // On a thread, cancelled at once: whatever the worker got done, nothing it left out is sound.
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    press(&mut h, CHECK);
+    report(&h).run.as_ref().unwrap().progress.cancel();
+    ended(&mut h);
+    let r = report(&h);
+    assert_eq!(r.answered, 3);
+    assert_eq!(r.answer() == Answer::Sound, r.whole[0] == 3, "{r:?}");
+}
+
+/// With nothing picked the whole design is checked, a picked body alone when there is one, and
+/// picking another drops the answer. Bodies picked before the window opens are checked at once.
+#[test]
+fn without_a_pick_the_whole_design_is_checked() {
+    let mut h = Harness::new();
+    open(&mut h, &[]);
+    assert!(says(&h, "There are no bodies to check"));
+    press(&mut h, CHECK);
+    assert!(state(&h).report.is_none(), "an empty design has nothing to check");
+    h.app.dialog = None;
+
+    plain(&mut h, "Plain", 100.0);
+    padded(&mut h, "Block", 0.0);
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    open(&mut h, &[]);
+    assert!(state(&h).report.is_none(), "the whole design waits for the button");
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert_eq!((report(&h).names.len(), report(&h).answer()), (2, Answer::Usable(8)));
+    assert!(says(&h, "2 bodies, 17 faces, 36 edges"));
+    let labels: Vec<String> = report(&h).groups[Group::Tiny as usize].iter().map(|r| shown_row(&h.app, r, true).label).collect();
+    assert!(labels.iter().all(|l| l.ends_with(", Block")), "with several bodies a row names its own: {labels:?}");
+
+    h.app.dialog = None;
+    open(&mut h, &["Plain"]);
+    assert_eq!(report(&h).names, ["Plain"], "the body picked first is checked at once");
+    ended(&mut h);
+    assert_eq!(report(&h).answer(), Answer::Sound);
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Body { name: "Block".into() });
+    h.frame();
+    assert!(state(&h).report.is_none(), "the answer was for one body");
+    assert!(!says(&h, "Sound"));
+}
+
+/// A mesh body is named with the reason, and keeps the window from saying Sound.
+#[test]
+fn a_mesh_body_is_never_called_sound() {
+    use solidcraft_engine::doc::{FeatureKind, MeshData};
+    let mut h = Harness::new();
+    plain(&mut h, "Block", 0.0);
+    let mesh = crate::open_meshing::session_world(&h.app.session).body("Block").unwrap().mesh().clone();
+    let scan = MeshData {
+        name: "Scan".into(),
+        positions: mesh.positions.iter().flat_map(|p| [p.x + 20.0, p.y, p.z]).collect(),
+        triangles: mesh.triangles.iter().flatten().copied().collect(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = (*h.app.session.doc).clone();
+    doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![scan] }, Some("Scan")).unwrap();
+    h.app.session = Session::new(doc);
+    open(&mut h, &[]);
+    press(&mut h, CHECK);
+    ended(&mut h);
+    let r = report(&h);
+    assert_eq!(r.answer(), Answer::NotFullyChecked);
+    assert_eq!((r.not_checked().len(), r.not_checked()[0].body.as_str()), (1, "Scan"));
+    assert!(says(&h, "Not fully checked: mesh bodies cannot be checked") && !says(&h, "Sound"));
+    press(&mut h, "dialog:row:not_checked:0");
+    assert_eq!(report(&h).row, Some((Group::NotChecked as usize, 0)));
+}
+
+/// The design changed while its check ran: the worker is stopped, its answer never shows, and the
+/// window says why there is none.
+#[test]
+fn a_changed_design_drops_the_check_that_runs() {
+    let mut h = Harness::new();
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    padded(&mut h, "Block", 0.0);
+    open(&mut h, &[]);
+    press(&mut h, CHECK);
+    let (shared, progress) = {
+        let run = Arc::new(Run { shared: Arc::default(), progress: Arc::default(), page: Mutex::new(None), started: crate::now_ms() });
+        let kept = (run.shared.clone(), run.progress.clone());
+        // A check that is still at its first body, however fast this machine is.
+        if let Some(Kind::CheckBody(CheckBody { report: Some(r), .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            (r.run, r.answered, r.groups) = (Some(run), 0, Default::default());
+        }
+        kept
+    };
+    h.frame();
+    assert!(!progress.is_cancelled());
+    h.app.session.execute("solid.box", &json!({"corner": [60, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    h.frames(2);
+    assert!(progress.is_cancelled(), "the worker is told to stop");
+    assert!(state(&h).report.is_none());
+    assert!(says(&h, "The design changed. Check again."));
+    drop(shared);
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert_eq!((report(&h).names.len(), report(&h).answer()), (2, Answer::Usable(8)));
+    assert!(!says(&h, "The design changed. Check again."));
+
+    // An answer that stands goes the same way when the design changes.
+    h.app.session.execute("solid.box", &json!({"corner": [80, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    h.frames(2);
+    assert!(state(&h).report.is_none() && says(&h, "The design changed. Check again."));
+}
+
+/// Closing the window stops the worker.
+#[test]
+fn closing_the_window_stops_the_check() {
+    let mut h = Harness::new();
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    plain(&mut h, "Block", 0.0);
+    open(&mut h, &["Block"]);
+    let progress = report(&h).run.as_ref().map(|r| r.progress.clone());
+    press(&mut h, "dialog:cancel");
+    assert!(h.app.dialog.is_none());
+    assert!(progress.is_none_or(|p| p.is_cancelled()));
+}
+
+/// Errors come first, whatever body they are on, and count alone in the answer; what could not be
+/// checked is said beside them. The list ends at 200 rows and says how many there are, and the
+/// table has them all.
+#[test]
+fn errors_come_first_and_a_long_list_is_cut() {
+    let mut h = Harness::new();
+    plain(&mut h, "Block", 0.0);
+    open(&mut h, &["Block"]);
+    press(&mut h, CHECK);
+    ended(&mut h);
+    let note = |i: usize| json!({"kind": "short_edge", "severity": "note", "edge": i, "length_mm": 0.00042, "at": [1.0, -2.5, 3.0], "why": "shorter than 0.05 mm"});
+    let many: Vec<Value> = (0..200).map(note).collect();
+    let error = json!({"kind": "open_edge", "severity": "error", "edge": 3, "length_mm": 10.0, "at": [0.0, 0.0, 5.0], "why": "it has a face on one side only"});
+    let first = json!({"bodies": [{"body": "Block", "closed": true, "errors": 0, "notes": 250, "findings": many, "findings_total": 250}]});
+    let second = json!({"bodies": [{"body": "=Other", "closed": false, "errors": 1, "notes": 0, "findings": [error]}], "not_checked": [{"body": "=Other", "why": CANCELLED}]});
+    let mut taken = report(&h).clone();
+    taken.names = vec!["Block".into(), "=Other".into()];
+    (taken.answered, taken.whole) = (0, [0; 3]);
+    for (body, reply) in [("Block", first), ("=Other", second)] {
+        taken.take(&h.app, Reply { body: body.into(), counts: Some([6, 12]), reply: Ok(reply) });
+    }
+    assert_eq!((taken.answer(), taken.whole), (Answer::Errors(1), [1, 6, 12]));
+    if let Some(Kind::CheckBody(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        c.report = Some(taken);
+    }
+    h.frames(3);
+    assert!(says(&h, "1 error") && says(&h, "Not fully checked: the check was canceled"));
+    assert!(says(&h, "The first 200 of 252"));
+    let (errors, tiny) = (scenario::rect_of("dialog:row:errors:0").unwrap(), scenario::rect_of("dialog:row:tiny:0").unwrap());
+    assert!(errors.top() < tiny.top());
+    // 0.42 µm is not shown as nothing.
+    let shown = shown_row(&h.app, &report(&h).groups[Group::Tiny as usize][0], true);
+    assert_eq!((shown.label.as_str(), shown.value.as_str()), ("Edge 0, Block", "0.00042 mm long"));
+
+    press(&mut h, COPY);
+    let table = h.app.clipboard_text.clone().unwrap();
+    let lines: Vec<&str> = table.lines().collect();
+    assert_eq!(lines.len(), 1 + 1 + 200 + 1);
+    assert!(lines.iter().all(|l| l.split('\t').count() == 12));
+    assert_eq!(lines[1], "'=Other\topen_edge\terror\t3\t\t10\t\t\t0\t0\t5\tit has a face on one side only");
+    assert_eq!(lines[2], "Block\tshort_edge\tnote\t0\t\t0.00042\t\t\t1\t-2.5\t3\tshorter than 0.05 mm");
+    assert_eq!(lines[202], "'=Other\tnot_checked\t\t\t\t\t\t\t\t\t\tthe check was cancelled");
+}
+
+/// A limit the command would refuse is said in the window, and nothing is checked with it.
+#[test]
+fn a_limit_out_of_range_checks_nothing() {
+    let mut h = Harness::new();
+    plain(&mut h, "Block", 0.0);
+    open(&mut h, &["Block"]);
+    for text in ["0", "-1 mm", "", "NaN", "2 km", "1e400"] {
+        if let Some(Kind::CheckBody(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            c.tiny = text.into();
+        }
+        h.frames(2);
+        assert!(says(&h, "Enter a length above 0 and at most 1 km"), "{text:?}");
+        press(&mut h, CHECK);
+        assert!(state(&h).report.is_none(), "{text:?}");
+    }
+}
