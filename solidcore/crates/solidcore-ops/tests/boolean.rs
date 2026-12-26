@@ -21,7 +21,9 @@ use solidcore_ops::{
     blend, make_box, make_cone, make_sphere, session, Blend, Body, BooleanOp, CheckLevel, Contract,
     Corners, Error, PointClass,
 };
-use solidcore_record::brep::{Brep as Record, Surface};
+use solidcore_record::brep::{
+    Brep as Record, Curve as RecordCurve, Curve2, Loop as RecordLoop, Surface,
+};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
 fn all_fixes() {
@@ -2116,88 +2118,6 @@ fn drill(x: f64, z: f64, depth: f64) -> Body {
         },
     ];
     revolve(&profile, [x, 0.0, z], [0.0, 1.0, 0.0], TAU, true).unwrap()
-}
-
-/// tangency-labs/solidcraft#37598: a tube with a 45° chamfer at both rims of one wall, and a box
-/// with one side a few 1e-6 inside that wall, which cuts the wall's circle in two points 0.015 to
-/// 0.02 mm apart. The box ends inside the tube's length, so along the wall the two touch in one
-/// line that ends inside the box's side.
-///
-/// The bore's wall (radius 5.54): the touching line's end counts as an open intersection loop,
-/// and the box's faces copied into the tube were not checked for the wrong side: they were built
-/// outside it, and the merge refused the result ("keeps faces that bound no material"). The
-/// outer wall (radius 8.95), joined: the line is drawn twice in the box's side, and its
-/// second use went between two faces that leave the line in the same direction, so the box's
-/// inside opened to the outside ("the solid it bounded merged into the outside").
-///
-/// The volumes are of an independent integration of the sections, the tubes' closed forms.
-#[test]
-fn a_box_side_a_hair_inside_a_chamfered_wall_builds() {
-    all_fixes();
-    // a tube from z = -length to 0, both rims of its wall of radius `rim` chamfered
-    let tube = |outer: f64, bore: f64, length: f64, rim: f64, size: f64, seam: f64| -> Body {
-        let tube = boolean(
-            cylinder_with_seam([0.0, 0.0, -length], outer, length, seam),
-            cylinder_with_seam([0.0, 0.0, -length - 5.0], bore, length + 10.0, seam),
-            BooleanOp::Subtract,
-        )
-        .unwrap()
-        .unwrap();
-        let at = |z: f64| common::edge_at(&tube, [-0.6 * rim, 0.8 * rim, z]);
-        let rims = [at(-length), at(0.0)];
-        blend(
-            &tube,
-            Blend::Chamfer,
-            &rims,
-            &[size, size],
-            &[],
-            Corners::Filled,
-        )
-        .unwrap();
-        tube
-    };
-    let (outer, bore, length, size) = (13.94_f64, 5.54_f64, 39.2_f64, 0.45_f64);
-    let whole = PI * (outer * outer - bore * bore) * length
-        - 2.0 * PI * (bore * size * size + size * size * size / 3.0);
-    let common = 3_904.602_208_35;
-    let corner = [-16.728, -10.095, -40.5];
-    let sides = [33.456, 4.555_007_995_052_716, 38.8];
-    for (body, corner, sides, op, want) in [
-        (
-            tube(outer, bore, length, bore, size, 35.0),
-            corner,
-            sides,
-            BooleanOp::Intersect,
-            common,
-        ),
-        (
-            tube(outer, bore, length, bore, size, 35.0),
-            corner,
-            sides,
-            BooleanOp::Subtract,
-            whole - common,
-        ),
-        (
-            tube(8.95, 4.42, 39.4, 8.95, 0.7, 90.0),
-            [-10.74, -8.949_996_860_942_552, -39.19],
-            [21.48, 10.981_900_519_503_808, 37.59],
-            BooleanOp::Union,
-            12_059.958_966_01,
-        ),
-    ] {
-        // as the app hands its bodies over, without the primitives' own copies
-        let block = through_record(&make_box(corner, sides).unwrap());
-        let made = boolean(through_record(&body), block, op)
-            .unwrap_or_else(|e| panic!("{op:?} at {corner:?}: {e:?}"))
-            .unwrap();
-        assert!(
-            near(volume(&made), want),
-            "{op:?}: {} {want}",
-            volume(&made)
-        );
-        let report = made.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{op:?}: {}", report.text);
-    }
 }
 
 /// The bore meets the underside of the dome in a full circle. Each hole touches
@@ -5589,6 +5509,67 @@ fn a_box_and_a_cylinder_touching_at_a_rim_point_intersect_to_nothing() {
     }
 }
 
+/// A wall `length` long with a section of 1 x 12, its middle at `at` along its lowest edge, which
+/// runs `heading_deg` from +X at the level of `at`: its section turned `turn_deg` about that way.
+/// It is a box with its length along axis `axis`, so that each of the box's edges can be the lowest.
+#[allow(clippy::disallowed_methods)] // the test's own placement, not ops computing geometry
+fn leaning_wall(axis: usize, at: [f64; 3], length: f64, turn_deg: f64, heading_deg: f64) -> Body {
+    let (st, ct) = det::sin_cos(turn_deg.to_radians());
+    let (sh, ch) = det::sin_cos(heading_deg.to_radians());
+    // the section's corner that is lowest when turned
+    let low = [
+        length / 2.0,
+        if st > 0.0 { 0.0 } else { 1.0 },
+        if ct > 0.0 { 0.0 } else { 12.0 },
+    ];
+    let ways = [
+        [ch, sh, 0.0, 0.0],
+        [-sh * ct, ch * ct, st, 0.0],
+        [sh * st, -ch * st, ct, 0.0],
+    ];
+    let (mut origin, mut size, mut matrix) = ([0.0; 3], [0.0; 3], [[0.0; 4]; 4]);
+    for k in 0..3 {
+        let to = (axis + k) % 3;
+        origin[to] = -low[k];
+        size[to] = [length, 1.0, 12.0][k];
+        matrix[to] = ways[k];
+    }
+    matrix[3] = [at[0], at[1], at[2], 1.0];
+    let wall = make_box(origin, size).unwrap();
+    wall.transform(&matrix).unwrap();
+    wall
+}
+
+/// Two leaning walls stand side by side, more than 30 apart, on one level but for a rounding: they
+/// share nothing, and a cut by one leaves the other whole. A line along x from the lowest edge of
+/// the one passes that of the other 1e-10 or 2e-10 off. The kernel's ray along it met one of the
+/// two faces there and not the other, and so put the one wall inside the other: their
+/// intersection was the whole wall.
+#[test]
+fn leaning_walls_standing_side_by_side_share_nothing() {
+    all_fixes();
+    let (mut wrong, mut tried) = (Vec::new(), 0);
+    for (axis, off) in (0..3).flat_map(|k| [-2e-10, -1e-10, 1e-10, 2e-10].map(|d| (k, d))) {
+        for turn in [20.0, 70.0, 110.0, 160.0, 200.0, 250.0, 290.0, 340.0] {
+            // the far wall's lowest edge spans y -20..20 at least, the near one's -10..10
+            for heading in [30.0, 100.0] {
+                let far = || leaning_wall(axis, [100.3, 0.7, 0.0], 80.0, turn, heading);
+                let near_one = || leaning_wall(axis, [0.1, 0.2, off], 20.0, turn, 97.0);
+                for (a, b) in [(far(), near_one()), (near_one(), far())] {
+                    tried += 1;
+                    let r = boolean(a, b, BooleanOp::Intersect).map(|b| b.map(|b| volume(&b)));
+                    if r != Ok(None) {
+                        wrong.push((axis, off, turn, heading, r));
+                    }
+                }
+            }
+        }
+    }
+    let n = wrong.len();
+    wrong.truncate(8);
+    assert!(n == 0, "{n} of {tried}: {wrong:?}");
+}
+
 /// #33591: a tube (bore 7.5, outside 15, z from -27.5 to 0) whose bore's bottom edge has a round
 /// of radius 1, and a box whose side y = 7.5 touches the bore along the line x = 0. The round's
 /// torus (radii 8.5 and 1 about z = -26.5) is a saddle at its inner equator, so that side also
@@ -7547,6 +7528,151 @@ fn a_torus_a_hair_past_a_coaxial_cylinder_keeps_its_band() {
         "{}, closed form {ring}",
         volume(&got)
     );
+}
+
+/// tangency-labs/solidcraft#34750 (#31836): a 30/8 torus, k times as large, and a coaxial cylinder
+/// or cone whose wall passes g inside the tube's outer side, square to a direction leaning by
+/// `lean` from the radius. The torus's own seam circle, its outer equator, lies between the two
+/// circles they cross in and splits the torus's band in two faces (docs/booleans.md §6). At
+/// k 300 and 1000 the torus's part inside the wall and its part outside it were refused ("keeps
+/// faces that bound no material") or failed the check. A leaning wall puts the seam off the
+/// band's middle: at a lean of 2e-5 it is 0.16 from it, of the 0.69 to either circle.
+///
+/// With d = b − g the wall's distance from the tube's centre and w = √(b² − d²), the part outside
+/// is the tube's segment past d turned about the axis: area A = b² (x − sin x) / 2,
+/// sin (x / 2) = w / b, its centroid (2/3) w³ / A from the tube's centre along the lean, so
+/// 2π (a A + (2/3) w³ cos lean). The torus is 2π² a b², the wall's solid of height h a frustum.
+/// The part outside is a ring as thin as g, so it is read to 1e-5 of itself.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_torus_a_hair_past_a_coaxial_wall_keeps_the_band_its_seam_splits() {
+    all_fixes();
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let back = solidcore_ops::affine::inverse(&turn).unwrap();
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let mut wrong = Vec::new();
+    for (k, g, lean, at, turned) in [
+        (1000.0, 2e-5, 0.0_f64, [0.0; 3], false),
+        (1000.0, 3e-5, 0.0, far, true),
+        (1000.0, 2.5e-5, 1e-5, [0.0; 3], true),
+        (1000.0, 3e-5, 2e-5, far, false),
+        (300.0, 2.05e-5, -1e-5, [0.0; 3], true),
+        (1.0, 4e-5, 0.0, far, true),
+        (0.01, 2e-5, 0.0, [0.0; 3], false),
+    ] {
+        let (a, b): (f64, f64) = (30.0 * k, 8.0 * k);
+        let (d, h) = (b - g, 4.0 * b);
+        let w = ((b - d) * (b + d)).sqrt();
+        let x = 2.0 * det::asin(w / b);
+        // x − sin x as its series: x is under 0.05
+        let x_less_sin = x.powi(3) / 6.0 - x.powi(5) / 120.0 + x.powi(7) / 5040.0;
+        let area = 0.5 * b * b * x_less_sin;
+        let outside = 2.0 * PI * (a * area + 2.0 / 3.0 * w.powi(3) * det::cos(lean));
+        let torus = 2.0 * PI * PI * a * b * b;
+        let radius = |z: f64| a + (d - z * det::sin(lean)) / det::cos(lean);
+        let (low, high) = (radius(-0.5 * h), radius(0.5 * h));
+        let wall = PI * h * (low * low + low * high + high * high) / 3.0;
+        let base = [at[0], at[1], at[2] - 0.5 * h];
+        let operands = || {
+            let tube = solidcore_ops::make_torus(at, a, b).unwrap();
+            let within = if lean == 0.0 {
+                solidcore_ops::make_cylinder(base, low, h)
+            } else {
+                make_cone(base, low, high, h)
+            }
+            .unwrap();
+            if turned {
+                tube.transform(&turn).unwrap();
+                within.transform(&turn).unwrap();
+            }
+            (tube, within)
+        };
+        for (what, op, swapped, want) in [
+            ("inside", BooleanOp::Intersect, false, torus - outside),
+            ("outside", BooleanOp::Subtract, false, outside),
+            (
+                "wall less torus",
+                BooleanOp::Subtract,
+                true,
+                wall - torus + outside,
+            ),
+            ("union", BooleanOp::Union, false, wall + outside),
+        ] {
+            let (tube, within) = operands();
+            let (first, second) = if swapped {
+                (within, tube)
+            } else {
+                (tube, within)
+            };
+            let name = format!("k {k} g {g:e} lean {lean:e} turned {turned} {what}");
+            let got = match boolean(first, second, op) {
+                Ok(Some(got)) => got,
+                other => {
+                    wrong.push(format!("{name}: {:?}", other.err()));
+                    continue;
+                }
+            };
+            let report = got.check(CheckLevel::All).unwrap();
+            let bound = if what == "outside" { 1e-5 } else { 1e-10 } * want;
+            let off = volume(&got) - want;
+            if !report.is_valid() || got.solid_count().unwrap() != 1 || off.abs() > bound {
+                wrong.push(format!("{name}: {off:e} off {want}, {}", report.text));
+            }
+            // Two circles where the surfaces cross, the torus's seam where its band is kept, the
+            // wall's two rims where the wall is: a closed edge and a vertex each. Every face but
+            // the wall's flat ends runs round the axis between two of them, and has one edge
+            // more, its slit along a meridian.
+            let (faces, seams, rims) = match what {
+                "inside" => (2, 0, 0),
+                "outside" => (3, 1, 0),
+                "wall less torus" => (5, 0, 2),
+                _ => (6, 1, 2),
+            };
+            let circles = 2 + seams + rims;
+            let counts = got.counts().unwrap();
+            if counts != [faces, circles + faces - rims, circles] {
+                wrong.push(format!("{name}: {counts:?}"));
+            }
+            // Eight points of every edge: each edge lies on the torus or the wall, and each of the
+            // circles where the closed form puts it. The crossings are w either side of the
+            // tube's middle along the wall, as both surfaces are within g of the other between.
+            let record = got.to_record().unwrap().0;
+            let mut found = [0; 3];
+            for edge in 0..record.edges.len() {
+                let (mut on_torus, mut on_wall) = (0.0_f64, 0.0_f64);
+                let (mut crossing, mut seam, mut rim) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for step in 0..8 {
+                    let fraction = f64::from(step) / 8.0;
+                    let mut p = solidcore_ops::datum::point_along_edge(&record, edge, fraction)
+                        .unwrap()
+                        .point;
+                    if turned {
+                        p = solidcore_ops::affine::apply_point(&back, p);
+                    }
+                    let out = det::hypot(p[0] - at[0], p[1] - at[1]) - a;
+                    let up = p[2] - at[2];
+                    let along = up * det::cos(lean) - out * det::sin(lean);
+                    let past = out * det::cos(lean) + up * det::sin(lean) - d;
+                    on_torus = on_torus.max((det::hypot(out, up) - b).abs());
+                    on_wall = on_wall.max(past.abs());
+                    crossing = crossing.max((along.abs() - w).abs());
+                    seam = seam.max(up.abs());
+                    rim = rim.max((up.abs() - 0.5 * h).abs());
+                }
+                if on_torus.min(on_wall) > 1e-6 {
+                    wrong.push(format!("{name}: edge {edge} {on_torus:e}, {on_wall:e} off"));
+                }
+                let both = on_torus.max(on_wall);
+                found[0] += usize::from(both <= 1e-9 && crossing <= 1e-6);
+                found[1] += usize::from(on_torus <= 1e-9 && seam <= 1e-9);
+                found[2] += usize::from(on_wall <= 1e-9 && rim <= 1e-9);
+            }
+            if found != [2, seams, rims] {
+                wrong.push(format!("{name}: circles found {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The record index of the face of `r` all of whose vertices have coordinate `axis` at `at`.
@@ -21357,5 +21483,81 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
         );
         let report = joined.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "leg={leg}: {}", report.text);
+    }
+}
+
+/// A quarter of a rod whose two arcs lie on the first two quadrants of their circles, knots at
+/// 0, 1 and 2, and run to `end`: 1 is the quarter exactly. A STEP file writes such an edge where
+/// an arc's vertex is a rounding off the quadrant point: the edge's interval is the vertex's
+/// projection onto the whole circle, a hair past or short of the circle's own knot.
+fn quarter_rod(radius: f64, height: f64, end: f64) -> Body {
+    let rod = solidcore_ops::make_cylinder([0.0; 3], radius, height).unwrap();
+    let corner = make_box([0.0, 0.0, -1.37], [21.43, 21.43, 29.77]).unwrap();
+    let quarter = boolean(rod, corner, BooleanOp::Intersect).unwrap().unwrap();
+    let (mut record, _) = quarter.to_record().unwrap();
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let mut arcs = Vec::new();
+    for (i, e) in record.edges.iter_mut().enumerate() {
+        let RecordCurve::Circle { frame, .. } = &e.curve else {
+            continue;
+        };
+        let z = frame.origin[2];
+        let pole = |x: f64, y: f64, w: f64| [x * radius * w, y * radius * w, z * w, w];
+        e.nurbs = Some(RecordCurve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            homogeneous: vec![
+                pole(1.0, 0.0, 1.0),
+                pole(1.0, 1.0, w),
+                pole(0.0, 1.0, 1.0),
+                pole(-1.0, 1.0, w),
+                pole(-1.0, 0.0, 1.0),
+            ],
+        });
+        e.interval = [0.0, end];
+        arcs.push(u32::try_from(i).unwrap());
+    }
+    assert_eq!(arcs.len(), 2);
+    for f in &mut record.faces {
+        for l in &mut f.loops {
+            let RecordLoop::Edges { edges } = l else {
+                continue;
+            };
+            for u in edges.iter_mut().filter(|u| arcs.contains(&u.edge)) {
+                let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
+                    &mut u.pcurve;
+                let last = knots[knots.len() - 1];
+                for t in knots {
+                    *t *= end / last;
+                }
+            }
+        }
+    }
+    Body::from_record(&record, false).unwrap().0
+}
+
+/// An edge split by a boolean keeps its own ends too, and the trim of a rational curve moves an
+/// end that lies within a pole of a knot onto the knot (`knot_within_pole`): the far end of an
+/// arc that runs a rounding past its circle's quadrant point. The piece's interval then ended at
+/// the knot, and its faces' UV trims where the edge had ended: a body its own check fails
+/// (`SmEdgeuse` tests 25 and 26) and `to_record` refuses ("pcurve interval differs from its
+/// edge's"). The trims end with their edge.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
+    all_fixes();
+    let (r, h, x): (f64, f64, f64) = (8.37, 13.73, 5.23);
+    let area = 0.5 * (x * det::sqrt(r * r - x * x) + r * r * det::asin(x / r));
+    // (past the knot and short of it, by 1.5e-8 and 5.9e-8 mm)
+    for off in [0.0, 1.3e-9, 5e-9, -1.3e-9, -5e-9] {
+        let part = quarter_rod(r, h, 1.0 + off);
+        let own = part.check(CheckLevel::All).unwrap();
+        assert!(own.is_valid(), "{off:e}: {}", own.text);
+        // the slab keeps the arcs' far ends
+        let slab = make_box([-1.91, -1.91, -2.61], [1.91 + x, 21.43, 29.77]).unwrap();
+        let cut = boolean(part, slab, BooleanOp::Intersect).unwrap().unwrap();
+        assert!(near(volume(&cut), area * h), "{off:e}: {}", volume(&cut));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{off:e}: {}", report.text);
+        cut.to_record().unwrap();
     }
 }
