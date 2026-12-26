@@ -8410,8 +8410,10 @@ fn a_loft_sheet_leaves_out_a_strip_on_a_line() {
 /// line of the first ones, and the loft is refused as folding. Two half discs of radius 5 hinged
 /// on their straight side: the wall between the arcs narrows to a point at both ends without
 /// folding, and builds. It is `(5 cos t, 5 (1 - u) sin t, 5 u sin t)`, so its area is 25 times the
-/// integral of `sqrt(2 - x^2)` over x from -1 to 1, 25 (1 + pi / 2). Two lines on one line, the
-/// second drawn the other way, over the first or beside it, have no strip with an area.
+/// integral of `sqrt(2 - x^2)` over x from -1 to 1, 25 (1 + pi / 2). Two lines on one line have no
+/// strip with an area. Run the other way, or centred on the first, the second one can still get a
+/// face (where a direction of the surface vanishes, the kernel does not take it for a curve): then
+/// the full check, which a caller asks for, refuses the sheet.
 #[test]
 fn a_loft_sheet_left_with_one_wall_is_refused_only_where_that_wall_folds() {
     rig_fixes();
@@ -8445,8 +8447,13 @@ fn a_loft_sheet_left_with_one_wall_is_refused_only_where_that_wall_folds() {
     assert_eq!(sources, Some(vec![vec![1, 3]]));
     assert!(rel(b.area(1e-9).unwrap(), 25.0 * (1.0 + FRAC_PI_2)) < 1e-6);
     let on_x = |a: f64, b: f64| vec![line([a, 0.0, 0.0], [b, 0.0, 0.0])];
-    for back in [on_x(10.0, 0.0), on_x(20.0, 10.0)] {
-        assert!(loft_sheet(&[on_x(0.0, 10.0), back], 1).is_err());
+    for second in [on_x(10.0, 0.0), on_x(20.0, 10.0), on_x(2.0, 8.0)] {
+        if let Ok((b, _)) = loft_sheet(&[on_x(0.0, 10.0), second.clone()], 1) {
+            let sound = b
+                .check(CheckLevel::All)
+                .is_ok_and(|report| report.is_valid());
+            assert!(!sound, "a sheet on one line, to {second:?}");
+        }
     }
 }
 

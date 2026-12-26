@@ -469,8 +469,9 @@ pub fn create_faces_from_surface(
 /// rule, including every knot in U (across sections).
 ///
 /// With `Some(d)` for `leave_out_lines`, a piece within `d` of one straight line gets no face
-/// (`net_on_a_line`): it has no area, and no face can be made of it. Where every piece is such a
-/// line none is left out, so the surface fails as it does with `None`.
+/// (`net_on_a_line`): it has no area. Where every piece is such a line none is left out, and the
+/// surface is taken as it is with `None`: refused, or, where one of its directions vanishes at a
+/// point the degeneracy test samples, made a face of no area, which the full check refuses.
 ///
 /// # Errors
 ///

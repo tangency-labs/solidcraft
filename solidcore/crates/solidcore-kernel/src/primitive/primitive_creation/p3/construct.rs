@@ -996,7 +996,7 @@ impl PrimitiveCreation {
     ///
     /// With `leave_out_lines` a wall between curves on one straight line, which has no area, is
     /// left out, and the walls beside it are made (tangency-labs/solidcraft#32998): for a skin
-    /// without caps, whose walls need not close. A skin whose walls all lie on lines fails.
+    /// without caps, whose walls need not close. Where all of them lie on lines, none is left out.
     ///
     /// # Errors
     ///

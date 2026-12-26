@@ -1469,7 +1469,9 @@ fn a_surface_loft_leaves_out_a_strip_with_no_area() {
 
     let on_x = |d: f64| (at(0.0), chain(&[p(d, 0.0), p(d + 10.0, 0.0)]));
     let back = |d: f64| (at(0.0), chain(&[p(d + 10.0, 0.0), p(d, 0.0)]));
-    for second in [on_x(10.0), back(10.0), back(0.0)] {
+    // (centred on the first, the skin makes a face of no area, and the check refuses it)
+    let centred = (at(0.0), chain(&[p(2.0, 0.0), p(8.0, 0.0)]));
+    for second in [on_x(10.0), back(10.0), back(0.0), centred] {
         let nothing = loft_sheet_with_rails(&[on_x(0.0), second], &[], RailFit::Scale).unwrap_err();
         assert!(matches!(&nothing, KernelError::Invalid(m) if m.starts_with("the loft has no area")), "{nothing:?}");
     }
