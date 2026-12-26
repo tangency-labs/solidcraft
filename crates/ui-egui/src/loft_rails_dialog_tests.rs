@@ -1285,3 +1285,24 @@ fn an_older_loft_moves_onto_its_rails_only_when_its_edit_changes_them_and_says_s
         assert!((now - want).abs() < 1e-6 * want, "swapped {swap}: {now}, wanted {want}");
     }
 }
+
+/// #36983: every pick of the Surface Loft dialog says on hover what it expects, the rail rows it
+/// adds included; a Loft's and a sweep's rails, which follow other rules, have their own text.
+#[test]
+fn the_surface_loft_dialogs_picks_explain_themselves_on_hover() {
+    let mut h = Harness::new();
+    setup(&mut h);
+    let tips = |h: &Harness| -> Vec<Option<&'static str>> { h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.tip).collect() };
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    let (sections, rail) = (Some("ui.surface_loft_sections_tip"), Some("ui.surface_loft_rail_tip"));
+    assert_eq!(tips(&h), [sections, rail, rail]);
+    pick_rail(&mut h, 2);
+    assert_eq!(tips(&h), [sections, rail, rail, rail], "a row added for a third rail");
+    for (command, tip) in [("solid.loft", "ui.loft_rail_tip"), ("solid.sweep", "ui.sweep_rail_tip"), ("surface.sweep", "ui.sweep_rail_tip")] {
+        h.step(&json!({"call":"ui.start","params":{"command":command}})).unwrap();
+        h.frames(3);
+        let rails: Vec<_> = h.app.dialog.as_ref().unwrap().inputs.iter().filter(|i| i.label.contains("Rail")).map(|i| i.tip).collect();
+        assert_eq!(rails, [Some(tip), Some(tip)], "{command}");
+    }
+}
