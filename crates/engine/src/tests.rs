@@ -10506,7 +10506,9 @@ fn a_chamfer_wider_than_its_step_keeps_the_foot_only_when_asked() {
 /// - two such plates in one chamfer (blended apart): 240 each, and said once;
 /// - a step 25 wide and 1.082 high on a 50 x 30 x 10 block, with a pin of radius 0.806 and height
 ///   4 on it at x = 22.584, chamfered 1.837: the chamfer starts at x = 23.163, under the pin. The
-///   whole triangle 1.837^2 / 2 x 30 comes off below the step's top, and the pin stays.
+///   triangle 1.837^2 / 2 x 30 comes off below the step's top, less what the pin stands on
+///   (#39562): that chamfer is (x - 23.163) deep under the pin, whose width there is
+///   2 sqrt(0.806^2 - (x - 22.584)^2), and their product from x = 23.163 to 23.39 is 0.0161124677.
 ///
 /// A chamfer that fits its faces says nothing, also one exactly as wide as a face: the plate
 /// chamfered 4 (4 x 4 / 2 x 20 = 160) and the rail's edge chamfered 1 (1 x 1 / 2 x 60 = 30).
@@ -10525,7 +10527,8 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
         bx([0.0, 0.0, 10.0], [25.0, 30.0, 1.082], "join"),
         ("solid.cylinder", json!({"radius": 0.806, "height": 4, "base": [22.584, 15, 11.082], "operation": "join"})),
     ];
-    let pin_left = 15_811.5 + PI * 0.806 * 0.806 * 4.0 - 1.837 * 1.837 / 2.0 * 30.0;
+    let under_the_pin = 0.016_112_467_7;
+    let pin_left = 15_811.5 + PI * 0.806 * 0.806 * 4.0 - 1.837 * 1.837 / 2.0 * 30.0 + under_the_pin;
     for (what, part, edges, distance, want, warns) in [
         ("both faces narrower", &rail, json!([[30, 28, 20]]), 9.0, 66_480.0, true),
         ("plate", &plate, json!([[25, 10, 4]]), 5.0, 1760.0, true),
@@ -10541,7 +10544,7 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
                 run(&mut s, command, params.clone());
             }
             run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": distance, "tangent_chain": false, "overflow": overflow}));
-            assert!(rel(volume(&mut s), want) < 1e-6, "{what} {overflow}: {}", volume(&mut s));
+            assert!(rel(volume(&mut s), want) < 1e-9, "{what} {overflow}: {}", volume(&mut s));
             let bevel = s.doc.features.last().unwrap().id;
             let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
             let said = usize::from(warns && overflow == "keep_edges");
