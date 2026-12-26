@@ -1301,16 +1301,49 @@ const SHAPES: [Pull; 7] = [
     ("solid.coil", "pitch", [0.0, 0.0, 32.0], [0.0, 0.0, 40.0], 8.0, 10.0),
 ];
 
+/// An active component that is placed turned: it takes its point (x, y, z) to (x, -z, y + 10).
+fn turned_component() -> Harness {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("component.create", json!({"name": "A", "grounded": false, "activate": true})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 10]})).unwrap();
+    h
+}
+
+/// A new shape without a place is made at the origin of the active component, along its axes: its
+/// arrows stand there while its window is open.
+#[test]
+fn the_arrows_of_a_new_shape_in_a_turned_component_stand_where_it_is_made() {
+    for (cmd, key) in [
+        ("solid.box", "height"),
+        ("solid.cylinder", "height"),
+        ("solid.cone", "height"),
+        ("solid.sphere", "diameter"),
+        ("solid.torus", "major"),
+        ("solid.wedge", "length"),
+        ("solid.coil", "diameter"),
+    ] {
+        let mut h = turned_component();
+        start(&mut h, cmd);
+        h.settle();
+        let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("its window"), &|_, _| Some(Vec3::X));
+        let size = *sizes.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{cmd} {key}: {sizes:?}"));
+        ok(&mut h);
+        let (_, low, high) = measured(&mut h);
+        let inside = |p: Vec3| {
+            [(p.x, low.x, high.x), (p.y, low.y, high.y), (p.z, low.z, high.z)].iter().all(|(v, lo, hi)| (lo - 1e-3..=hi + 1e-3).contains(v))
+        };
+        let at = size.wall.at(size.mm.expect("a number"));
+        assert!(inside(at) && !inside(at + size.wall.dir * 0.01), "{cmd} {key}: {at:?} in {low:?} {high:?}");
+    }
+}
+
 /// In a component that is placed turned every shape lies turned, and so do its walls and arrows.
 #[test]
 fn the_arrows_of_every_shape_in_a_turned_component_stand_on_its_walls() {
-    // The component takes its point (x, y, z) to (x, -z, y + 10).
     let placed = |p: [f64; 3]| [p[0], -p[2], p[1] + 10.0];
     for (cmd, params, key, wall, dir) in TURNED {
-        let mut h = Harness::new();
-        h.app.set_origin_shown(false);
-        h.app.run("component.create", json!({"name": "A", "grounded": false, "activate": true})).unwrap();
-        h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 10]})).unwrap();
+        let mut h = turned_component();
         let params: serde_json::Value = serde_json::from_str(params).unwrap();
         let made = h.app.run(cmd, params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
         let name = made["name"].as_str().unwrap().to_string();
@@ -1512,8 +1545,8 @@ fn the_arrows_of_a_tilted_cylinder_and_a_turned_box_follow_the_shape() {
         assert!(inside(wall) && !inside(wall + s.wall.dir * 0.01) && inside(s.wall.base), "{}: {wall:?} in {low:?} {high:?}", s.key);
     }
     let length = sizes[0];
-    let end = length.base + length.dir * 40.0;
-    let to = length.base + length.dir * 50.0;
+    let end = length.wall.at(40.0);
+    let to = length.wall.at(50.0);
     pull(&mut h, "length", [end.x, end.y, end.z], [to.x, to.y, to.z]);
     ok(&mut h);
     let f = h.app.session.doc.find_feature(&name).expect("the box");
