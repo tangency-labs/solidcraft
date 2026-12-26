@@ -223,9 +223,10 @@ fn an_arc_that_runs_into_a_tighter_one_is_pulled_back() {
 
 /// A side beside a rounded corner on a curved face: drawn on the half cylinder of radius 10
 /// unrolled, x along its circles, the rectangle x from -8 to 8 and y from 0 to 10 with its corner
-/// (8, 10) rounded by the parabola x = 8 - 2 t^2, y = 8 + 4 t - 2 t^2: 160 - 2/3. The ruling x = 8
-/// pulled back 1 cuts the parabola at t = sqrt(1/2), and 8 and the integral of
-/// (1 - 2 t^2)(4 - 4 t) up to there go, 8 t / 3 - 1/2. By 5 the corner goes whole: 11 by 10.
+/// (8, 10) rounded from (8, 8) to (6, 10): at t from 0 to 1 at the height 8 + 4 t - 2 t^2, and at
+/// x = 20 atan(u), `u` running from tan(0.4) to tan(0.3) as t^2 ([`on_half_cylinder`]). The ruling
+/// x = 8 pulled back 1 cuts it: what is left is the integral over the height of the lesser of 7 and
+/// its x, plus 8. By 5 the corner goes whole: 11 by 10.
 #[test]
 fn a_side_beside_a_rounded_corner_on_a_cylinder_is_pulled_back() {
     let mut k = Kernel::default();
@@ -246,8 +247,15 @@ fn a_side_beside_a_rounded_corner_on_a_cylinder_is_pulled_back() {
         ],
     );
     let e = edge_at(&k, &b, at(8.0, 4.0));
-    let gone = 8.0 + 8.0 * 0.5_f64.sqrt() / 3.0 - 0.5;
-    for (d, want) in [(1.0, 160.0 - 2.0 / 3.0 - gone), (5.0, 110.0)] {
+    let (from, to) = (det::tan(0.4), det::tan(0.3));
+    let beside: f64 = (0..4000)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) / 4000.0;
+            let x = 20.0 * det::atan(from + (to - from) * t * t);
+            (x.min(7.0) + 8.0) * (4.0 - 4.0 * t) / 4000.0
+        })
+        .sum();
+    for (d, want) in [(1.0, 8.0 * 15.0 + beside), (5.0, 110.0)] {
         let mut out = shrink_trim(&mut k, &b, f, &[e], d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
         let a = area(&k, &mut out.brep, out.face);
         assert!((a - want).abs() < 1e-5 * want, "{d}: {a} not {want}");
