@@ -542,7 +542,7 @@ fn extend_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D
 
 fn extend_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Points on the boundary edges to push out: 1 to 10 000.",
+        "description": "Points on the boundary edges to push out (Angle, mode `law`: or on edges between two faces): 1 to 10 000.",
         "type": "array",
         "items": point_schema(generator),
         "minItems": 1,
@@ -602,11 +602,12 @@ fn extend_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["distance"]}, {"required": ["up_to"]}]));
 }
 
-/// Push boundary edges of a surface body out. One undo step.
+/// Push boundary edges of a surface body out, or (Angle, mode `law`) build a strip off edges
+/// between two faces of any body as a new surface body. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = extend_required)]
 pub struct SurfaceExtendParams {
-    /// The surface body, by name.
+    /// The surface body, by name (Angle, mode `law`, off edges between two faces: any body).
     #[serde(deserialize_with = "body_name")]
     pub body: String,
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -625,6 +626,8 @@ pub struct SurfaceExtendParams {
     /// to. Default: 0 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
+    #[serde(default)]
+    pub face: Option<ExtendFace>,
     // Kept as given: the handler reads its forms, with its messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "up_to_schema")]
@@ -644,6 +647,36 @@ pub struct SurfaceExtendParams {
     pub extend_target: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Angle (mode `law`) only: a point on the face beside the edges that the strip leaves (#35407). The
+/// handler says when it is given in another mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtendFace(pub solidcraft_kernel::api::record::Vec3);
+
+impl<'de> Deserialize<'de> for ExtendFace {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        params::vec3(&Value::deserialize(d)?)
+            .map(ExtendFace)
+            .ok_or_else(|| D::Error::custom(whole("`face` must be [x, y, z] on a face beside the edges")))
+    }
+}
+
+impl JsonSchema for ExtendFace {
+    fn schema_name() -> Cow<'static, str> {
+        "ExtendFace".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = generator.subschema_for::<Point3>();
+        schema.insert(
+            "description".into(),
+            "Angle (mode `law`) only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges; where two tie, as a single edge's two faces do, one of them is taken and the feature's warning says which, with a point on the other.".into(),
+        );
+        schema
+    }
 }
 
 /// A point or a list of points, as the handler's `keep_points` reads `key`, with its message.

@@ -843,13 +843,17 @@ impl FeatureKind {
             }
             return;
         }
-        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
+        let FeatureKind::SurfaceExtend { body, edges, face, up_to, picks_on_bodies: true, .. } = self else {
             return self.transform_geometry(m);
         };
         let sheet = moved(body);
         if let Some(d) = sheet {
             for e in edges.iter_mut() {
                 e.0 = apply_point(&d, e.0);
+            }
+            // A law strip's reference face is kept with its edges (#35407).
+            if let Some(p) = face {
+                p.0 = apply_point(&d, p.0);
             }
         }
         match up_to {

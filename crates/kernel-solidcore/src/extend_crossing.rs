@@ -92,7 +92,7 @@ mod tests {
     }
 
     fn tangent(distance: f64) -> ExtendOptions<'static> {
-        ExtendOptions { mode: ExtendMode::Tangent, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0 }
+        ExtendOptions { mode: ExtendMode::Tangent, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0, face: None }
     }
 
     /// The left bend ends at c = (-2 - r2, -2 - r2), r2 the root of 2, and runs off flat along

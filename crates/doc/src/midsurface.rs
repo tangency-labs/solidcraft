@@ -3421,7 +3421,7 @@ fn carry_ends(
             }
         }
         let points: Vec<Vec3> = at.into_iter().map(vec3).collect();
-        let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0 };
+        let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0, face: None };
         match extend_surface(&made, &points, &opts) {
             Ok(longer) if flats.iter().all(|f| pairs.get(*f).is_some_and(|p| rim_on(&longer, &p.mid, tol))) => made = longer,
             Ok(_) => {

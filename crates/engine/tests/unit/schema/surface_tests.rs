@@ -391,6 +391,7 @@ fn surface_extend_and_trim_contracts_and_replies() {
             "distance",
             "edges",
             "extend_target",
+            "face",
             "mode",
             "name",
             "neighbours",

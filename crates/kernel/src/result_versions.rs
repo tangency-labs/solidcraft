@@ -311,7 +311,13 @@ mod tests {
         use solidcraft_kernel_api::record::Vec3;
         let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let _ = take_used();
-        let opts = crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::Distance(1.0), neighbours: false, angle: 0.0 };
+        let opts = crate::ExtendOptions {
+            mode: crate::ExtendMode::Natural,
+            limit: crate::ExtendLimit::Distance(1.0),
+            neighbours: false,
+            angle: 0.0,
+            face: None,
+        };
         let _ = crate::extend_surface(&sheet, &[], &opts);
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }
@@ -326,8 +332,13 @@ mod tests {
         let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let target = crate::box_solid(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 1.0, 1.0)).unwrap();
         let _ = take_used();
-        let opts =
-            crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::UpToBody(&target), neighbours: false, angle: 0.0 };
+        let opts = crate::ExtendOptions {
+            mode: crate::ExtendMode::Natural,
+            limit: crate::ExtendLimit::UpToBody(&target),
+            neighbours: false,
+            angle: 0.0,
+            face: None,
+        };
         let _ = crate::extend_surface_growing_target(&sheet, &[], &opts);
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }

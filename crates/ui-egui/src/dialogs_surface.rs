@@ -2140,6 +2140,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }) {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        // An extension's kept reference face goes with the law mode only (#35407).
+        if cmd == "surface.extend" && m.get("mode").and_then(Value::as_str) != Some("law") {
+            m.remove("face");
+        }
     }
     if matches!(k, Surf::SplitFace { .. }) {
         let picks = items(inputs, 0)
@@ -2643,7 +2647,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { body, edges, up_to, neighbours, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, face, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
@@ -2652,6 +2656,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let saved = |name: &str| if *picks_on_bodies { body_frame(s, name, frame) } else { *frame };
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
+            }
+            // A law strip's reference face (#35407) has no pick in the window: kept, by a point on
+            // the face where it is now, shown where its edges are; dropped with the law mode
+            // (`commands`).
+            if let Some(p) = face {
+                let now = face_names
+                    .first()
+                    .filter(|n| !n.is_empty())
+                    .and_then(|n| solidcraft_engine::doc::naming::face_pick_on_body(&s.model.state(), body.as_ref(), n, p.0));
+                let p = now.map_or(p.0, |(_, on)| on);
+                extra.insert("face".into(), pt(solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p)));
             }
             // The plane, face or body shows in the To Object input; one that can't be picked here is
             // kept as stored.

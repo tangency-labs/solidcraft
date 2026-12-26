@@ -76,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("body: surface name (mode law, off edges between two faces: any body); edges: [[x,y,z]] (points on boundary edges to push out; mode law: or on edges between two faces); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface; off edges between two faces, a solid's edges or a sheet's seams, the strip alone is a new surface body (`body_name`) and the body is left as it is: by a distance or up to a plane or a face, not up to a whole body; boundary edges and edges between two faces are not picked together); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); face?: [x,y,z] (mode law only: a point on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from; it matters for edges between two faces; default the face beside the most picked edges, as surface.ruled takes it; where two faces tie, as a single edge's do, the feature's warning says which was taken and gives a point on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: an Angle strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two Angle strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -1706,6 +1706,16 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
+    let face = match p.get("face").filter(|v| !v.is_null()) {
+        Some(_) if mode != ExtendMode::Law => return Err(bad(cmd, "`face` belongs to an Angle extension (mode `law`)")),
+        Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`face` must be [x, y, z] on a face beside the edges"))?),
+        None => None,
+    };
+    if let Some(at) = face
+        && !on_a_face(s, &body, at, cmd)?
+    {
+        return Err(bad(cmd, format!("no face of `{body}` at {at}")));
+    }
     let up_to = match p.get("up_to").filter(|v| !v.is_null()) {
         None => None,
         Some(Value::String(b)) if b.trim() == "bounds" => Some(ExtendTo::Bounds),
@@ -1755,11 +1765,13 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`extend_target` belongs to an extension up to a whole body (`up_to: {body}`)"));
     }
     // Up to a body or a face the sheet is read where it is shown; up to a plane it is read as
-    // modelled, with a plane that isn't, so those picks stay as given.
+    // modelled, with a plane that isn't, so those picks stay as given. The reference face goes
+    // with the edges.
+    let mut face = face;
     if matches!(up_to, None | Some(ExtendTo::Bounds | ExtendTo::EachOther))
         && let Some(m) = pick_on_body(s, &body, cmd)?
     {
-        for e in &mut edges {
+        for e in edges.iter_mut().chain(face.as_mut()) {
             *e = solidcraft_doc::apply_point(&m, *e);
         }
     }
@@ -1772,6 +1784,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             distance,
             mode,
             angle,
+            face: face.map(FacePick),
             up_to,
             neighbours,
             stays_surface: stays_surface(p, cmd)?,
@@ -9117,6 +9130,172 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #35407, the issue's case 1: a law strip off the 20 mm box's top back edge (y = z = 20),
+    /// the top face the reference, 30°, 10 mm. The strip alone is the new body `Flange`: the
+    /// rectangle 20 × 10 = 200 mm², leaving the edge away from the top (+y) turned 30° up, so
+    /// it reaches y = 20 + 10 cos 30° and z = 20 + 10 sin 30° = 25. The box is not changed
+    /// (20³ = 8000). The reference face is saved and the design reopens to the same strip. A
+    /// `face` outside law mode is refused, and so is a face beside none of the edges (the
+    /// bottom).
+    #[test]
+    fn extend_law_off_a_solids_edge_makes_a_new_strip() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+        let made = run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20]], "mode": "law", "angle": "30 deg", "distance": 10, "face": [10, 10, 20], "body_name": "Flange"}),
+        );
+        let check = |s: &Session| {
+            let (a, b) = own_area_and_box(s, "Flange");
+            assert!((a - 200.0).abs() < 1e-9, "{a}");
+            let y = 20.0 + 10.0 * 30f64.to_radians().det_cos();
+            assert!((b.max.y - y).abs() < 1e-9 && (b.max.z - 25.0).abs() < 1e-9 && (b.min.y - 20.0).abs() < 1e-9, "{b:?}");
+            assert!((volume(s, "Box") - 8000.0).abs() < 1e-6, "{}", volume(s, "Box"));
+            assert!(s.world_state().unwrap().body("Flange").unwrap().body.is_surface());
+        };
+        check(&s);
+        match made["feature"].as_u64().and_then(|id| s.doc.feature(id)).map(|f| f.kind.clone()) {
+            Some(FeatureKind::SurfaceExtend { face: Some(p), .. }) => assert!(p.0.dist(cad_values::Vec3::new(10.0, 10.0, 20.0)) < 1e-9),
+            other => panic!("{other:?}"),
+        }
+        let s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&s);
+        let mut s = s;
+        let e = s
+            .execute("surface.extend", &json!({"body": "Box", "edges": [[10, 20, 20]], "distance": 10, "face": [10, 10, 20]}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("belongs to an Angle extension"), "{e}");
+        let e = s
+            .execute("surface.extend", &json!({"body": "Box", "edges": [[10, 20, 20]], "mode": "law", "distance": 10, "face": [10, 10, 0]}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("beside the picked edges"), "{e}");
+    }
+
+    /// The strip's reference face follows its body as the picked edge does (#37145): the top of a box
+    /// `h` tall, whose strip off the top back edge, tangent to the top and 10 mm long, lies at z = h
+    /// from y = 20 to 30. At h = 50 the point picked on the top, (10, 10, 20), is nearer the sides:
+    /// the strip off the back face would stand up from z = 50 instead.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn extend_law_follows_its_reference_face_through_a_parameter_change() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": "h", "body_name": "Box"}));
+        run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20]], "mode": "law", "distance": 10, "face": [10, 10, 20], "body_name": "Flange"}),
+        );
+        let check = |s: &Session, h: f64| {
+            let (a, b) = own_area_and_box(s, "Flange");
+            assert!((a - 200.0).abs() < 1e-9, "h = {h}: {a}");
+            assert!((b.min.y - 20.0).abs() < 1e-9 && (b.max.y - 30.0).abs() < 1e-9, "h = {h}: {b:?}");
+            assert!((b.min.z - h).abs() < 1e-9 && (b.max.z - h).abs() < 1e-9, "h = {h}: {b:?}");
+        };
+        check(&s, 20.0);
+        for h in [50.0, 12.0, 20.0] {
+            let r = run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+            assert_eq!(r["errors"], json!([]), "h = {h}: {r}");
+            check(&s, h);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), h);
+        }
+    }
+
+    /// A law strip off one edge of the box with no `face`: the feature warns which face it left and
+    /// names a point on the other, which, given as `face`, builds the other strip, unwarned. At
+    /// 30°, 10 mm, off the top the box is y to 20 + 10 cos 30° and z to 25, off the back the two
+    /// swapped. Two top edges settle on the top: no warning.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn extend_law_off_one_edge_warns_which_face_it_took() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+        let warned = |s: &Session, made: &Value| s.model.result(made["feature"].as_u64().unwrap()).unwrap().warning.clone();
+        let far = |s: &Session, name: &str| {
+            let (a, b) = own_area_and_box(s, name);
+            assert!((a - 200.0).abs() < 1e-9, "{a}");
+            (b.max.y, b.max.z)
+        };
+        let made = run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20]], "mode": "law", "angle": "30 deg", "distance": 10, "body_name": "One"}),
+        );
+        let said = warned(&s, &made).expect("a warning");
+        assert!(said.contains("between two faces of `Box`") && !said.contains("own coordinates"), "{said}");
+        let (_, other) = said.split_once("such as ").expect("the other face's point");
+        let other: Value = serde_json::from_str(other.trim_end_matches('.')).unwrap();
+        let made = run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20]], "mode": "law", "angle": "30 deg", "distance": 10, "face": other, "body_name": "Other"}),
+        );
+        assert_eq!(warned(&s, &made), None);
+        let (one, two) = (far(&s, "One"), far(&s, "Other"));
+        let c = 20.0 + 10.0 * 30f64.to_radians().det_cos();
+        let is = |p: (f64, f64), y: f64, z: f64| (p.0 - y).abs() < 1e-9 && (p.1 - z).abs() < 1e-9;
+        assert!((is(one, c, 25.0) && is(two, 25.0, c)) || (is(one, 25.0, c) && is(two, c, 25.0)), "{one:?} {two:?}");
+        let made = run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20], [20, 10, 20]], "mode": "law", "distance": 10, "body_name": "Corner"}),
+        );
+        assert_eq!(warned(&s, &made), None);
+    }
+
+    /// #35407, the issue's case 2: the polyline (0, 0) → (20, 0) → (20, 20) extruded 20 is one
+    /// sheet of two faces; a law strip off their seam (x = 20, y = 0) with the first face
+    /// (y = 0) the reference, tangent, 10 mm, is that face continued past the seam: the new body
+    /// x 20…30 at y = 0, 20 × 10 = 200 mm². The sheet keeps its 2 × 400 = 800 mm².
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn extend_law_off_a_sheets_seam_makes_a_new_strip() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]], "ids": ["a", "b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "L", "curves": ["a", "b"], "distance": 20, "body_name": "Sheet"}));
+        run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Sheet", "edges": [[20, 0, 10]], "mode": "law", "distance": 10, "face": [10, 0, 10], "body_name": "Strip"}),
+        );
+        let (a, b) = own_area_and_box(&s, "Strip");
+        assert!((a - 200.0).abs() < 1e-9, "{a}");
+        assert!((b.min.x - 20.0).abs() < 1e-9 && (b.max.x - 30.0).abs() < 1e-9 && b.min.y.abs() < 1e-9 && b.max.y.abs() < 1e-9, "{b:?}");
+        assert!((own_area_and_box(&s, "Sheet").0 - 800.0).abs() < 1e-9);
+    }
+
+    /// #35407: a law strip off the edge of a box in a moved and turned part is refused from the
+    /// root, whose frame is not the box's (not supported yet), and built with the part active:
+    /// the box's top back edge in its own frame, tangent to the top, 10 mm, 20 × 10 = 200 mm².
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn extend_law_off_edges_between_faces_of_a_moved_part() {
+        let boxed = |s: &mut Session| {
+            run(s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+        };
+        let (mut s, frame) = quarter_turned_part(boxed, "root");
+        let params = json!({"body": "Box", "edges": [shown_at(&frame, [10.0, 20.0, 20.0])], "mode": "law", "distance": 10,
+            "face": shown_at(&frame, [10.0, 10.0, 20.0]), "body_name": "Flange"});
+        let e = s.execute("surface.extend", &params).unwrap_err().to_string();
+        assert!(e.contains("placed apart"), "{e}");
+        let (mut s, frame) = quarter_turned_part(boxed, "Part");
+        let params = json!({"body": "Box", "edges": [shown_at(&frame, [10.0, 20.0, 20.0])], "mode": "law", "distance": 10,
+            "face": shown_at(&frame, [10.0, 10.0, 20.0]), "body_name": "Flange"});
+        run(&mut s, "surface.extend", params);
+        assert!((own_area_and_box(&s, "Flange").0 - 200.0).abs() < 1e-9);
+        // With no face given, the warning's points are in the part's own frame, and it says so.
+        let params = json!({"body": "Box", "edges": [shown_at(&frame, [10.0, 20.0, 20.0])], "mode": "law", "distance": 10});
+        let made = run(&mut s, "surface.extend", params);
+        let said = s.model.result(made["feature"].as_u64().unwrap()).unwrap().warning.clone().unwrap();
+        assert!(said.contains("between two faces of `Box`") && said.contains("Both points are in the part's own coordinates"), "{said}");
+    }
+
+    #[cfg(feature = "solidcore")]
     /// The half disc of radius 10 on a 3D sketch's arc and line is a patch with two edges (#36941).
     /// Its straight side 3 out adds a 20 x 3 strip, the arc carried straight on at both ends:
     /// 50 pi + 60 = 217.080. Its arc 3 out, the straight side lengthened: the half disc of radius
@@ -9978,6 +10157,35 @@ mod tests {
         let sections: Vec<Value> = (0..4).map(|i| json!({"sketch": format!("S{i}"), "curves": ["s1"]})).collect();
         run(&mut s, "surface.loft", json!({"sections": sections, "name": "Loft", "body_name": "Sheet"}));
         s
+    }
+
+    /// `ruled-part-of-spline-0.69.2.sc` was saved by the 0.69.2 release CLI: an imported sheet
+    /// between y = 7.5 and the parabola (40t, 40t(1 - t)) from t = 1/4 to 3/4 (its edge uses that
+    /// part of the whole spline), and `Strip` ruled 5 down off that edge. 0.69.2 ruled the whole
+    /// spline, 5 · 20 (√2 + asinh 1) = 229.5587 mm²; the edge itself is
+    /// L = 20 (√5/4 + asinh ½) = 20.80459 long, so this build's strip is 5 L = 104.0229. Opened,
+    /// it is kept as saved, said to have come out differently, and Undo shows it rebuilt. A law
+    /// extension off the edge, which 0.69.2 refused (its strip did not meet the edge's ends),
+    /// builds: tangent, 5 long, it adds 5 L and the turn's 5²/2 · 2 atan ½.
+    #[test]
+    fn a_ruled_surface_on_part_of_a_spline_saved_by_0_69_2_says_it_came_out_differently() {
+        let half = 0.5_f64;
+        let length = 20.0 * (half * 1.25_f64.sqrt() + half.det_asinh());
+        let (saved, rebuilt) = (100.0 * (2.0_f64.sqrt() + 1.0_f64.det_asinh()), 5.0 * length);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-part-of-spline-0.69.2.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Strip came out differently"), "{said}");
+        assert!((area(&opened, "Strip") - saved).abs() < 1e-3, "kept as saved: {}", area(&opened, "Strip"));
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "Strip") - rebuilt).abs() < 1e-3, "rebuilt: {} not {rebuilt}", area(&opened, "Strip"));
+
+        let sheet = area(&opened, "Sheet");
+        assert!((sheet - 100.0 / 3.0).abs() < 1e-3, "{sheet}");
+        run(&mut opened, "surface.extend", json!({"body": "Sheet", "edges": [[20.0, 10.0, 0.0]], "mode": "law", "distance": 5}));
+        let want = sheet + rebuilt + 25.0 * half.det_atan();
+        assert!((area(&opened, "Sheet") - want).abs() < 1e-2, "extended: {} not {want}", area(&opened, "Sheet"));
     }
 
     /// `extend-lofted-edge-curvature-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI

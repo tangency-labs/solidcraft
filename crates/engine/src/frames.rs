@@ -270,8 +270,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Each of the two faces is kept on its own body, so it stays on it when a part moves (#37978).
         "surface.fillet" | "surface.chamfer" => &[("a", Picks), ("b", Picks)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
-        // edges go there, and what it runs up to is read from there (`K::UpTo`).
-        "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
+        // edges go there, and what it runs up to is read from there (`K::UpTo`). A law strip's
+        // reference face goes with its edges.
+        "surface.extend" => &[("edges", Picks), ("face", Pick), ("body", Body), ("up_to", UpTo)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],

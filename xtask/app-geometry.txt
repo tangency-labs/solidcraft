@@ -1671,7 +1671,7 @@ crates/kernel-solidcore/src/surface_ruled.rs:affine components=3,cross=3,dot=7,n
 crates/kernel-solidcore/src/surface_ruled.rs:end_directions normalized=1
 crates/kernel-solidcore/src/surface_ruled.rs:far_curves solve=1
 crates/kernel-solidcore/src/surface_ruled.rs:normal_at cross=1,normalized=1
-crates/kernel-solidcore/src/surface_ruled.rs:planned dot=2,normalized=1
+crates/kernel-solidcore/src/surface_ruled.rs:planned dot=1
 crates/kernel-solidcore/src/surface_trim.rs:nearest_faces triangles=1
 crates/kernel-solidcore/src/surfaces.rs:extend cross=4,dot=2,normalized=2
 crates/kernel-solidcore/src/surfaces.rs:extrude_sheet normalized=1

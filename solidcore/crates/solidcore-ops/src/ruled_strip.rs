@@ -1,13 +1,17 @@
 //! A ruled strip along a chain of edges, for an application's law extension (Surface › Extend,
-//! law mode): the kernel's checks of its angle, folding and closeness
+//! law mode): the kernel's checks of its angle, folding, closeness and copies of a face
 //! ([`solidcore::surface::ruled_strip`]), and the sequence that finds how long a strip up to a
 //! target is ([`up_to_target`]). Ops converts the arrays and runs the attempts the application
 //! builds; the kernel computes.
 
 use solidcore::surface::ruled_strip as kernel;
 use solidcore::Vec3;
+use solidcore_convert::{record_vec3, vec3};
+use solidcore_record::Vec3 as Point;
 
-pub use solidcore::surface::ruled_strip::{ANGLE_LIMIT, MAX_HALVINGS};
+use crate::eval_surface::ExactSurface;
+
+pub use solidcore::surface::ruled_strip::{Look, ANGLE_LIMIT, MAX_HALVINGS};
 
 fn vec(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
@@ -48,6 +52,42 @@ pub fn strays(tol: f64, mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>)
 #[must_use]
 pub fn cut_away(step: [f64; 3], direction: [f64; 3], eps: f64) -> bool {
     kernel::cut_away(vec(step), vec(direction), eps)
+}
+
+/// `v` made unit ([`kernel::unit_direction`]); `None` where it has no length, or one that is not
+/// finite.
+#[must_use]
+pub fn unit_direction(v: Point) -> Option<Point> {
+    kernel::unit_direction(vec3(v)).map(record_vec3)
+}
+
+/// Which of `normals` is nearest `want` ([`kernel::nearest_normal`]).
+#[must_use]
+pub fn nearest_normal(want: Point, normals: impl Iterator<Item = Option<Point>>) -> Option<usize> {
+    kernel::nearest_normal(vec3(want), normals.map(|n| n.map(vec3)))
+}
+
+/// Whether the ruling from `p` along the unit `along`, `length` long, lies on the face of
+/// `surface` that `on_face` says a point of it is on, wherever it is beside it
+/// ([`kernel::ruling_copies_face`]).
+///
+/// # Errors
+/// Those of `on_face`.
+pub fn ruling_copies_face<E>(
+    surface: &ExactSurface,
+    [p, along]: [Point; 2],
+    length: f64,
+    look: &Look,
+    mut on_face: impl FnMut(Point) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let on_face = |q| on_face(record_vec3(q));
+    kernel::ruling_copies_face(
+        surface.eval(),
+        [vec3(p), vec3(along)],
+        length,
+        look,
+        on_face,
+    )
 }
 
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).
