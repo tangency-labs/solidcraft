@@ -1918,6 +1918,15 @@ fn misread_rigs(dir: &std::path::Path) -> Vec<(String, String, String)> {
     out
 }
 
+/// A file with one screw, 10 x 20 x 5, that its assembly places 50 along x with a quantity: as an
+/// older reader read it, at the origin, and as it is.
+fn misread_screw() -> (String, String) {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-regressions/assembly_usage_with_quantity.step");
+    let file = std::fs::read_to_string(file).unwrap();
+    let counted = file.lines().find(|l| l.contains("QUANTIFIED_ASSEMBLY_COMPONENT_USAGE(")).unwrap();
+    (with_record(&file, counted, "UNREAD()"), file.clone())
+}
+
 /// Where the pin is that the older reader placed for a deeper name ([`misread_rigs`]).
 fn extra_pin(what: &str) -> [i64; 6] {
     if what.contains("last") { [90000, 50000, 5000, 92000, 52000, 15000] } else { [0, 0, 0, 2000, 2000, 10000] }
@@ -2046,17 +2055,107 @@ fn an_older_readers_parts_stay_in_place_whatever_the_steps_before_have_for_names
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What keeps an older reader's part in place is its own import's (#40820): a part of the same
+/// name from a later file, which this reader places as the older one did, is not moved with it,
+/// nor is the file's own part when it is inserted again after the first was deleted.
+#[test]
+fn only_an_older_readers_own_part_is_kept_in_place_not_a_later_one_of_its_name() {
+    let dir = temp_dir("older-assembly-same-name");
+    let (seen, file) = misread_screw();
+    let (origin, filed) = ([0, 0, 0, 10000, 20000, 5000], [50000, 0, 0, 60000, 20000, 5000]);
+    let screw = |at: [i64; 6]| ("Screw".to_string(), at);
+    let later = dir.join("later.step");
+    std::fs::write(&later, &seen).unwrap();
+    for flatten in [false, true] {
+        let what = format!("flatten {flatten}");
+        let (mut older, _) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+        assert_eq!(shown_bodies(&older), [screw(origin)], "{what}");
+        let first = older.doc.features[0].id;
+        run(&mut older, "solid.remove", json!({"bodies": ["Screw"]}));
+        run(&mut older, "file.insert_step", json!({"path": later, "flatten": flatten}));
+        let expected = shown_bodies(&older);
+        assert_eq!(expected, [screw(origin)], "{what}: the later part has the name again");
+        let mut doc = (*older.doc).clone();
+        if let solidcraft_doc::FeatureKind::Import { step, .. } = &mut doc.feature_mut(first).unwrap().kind {
+            *step = file.as_str().into();
+        }
+        let opened = opened_clean(doc, &what);
+        assert_eq!(shown_bodies(&opened), expected, "{what}: the later part");
+        assert_eq!(shown_bodies(&opened_clean((*opened.doc).clone(), &what)), expected, "{what}, opened again");
+
+        // The import deleted, and the file inserted again.
+        let (_, doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+        let mut again = opened_clean(doc, &what);
+        assert_eq!(shown_bodies(&again), [screw(origin)], "{what}");
+        run(&mut again, "timeline.delete", json!({"features": [first]}));
+        assert_eq!(shown_bodies(&again), [], "{what}");
+        run(&mut again, "file.insert_step", json!({"path": dir.join("rig.step"), "flatten": flatten}));
+        assert_eq!(shown_bodies(&again), [screw(filed)], "{what}: where the file has it");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part of such a design that was moved in it stays where it was moved to (#40820): its place in
+/// its component as the design stores it, its component moved, or a Move step. The screw was at the
+/// origin and the file has it 50 along x.
+#[test]
+fn an_older_readers_part_moved_in_the_design_stays_where_it_was_moved_to() {
+    let dir = temp_dir("older-assembly-moved");
+    let (seen, file) = misread_screw();
+    let offset = |doc: &mut solidcraft_doc::Document, name: &str| {
+        let own = doc.body_offsets.get(name).copied().unwrap_or(solidcraft_doc::IDENTITY);
+        doc.body_offsets.insert(name.into(), solidcraft_doc::mat_mul(&at(0.0, 30.0, 0.0), &own));
+    };
+    let moves: [(&str, [i64; 6]); 3] = [
+        ("its stored place", [0, 30000, 0, 10000, 50000, 5000]),
+        ("its component", [0, 0, 40000, 10000, 20000, 45000]),
+        ("a Move step", [7000, 0, 0, 17000, 20000, 5000]),
+    ];
+    for flatten in [false, true] {
+        for (moved, place) in moves {
+            let what = format!("{moved}, flatten {flatten}");
+            let (mut older, mut doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+            assert_eq!(shown_bodies(&older), [("Screw".to_string(), [0, 0, 0, 10000, 20000, 5000])], "{what}: before");
+            match moved {
+                "its stored place" => offset(&mut doc, "Screw"),
+                "its component" => {
+                    let top = doc.features[0].component;
+                    doc.occurrences.iter_mut().find(|o| o.component == top).expect("its placement").transform = at(0.0, 0.0, 40.0);
+                }
+                _ => {
+                    run(&mut older, "solid.move", json!({"bodies": ["Screw"], "translate": [7, 0, 0]}));
+                    doc.features.push(older.doc.features.last().unwrap().clone());
+                    doc.next_id = older.doc.next_id;
+                }
+            }
+            let opened = opened_clean(doc, &what);
+            assert_eq!(shown_bodies(&opened), [("Screw".to_string(), place)], "{what}: opened");
+            assert_eq!(shown_bodies(&opened_clean((*opened.doc).clone(), &what)), [("Screw".to_string(), place)], "{what}: opened again");
+        }
+    }
+    // Parts with a place of their own in their component keep it under the move.
+    for (what, seen, file) in misread_rigs(&dir) {
+        let (older, mut doc) = saved_by_an_older_reader(&dir, &seen, &file, false);
+        let mut same = (*older.doc).clone();
+        for body in &older.model.state().bodies {
+            offset(&mut same, &body.name);
+            offset(&mut doc, &body.name);
+        }
+        let expected = shown_bodies(&opened_clean(same, &what));
+        assert_ne!(expected, shown_bodies(&older), "{what}");
+        assert_eq!(shown_bodies(&opened_clean(doc, &what)), expected, "{what}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Undo and redo in such a design, opened with the model it was saved with and rebuilt beside
 /// the window: every step taken before the rebuild keeps the parts where they were (#40820).
 #[test]
 fn undo_and_redo_keep_an_older_readers_parts_in_place() {
     let dir = temp_dir("older-assembly-undo");
-    // A file with one part keeps its index and name, so its import is as it was: the part's
-    // offset alone changes.
-    let one = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-regressions/assembly_usage_with_quantity.step");
-    let one = std::fs::read_to_string(one).unwrap();
-    let counted = one.lines().find(|l| l.contains("QUANTIFIED_ASSEMBLY_COMPONENT_USAGE(")).unwrap();
-    let one = ("a quantity of the only part".to_string(), with_record(&one, counted, "UNREAD()"), one.clone());
+    // A file with one part keeps its index and name, so its import is as it was.
+    let (seen, file) = misread_screw();
+    let one = ("a quantity of the only part".to_string(), seen, file);
     for (what, seen, file) in misread_rigs(&dir).into_iter().chain([one]) {
         let (older, doc) = saved_by_an_older_reader(&dir, &seen, &file, false);
         let expected = shown_bodies(&older);
@@ -2074,10 +2173,7 @@ fn undo_and_redo_keep_an_older_readers_parts_in_place() {
         let said = shown.settle_recheck(true);
         assert!(said.is_empty(), "{what}: {said:?}");
         assert_eq!(shown_bodies(&shown), expected, "{what}");
-        let changed = first.doc.body_offsets != older.doc.body_offsets;
-        // The base is at the origin in the rig too.
-        let elsewhere = !["a deeper name, last", "a quantity of Base-1"].contains(&what.as_str());
-        assert_eq!(changed, elsewhere, "{what}: the parts the file places elsewhere");
+        assert_eq!(first.doc.body_offsets, older.doc.body_offsets, "{what}: the design's own places are as they were");
         if what == "a quantity of the only part" {
             assert_eq!(first.doc.features, doc_features, "{what}: the import is as it was");
         }

@@ -2075,10 +2075,6 @@ pub struct Session {
     /// it keeps a body as saved with no Remove for a rebuilt one: with that body there twice, later
     /// bodies are pinned under other names (`cmd::kept_body::settle_built_again` puts them back).
     names_in_file: Option<(Arc<Document>, Arc<Document>)>,
-    /// What takes each body's geometry as another build saved it to where its file has it for this
-    /// one, by name, for the bodies whose offset [`cmd::realign_imports`] changed as the design was
-    /// evaluated ([`Session::saved_state`] reads it).
-    realigned: std::collections::BTreeMap<String, solidcraft_doc::Mat>,
     /// The joined Patterns as their names were last settled ([`Session::settle_pattern_names`]).
     noted_patterns: pattern_names::NotedPatterns,
     occurrence_visibility_cache: std::sync::Mutex<Option<occurrences::VisibilityCache>>,
@@ -2972,7 +2968,6 @@ impl Session {
         // Likewise the choice to save without linked bodies: the session keeps it.
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let mut doc = Arc::new(doc);
-        let mut realigned = std::collections::BTreeMap::new();
         // A model saved under another check mode holds that mode's results: evaluated again.
         let model = match Self::saved_model_with_mode(&doc, saved, final_only).filter(|model| model.validation() == validation) {
             Some(model) => model,
@@ -2985,14 +2980,12 @@ impl Session {
                 if let Some(from) = heals {
                     model.take_import_heals(from);
                 }
-                let offsets = doc.body_offsets.clone();
                 let _reads = cmd::realign_imports(Arc::make_mut(&mut doc), &mut model);
-                realigned = cmd::open_saved_model::offset_moves(&offsets, &doc.body_offsets);
                 model.evaluate_shared(&doc);
                 model
             }
         };
-        Session { linked_bodies, realigned, ..Self::with_model(doc, visibility, model) }
+        Session { linked_bodies, ..Self::with_model(doc, visibility, model) }
     }
 
     /// A session on `doc` whose model is the one another build computed for exactly this
@@ -3238,7 +3231,6 @@ impl Session {
             hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
             names_in_file: None,
-            realigned: Default::default(),
             noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -7524,7 +7516,6 @@ impl Session {
             made_bodies: MadeBodies::new(),
             names_pinned: None,
             names_in_file: None,
-            realigned: Default::default(),
             noted_patterns: self.noted_patterns.clone(),
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -7820,7 +7811,6 @@ impl Session {
             made_bodies: MadeBodies::new(),
             names_pinned: None,
             names_in_file: None,
-            realigned: Default::default(),
             noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),

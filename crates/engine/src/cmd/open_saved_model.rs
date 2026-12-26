@@ -50,7 +50,7 @@ use cad_geom::narrow_bump::{Along, FlatSide};
 use solidcraft_doc::config::Column;
 use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::naming::{edge_names, face_names, strip_edge_piece, strip_piece};
-use solidcraft_doc::{BodyName, Document, FeatureKind, Mat, ModelBody, ModelState, SavedModel};
+use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
 use super::remove_history::{Frozen, FrozenPayload, freeze_as_saved, moved};
@@ -60,8 +60,6 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// The undo step's label: Undo gives the rebuilt bodies back.
 const LABEL: &str = "Keep Saved Model";
-/// A body's name, with its offset before and after its import was realigned.
-type OffsetChange<'a> = (&'a String, Option<&'a Mat>, &'a Mat);
 /// The least distance two vertices may be apart and still be one (mm), whatever their tolerances.
 const BASE_TOL: f64 = 1e-6;
 /// How far (mm) the edge between two pieces of one smooth surface may have slid along them and still
@@ -1206,20 +1204,6 @@ fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, 
 }
 
 impl Session {
-    /// The final state of `saved`, the model another build saved of this design, as
-    /// [`Self::as_realigned`] gives it.
-    fn saved_state(&self, saved: &SavedModel) -> solidcraft_doc::Result<Arc<ModelState>> {
-        self.as_realigned(saved.final_state()?)
-    }
-
-    /// `state`, of another build's model of this design, with the geometry of each body where this
-    /// build's reader has it in the body's imported file (#40820). Its place in the design is the
-    /// same, by the offset the design now has for it: compared as saved, it came out as moved, and
-    /// kept as saved it was moved by the new offset.
-    fn as_realigned(&self, state: Arc<ModelState>) -> solidcraft_doc::Result<Arc<ModelState>> {
-        if self.realigned.is_empty() { Ok(state) } else { state.with_bodies_moved(&self.realigned).map(Arc::new) }
-    }
-
     /// Leave one of the two where `saved`, the model an older version saved in this design's file,
     /// kept a body whose feature it could not read and this build makes again
     /// ([`super::kept_body::settle_built_again`]), for a caller that goes on with the rebuild (the
@@ -1240,7 +1224,7 @@ impl Session {
         if saved.is_unchecked() {
             return Vec::new();
         }
-        let Ok(saved) = self.saved_state(saved) else { return Vec::new() };
+        let Ok(saved) = saved.final_state() else { return Vec::new() };
         let rebuilt = self.model.state();
         let changes = differing(&saved, &self.model, &self.doc);
         let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
@@ -1260,18 +1244,6 @@ impl Session {
         };
         changes.iter().map(line).chain(hardware).collect()
     }
-}
-
-/// What takes the geometry of each body whose offset is another in `now` than it was in `was`
-/// (`Document::body_offsets`) to where the new offset has it, so that it stays in its place.
-pub(crate) fn offset_moves(was: &BTreeMap<String, Mat>, now: &BTreeMap<String, Mat>) -> BTreeMap<String, Mat> {
-    let changed = now.iter().filter(|(name, at)| was.get(*name) != Some(*at));
-    changed
-        .filter_map(|(name, at)| {
-            let back = solidcraft_doc::mat_inverse(at)?;
-            Some((name.clone(), was.get(name).map_or(back, |was| solidcraft_doc::mat_mul(&back, was))))
-        })
-        .collect()
 }
 
 /// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
@@ -1297,7 +1269,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) {
         return Vec::new();
     }
-    let Ok(saved_state) = s.saved_state(saved) else { return Vec::new() };
+    let Ok(saved_state) = saved.final_state() else { return Vec::new() };
     let mut said = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
     let (opened, built, rebuilt) = (s.doc.clone(), saved.built_features(), s.model.state());
     let new = new_bodies(&opened, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
@@ -1541,9 +1513,6 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     for body in &mut saved.bodies {
         body.name = now_called(&body.name);
     }
-    let Ok(mut saved) = s.as_realigned(Arc::new(saved)).map(Arc::unwrap_or_clone) else {
-        return (Vec::new(), BTreeMap::new(), s.doc.clone());
-    };
     let (edited, worked) = (s.doc.clone(), super::working_features(s));
     let shown = early.opened.marker.unwrap_or(usize::MAX);
     let opened_with: BTreeSet<u64> = early.opened.features.iter().take(shown).map(|f| f.id).collect();
@@ -1636,7 +1605,7 @@ fn keep_bodies(
     let failing: Vec<_> = failing.into_iter().filter(|(id, _)| built.contains(id) && opened.feature(*id) == s.doc.feature(*id)).collect();
     let mut lost: Vec<(u64, Vec<String>)> = Vec::new();
     for (id, before) in &failing {
-        let Some(before) = before.clone().and_then(|before| s.as_realigned(before).ok()) else { continue };
+        let Some(before) = before else { continue };
         let now = s.model.state_before(*id);
         let mut bodies = Vec::new();
         // A body joined to another later is not in the final model by its name.
@@ -2173,8 +2142,6 @@ impl Recheck {
             // The pieces a join split a body into, named as the saved design has them.
             let to_check = solidcraft_doc::progress::watch(watched.clone(), || super::piece_names::settle(&mut opened, named.as_deref()));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
-            let shown = opened.as_realigned(shown.clone()).unwrap_or(shown);
-            let offsets_moved = opened.realigned;
             let design = opened.doc;
             let model = opened.model;
             // A cancelled rebuild may have been cut short: it is never taken.
@@ -2195,7 +2162,6 @@ impl Recheck {
                 let keep = edited.is_some() || (against.is_some() && !(differs.is_empty() && refused.is_empty() && new.is_empty())) || doubled();
                 let kept = keep.then(|| {
                     let mut on = Session::with_model(design.clone(), solidcraft_doc::Visibility::default(), model.clone());
-                    on.realigned = offsets_moved;
                     let (said, first, before) = solidcraft_doc::progress::watch(watched.clone(), || match (&edited, &against) {
                         (Some(early), _) => keep_edited(&mut on, early),
                         (None, Some(saved)) => {
@@ -2333,43 +2299,22 @@ impl Session {
         // that still holds an import exactly so takes it realigned, so taking the step never
         // brings the old body numbering back (nor makes a design with nothing unsaved unsaved).
         // A Remove whose body the file has no more changed with it.
-        let is_import = |f: &&solidcraft_doc::Feature| matches!(f.kind, FeatureKind::Import { .. });
-        // A body the file now places elsewhere has another offset, which keeps it in place, under
-        // the name its import stores for it. Its import can be as it was otherwise.
-        let mut offsets: std::collections::HashMap<u64, Vec<OffsetChange<'_>>> = std::collections::HashMap::new();
-        let mut builder: std::collections::HashMap<&String, u64> = std::collections::HashMap::new();
-        for f in realigned.features.iter().filter(is_import).filter(|f| !f.suppressed) {
-            for name in &f.body_names {
-                builder.entry(name).or_insert(f.id);
-            }
-        }
-        for (name, new) in &realigned.body_offsets {
-            let old = self.doc.body_offsets.get(name);
-            if let Some(import) = builder.get(name).filter(|_| old != Some(new)) {
-                offsets.entry(*import).or_default().push((name, old, new));
-            }
-        }
-        let moved: Vec<(&solidcraft_doc::Feature, &solidcraft_doc::Feature, Vec<OffsetChange<'_>>)> = realigned
+        let moved: Vec<(&solidcraft_doc::Feature, &solidcraft_doc::Feature)> = realigned
             .features
             .iter()
             .filter(|f| matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Remove { .. }))
-            .filter_map(|new| Some((self.doc.feature(new.id)?, new, offsets.remove(&new.id).unwrap_or_default())))
-            .filter(|(old, new, offsets)| old != new || !offsets.is_empty())
+            .filter_map(|new| self.doc.feature(new.id).filter(|old| *old != new).map(|old| (old, new)))
             .collect();
         let moved_none = moved.is_empty();
         if !moved_none {
             for step in self.undo.iter_mut().chain(&mut self.redo) {
-                if !step.doc.features.iter().any(|f| moved.iter().any(|(old, ..)| f == *old)) {
+                if !step.doc.features.iter().any(|f| moved.iter().any(|(old, _)| f == *old)) {
                     continue;
                 }
                 let mut doc = (*step.doc).clone();
                 for feature in &mut doc.features {
-                    let Some((_, new, offsets)) = moved.iter().find(|(old, ..)| feature == *old) else { continue };
-                    feature.clone_from(new);
-                    for (name, old, new) in offsets {
-                        if doc.body_offsets.get(*name) == *old {
-                            doc.body_offsets.insert((*name).clone(), **new);
-                        }
+                    if let Some((_, new)) = moved.iter().find(|(old, _)| feature == *old) {
+                        feature.clone_from(new);
                     }
                 }
                 step.doc = Arc::new(doc);
