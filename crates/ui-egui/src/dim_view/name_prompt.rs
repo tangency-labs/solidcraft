@@ -271,14 +271,29 @@ fn accept(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit) {
 }
 
 /// Name automatically, by the Sketch preference: the clicked driven dimension `constraint`, made
-/// without a name, takes the next free `dN` and that name goes in, with no prompt. It never takes
-/// the name the box already shows for the dimension being typed, which is not in the design yet.
+/// without a name, takes the next `dN` and that name goes in, with no prompt. Where that is the
+/// name the box showed for the dimension being typed, which is not in the design yet, that one
+/// goes on to the next free name, the one it gets when it is made.
 pub(super) fn name_at_once(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, constraint: &str, selection: Option<egui::text::CCursorRange>) {
-    let Some(name) = app.session.doc.free_d_names().find(|name| *name != e.param) else { return };
-    match app.run("sketch.toggle_driven", json!({"constraint": constraint, "driven": true, "name": name})) {
-        Ok(_) => insert_name(app, ctx, e, &name, selection),
-        Err(err) => app.set_status(shown_error("sketch.toggle_driven", &err), true),
+    let made = app.session.doc.has_parameter(&e.param);
+    let named = app.run("sketch.toggle_driven", json!({"constraint": constraint, "driven": true, "auto_name": true}));
+    let name = match named {
+        Ok(reply) => reply.get("param").and_then(serde_json::Value::as_str).map(str::to_string),
+        Err(err) => return app.set_status(shown_error("sketch.toggle_driven", &err), true),
+    };
+    let Some(name) = name else { return };
+    if !made && name == e.param {
+        let shown = std::mem::replace(&mut e.param, app.session.doc.next_d_name());
+        // The preview holds the new dimension under its new number too, also while the value as
+        // typed does not solve yet.
+        if let Some(draft) = e.draft.as_mut()
+            && let Some(solved) = draft.preview_doc.param(&shown).map(|p| p.expr.clone())
+        {
+            draft.baseline = app.session.doc.clone();
+            reevaluate(app, draft, &solved);
+        }
     }
+    insert_name(app, ctx, e, &name, selection);
 }
 
 /// Insert the name a driven dimension just got at the value's caret.

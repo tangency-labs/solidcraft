@@ -4092,3 +4092,42 @@ fn a_dimension_turned_driven_leaves_a_parameter_others_need() {
     assert!(own.contains("circular reference"), "{own}");
     toggled(&mut s, sketch, "used by a dimension that moves it");
 }
+
+/// An automatic driven name is numbered past the highest there is and fills no gap. What still uses
+/// a deleted driven dimension's name goes on failing and says so: no dimension made later takes the
+/// name, whose value it would silently use (#37434).
+#[test]
+fn a_deleted_driven_dimensions_name_is_not_given_away_while_it_is_used() {
+    let mut s = Session::default();
+    let sketch = plate_sketch(&mut s);
+    run(&mut s, "sketch.line", json!({"points": [[80, 0], [100, 0]], "ids": ["bar"]}));
+    run(&mut s, "sketch.line", json!({"points": [[80, 20], [110, 20]], "ids": ["rod"]}));
+    let made = run(&mut s, "sketch.dimension", json!({"entities": ["bar"], "value": 20}));
+    let driven = run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "auto_name": true}));
+    assert_eq!((&made["param"], &driven["param"]), (&json!("d3"), &json!("d4")));
+    // The gap below the highest stays.
+    run(&mut s, "sketch.delete", json!({"entities": made["created"]["dimensions"]}));
+    assert!(s.doc.param("d3").is_none());
+    assert_eq!(run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "driven": true, "auto_name": true}))["param"], "d5");
+    run(&mut s, "sketch.finish", json!({}));
+
+    // The extrude reads `d6`, which is free for a new dimension once it is deleted, but for the extrude.
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    let far = run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "driven": true, "auto_name": true}));
+    assert_eq!(far["param"], "d6");
+    run(&mut s, "sketch.finish", json!({}));
+    let block = json!({"distance": "d6 / 2", "profiles": [{"point": [15, 20]}], "body_name": "Block"});
+    let block = run(&mut s, "solid.extrude", block)["feature"].as_u64().unwrap();
+    assert!(rel(volume(&mut s), 30.0 * 40.0 * 20.0) < 1e-6);
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.delete", json!({"entities": far["created"]["dimensions"]}));
+    let mut later = Vec::new();
+    for (entity, value) in [("bar", 20), ("rod", 30)] {
+        let made = run(&mut s, "sketch.dimension", json!({"entities": [entity], "value": value}));
+        later.push(made["param"].as_str().unwrap().to_string());
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(!later.iter().any(|n| n == "d6"), "{later:?}");
+    let failed = s.model.results.iter().find(|r| r.id == block).and_then(|r| r.error.clone());
+    assert!(failed.as_ref().is_some_and(|e| e.contains("d6")), "it goes on saying what is missing: {failed:?}");
+}

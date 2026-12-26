@@ -250,8 +250,8 @@ editing, asks for a name first, suggesting one from the sketch and what the dime
 it, or Esc to go back to the value without it.
 
 To have driven dimensions named for you, turn on **Name driven dimensions automatically** in
-Preferences > Sketch. It is off by default. Each new driven dimension then gets the next free name
-from the same series as driving dimensions (`d1`, `d2`, `d3`), and clicking a driven dimension while
+Preferences > Sketch. It is off by default. Each new driven dimension then gets the next name after
+the highest in the series it shares with driving dimensions (`d1`, `d2`, `d3`), and clicking a driven dimension while
 you type a value inserts its name without asking. That names an older dimension too, when you click
 it; nothing else in a design is renamed. A driving dimension you make driven keeps its name, so what
 uses it follows the measured value. Where that can't work (something earlier than the sketch uses

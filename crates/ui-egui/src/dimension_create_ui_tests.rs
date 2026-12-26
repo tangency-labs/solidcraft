@@ -462,8 +462,8 @@ fn a_new_driven_dimension_is_named_when_the_preference_says_so() {
 
 /// With the preference on, a driven dimension made without a name is named by the click that uses
 /// it, with no prompt, and by nothing else: turning the preference on renames nothing. The value
-/// being typed goes on, for a dimension there is and for a new one, which keeps the name its box
-/// shows.
+/// being typed goes on, for a dimension there is and for a new one, whose box shows the number
+/// after the one the driven dimension took.
 #[test]
 fn a_click_names_an_older_driven_dimension_without_asking() {
     let older = || {
@@ -500,24 +500,24 @@ fn a_click_names_an_older_driven_dimension_without_asking() {
     assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "( d3) / 4");
     crate::dim_view::cancel();
 
-    // A new dimension's value: its box says d2, so the driven one takes the name after it.
+    // A new dimension's value: the driven one is named first and takes d2, which the box said, and
+    // the box goes on to d3, the name the new dimension gets.
     let (mut h, driven) = older();
     turn_on(&mut h);
     place(&mut h, &[[6., -10.]], [6., -16.]);
-    let target = h.app.session.doc.next_d_name();
-    assert!(h.widget(&format!("Dimension: {target}")).is_some());
+    assert!(h.widget("Dimension: d2").is_some());
     type_value(&mut h, "2 * ");
     h.frames(40);
     h.step(&json!({"click":{"dimension":driven}})).unwrap();
     h.frames(40);
     assert!(h.widget("Name the driven dimension").is_none(), "no prompt");
-    assert_eq!((target.as_str(), driven_names(&h)), ("d2", vec![Some("d3".to_string())]), "{:?}", h.app.status);
+    assert_eq!(driven_names(&h), [Some("d2".to_string())], "{:?}", h.app.status);
     assert!(crate::dim_view::editing(), "the new dimension's value is still open: {:?}", h.app.status);
-    assert!(h.widget(&format!("Dimension: {target}")).is_some(), "under the name it had");
+    assert!(h.widget("Dimension: d3").is_some(), "under the number after it");
     h.step(&json!({"key":"Enter"})).unwrap();
     assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
-    assert_eq!(h.app.session.doc.param(&target).unwrap().expr, "2 * d3");
-    assert!((h.app.session.doc.eval(&target, solidcraft_engine::doc::expr::Kind::Length).unwrap() - 40.).abs() < 1e-6);
+    assert_eq!(h.app.session.doc.param("d3").unwrap().expr, "2 * d2");
+    assert!((h.app.session.doc.eval("d3", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 40.).abs() < 1e-6);
     crate::dim_view::cancel();
 }
 

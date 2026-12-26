@@ -581,11 +581,29 @@ impl Document {
         self.free_d_names().next().unwrap_or_else(|| "d1".into())
     }
 
+    /// The name a driven dimension named automatically takes: `dN`, one past the highest number
+    /// there is or that an expression still refers to, so it never fills the gap a deleted one left.
+    pub fn next_driven_name(&self) -> String {
+        // Past the highest number there can be, no name is left there: then a gap serves.
+        match self.d_numbers().into_iter().max().map_or(Some(1), |highest| highest.checked_add(1)) {
+            Some(n) => format!("d{n}"),
+            None => self.next_d_name(),
+        }
+    }
+
+    /// The numbers of the `dN` names there are, and of those an expression still refers to though
+    /// what had the name is deleted: a new dimension that took one would silently give its value to
+    /// whatever still uses the name (#37434).
+    fn d_numbers(&self) -> std::collections::HashSet<u64> {
+        let referenced = self.referenced_names();
+        numbers_after("d", self.taken_names().chain(self.driven_names()).chain(referenced.iter().map(String::as_str)))
+    }
+
     /// Available model parameter names in order, including when an edit adds several inputs.
     pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
-        let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
+        let taken = self.d_numbers();
         (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
     }
 
