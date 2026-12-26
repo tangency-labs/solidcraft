@@ -43,7 +43,7 @@ pub fn read(bytes: &[u8], path: &str, mm_per_unit: f64, objects: &[String]) -> R
     }
     let stem = crate::mesh_stem(path);
     let (meshes, warnings) = match kind(path) {
-        Some("obj") => crate::obj::read_obj_faces(bytes, &stem, true)?,
+        Some("obj") => crate::obj::read_obj_faces(bytes, &stem, None)?,
         Some("stl") => {
             let (object, warnings) = crate::stl_mesh_object(bytes, path)?;
             (vec![object], warnings)
@@ -258,7 +258,9 @@ mod tests {
 
     #[test]
     fn an_obj_quad_box_comes_back_as_the_six_quads_it_was() {
-        let import = read(cube_obj(CUBE_QUADS).as_bytes(), "box.obj", 1.0, &[]).unwrap();
+        // A Form has no colour, so the material library is not looked for and nothing is said.
+        let text = format!("mtllib box.mtl\nusemtl red\n{}", cube_obj(CUBE_QUADS));
+        let import = read(text.as_bytes(), "box.obj", 1.0, &[]).unwrap();
         assert!(import.rejected.is_empty(), "{:?}", import.rejected);
         let [object] = import.objects.as_slice() else { panic!("one Form") };
         assert_eq!((object.name.as_str(), object.levels), ("Box", 2));

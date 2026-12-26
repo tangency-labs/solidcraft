@@ -11516,6 +11516,18 @@ fn failed_script(s: &mut Server, args: Value) -> Value {
     serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+/// A run that fails keeps what it had printed: the results of the checks made before the stop are
+/// not lost with the design's rollback.
+#[test]
+fn run_script_that_fails_keeps_what_it_printed() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    let r = failed_script(&mut s, json!({"source": "console.log('pairs checked', 12);\nthrow new Error('stop here');"}));
+    assert_eq!(r["output"], "pairs checked 12", "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("stop here")), "{r}");
+    let r = failed_script(&mut s, json!({"source": "throw new Error('nothing printed');"}));
+    assert!(r.get("output").is_none(), "{r}");
+}
+
 /// The run stops at the first wrong step, and no `catch` gets past it: an expectation that does not
 /// hold names the step, its line and the measured against the expected numbers, and the design goes
 /// back to where it was before the script.

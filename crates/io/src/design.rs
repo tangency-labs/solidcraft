@@ -611,6 +611,7 @@ fn write_container(
             object.insert("drawing_parts".into(), json!(parts));
         }
     }
+    doc.write_identification_slots(&mut metadata).map_err(invalid)?;
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
     doc.plugin_data.write_omissions(&mut metadata);
     let features_text = (!whole && !doc.features.is_empty()).then(|| {

@@ -102,7 +102,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("point_center")
         .contract(&POINT_CENTER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("of: ref (circular edge, sketch circle or arc, sphere or torus face); name?"),
+        .params("of: ref (circular edge, sketch circle or arc, sphere or torus face, or a flat face whose outer edge is one circle); name?"),
     CommandSpec::new("construct.point.edge_plane", "Point At Edge And Plane", crate::checked!("construct.point.edge_plane", point_edge_plane)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_edge_plane")

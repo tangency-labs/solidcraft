@@ -94,6 +94,13 @@ and segments, or **CAD diagnostics** to run a CAD check.
    reason on hover, on a Form Surface, whose points lie on the face already, and
    on a Form with a cap, a collapsed edge or an extruded trim wall, which no
    control point holds. The choice lasts for the session and is not saved in the design.
+   With Edit on Cage, **Cage only**, under More → Display, draws the faces of the cage, flat,
+   in place of the smooth surface, for a look at the cage's own shape while you work on it.
+   The faces are drawn as they are picked, and what they hide counts as behind the Form.
+   The surface's lines and the preview edges are not drawn, and a Join, Cut or Intersect
+   preview waits. The surface is drawn instead while an insertion tool or a tool's options
+   are open, or while a Shift-drag previews an extrusion, and with Edit on Surface. The choice
+   stays through those, lasts for the session and is not saved in the design.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
    In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
    Insert Point needs symmetry off; on a symmetric Form its card has a button for that.
