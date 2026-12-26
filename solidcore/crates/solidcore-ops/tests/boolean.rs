@@ -13,7 +13,7 @@ use std::io::Read as _;
 use serde_json::Value;
 use solidcore::topology::vertex::corner;
 use solidcore_ops::boolean::{
-    boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
+    boolean, imprint, imprint_edges, intersect_copies, union_all, union_all_with, union_copies,
 };
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::sweep::{extrude, join_arcs, revolve, zone_tolerance, Curve, DraftCorner, Join};
@@ -6129,6 +6129,139 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
                 // the kernel's own refusals of this family (#35904) leave the tube as it was
                 Err(e) => println!("{deg}° {call}: refused: {e}"),
                 Ok(None) => panic!("{deg}° {call}: an empty union of two solids"),
+            }
+        }
+    }
+}
+
+/// #38144: the cube [0, L]^3, L = 0.6116593665884369, met by a box turned a = 2.83e-5 rad about
+/// y and b = 5.44e-5 rad about x came back whole, 0.2288384, with no error.
+///
+/// The box's corner `o` is below the cube, and its top corner above `o` lies in the cube's top
+/// plane z = L. With u = L - o.x = 0.348082 and v = L - o.y = 0.091938 (at z = o.z), the overlap
+/// at height z is the rectangle (u - a (z - o.z)) (v + b (z - o.z)), whose integral over [0, L]
+/// is 0.0195786900 (Simpson's rule is exact for it). The box's top is a s - b t below z = L at
+/// (s, t) from the corner. Where that is positive it takes off
+/// a u^2 v / 2 - b u v^2 / 2 + b^2 v^3 / (6 a) = 9.1e-8, which leaves 0.0195785989.
+///
+/// The two tops lie within a zone tolerance (1e-5) of each other over the whole overlap, so a
+/// result may take either: the 9.1e-8 between them is inside the relative 1e-5 allowed here.
+/// The kernel may still refuse these boxes, and never returns a larger body.
+#[test]
+fn a_cube_met_by_a_slightly_turned_box_gives_their_overlap_or_is_refused() {
+    all_fixes();
+    let side = 0.611_659_366_588_436_9;
+    let want = 0.019_578_598_9;
+    let o = [
+        0.263_577_423_364_978,
+        0.519_721_581_398_957_7,
+        -0.138_500_434_469_440_83,
+    ];
+    let x = [0.999_999_999_600_029, 0.0, -2.828_324_472_445_721_5e-5];
+    let y = [
+        1.538_363_465_078_342_2e-9,
+        0.999_999_998_520_791_2,
+        5.439_133_591_107_32e-5,
+    ];
+    let up = [
+        x[1] * y[2] - x[2] * y[1],
+        x[2] * y[0] - x[0] * y[2],
+        x[0] * y[1] - x[1] * y[0],
+    ];
+    let at = |s: f64, t: f64| [0, 1, 2].map(|i| o[i] + s * x[i] + t * y[i]);
+    let (length, width) = (1.528_816_918_775_853_1, 0.310_723_619_285_228_46);
+    let corners = [
+        at(0.0, 0.0),
+        at(length, 0.0),
+        at(length, width),
+        at(0.0, width),
+    ];
+    let outline: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let cube = || make_box([0.0; 3], [side; 3]).unwrap();
+    let tool = || {
+        extrude(
+            &outline,
+            up,
+            0.750_159_802_467_562_8,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let tries = [
+        ("cube, box", boolean(cube(), tool(), BooleanOp::Intersect)),
+        ("box, cube", boolean(tool(), cube(), BooleanOp::Intersect)),
+        ("copies", intersect_copies(&cube(), &tool())),
+    ];
+    for (call, r) in tries {
+        match r {
+            Ok(Some(i)) => {
+                let v = i.volume(1e-12).unwrap();
+                assert!((v - want).abs() <= 1e-5 * want, "{call}: {v}, want {want}");
+                assert_eq!(i.solid_count().unwrap(), 1, "{call}");
+            }
+            Ok(None) => panic!("{call}: an empty intersection of two solids that overlap"),
+            Err(Error::IntersectionOutsideOperand { at }) => {
+                let out = |b: Body| b.classify_point(at).unwrap() == PointClass::Outside;
+                assert!(out(cube()) || out(tool()), "{call}: {at:?} is in both");
+            }
+            Err(e @ Error::Internal { .. }) => panic!("{call}: {e}"),
+            Err(e) => println!("{call}: refused: {e}"),
+        }
+    }
+}
+
+/// #38192: a cylinder of radius R and height 6 met by the solid between the cone z = 6 - s r and the
+/// plane z = 7, out to radius 12. The cylinder's top rim is level with the cone's apex (0, 0, 6) and
+/// with the circle where the cutter's side meets its slope, and lies 1 inside the cutter. The overlap
+/// is what is above the cone in the cylinder: the integral of 2 pi r (s r) dr from 0 to R, which is
+/// 2 pi s R^3 / 3. A rim corner read as outside the cutter once refused such a cut.
+#[test]
+fn a_rim_level_with_a_cones_apex_is_in_the_cone() {
+    use solidcore::math::det::DetMath;
+    all_fixes();
+    let turned = |section: &[[f64; 2]], start: f64| {
+        let at = |[r, z]: [f64; 2]| [r * start.det_cos(), r * start.det_sin(), z];
+        let sides: Vec<Curve> = (0..section.len())
+            .map(|i| Curve::Line {
+                start: at(section[i]),
+                end: at(section[(i + 1) % section.len()]),
+            })
+            .collect();
+        let axis = [0.0, 0.0, 1.0];
+        revolve(&sides, [0.0; 3], axis, TAU, true).unwrap()
+    };
+    for (radius, slope) in [(8.0, 0.5), (8.0, 0.7), (3.0, 1.9)] {
+        for start in [0.0, 0.3, PI] {
+            let bar = || turned(&[[0.0, 0.0], [radius, 0.0], [radius, 6.0], [0.0, 6.0]], 0.0);
+            let deep = 6.0 - slope * 10.0;
+            let cone = || {
+                turned(
+                    &[
+                        [0.0, 6.0],
+                        [10.0, deep],
+                        [12.0, deep],
+                        [12.0, 6.0],
+                        [12.0, 7.0],
+                        [0.0, 7.0],
+                    ],
+                    start,
+                )
+            };
+            let want = 2.0 * PI * slope * radius * radius * radius / 3.0;
+            for (a, b) in [(bar(), cone()), (cone(), bar())] {
+                let both = boolean(a, b, BooleanOp::Intersect);
+                let got = both.unwrap().unwrap().volume(1e-10).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-6 * want,
+                    "{radius} {slope} {start}: {got}, want {want}"
+                );
             }
         }
     }
@@ -13933,7 +14066,7 @@ fn empty_boolean_respects_coarse_vertex_tolerance() {
     .unwrap()
     .is_none());
     assert!(
-        solidcore_ops::boolean::intersect_copies(&make_plate_with_coarse_hole(), &make_plug())
+        intersect_copies(&make_plate_with_coarse_hole(), &make_plug())
             .unwrap()
             .is_none()
     );

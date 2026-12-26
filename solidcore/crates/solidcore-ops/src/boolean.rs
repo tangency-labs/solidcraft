@@ -26,11 +26,14 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{
+    brep_zone_tol_3d, clear_of_brep, skin_reach_3d, zone_tol3d, SmallTopoType,
+};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::api_queries::longest_side;
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -50,7 +53,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points_with_tolerances, Located};
+use crate::measure::{locate_points_with_tolerances, point_along_line, LocateFailure, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
@@ -286,10 +289,12 @@ fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
 /// `a` op `b` (`SmApiBoolean`) under [`Contract::Closed`]: `None` when the result is empty,
 /// [`Error::NotSolid`] when solid operands give a body that is not closed (solids touching
 /// along an edge or at a vertex are closed). An empty difference or intersection of solids is
-/// [`Error::EmptyRefuted`] where a vertex of an operand shows the result holds material.
+/// [`Error::EmptyRefuted`] where a vertex of an operand shows the result holds material, and an
+/// intersection with a vertex clear of an operand is [`Error::IntersectionOutsideOperand`].
 ///
 /// # Errors
-/// [`Error::NotSolid`]; [`Error::EmptyRefuted`]; the kernel's error.
+/// [`Error::NotSolid`]; [`Error::EmptyRefuted`]; [`Error::IntersectionOutsideOperand`]; the
+/// kernel's error.
 pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
     boolean_with(a, b, op, Contract::Closed)
 }
@@ -821,11 +826,18 @@ fn finish_or_refute_empty(
     after_boolean(k, &mut r, coarser)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
         Ok((b, outward)) => {
-            if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
-                return Ok(Done::Refused(Error::ToolMissed { at }));
-            }
-            Ok(match witnesses.piece_lost(k, &b)? {
-                Some(at) => Done::Refused(Error::PieceLost { at }),
+            // an intersection's own check first: it names a vertex of the result
+            let refused = if let Some(at) = witnesses.excess(k, &b)? {
+                Some(Error::IntersectionOutsideOperand { at })
+            } else if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
+                Some(Error::ToolMissed { at })
+            } else {
+                witnesses
+                    .piece_lost(k, &b)?
+                    .map(|at| Error::PieceLost { at })
+            };
+            Ok(match refused {
+                Some(e) => Done::Refused(e),
                 None => Done::Body(Box::new(b), outward),
             })
         }
@@ -914,9 +926,9 @@ struct WitnessCheck {
     material: bool,
 }
 
-/// The witness checks held across a boolean, which verify an empty answer and that no piece is
-/// lost ([`Witnesses::piece_lost`]), and the second operand's vertices, which verify an
-/// answer that is the first operand whole.
+/// The witness checks held across a boolean, which verify an empty answer, an intersection's body
+/// ([`Witnesses::excess`]) and that no piece is lost ([`Witnesses::piece_lost`]), and the second
+/// operand's vertices, which verify an answer that is the first operand whole.
 struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
 impl Witnesses {
@@ -1026,7 +1038,102 @@ impl Witnesses {
         }
         Done::Empty
     }
+
+    /// Not upstream (#38144): a vertex of an intersection's `result` that lies clear of one of
+    /// the operands. An intersection lies in both, so each point of it is in each operand's
+    /// material or on its boundary. A vertex located in an operand's void at [`CLEAR_OF`] times
+    /// the largest of its own tolerance and the two bodies', and at [`CLEAR_OF_SIDE`] of the longer
+    /// operand's longest side, is a point the result holds and
+    /// that operand does not (the points around it too: [`void_around`]): the result keeps material
+    /// outside it, and an intersection of the
+    /// operands was missed (a cube met by a box turned 6e-5 rad came back whole). `None` for a
+    /// difference, whose witnesses stand for the void, and for operands that are not all solids.
+    ///
+    /// The vertex is located in the operand as it was given, never in the result, so nothing
+    /// the boolean built decides it but the point itself. A vertex the operands' faces fix
+    /// lies within the tolerances of both, and is no such point.
+    ///
+    /// # Errors
+    /// Those of the vertex walk.
+    fn excess(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
+        if !self.0.iter().any(|check| check.material) {
+            return Ok(None);
+        }
+        let held = vertices(k, result)?;
+        let operands: Vec<&Brep> = self.0.iter().map(|check| &check.against).collect();
+        let side = longest_side(k, &operands)?;
+        for check in self.0.iter().filter(|check| check.material) {
+            let points: Vec<([f64; 3], f64)> = held
+                .iter()
+                .map(|&(at, tol)| {
+                    (
+                        at,
+                        clear_of_brep(k, &check.against, tol, CLEAR_OF, CLEAR_OF_SIDE, side),
+                    )
+                })
+                .collect();
+            let located = locate_points_with_tolerances(k, &check.against, &points);
+            let clear = points
+                .iter()
+                .zip(located)
+                .find(|(&(at, reach), l)| in_void(l) && void_around(k, &check.against, at, reach));
+            if let Some((&(at, _), _)) = clear {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
 }
+
+/// Whether a point was located in a void region.
+fn in_void(l: &std::result::Result<Located, LocateFailure>) -> bool {
+    matches!(
+        l,
+        Ok(Located::InRegion {
+            material: Some(false),
+            ..
+        })
+    )
+}
+
+/// Half a step each way along the three axes ([`void_around`]).
+const HALF_STEPS: [[f64; 3]; 6] = [
+    [0.5, 0.0, 0.0],
+    [-0.5, 0.0, 0.0],
+    [0.0, 0.5, 0.0],
+    [0.0, -0.5, 0.0],
+    [0.0, 0.0, 0.5],
+    [0.0, 0.0, -0.5],
+];
+
+/// Not upstream (#38144): whether the points half of `reach` from `at`, both ways along each axis,
+/// lie in the void of `b` as well. No boundary of `b` is within `reach` of a point located there at
+/// that tolerance, so its whole ball lies in one region. One point can be read wrong: a ray from it
+/// may graze a cone's apex or an edge level with it, as from the rim of a ball's flat face in the
+/// cone that chamfers it to the middle, whose apex and widest circle lie in that face's plane. Its
+/// neighbours' rays pass those by.
+fn void_around(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> bool {
+    let near: Option<Vec<_>> = HALF_STEPS
+        .into_iter()
+        .map(|step| Some((point_along_line(at, step, reach)?, 0.0)))
+        .collect();
+    let Some(near) = near else { return false };
+    locate_points_with_tolerances(k, b, &near)
+        .iter()
+        .all(in_void)
+}
+
+/// How many zone tolerances from an operand a vertex of an intersection lies before it proves
+/// the result wrong ([`Witnesses::excess`]). Two bodies meet within the sum of their two zone
+/// tolerances, so a vertex the kernel placed rightly is within two of both; twice that leaves
+/// the tolerance bands of a right result out of it.
+const CLEAR_OF: f64 = 4.0;
+
+/// How far from an operand such a vertex lies as well, as a share of the longest side of the two.
+/// On operands of 0.4 to 1.7 m turned against each other by a hair, a true corner of the
+/// intersection was located in the void of the operand it lies 0.00008 to 0.0012 mm inside of
+/// (tangency-labs/solidcraft#38192): up to a fifth of this.
+const CLEAR_OF_SIDE: f64 = 1e-5;
 
 /// Not upstream (#35905): the vertices of a union's solid operands, and the middles of their
 /// closed edges (#37969), which its result must hold.
@@ -2377,6 +2484,41 @@ mod tests {
         assert!((a.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((overlap.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// #38144: an intersection lies in both operands, so a body with a vertex clear of one is
+    /// none. The operands are the cubes [0, 2]^3 and [1, 3]^3, which share [1, 2]^3. Either
+    /// operand whole has a corner sqrt(3) from the other. The shared cube has no such corner,
+    /// nor has one a zone tolerance (1e-5) larger on every side, which is the shared cube at
+    /// that tolerance. One 1e-3 larger is outside both. A difference's witnesses say nothing.
+    #[test]
+    fn an_intersection_with_a_vertex_clear_of_an_operand_is_refuted() {
+        all_fixes();
+        let a = make_box([0.0; 3], [2.0; 3]).unwrap();
+        let b = make_box([1.0; 3], [2.0; 3]).unwrap();
+        let excess = |result: &Body, op: BooleanOp| {
+            session::run("excess", |k| {
+                let (a, b, r) = (a.lock(), b.lock(), result.lock());
+                Witnesses::of(k, &a, &b, op, Expect::SOLID)?
+                    .excess(k, &r)
+                    .map(Some)
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let grown = |by: f64| make_box([1.0 - by; 3], [1.0 + 2.0 * by; 3]).unwrap();
+        for (whole, other) in [([0.0; 3], &b), ([1.0; 3], &a)] {
+            let body = make_box(whole, [2.0; 3]).unwrap();
+            let at = excess(&body, BooleanOp::Intersect).unwrap();
+            assert_eq!(
+                other.classify_point(at).unwrap(),
+                crate::PointClass::Outside
+            );
+            assert_eq!(excess(&body, BooleanOp::Subtract), None);
+        }
+        assert_eq!(excess(&grown(0.0), BooleanOp::Intersect), None);
+        assert_eq!(excess(&grown(1e-5), BooleanOp::Intersect), None);
+        assert!(excess(&grown(1e-3), BooleanOp::Intersect).is_some());
     }
 
     /// solidcraft#37976: a result that is the first operand whole is refuted by a vertex of the

@@ -84,6 +84,13 @@ pub enum Error {
         /// The operand's vertex, or the middle of its closed edge, the result must hold.
         at: [f64; 3],
     },
+    /// An intersection of solids whose result has the vertex `at` clear of one of them, though
+    /// an intersection lies in both: the result holds material that operand does not, and an
+    /// intersection of the operands was missed (#38144).
+    IntersectionOutsideOperand {
+        /// The result's vertex that lies outside an operand.
+        at: [f64; 3],
+    },
     /// A difference or intersection of solids that came back as its first operand whole, though
     /// the vertex `at` of the second lies inside that material, where a boundary of the result
     /// must run: an intersection of the operands was missed (tangency-labs/solidcraft#37976).
@@ -901,6 +908,7 @@ impl Error {
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
+            Error::IntersectionOutsideOperand { .. } => "IntersectionOutsideOperand",
             Error::ToolMissed { .. } => "ToolMissed",
             Error::PieceLost { .. } => "PieceLost",
             Error::NotSolid => "NotSolid",
@@ -1034,6 +1042,7 @@ impl Error {
             // fault whatever its kind
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
+            | Error::IntersectionOutsideOperand { .. }
             | Error::ToolMissed { .. }
             | Error::PieceLost { .. }
             | Error::ResultBoundsNoMaterial
@@ -2220,6 +2229,10 @@ impl std::fmt::Display for Error {
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
                 "the union lost material: the operand's point ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+            ),
+            Error::IntersectionOutsideOperand { at: [x, y, z] } => write!(
+                f,
+                "the intersection is too large: its vertex ({x}, {y}, {z}) lies outside one of the operands, though an intersection lies in both: an intersection was missed"
             ),
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
@@ -3893,6 +3906,8 @@ mod remedy_tests {
             (Error::EmptyRefuted { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::UnionLostMaterial { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::IntersectionOutsideOperand { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
             // a piece was marked as void: the kernel's fault

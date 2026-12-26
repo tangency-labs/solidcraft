@@ -77,3 +77,27 @@ fn a_join_of_a_wedge_at_a_shared_corner_refused_by_0_69_0_builds_when_its_design
     let joined = volume(&mut s);
     assert!((joined - plate - wedge).abs() < 2e-4, "rebuilt: {joined} against {}", plate + wedge);
 }
+
+/// #38144: `intersect-turned-box-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 0.6117 mm cube `P`
+/// intersected with a box `T` turned about 6e-5 rad (Combine1). 0.69.0 reported success and saved
+/// the whole cube; the two share only 0.0195786.
+///
+/// Combine1 builds the overlap now. The design opens with the cube as it was saved, and the note
+/// says that `P` came out differently. Undo shows the overlap.
+#[test]
+fn a_whole_cube_saved_by_0_69_0_as_an_intersection_opens_as_saved_with_a_note() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/intersect-turned-box-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = [("P", 0.611_659_366_588_436_9_f64.det_powi(3), 6)];
+    holds(&mut s, "shown as saved", &saved);
+    assert_eq!(refusal(&s, "Combine1"), None, "0.69.0 built it");
+    let said = s.settle_recheck(true).join(" ");
+    assert_eq!(refusal(&s, "Combine1"), None, "it builds now");
+    assert!(said.contains("P came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model.state().bodies.len(), 1, "one body");
+    let (overlap, want) = (volume(&mut s), 0.019_578_598_9);
+    assert!((overlap - want).abs() <= 1e-5 * want, "rebuilt: {overlap}, want {want}");
+}

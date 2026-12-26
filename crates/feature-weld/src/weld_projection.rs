@@ -740,6 +740,12 @@ fn curved_as_found(sheets: &[&Body], picked: usize, face: usize, projections: &[
     }
 }
 
+/// How many zone tolerances wide an edge zone on curved sheets has to be to be drawn. It is cut by
+/// its outline's inner and outer wall, and where those are only a few tolerances apart the kernel
+/// can take them for one: at two (2e-5 mm) the cut kept the whole slab, over 5 mm across, for a mark
+/// of 3e-6 mm³ (#38192). At ten the zone is a ten-thousandth of a millimetre wide.
+const THIN_EDGE: f64 = 10.0;
+
 /// A projection's overall size across: a round's or a ring's outer diameter, an oval's length.
 fn overall(shape: ProjectionShape) -> f64 {
     match shape {
@@ -751,8 +757,9 @@ fn overall(shape: ProjectionShape) -> f64 {
 /// The look A marks of oval or ring projection `p` of overall size `size` at `site` on curved
 /// sheets ([`projection_weld_on`]): on each outer face, each zone is the flat zone's profile run
 /// along the line through the stack, cut from the face's footprint thickened by the marks'
-/// thickness ([`mark_slab`]); an edge zone held to the band by the room is not drawn. The spot's
-/// refusals come as [`ProjectionRefusal::AtProjection`] of projection 0.
+/// thickness ([`mark_slab`]); an edge zone held to the band by the room, or no more than
+/// [`THIN_EDGE`] wider, is not drawn. The spot's refusals come as
+/// [`ProjectionRefusal::AtProjection`] of projection 0.
 fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, tol: f64) -> Result<Vec<SpotPiece>> {
     let at = |why| ProjectionRefusal::AtProjection { projection: 0, why };
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
@@ -789,9 +796,10 @@ fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, tol: f64)
             Err(e) => return Err(at(fold_fit(e, &face_sheet, on, out, size, extent + r[3], h, sheet, face).map_err(at)?)),
         };
         for (k, zone) in ZONES.into_iter().enumerate() {
-            // a zone no wider than the zone tolerance is not drawn: an edge zone held to the band's
-            // width (no room past it, or a hair more)
-            if r[k + 1] - r[k] <= tol {
+            // a zone no wider than the zone tolerance is not drawn, nor an edge zone too thin to cut:
+            // one held to the band's width (no room past it, or a hair more)
+            let least = if zone == SpotZone::Edge { THIN_EDGE * tol } else { tol };
+            if r[k + 1] - r[k] <= least {
                 continue;
             }
             let columns = match p.shape {

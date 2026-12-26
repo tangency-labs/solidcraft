@@ -885,6 +885,25 @@ pub fn brep_material_census(brep: &Brep) -> Result<(usize, usize)> {
     Ok((solids, voids))
 }
 
+/// Not upstream (#38144): the longest side of the boxes along the axes that hold `breps`, each its
+/// own. A body whose box cannot be made adds nothing.
+///
+/// # Errors
+/// A cancellation or a spent work budget.
+pub fn longest_side(k: &Kernel, breps: &[&Brep]) -> Result<f64> {
+    let mut longest = 0.0_f64;
+    for b in breps {
+        match brep_bounding_box(k, b, false) {
+            Ok(held) => {
+                longest = longest.max(held.x_length().max(held.y_length()).max(held.z_length()));
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(longest)
+}
+
 /// Loose or tight B-rep box (`SmApiBrepBoundingBox`); missing queries are `Unported`.
 pub fn brep_bounding_box(k: &Kernel, brep: &Brep, tight: bool) -> Result<Extent3d> {
     if tight {

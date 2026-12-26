@@ -395,6 +395,65 @@ fn a_two_sided_cut_on_a_bore_half_filled_by_a_plate_clears_the_bore() {
     assert!((volume(&s, "Part") - want).abs() < 1e-6 * want, "{} vs {want}", volume(&s, "Part"));
 }
 
+/// A cone 663 mm high met by a box turned 6.6e-5 degrees, whose sides touch the cone's foot: right
+/// in SolidCraft 0.70.0 too, 107,722,262.969 mm³. A corner of the overlap 1e-3 mm or less inside the
+/// box was once read as outside it, and the right body refused for that.
+#[test]
+fn a_large_cone_met_by_a_box_turned_by_a_hair_still_intersects() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/cone_box_turned_by_a_hair_intersect.json")).unwrap();
+    let mut s = crate::session();
+    for c in script["commands"].as_array().unwrap() {
+        s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{c}: {e}"));
+    }
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let (got, want) = (volume(&s, "P"), 107_722_262.969);
+    assert!((got - want).abs() < 1e-8 * want, "{got} expected {want}");
+}
+
+/// #38144: a 0.61 mm cube intersected with a box turned 5.4e-5 rad about x and 2.8e-5 rad about y
+/// reported success and left the whole cube, 0.2288384. The overlap is 0.0195785989, by hand in
+/// solidcore-ops' `a_cube_met_by_a_slightly_turned_box_gives_their_overlap_or_is_refused`: it
+/// builds within the 9.1e-8 between the two tops, which lie within the tolerance of each other,
+/// or it is refused with both bodies as they were.
+#[test]
+fn a_cube_intersected_with_a_slightly_turned_box_builds_or_leaves_both() {
+    let side = 0.611_659_366_588_436_9;
+    let mut s = crate::session();
+    let plane = json!({
+        "origin": [0.263_577_423_364_978, 0.519_721_581_398_957_7, -0.138_500_434_469_440_83],
+        "x_dir": [0.999_999_999_600_029, 0, -2.828_324_472_445_721_5e-5],
+        "y_dir": [1.538_363_465_078_342_2e-9, 0.999_999_998_520_791_2, 5.439_133_591_107_32e-5],
+    });
+    let (length, width) = (1.528_816_918_775_853_1, 0.310_723_619_285_228_46);
+    let steps = [
+        ("solid.box", json!({"corner": [0, 0, 0], "length": side, "width": side, "height": side, "operation": "new", "body_name": "P"})),
+        ("sketch.create", json!({"plane": plane, "name": "S"})),
+        ("sketch.line", json!({"points": [[0, 0], [length, 0], [length, width], [0, width]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S", "distance": 0.750_159_802_467_562_8, "operation": "new", "body_name": "T"})),
+    ];
+    for (id, p) in steps {
+        if let Err(e) = s.execute(id, &p) {
+            panic!("{id} {p}: {e}");
+        }
+    }
+    let (cube, tool) = (volume(&s, "P"), volume(&s, "T"));
+    let r = s.execute("solid.combine", &json!({"target": "P", "tools": ["T"], "operation": "intersect"}));
+    let after = volume(&s, "P");
+    match r {
+        Ok(_) => {
+            let want = 0.019_578_598_9;
+            assert!((after - want).abs() <= 1e-5 * want, "{after}, want {want}");
+        }
+        Err(e) => {
+            println!("refused: {e:?}");
+            assert!((after - cube).abs() <= 1e-9 * cube, "{e:?}: {after}, the cube was {cube}");
+            let left = volume(&s, "T");
+            assert!((left - tool).abs() <= 1e-9 * tool, "{e:?}: {left}, the box was {tool}");
+        }
+    }
+}
+
 /// #35905, #35904: a tube of radius 1 swept 20 along x from a circle on a plane turned `deg` about
 /// z from square to the path, and a sphere of radius 1 joined at the path's far end, (20, 0, 0).
 /// At 0.5°, 0.75°, 1.5° and 2° the join reported success and left the ball alone, 4 pi / 3: the

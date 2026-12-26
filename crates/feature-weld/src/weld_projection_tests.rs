@@ -603,10 +603,20 @@ fn an_edge_zone_held_to_a_hair_past_the_band_on_curved_sheets_is_left_out() {
 /// W14 (#24180): the edge zone of a ring and of an oval on the curved shells, held by the room to
 /// the shells' edge at z = 15. A ring (4 across, 2 inside) whose outer edge lies a hair (1e-10)
 /// inside it leaves its edge zone out, as the oval does: core and band on both faces. An oval whose
-/// edge zone is half the zone tolerance wide leaves it out too; one twice the zone tolerance wide
-/// draws it, a valid mark on each face.
+/// edge zone is half the zone tolerance wide leaves it out too, and so does one twice the zone
+/// tolerance wide: its two walls are too close for the kernel to tell apart, and each end came out
+/// as the whole slab it is cut from. One 0.05 wide is drawn, a valid mark on each face.
+///
+/// The volume of each end's mark, by hand (#38192). An end is half the ring between the radii
+/// `a = 2` and `b = 2 + room` across the site's line, and the mark is what lies over it between the
+/// face, a cylinder of radius `R`, and the face moved `h = 0.006 * 4 = 0.024`, of radius `S`
+/// (50 and 49.976 below, 52.5 and 52.524 above). At `s` round the shells from the line it is
+/// `|sqrt(R^2 - s^2) - sqrt(S^2 - s^2)| = h (1 + s^2 / (2 R S))` high, to 1e-6 of it, and `s^2`
+/// has the mean `(a^2 + b^2) / 4` over the half ring, whose area is `pi (b^2 - a^2) / 2`. At
+/// `room = 0.05` that is 7.64e-3. A boundary within the zone tolerance of the mark's moves the
+/// volume by no more than that tolerance times the mark's surface: 9.4e-6.
 #[test]
-fn an_edge_zone_held_to_within_the_zone_tolerance_is_left_out_and_one_past_it_is_drawn() {
+fn an_edge_zone_too_thin_to_cut_is_left_out_and_a_wider_one_is_drawn() {
     let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
     let both: &[&Body] = &[&inner, &outer];
     let face = outer_face(&outer);
@@ -626,7 +636,26 @@ fn an_edge_zone_held_to_within_the_zone_tolerance_is_left_out_and_one_past_it_is
     let got = projection_weld_on(both, 1, face, &[oval(0.5 * tol)], None).unwrap().remove(0);
     assert_eq!((got.len(), zones(&got, "an oval's mark within the tolerance of the edge")), (14, 0), "left out");
     let got = projection_weld_on(both, 1, face, &[oval(2.0 * tol)], None).unwrap().remove(0);
-    assert_eq!((got.len(), zones(&got, "an oval's mark past the tolerance from the edge")), (22, 8), "drawn on both faces");
+    assert_eq!((got.len(), zones(&got, "an oval's mark past the tolerance from the edge")), (14, 0), "left out, too thin to cut");
+    // per face: the edge zone's two strips, the end that touches the shells' edge, the other end
+    let ends_are = |got: &[SpotPiece], room: f64| {
+        let (a, b, h) = (2.0, 2.0 + room, 0.024);
+        let half_ring = PI / 2.0 * (b * b - a * a);
+        let skin = 2.0 * half_ring + PI * (a + b) * h + 2.0 * (b - a) * h;
+        for (side, on, off) in [(SpotSide::Upper, 52.5, 52.524), (SpotSide::Lower, 50.0, 49.976)] {
+            let want = half_ring * h * (1.0 + (a * a + b * b) / (8.0 * on * off));
+            let edge: Vec<&SpotPiece> = got.iter().filter(|p| (p.side, p.zone) == (side, SpotZone::Edge)).collect();
+            assert_eq!(edge.len(), 4, "{side:?}");
+            for end in &edge[2..] {
+                let v = volume(&end.body);
+                assert!((v - want).abs() <= tol * skin, "{side:?}, room {room}: {v}, want {want}");
+            }
+        }
+    };
+    // an edge zone 0.05 wide, held to the room as well
+    let got = projection_weld_on(both, 1, face, &[oval(0.05)], None).unwrap().remove(0);
+    assert_eq!((got.len(), zones(&got, "an oval's mark held to the room")), (22, 8), "drawn on both faces");
+    ends_are(&got, 0.05);
 }
 
 /// T216: a ring and an oval on the curved shells follow both shells turned 37° about (1, 2, 3),
