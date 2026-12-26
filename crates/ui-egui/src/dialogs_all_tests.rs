@@ -107,8 +107,46 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     // One of its sides is now a curve the sketch no longer has.
     loops[0][0] = "gone".into();
     let state = h.app.session.world_state().unwrap();
-    let selection = ProfileSel::Curves { loops, sides: Vec::new() };
+    let selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() };
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
+}
+
+/// A saved curve pick whose region split at a line-arc touch refills with every recovered piece,
+/// so accepting the unchanged edit dialog does not drop the disc (#40159).
+#[test]
+fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [0, 0], "start": [5, -0.002], "end": [-5, 0]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[5, -10], [5, 0]]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sketch).unwrap();
+    let mut refilled = profile_indices(ss, &selection);
+    refilled.sort_unstable();
+    let disc = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::ZERO).unwrap();
+    let plate = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(10.0, 0.0)).unwrap();
+    let mut expected = vec![disc, plate];
+    expected.sort_unstable();
+    assert_eq!(refilled, expected);
+    // Round-tripping the refilled indices through timeline.redefine keeps both pieces.
+    let made = h.app.run("solid.extrude", json!({"sketch": sketch, "profiles": [plate], "distance": 5})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    h.app
+        .run(
+            "timeline.redefine",
+            json!({"feature": feature, "command": "solid.extrude", "params": {"sketch": sketch, "profiles": refilled, "distance": 5}}),
+        )
+        .unwrap();
+    let measure = h.app.run("inspect.measure", json!({})).unwrap();
+    let volume = measure["total"]["volume_mm3"].as_f64().unwrap();
+    let disc_area = 25.0 * std::f64::consts::PI;
+    let want = 5.0 * (175.0 - disc_area / 4.0 + disc_area);
+    assert!((volume - want).abs() < 1e-3, "got {volume}, want {want}");
 }
 
 #[test]
@@ -128,9 +166,11 @@ fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
         let curve = &state.sketch(path).unwrap().sketch.curves[0].id;
         let made = h.app.run(command, json!({"sketch":sketch,"profiles":[1,0],"distance":10,"path_sketch":path,"path":[curve]})).unwrap();
         let feature = made["feature"].as_u64().unwrap();
-        for selection in
-            [ProfileSel::Points { points }, ProfileSel::Curves { loops, sides: Vec::new() }, ProfileSel::Indices { indices: order.clone() }]
-        {
+        for selection in [
+            ProfileSel::Points { points },
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() },
+            ProfileSel::Indices { indices: order.clone() },
+        ] {
             let kind = &mut h.app.session.doc_mut().feature_mut(feature).unwrap().kind;
             match kind {
                 FeatureKind::Extrude { profiles, .. } | FeatureKind::Sweep { profiles, .. } => *profiles = selection,
@@ -512,13 +552,13 @@ fn boundary_recall_keeps_the_rows_but_not_the_curves_settings() {
     let mut h = Harness::new();
     h.app.preferences.remember_dialog_values = true;
     let mut boundary = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &mut boundary.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &mut boundary.kind else { panic!("boundary") };
     *continuity = Continuity::G2;
     *join = true;
     curves.push(CurveSetting { input: 0, body: "Sheet".into(), point: Vec3::new(5.0, 0.0, 0.0), continuity: None, strength: "2".into() });
     remember(&mut h.app, &boundary);
     let recalled = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &recalled.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &recalled.kind else { panic!("boundary") };
     assert!(*continuity == Continuity::G2 && *join, "the rows come back");
     assert!(curves.is_empty(), "{curves:?}");
 }
@@ -874,7 +914,7 @@ fn extrude_target_bodies_follow_operation_in_the_form() {
             *op = operation;
             *auto_op = false;
         }
-        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation, true);
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
         for _ in 0..2 {
             scenario::clear_handles();
             let mut out = h.ctx.run_ui(
@@ -954,7 +994,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
             *operation = 1;
         }
         d.op_auto.manual = true;
-        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1, true);
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
     };
     let cases: [(&str, &str, &str, Set); 16] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
@@ -1196,7 +1236,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Animate" => Role::Button,
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
         "Method" if command == "mesh.convert" => Role::ComboBox,
-        "Chamfer Type" | "ui.trim" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
+        "Chamfer Type" | "ui.trim" | "ui.surface_chamfer_reference" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
         _ => Role::TextInput,
     })
 }
@@ -1493,6 +1533,10 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
     let mut d = Dialog::for_command(&h.app, "mesh.reduce").unwrap();
     d.inputs[0].items = vec![Sel::Body { name: "Mesh".into() }];
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":50.0}));
+    if let Kind::MeshReduce { percentage, .. } = &mut d.kind {
+        *percentage = "12,5".into();
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":12.5}), "a decimal comma");
     if let Kind::MeshReduce { mode, count, percentage } = &mut d.kind {
         *percentage = "100".into();
         *count = "42".into();
@@ -2466,6 +2510,20 @@ form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iteration
 form_case!(surface_match, "surface.match", ["Continuity"]);
 form_case!(surface_fillet, "surface.fillet", ["Type", "Radius", "ui.trim"]);
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
+/// Surface Chamfer asks which surface is the reference only where its two sizes differ (#32436).
+#[test]
+fn surface_chamfer_asks_for_its_reference_surface_with_two_sizes_only() {
+    let of_type = |to: usize| {
+        move |d: &mut Dialog| {
+            let Kind::Surface(crate::dialogs_surface::Surf::Chamfer { ctype, .. }) = &mut d.kind else { panic!("a Surface Chamfer dialog") };
+            *ctype = to;
+        }
+    };
+    let reference = "ui.surface_chamfer_reference";
+    check_form_with("surface.chamfer", &["Chamfer Type", "Distance", "ui.trim"], &[reference, "ui.distance_2", "ui.angle"], of_type(0));
+    check_form_with("surface.chamfer", &["Chamfer Type", "Distance 1", "ui.distance_2", reference, "ui.trim"], &["ui.angle"], of_type(1));
+    check_form_with("surface.chamfer", &["Chamfer Type", "Distance 1", "ui.angle", reference, "ui.trim"], &["ui.distance_2"], of_type(2));
+}
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
 form_case!(surface_trim, "surface.trim", []);
@@ -3724,6 +3782,38 @@ fn a_reopened_parting_draft_keeps_its_explicit_plane_and_moved_kept_wall() {
     assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
 }
 
+#[test]
+fn parting_draft_dialog_shares_the_angle_until_the_other_side_is_set() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, -10]})).unwrap();
+    h.app.start("solid.parting_draft");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Plane { name: "XY".into(), feature: None });
+    h.frames(4);
+    let shared = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(shared[0].1.get("angle2").is_none());
+
+    h.step(&json!({"click": {"handle": "dialog:ui.parting_draft.other_side"}})).unwrap();
+    h.step(&json!({"text": "2 * 3 deg"})).unwrap();
+    let d = h.app.dialog.take().unwrap();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
+    let (command, params) = &commands[0];
+    assert_eq!(params["angle"], shared[0].1["angle"]);
+    assert_eq!(params["angle2"], "2 * 3 deg");
+    let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+
+    let mut edit = for_feature(&h.app, id, None).unwrap();
+    let Kind::PartingDraft { angle2, .. } = &mut edit.kind else { panic!("expected Parting Draft") };
+    assert_eq!(angle2.as_str(), "2 * 3 deg");
+    angle2.clear();
+    let commands = apply_commands(&h.app, &edit).unwrap();
+    let (command, params) = &commands[0];
+    assert!(params["params"].get("angle2").is_none());
+    h.app.run(command, params.clone()).unwrap();
+    assert!(matches!(h.app.session.doc.feature(id).unwrap().kind, FeatureKind::PartingDraft { angle2: None, .. }));
+}
+
 /// With several bodies, a planar face selected before starting Parting Draft is the parting
 /// plane, and its body is the body to draft.
 #[test]
@@ -4098,6 +4188,38 @@ fn path_pattern_dialog_sends_the_start_point_orientation_and_flip_and_reopens_wi
     }
 }
 
+/// A Pattern on Path made with `even_spacing`, opened in its dialog and OK'd, stays evenly
+/// spaced: the dialog has no step to type, and sends `even_spacing` instead of a spacing or a
+/// distance (the command refuses both together).
+#[test]
+fn path_pattern_dialog_edit_keeps_even_spacing() {
+    let mut h = fixture();
+    let d = representative(&h, "solid.pattern.path");
+    let (_, mut p) = apply_commands(&h.app, &d).unwrap().first().cloned().unwrap();
+    if let Value::Object(m) = &mut p {
+        m.remove("spacing");
+        m.remove("distance");
+        m.insert("even_spacing".into(), json!(true));
+    }
+    h.app.run("solid.pattern.path", p).unwrap();
+    let id = h.app.session.doc.features.last().map(|f| f.id).unwrap();
+    let even = |app: &SolveApp| {
+        matches!(
+            app.session.doc.feature(id).map(|f| &f.kind),
+            Some(FeatureKind::Pattern { pattern: PatternKind::Path { even_spacing: true, .. }, .. })
+        )
+    };
+    assert!(even(&h.app), "made evenly spaced");
+    let mut reopened = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(reopened.primary().is_none(), "no step to type");
+    let (cmd, full) = apply_commands(&h.app, &reopened).unwrap().first().cloned().unwrap();
+    let sent = if cmd == "timeline.redefine" { full["params"].clone() } else { full.clone() };
+    assert_eq!(sent["even_spacing"], json!(true), "{sent}");
+    assert!(sent.get("spacing").is_none() && sent.get("distance").is_none(), "{sent}");
+    h.app.run(&cmd, full).unwrap();
+    assert!(even(&h.app), "still evenly spaced after the edit");
+}
+
 /// A Pattern on Path saved before the rotation-minimising frame (no `follow_frame`), opened in
 /// its dialog and OK'd unchanged, keeps building what it built: the edit does not give it the
 /// frame. Choosing Identical there is a new choice, and gives it.
@@ -4214,7 +4336,16 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
+                listed: expanded.then_some(PickList {
+                    count,
+                    label: &label,
+                    detail: None,
+                    tone: None,
+                    missing: 0,
+                    lit: None,
+                    turn: None,
+                    rows: None,
+                }),
                 colour: None,
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
@@ -5177,7 +5308,7 @@ fn coil_and_revolve_share_axis_pick_filters_and_origin_visibility() {
     for command in ["solid.revolve", "solid.coil"] {
         h.app.dialog = Some(Dialog::for_command(&h.app, command).unwrap());
         h.app.dialog.as_mut().unwrap().active = 1;
-        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, AXIS_PICKS);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, selection::AXIS_PICKS);
         h.app.set_origin_shown(false);
         // A hidden Origin's axes come back while the axis is picked, its planes stay hidden (#28555).
         assert!(h.app.origin_visible(), "{command} offers the origin axes while its axis is picked");
@@ -6095,6 +6226,49 @@ fn every_selection_field_label_is_translated() {
         }
     }
     assert!(missing.is_empty(), "selection fields without a message: {missing:#?}");
+}
+
+/// A pick field with a purpose takes exactly that purpose's kinds, in every command's dialog, and
+/// a field that takes those kinds, or is named for the purpose, is built with its constructor:
+/// without it the field loses the filter, the hint, the axis drawn in the view and the name on its
+/// chip (#39314).
+#[test]
+fn fields_of_one_purpose_take_the_same_picks() {
+    use crate::selection::Purpose;
+    /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
+    /// with its purpose's constructor (`SelInput::axis`) instead of adding it here.
+    const EXCEPTIONS: [&str; 1] = ["construct.plane.axis_point: Axis"];
+    let kinds = |purpose| match purpose {
+        Purpose::Other => None,
+        Purpose::Axis => Some(selection::AXIS_PICKS),
+    };
+    let h = fixture();
+    let mut fields: Vec<(String, SelInput)> = Vec::new();
+    for spec in solidcraft_engine::command_specs() {
+        let Some(d) = Dialog::for_command(&h.app, spec.id) else { continue };
+        fields.extend(d.inputs.into_iter().map(|input| (format!("{}: {}", spec.id, input.label), input)));
+    }
+    let mut axes: Vec<&str> = fields.iter().filter(|(_, input)| input.is_axis()).map(|(field, _)| field.as_str()).collect();
+    axes.sort_unstable();
+    assert_eq!(
+        axes,
+        ["construct.plane.at_angle: Axis", "solid.coil: Axis", "solid.pattern.circular: Axis", "solid.revolve: Axis", "surface.revolve: Axis"],
+        "the axis fields a command's window opens with"
+    );
+    // Fields a window shows for one of its types only.
+    for (mode, name) in crate::dialogs_move::TYPES.iter().enumerate() {
+        fields.extend(crate::dialogs_move::inputs(mode).into_iter().map(|input| (format!("solid.move, {name}: {}", input.label), input)));
+    }
+    let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    switch_pattern_type(&mut pattern, &h.app.session, 0, 1);
+    fields.extend(pattern.inputs.into_iter().map(|input| (format!("solid.pattern.rectangular, Circular: {}", input.label), input)));
+
+    let differs = |input: &SelInput| match kinds(input.purpose) {
+        Some(accept) => input.accept != accept,
+        None => input.label == "Axis" || kinds(Purpose::Axis) == Some(input.accept),
+    };
+    let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();
+    assert_eq!(found.into_iter().collect::<Vec<_>>(), EXCEPTIONS, "fields that differ from their purpose, or are built without its constructor");
 }
 
 #[test]
@@ -7963,6 +8137,13 @@ fn parting_draft_s_advice_names_the_features_to_move_it_before() {
     // The 12-22 wording review (#32671) reworded these two; they read "Keep them undrafted." and "Keep them
     // undrafted if the mold won't lock the pattern, or check the parting plane." (C55, #35612: before that,
     // "Keep them undrafted, or check the parting plane.")
+    let sides = RefusedHead::Parting { positive_groups: 1, positive: 3.0, negative: 7.0 };
+    let text = |why, index| crate::dialogs::refused_group_text(&plain(why), sides, index);
+    assert_eq!(text(RefusedWhy::DraftedLess, 0).1, advice(plain(RefusedWhy::DraftedLess)));
+    assert!(text(RefusedWhy::DraftedLess, 1).1.contains("at least 7°"));
+    let (reason, help) = text(RefusedWhy::KeptTangent, 1);
+    assert!(!reason.contains('°'));
+    assert!(help.contains("Remove the listed faces from Keep undrafted"), "{help}");
     assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Keep undrafted.");
     assert_eq!(
         advice(plain(RefusedWhy::Undercut)),
@@ -8102,4 +8283,84 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let first = scenario::rect_of("dialog:extent1").unwrap();
     let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
+}
+
+/// Audit what a command can open, even when the current selection cannot
+/// seed its dialog. Keep the exceptional routes beside the audit, since
+/// changing SolveApp::interactive would also change runtime dispatch.
+fn can_start_tool(app: &crate::SolveApp, id: &str) -> bool {
+    use crate::brush_3d;
+
+    // Dialog::for_command needs an existing stroke, text, gear or standard part.
+    matches!(id, brush_3d::EDIT | brush_3d::SCALE | "sketch.edit_text" | "sketch.move" | "gear.edit" | "parts.resize")
+        // SolveApp::start_with_variant_memory can delegate to another command
+        // or enter a tool directly, before the ordinary constructors run.
+        || matches!(
+            id,
+            "solid.press_pull" | "timeline.delete" | "edit.repeat" | "sketch.create3d" | brush_3d::ERASE
+                | "occurrence.move" | "drawing.sheet_sketch" | "drawing.sketch.create"
+                | "appearance.paint" | "appearance.pick_up"
+                | "sketch.insert_airfoil" | "sketch.insert_dxf" | "sketch.insert_svg" | "sheet.export_dxf"
+        )
+        || crate::drawing_workspace::can_open_options(id)
+        // The always-visible Sketch tab can first ask for a sketch plane.
+        || solidcraft_engine::find_command(id)
+            .and_then(crate::workspace::destination)
+            .is_some_and(|(tab, panel)| tab == "SKETCH" && matches!(panel, "CREATE" | "REFERENCE"))
+        || app.interactive(id)
+}
+
+#[test]
+fn command_registry_rejects_conditional_dialogs_and_delegated_tool_starts() {
+    use solidcraft_ui_intent::form::registration::{self, Registration};
+
+    let h = Harness::new();
+    let invalid: &[(&str, registration::Definition)] = &[
+        ("sketch.edit_ink", || Ok(Registration::NonInteractive { command: "sketch.edit_ink", reason: "no stroke selected" })),
+        ("sketch.scale_ink", || Ok(Registration::NonInteractive { command: "sketch.scale_ink", reason: "no stroke selected" })),
+        ("solid.press_pull", || Ok(Registration::NonInteractive { command: "solid.press_pull", reason: "delegates to another tool" })),
+    ];
+    for &(command, definition) in invalid {
+        let error = registration::audit([command], "", &[definition], |_| None, |id| can_start_tool(&h.app, id)).unwrap_err();
+        assert_eq!(error, format!("{command}: invalid non-interactive classification"));
+    }
+    for id in ["gear.edit", "parts.resize", "sketch.edit_text", "sketch.create3d", "occurrence.move", "solid.extrude", "sketch.line"] {
+        assert!(can_start_tool(&h.app, id), "{id}");
+    }
+    assert!(!can_start_tool(&h.app, "view.fit"));
+}
+
+#[test]
+fn command_registry_requires_classified_tool_modes_and_inputs() {
+    use solidcraft_ui_intent::form::registration;
+
+    let h = Harness::new();
+    let commands = solidcraft_engine_app::command_specs();
+    // Tools that were in review before definitions were required: exempt once they land. The list
+    // only shrinks (`cargo xtask ui-modules`), so every later tool gets the full check.
+    // An entry whose command isn't here, or has its definition by now, is passed over.
+    let defined: Vec<&str> = (crate::tools::REGISTRATIONS.iter().filter_map(|definition| definition().ok()))
+        .map(|entry| match entry {
+            registration::Registration::Interactive { command, .. } | registration::Registration::NonInteractive { command, .. } => command,
+        })
+        .collect();
+    let landed = |id: &&str| commands.iter().any(|spec| spec.id == *id) && !defined.contains(id);
+    let in_review = include_str!("../../../xtask/viewport-tools-in-review.txt").lines().filter(landed);
+    // So are the commands that were in review then and open no tool: one that does needs its definition.
+    let no_tool: Vec<&str> = include_str!("../../../xtask/viewport-commands-in-review.txt").lines().filter(landed).collect();
+    for id in &no_tool {
+        assert!(!can_start_tool(&h.app, id), "{id} can open a tool: remove it from xtask/viewport-commands-in-review.txt and add its definition");
+    }
+    let exempt = include_str!("../../../xtask/viewport-legacy.txt").lines().chain(in_review).chain(no_tool).collect::<Vec<_>>().join("\n");
+    let report = registration::audit(
+        commands.iter().map(|spec| spec.id),
+        &exempt,
+        crate::tools::REGISTRATIONS,
+        |id| solidcraft_engine_app::find_command(id)?.contract.map(|contract| contract.input_schema().as_value().clone()),
+        |id| can_start_tool(&h.app, id),
+    )
+    .unwrap_or_else(|missing| panic!("{missing}"));
+    for note in report {
+        eprintln!("Viewport registration: {note}");
+    }
 }
