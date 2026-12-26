@@ -31,7 +31,7 @@ const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
 const ARM: &str = "an angle's line is an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}) or {axis: a cylinder or cone face}";
 const CORNER: &str = "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc}, {midpoint: a straight edge}, \
-                      {extreme: a circle or an arc, side: low or high} or {intersection: {a, b}}, with path?";
+                      {slot_centre: a round end of a slot}, {extreme: a circle or an arc, side: low or high} or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
 const ATTACH_PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}, each as add takes it, path? included";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
@@ -198,7 +198,14 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
     if let Some(p) = params::vec3(v) {
         return Ok(CornerParam { pick: CornerPick::Point(p), path: Vec::new() });
     }
-    let o = keys(v, &["point", "edges", "centre", "intersection", "midpoint", "extreme", "side", "path"], CORNER)?;
+    let o = keys(v, &["point", "edges", "centre", "intersection", "midpoint", "extreme", "side", "slot_centre", "path"], CORNER)?;
+    // A slot's centre (#38838) is given by either of its round ends, on the point's body too.
+    if let Some(edge) = o.get("slot_centre") {
+        if o.keys().any(|k| k != "slot_centre" && k != "path") || edge.get("path").is_some() {
+            return Err(CORNER.to_string());
+        }
+        return Ok(CornerParam { pick: CornerPick::SlotCentre(edge_pick(edge)?), path: path(o.get("path"))? });
+    }
     let has_outer_path = o.get("path").is_some();
     let path = path(o.get("path"))?;
     if o.contains_key("extreme") || o.contains_key("side") {

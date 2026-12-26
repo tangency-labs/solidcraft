@@ -688,6 +688,19 @@ pub fn has_pickable_lines(s: &Session, view: u64) -> bool {
 
 /// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
 fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, prefer_hidden: bool) -> Result<Option<LineHit>> {
+    Ok(lines_in(s, sheet, point_mm, band_mm, draw, prefer_hidden, true)?.into_iter().next())
+}
+
+/// Every line of the view under `point_mm` within `band_mm`, nearest first (the first is [`line_at`]'s),
+/// drawing the sheet's views out of date first when `draw`. A filleted edge draws strokes almost on top
+/// of each other, so a tool that can use only some of them (Center Mark) takes the nearest it can.
+pub fn lines_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Vec<LineHit>> {
+    lines_in(s, sheet, point_mm, band_mm, draw, false, false)
+}
+
+/// With `prefer_hidden`, the first is the hidden line there, when there is one. `only_first` leaves out
+/// the others.
+fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, prefer_hidden: bool, only_first: bool) -> Result<Vec<LineHit>> {
     let d = s.drawing(CMD)?.clone();
     let answer = if draw {
         extract(s, sheet)?;
@@ -697,17 +710,17 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
         extract(s, sheet)?
     };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
-    let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
+    let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(Vec::new()) };
     // Following the pointer, a view out of date has no lines until it is drawn beside the window.
     // A drawing held until it is updated draws nothing meanwhile: there, as for a click, the lines
     // picked are those the view shows, of the model as it was.
     let drawing_soon = !draw && !held(s, &d) && answer.stale.contains(&view);
     if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
-    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
-    let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(None) };
+    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(Vec::new()) };
+    let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(Vec::new()) };
     // The group is centred on the view, as it was drawn.
     // Break marks and section outlines can touch a genuine model edge. Only strokes with a
     // model source compete for a model pick, even when a decoration is painted over that edge.
@@ -722,26 +735,35 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     } else {
         None
     };
-    let Some((at, distance_mm)) = hidden.or_else(|| owners.nearest(&group.items, point, band_mm)) else { return Ok(None) };
-    let Some((shown, source)) = owners.items.get(at).copied().flatten() else { return Ok(None) };
-    let Some(Item::Stroke { path, .. }) = group.items.get(at) else { return Ok(None) };
-    let (shown, source, distance_mm, path) = if prefer_hidden
-        && hidden.is_none()
-        && let Some((back, edge, seg, distance)) = owners.covered_under(shown, point, band_mm, distance_mm)
-    {
-        (back, edge, distance, shifted(&[seg], centre))
-    } else {
-        (shown, source, distance_mm, shifted(path, centre))
+    let found = match hidden {
+        Some(line) => vec![line],
+        None if only_first => owners.nearest(&group.items, point, band_mm).into_iter().collect(),
+        None => owners.within(&group.items, point, band_mm),
     };
-    let Some(body) = owners.bodies.get(shown).cloned() else { return Ok(None) };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
-    let under = match source {
-        Source::Silhouette { face } => edge_under_outline(s, entry, &body, face, &shifted(&path, Vec2::ZERO - centre), point, draw),
-        Source::Edge { .. } => None,
-    };
-    // Only a tangent edge is left undrawn under an outline: a drawn edge covers it.
-    let source = under.map_or(source, |edge| Source::Edge { edge, tangent: true });
-    Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
+    let mut lines = Vec::new();
+    for (at, distance_mm) in found {
+        let Some((shown, source)) = owners.items.get(at).copied().flatten() else { continue };
+        let Some(Item::Stroke { path, .. }) = group.items.get(at) else { continue };
+        // Moved as the sheet draws it ([`moved`]).
+        let (shown, source, distance_mm, path) = if prefer_hidden
+            && hidden.is_none()
+            && let Some((back, edge, seg, distance)) = owners.covered_under(shown, point, band_mm, distance_mm)
+        {
+            (back, edge, distance, shifted(&[seg], centre))
+        } else {
+            (shown, source, distance_mm, shifted(path, centre))
+        };
+        let Some(body) = owners.bodies.get(shown).cloned() else { continue };
+        let under = match source {
+            Source::Silhouette { face } => edge_under_outline(s, entry, &body, face, &shifted(&path, Vec2::ZERO - centre), point, draw),
+            Source::Edge { .. } => None,
+        };
+        // Only a tangent edge is left undrawn under an outline: a drawn edge covers it.
+        let source = under.map_or(source, |edge| Source::Edge { edge, tangent: true });
+        lines.push(LineHit { view, body, source, distance_mm, path, turn });
+    }
+    Ok(lines)
 }
 
 /// How near on paper, in mm, a model edge lies to a torus's outline to run along it.
@@ -1638,6 +1660,25 @@ impl Owners {
             }
         });
         best
+    }
+
+    /// Every model stroke within `band` of `point` and how far each is, nearest first: of two as near, the
+    /// one painted later first. The first is [`Owners::nearest`]'s.
+    fn within(&self, items: &[Item], point: Vec2, band: f64) -> Vec<(usize, f64)> {
+        let mut found: Vec<(usize, f64)> = Vec::new();
+        self.pick_runs(items, point, band, |first, count| {
+            let Some(rest) = items.get(first..) else { return };
+            for (i, item) in rest.iter().take(count).enumerate() {
+                let at = first + i;
+                if self.items.get(at).is_some_and(Option::is_some)
+                    && let Some((_, distance)) = nearest_indexed_stroke(std::iter::once((at, item)), point, band)
+                {
+                    found.push((at, distance));
+                }
+            }
+        });
+        found.sort_by(|(a, near_a), (b, near_b)| near_a.total_cmp(near_b).then(b.cmp(a)));
+        found
     }
 
     /// Visit candidate runs by start and length. Keep small views on the scan and bound the
