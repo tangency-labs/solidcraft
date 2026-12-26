@@ -324,6 +324,10 @@ pub struct OffsetExecutive {
     /// and of an inset shell's edges where a wall tangent to an open face has an offset that
     /// crosses the open face ([`Self::record_open_face_crossings`]).
     crossing_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#38166): the original vertices that open into two in a local
+    /// operation beside a crossing edge, joined by the section of its curved face by a face
+    /// beside it (`offset_geometry_creation.rs`, `opening_corner`).
+    pub(super) opened_corners: BTreeSet<VertexId>,
     /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
     /// convex round thinner than the wall), mated across instead of offset
     /// (`m_sCollapsedFaces`).
@@ -617,6 +621,7 @@ impl OffsetExecutive {
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
             crossing_edgeuses: BTreeSet::new(),
+            opened_corners: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
@@ -1238,6 +1243,7 @@ impl OffsetExecutive {
         self.edge_bounds.clear();
         self.covered_recesses.clear();
         self.crossing_edgeuses.clear();
+        self.opened_corners.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
         self.closed_edgeuses.clear();

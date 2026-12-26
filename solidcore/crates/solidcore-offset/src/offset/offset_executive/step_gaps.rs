@@ -1277,7 +1277,12 @@ impl OffsetExecutive {
         let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
         let chord = BSplineCurve::create_line_segment(3, vertex_point, gap_end)?;
         let exact = self.create_offset_solid();
-        let straight = chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
+        // At a corner a local operation opened beside a crossing tangent edge
+        // (solidcraft#38166) the segment is the edge two of the four faces meet along, one of
+        // them curved: a plane holds the chord, the other face does not, and closes its gap with
+        // their section. Both take the section.
+        let opened = original_vertex.is_some_and(|v| self.opened_corners.contains(&v));
+        let straight = !opened && chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
 
         // The segment, from the vertex to the gap end, joined at the gap end: the face's
         // section by the offset face that holds both ends (#21215), straight where the chord
@@ -1415,8 +1420,12 @@ impl OffsetExecutive {
         output.vertex.ok_or_else(|| null("split without vertex"))?;
         // (#29124) the split keeps `e` for one part: where that is the segment (its end at the
         // vertex), the original edge uses `e`'s uses are the offset of go to the other part,
-        // the offset edge a sheet's side wall is built on (a thickened sheet only)
-        if let Some([kept, rest]) = output.edges.filter(|_| self.create_offset_solid()) {
+        // the offset edge a sheet's side wall is built on (a thickened sheet, and an opened
+        // corner: the edge's other end can be one too, found by the edge it is the offset of)
+        if let Some([kept, rest]) = output
+            .edges
+            .filter(|_| opened || self.create_offset_solid())
+        {
             let mut kept_is_segment = false;
             for x in edge::vertices(b, kept, None)?.into_iter().flatten() {
                 kept_is_segment |= b.vertex(x)?.point.distance(vertex_point) <= tol;
@@ -4311,6 +4320,10 @@ impl OffsetExecutive {
             // a corner no face moves at stays one point, and testing it extends its faces, which
             // a corner patch may not allow (solidcraft#34784)
             if self.keeps_vertex(original, v0)? {
+                continue;
+            }
+            // (solidcraft#38166) the mates of its edges ended them at its two new corners
+            if self.opened_corners.contains(&v0) {
                 continue;
             }
             if let Some(split) = corner_split(original, b, v0, &sheet_of, tol)? {

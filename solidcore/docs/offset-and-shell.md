@@ -795,7 +795,32 @@ cardinal axis is), the cut is on the kept face's side: the kept round is not con
 its old edge, and the moved one runs on to meet it. Any other pair of curved faces, or a step
 of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified`). An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
-is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`), unless
+the corner opens there.
+
+**A corner that opens beside a crossing tangent edge.** Four faces meet in one point where a rib
+as long as the flat it stands on ends on the line where the flat runs into a round: the flat, the
+round, the rib's side and its end. With the flat kept and the round grown they no longer do, and
+the vertex opens into two with an edge between them (`opening_corner`,
+`offset_geometry_creation.rs`). The crossing edge ends on the rib's side, the new edge is an arc
+of the round on that side, and the edges of the rib's end stop where the round meets the side.
+
+Both corners have to go back to the old vertex as the move goes to nothing. The plane and the
+round cross at a distance d from the old edge that goes with the root of the move, and the other
+faces move with the move itself. A face with normal n through the vertex so cuts the crossing
+edge d |n·w| / |n·t| along the old edge from the vertex, with w across the old edge and t along
+it. The corner opens this way where that is less for the face beside the flat than for the face
+beside the round. The choice depends on the input alone, not on the angle or the hinge.
+
+It opens only where the crossing edge and the edge across the vertex are both convex and the other
+two concave, or the other way round (a slot in the wall of a pocket). A groove in the rib's place
+has its side facing the other way: it cannot cover the step between the two corners, and the draft
+stays refused. The old edge has to be straight. The loops of the two faces along the new edge are
+closed on their section, not its chord (`close_loop_gap`, `step_gaps.rs`).
+
+A plane parallel to a cone's axis cuts it along one hyperbola, on both sides of the old edge. A
+neighbour's surface cuts that curve once on each side, equally far from the old vertex. Beside a
+straight old edge the mate takes the cut on the side the edge lies on (`trim_extended_edge_ends`).
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the

@@ -1627,6 +1627,12 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn note_opened_corner(&mut self, vertex: Handle) {
+        if let Object::Topology(Arena::Original, EntityRef::Vertex(v)) = vertex.object {
+            self.inner.opened_corners.insert(v);
+        }
+    }
+
     fn note_dropped_end(&mut self, original: Handle, vertex: Handle) {
         if let (
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)),
