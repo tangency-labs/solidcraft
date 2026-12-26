@@ -496,6 +496,14 @@ impl Body {
         refused("the edges of the body as polylines")
     }
 
+    /// One edge as a polyline.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edge_polyline(&self, _edge: usize, _t: &MeshTolerance) -> Result<Vec<Vec3>> {
+        refused("an edge of the body as a polyline")
+    }
+
     /// Where the line through `through` along `direction` meets face `face_index`.
     ///
     /// # Errors

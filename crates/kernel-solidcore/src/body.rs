@@ -4625,6 +4625,16 @@ impl Body {
         self.each_edge(tol, |_, _, points| points)
     }
 
+    /// Edge `edge` (its index in the record) as the polyline the mesher draws it by at `t`, without
+    /// sampling the body's other edges: its own curve's points, its ends at its vertices. A face
+    /// too crowded for `t` can have it drawn by fewer points in the mesh.
+    #[track_caller]
+    pub fn edge_polyline(&self, edge: usize, t: &MeshTolerance) -> Result<Vec<Vec3>> {
+        self.require_brep("an edge's polyline")?;
+        let points = solidcore_tess::edge_curve_points(self.record(), edge, *t, self.size()).map_err(crate::tess_error)?;
+        Ok(points.into_iter().map(Into::into).collect())
+    }
+
     /// Each edge's two ends, in record order: the first and last points of its
     /// [`Body::edge_polylines`] polyline, the curve at the ends of its interval, without sampling
     /// the curve between them. `tol` is the polylines' chord, which only a mesh body's edges read;

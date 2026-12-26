@@ -3142,18 +3142,10 @@ fn point_on_edge(body: &crate::ModelBody, index: usize, near: Vec3) -> Result<Op
 }
 
 /// The points a 3D wire of edge `index` of the solid `body` runs through: on the edge's exact
-/// curve, its chords within the body's display tolerance of it. The first and the last are the
-/// edge's vertices, where the wires of the edges beside it end too.
+/// curve, at the tolerance the body is displayed at, from vertex to vertex.
 fn edge_wire_points(body: &crate::ModelBody, index: usize) -> Option<Vec<Vec3>> {
-    let mut points = body.body.edge_polylines(body.display_tol()).ok()?.into_iter().nth(index)?;
-    let [start, end] = body.body.topology().edge_vertices(index)?.map(|v| body.body.vertex_point(v as usize));
-    if let (Some(first), Some(start)) = (points.first_mut(), start) {
-        *first = start;
-    }
-    if let (Some(last), Some(end)) = (points.last_mut(), end) {
-        *last = end;
-    }
-    Some(points)
+    let shown = solidcraft_kernel::MeshTolerance { chord: body.display_tol(), angle: Some(crate::kernel::DISPLAY_ANGLE) };
+    body.body.edge_polyline(index, &shown).ok()
 }
 
 /// An edge found by its persistent name: edge `index` of `body`, with the link's point `near`
