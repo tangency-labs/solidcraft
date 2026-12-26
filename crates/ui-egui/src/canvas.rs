@@ -791,6 +791,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             return;
         }
     }
+    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+        crate::dialogs_move::paint_preview(app, &d, painter, proj, pos);
+    }
     if matches!(d.kind, Kind::TransformFace { .. }) {
         if let Some(t) = crate::dialogs::transform_face::triad(app, &d)
             && let Some(g) =
