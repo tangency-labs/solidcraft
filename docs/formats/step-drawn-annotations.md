@@ -13,4 +13,12 @@ Most programs also write each annotation as a drawing: lines and filled triangle
 | `POLYLINE`, `CIRCLE`, `ELLIPSE` | trimmed curves, splines and other curves |
 | `DRAUGHTING_MODEL_ITEM_ASSOCIATION` to a shape aspect, datum, dimension or tolerance | |
 
-Limits for each file: 10,000 drawings, 1,000,000 points, 2,000,000 triangles, 32 sets inside each other and names of 1,000 characters. A drawing over a limit, with a wrong index or with a set that holds itself is left out and named; the part and the other drawings still come in.
+Limits for each file, each said in `not_read`:
+
+- 10,000 drawings. The rest is not read, and one line says how many the file has.
+- 1,000,000 points and 2,000,000 triangles in all drawings together, and 32 sets inside each other. A drawing that passes one of these is left out and named; later ones that fit still come in.
+- Names of 1,000 characters. A longer name is cut, and the drawing comes in.
+- The work of reading: about 20,000,000 list entries. From the drawing that passes it on, all are left out; one line names that drawing and says how many follow it.
+- 1,000 lines in `not_read`. One more line says how many are missing.
+
+A drawing with a wrong index or with a set that holds itself is left out and named. The part always comes in.

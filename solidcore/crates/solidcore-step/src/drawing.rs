@@ -33,7 +33,7 @@ const MAX_TEXT: usize = 1_000;
 /// The work one file's drawings may cost, in list entries looked at. Drawings may share what they
 /// hold, so the file's size does not bound the work.
 const MAX_STEPS: usize = 20_000_000;
-/// What one item of a set costs, and one view or one face of a drawing.
+/// What one item of a set costs, or one pair a record links, and one view or one face of a drawing.
 const ITEM_STEPS: usize = 8;
 const LINK_STEPS: usize = 20;
 /// Most lines of [`Drawings::not_read`].
@@ -212,8 +212,11 @@ impl<'a> File<'a> {
                 linked.push(id);
             } else if e.has("GEOMETRIC_ITEM_SPECIFIC_USAGE") || e.has("ITEM_IDENTIFIED_REPRESENTATION_USAGE") {
                 let p = own(e, "ITEM_IDENTIFIED_REPRESENTATION_USAGE", 0);
-                for aspect in refs(p.get(2)) {
-                    file.usages.entry(aspect).or_default().extend(refs(p.get(4)));
+                // Over the limit it is left out; the first drawing says so.
+                if file.pairs(p.get(2), p.get(4)).is_ok() {
+                    for aspect in refs(p.get(2)) {
+                        file.usages.entry(aspect).or_default().extend(refs(p.get(4)));
+                    }
                 }
             } else if e.has("GLOBAL_UNIT_ASSIGNED_CONTEXT") {
                 file.fallback = file.fallback.or(Some(id));
@@ -311,11 +314,9 @@ impl<'a> File<'a> {
                 }
             }
             let mut shown: BTreeSet<u64> = items.iter().filter_map(|i| annotation.get(i)).copied().collect();
-            if shown.is_empty() {
-                // A view may list only the planes its annotations lie on.
-                let listed: BTreeSet<u64> = items.iter().copied().collect();
-                shown = listed.iter().filter_map(|i| on_plane.get(i)).flatten().map(|e| annotation.get(e).copied().unwrap_or(*e)).collect();
-            }
+            // A plane a view lists shows the annotations that lie on it.
+            let planes: BTreeSet<u64> = items.iter().copied().filter(|i| on_plane.contains_key(i)).collect();
+            shown.extend(planes.iter().filter_map(|i| on_plane.get(i)).flatten().map(|e| annotation.get(e).copied().unwrap_or(*e)));
             // Over the limit nothing is read, which is said once.
             if self.step(shown.len().saturating_mul(LINK_STEPS + name.len())).is_err() {
                 return;
@@ -339,6 +340,10 @@ impl<'a> File<'a> {
                 *lost_models.entry(model).or_default() += 1;
             }
             let context = model.and_then(|m| ex.get(m)).and_then(|m| own(m, "REPRESENTATION", 0).get(2)).and_then(Param::as_ref_id);
+            // Over the limit it is left out; the first drawing says so.
+            if self.pairs(p.get(2), p.get(4)).is_err() {
+                continue;
+            }
             for item in refs(p.get(4)) {
                 match ex.get(item) {
                     None => self.say(format!("link #{id}: the annotation it names, #{item}, is not in the file")),
@@ -366,9 +371,9 @@ impl<'a> File<'a> {
         }
     }
 
-    /// Takes `n` steps of the work one file may cost.
+    /// Takes `n` steps of the work one file may cost. Once it is used up, nothing more is read.
     fn step(&mut self, n: usize) -> R<()> {
-        match self.steps.checked_sub(n) {
+        match self.steps.checked_sub(n).filter(|_| self.steps > 0) {
             Some(left) => {
                 self.steps = left;
                 Ok(())
@@ -378,6 +383,11 @@ impl<'a> File<'a> {
                 Err("the file's drawings take too much work to read".into())
             }
         }
+    }
+
+    /// Takes the work of putting each entity `a` names with each one `b` names, before it is done.
+    fn pairs(&mut self, a: Option<&Param>, b: Option<&Param>) -> R<()> {
+        self.step(refs(a).count().saturating_mul(refs(b).count()).saturating_mul(ITEM_STEPS))
     }
 
     /// `text` as it is kept: cut, and said so, when it is longer than [`MAX_TEXT`] characters.
@@ -439,7 +449,21 @@ impl<'a> File<'a> {
                 kind = ex.get(set).map(name_of).unwrap_or("");
             }
             if is_placeholder(e) {
-                place = place.or_else(|| placeholder_frame(&walk.reader, ex, set));
+                if place.is_some() {
+                    continue;
+                }
+                let elements = ex.get(set).map_or(0, |e| refs(own(e, "GEOMETRIC_SET", 1).first()).count());
+                read = walk.file.step(elements.saturating_mul(ITEM_STEPS));
+                if read.is_err() {
+                    break;
+                }
+                match placeholder_frame(&walk.reader, ex, set) {
+                    Ok(at) => place = at,
+                    Err(why) => {
+                        let line = format!("{}: its place cannot be read: {why}", walk.file.called(id));
+                        walk.file.say(line);
+                    }
+                }
                 continue;
             }
             has_drawing = true;
@@ -488,12 +512,12 @@ impl<'a> File<'a> {
             if !seen.insert(id) {
                 continue;
             }
+            let geometry = self.usages.get(&id).map_or(0, Vec::len);
+            let next: usize = [&self.related, &self.datum_features].into_iter().filter_map(|m| m.get(&id)).map(Vec::len).sum();
+            self.step((1 + geometry + next).saturating_mul(LINK_STEPS))?;
             let geometry = self.usages.get(&id).map_or(&[][..], Vec::as_slice);
             faces.extend(geometry.iter().filter(|g| ex.get(**g).is_some_and(|g| g.name().ends_with("FACE"))));
-            let next = [&self.related, &self.datum_features].into_iter().filter_map(|m| m.get(&id)).flatten();
-            let before = queue.len();
-            queue.extend(next);
-            let cost = (1 + geometry.len() + (queue.len() - before)).saturating_mul(LINK_STEPS);
+            queue.extend([&self.related, &self.datum_features].into_iter().filter_map(|m| m.get(&id)).flatten());
             if let Some(e) = ex.get(id) {
                 match data_kind(e) {
                     // (name, description, magnitude, what it is on)
@@ -507,7 +531,6 @@ impl<'a> File<'a> {
                     _ => {}
                 }
             }
-            self.step(cost)?;
         }
         Ok(faces.into_iter().collect())
     }
@@ -535,15 +558,26 @@ fn plane_frame(reader: &Reader, ex: &Exchange, id: u64) -> R<Frame> {
     reader.frame(at).map(frame_of)
 }
 
-/// Where a placeholder's set `id` puts it.
-fn placeholder_frame(reader: &Reader, ex: &Exchange, id: u64) -> Option<Frame> {
-    let e = ex.get(id)?;
-    let mut elements = refs(own(e, "GEOMETRIC_SET", 1).first());
-    elements.find_map(|i| {
-        let e = ex.get(i)?;
-        let at = if e.name() == "AXIS2_PLACEMENT_3D" { i } else { position_of(e)? };
-        reader.frame(at).ok().map(frame_of)
-    })
+/// Where a placeholder's set `id` puts it: the first placement in it that reads. `None` when it
+/// holds none, and why when the ones it holds do not read.
+fn placeholder_frame(reader: &Reader, ex: &Exchange, id: u64) -> R<Option<Frame>> {
+    let e = ex.get(id).ok_or_else(|| format!("#{id} is not in the file"))?;
+    let mut broken = None;
+    for i in refs(own(e, "GEOMETRIC_SET", 1).first()) {
+        let at = match ex.get(i) {
+            None => Err(format!("#{i} is not in the file")),
+            Some(e) if e.name() == "AXIS2_PLACEMENT_3D" => reader.frame(i),
+            Some(e) => match position_of(e) {
+                Some(at) => reader.frame(at),
+                None => continue,
+            },
+        };
+        match at {
+            Ok(at) => return Ok(Some(frame_of(at))),
+            Err(why) => broken = broken.or(Some(why)),
+        }
+    }
+    broken.map_or(Ok(None), Err)
 }
 
 /// The box of a drawing in the part's axes, and its extent on its plane.

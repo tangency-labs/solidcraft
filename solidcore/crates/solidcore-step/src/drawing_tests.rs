@@ -154,6 +154,27 @@ fn a_placeholder_is_a_place_without_a_drawing() {
     assert_eq!((items(&read), read.not_read.len()), (vec![10, 20], 0));
     let frame = &read.drawings[0];
     assert_eq!((&frame.drawn, frame.plane.unwrap().origin, frame.data.len()), (&None, [10.0, 20.0, 5.0], 1));
+
+    // A place that does not read is said, and the annotation stays listed. The next one in the set
+    // that reads is taken.
+    let broken = place.replace("'datum',(#13)", "'datum',(#99)");
+    let read = drawings(&broken);
+    let why = "drawing `Flatness.1` (#10): its place cannot be read: #99 is not in the file";
+    assert_eq!((items(&read), read.not_read), (vec![10, 20], vec![why.into()]));
+    let read = drawings(&broken.replace("(#99)", "(#99,#13)"));
+    assert_eq!((read.drawings[0].plane.unwrap().origin, read.not_read.len()), ([10.0, 20.0, 5.0], 0));
+}
+
+/// A view shows what it names and what lies on the planes it names, each once.
+#[test]
+fn a_view_shows_what_it_names_and_what_lies_on_its_planes() {
+    for named in ["(#93,#10,#20,#75)", "(#93,#10,#75)", "(#93,#75)", "(#93,#75,#75,#20)"] {
+        let read = drawings(&DRAWN.replace("(#93,#10,#20,#75)", named));
+        let views: Vec<_> = read.drawings.iter().map(|d| d.views.join(", ")).collect();
+        assert_eq!((views, read.not_read.len()), (vec!["Front".to_string(); 2], 0), "{named}");
+    }
+    let read = drawings(&with("(#93,#10,#20,#75)", "(#93,#10)"));
+    assert_eq!((read.drawings[0].views.len(), read.drawings[1].views.len()), (1, 0));
 }
 
 /// An annotation no callout holds (AP203, and AP242 files that list occurrences in the model) is
@@ -249,6 +270,22 @@ fn every_limit_is_said_once() {
     let read = drawings(&(with("(#14,#15)", "(#200)") + &doubling + "#230=TESSELLATED_GEOMETRIC_SET('',());\n"));
     let why = "drawing `Flatness.1` (#10): the file's drawings take too much work to read: this one and the 1 after it are left out";
     assert_eq!((items(&read), read.not_read), (vec![], vec![why.into()]));
+
+    // Lists that name many entities in two places, on an aspect no drawing is linked to, and a set
+    // that many placeholders share: the work counts before it is done.
+    let list = |id: &str, n: usize| vec![id; n].join(",");
+    for record in ["GEOMETRIC_ITEM_SPECIFIC_USAGE", "DRAUGHTING_MODEL_ITEM_ASSOCIATION"] {
+        let wide = format!("#200={record}('','',({}),#90,({}));\n", list("#34", 10_000), list("#20", 10_000));
+        let read = drawings(&(DRAWN.to_owned() + &wide));
+        assert_eq!((items(&read), read.not_read), (vec![], vec![why.into()]), "{record}");
+    }
+    let shared: String = (0..1_000).map(|i| format!("#{}=ANNOTATION_PLACEHOLDER_OCCURRENCE('',(),#200,.ANNOTATION_TEXT.,1.);\n", 1000 + i)).collect();
+    let shared = format!("{shared}#200=GEOMETRIC_SET('',({}));\n#201=ANNOTATION_PLANE('',(),#73,({}));\n", list("#83", 25_000), {
+        (0..1_000).map(|i| format!("#{}", 1000 + i)).collect::<Vec<_>>().join(",")
+    });
+    let read = drawings(&(DRAWN.to_owned() + &shared + "#83=CARTESIAN_POINT('',(0.,0.,0.));\n"));
+    let [why] = read.not_read.as_slice() else { panic!("{:?}", read.not_read) };
+    assert!(why.contains("take too much work to read") && (2..200).contains(&read.drawings.len()), "{why}: {}", read.drawings.len());
 
     let links: String = (0..MAX_LINES + 5).map(|i| format!("#{}=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#30,#90,#99);\n", 1000 + i)).collect();
     let read = drawings(&(DRAWN.to_owned() + &links));
