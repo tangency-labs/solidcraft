@@ -259,7 +259,7 @@ mod tests {
             let border = (0..4).map(|k| Seg2::Line { a: corners[k], b: corners[(k + 1) % 4] }).collect();
             support(&frames, &[vec![border]]).unwrap()
         };
-        let tilted = Plane { origin: Vec3::ZERO, x: Vec3::new(-1.0, 0.0, 0.0017).normalized().unwrap(), y: Vec3::new(0.0, -1.0, 0.0) };
+        let tilted = Plane { origin: Vec3::ZERO, x: Vec3::new(-0.999998555003132, 0.0, 0.0016999975435053243), y: Vec3::new(0.0, -1.0, 0.0) };
         let (first, second) = (face(Plane::XY, 0.0), face(tilted, -40.0));
         let sizes = |leg1: f64| Dimensions { leg1, leg2: 100.02, thickness: 10.0, relief: 0.0, clip: 100.0, offset: 0.0 };
         let Err(GussetFailure::Refused(said)) = prepare([&first, &second], sizes(400.0), Placement::Center) else { panic!("too long") };
