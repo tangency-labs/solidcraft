@@ -877,6 +877,12 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, rolls: RollsOn, blend: 
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() }));
             }
+            // Final for a chamfer: filled past its walls' rims next ([`filled_past_rim`]), it would
+            // have the hole filled too.
+            Ok(solidcore_ops::OverHoles::Refused) if matches!(rolls, RollsOn::Chamfer(_)) => {
+                let why = "the chamfer reaches past the end of a face with a hole that can't be cut out of it again; make the chamfer first and the hole after it";
+                return Err(KernelError::Failed(why.into()));
+            }
             Ok(solidcore_ops::OverHoles::Refused) => return Ok(None),
             Ok(solidcore_ops::OverHoles::No) => {}
             Err(f) => return Err(carried_on_failure(failed_step(f))),
