@@ -3852,7 +3852,15 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
+        for read in [
+            "model.edges",
+            "model.faces",
+            "model.select",
+            "inspect.machinability",
+            "inspect.undercuts",
+            "inspect.center_of_mass",
+            "assembly.mass_properties",
+        ] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
     }

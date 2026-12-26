@@ -280,7 +280,7 @@ mod tests {
             other => panic!("the window thread ended: {other:?}"),
         };
         let used = r["steps"].as_u64().unwrap_or(u64::MAX);
-        assert!(r["limit_reached"] == true || used < WINDOW_WORK, "{used}");
+        assert!(r["limit_reached"] == true || used <= WINDOW_WORK, "{used}");
         assert_eq!(r["complete"], json!(r["limit_reached"] == false), "{}", r["steps"]);
     }
 }

@@ -127,6 +127,27 @@ fn a_body_must_be_named_when_two_are_shown() {
 }
 
 #[test]
+fn the_reply_gives_the_pull_as_a_unit_direction() {
+    let mut s = plain();
+    for (asked, unit) in [([0, 0, 3], [0.0, 0.0, 1.0]), ([3, 0, 4], [0.6, 0.0, 0.8])] {
+        let r = check(&mut s, json!({"pull": asked}));
+        assert_eq!(r["pull"].as_array().map(Vec::len), Some(3), "{r}");
+        for (i, want) in unit.into_iter().enumerate() {
+            near(&r["pull"][i], want, 1e-12);
+        }
+    }
+}
+
+#[test]
+fn a_hidden_body_counts_only_when_named() {
+    let mut s = plain();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "Other"}));
+    run(&mut s, "browser.visibility", json!({"visible": false, "items": ["Block"]}));
+    assert_eq!(check(&mut s, json!({}))["body"], json!("Other"));
+    assert_eq!(check(&mut s, json!({"body": "Block"}))["body"], json!("Block"));
+}
+
+#[test]
 fn bad_calls_are_refused() {
     let mut s = plain();
     for (p, says) in [
@@ -135,6 +156,7 @@ fn bad_calls_are_refused() {
         (json!({"max_steps": 0}), "`max_steps`"),
         (json!({"body": 5}), "`body`"),
         (json!({"body": "Nope"}), "no body `Nope`"),
+        (json!({"pul": [1, 0, 0]}), "pul"),
     ] {
         let e = refused(&mut s, p.clone());
         assert!(e.contains(says), "{p}: {e}");

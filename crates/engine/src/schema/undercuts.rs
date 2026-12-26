@@ -9,7 +9,7 @@ use super::types::Direction3;
 
 /// `inspect.undercuts`: which areas of a body can't come free along a pull direction.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct UndercutsParams {
     /// The body to check (default: the only visible solid body).
     #[serde(default)]
