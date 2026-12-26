@@ -760,17 +760,19 @@ pub(super) enum BesideOpening {
 }
 
 /// Not upstream (solidcraft#37821): the plane strip `p`, one of whose rails is a reflex edge
-/// with an open face of a shell (one of `unmoved`, which stays where it is) and the other a
-/// convex edge with a face that is inset, closed by the inset `d`. `None` where `p` is no such
+/// with an open face of a shell (one of `unmoved`, which stays where it is) and the other an
+/// edge with a face that is inset, closed by the inset `d`. `None` where `p` is no such
 /// strip or keeps a width, or the cavity stops before the face inset ([`stops_before`]).
 ///
 /// In the section across `p`, with `L` its width, `n` its normal, `n1` the inset neighbour's
 /// and `n2` the open face's, the width of P' from N1' to N2 (which does not move) is
-/// `L - d (n·n2 / |n × n2| + |n × n1| / (1 + n·n1))`. Below zero, P' runs backwards: it meets
+/// `L - d (n·n2 / |n × n2| + |n × n1| / (1 + n·n1))`, with the last term taken off where the
+/// edge with the inset neighbour is reflex too. Below zero, P' runs backwards: it meets
 /// the open face's plane past N1's inset, and the cavity built from it cuts into the wall of
 /// N1 there. P' is then left out and N1' meets N2, where that line is on the open face
-/// ([`meets_open_face`]). Where N1 closes too, `p` then meets another face, and nothing is
-/// said here.
+/// ([`meets_open_face`]). `closing_order` says which of `p` and N1 closes first: N1 stays where `p`
+/// does. Where both close, a cavity cut at the opening has neither (`closing_order::cut`), and one
+/// that is not cut there is refused.
 pub(super) fn beside_opening(
     k: &Kernel,
     b: &mut Brep,
@@ -806,6 +808,7 @@ pub(super) fn beside_opening(
     };
     let tolerance = b.tolerance();
     let parallel = det::sin(tan_tol_deg.to_radians());
+    let in_order = !k.closing_strips.left_alone();
     for (ua, ub) in [(*u0, *u2), (*u2, *u0), (*u1, *u3), (*u3, *u1)] {
         let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
             continue;
@@ -823,8 +826,10 @@ pub(super) fn beside_opening(
         let (Some(r1), Some(r2)) = (rail_from(strip, n1, n2), rail_from(strip, n2, n1)) else {
             continue;
         };
-        // N1's rail outside N2 (a reflex corner at N2), N2's rail inside N1 (convex at N1)
-        if !(r1 > tolerance && r2 < -tolerance) {
+        // N1's rail outside N2 (a reflex corner at N2), N2's rail inside N1 (convex at N1) or
+        // outside it (reflex there too)
+        let convex = r2 < -tolerance;
+        if !(r1 > tolerance && (convex || in_order && r2 > tolerance)) {
             continue;
         }
         let s1 = strip.normal.cross(n1.normal).length();
@@ -833,17 +838,40 @@ pub(super) fn beside_opening(
         if s1 <= parallel || s2 <= parallel || 1.0 + c1 <= parallel {
             continue;
         }
-        let width = -r2 / s1;
-        let rate = strip.normal.dot(n2.normal) / s2 + s1 / (1.0 + c1);
-        if !(rate > 0.0 && width - d * rate < -tolerance)
-            || rails(k, b, f1, d, tan_tol_deg, unmoved, merge_results)?.is_some()
-        {
-            continue;
-        }
+        let width = r2.abs() / s1;
+        let turn = s1 / (1.0 + c1);
+        let rate = strip.normal.dot(n2.normal) / s2 + if convex { turn } else { -turn };
         let Some(rail) = end_point(b, ub)? else {
             continue;
         };
-        if stops_before(b, p, [f1, f2], [n1, n2], rail, d, unmoved)? {
+        let left_out = rails(k, b, f1, d, tan_tol_deg, unmoved, merge_results)?.is_some();
+        // which of the two closes first (`closing_order`)
+        let closed = if in_order {
+            super::closing_order::order(b, p, f2, d, unmoved)?
+        } else {
+            None
+        };
+        if let Some(closed) = &closed {
+            if let (Some(_), Some(largest)) = (closed.at(f1), closed.at(p)) {
+                k.closing_strips.note();
+                return Ok(Some(BesideOpening::Closes {
+                    beside: [closed.next, f2],
+                    largest,
+                }));
+            }
+        }
+        if left_out {
+            if closed.is_none() {
+                continue;
+            }
+            k.closing_strips.note();
+        }
+        if !(rate > 0.0 && width - d * rate < -tolerance) {
+            continue;
+        }
+        if !convex {
+            k.closing_strips.note();
+        } else if stops_before(k, b, p, [f1, f2], [n1, n2], rail, d, unmoved)? {
             return Ok(None);
         }
         return Ok(Some(
@@ -872,7 +900,11 @@ fn meet_on_open(rail: Point3, n: Plane, n2: Plane, inset: f64) -> Option<Point3>
 
 /// The face of the four-edged face `f` across from its neighbour `from`: the edgeuses of `f`
 /// along `from` and along that face, and the face.
-fn across(b: &Brep, f: FaceId, from: FaceId) -> Result<Option<(EdgeuseId, EdgeuseId, FaceId)>> {
+pub(super) fn across(
+    b: &Brep,
+    f: FaceId,
+    from: FaceId,
+) -> Result<Option<(EdgeuseId, EdgeuseId, FaceId)>> {
     let Some(fu) = face2::outer_faceuse(b, f)? else {
         return Ok(None);
     };
@@ -899,9 +931,12 @@ fn across(b: &Brep, f: FaceId, from: FaceId) -> Result<Option<(EdgeuseId, Edgeus
 /// of it is left where `z` is within the wall of `q` and, where `q` turns a reflex corner into
 /// the face `r` beyond it, within the wall of `r` too: past such a corner the cavity is what is
 /// deep enough for either. A round between `f1` and a flat `q`, out of the material, only takes
-/// from the cavity, so the flat speaks for it. The opening must remain: the inset of `q` or of
+/// from the cavity, so the flat speaks for it. Where `f1` turns a reflex corner into `q`, the wall
+/// of `q` alone takes nothing from it. The opening must remain: the inset of `q` or of
 /// `r` meets the open plane on the open face. `false` where any of this cannot be told.
+#[allow(clippy::too_many_arguments)] // two faces, their planes and the strip between
 fn stops_before(
+    k: &Kernel,
     b: &Brep,
     p: FaceId,
     [f1, f2]: [FaceId; 2],
@@ -918,7 +953,19 @@ fn stops_before(
         return Ok(false);
     };
     let mut from = f1;
-    if plane(b, q)?.is_none() {
+    if plane(b, q)?.is_some() {
+        // (solidcraft#40767) past a reflex corner into `q` the cavity is what is deep enough for either
+        let Some((_, to, _)) = across(b, q, f1)? else {
+            return Ok(false);
+        };
+        let Some(tip) = end_point(b, to)? else {
+            return Ok(false);
+        };
+        if n1.normal.dot(tip - n1.origin) >= -tolerance && !k.closing_strips.left_alone() {
+            k.closing_strips.note();
+            return Ok(false);
+        }
+    } else {
         let Some((_, to, flat)) = across(b, q, f1)? else {
             return Ok(false);
         };

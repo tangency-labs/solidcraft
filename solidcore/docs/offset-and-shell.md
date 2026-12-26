@@ -433,6 +433,18 @@ the inset of a common surviving rail face, with the provisional trims and interm
 or outside that plane. The merge clips the run to the intersection line of the surviving faces,
 leaving their new edge (`a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel`).
 
+Beside an open face of a shell, which does not move, a strip can also close at a reflex edge
+(`eliminated_strip::beside_opening`), and it may carry another strip that closes too: a hook, or a
+wall that leans under a roof. The strips from the opening to the next wall are then taken in the
+order they close, each event making the closed strip's neighbours adjacent
+(`offset_executive/closing_order.rs`). Where the one at the opening closes first, the next may keep
+the width it has to the opening. Where all of them close, what stands beside the opening above its
+plane is all wall, and the cavity is made from the body without it. Such a shell is kept where
+every corner of its cavity straight in front of a wall is the wall away from it
+(`closing_order::wall_kept`); if not, or where it is refused, the strips are left alone and what
+that makes is kept under the same check
+(`a_wall_that_leans_beside_the_opening_leaves_the_next_wall_as_thick_as_asked`).
+
 The third shape is a band a local operation closes, a face between two faces whose three
 surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and
 the well below it): in the half-plane through the axis each is a line, a moved face's line moves

@@ -688,7 +688,8 @@ impl InsetCrossings {
 /// Not upstream (tangency-labs/solidcraft#37233): whether an inset leaves alone the short walls
 /// that close up between a corner of the void and one of the material, and whether it met any
 /// that it did not. Only a shell asks for it: one that was refused after such a wall was taken
-/// out is made again with those walls left to the merge.
+/// out is made again with those walls left to the merge. The strips that close beside an opening
+/// are kept count of the same way ([`Kernel::closing_strips`]).
 #[derive(Debug, Default)]
 pub struct ShortWalls {
     left_alone: Cell<bool>,
@@ -3104,6 +3105,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#40767): how a shell takes the strips that close one
+    /// after another beside an opening: in that order, or left alone.
+    pub closing_strips: ShortWalls,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3324,6 +3328,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            closing_strips: ShortWalls::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3470,6 +3475,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            closing_strips: ShortWalls::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),

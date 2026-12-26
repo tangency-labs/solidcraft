@@ -4730,7 +4730,7 @@ impl OffsetExecutive {
                 }
                 None => {}
             }
-            if let Some(eliminated) = super::eliminated_strip::rails(
+            let eliminated = super::eliminated_strip::rails(
                 kernel,
                 original,
                 id,
@@ -4738,7 +4738,17 @@ impl OffsetExecutive {
                 self.tangency_tol_degrees(),
                 &unmoved,
                 self.merge_results(),
-            )? {
+            )?;
+            // (not upstream, solidcraft#40768) unless the strip beside it at an opening closes first
+            let kept = eliminated.is_some()
+                && super::closing_order::keeps_its_inset(
+                    kernel,
+                    original,
+                    id,
+                    self.offset_distance(),
+                    &unmoved,
+                )?;
+            if let Some(eliminated) = eliminated.filter(|_| !kept) {
                 self.collapsed_faces.push(id);
                 match eliminated {
                     super::eliminated_strip::Eliminated::Mated(rails) => {
@@ -6005,10 +6015,61 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#40767) An inward shell whose strips beside an opening were taken in
+/// the order they close (`closing_order`), and that is refused or has a wall too thin, is made
+/// again with those strips left alone, and kept under the same two checks.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
 pub fn shell_brep_simple_reporting(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    let wall = -options.offset.distance;
+    kernel.closing_strips.leave_alone(false);
+    let first = shell_trying_short_walls(kernel, original, options, faces);
+    if !kernel.closing_strips.leave_alone(false) {
+        return first;
+    }
+    let refused = match first {
+        Ok(made) if shell_is_whole(kernel, original, &made.shell, faces, wall)? => return Ok(made),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(_) => {
+            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+            SolidError::offset(OP_EXTENDED, OffsetFailure::Unsound { what })
+        }
+        Err(e) => e,
+    };
+    kernel.closing_strips.leave_alone(true);
+    let again = shell_trying_short_walls(kernel, original, options, faces);
+    kernel.closing_strips.leave_alone(false);
+    match again {
+        Ok(made) if shell_is_whole(kernel, original, &made.shell, faces, wall)? => Ok(made),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Err(refused),
+    }
+}
+
+/// Whether the inward shell `made` of `original` lost no hollow behind an open face, and its wall
+/// is nowhere thinner than `wall`.
+fn shell_is_whole(
+    kernel: &mut Kernel,
+    original: &Brep,
+    made: &Brep,
+    faces: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    use crate::offset::wall_room::opening_lost;
+    Ok(!opening_lost(kernel, original, made, faces, wall)?
+        && super::closing_order::wall_kept(kernel, original, made, faces, wall)?)
+}
+
+/// [`shell_brep_simple_reporting`]'s shell, with the strips beside an opening taken as the kernel
+/// says.
+fn shell_trying_short_walls(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
@@ -6593,6 +6654,12 @@ fn run_shell_offset_closing(
             return Ok(cavity);
         }
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        // (not upstream, solidcraft#40767) what closes whole beside an opening, face after face
+        let clipped = match &clipped {
+            Some((source, open)) => super::closing_order::cut(kernel, source, open, t)?,
+            None => super::closing_order::cut(kernel, &attributed, faces, t)?,
+        }
+        .or(clipped);
         let was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets

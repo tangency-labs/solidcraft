@@ -16,6 +16,7 @@ mod cancel;
 mod cavity;
 mod clip;
 pub mod closed_thicken;
+mod closing_order;
 pub(in crate::offset) mod consumed;
 mod covered_recess;
 mod crossing_loops;

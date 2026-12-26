@@ -24610,6 +24610,161 @@ fn a_shell_open_beside_a_short_flat_ends_the_next_wall_on_the_open_face_or_is_re
     }
 }
 
+/// solidcraft#40767 and solidcraft#40768: a wall that leans up from the opening's edge, a small face
+/// on it and the next wall. Each section is worked out by hand: the outline's planes moved in by
+/// the wall `t`, the open side left where it is.
+///
+/// The first is a back wall `x = -4` behind a wall that leans back from (0, 3.923) under a roof.
+/// Moved in, the leaning wall meets the opening's plane at x = -2.187, past the back wall's
+/// inset at -4 + t = -2.0104, so nothing of it is left: the cavity runs from the back wall's
+/// inset to the front's, `x = 12.755 - t`, and from the opening down to the two lower sides'.
+///
+/// The second is an arm whose hook leans out: its upright is gone from 0.53 on, and the hook's
+/// slope, moved in, meets the opening's plane at x = 9.07. The cavity is the block under the
+/// opening up to the end's inset `x = 13.323904 - t`, without the triangle above the slope's.
+///
+/// In the others the wall leans out over the opening. One carries a roof that turns a reflex
+/// corner into the next face: the wall is gone from 0.51 on, and the roof's inset meets the
+/// opening's plane. On the other the wall is gone from 1.01 on and the top from 1.30 on, so the
+/// end's inset meets it. On the next the wall turns a reflex corner into the top as well, and all
+/// five small faces of the last are gone from 0.60 on: 0.72.0 built that one right.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_wall_that_leans_beside_the_opening_leaves_the_next_wall_as_thick_as_asked() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let area = |at: &[[f64; 2]]| {
+        let twice: f64 = at
+            .iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+            .sum();
+        0.5 * twice.abs()
+    };
+    // where the lines through `a` and `b`, each a pair of points, cross once moved in by `t`
+    // and `u`; the material is on the left
+    let meet = |a: [[f64; 2]; 2], t: f64, b: [[f64; 2]; 2], u: f64| {
+        let line = |[p, q]: [[f64; 2]; 2], t: f64| {
+            let (x, y) = (q[0] - p[0], q[1] - p[1]);
+            let n = [-y / x.hypot(y), x / x.hypot(y)];
+            (n, n[0] * p[0] + n[1] * p[1] + t)
+        };
+        let ((n, c), (m, d)) = (line(a, t), line(b, u));
+        let across = n[0] * m[1] - n[1] * m[0];
+        [
+            (c * m[1] - n[1] * d) / across,
+            (n[0] * d - c * m[0]) / across,
+        ]
+    };
+    let leaning = [
+        [-4.0, -2.0],
+        [0.0, 0.0],
+        [12.755, 0.0],
+        [12.755, 3.923],
+        [0.0, 3.923],
+        [-1.118, 6.372],
+        [-4.0, 9.423],
+    ];
+    let hook = [
+        [0.0, 0.0],
+        [13.323904, 0.0],
+        [13.323904, 4.103912],
+        [11.807904, 4.597],
+        [11.496, 3.989],
+        [0.0, 3.989],
+    ];
+    let valley = [
+        [0.0, 0.0],
+        [17.256, 0.0],
+        [17.256, 7.057],
+        [15.709, 7.998],
+        [14.391, 6.99],
+        [12.903, 7.345],
+        [12.931, 6.695],
+        [0.0, 6.695],
+    ];
+    let over = [
+        [0.0, 0.0],
+        [12.613, 0.0],
+        [12.613, 6.141],
+        [8.221, 5.203],
+        [8.698, 4.533],
+        [0.0, 4.533],
+    ];
+    let steps = [
+        [0.0, 0.0],
+        [13.947, 0.0],
+        [13.947, 9.015],
+        [12.942, 8.294],
+        [11.455, 7.333],
+        [0.0, 7.333],
+    ];
+    let many = [
+        [0.0, 0.0],
+        [8.418, 0.0],
+        [8.418, 6.493],
+        [8.182, 5.714],
+        [7.795, 7.031],
+        [7.612, 6.719],
+        [7.348, 6.108],
+        [7.217, 4.548],
+        [0.0, 4.548],
+    ];
+    // the walls round each cavity by their first corners, the opening among them
+    for (at, open, round, height, t) in [
+        (
+            leaning.as_slice(),
+            3,
+            [0, 1, 2, 3, 6].as_slice(),
+            15.479,
+            1.9896,
+        ),
+        (
+            hook.as_slice(),
+            4,
+            [0, 1, 2, 4, 5].as_slice(),
+            12.94,
+            1.4252,
+        ),
+        (
+            valley.as_slice(),
+            6,
+            [0, 1, 2, 3, 4, 6, 7].as_slice(),
+            13.059,
+            0.9075,
+        ),
+        (over.as_slice(), 4, [0, 1, 4, 5].as_slice(), 5.905, 1.3205),
+        (steps.as_slice(), 4, [0, 1, 4, 5].as_slice(), 17.664, 2.4443),
+        (many.as_slice(), 7, [0, 1, 7, 8].as_slice(), 4.408, 0.6271),
+    ] {
+        let side = |i: usize| [at[i % at.len()], at[(i + 1) % at.len()]];
+        let moves = |i: usize| if i == open { 0.0 } else { t };
+        let cavity: Vec<[f64; 2]> = round
+            .iter()
+            .zip(round.iter().cycle().skip(1))
+            .map(|(&i, &j)| meet(side(i), moves(i), side(j), moves(j)))
+            .collect();
+        let want = area(at) * height - area(&cavity) * (height - 2.0 * t);
+        let profile: Vec<Curve> = (0..at.len())
+            .map(|i| {
+                let [a, b] = side(i);
+                Curve::Line {
+                    start: [a[0], a[1], 0.0],
+                    end: [b[0], b[1], 0.0],
+                }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let b = extrude(&profile, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+        let o = order(&b);
+        let [p, q] = side(open);
+        let middle = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, height / 2.0];
+        shell(&b, &o, &[through(&b, &o, middle)], -t).unwrap();
+        assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    }
+}
+
 /// solidcraft#37821: where the end past a short flat is narrower than two walls, the cavity
 /// stops before the end and the flat's inset is no part of it.
 ///
