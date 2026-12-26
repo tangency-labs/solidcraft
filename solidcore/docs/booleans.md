@@ -436,7 +436,8 @@ by more than rounding (a near miss), is an event there: the edge is split at the
 the two are one proto vertex (`split_edges_at_vertices`, `topology_intersector/p2.rs`). A vertex on
 the line to rounding is its own drop and stays with upstream's vertex/edge classification. A vertex
 exactly the tolerance off the edge, to the drop's rounding, splits it too where a face of the edge
-reaches the vertex. That last case cannot always be decided from the place alone: when the result is
+reaches the vertex, but not where the vertex is a pole, a point inside its face that is no corner of
+the body. That last case cannot always be decided from the place alone: when the result is
 refused and an edge was split so, the operation runs once more splitting only at vertices strictly
 within the tolerance, and that result is taken if it stands (`session::settling_contacts`,
 `solidcore-ops`; `ContactReadings::strict`). So it does where the result stands but came apart: the
