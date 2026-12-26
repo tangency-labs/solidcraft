@@ -3522,7 +3522,7 @@ mod tests {
 
     /// The foot of a wall over a floor too short for the round, so the round goes on over the floor's
     /// far edge, with a hole or a boss in the floor under it (#40807: a floor of 6 at a wall leaning
-    /// back 10 over 30, 40 long, rounded 6, and a hole of 0.2 in it). The round's circle touches the
+    /// over it by 10 in 30, 40 long, rounded 6, and a hole of 0.2 in it). The round's circle touches the
     /// wall `s` up it and passes through the edge at `f`, so its centre `s w + r n` (`w` up the wall,
     /// `n` out of it) is `r` from the edge: `s = f w_x + sqrt(f^2 w_x^2 - f^2 + 2 f r w_y)`. It adds
     /// the triangle of the corner, the edge and that point less the circle's segment over their
