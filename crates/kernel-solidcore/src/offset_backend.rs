@@ -42,6 +42,10 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         SmError::NoRoom => {
             KernelError::Invalid(format!("{op}: the wall may be too thick: no room for a cavity could be shown inside the body; try a thinner wall"))
         }
+        // Every face moved in past the middle of the solid (#39494).
+        SmError::Empty if op == "offset" => {
+            KernelError::Failed(format!("{op}: nothing is left of the body when its faces move in that far; use a smaller distance"))
+        }
         // How much room the wall needs and how much the kernel found (#27213).
         SmError::WallLeavesNoRoom { wall, needs, deepest, unproved } => KernelError::Invalid(no_room_words(op, wall, needs, deepest, unproved)),
         // The walls just meet: thinner they stay apart, thicker they cross and merge.

@@ -164,6 +164,10 @@ pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Resu
     // the solid inside the outer shell: every cavity wall deleted
     let mut outer = without_faces(k, b, |c, voids, f| borders(c, f, voids))?;
     let mut grown = offset_brep_simple(k, &mut outer, options)?;
+    if faces(&grown, None)?.is_empty() {
+        // moved in past its middle (solidcraft#39494): nothing is left to take the cavities from
+        return Ok(Some(grown));
+    }
     for i in 0..count {
         // the cavity as a solid: every face but its walls deleted
         let mut cavity = without_faces(k, b, |c, voids, f| {
