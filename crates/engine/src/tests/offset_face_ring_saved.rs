@@ -139,11 +139,10 @@ fn a_barrel_s_end_moved_out_stays_on_the_barrel() {
 
 /// #37284: a ring's flat with a pin on it, a fillet round the pin's foot, moved out by Transform Face:
 /// the fillet runs on into the flat smoothly, and the ring's wall carries on round its tube all the
-/// same. It ran on straight, 1606.447577 against 1581.396332 for a move of 1.6. Transform Face leaves
-/// the fillet where it is, on a plain block's flat too, so the flat has a pit down to it round the
-/// pin: the ring above the flat less that pit, the pin of radius 0.8 from its old foot down to z -2.6, and
-/// the fillet of 0.32 (Pappus: its section's area (1 - pi / 4) r^2, that section's centroid
-/// r (10 - 3 pi) / (3 (4 - pi)) out from the pin).
+/// same. It ran on straight, 25.051245 too much for a move of 1.6. The fillet comes along (#37981): the
+/// ring above the flat, the pin of radius 0.8 from the flat down to z -2.6, and the fillet of 0.32
+/// (Pappus: its section's area (1 - pi / 4) r^2, that section's centroid r (10 - 3 pi) / (3 (4 - pi))
+/// out from the pin). In all 992.885636 for a move of 0.4, 1584.484643 for 1.6 and 2270.742686 for 3.
 #[test]
 fn a_ring_s_flat_with_a_filleted_pin_stays_on_the_ring() {
     let half = (16.0_f64 - 1.6 * 1.6).sqrt();
@@ -159,7 +158,7 @@ fn a_ring_s_flat_with_a_filleted_pin_stays_on_the_ring() {
         run(&mut s, "solid.fillet", json!({"edges": [[-9.2, 0, 1.6]], "radius": r}));
         run(&mut s, "solid.transform_face", json!({"face": [0, 10, 1.6], "translate": [0, 0, -d]}));
         let z = 1.6 - d;
-        let want = ring(z) - PI * (0.8 + r) * (0.8 + r) * d + PI * 0.64 * 4.2 + fillet;
+        let want = ring(z) + PI * 0.64 * (4.2 - d) + fillet;
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
         assert!(rel(volume(&mut s), want) < 1e-8, "{d}: {} against {want}", volume(&mut s));
     }
@@ -237,17 +236,31 @@ fn rounded_all_round(pocket: bool, side: f64, top: f64) -> Session {
 /// (13022.707 for the block moved in by 1.5, where the top sliced off is 12978.987).
 #[test]
 fn a_face_with_rounds_all_round_it_is_not_moved_out_from_under_them() {
-    for (pocket, side, top, moves) in
-        [(false, 4.5, 3.0, vec![-1.5, -0.3]), (false, 1.5, 1.0, vec![-0.3]), (true, 4.5, 3.0, vec![-0.9, -1.5]), (true, 3.0, 1.0, vec![-0.3])]
-    {
+    for (side, top, moves) in [(4.5, 3.0, vec![-1.5, -0.3]), (1.5, 1.0, vec![-0.3])] {
         for d in moves {
-            let mut s = rounded_all_round(pocket, side, top);
+            let mut s = rounded_all_round(false, side, top);
             let before = volume(&mut s);
-            let (face, up) = if pocket { ([0.0, 0.0, -8.0], -d) } else { ([15.0, 12.0, 20.0], d) };
-            let e = s.execute("solid.transform_face", &json!({"face": face, "translate": [0, 0, up]}));
-            assert!(e.is_err(), "pocket {pocket}, rounds {side} and {top}, moved {d}: {}", volume(&mut s));
-            assert!(rel(volume(&mut s), before) < 1e-12, "pocket {pocket}, rounds {side} and {top}, moved {d}");
+            let e = s.execute("solid.transform_face", &json!({"face": [15.0, 12.0, 20.0], "translate": [0, 0, d]}));
+            assert!(e.is_err(), "rounds {side} and {top}, moved {d}: {}", volume(&mut s));
+            assert!(rel(volume(&mut s), before) < 1e-12, "rounds {side} and {top}, moved {d}");
         }
+    }
+}
+
+/// #37981: a pocket's floor moved up, out of the body, takes the fillets all round it along, their
+/// corners with them, where the move was refused (#36429). The pocket's outline is 30 x 24 with
+/// corners of radius `side`; `s` inside it, its area is `30 x 24 - (4 - pi) side^2 - (108 - 2 (4 -
+/// pi) side) s + pi s^2`, and over a fillet of radius `foot` the inset is `s = foot - sqrt(foot^2 -
+/// z^2)`, which sums to `(1 - pi/4) foot^2`, and squared to `(5/3 - pi/2) foot^3`.
+#[test]
+fn a_pocket_s_floor_moved_up_takes_the_fillets_all_round_it_along() {
+    for (side, foot, up) in [(4.5, 3.0, 0.9), (4.5, 3.0, 1.5), (3.0, 1.0, 0.3)] {
+        let mut s = rounded_all_round(true, side, foot);
+        run(&mut s, "solid.transform_face", json!({"face": [0.0, 0.0, -8.0], "translate": [0, 0, up]}));
+        let pocket = (720.0 - (4.0 - PI) * side * side) * (8.0 - up) - (108.0 - 2.0 * (4.0 - PI) * side) * (1.0 - PI / 4.0) * foot * foot
+            + PI * (5.0 / 3.0 - PI / 2.0) * foot * foot * foot;
+        let (got, want) = (volume(&mut s), 192_000.0 - pocket);
+        assert!(rel(got, want) < 1e-9, "rounds {side} and {foot}, floor up {up}: {got} not {want}");
     }
 }
 
