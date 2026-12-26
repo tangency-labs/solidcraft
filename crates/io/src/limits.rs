@@ -1,6 +1,6 @@
 //! The largest files SolidCraft reads (#4086). [`crate::MAX_STEP_BYTES`] and
 //! [`crate::MAX_DESIGN_BYTES`] are the defaults; the desktop app may raise them (Preferences ›
-//! General › Largest file to open, saved by the app) or for one run (`--max-file-size`), never
+//! General › File size limits, saved by the app) or for one run (`--max-file-size`), never
 //! past [`CEILING`]. Every read site asks [`max_step_bytes`] / [`max_design_bytes`] for the limit
 //! in force, so the size check still happens before a file is read. In the browser (wasm32) the
 //! defaults always apply: the web app's address space can't hold more.
@@ -249,15 +249,67 @@ const BROWSER_NOTE: &str = "the web app can't open larger files: a browser tab c
 /// How to raise a limit, for the messages that refuse a file.
 pub fn how_to_raise() -> &'static str {
     if ADJUSTABLE {
-        "Raise the limit in Preferences > General > Largest file to open, or start SolidCraft with --max-file-size (for example --max-file-size 2GB)."
+        "Raise the limit in Preferences > General > File size limits, or start SolidCraft with --max-file-size (for example --max-file-size 2GB)."
     } else {
         "The web app can't open larger files; the desktop app can raise the limit."
     }
 }
 
+// The UI gets the engine error as text, often with a path or a command in front. Keep the
+// actionable ending specific to imports. A design, a fixed cap or a filename is not a reason
+// to point at the import field.
+const IMPORT_HELP: &str = "Raise the limit in Preferences > General > File size limits > STEP and import, or start SolidCraft with --max-file-size.";
+const MEMORY_LIMIT: &str = "SolidCraft reached the import memory limit.";
+
+fn import_guidance(limit: u64, required: Option<u64>, flag: Option<u64>) -> &'static str {
+    if !ADJUSTABLE {
+        how_to_raise()
+    } else if limit >= ceiling() || required.is_some_and(|size| size > ceiling()) {
+        "This import exceeds the maximum supported limit."
+    } else if flag.is_some() {
+        "The --max-file-size option overrides Preferences. Restart SolidCraft with a higher --max-file-size value."
+    } else {
+        IMPORT_HELP
+    }
+}
+
+fn file_guidance(kind: Kind, size: Option<u64>) -> &'static str {
+    match kind {
+        Kind::Step | Kind::PointCloud => import_guidance(kind.limit(), size, override_bytes()),
+        Kind::Design => how_to_raise(),
+    }
+}
+
+/// Keep the decoder's figures for diagnostics, with guidance for the budget the setting scales.
+pub(crate) fn import_error(error: solidcraft_cadmpeg::ExchangeError) -> String {
+    match error {
+        solidcraft_cadmpeg::ExchangeError::ImportMemory { detail, required } => {
+            let guidance = file_guidance(Kind::Step, Some(required));
+            format!("{detail}. {MEMORY_LIMIT} {guidance}")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// What to show beside the link in place of the CLI instructions. The full message
+/// remains available in the message log.
+pub enum ImportLimit<'a> {
+    File(&'a str),
+    Memory,
+}
+
+/// Check the current limits again for a still-visible notice.
+pub fn import_limit_detail(message: &str) -> Option<ImportLimit<'_>> {
+    let detail = message.strip_suffix(IMPORT_HELP)?.trim_end();
+    if file_guidance(Kind::Step, None) != IMPORT_HELP {
+        return None;
+    }
+    Some(if detail.ends_with(MEMORY_LIMIT) { ImportLimit::Memory } else { ImportLimit::File(detail) })
+}
+
 /// The message refusing a `size`-byte file of this kind.
 pub fn too_large(kind: Kind, size: u64) -> String {
-    format!("file too large ({}; the limit for {} is {}). {}", describe(size), kind.what(), describe(kind.limit()), how_to_raise())
+    format!("file too large ({}; the limit for {} is {}). {}", describe(size), kind.what(), describe(kind.limit()), file_guidance(kind, Some(size)))
 }
 
 /// Refuse a `size`-byte file of this kind before it is read.
@@ -318,9 +370,8 @@ pub fn read(path: &str, kind: Kind) -> std::io::Result<Vec<u8>> {
 /// A read error from [`crate::vfs`] at this kind's limit, with the refusal of a file over it
 /// saying how to raise the limit.
 pub fn explain(kind: Kind, error: std::io::Error) -> std::io::Error {
-    if error.kind() == std::io::ErrorKind::InvalidData && error.to_string() == "file too large" {
-        let message = format!("file too large (over the {} limit for {}). {}", describe(kind.limit()), kind.what(), how_to_raise());
-        std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+    if let Some(size) = error.get_ref().and_then(|e| e.downcast_ref::<crate::vfs::FileTooLarge>()) {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, too_large(kind, size.0))
     } else {
         error
     }
@@ -330,7 +381,7 @@ pub fn explain(kind: Kind, error: std::io::Error) -> std::io::Error {
 /// `--max-file-size` raises [`crate::MAX_DRAWING_BYTES`], so the message says so instead of how to
 /// raise it (#26631).
 fn drawing_limit_note() -> &'static str {
-    if ADJUSTABLE { " Largest file to open and --max-file-size don't change it." } else { "" }
+    if ADJUSTABLE { " File size limits and --max-file-size don't change it." } else { "" }
 }
 
 /// The message refusing a `size`-byte DXF or SVG drawing: over [`crate::MAX_DRAWING_BYTES`], a
@@ -478,11 +529,52 @@ mod tests {
         let message = too_large(Kind::Step, 600 * MB);
         assert!(message.contains("600 MB") && message.contains("512 MB"), "{message}");
         if ADJUSTABLE {
-            assert!(message.contains("Preferences > General > Largest file to open") && message.contains("--max-file-size"), "{message}");
+            assert!(message.contains("Preferences > General > File size limits") && message.contains("--max-file-size"), "{message}");
         }
         assert!(check(Kind::Design, 256 * MB).is_ok() && check(Kind::Design, 256 * MB + 1).is_err());
         assert_eq!(describe(2 * GB), "2 GB");
         assert_eq!(describe(1536 * MB), "1.5 GB");
+    }
+
+    #[test]
+    fn decoder_memory_limit_keeps_the_technical_details_and_offers_the_same_setting() {
+        let detail = "part.FCStd: resource limit on RetainedBytes: BudgetExceeded";
+        let refuse = |required| import_error(solidcraft_cadmpeg::ExchangeError::ImportMemory { detail: detail.into(), required });
+        let message = refuse(620_660_149);
+        assert!(message.contains(detail) && message.contains("import memory limit"));
+        assert_eq!(matches!(import_limit_detail(&message), Some(ImportLimit::Memory)), ADJUSTABLE);
+        assert!(!refuse(u64::MAX).contains("Raise the limit"));
+        let malformed = solidcraft_cadmpeg::ExchangeError::Unreadable(detail.into());
+        assert_eq!(import_error(malformed), detail);
+    }
+
+    #[test]
+    fn only_a_recoverable_import_refusal_offers_the_import_field() {
+        let over = too_large(Kind::Step, 600 * MB);
+        let wrapped = format!("part.step: {over}");
+        assert_eq!(import_limit_detail(&wrapped).is_some(), ADJUSTABLE);
+        assert!(import_limit_detail(&too_large(Kind::Design, 600 * MB)).is_none());
+        assert!(import_limit_detail(&drawing_too_large(80 * MB)).is_none());
+        assert!(import_limit_detail(&too_large(Kind::Step, CEILING + 1)).is_none());
+        assert!(!too_large(Kind::Step, CEILING + 1).contains("Raise the limit"));
+        assert!(import_limit_detail(&format!("{over}: bad contents")).is_none());
+        assert!(import_limit_detail("RetainedBytes: AllocationFailed").is_none());
+        assert!(!import_guidance(CEILING, None, None).contains("Preferences"));
+        let overridden = import_guidance(GB, None, Some(GB));
+        assert!(import_limit_detail(overridden).is_none());
+        assert!(overridden.contains("--max-file-size") || !ADJUSTABLE);
+    }
+
+    #[test]
+    fn point_cloud_reload_only_offers_settings_within_the_supported_size() {
+        let refusal = |size| {
+            let error = std::io::Error::new(std::io::ErrorKind::InvalidData, crate::vfs::FileTooLarge(size));
+            explain(Kind::PointCloud, error).to_string()
+        };
+        assert_eq!(import_limit_detail(&refusal(ceiling())).is_some(), ADJUSTABLE);
+        let beyond = refusal(ceiling() + 1);
+        assert!(import_limit_detail(&beyond).is_none());
+        assert!(!ADJUSTABLE || beyond.contains("maximum supported limit"));
     }
 
     #[test]
@@ -492,7 +584,7 @@ mod tests {
         let message = too_large(Kind::PointCloud, 2 * GB);
         assert!(message.contains("point cloud files") && message.contains("1 GB"), "{message}");
         if ADJUSTABLE {
-            assert!(message.contains("Preferences > General > Largest file to open") && message.contains("--max-file-size"), "{message}");
+            assert!(message.contains("Preferences > General > File size limits") && message.contains("--max-file-size"), "{message}");
         }
     }
 

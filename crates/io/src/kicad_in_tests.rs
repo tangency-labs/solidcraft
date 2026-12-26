@@ -470,6 +470,264 @@ fn a_castellated_hole_is_cut_on_every_edge() {
     }
 }
 
+/// A drill across a cutout's edge opens into the cutout, wherever its centre is, and the board's
+/// other drills are kept. As a solid such a board used to lose every drill, and a drill centred on
+/// the edge or in the cutout was not cut, with nothing said.
+#[test]
+fn a_hole_across_a_cutouts_edge_opens_into_it() {
+    let pi = std::f64::consts::PI;
+    // A 0.5 mm radius disc cut 0.2 past its centre keeps r²(π − acos(0.2/r)) + 0.2·√(r² − 0.2²).
+    let most = 0.25 * (pi - 0.4_f64.det_acos()) + 0.2 * 0.21_f64.sqrt();
+    let half = pi * 0.125;
+    let round = "circle (at 0 0) (size 1.6 1.6) (drill 1)";
+    // The slot runs 1 mm past the cutout on both sides: twice a 0.5 × 1 mm piece and a half disc.
+    let slot = "oval (at 0 0) (size 9 2) (drill oval 8 1)";
+    for (what, at, pad, taken) in [
+        ("centred on the board", "11.8 5", round, most),
+        ("centred on the left edge", "12 5", round, half),
+        ("centred on the right edge", "18 5", round, half),
+        ("centred on the top edge", "15 3", round, half),
+        ("centred in the cutout", "12.2 5", round, pi * 0.25 - most),
+        ("on a corner", "12 3", round, pi * 0.1875),
+        ("a slot across the cutout", "15 5", slot, 1.0 + pi * 0.25),
+        ("in the cutout", "15 5", round, 0.0),
+    ] {
+        let source = format!(
+            r#"(kicad_pcb (general (thickness 1.6))
+              (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+              (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
+              (footprint "Connector:Pin" (layer "F.Cu") (at 5 5)
+                (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask")))
+              (footprint "Connector:Cutout" (layer "F.Cu") (at {at})
+                (pad "1" thru_hole {pad} (layers "*.Cu" "*.Mask"))))"#
+        );
+        let expected = (300.0 - 24.0 - pi * 0.25 - taken) * 1.6;
+        let board = parse_kicad_board(source.as_bytes(), "cutout.kicad_pcb").unwrap();
+        let mesh = kicad_board_mesh(&board, 1.6).unwrap();
+        let meshed = solidcraft_kernel::mesh_body(&mesh.positions, &mesh.triangles).unwrap();
+        let (bodies, lost, notes) = board_bodies(&board, 1.6, true).unwrap();
+        assert!(!lost && notes.is_empty(), "{what}: {notes:?}");
+        let [solid] = bodies.as_slice() else { panic!("{what}: one board body") };
+        for (kind, body) in [("mesh", &meshed), ("solid", solid)] {
+            let volume = solidcraft_kernel::measure(body).unwrap().volume;
+            // Far tighter than the least a missing cut would leave (0.35 mm³).
+            assert!((volume - expected).abs() < 0.03, "{what}, {kind}: {volume} against {expected}");
+        }
+    }
+}
+
+/// A drill over the gap between a board and an island in its cutout cuts both, whichever of them
+/// (or neither) its centre is on; a second drill at the same place changes nothing.
+#[test]
+fn a_hole_over_a_gap_cuts_both_sides() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+    let loops = vec![rect(0.0, 0.0, 30.0, 10.0), rect(12.0, 1.0, 18.0, 9.0), rect(13.0, 2.0, 17.0, 8.0)];
+    let area = |region: &Region2| region.outer.signed_area().abs() - region.holes.iter().map(|hole| hole.signed_area().abs()).sum::<f64>();
+    // The part of a disc of radius r beyond a line d from its centre.
+    let beyond = |r: f64, d: f64| r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+    let disc = std::f64::consts::PI * 2.25;
+    // The least a missing cut would leave is 0.26 mm². A notch in an outline is drawn with chords.
+    let near = |a: f64, b: f64| (a - b).abs() < 0.1;
+    for (what, x, d, from_board, from_island) in [
+        ("in the gap", 12.5, 1.6, beyond(0.8, 0.5), beyond(0.8, 0.5)),
+        ("on the island", 13.2, 3.0, beyond(1.5, 1.2), disc - beyond(1.5, 0.2)),
+        ("on the board", 11.8, 3.0, disc - beyond(1.5, 0.2), beyond(1.5, 1.2)),
+    ] {
+        let drill = KicadDrill { center: [x, 5.0], size: [d, d], angle: 0.0, plated: true };
+        for drills in [vec![drill.clone()], vec![drill.clone(), drill.clone()]] {
+            let mut notes = Vec::new();
+            let regions = regions_from_loops_noted(loops.clone(), Some(&drills), &mut notes);
+            assert!(notes.is_empty(), "{what}: {notes:?}");
+            let [board, island] = regions.as_slice() else { panic!("{what}: a board and an island: {regions:?}") };
+            assert!(near(area(board), 300.0 - 48.0 - from_board), "{what}, board: {}", area(board));
+            assert!(near(area(island), 24.0 - from_island), "{what}, island: {}", area(island));
+        }
+    }
+}
+
+/// In the gap round an island, a drill that reaches the island alone cuts it, and one that covers
+/// the whole island takes it away, wherever its centre is.
+#[test]
+fn a_hole_in_a_cutout_cuts_or_removes_an_island() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+    let cut = |island: Loop2, x: f64| {
+        let drill = KicadDrill { center: [x, 5.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+        let mut notes = Vec::new();
+        let loops = vec![rect(0.0, 0.0, 30.0, 10.0), rect(12.0, 1.0, 18.0, 9.0), island];
+        let regions = regions_from_loops_noted(loops.clone(), Some(std::slice::from_ref(&drill)), &mut notes);
+        assert!(notes.is_empty(), "{notes:?}");
+        let barrel = BoardCutter::from_regions(regions_from_loops(loops, None), std::slice::from_ref(&drill)).barrel(&drill, true).unwrap();
+        (regions, barrel)
+    };
+    let (regions, barrel) = cut(rect(14.0, 2.0, 16.0, 8.0), 13.7);
+    let [board, island] = regions.as_slice() else { panic!("a board and an island: {regions:?}") };
+    assert_eq!(board.holes.len(), 1);
+    // The part of a disc of radius 0.5 beyond a line 0.3 from its centre.
+    let taken = 0.25 * 0.6_f64.det_acos() - 0.3 * 0.4;
+    assert!((island.outer.signed_area().abs() - (12.0 - taken)).abs() < 1e-3, "{}", island.outer.signed_area());
+    assert!(!barrel.is_empty(), "its barrel lines the notch");
+    for x in [14.2, 14.4, 14.45] {
+        let (regions, _) = cut(rect(14.0, 4.8, 14.4, 5.2), x);
+        assert_eq!(regions.len(), 1, "x {x}: only the board is left");
+        assert_eq!(regions[0].holes.len(), 1, "x {x}: with its cutout");
+    }
+}
+
+/// Two drills that overlap, one of them across a cutout's edge, both open into the cutout in
+/// either order.
+#[test]
+fn overlapping_holes_at_a_cutout_open_into_it_in_any_order() {
+    let points = |points: &[[f64; 2]]| Loop2::polygon(&points.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    let loops = vec![points(&[[0.0, 0.0], [30.0, 0.0], [30.0, 10.0], [0.0, 10.0]]), points(&[[12.0, 3.0], [18.0, 3.0], [18.0, 7.0], [12.0, 7.0]])];
+    let drill = |x: f64| KicadDrill { center: [x, 5.0], size: [1.0, 1.0], angle: 0.0, plated: false };
+    for drills in [[drill(11.4), drill(12.2)], [drill(12.2), drill(11.4)]] {
+        let mut notes = Vec::new();
+        let regions = regions_from_loops_noted(loops.clone(), Some(&drills), &mut notes);
+        assert!(notes.is_empty(), "{notes:?}");
+        let [board] = regions.as_slice() else { panic!("one board: {regions:?}") };
+        assert_eq!(board.holes.len(), 1, "one opening");
+        assert!(board.holes[0].contains(Vec2::new(11.0, 5.0)));
+    }
+}
+
+/// A drill that overlaps a round cutout by 5 µm, less than the chords its edge is measured with
+/// stand off its arc, still opens into it.
+#[test]
+fn a_hole_that_just_overlaps_a_round_cutout_opens_into_it() {
+    let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 10.0), Vec2::new(0.0, 10.0)]);
+    let cutout = Loop2::circle(Vec2::new(15.0, 5.0), 3.0);
+    for step in 0..12 {
+        let angle = 0.02 + f64::from(step) * 0.02;
+        let center = [15.0 + 3.495 * angle.det_cos(), 5.0 + 3.495 * angle.det_sin()];
+        let drill = KicadDrill { center, size: [1.0, 1.0], angle: 0.0, plated: false };
+        let mut notes = Vec::new();
+        let regions = regions_from_loops_noted(vec![outline.clone(), cutout.clone()], Some(&[drill]), &mut notes);
+        assert!(notes.is_empty(), "{angle}: {notes:?}");
+        assert!(regions.len() == 1 && regions[0].holes.len() == 1, "{angle}: {} holes", regions[0].holes.len());
+    }
+}
+
+/// A mounting hole drawn both as a cutout and as a drill just like it is one hole, with no warning.
+#[test]
+fn a_drill_just_like_its_cutout_changes_nothing() {
+    let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 10.0), Vec2::new(0.0, 10.0)]);
+    let cutout = Loop2::circle(Vec2::new(15.0, 5.0), 1.6);
+    for (x, d) in [(15.0, 3.2), (15.0, 3.19), (15.1, 3.0)] {
+        let drill = KicadDrill { center: [x, 5.0], size: [d, d], angle: 0.0, plated: false };
+        let mut notes = Vec::new();
+        let regions = regions_from_loops_noted(vec![outline.clone(), cutout.clone()], Some(&[drill]), &mut notes);
+        assert!(notes.is_empty(), "{x}, {d}: {notes:?}");
+        assert!(regions.len() == 1 && regions[0].holes.len() == 1, "{x}, {d}: {regions:?}");
+        let area = regions[0].holes[0].signed_area().abs();
+        assert!((area - std::f64::consts::PI * 2.56).abs() < 1e-6, "{x}, {d}: {area}");
+    }
+}
+
+/// One drill that opens two nested C-shaped cutouts leaves the board, the middle and, between the
+/// cutouts, a strip the drill cut open: a hole in the middle stays with it.
+#[test]
+fn a_hole_stays_with_the_piece_it_is_in() {
+    let points = |points: &[[f64; 2]]| Loop2::polygon(&points.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    // A square C, `a` to `a + 1` from the middle (20, 20), with a gap 1 mm wide on the right.
+    let slot = |a: f64| {
+        let (near, far) = (a, a + 1.0);
+        let shape = [
+            [near, 0.5],
+            [near, near],
+            [-near, near],
+            [-near, -near],
+            [near, -near],
+            [near, -0.5],
+            [far, -0.5],
+            [far, -far],
+            [-far, -far],
+            [-far, far],
+            [far, far],
+            [far, 0.5],
+        ];
+        points(&shape.map(|[x, y]| [20.0 + x, 20.0 + y]))
+    };
+    let drill = |x: f64, d: f64| KicadDrill { center: [x, 20.0], size: [d, d], angle: 0.0, plated: false };
+    let loops = vec![points(&[[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]), slot(5.0), slot(7.0)];
+    let mut notes = Vec::new();
+    let mut regions = regions_from_loops_noted(loops, Some(&[drill(20.0, 2.0), drill(26.5, 3.4)]), &mut notes);
+    assert!(notes.is_empty(), "{notes:?}");
+    regions.sort_by(|a, b| b.outer.signed_area().abs().total_cmp(&a.outer.signed_area().abs()));
+    let [board, middle, strip] = regions.as_slice() else { panic!("three pieces: {regions:?}") };
+    assert_eq!([board.holes.len(), middle.holes.len(), strip.holes.len()], [1, 1, 0]);
+}
+
+/// A board in a frame's cutout whose outline has more segments than the kernel's boolean takes
+/// still has its half-holes.
+#[test]
+fn a_very_detailed_island_keeps_its_half_holes() {
+    let square = |a: f64| Loop2::polygon(&[Vec2::new(-a, -a), Vec2::new(a, -a), Vec2::new(a, a), Vec2::new(-a, a)]);
+    let n = 9000;
+    let island: Vec<Vec2> = (0..n)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            Vec2::new(8.0 * angle.det_cos(), 8.0 * angle.det_sin())
+        })
+        .collect();
+    let drill = KicadDrill { center: [8.0, 0.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+    let mut notes = Vec::new();
+    let regions = regions_from_loops_noted(vec![square(15.0), square(12.0), Loop2::polygon(&island)], Some(&[drill]), &mut notes);
+    assert!(notes.is_empty(), "{notes:?}");
+    let [_, board] = regions.as_slice() else { panic!("a frame and a board") };
+    assert!(board.holes.is_empty() && !board.outer.contains(Vec2::new(7.7, 0.0)), "the half-hole is a notch");
+}
+
+/// A plated slot that fits in a cutout has no barrel, though half its length is more than the way
+/// to the cutout's nearest edge.
+#[test]
+fn a_slot_inside_a_cutout_has_no_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+      (gr_rect (start 10 5) (end 14 25) (layer "Edge.Cuts"))
+      (footprint "Connector:Slot" (layer "F.Cu") (at 12 15)
+        (pad "1" thru_hole oval (at 0 0) (size 2 7) (drill oval 1 6) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::All, KicadCopper::Mesh);
+    assert!(pad_barrel_points(&imported).is_empty());
+}
+
+/// The barrel of a via across a cutout's edge lines the notch: none of it stands in the cutout.
+#[test]
+fn a_vias_barrel_stops_at_a_cutouts_edge() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
+      (via (at 12 5) (size 1) (drill 0.5) (layers "F.Cu" "B.Cu")))"#;
+    let imported = import_copper(source, KicadHoles::All, KicadCopper::Mesh);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    let points: Vec<[f64; 3]> = meshes
+        .iter()
+        .filter(|mesh| mesh.name.starts_with("Copper vias"))
+        .flat_map(|mesh| mesh.positions.as_chunks::<3>().0.iter().copied())
+        .collect();
+    assert!(!points.is_empty(), "the via has a barrel");
+    let (x0, x1) = span(&points, 0);
+    assert!((x0 - 11.75).abs() < 5e-3 && (x1 - 12.0).abs() < 1e-5, "X {x0} to {x1}");
+}
+
+/// A drill that cuts a tongue of the board off across a cutout leaves two boards, each with its own
+/// drills.
+#[test]
+fn a_hole_that_cuts_a_tongue_off_leaves_two_boards() {
+    let points = |points: &[[f64; 2]]| Loop2::polygon(&points.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    let board = points(&[[0.0, 0.0], [30.0, 0.0], [30.0, 20.0], [0.0, 20.0]]);
+    // A U around a tongue 4 mm wide, from (13, 14) down to (17, 6).
+    let cutout = points(&[[10.0, 3.0], [20.0, 3.0], [20.0, 14.0], [17.0, 14.0], [17.0, 6.0], [13.0, 6.0], [13.0, 14.0], [10.0, 14.0]]);
+    let drill = |x: f64, y: f64, d: f64| KicadDrill { center: [x, y], size: [d, d], angle: 0.0, plated: false };
+    let drills = [drill(15.0, 7.5, 1.0), drill(5.0, 5.0, 1.0), drill(15.0, 13.0, 5.0), drill(25.0, 5.0, 1.0)];
+    let mut notes = Vec::new();
+    let regions = regions_from_loops_noted(vec![board, cutout], Some(&drills), &mut notes);
+    assert!(notes.is_empty(), "{notes:?}");
+    let [main, tongue] = regions.as_slice() else { panic!("two boards: {regions:?}") };
+    assert_eq!(main.holes.len(), 3, "the cutout and two drills");
+    assert_eq!(tongue.holes.len(), 1, "the drill on the tongue");
+    assert!(tongue.outer.contains(Vec2::new(14.0, 7.0)) && !tongue.outer.contains(Vec2::new(15.0, 13.0)));
+}
+
 /// A slot that lies wholly inside the outline, 0.1 mm from the edge, is a hole; one that reaches
 /// past the edge is a half-hole.
 #[test]
@@ -2142,7 +2400,7 @@ fn a_barrel_across_a_cutouts_edge_keeps_the_boards_side() {
 /// solid board, or in the air.
 #[test]
 fn a_hole_the_board_does_not_cut_has_no_barrel() {
-    for (what, x, y) in [("just past the edge", 5.0, 10.1), ("off the board", 5.0, 14.0), ("just inside the cutout", 12.2, 5.0)] {
+    for (what, x, y) in [("just past the edge", 5.0, 10.1), ("off the board", 5.0, 14.0), ("inside the cutout", 15.0, 5.0)] {
         let source = format!(
             r#"(kicad_pcb (general (thickness 1.6))
               (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
@@ -2274,12 +2532,12 @@ fn a_barrel_stays_on_the_board_where_only_its_arc_crosses_the_edge() {
 fn a_board_that_lost_its_holes_has_no_barrels() {
     let source = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
-      (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
       (via (at 25 5) (size 1) (drill 0.5) (layers "F.Cu" "B.Cu"))
       (footprint "Connector:Pin" (layer "F.Cu") (at 5 5)
         (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")))
-      (footprint "Connector:Cutout" (layer "F.Cu") (at 18 5)
-        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+      (footprint "Connector:Overlap" (layer "F.Cu") (at 15 5)
+        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))
+        (pad "2" thru_hole circle (at 0.6 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
     for representation in [KicadRepresentation::Brep, KicadRepresentation::Mesh] {
         let options = KicadOptions {
             holes: KicadHoles::All,
@@ -2291,7 +2549,7 @@ fn a_board_that_lost_its_holes_has_no_barrels() {
         };
         let imported = read_kicad(source.as_bytes(), "lost.kicad_pcb", &options, &mut |_: &str| Err("not used".to_string())).unwrap();
         let lost = imported.feature.warnings.iter().any(|w| w.contains("drilled holes could not be cut"));
-        // The kernel refuses the solid board whose drill runs across the cutout's edge; the mesh takes it.
+        // The kernel refuses the solid board whose drills overlap; the mesh takes them.
         assert_eq!(lost, representation == KicadRepresentation::Brep, "{:?}", imported.feature.warnings);
         assert_eq!(pad_barrel_points(&imported).is_empty(), lost, "{representation:?} pads: {:?}", imported.feature.warnings);
         assert_eq!(layer_area(&imported, "Copper vias", 1.0) == 0.0, lost, "{representation:?} vias");
@@ -3045,9 +3303,16 @@ fn modelled_copper_takes_each_layers_thickness_from_the_stackup() {
         stackup.replace("(thickness 0.018)", "(thickness 5)").replace("(thickness 0.07)", "").replacen("(thickness 0.0152)", "(thickness nan)", 1);
     let board = parse_kicad_board(FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1).as_bytes(), "b.kicad_pcb").unwrap();
     assert_eq!(board.copper_thicknesses, [("In2.Cu".to_string(), 0.0152)]);
-    let (meshes, _) = modelled_copper(&FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1));
+    // The layers whose thickness is given but cannot be used are named in a warning; B.Cu, which
+    // gives none, is not.
+    assert_eq!(board.unread_copper_thicknesses, ["F.Cu", "In1.Cu"]);
+    let (meshes, warnings) = modelled_copper(&FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1));
     let front = z_range(meshes.iter().find(|mesh| mesh.name == "Copper F.Cu").unwrap());
     assert!(near(front.1 - front.0, COPPER_THICKNESS), "{front:?}");
+    assert!(
+        warnings.contains(&"the stackup gives F.Cu, In1.Cu a copper thickness that cannot be used, so it is 0.035 mm".to_string()),
+        "{warnings:?}"
+    );
     // Two 15.2 µm inner foils do not fit in a 0.02 mm board: they are left out, as on a board
     // thinner than one foil, rather than drawn inside each other.
     let options = KicadOptions { copper: KicadCopper::Mesh, components: false, silkscreen: false, thickness: Some(0.02), ..Default::default() };
@@ -3055,7 +3320,7 @@ fn modelled_copper_takes_each_layers_thickness_from_the_stackup() {
     let imported = read_kicad(source.as_bytes(), "thin.kicad_pcb", &options, &mut load).unwrap();
     let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
     assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
-    assert!(imported.feature.warnings.iter().any(|w| w.contains("thinner")), "{:?}", imported.feature.warnings);
+    assert!(imported.feature.warnings.iter().any(|w| w.contains("do not fit")), "{:?}", imported.feature.warnings);
 
     // Foils that fit together but would sit in each other where they are placed are left out too:
     // with no dielectric thicknesses the layers are spaced evenly, and in a 0.12 mm board a 0.09 mm
@@ -3220,7 +3485,7 @@ fn footprint_copper_graphics_and_wildcard_pads_reach_the_inner_layers_or_are_rep
     let imported = read_kicad(thin.as_bytes(), "board.kicad_pcb", &modelled, &mut load).unwrap();
     let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
     assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1")), "no inner copper in a board thinner than the foil");
-    assert!(imported.feature.warnings.iter().any(|w| w.contains("thinner")), "{:?}", imported.feature.warnings);
+    assert!(imported.feature.warnings.iter().any(|w| w.contains("do not fit")), "{:?}", imported.feature.warnings);
 }
 
 /// One hole of each kind: a via, a plated pin, a peg's unplated hole, a mounting hole's plated
@@ -3739,7 +4004,7 @@ fn exact_stackup_keeps_inner_foils_inside_a_thinner_typed_board() {
     // With no room for both foils, one beside the other, they are left out with a warning.
     let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(0.05));
     assert!(!meshes.iter().any(|m| m.name.starts_with("Copper In")));
-    assert!(warnings.iter().any(|w| w.contains("thinner than the copper")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("do not fit")), "{warnings:?}");
 }
 
 #[test]
