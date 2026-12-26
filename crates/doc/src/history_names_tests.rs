@@ -75,6 +75,15 @@ fn a_pattern_copys_piece_names_match_as_the_originals_do() {
     assert_eq!(matches(&names, 4, stored), None, "the original");
     assert_eq!(matches(&names, 0, "top@F9.1"), Some(Match::Piece), "a piece of the copy's face");
     assert_eq!(matches(&names, 0, "top#[left,slot:a]@F9.1"), Some(Match::Exact));
+    // A copy's face split after it was copied has its instance before the qualifier (#41120).
+    let split = qualify(named(&["top@F9.1#[left]", "top@F9.1#[right]", "top@F9.2#[left]", "top#[left]"]), &[]);
+    for (name, found) in [("top@F9.1", [true, true, false, false]), ("top@F9.2", [false, false, true, false]), ("top", [false, false, false, true])] {
+        for (face, found) in found.into_iter().enumerate() {
+            assert_eq!(matches(&split, face, name), found.then_some(Match::Piece), "{name}, face {face}");
+        }
+    }
+    let whole = qualify(named(&["top@F9.1", "top@F9.2", "top"]), &[]);
+    assert_eq!([0, 1, 2].map(|face| matches(&whole, face, "top@F9.1#[left]")), [Some(Match::Stem), None, None]);
     // Copies of copies carry one instance after another.
     let names = qualify(named(&["top#[left]@F9.1@F12.2", "top#[left]@F9.1@F12.1"]), &[]);
     assert_eq!(matches(&names, 0, "top#[slot:c]@F9.1@F12.2"), Some(Match::Stem));
