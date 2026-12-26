@@ -390,6 +390,45 @@ fn a_revolves_line_axis_stays_when_its_component_is_moved_again_and_captured() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The later move goes by a parameter, which is changed while Edit Feature is open: OK leaves the
+/// revolve's axis as it was saved (#37646).
+#[test]
+fn a_revolves_line_axis_stays_when_a_later_moves_parameter_changes_in_the_editor() {
+    for command in ["solid.revolve", "surface.revolve"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"station","expression":"10 mm"})).unwrap();
+        h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":[20,0,0]})).unwrap();
+        let mut params = json!({"sketch":"Profile","profiles":[0],"axis":"Y","angle":"90 deg","name":"Turn","body_name":"Main"});
+        if command == "solid.revolve" {
+            params["operation"] = json!("new");
+        }
+        h.app.run(command, params).unwrap();
+        let axis = |h: &Harness| match &h.app.session.doc.find_feature("Turn").unwrap().kind {
+            FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } => serde_json::to_value(axis).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+        let saved = axis(&h);
+        assert!(saved.get("origin").is_some(), "{command}: the premise, a line: {saved}");
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":["station",0,0]})).unwrap();
+        let was = bounds(&h);
+        h.frames(4);
+        open(&mut h);
+        h.app.run("parameters.change", json!({"name":"station","expression":"30 mm"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert_eq!(axis(&h), saved, "{command}");
+        // The part goes 20 mm further with its parameter, and the revolve with it.
+        let (now, further) = (bounds(&h), Vec3::new(20.0, 0.0, 0.0));
+        assert!(now.min.dist(was.min + further) < 1e-6 && now.max.dist(was.max + further) < 1e-6, "{command}: {was:?} -> {now:?}");
+    }
+}
+
 /// A revolve in the root of a sketch in a part that is moved and not captured: X picked in Edit
 /// Feature gives what the command gives with X (#37646).
 #[test]
