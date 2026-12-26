@@ -2336,10 +2336,11 @@ impl Session {
         // The undo and redo steps taken before now hold the imports as they were read: each one
         // that still holds an import exactly so takes it realigned, so taking the step never
         // brings the old body numbering back (nor makes a design with nothing unsaved unsaved).
+        // A Remove whose body the file has no more changed with it.
         let moved: Vec<(&solidcraft_doc::Feature, &solidcraft_doc::Feature)> = realigned
             .features
             .iter()
-            .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }))
+            .filter(|f| matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Remove { .. }))
             .filter_map(|new| self.doc.feature(new.id).filter(|old| *old != new).map(|old| (old, new)))
             .collect();
         let moved_none = moved.is_empty();

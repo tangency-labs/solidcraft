@@ -15,7 +15,7 @@ mod pmi;
 pub mod records;
 mod store;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcore_step::read::R;
@@ -68,6 +68,8 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
 pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, MAX_VISITS};
 /// Most planned solids converted in one go (bounds the geometry held at once).
 const MAX_WINDOW: usize = 64;
+/// Most quantities the warning about them names.
+const NAMED_QUANTITIES: usize = 5;
 /// Work limit for the extra representation walks used to find template products and
 /// items that are converted exactly once. On reaching it, use the ordinary import walk.
 const MAX_CLOSURE_WORK: usize = 1 << 16;
@@ -177,6 +179,83 @@ fn representation_params(e: &Entity) -> Option<&[Param]> {
     } else {
         None
     }
+}
+
+/// Whether `e` is a product definition: a plain one, or one that lists the documents about it,
+/// which has the same first four attributes.
+fn is_definition(e: &Entity) -> bool {
+    matches!(e.name(), "PRODUCT_DEFINITION" | "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS")
+}
+
+/// The attributes (id, name, description, assembly, component) of an assembly usage: its own, or
+/// in a complex instance those of its `PRODUCT_DEFINITION_RELATIONSHIP` record, which holds them
+/// whatever its subtypes are.
+fn usage_params(e: &Entity) -> &[Param] {
+    if e.is_complex() { e.record("PRODUCT_DEFINITION_RELATIONSHIP").unwrap_or_default() } else { e.params() }
+}
+
+/// Whether `e` only names a component's placement deeper in the assembly, seen from an assembly
+/// further up (a wheel of the front axle, named from the car): the usages it names place the
+/// component, so it adds no part.
+fn names_deeper_placement(e: &Entity) -> bool {
+    e.has("SPECIFIED_HIGHER_USAGE_OCCURRENCE")
+}
+
+/// Whether `e` puts a component into an assembly. A usage that states a quantity does, in the
+/// complex instance the PDM Schema practice writes (4.1.2) or on its own.
+fn places_component(e: &Entity) -> bool {
+    let names = ["NEXT_ASSEMBLY_USAGE_OCCURRENCE", "ASSEMBLY_COMPONENT_USAGE", "QUANTIFIED_ASSEMBLY_COMPONENT_USAGE"];
+    let others = ["PROMISSORY_USAGE_OCCURRENCE", "MULTI_LEVEL_REFERENCE_DESIGNATOR"];
+    names.iter().any(|n| e.has(n)) && !names_deeper_placement(e) && !others.iter().any(|n| e.has(n))
+}
+
+/// The name of the unit `#id`, as the file gives it (`each`) or from its SI name (`metre`).
+fn unit_name(ex: &Exchange, id: u64) -> Option<String> {
+    let e = ex.get(id)?;
+    if let Some(si) = e.record("SI_UNIT") {
+        let part = |i: usize| si.get(i).and_then(Param::as_enum).unwrap_or("").to_ascii_lowercase();
+        return Some(part(0) + &part(1)).filter(|n| !n.is_empty());
+    }
+    let named = e.record("CONVERSION_BASED_UNIT").or_else(|| e.record("CONTEXT_DEPENDENT_UNIT"))?;
+    named.iter().find_map(Param::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
+/// The value and the unit of a measure with a unit, whatever its subtype.
+fn measure_params(e: &Entity) -> Option<&[Param]> {
+    e.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2).map(|r| r.params.as_slice())
+}
+
+/// Whether the unit `#id` of a quantity counts pieces: it is `each`, or has no name. A `count`
+/// counts pieces in any unit but one of several pieces, such as a dozen, and one that is missing.
+fn counts_pieces(ex: &Exchange, id: u64, count: bool) -> bool {
+    let Some(e) = ex.get(id) else { return false };
+    let each = |unit: &[Param]| unit.iter().find_map(Param::as_str).map(str::trim).is_none_or(|n| n.is_empty() || n.eq_ignore_ascii_case("each"));
+    if let Some(unit) = e.record("CONVERSION_BASED_UNIT") {
+        let factor = unit.last().and_then(Param::as_ref_id).and_then(|id| measure_params(ex.get(id)?)?.first()?.as_f64());
+        return factor == Some(1.0) && (count || each(unit));
+    }
+    count || e.record("CONTEXT_DEPENDENT_UNIT").is_some_and(each)
+}
+
+/// How much of its component a usage says the assembly holds.
+struct Quantity {
+    amount: f64,
+    /// Whether the amount is a number of pieces; if not, `unit` is what it is in, when the file
+    /// says.
+    pieces: bool,
+    unit: Option<u64>,
+}
+
+/// The quantity a usage states. `None` when it says nothing that can be read, or one piece, which
+/// is what a usage without a quantity means.
+fn stated_quantity(ex: &Exchange, usage: &Entity) -> Option<Quantity> {
+    let p = measure_params(ex.get(usage.record("QUANTIFIED_ASSEMBLY_COMPONENT_USAGE")?.last()?.as_ref_id()?)?)?;
+    let value = p.first()?;
+    let amount = value.as_f64().filter(|a| (1e-9..1e12).contains(a))?;
+    let count = matches!(value, Param::Typed(kind, _) if kind == "COUNT_MEASURE");
+    let unit = p.get(1).and_then(Param::as_ref_id);
+    let pieces = unit.map_or(count, |unit| counts_pieces(ex, unit, count));
+    (!pieces || amount != 1.0).then_some(Quantity { amount, pieces, unit })
 }
 
 /// A placement: a column-major 4×4 matrix (columns 0–2 the images of x, y and z, column 3 the
@@ -581,6 +660,8 @@ impl Reader {
         let mut sdrs: Vec<(u64, u64)> = Vec::new(); // (PDS, rep)
         let mut cdsrs: Vec<(u64, u64)> = Vec::new(); // (relationship, PDS)
         let mut nauos: Vec<(u64, u64, u64)> = Vec::new(); // (id, parent, child)
+        let mut deeper: BTreeMap<u64, u64> = BTreeMap::new(); // usage naming a deeper placement → its component
+        let mut contexts: HashSet<u64> = HashSet::new(); // representations a style or an invisibility is given for
         // Item → how many shape representations list it, and the one representation the item
         // comes from, to tell items the file converts exactly once (see `once`).
         let mut item_reps: HashMap<u64, usize> = HashMap::new();
@@ -605,6 +686,17 @@ impl Reader {
                     item_rep.entry(*item).or_insert(id);
                 }
                 self.reps.insert(id, r);
+            }
+            let usage = |i: usize| usage_params(e).get(i).and_then(Param::as_ref_id);
+            if places_component(e) {
+                repeated = true;
+                if let (Some(a), Some(b)) = (usage(3), usage(4)) {
+                    nauos.push((id, a, b));
+                }
+            } else if names_deeper_placement(e)
+                && let Some(b) = usage(4)
+            {
+                deeper.insert(id, b);
             }
             let p = e.params();
             let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
@@ -637,12 +729,7 @@ impl Reader {
                         cdsrs.push((r, d));
                     }
                 }
-                "NEXT_ASSEMBLY_USAGE_OCCURRENCE" | "ASSEMBLY_COMPONENT_USAGE" | "SPECIFIED_HIGHER_USAGE_OCCURRENCE" => {
-                    repeated = true;
-                    if let (Some(a), Some(b)) = (rf(3), rf(4)) {
-                        nauos.push((id, a, b));
-                    }
-                }
+                "PRESENTATION_STYLE_BY_CONTEXT" | "CONTEXT_DEPENDENT_INVISIBILITY" => contexts.extend(rf(1)),
                 "SHAPE_REPRESENTATION_RELATIONSHIP" | "REPRESENTATION_RELATIONSHIP" if !e.is_complex() => {
                     if let (Some(a), Some(b)) = (rf(2), rf(3)) {
                         self.rep_links.entry(a).or_default().push(b);
@@ -696,7 +783,9 @@ impl Reader {
         // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
         let mut invisible = HashSet::new();
         for target in std::mem::take(&mut self.invisible_targets) {
-            let mut queue = vec![self.styled_items.get(&target).copied().unwrap_or(target)];
+            let hidden = self.styled_items.get(&target).copied().unwrap_or(target);
+            contexts.insert(hidden);
+            let mut queue = vec![hidden];
             let mut seen = HashSet::new();
             while let Some(target) = queue.pop() {
                 if !seen.insert(target) {
@@ -704,7 +793,10 @@ impl Reader {
                 }
                 if let Some(layer) = self.ex.get(target).filter(|e| e.name() == "PRESENTATION_LAYER_ASSIGNMENT") {
                     let assigned = layer.params().get(2).and_then(Param::as_list).unwrap_or(&[]);
-                    queue.extend(assigned.iter().filter_map(Param::as_ref_id).map(|i| self.styled_items.get(&i).copied().unwrap_or(i)));
+                    for i in assigned.iter().filter_map(Param::as_ref_id).map(|i| self.styled_items.get(&i).copied().unwrap_or(i)) {
+                        contexts.insert(i);
+                        queue.push(i);
+                    }
                     continue;
                 }
                 if let Some((items, _)) = self.reps.get(&target) {
@@ -763,9 +855,13 @@ impl Reader {
             };
             self.pd_properties.entry(pd).or_default().push((name, value));
         }
+        let mut styled: BTreeSet<u64> = BTreeSet::new(); // usages naming a deeper placement, with a style or an invisibility for it
         for (d, r) in sdrs {
             if let Some(&pd) = pds.get(&d) {
                 self.pd_reps.entry(pd).or_default().push(r);
+                if deeper.contains_key(&pd) && contexts.contains(&r) {
+                    styled.insert(pd);
+                }
             }
         }
         for (r, d) in cdsrs {
@@ -773,11 +869,14 @@ impl Reader {
                 self.placements.insert(nauo, r);
             }
         }
-        for (id, parent, child) in nauos {
+        for &(id, parent, child) in &nauos {
             if parent != child {
                 self.children.entry(parent).or_default().push(id);
             }
         }
+        let placed_by = self.place_from_above(&nauos, &deeper);
+        let moved: BTreeSet<u64> = deeper.keys().filter(|id| self.placements.contains_key(id) && !placed_by.contains(id)).copied().collect();
+        self.say_unused_usages(&nauos, &deeper, &moved, &styled);
         // A file without component occurrences walks each product definition once, so a
         // representation reached from exactly one of them is walked once too. The walk follows
         // MAPPED_ITEM targets as the reader does: a mapping in one product can walk a
@@ -824,6 +923,83 @@ impl Reader {
                 self.once = once;
             }
         }
+    }
+
+    /// Places a component by the usage that names it from an assembly further up (`deeper`), where
+    /// the file gives its place there alone: neither the usage of its assembly nor its own has one,
+    /// so the two assemblies share their origin. Only where that assembly is used once, so that no
+    /// other placement of it moves the component too. Returns the usages placed by.
+    fn place_from_above(&mut self, placed: &[(u64, u64, u64)], deeper: &BTreeMap<u64, u64>) -> BTreeSet<u64> {
+        let mut used = BTreeSet::new();
+        let mut ends: HashMap<u64, (u64, u64)> = HashMap::new();
+        let mut uses: HashMap<u64, usize> = HashMap::new();
+        if deeper.keys().any(|id| self.placements.contains_key(id)) {
+            for &(id, parent, child) in placed {
+                ends.insert(id, (parent, child));
+                *uses.entry(child).or_default() += 1;
+            }
+        }
+        for (id, component) in deeper {
+            let place = self.placements.get(id).copied();
+            let found = place.zip(self.ex.get(*id)).and_then(|(place, e)| {
+                let [.., upper, next] = e.record("SPECIFIED_HIGHER_USAGE_OCCURRENCE")? else { return None };
+                let (upper, next) = (upper.as_ref_id()?, next.as_ref_id()?);
+                let ((top, middle), (parent, child)) = (*ends.get(&upper)?, *ends.get(&next)?);
+                let path = usage_params(e).get(3)?.as_ref_id()? == top && middle == parent && child == *component;
+                let free = !self.placements.contains_key(&upper) && !self.placements.contains_key(&next);
+                (path && free && uses.get(&middle) == Some(&1)).then_some((next, place))
+            });
+            if let Some((next, place)) = found {
+                self.placements.insert(next, place);
+                used.insert(*id);
+            }
+        }
+        used
+    }
+
+    /// Warns of what the assembly usages say and the import cannot hold: a quantity (each usage
+    /// is one placement), and a place or a style of its own for one placement deeper in the
+    /// assembly (every placement of a part shares both with the part and assembly it is in).
+    fn say_unused_usages(&mut self, placed: &[(u64, u64, u64)], deeper: &BTreeMap<u64, u64>, moved: &BTreeSet<u64>, styled: &BTreeSet<u64>) {
+        let mut n = 0;
+        // Only the ones shown have their names copied: thousands of usages can share a long one.
+        let mut named: Vec<String> = Vec::new();
+        for (id, _, child) in placed {
+            let Some(Quantity { amount, pieces, unit }) = self.ex.get(*id).and_then(|usage| stated_quantity(&self.ex, usage)) else { continue };
+            n += 1;
+            if named.len() < NAMED_QUANTITIES {
+                let name = self.product_name(*child);
+                let unit = if pieces { Some("pieces".into()) } else { unit.and_then(|unit| unit_name(&self.ex, unit)) };
+                named.push(match unit {
+                    Some(unit) => format!("{amount} {unit} of \"{name}\" (#{id})"),
+                    None => format!("{amount} of \"{name}\" in a unit that can't be read (#{id})"),
+                });
+            }
+        }
+        if n > 0 {
+            let (named, more) = (named.join(", "), n - named.len());
+            let more = if more > 0 { format!(", and {more} more") } else { String::new() };
+            self.warn(format!("{n} component(s) state a quantity, and each is placed once: the file gives {named}{more}"));
+        }
+        for (usages, what) in [(moved, "a position"), (styled, "a colour or visibility")] {
+            let Some(first) = usages.first() else { continue };
+            let name = deeper.get(first).map(|pd| self.product_name(*pd)).unwrap_or_default();
+            self.warn(format!(
+                "{} component(s) deeper in the assembly have {what} given for one placement only (first \"{name}\", #{first}): this is not supported, so that placement is like the part's others",
+                usages.len()
+            ));
+        }
+    }
+
+    /// Whether `#id` is a part or an assembly. The definition of a document lists its files the
+    /// way a part's lists the documents about it, but has no shape and no components: it is none.
+    fn defines_part(&self, id: u64, e: &Entity) -> bool {
+        e.name() == "PRODUCT_DEFINITION" || (is_definition(e) && (self.pd_reps.contains_key(&id) || self.children.contains_key(&id)))
+    }
+
+    /// The component a usage places in its assembly.
+    fn component_of(&self, usage: u64) -> Option<u64> {
+        usage_params(self.ex.get(usage)?).get(4)?.as_ref_id()
     }
 
     /// SURFACE_STYLE_TRANSPARENT under a style list, on `side` (0 = opaque, 1 = invisible).
@@ -1605,7 +1781,7 @@ impl Reader {
 
     /// The usage's name, or a meaningful usage ID when the name is a placeholder.
     fn occurrence_name(&self, nauo: u64) -> Option<String> {
-        let p = self.ex.get(nauo)?.params();
+        let p = usage_params(self.ex.get(nauo)?);
         let label = |index| p.get(index).and_then(Param::as_str).map(str::trim).filter(|n| !placeholder_occurrence(n));
         label(1).or_else(|| label(0).filter(|id| !generated_usage_id(id))).map(str::to_string)
     }
@@ -1674,7 +1850,7 @@ impl Reader {
         for _ in 0..3 {
             let e = self.ex.get(d)?;
             match e.name() {
-                "PRODUCT_DEFINITION" => return Some(d),
+                _ if is_definition(e) => return Some(d),
                 "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" => d = *pds.get(&d)?,
                 _ => return None,
             }
@@ -1917,7 +2093,7 @@ impl Reader {
     /// The product definitions that no product in `roots` reaches through the assembly usages, in id order, and
     /// whether some of them are components of one another in a loop (the rest hang off a missing or looping parent).
     fn products_no_root_reaches(&self, roots: &[u64]) -> (Vec<u64>, bool) {
-        let child_of = |nauo: &u64| self.ex.get(*nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id);
+        let child_of = |nauo: &u64| self.component_of(*nauo);
         let mut reached: HashSet<u64> = roots.iter().copied().collect();
         let mut todo: Vec<u64> = roots.to_vec();
         while let Some(pd) = todo.pop() {
@@ -1928,7 +2104,7 @@ impl Reader {
             }
         }
         let mut left: Vec<u64> =
-            self.ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !reached.contains(id)).map(|(id, _)| *id).collect();
+            self.ex.entities.iter().filter(|(id, e)| self.defines_part(**id, e) && !reached.contains(id)).map(|(id, _)| *id).collect();
         left.sort();
         // Peel the definitions with no component left among them: whatever cannot be peeled lies in or under a loop.
         let inside: HashSet<u64> = left.iter().copied().collect();
@@ -2000,7 +2176,7 @@ impl Reader {
         }
         node.bodies = bodies;
         for nauo in children {
-            let Some(child) = self.ex.get(nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id) else { continue };
+            let Some(child) = self.component_of(nauo) else { continue };
             let child_own = self.pd_reps.get(&child).cloned().unwrap_or_default();
             let child_reps = self.rep_closure(&child_own);
             let m = self.occurrence_matrix(nauo, &child_reps);
@@ -2659,10 +2835,9 @@ impl LiveReading {
         }
         rd.read_materials();
         // Roots: product definitions that are nobody's component.
-        let child_pds: HashSet<u64> =
-            rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
+        let child_pds: HashSet<u64> = rd.children.values().flatten().filter_map(|n| rd.component_of(*n)).collect();
         let mut roots: Vec<u64> =
-            ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !child_pds.contains(id)).map(|(id, _)| *id).collect();
+            ex.entities.iter().filter(|(id, e)| rd.defines_part(**id, e) && !child_pds.contains(id)).map(|(id, _)| *id).collect();
         roots.sort();
         // A product that no top-level product reaches (its parent is missing, or it and its parent are components of
         // one another) is never walked: say its structure is left out (its solids still come in).
