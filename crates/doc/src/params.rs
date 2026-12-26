@@ -318,7 +318,11 @@ impl Document {
         // A sketch's dimension that would depend on itself through a driven dimension of the same
         // sketch (#11138). Checked here, before a change is kept, and not on every evaluation of
         // the parameters: it solves the sketches that do this.
-        if let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self)) {
+        // Only a sketch with driven dimensions can: without one, the references of every parameter
+        // are not gathered.
+        if self.features.iter().any(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.driven_dimensions().is_empty()))
+            && let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self))
+        {
             return Err(DocError::Expr(err));
         }
         Ok(())
@@ -2271,6 +2275,28 @@ impl Document {
         vals
     }
 
+    /// The error [`Document::param_values`] gives `p`, a stored parameter whose expression reads
+    /// nothing, worked out from it alone.
+    pub(crate) fn check_constant_param(&self, p: &crate::Param) -> Result<()> {
+        let def = ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() };
+        match expr::eval_def(&def, &|n| Err(DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(&self.units)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                Err(DocError::Expr(msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()))
+            }
+        }
+    }
+
+    /// The values of [`Document::param_values_with`] for a reader of `name` alone: only `name` is
+    /// sure to be among them. Without driven dimensions only what it reads is evaluated.
+    pub fn param_values_for(&self, name: &str, live_driven: Option<&BTreeMap<String, Value>>) -> BTreeMap<String, Value> {
+        if self.has_driven_params() || live_driven.is_some_and(|live| !live.is_empty()) {
+            return self.param_values_with(live_driven).0;
+        }
+        self.param_values_of(&[name])
+    }
+
     /// Evaluate all parameters: values (mm, rad, g, unit-less…) and errors by name. Errors name
     /// the problem (`circular reference: a → b → a`, `cannot add a length and an angle`).
     pub fn param_values(&self) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
@@ -2507,7 +2533,13 @@ impl Document {
         }
         for study in &self.assembly.studies {
             for pk in &study.params {
-                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                // A text parameter's override names parameters only when it is built from them.
+                let references = match self.text_param(&pk.name) {
+                    Some(_) if self.builds_text(&pk.value) => crate::text_params::references(&pk.value),
+                    Some(_) => Vec::new(),
+                    None => expr::references(&pk.value),
+                };
+                if pk.name == name || references.iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }
             }
@@ -4037,6 +4069,27 @@ pub(crate) mod param_rows_tests {
         let pks = &doc.assembly.studies[0].params;
         assert_eq!(pks[0].value, "width");
         assert_eq!(pks[1].value, "span * 2");
+    }
+
+    #[test]
+    fn a_text_study_override_uses_only_the_parameters_it_is_built_from() {
+        let mut doc = Document::new("study-param-users");
+        doc.set_param("A", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "none", None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "REV-A".into() }],
+        });
+        // The text "REV-A" is a text as typed, not parameter `A` taken from `REV`.
+        assert!(doc.param_users("A").is_empty(), "{:?}", doc.param_users("A"));
+        doc.clone().remove_param("A").unwrap();
+        doc.assembly.studies[0].params[0].value = "'REV ' + number(A)".into();
+        assert!(doc.remove_param("A").is_err(), "built from `A`");
+        assert!(doc.remove_param("caption").is_err(), "the study sets it");
     }
 }
 

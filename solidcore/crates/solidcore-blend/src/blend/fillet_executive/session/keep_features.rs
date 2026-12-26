@@ -96,6 +96,11 @@
 //!   here over a tube, it is cut as the half-space it takes, with every feature in its width. A
 //!   round that would take out a tube, or another boss or hole beside one, is refused
 //!   (`Standing`).
+//! - **A blind hole in a boss under a concave round (solidcraft#38840).** Where the caller asks for
+//!   every feature, a hole in a boss's top goes on up through a round that covers it, as a tube's
+//!   bore does, whether it ends in the boss or in the body below. A hole that ends in the boss has
+//!   solid ground under it, so the piece of the round over it is told by the hole's own mouth
+//!   (`over_loop`).
 //! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
@@ -443,6 +448,8 @@ struct Feature {
     /// A hole a concave round fills over: a point of the plane it opens in, and that plane's
     /// normal out of the body. For a tube and its bore's mouth, the plane the tube stands on.
     opens: Option<(Point3, Vec3)>,
+    /// The mouth of a hole in a boss's top, which goes on up through a round over the boss.
+    mouth: bool,
 }
 
 impl Feature {
@@ -474,8 +481,44 @@ impl Feature {
             return Ok(false);
         };
         let under = p + up * ((at - p).dot(up) - UNDER_MOUTH * target.tolerance());
-        Ok(in_material(under)? == Some(false))
+        if in_material(under)? == Some(false) {
+            return Ok(true);
+        }
+        // a hole that ends inside the boss it opens in: the ground under it is solid
+        Ok(self.mouth && over_loop(k, &self.rim_curves, up, p)?)
     }
+}
+
+/// Not the fork's: points read along each curve of a hole's mouth in [`over_loop`].
+const MOUTH_SAMPLES: u32 = 32;
+
+/// Not the fork's: whether `p` lies straight over or under the inside of the closed loop `rim`
+/// makes, seen along `up` (even-odd over the loop's curves read as polylines).
+fn over_loop(k: &Kernel, rim: &[Curve], up: Vec3, p: Point3) -> Result<bool> {
+    let across = if up.x.abs() < 0.5 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let u = up.cross(across);
+    let v = up.cross(u);
+    let mut inside = false;
+    for curve in rim {
+        let span = curve.natural_interval();
+        let mut last: Option<(f64, f64)> = None;
+        for i in 0..=MOUTH_SAMPLES {
+            let share = f64::from(i) / f64::from(MOUTH_SAMPLES);
+            let d = curve.evaluate_point(k, span.evaluate(share))? - p;
+            let (x, y) = (d.dot(u), d.dot(v));
+            if let Some((x0, y0)) = last {
+                if (y0 > 0.0) != (y > 0.0) && x0 - y0 * (x - x0) / (y - y0) > 0.0 {
+                    inside = !inside;
+                }
+            }
+            last = Some((x, y));
+        }
+    }
+    Ok(inside)
 }
 
 /// Not the fork's: how far under the face a hole opens in [`Feature::covers`] looks for its void,
@@ -1565,6 +1608,29 @@ impl FilletSession<'_> {
                         }
                     }
                 } else if boss {
+                    // a hole in its top goes on up through a round that covers it, as a tube's
+                    // bore does (solidcraft#38840)
+                    let plane = face::p2::surface(self.objects.target, support)?
+                        .map(|s| plane_of(k, s))
+                        .transpose()?
+                        .flatten();
+                    if let Some(p) = plane {
+                        let (_, mouths) =
+                            tube_faces(k, self.objects.target, support, &walls, &rolled_on)?;
+                        if !mouths.is_empty() {
+                            let up = rising(k, self.objects.target, &rim, support, p.z)?;
+                            opens = Some((p.origin, up));
+                        }
+                        for (top, mouth) in mouths {
+                            sites.push(Site {
+                                support: top,
+                                ground,
+                                rim: mouth,
+                                fills: true,
+                                stands_on: opens,
+                            });
+                        }
+                    }
                     walls = feature_faces(self.objects.target, support, &walls)?;
                 }
             }
@@ -1585,6 +1651,7 @@ impl FilletSession<'_> {
                     tilted_walls: Vec::new(),
                     upright_by_angle: false,
                     opens,
+                    mouth: false,
                 });
                 continue;
             }
@@ -1613,6 +1680,7 @@ impl FilletSession<'_> {
                     tilted_walls: walls,
                     upright_by_angle: false,
                     opens: None,
+                    mouth: false,
                 });
                 continue;
             }
@@ -1673,6 +1741,7 @@ impl FilletSession<'_> {
                 tilted_walls: leaning,
                 upright_by_angle: most <= ang_tol,
                 opens: fills.then_some(stands_on.unwrap_or((at, up))),
+                mouth: stands_on.is_some(),
             });
         }
         if features.is_empty() {
