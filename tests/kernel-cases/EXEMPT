@@ -447,6 +447,7 @@ markup.reject                     review markups: crates/engine/src/cmd/markups_
 markup.reopen                     review markups: crates/engine/src/cmd/markups_tests.rs
 markup.reply                      review markups: crates/engine/src/cmd/markups_tests.rs
 markup.resolve                    review markups: crates/engine/src/cmd/markups_tests.rs
+material.contact                  materials and their properties: no geometry, tested in crates/engine/src/tests/openusd.rs
 material.delete                   materials and their properties
 material.edit                     materials and their properties
 material.inspect                  materials and their properties

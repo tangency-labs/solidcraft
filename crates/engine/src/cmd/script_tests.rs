@@ -467,6 +467,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     run(&mut s, "weld.create", weld);
     run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
     run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
+    run(&mut s, "material.contact", json!({"material": "Steel", "static_friction": 0.8, "dynamic_friction": 0.6}));
     run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
     let mut camera = solidcraft_viewport::Camera::default();
     camera.set_view(solidcraft_viewport::StandardView::Right);
@@ -505,6 +506,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "named selections",
         "spur gear settings (gear.edit)",
         "collision shapes",
+        "material contact properties (material.contact)",
         "edge display of bodies (body.edge_lines, body.triangle_edges)",
         "construction plane sizes",
         "the design's Front and Top",

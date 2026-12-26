@@ -1670,6 +1670,8 @@ struct LinkedImage {
 struct SourceProperties {
     material: String,
     definition: Option<UserMaterial>,
+    /// The material's contact properties in the linked design (`material.contact`).
+    contact: Option<solidcraft_doc::ContactProperties>,
     appearance: Option<solidcraft_doc::appearance::Look>,
     /// Resolved authored overrides, by the face index in this imported body.
     faces: Vec<(usize, solidcraft_doc::appearance::Look)>,
@@ -3783,6 +3785,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             let key = source.definition_name();
             let material = part.doc.body_material(key);
             let definition = if solidcraft_doc::material_density(&material).is_none() { part.doc.user_material(&material).cloned() } else { None };
+            let contact = part.doc.material_contact(&material);
             let appearance = part
                 .doc
                 .appearances
@@ -3808,7 +3811,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             };
             let folder = part.doc.model_body_group_path(source);
             let massless = !part.doc.adds_mass(key);
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless }
+            SourceProperties { material, definition, contact, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -3849,7 +3852,11 @@ fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>
     if solidcraft_doc::material_density(material).is_some() {
         return Ok(None);
     }
-    doc.user_material(material).map(LinkedBodyProperties::fingerprint).transpose().map_err(|e| EngineError::Other(e.to_string()))
+    // Contact properties changed here are a change made here, which an update leaves alone.
+    doc.user_material(material)
+        .map(|m| LinkedBodyProperties::fingerprint_with_contact(m, doc.material_contact(&m.name)))
+        .transpose()
+        .map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// `name` without the ` (linked N)` suffixes inheriting a linked material may have added.
@@ -3886,10 +3893,20 @@ fn has_linked_material_copy(doc: &Document) -> bool {
     doc.user_materials.iter().any(|m| is_linked_copy(&m.name))
 }
 
-fn same_material_properties(a: &UserMaterial, b: &UserMaterial) -> bool {
+/// Whether `a`, with the contact properties `contact`, is the design's material `b` but for its
+/// name. Two materials that differ only in friction are not the same.
+fn same_material_properties(doc: &Document, a: &UserMaterial, contact: Option<solidcraft_doc::ContactProperties>, b: &UserMaterial) -> bool {
     let mut candidate = a.clone();
     candidate.name.clone_from(&b.name);
-    &candidate == b
+    &candidate == b && contact == doc.material_contact(&b.name)
+}
+
+/// Take the contact properties of the materials `gone` with them, so a later one of the name
+/// starts without.
+fn forget_contacts(doc: &mut Document, gone: &[String]) {
+    for name in gone {
+        doc.set_material_contact(name, None);
+    }
 }
 
 fn referenced_materials(doc: &Document) -> std::collections::HashSet<String> {
@@ -3941,9 +3958,16 @@ pub(super) fn prune_unused_linked_materials(doc: &mut Document, candidates: &std
         return false;
     }
     let referenced = referenced_materials(doc);
-    let before = doc.user_materials.len();
-    doc.user_materials.retain(|m| !unreferenced_linked_copy(m, candidates, &referenced));
-    doc.user_materials.len() != before
+    let mut gone = Vec::new();
+    doc.user_materials.retain(|m| {
+        let unused = unreferenced_linked_copy(m, candidates, &referenced);
+        if unused {
+            gone.push(m.name.clone());
+        }
+        !unused
+    });
+    forget_contacts(doc, &gone);
+    !gone.is_empty()
 }
 
 /// Which of the design's `(linked N)` material copies [`consolidate_and_prune_linked_materials`]
@@ -3964,7 +3988,7 @@ fn linked_copy_remap(doc: &Document) -> Result<LinkedCopyRemap> {
         let stem = linked_stem(&m.name);
         let already = canonicals.iter().any(|&j| {
             let c = &doc.user_materials[j];
-            linked_stem(&c.name).eq_ignore_ascii_case(stem) && same_material_properties(c, m)
+            linked_stem(&c.name).eq_ignore_ascii_case(stem) && same_material_properties(doc, c, doc.material_contact(&c.name), m)
         });
         if !already {
             canonicals.push(i);
@@ -3983,14 +4007,14 @@ fn linked_copy_remap(doc: &Document) -> Result<LinkedCopyRemap> {
         let stem = linked_stem(&m.name);
         let Some(&canon_idx) = canonicals.iter().find(|&&j| {
             let c = &doc.user_materials[j];
-            linked_stem(&c.name).eq_ignore_ascii_case(stem) && same_material_properties(c, m)
+            linked_stem(&c.name).eq_ignore_ascii_case(stem) && same_material_properties(doc, c, doc.material_contact(&c.name), m)
         }) else {
             continue;
         };
         let canon = &doc.user_materials[canon_idx];
-        let dup_fp = LinkedBodyProperties::fingerprint(m).map_err(|e| EngineError::Other(e.to_string()))?;
-        let canon_fp = LinkedBodyProperties::fingerprint(canon).map_err(|e| EngineError::Other(e.to_string()))?;
-        remap.insert(lower, (canon.name.clone(), Some(dup_fp), Some(canon_fp)));
+        let dup_fp = material_fingerprint(doc, &m.name)?;
+        let canon_fp = material_fingerprint(doc, &canon.name)?;
+        remap.insert(lower, (canon.name.clone(), dup_fp, canon_fp));
         removed[i] = true;
     }
     Ok((removed, remap))
@@ -4102,11 +4126,16 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
             }
         }
         let mut idx = 0usize;
-        doc.user_materials.retain(|_| {
+        let mut gone = Vec::new();
+        doc.user_materials.retain(|m| {
             let keep = !removed[idx];
             idx += 1;
+            if !keep {
+                gone.push(m.name.clone());
+            }
             keep
         });
+        forget_contacts(doc, &gone);
     }
     let pruned = prune_unused_linked_materials(doc, prune_candidates);
     Ok(!remap.is_empty() || pruned)
@@ -4137,7 +4166,7 @@ fn reusable_material(doc: &Document, source: &SourceProperties, previous: Option
     let prev = |m: &UserMaterial| previous.is_some_and(|p| m.name.eq_ignore_ascii_case(p));
     for same_name in [&exact as &dyn Fn(&UserMaterial) -> bool, &copy, &prev] {
         for existing in doc.user_materials.iter().filter(|m| same_name(m)) {
-            if same_material_properties(definition, existing) {
+            if same_material_properties(doc, definition, source.contact, existing) {
                 return Some(existing.name.clone());
             }
         }
@@ -4176,6 +4205,7 @@ fn inherit_material(
     }
     let name = copy.name.clone();
     doc.user_materials.push(copy);
+    doc.set_material_contact(&name, source.contact);
     Ok(name)
 }
 
@@ -4580,6 +4610,11 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
                 Some(material) => material,
                 None => inherit_material(s.doc_mut(), source, previous, &prune_candidates)?,
             };
+            // A built-in material has no copy to hold the linked design's contact properties: they
+            // go to the material itself, unless this design gives it its own.
+            if source.definition.is_none() && source.contact.is_some() && s.doc.material_contact(&material).is_none() {
+                changed |= s.doc_mut().fill_built_in_contact(&material, source.contact);
+            }
             changed |= s.doc.materials.get(name).map_or(solidcraft_doc::DEFAULT_MATERIAL, String::as_str) != material;
             if s.doc.materials.get(name) != Some(&material) {
                 s.doc_mut().materials.insert(name.clone(), material.clone());

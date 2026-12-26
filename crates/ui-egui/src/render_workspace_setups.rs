@@ -577,6 +577,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         triangle_edge_bodies,
         massless_bodies,
         user_materials,
+        material_contacts,
         appearances,
         body_components,
         body_offsets,

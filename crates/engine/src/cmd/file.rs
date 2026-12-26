@@ -5652,13 +5652,15 @@ fn physics_flag(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 #[derive(Clone, Default)]
 struct UsdChoices {
     simulation: solidcraft_io::Simulation,
+    /// The named joint origin the link of its part is written about.
+    base_frame: Option<String>,
     root_name: Option<String>,
     component_names: bool,
 }
 
-fn usd_choices(p: &Value, cmd: &str, format: Format, physics: bool) -> Result<UsdChoices> {
+fn usd_choices(s: &Session, p: &Value, cmd: &str, format: Format, physics: bool) -> Result<UsdChoices> {
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let physics_keys = ["floating_base", "physics_scene", "couplings", "follower_margin"];
+    let physics_keys = ["floating_base", "physics_scene", "couplings", "base_frame", "follower_margin", "self_collision"];
     for key in physics_keys.iter().chain(&["link_names"]) {
         if given(key) && !format.takes(key) {
             return Err(bad(cmd, format!("`{key}` is for OpenUSD")));
@@ -5690,6 +5692,11 @@ fn usd_choices(p: &Value, cmd: &str, format: Format, physics: bool) -> Result<Us
         },
     };
     simulation.follower_margin = margin;
+    simulation.self_collision = match p.get("self_collision") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "`self_collision` must be true or false")),
+    };
     let component_names = match p.get("link_names") {
         None | Some(Value::Null) => false,
         Some(Value::String(n)) if n == "occurrence" => false,
@@ -5702,7 +5709,29 @@ fn usd_choices(p: &Value, cmd: &str, format: Format, physics: bool) -> Result<Us
         Some(Value::String(n)) if !n.trim().is_empty() => Some(n.trim().to_string()),
         Some(_) => return Err(bad(cmd, "`name` must be text")),
     };
-    Ok(UsdChoices { simulation, root_name, component_names })
+    // A named joint origin on a part placed in the design itself, whose point the part's link is
+    // written about.
+    let base_frame = match p.get("base_frame") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => {
+            let origin = solidcraft_io::named_origin(&s.doc, name).map_err(|e| bad(cmd, format!("`base_frame`: {e}")))?;
+            let placed = s.doc.occurrences.iter().find(|o| o.id == origin.origin.occurrence);
+            let Some(placed) = placed.filter(|o| o.parent == 0) else {
+                return Err(bad(cmd, format!("`base_frame`: joint origin `{name}` is not on a part placed in the design itself")));
+            };
+            // Its link is written about the point with the part's own meshes inside it: a part with
+            // parts of its own would leave them where they are.
+            if s.doc.occurrences.iter().any(|o| o.parent == placed.component) {
+                return Err(bad(cmd, format!("`base_frame`: joint origin `{name}` is on `{}`, which holds parts of its own", placed.name)));
+            }
+            if let Err(e) = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &origin.origin) {
+                return Err(bad(cmd, format!("`base_frame`: joint origin `{name}` does not resolve: {e}")));
+            }
+            Some(origin.name.clone())
+        }
+        Some(_) => return Err(bad(cmd, "`base_frame` must name a joint origin")),
+    };
+    Ok(UsdChoices { simulation, base_frame, root_name, component_names })
 }
 
 /// `render_setup` as `file.export` reads it: the saved render setup whose image textures an
@@ -6078,7 +6107,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let exact_brep = usd_flag("exact_brep")?;
-    let usd = usd_choices(p, cmd, format, physics)?;
+    let usd = usd_choices(s, p, cmd, format, physics)?;
     // STEP and IGES: SolidCraft's own writer unless `writer: cadmpeg` asks for cadmpeg's.
     let writer = crate::schema::file::export_writer(p.get("writer"), format).map_err(|e| bad(cmd, e))?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), format, writer).map_err(|e| bad(cmd, e))?.unwrap_or(false);
@@ -6937,6 +6966,7 @@ fn export_cadmpeg(
         simulation: usd.simulation,
         root_name: usd.root_name,
         component_names: usd.component_names,
+        base_frame: usd.base_frame,
         y_up: viewer,
         default_colour: viewer.then_some(solidcraft_io::GLB_DEFAULT_COLOR),
         omit_instance_suffix,

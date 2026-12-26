@@ -66,6 +66,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ExportParams>(),
         &[
+            "base_frame",
             "bodies",
             "chord",
             "couplings",
@@ -101,6 +102,7 @@ fn schemas_and_the_key_check_agree() {
             "purpose",
             "quality",
             "render_setup",
+            "self_collision",
             "simple_collisions",
             "solids",
             "stamp",
