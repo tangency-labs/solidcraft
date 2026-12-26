@@ -334,8 +334,23 @@ fn spec_id(command: &str) -> Option<&'static str> {
     solidcraft_engine::find_command(command).map(|c| c.id)
 }
 
+/// Whether `params` names a file or folder. `path` and `paths` do as text only
+/// ([`lists_part_of_the_design`]).
 fn names_a_file(params: &Value) -> bool {
-    params.as_object().is_some_and(|o| o.keys().any(|k| NAMES_A_FILE.contains(&k.as_str())))
+    params.as_object().is_some_and(|o| o.iter().any(|(k, v)| NAMES_A_FILE.contains(&k.as_str()) && !lists_part_of_the_design(k, v)))
+}
+
+/// Whether the parameter `key` lists something of the design under a name files have too: `path`
+/// as a list is the placement of an occurrence (its ids from the top) or the curves a sweep or a
+/// pattern follows, `paths` as a list of lists several placements. A file's path is text, and
+/// several files a list of texts. Taken for a file, a placement `path` kept its command, and the
+/// steps after it in a batch, from being computed ahead.
+fn lists_part_of_the_design(key: &str, value: &Value) -> bool {
+    match key {
+        "path" => value.is_array(),
+        "paths" => value.as_array().is_some_and(|paths| !paths.is_empty() && paths.iter().all(Value::is_array)),
+        _ => false,
+    }
 }
 
 /// Can `command` be evaluated ahead on a copy of the session with no effect outside it?
@@ -4943,6 +4958,188 @@ mod tests {
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*doc == *twin.app.session.doc, "the same design");
         assert_eq!(history, twin.app.session.undo.len(), "the same history");
+    }
+
+    /// The schemas `schema` stands for: itself, or what its references and alternatives name.
+    fn schema_leaves<'a>(schema: &'a Value, defs: &'a Value, out: &mut Vec<&'a Value>) {
+        if schema.get("type").is_some() {
+            out.push(schema);
+        }
+        if let Some(name) = schema.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()) {
+            schema_leaves(&defs[name], defs, out);
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            for other in schema.get(key).and_then(Value::as_array).into_iter().flatten() {
+                schema_leaves(other, defs, out);
+            }
+        }
+    }
+
+    /// Every command of the registry that takes `path` or `paths`: as text it names a file; as a
+    /// list it names a placement or curves of the design, so it is no file, but for `paths` as a
+    /// list of texts, which are files. A new command whose `path` is a list of texts fails here
+    /// until it is known to name curves and not files.
+    #[test]
+    fn a_path_given_as_a_list_names_no_file_in_any_command() {
+        let takes = |leaves: &[&Value], kind: &str| {
+            leaves.iter().any(|leaf| match &leaf["type"] {
+                Value::Array(kinds) => kinds.iter().any(|k| k == kind),
+                one => one == kind,
+            })
+        };
+        let (mut files, mut placements, mut curves) = (0, Vec::new(), Vec::new());
+        for spec in solidcraft_engine_app::command_specs() {
+            let Some(contract) = spec.contract else { continue };
+            let schema = contract.input_schema().to_value();
+            for key in ["path", "paths"] {
+                let Some(property) = schema.get("properties").and_then(|p| p.get(key)) else { continue };
+                let mut leaves = Vec::new();
+                schema_leaves(property, &schema["$defs"], &mut leaves);
+                if takes(&leaves, "string") {
+                    files += 1;
+                    assert!(names_a_file(&json!({key: "part.sc"})), "{}: `{key}` as text", spec.id);
+                }
+                let mut items = Vec::new();
+                for list in leaves.iter().filter(|leaf| takes(&[**leaf], "array")) {
+                    schema_leaves(&list["items"], &schema["$defs"], &mut items);
+                }
+                if takes(&items, "string") {
+                    assert_eq!(names_a_file(&json!({key: ["one", "two"]})), key == "paths", "{}: `{key}` given as a list of texts", spec.id);
+                    if key == "path" {
+                        curves.push(spec.id);
+                    }
+                } else if takes(&leaves, "array") {
+                    let list = if takes(&items, "array") { json!([[1], [1, 2]]) } else { json!([1, 2]) };
+                    assert!(!names_a_file(&json!({key: list})), "{}: `{key}` given as a list, {list}", spec.id);
+                    placements.push(spec.id);
+                }
+            }
+        }
+        curves.sort_unstable();
+        assert_eq!(
+            curves,
+            ["solid.pattern.path", "solid.pipe", "solid.solid_sweep", "solid.sweep", "surface.sweep"],
+            "the commands whose `path` is a list of curve ids; one whose `path` lists files must not be computed ahead"
+        );
+        assert!(files > 10, "commands that take a file's path: {files}");
+        for id in ["occurrence.move", "component.activate", "browser.opacity"] {
+            assert!(placements.contains(&id), "{id}: {placements:?}");
+        }
+
+        for params in [
+            json!({"path": null}),
+            json!({"paths": []}),
+            json!({"paths": [[1], "b.sc"]}),
+            json!({"path": [1], "file": "a.sc"}),
+            json!({"files": [[1]]}),
+        ] {
+            assert!(names_a_file(&params), "{params}");
+        }
+        for path in [json!([1, 2]), json!("part.sc")] {
+            let params = json!({"occurrence": 2, "path": path, "translate": [5, 0, 0]});
+            assert_eq!(computes_ahead("occurrence.move", &params), path.is_array(), "{params}");
+            assert_eq!(runs_on_a_copy("occurrence.move", &params), path.is_array(), "{params}");
+        }
+        assert!(!computes_ahead("component.extract", &json!({"component": 3, "path": "part.sc"})), "it writes the file");
+    }
+
+    /// A batch an agent sent: a sub-assembly turned and a part in it moved, each named by its
+    /// `occurrence` and its placement `path`, then four parameters changed. All six steps are
+    /// computed ahead beside the window, on the design shown and in a background tab, and the
+    /// window's run of the batch computes no feature. It ran whole on the window thread, with
+    /// nothing computed before. The reply, the design and its history are those of the batch run at
+    /// once on the window thread.
+    #[test]
+    fn a_batch_that_moves_parts_by_their_placement_is_computed_ahead() {
+        // How many features a step computed: none once they were computed ahead, by design.
+        fn counts_left_out(reply: &Value) -> Value {
+            match reply {
+                Value::Object(o) => {
+                    let kept = o.iter().filter(|(k, _)| !matches!(k.as_str(), "recomputed" | "restored"));
+                    Value::Object(kept.map(|(k, v)| (k.clone(), counts_left_out(v))).collect())
+                }
+                Value::Array(a) => Value::Array(a.iter().map(counts_left_out).collect()),
+                _ => reply.clone(),
+            }
+        }
+        let assembly = || {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.agent_off_thread = true;
+            for name in ["wide", "deep", "tall", "spare"] {
+                h.app.run("parameters.add", json!({"name": name, "expression": "10 mm"})).unwrap();
+            }
+            // The first part of a design is grounded, so the ones moved come after it.
+            h.app.run("component.create", json!({"name": "Base", "activate": false})).unwrap();
+            let outer = h.app.run("component.create", json!({"name": "Outer", "activate": false})).unwrap();
+            let inner = h.app.run("component.create", json!({"name": "Inner", "parent": outer["component"], "activate": true})).unwrap();
+            h.app
+                .run("solid.box", json!({"length": "wide", "width": "deep", "height": "tall", "operation": "new_body", "body_name": "Block"}))
+                .unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            (h, outer["occurrence"].as_u64().unwrap(), inner["occurrence"].as_u64().unwrap())
+        };
+        let (mut twin, outer, inner) = assembly();
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let change = |name: &str, to: &str| step("parameters.change", json!({"expression": to, "name": name}));
+        let request = json!({"commands": [
+            step("occurrence.move", json!({
+                "angle": "90 deg", "axis": [0, 0, 1], "occurrence": outer, "origin": [0, 0, 0], "path": [outer], "space": "world",
+            })),
+            step("occurrence.move", json!({"occurrence": inner, "path": [outer, inner], "space": "world", "translate": [5, 0, 0]})),
+            change("wide", "20 mm"),
+            change("deep", "15 mm"),
+            change("tall", "12 mm"),
+            change("spare", "8 mm"),
+        ]});
+        assert_eq!(ahead_commands("engine.batch", &request).len(), 6, "every step is computed ahead");
+
+        twin.app.apply_off_thread = None;
+        let (req, reply) = offload(&mut twin, &request);
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let here = reply.try_recv().expect("answered at once");
+        assert_eq!(here["result"]["completed"], 6, "{here}");
+
+        for background in [false, true] {
+            let (mut h, ..) = assembly();
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            let base = h.app.session.doc.clone();
+            let tab = h.app.docs.current_tab();
+            let reply = if background {
+                crate::documents::new_tab(&mut h.app);
+                let (req, reply) = ControlRequest::new("engine.batch", request.clone());
+                h.app.docs.slot_for_tab_mut(tab).unwrap().jobs.chat_jobs.held.push_back(req);
+                h.app.drain_background_chat_jobs(&h.ctx);
+                reply
+            } else {
+                let (left, reply) = offload(&mut h, &request);
+                assert!(left.is_none(), "the batch leaves the window thread");
+                reply
+            };
+            assert!(reply.try_recv().is_err(), "background {background}: the window did not run it at once");
+            let job = if background { h.app.docs.slot_for_tab_mut(tab).unwrap().jobs.chat_jobs.job.as_mut() } else { h.app.control_job.as_mut() };
+            let job = job.expect("the batch computes beside the window");
+            assert!(matches!(&job.work, Work::Ahead { commands, .. } if commands.len() == 6), "background {background}");
+            // Its worker is done, its result left for the frame that polls it.
+            let result = job.done.recv().expect("the worker answers");
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(result).unwrap();
+            job.done = done;
+
+            let session = |h: &crate::scenario::Harness| {
+                let session = if background { &h.app.docs.slot_for_tab(tab).unwrap().session } else { &h.app.session };
+                (session.doc.clone(), session.undo.len(), session.model.recomputed)
+            };
+            let (doc, _, recomputed) = session(&h);
+            assert!(Arc::ptr_eq(&base, &doc), "background {background}: nothing applied while it computes");
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once its evaluation is in");
+            assert_eq!(counts_left_out(&untimed(&beside)), counts_left_out(&untimed(&here)), "background {background}");
+            let (doc, history, after) = session(&h);
+            assert_eq!(after, recomputed, "background {background}: the window computed no feature");
+            assert!(*doc == *twin.app.session.doc, "background {background}: the same design");
+            assert_eq!(history, twin.app.session.undo.len(), "background {background}: the same history");
+        }
     }
 
     /// #32463: every engine command the control channel answers as a read at once
