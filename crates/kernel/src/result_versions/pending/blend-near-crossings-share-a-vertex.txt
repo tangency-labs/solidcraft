@@ -1,1 +1,0 @@
-blend: an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold both, whichever was met first (#37299)

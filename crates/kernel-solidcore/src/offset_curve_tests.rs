@@ -253,6 +253,41 @@ fn a_flipped_offset_of_a_curve_goes_to_the_other_side_of_the_side_point() {
     assert!(e.to_string().contains("always goes into the face"), "{e}");
 }
 
+/// The side a point picks comes back named by the curve's direction, and asked for by that name
+/// the offset stays on it wherever the curve goes (#37146): the line x = 20 up z on the sheet
+/// y = 0, 5 toward x = 25, is x = 25; the line x = 30, past that point, 5 to the same side is
+/// x = 35, where the point itself would give x = 25. Flip goes to the other side of it.
+#[test]
+fn a_named_side_stays_when_the_curve_moves_past_the_point() {
+    use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
+    let body = plane_strip();
+    let line = |x: f64| [(brep::Curve::Line { start: [x, 0.0, 0.0], end: [x, 0.0, 30.0] }, [0.0, 1.0])];
+    let at = |x: f64, toward: OffsetToward, flip: bool| {
+        let r = offset_on_face_to(&body, 0, OffsetFrom::Curves(&line(x)), 5.0, toward, TOL, flip).unwrap();
+        let p = points(&r.curves[0], 16);
+        assert!(p.iter().all(|q| (q.x - p[0].x).abs() < 1e-9), "{r:?}");
+        (p[0].x, r.side)
+    };
+    let near = |x: f64, want: f64| assert!((x - want).abs() < 1e-9, "{x} is not {want}");
+    let point = OffsetToward::Point(Vec3::new(25.0, 0.0, 15.0));
+    let (x, side) = at(20.0, point, false);
+    near(x, 25.0);
+    let side = side.unwrap();
+    let other = if side == CurveSide::Left { CurveSide::Right } else { CurveSide::Left };
+    assert_eq!(at(30.0, point, false).1, Some(other), "the line has passed the point");
+    near(at(30.0, point, false).0, 25.0);
+    for (toward, flip, x) in [(side, false, 35.0), (side, true, 25.0), (other, false, 25.0), (other, true, 35.0)] {
+        let (got, reported) = at(30.0, OffsetToward::Side(toward), flip);
+        near(got, x);
+        assert_eq!(reported, Some(toward), "the side asked for, before the flip");
+    }
+    // With the point on the line itself the named side still stands; the point alone is refused.
+    near(at(25.0, OffsetToward::Side(side), false).0, 30.0);
+    assert!(offset_on_face_to(&body, 0, OffsetFrom::Curves(&line(25.0)), 5.0, point, TOL, false).is_err());
+    let edge = offset_on_face_to(&body, 0, OffsetFrom::Edge(Vec3::new(0.0, 0.0, 15.0)), 5.0, point, TOL, false).unwrap();
+    assert_eq!(edge.side, None, "an edge's offset goes into the face, whatever the point");
+}
+
 /// A strip 128 × 0.2 whose top edge is split at x = 2: the point (2, 0) on the bottom edge is
 /// 0.2 from the split's vertex but on the bottom edge itself, so the bottom edge is the source.
 /// Offset 0.05 into the strip: the line y = 0.05, 128 long (not y = 0.15 from the top piece).
@@ -338,4 +373,41 @@ fn offset_curve_refusals() {
     );
     assert!(msg(offset_on_face(&body, 0, OffsetFrom::Curves(&[]), 5.0, inside, TOL)).contains("no curve"));
     assert!(offset_on_face(&body, 7, edge, 5.0, inside, TOL).is_err());
+}
+
+#[test]
+fn a_slanted_line_between_opposite_edges_offsets_on_either_side() {
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(50.0, 0.0) }]], 0.0, 40.0).unwrap();
+    let line = (brep::Curve::Line { start: [0.0, 0.0, 10.0], end: [50.0, 0.0, 30.0] }, [0.0, 1.0]);
+    let from = OffsetFrom::Curves(std::slice::from_ref(&line));
+    // The last two picks project into the first 1% of the line and onto its start, respectively.
+    for (x, z, side) in [(25.0, 25.0, 1.0), (25.0, 15.0, -1.0), (0.0, 11.0, 1.0), (0.0, 9.0, -1.0)] {
+        let r = offset_on_face(&body, 0, from, 2.0, Vec3::new(x, 0.0, z), TOL).unwrap();
+        assert_eq!(r.curves.len(), 1);
+        assert!(r.clipped && r.deviation <= TOL);
+        // The source line has equation 5z - 2x - 50 = 0.
+        let norm = 29.0_f64.sqrt();
+        for p in points(&r.curves[0], 16) {
+            assert!(((5.0 * p.z - 2.0 * p.x - 50.0) / norm - side * 2.0).abs() < TOL, "{p:?}");
+            assert!(p.y.abs() < TOL && (-TOL..=50.0 + TOL).contains(&p.x));
+        }
+        // The shift in x is 4/√29. Clipping removes (4/√29)/(5/√29) mm at one end.
+        let (a, b) = ends(&r.curves[0]);
+        assert!((a.dist(b) - (10.0 * norm - 0.8)).abs() < 2.0 * TOL);
+    }
+    assert!(offset_on_face(&body, 0, from, 2.0, Vec3::new(25.0, 0.0, 20.0), TOL).unwrap_err().to_string().contains("lies on the curve"));
+
+    // Steep slanted line where an endpoint-projected pick has tiny perpendicular separation
+    // relative to tangential distance past the start: total distance to the probe can grow
+    // even on the picked side, so signed transverse projection must still choose the right side.
+    let narrow = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(1.0, 0.0) }]], 0.0, 40.0).unwrap();
+    let steep = (brep::Curve::Line { start: [0.0, 0.0, 10.0], end: [1.0, 0.0, 30.0] }, [0.0, 1.0]);
+    let steep_from = OffsetFrom::Curves(std::slice::from_ref(&steep));
+    let r = offset_on_face(&narrow, 0, steep_from, 0.1, Vec3::new(0.0, 0.0, 9.9), TOL).unwrap();
+    assert_eq!(r.curves.len(), 1);
+    let steep_norm = 401.0_f64.sqrt();
+    // Pick (0, 0, 9.9) lies on the side 20x - z + 10 > 0 (since 20*0 - 9.9 + 10 = +0.1 > 0).
+    for p in points(&r.curves[0], 8) {
+        assert!(((20.0 * p.x - p.z + 10.0) / steep_norm - 0.1).abs() < TOL, "{p:?}");
+    }
 }

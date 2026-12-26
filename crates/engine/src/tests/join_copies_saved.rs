@@ -766,7 +766,8 @@ fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
     let dir = tempfile::tempdir().unwrap();
     let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
+    // Not from the model another test of this process kept for the same file: its pieces are named.
+    run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
     s.drop_recheck();
     let on = |s: &mut Session, on: bool| {
         for join in ["J", "Pat"] {
@@ -803,8 +804,25 @@ fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them
     let saved = dir.path().join("saved.json");
     run(&mut s, "file.save_as", json!({"path": saved}));
     let mut design: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
-    let marks = design["format_pending"].as_array_mut().expect("changes no release has a number for");
-    marks.retain(|mark| mark != "join-piece-names-settled");
+    // Format 101 while it was pending, as that build wrote it: with every change but the one that
+    // settles the names (`join-piece-names-settled`). It says so before and after a release numbers it.
+    design["format"] = json!(solidcraft_doc::format::format_string(101));
+    design["format_pending"] = json!([
+        "design-notes",
+        "edit-face-driven",
+        "hole-reference-length-in-design-unit",
+        "joins-saved-as-one",
+        "kicad-stackup-dimensions",
+        "loft-section-loop-3d",
+        "numbered-edge-link-planes",
+        "rib-copy-side",
+        "scale-turned-directions",
+        "sketch-3d-blend-follows",
+        "sketch-copy-visibility",
+        "sketch-group-text",
+        "surface-chamfer-up",
+        "tangent-draft",
+    ]);
     // With both records, with the pattern's alone, with none.
     let on_them = "J splits Wheel into Wheel and Wheel (1)";
     let on_one = "check that Mv, made on one of them";

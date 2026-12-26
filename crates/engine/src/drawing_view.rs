@@ -39,6 +39,11 @@ use crate::{Result, Session};
 mod exact;
 #[path = "drawing_view_hatch.rs"]
 mod hatch;
+
+/// A piece of an edge as exact segments, none where a free-form curve has no exact ones.
+pub(crate) fn edge_piece_segs(piece: &solidcraft_kernel::PlanarPiece) -> Option<Vec<solidcraft_kernel::api::Seg2>> {
+    hatch::piece_segs(piece, true)
+}
 #[cfg(test)]
 pub(crate) use hatch::part_names_made;
 pub(crate) use hatch::polygonal;
@@ -1641,7 +1646,7 @@ mod tests {
         let set = shown(&s).unwrap();
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(300.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line };
+        let cut = Cut { parent, line, hatch_thin_faces: false };
         let plane = cut.line.planes(&cut.parent).unwrap().into_iter().next().unwrap();
 
         let par_a = sectioned(&set, &cut).unwrap();
@@ -1705,7 +1710,7 @@ mod tests {
         let set = shown(&s).unwrap();
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(100.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line };
+        let cut = Cut { parent, line, hatch_thin_faces: false };
         let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
         assert!(result.cut.is_empty());
         assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
@@ -1725,7 +1730,11 @@ mod tests {
         s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 20})).unwrap();
         let set = shown(&s).unwrap();
         let points = vec![Vec2::new(-10.0, 10.0), Vec2::new(20.0, 10.0), Vec2::new(20.0, 30.0)];
-        let cut = Cut { parent: NamedView::Front.basis(), line: CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap() };
+        let cut = Cut {
+            parent: NamedView::Front.basis(),
+            hatch_thin_faces: false,
+            line: CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap(),
+        };
         assert_eq!(not_cut_yet_kind(SectionKind::Half), None);
 
         let half = sectioned(&set, &cut).unwrap();

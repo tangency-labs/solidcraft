@@ -182,6 +182,74 @@ fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
     assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
 }
 
+/// A shell's inner wall over a piece of a face that an earlier feature split names that piece inside
+/// its parentheses (`F4:inner(F1:side#[F1:top])`); the older form wrote the qualifier at the end
+/// (`F4:inner:F1:side#[F1:top]`), where it made the wall a piece of the wall over the whole face. A
+/// name saved as the wall over the whole face finds each wall over a piece, and only those (#38864).
+#[test]
+fn a_shell_wall_name_finds_the_walls_over_the_pieces_of_a_face_split_since() {
+    let names = qualify(
+        named(&[
+            "F4:inner(F1:side#[F1:top])",
+            "F4:inner(F1:side#[F1:bottom])",
+            "F4:inner(F1:side#[F1:top])#[F6:+x]",
+            "F1:side#[F1:top]",
+            "F4:inner(F2:side)",
+            "F1:top",
+        ]),
+        &[(0, 5)],
+    );
+    for face in [0, 1, 2] {
+        assert_eq!(matches(&names, face, "F4:inner(F1:side)"), Some(Match::Piece), "face {face}");
+        assert_eq!(matches(&names, face, "F4:inner:F1:side"), Some(Match::Piece), "face {face} by the older form");
+    }
+    // The face the wall offsets, the wall over another face, another shell's wall and a copy's
+    // wall are not that face.
+    assert_eq!(matches(&names, 3, "F4:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 4, "F4:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 0, "F7:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 0, "F4:inner(F1:side)@F9.1"), None);
+    // The face index answers as the comparison does.
+    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+    assert_eq!(lookup.matching_faces("F4:inner(F1:side)", names.faces.len()), [0, 1, 2]);
+}
+
+/// The other way round: a name saved as the wall over a piece (`F4:inner(F1:side#[F1:top])`) finds
+/// the wall over the face whole again since, and its pieces, when the faces that told the piece
+/// apart still bound it, as a piece of a face whole again does (#38864).
+#[test]
+fn a_shell_wall_name_over_a_piece_finds_the_wall_over_the_face_whole_again() {
+    let names = qualify(named(&["F4:inner(F1:side)", "F1:top", "F1:bottom", "F4:inner(F1:side)#[F6:+x]"]), &[(0, 1), (3, 1)]);
+    for face in [0, 3] {
+        assert_eq!(matches(&names, face, "F4:inner(F1:side#[F1:top])"), Some(Match::Piece), "face {face}");
+        assert_eq!(matches(&names, face, "F4:inner:F1:side#[F1:top]"), Some(Match::Piece), "face {face} by the older form");
+        // F1:bottom does not bound it.
+        assert_eq!(matches(&names, face, "F4:inner(F1:side#[F1:bottom])"), None, "face {face}");
+    }
+    assert_eq!(matches(&names, 1, "F4:inner(F1:side#[F1:top])"), None);
+    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+    assert_eq!(lookup.matching_faces("F4:inner(F1:side#[F1:top])", names.faces.len()), [0, 3]);
+    assert!(lookup.matching_faces("F4:inner(F1:side#[F1:bottom])", names.faces.len()).is_empty());
+}
+
+/// A name saved as the wall over a numbered piece (`F4:inner(F1:side#1)`, a piece nothing around it
+/// told apart) says nothing about which part of the face it was: whatever its number, it finds no
+/// piece of the wall over the face whole again, nor that wall.
+#[test]
+fn a_shell_wall_name_over_a_numbered_piece_finds_no_wall_over_the_face_whole_again() {
+    let pieces = qualify(named(&["F4:inner(F1:side)#[F6:+x]", "F4:inner(F1:side)#[F6:-x]", "F6:+x", "F6:-x"]), &[(0, 2), (1, 3)]);
+    let whole = qualify(named(&["F4:inner(F1:side)", "F6:+x"]), &[(0, 1)]);
+    for saved in ["F4:inner(F1:side#1)", "F4:inner(F1:side#2)"] {
+        for names in [&pieces, &whole] {
+            for face in 0..names.faces.len() {
+                assert_eq!(matches(names, face, saved), None, "{saved} on {}", names.faces[face]);
+            }
+            let lookup = crate::name_lookup::FaceNameLookup::new(names);
+            assert!(lookup.matching_faces(saved, names.faces.len()).is_empty(), "{saved}");
+        }
+    }
+}
+
 #[test]
 fn a_merged_face_takes_the_shared_stem_or_the_first_name_and_answers_to_the_others() {
     let m = merged(named(&["top#[a]", "top#[b]"]), 9).unwrap();
