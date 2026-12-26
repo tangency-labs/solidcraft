@@ -1761,7 +1761,7 @@ fn choices_find_a_point_where_its_part_is_shown_after_a_move_that_is_not_capture
     let path = json!([part["occurrence"]]);
     let asked = |x: i32| {
         [json!({"face": {"point": [x, 25, 30], "path": path}}), json!({"edge": {"edge": {"point": [x, 0, 30], "path": path}}})]
-            .map(|on| json!({"plane": plane, "controls": on}))
+            .map(|on| json!({"plane": plane, "controls": on, "characteristic": "straightness"}))
     };
     let made = asked(40).map(|on| run(&mut s, "annotation.choices", on));
     assert_eq!([&made[0]["shape"], &made[1]["shape"]], ["flat_face", "straight_edge"]);
@@ -1839,7 +1839,8 @@ fn a_height_between_two_upright_edges_is_told_from_the_ends_it_is_measured_to() 
             let end = |s: &Session, x: i32, z: f64| {
                 let points = &s.doc.annotations.planes[0].sketch.points;
                 let there = |p: Vec2| (p.x - f64::from(x)).abs() < 1e-6 && (p.y - z).abs() < 1e-6;
-                points.iter().find(|p| there(p.pos)).unwrap_or_else(|| panic!("{row}: no point at {x}, {z}")).id.clone()
+                // The projected corner, not the sketch's own origin, which is at the same place on the first cube.
+                points.iter().find(|p| p.link.is_some() && there(p.pos)).unwrap_or_else(|| panic!("{row}: no point at {x}, {z}")).id.clone()
             };
             let ends = json!([end(&s, moved, left), end(&s, moved + 30, right)]);
             let height = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "type": "vertical", "text_at": [moved - 20, 15]}));
