@@ -633,6 +633,16 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         if !solved {
             continue;
         }
+        // The plain held solve above is one jump, without the continuation and branch recovery a
+        // value edit's own solve has, so it can land on a branch that squeezes a curve to a
+        // point (#29600). Writing such points would start the refresh's checked solve on the
+        // collapsed branch, which `settle_value_edit` then refuses as "that would shrink … to a
+        // point" although solving from the sketch as it was reaches a good solution — as
+        // deleting the dimension and adding it back at the smaller value does. Skip the
+        // anchoring write for a trial the same collapse checks refuse.
+        if super::sketch::collapse_reason(stored, &trial).is_some() {
+            continue;
+        }
         if stored.points.len() == trial.points.len() {
             // Only the points move: the stored dimensions keep their own values, and the order of
             // the points of one this edit drives to zero, which keeps their sides (#15766).

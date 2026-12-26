@@ -2252,6 +2252,43 @@ fn a_configuration_row_that_shrinks_a_dimensioned_line_to_a_point_is_refused() {
     assert!((far_x(&s, feature) - 30.0).abs() < 1e-6);
 }
 
+/// #29600: a sketch with one degree of freedom left — a construction line no dimension holds —
+/// and a length dimension driven by a parameter. Before the refresh, Change Parameters solves
+/// the sketch once with the dimension's first point held so it stays put; that pre-solve is a
+/// plain one-jump solve without the value edit's continuation, and it could land on a branch
+/// that squeezes the construction line to a point and write those points into the sketch
+/// store. The refresh then solved from the collapsed branch and was refused as "that would
+/// shrink … to a point" although solving from the sketch as it was reaches a good solution —
+/// as deleting the dimension and adding it back at the smaller value does. The anchoring write
+/// now skips a trial the same collapse checks refuse, so the refresh solves from the sketch
+/// the user drew.
+#[test]
+fn change_parameters_solves_from_the_sketch_it_had_not_from_a_collapsed_held_start() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "100"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    // The construction line gives the sketch its free degree of freedom; the dimensioned line
+    // starts off the origin, so keeping its first point has something to hold.
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 40]], "ids": ["k1"], "construction": true, "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [130, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 40], [130, 40]], "ids": ["l2"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "L"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
+    // The smaller value solves; the construction line keeps its length — it is never squeezed.
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "40"}));
+    let sk = s.model.state().sketch(feature).unwrap().sketch.clone();
+    let k1 = sk.curves.iter().find(|c| c.id == "k1").expect("the construction line is still there");
+    let solidcraft_sketch::CurveKind::Line { a, b } = &k1.kind else { panic!("k1 is a line") };
+    let length = sk.points[*a].pos.dist(sk.points[*b].pos);
+    assert!(length > 1e-3, "the construction line kept its length, not {length}");
+    // Other values still work, in both directions: nothing was stored collapsed.
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "100"}));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "60"}));
+    let sk = s.model.state().sketch(feature).unwrap().sketch.clone();
+    assert!(sk.points.iter().all(|p| p.pos.x.is_finite() && p.pos.y.is_finite()));
+}
+
 /// #29573: two fillets side by side whose radius is a parameter. At half the width they would
 /// make a full round, which the Fillet tool makes by removing the line between them; a value
 /// change cannot remove a curve, so it squeezes that line to a point and is refused. The
