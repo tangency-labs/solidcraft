@@ -2835,6 +2835,11 @@ pub struct ProtoTopologyManager<O> {
     /// left without a proto vertex because the two vertices lie farther apart than their
     /// intersection tolerance (`find_or_create_proto_vertex_crossing`).
     pub(crate) apart_vertex_crossings: usize,
+    /// Not upstream (#37090): edges newly created by `brep_make_edge_in_face` in B-rep 1
+    /// and B-rep 2 during this imprint (never pre-existing B-rep edges reused via
+    /// `along_edge` or `PointClassType::Edge`).
+    imprinted_edges1: Vec<O>,
+    imprinted_edges2: Vec<O>,
     /// `m_dCaptureDistance`.
     capture_distance: f64,
     /// `m_sPVs`.
@@ -3762,6 +3767,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             min_brep_tol: min2(b1.tolerance(), b2.tolerance()),
             max_brep_tol: max2(b1.tolerance(), b2.tolerance()),
             apart_vertex_crossings: 0,
+            imprinted_edges1: Vec::new(),
+            imprinted_edges2: Vec::new(),
             capture_distance,
             pvs: Vec::new(),
             pes: Vec::new(),
@@ -3890,6 +3897,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             self.delete_proto_vertex(pv);
         }
         self.skipped_speck_vertices.clear();
+        self.imprinted_edges1.clear();
+        self.imprinted_edges2.clear();
         self.def_index.clear();
         self.pv_regions.clear();
         self.pv_spatial.clear();
@@ -3959,9 +3968,36 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.pes.clear();
         self.pfs.clear();
         self.skipped_speck_vertices.clear();
+        self.imprinted_edges1.clear();
+        self.imprinted_edges2.clear();
         self.def_index.clear();
         self.pv_regions.clear();
         self.pv_spatial.clear();
+    }
+
+    /// Not upstream (#37090): records an edge newly created by `brep_make_edge_in_face` in
+    /// B-rep `which` (1, else 2).
+    pub(crate) fn note_imprinted_edge(&mut self, which: i32, edge: O) {
+        let list = if which == 1 {
+            &mut self.imprinted_edges1
+        } else {
+            &mut self.imprinted_edges2
+        };
+        if !list.contains(&edge) {
+            list.push(edge);
+        }
+    }
+
+    /// Not upstream (#37090): whether `edge` was newly created by `brep_make_edge_in_face`
+    /// in B-rep `which` (1, else 2) during this imprint.
+    #[must_use]
+    pub(crate) fn is_imprinted_edge(&self, which: i32, edge: O) -> bool {
+        let list = if which == 1 {
+            &self.imprinted_edges1
+        } else {
+            &self.imprinted_edges2
+        };
+        list.contains(&edge)
     }
 
     /// Not upstream: notes that the proto vertex `straddle.pv` took in a point on one face of
@@ -5506,6 +5542,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             return Ok((false, false));
         }
 
+        // Not upstream (#39719): on one proto vertex, a scrap of a curve and a ring that starts
+        // and ends beside it are two edges. The midpoint drop above asks only whether the
+        // definition's midpoint is on the incoming curve, which holds for every scrap at the
+        // ring's ends: the ring was listed as a second definition of the scrap's edge,
+        // reparametrised onto its interval, and went where the scrap went.
+        if start == end
+            && self.midpoint_leaves_definition(k, geometry, d, start, tgt_curve, tgt_domain, tol)?
+        {
+            return Ok((false, false));
+        }
+
         // when ED->SrcTopos are the same as the TgtInterval->MidPt->Objects
         let identical =
             mid_pc1.object() == Some(d.src_topo1) && mid_pc2.object() == Some(d.src_topo2);
@@ -5549,6 +5596,38 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok((true, identical))
+    }
+
+    /// Not upstream (#39719): whether the midpoint of `tgt_curve` over `tgt_domain` is proved
+    /// farther than `tol` from every point of the definition `d`, whose edge starts and ends at
+    /// the proto vertex `pv`: farther from `pv`'s position than the definition's certified hull
+    /// reaches, by more than `tol`. `false` for a curve without a hull and for a midpoint that
+    /// cannot be evaluated.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a missing curve or a deleted proto vertex.
+    fn midpoint_leaves_definition(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        d: &EdgeDefinition<O>,
+        pv: Option<ProtoVertexId>,
+        tgt_curve: Option<O>,
+        tgt_domain: &Extent1d,
+        tol: f64,
+    ) -> Result<bool> {
+        let centre = self.pv(pv)?.position();
+        let curve = curve_of(geometry, d.xsect_curve_3d)?;
+        let Some(hull) = curve.piece_hull_points(&d.xsect_interval) else {
+            return Ok(false);
+        };
+        // (each hull point's error is per coordinate: twice it covers the distance's)
+        let reach = hull.iter().fold(0.0, |far, (p, err)| {
+            max2(far, p.distance(centre) * (1.0 + gamma(8)) + 2.0 * err)
+        });
+        let mid = eval_point_or_no(k, curve_of(geometry, tgt_curve)?, tgt_domain.mid())?;
+        Ok(mid.is_some_and(|m| m.distance(centre) > reach + tol))
     }
 
     /// Not upstream (#18475): whether the midpoint of the definition `d`'s interval lies
