@@ -208,6 +208,7 @@ mod tests {
 
     #[test]
     fn a_page_has_the_keys_1_to_12_with_a_job_in_order() {
+        solidcraft_engine_app::install();
         let page = page_of_short(
             &jobs(&[
                 ("menu", ButtonJob::View("top".into())),
@@ -240,6 +241,7 @@ mod tests {
     /// command shows in menus and Search commands (the isometric view's has its three faces blue).
     #[test]
     fn each_standard_view_shows_its_view_commands_icon() {
+        solidcraft_engine_app::install();
         let views = [
             ("front", "view_front"),
             ("back", "view_back"),
@@ -270,6 +272,7 @@ mod tests {
 
     #[test]
     fn the_messages_send_each_icon_and_command_once_before_the_environment() {
+        solidcraft_engine_app::install();
         let page = page_of_short(
             &jobs(&[("1", ButtonJob::Settings), ("2", ButtonJob::Settings), ("3", ButtonJob::View("front".into()))]),
             label,
