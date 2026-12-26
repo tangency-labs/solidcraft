@@ -1345,7 +1345,7 @@ fn configuration_result(sessions: &mut ViewSessions, view: &ResolvedView, own: O
 
 /// `chosen` as a view saves it, for `cmd`: active, or a row of the design's configuration table found
 /// by its id or its name, as `config.activate` finds one, saved by its id.
-fn configuration_of(s: &Session, chosen: &ConfigurationParam, cmd: &str) -> Result<ViewConfiguration> {
+pub(super) fn configuration_of(s: &Session, chosen: &ConfigurationParam, cmd: &str) -> Result<ViewConfiguration> {
     let key = match chosen {
         ConfigurationParam::Active => return Ok(ViewConfiguration::Active),
         ConfigurationParam::Id(id) => RowKey::Id(*id),
@@ -1373,7 +1373,7 @@ fn exploded_of(s: &Session, chosen: &ExplodedParam, cmd: &str) -> Result<Explode
 /// `chosen` as a view saves it, for `cmd`: designed; each joint found by its id or name with its
 /// values read as `joint.drive` reads them, then held to the record's limits ([`check_pose`]); or a
 /// study found as `motion.play` finds it, at a whole step of its timeline.
-fn pose_of(s: &Session, chosen: &PoseParam, cmd: &str) -> Result<Pose> {
+pub(super) fn pose_of(s: &Session, chosen: &PoseParam, cmd: &str) -> Result<Pose> {
     let given = match chosen {
         PoseParam::Designed => return Ok(Pose::Designed),
         PoseParam::Study(at) => return study_step_of(s, at, cmd).map(Pose::Study),
@@ -1430,7 +1430,7 @@ fn study_step_of(s: &Session, at: &StudyPoseParam, cmd: &str) -> Result<StudySte
 
 /// A position as inspect shows it and a view saves it: `"designed"`, `{"joints": [...]}`, or
 /// `{"study": {"id": .., "step": ..}}`.
-fn pose_value(pose: Pose) -> Value {
+pub(super) fn pose_value(pose: Pose) -> Value {
     serde_json::to_value(pose).unwrap_or(Value::Null)
 }
 
@@ -1454,7 +1454,7 @@ fn overlays_result(s: &Session, sessions: &mut ViewSessions, view: &ResolvedView
 /// What position `pose` draws from `sessions` as the session keyed `choice`, for inspect: for one other
 /// than the design's placement, the joints it sets, or a study keys, at the values they take, the
 /// joints `s`'s design no longer has, and the study step it draws.
-fn position_result(s: &Session, sessions: &mut ViewSessions, choice: &Choice, pose: &Pose) -> PositionResult {
+pub(super) fn position_result(s: &Session, sessions: &mut ViewSessions, choice: &Choice, pose: &Pose) -> PositionResult {
     let (joints, study): (Vec<u64>, Option<StudyStepResult>) = match pose {
         Pose::Designed => return PositionResult::default(),
         Pose::Joints(joints) => (joints.iter().map(|j| j.joint).collect(), None),

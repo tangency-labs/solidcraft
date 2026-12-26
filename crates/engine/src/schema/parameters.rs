@@ -964,6 +964,13 @@ pub enum ParameterUser {
     PartNumber { component: u64, name: String },
     /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
     Weld { weld: u64, name: String, field: String },
+    /// A row (a variable or a measure) of a saved tolerance study that reads it.
+    ToleranceStudy {
+        #[schemars(schema_with = "super::tolerance_study::study_id_schema")]
+        study: solidcraft_doc::ids::ObjectId,
+        name: String,
+        row: String,
+    },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -981,6 +988,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
             ParamUser::Weld { weld, name, field } => ParameterUser::Weld { weld, name, field },
+            ParamUser::ToleranceStudy { study, name, row } => ParameterUser::ToleranceStudy { study, name, row },
         }
     }
 }

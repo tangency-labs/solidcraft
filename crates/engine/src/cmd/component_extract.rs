@@ -1133,6 +1133,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.assembly = Default::default();
     // Routes belong to the host root, even when all their anchors are inside the extracted component.
     part.cable_routes.clear();
+    // Tolerance studies read the host's parameters and drawings.
+    part.tolerance_studies.clear();
     let features: BTreeMap<u64, u64> = sc.inside.iter().chain(&sc.carried).map(|f| (*f, *f)).collect();
     let body_map: BTreeMap<String, String> =
         bodies.iter().map(String::as_str).chain(removed.keys().map(|(_, name)| *name)).map(|b| (b.to_owned(), b.to_owned())).collect();

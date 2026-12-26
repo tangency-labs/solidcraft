@@ -1351,6 +1351,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Route centrelines read placements; the one feature that reads a route (a cable's
         // body) reads placements too, so `local_geometry` never accepts it.
         cable_routes: _,
+        // Tolerance studies read parameters and drawings; they feed none of the model.
+        tolerance_studies: _,
         // Drawings draw the model; they feed none of it.
         drawings: _,
         sheet,

@@ -205,6 +205,12 @@ const READ_ON_A_COPY: &[&str] = &[
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
+    // Reads the design's parameters; a study may hold 64 measures over 256 variables.
+    "tolerance.study.evaluate",
+    // The sources of every row, drawing dimensions measured; a list reads every study's, and a case
+    // rebuilds its configuration.
+    "tolerance.study.inspect",
+    "tolerance.study.list",
     // The mass, centre and inertia of every placement, and the centre of mass of every body:
     // up to a minute on an assembly of about a thousand bodies.
     "assembly.mass_properties",

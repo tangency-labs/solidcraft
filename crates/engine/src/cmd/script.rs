@@ -651,7 +651,7 @@ script_fields! {
         materials, user_materials, body_components, body_offsets,
     ],
     reported: [
-        appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
+        appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes, tolerance_studies,
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, render,
@@ -717,6 +717,7 @@ fn timeline_steps(
         (doc.home_view.is_none(), "the Home view"),
         (doc.saved_sections.is_empty(), "saved section analyses"),
         (doc.cable_routes.is_empty(), "cable routes (route.create)"),
+        (doc.tolerance_studies.is_empty(), "tolerance studies (tolerance.study.create)"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),

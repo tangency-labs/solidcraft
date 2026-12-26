@@ -90,6 +90,57 @@ fn elements_that_repeat_an_id_are_not_mixed_into_the_first() {
     }
 }
 
+/// An element with a text id keeps its unknown fields when it is moved or renamed here, in a short list
+/// and in an indexed one, and they never land on another element. Deleted, it takes them with it.
+#[test]
+fn unknown_fields_follow_a_text_id() {
+    for len in [3, SEARCHED_LEN + 4] {
+        let row = |at: usize, name: Option<&str>| {
+            let mut row = json!({"id": format!("r{at}"), "size": at});
+            if let Some(name) = name {
+                row["name"] = json!(name);
+            }
+            row
+        };
+        let known: Vec<Value> = (0..len).map(|at| row(at, (at == 1).then_some("Bolt"))).collect();
+        let mut file = known.clone();
+        file[0]["process"] = json!("milled");
+        file[1]["process"] = json!("turned");
+        let mut said = NewerFile::new("App", &newer());
+        said.compare(&json!({ "rows": file }), &json!({ "rows": known }), "placeholder", &[]);
+        assert_eq!(said.not_understood, ["field `rows[0].process`", "field `rows[Bolt].process`"]);
+
+        // The unnamed row goes last, the named one gets another name, and a row of its old name comes.
+        let mut now = known.clone();
+        now[1]["name"] = json!("Screw");
+        now.rotate_left(1);
+        now[1] = json!({"id": "new", "name": "Bolt"});
+        let mut saved = json!({ "rows": now });
+        assert!(said.restore_into(&mut saved).is_empty());
+        let mut want = now;
+        want[0]["process"] = json!("turned");
+        want[len - 1]["process"] = json!("milled");
+        assert_eq!(saved, json!({ "rows": want }));
+
+        let mut saved = json!({ "rows": known[2..] });
+        assert!(said.restore_into(&mut saved).is_empty());
+        assert_eq!(saved, json!({ "rows": known[2..] }));
+    }
+}
+
+/// This build may not know the ids of a list at all: then its elements are told by name or place as
+/// before, and the ids go back with the rest.
+#[test]
+fn a_text_id_that_was_not_read_goes_back_by_name_or_place() {
+    let file = json!({"rows": [{"id": "a", "name": "Bolt", "x": 1}, {"id": "b", "x": 2}]});
+    let known = json!({"rows": [{"name": "Bolt"}, {}]});
+    let mut said = NewerFile::new("App", &newer());
+    said.compare(&file, &known, "placeholder", &[]);
+    let mut saved = known;
+    assert!(said.restore_into(&mut saved).is_empty());
+    assert_eq!(saved, file);
+}
+
 /// A section that can't be read is left out, kept, and goes back while it is unchanged here.
 #[test]
 fn unreadable_sections_are_left_out_and_kept() {
@@ -125,13 +176,14 @@ fn unreadable_sections_are_left_out_and_kept() {
 fn first_match(list: &[Value], anchor: &Anchor) -> Option<usize> {
     match anchor {
         Anchor::Id(id) => list.iter().position(|x| x.get("id").and_then(Value::as_u64) == Some(*id)),
+        Anchor::Text(id) => list.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str())),
         Anchor::Name(name) => list.iter().position(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str())),
         Anchor::Index { at, of } => (list.len() == *of && *at < list.len()).then_some(*at),
     }
 }
 
 /// `len` elements from `seed` that repeat ids and names, lack them, have both, or have an id or a
-/// name that anchors nothing (a negative or text id, a number for a name), with ids and names
+/// name that anchors nothing (a negative id, a number for a name), with ids and names
 /// below `spread`. Each has a field `x` that the read lists below leave out.
 fn mixed_list(seed: &mut u64, len: usize, spread: u64) -> Vec<Value> {
     (0..len)
@@ -143,7 +195,7 @@ fn mixed_list(seed: &mut u64, len: usize, spread: u64) -> Vec<Value> {
                 2 | 3 => json!({"name": format!("n{small}"), "x": at}),
                 4 | 5 => json!({"id": small, "name": format!("n{}", (small + 1) % spread), "x": at}),
                 6 => json!({"id": -1, "name": format!("n{small}"), "x": at}),
-                7 => json!({"id": "7", "name": 3, "x": at}),
+                7 => json!({"id": format!("t{small}"), "name": format!("n{}", (small + 1) % spread), "x": at}),
                 8 => json!(at),
                 _ => json!({"x": at}),
             }
@@ -164,8 +216,8 @@ fn anchor_at(element: &Value, at: usize, of: usize) -> Anchor {
 #[test]
 fn each_element_gets_the_partner_a_search_from_the_start_finds() {
     let mut seed = 7;
-    // Found by id, by name, by place, and not found.
-    let mut seen = [0usize; 4];
+    // Found by id, by name, by place, not found, and found by a text id.
+    let mut seen = [0usize; 5];
     for (raw_len, known_len) in [(0, 5), (5, 0), (1, 1), (8, 8), (12, 9), (40, 40), (64, 23), (300, 300)] {
         for _ in 0..20 {
             let raw = mixed_list(&mut seed, raw_len, 8);
@@ -182,6 +234,7 @@ fn each_element_gets_the_partner_a_search_from_the_start_finds() {
                 let kind = match (&anchor, found) {
                     (_, None) => 3,
                     (Anchor::Id(_), _) => 0,
+                    (Anchor::Text(_), _) => 4,
                     (Anchor::Name(_), _) => 1,
                     (Anchor::Index { .. }, _) => 2,
                 };
@@ -223,8 +276,13 @@ fn vanished_before(raw: &Value, known: &Value, path: &str, paths: &mut Vec<Strin
         (Value::Array(raw), Value::Array(known)) => {
             let mut items = Vec::new();
             for (at, element) in raw.iter().enumerate() {
-                let anchor = anchor_at(element, at, raw.len());
-                let Some(partner) = first_match(known, &anchor).and_then(|place| known.get(place)) else { continue };
+                let mut anchor = anchor_at(element, at, raw.len());
+                let mut partner = first_match(known, &anchor).and_then(|place| known.get(place));
+                if partner.is_none() && matches!(anchor, Anchor::Text(_)) {
+                    anchor = name_of(element).unwrap_or(Anchor::Index { at, of: raw.len() });
+                    partner = first_match(known, &anchor).and_then(|place| known.get(place)).filter(|p| text_id(p).is_none());
+                }
+                let Some(partner) = partner else { continue };
                 let label = match (element.get("name").and_then(Value::as_str), &anchor) {
                     (Some(name), _) => format!("{path}[{name}]"),
                     (None, Anchor::Id(id)) => format!("{path}[{id}]"),
