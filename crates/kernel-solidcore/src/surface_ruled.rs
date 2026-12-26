@@ -237,7 +237,7 @@ fn cut_back(pieces: &mut [(Brep, Vec<FaceProv>)], strips: &[Strip], joints: &[Jo
         }
     }
     // Each strip is still one face, without its own corner past every cut and with those it keeps.
-    let has = |s: &Body, p: Vec3| s.record().vertices.iter().any(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(p) <= 10.0 * tolerance);
+    let has = |s: &Body, p: Vec3| s.record().vertices.iter().any(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(p) <= tolerance);
     for &(a, b, at) in &corners {
         for k in [a, b] {
             let (Some(strip), Some(own), Some(piece)) = (strips.get(k), cut.get(k), pieces.get_mut(k)) else { continue };
@@ -1167,7 +1167,8 @@ struct End {
     at: Vec3,
     ruling: Vec3,
     top: Vec3,
-    /// The unit tangent of the strip's far edge there, and the face's normal.
+    /// The unit tangent of the edge, that of the strip's far edge, and the face's normal there.
+    along: Vec3,
     tangent: Vec3,
     normal: Vec3,
 }
@@ -1207,7 +1208,7 @@ impl Strip {
         let kind = if sampled.planar { Kind::Plane { o: first.0, t: first.1, r: first.3 } } else { Kind::Ruled };
         let line = sampled.planar && base.degree == 1 && base.ctrl.len() == 2 && sampled.affine.is_some();
         let tangent = |f: f64| point_tangent(&top, f).and_then(|(_, t)| t.normalized()).unwrap_or(first.1);
-        let end = |(p, _, n, r): (Vec3, Vec3, Vec3, Vec3), tan: Vec3| End { at: p, ruling: r, top: p + r * d, tangent: tan, normal: n };
+        let end = |(p, t, n, r): (Vec3, Vec3, Vec3, Vec3), tan: Vec3| End { at: p, ruling: r, top: p + r * d, along: t, tangent: tan, normal: n };
         let cone = match sampled.affine {
             Some(Affine::Radial { c, a, scale, .. }) if !sampled.planar && (scale - 1.0).abs() > 1e-12 => Some((c, a)),
             _ => None,
@@ -1532,8 +1533,10 @@ impl Joint {
             (x.dist(y) <= eps * 100.0 && lam.abs() < 1e3 * (1.0 + ea.at.dist(ea.top))).then_some(((x + y) * 0.5, lam, mu))
         };
         // An inside corner (the strips overlap) is cut back: where the far edges meet if both are
-        // straight, else where the strips do.
-        let inside = eb.ruling.dot(ea.tangent) - ea.ruling.dot(eb.tangent) < -1e-9;
+        // straight, else where the strips do. Whether it is inside is read from the edges at the
+        // corner: a far edge fitted to its rulings' ends has its tangent only to the fit's
+        // tolerance, and a smoother one may point anywhere (#40960).
+        let inside = eb.ruling.dot(ea.along) - ea.ruling.dot(eb.along) < -1e-9;
         if inside && !(a.line && b.line) {
             // So blunt a corner that the far edges end within the strips' tolerance of each other:
             // there is nothing to cut, and strips so nearly one can't cut each other.
