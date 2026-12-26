@@ -2887,6 +2887,7 @@ mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_post_with_a_side_boss;
+mod shell_ring_open_end_saved;
 mod shell_round_past_corner_saved;
 mod shell_thin_rounds_saved;
 mod shell_uncut_saved;
@@ -12730,9 +12731,10 @@ fn shell_loft_slot_to_circle_builds_across_thicknesses() {
 ///
 /// Each row builds one closed solid (its record as the export validates it: a body comes back
 /// from the kernel only through that export) of the closed-form volume. The two thin walls,
-/// round 3 and round 2 with a wall of 0.5, were refused (#35926): the cavity kept a vertex its
-/// offset's merge made only to split an edge, which the difference took for a crossing (a face
-/// of no area on the outer round; a merged vertex wider than the vertices around it allow).
+/// round 3 and round 2 with a wall of 0.5, and the rows from round 2, wall 1.4 on were refused
+/// (#35926): the cavity kept a vertex its offset's merge made only to split an edge, which the
+/// difference took for a crossing (a face of no area on the outer round; a merged vertex wider
+/// than the vertices around it allow).
 /// Volumes for a ring turned `α`, round `r`, wall `t`: with
 /// `w(y) = √(ro² − y²) − √(ri² − y²)` the ring's width along x at distance `y` from the open end
 /// face's plane and `C(y0, ρ) = ∫₀^{π/2} (ρ − ρ sin s) w(y0 + ρ (1 − cos s)) ρ sin s ds` (a round
@@ -12769,25 +12771,33 @@ fn a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume() {
         let step = if rho > 0.0 { rho * simpson(&|y| w(y, ri, ro), 0.0, t) + corner(t, rho, ri, ro) } else { 0.0 };
         (solid, solid - (h * section - step))
     };
-    // (degrees, rounded edge's z, round, wall, the refusal's words where it is refused)
-    let rows: [(f64, f64, f64, f64, Option<&str>); 14] = [
-        (90.0, 0.0, 3.0, 1.5, None),
-        (90.0, 0.0, 2.0, 2.5, None),
-        (90.0, 0.0, 0.0, 1.5, None),
-        (90.0, 0.0, 1.0, 1.5, None),
-        (90.0, 0.0, 2.0, 1.0, None),
-        (90.0, 0.0, 3.0, 0.5, None),
-        (90.0, 0.0, 3.0, 2.5, None),
-        (90.0, -12.5, 3.0, 1.5, None),
-        (45.0, 0.0, 3.0, 1.5, None),
-        (180.0, 0.0, 3.0, 1.5, None),
-        (270.0, 0.0, 3.0, 1.5, None),
-        (90.0, 0.0, 2.0, 0.5, None),
-        (90.0, 0.0, 2.0, 1.5, None),
-        (90.0, 0.0, 3.0, 1.0, None),
+    // (degrees, rounded edge's z, round, wall)
+    let rows: [(f64, f64, f64, f64); 22] = [
+        (90.0, 0.0, 3.0, 1.5),
+        (90.0, 0.0, 2.0, 2.5),
+        (90.0, 0.0, 0.0, 1.5),
+        (90.0, 0.0, 1.0, 1.5),
+        (90.0, 0.0, 2.0, 1.0),
+        (90.0, 0.0, 3.0, 0.5),
+        (90.0, 0.0, 3.0, 2.5),
+        (90.0, -12.5, 3.0, 1.5),
+        (45.0, 0.0, 3.0, 1.5),
+        (180.0, 0.0, 3.0, 1.5),
+        (270.0, 0.0, 3.0, 1.5),
+        (90.0, 0.0, 2.0, 0.5),
+        (90.0, 0.0, 2.0, 1.5),
+        (90.0, 0.0, 3.0, 1.0),
+        (90.0, 0.0, 2.0, 1.4),
+        (90.0, 0.0, 2.0, 1.6),
+        (45.0, 0.0, 2.0, 1.5),
+        (60.0, 0.0, 2.0, 1.5),
+        (180.0, 0.0, 2.0, 1.5),
+        (270.0, 0.0, 2.0, 1.5),
+        (45.0, 0.0, 3.0, 1.0),
+        (60.0, 0.0, 3.0, 2.5),
     ];
     let mut misses = Vec::new();
-    for (degrees, edge_z, r, t, refusal) in rows {
+    for (degrees, edge_z, r, t) in rows {
         let label = format!("{degrees} deg, round {r} at z {edge_z}, wall {t}");
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XZ"}));
@@ -12807,21 +12817,13 @@ fn a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume() {
                 let m = run(&mut s, "inspect.measure", json!({}));
                 let got = m["total"]["volume_mm3"].as_f64().unwrap();
                 eprintln!("{label}: built {got} for {want}");
-                if let Some(words) = refusal {
-                    misses.push(format!("{label}: built {got} for {want}, not refused ({words})"));
-                } else if s.model.state().bodies.len() != 1 || !bad.is_empty() || m["bodies"][0]["closed"] != json!(true) || rel(got, want) >= 1e-6 {
+                if s.model.state().bodies.len() != 1 || !bad.is_empty() || m["bodies"][0]["closed"] != json!(true) || rel(got, want) >= 1e-6 {
                     misses.push(format!("{label}: {got} for {want}, faults {bad:?}: {m}"));
                 }
             }
             Err(e) => {
                 eprintln!("{label}: refused: {e}");
-                let after = volume(&mut s);
-                if after != before {
-                    misses.push(format!("{label}: refused ({e}), the part changed"));
-                }
-                if !refusal.is_some_and(|words| e.to_string().contains(words)) {
-                    misses.push(format!("{label}: refused: {e}"));
-                }
+                misses.push(format!("{label}: refused: {e}"));
             }
         }
     }

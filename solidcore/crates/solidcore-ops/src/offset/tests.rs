@@ -25428,50 +25428,50 @@ fn a_quarter_ring_with_a_rounded_open_end_shells() {
 /// of the arc, coincident only away from their common end) and kept that vertex once the copies
 /// were stitched: the difference took it for a crossing beside the round's tangent edge, and left
 /// the outer round with a domain of a point (round 3, refused by name since #35746, the gate
-/// kept) or needed a merged vertex wider than its neighbours allow (round 2).
+/// kept) or needed a merged vertex wider than its neighbours allow (round 2). Round 2 has the
+/// same vertex at walls of 1.4, 1.5 and 1.6 (1.2 µm from the corner at 1.5); their volumes are
+/// the closed form of `a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume`
+/// (`crates/engine/src/tests.rs`).
 #[test]
 #[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
-fn the_apps_quarter_ring_with_a_thin_wall_shells_or_is_refused_unchanged() {
+fn the_apps_quarter_ring_shells_where_its_cavitys_merge_split_an_edge() {
     all_fixes();
-    for (label, bytes) in [
-        (
-            "round 3",
-            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_3_from_the_app.smb")[..],
-        ),
-        (
-            "round 2",
-            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_2_from_the_app.smb")[..],
-        ),
+    let round_3 =
+        &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_3_from_the_app.smb")[..];
+    let round_2 =
+        &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_2_from_the_app.smb")[..];
+    let mut misses = Vec::new();
+    for (label, bytes, wall, want) in [
+        ("round 3, wall 0.5", round_3, 0.5, 862.106_165_4),
+        ("round 2, wall 0.5", round_2, 0.5, 857.748_671_2),
+        ("round 2, wall 1.4", round_2, 1.4, 2_192.124_626_959),
+        ("round 2, wall 1.5", round_2, 1.5, 2_324.593_219_052),
+        ("round 2, wall 1.6", round_2, 1.6, 2_454.023_594_880),
     ] {
         let b = Body::from_smb(bytes.to_vec(), false).unwrap();
         let o = order(&b);
         let end = face(&b, &o, |bx| {
             bx.min().y.abs() < 1e-9 && bx.max().y.abs() < 1e-9 && bx.min().x > 1.0
         });
-        let shelled = shell_with(&b, &o, &[end], -0.5, Contract::Closed);
-        match (label, shelled) {
-            ("round 3" | "round 2", Ok(())) => {
-                let want = if label == "round 3" {
-                    862.106_165_4
-                } else {
-                    857.748_671_2
-                };
-                assert!(b.is_manifold_solid().unwrap(), "{label}");
-                assert!(
-                    rel(volume(&b), want) < 1e-6,
-                    "{label}: volume {}",
-                    volume(&b)
-                );
-                let (record, _) = b.to_record().unwrap();
-                crate::record_check::validate_built(&record).unwrap();
-                for (i, f) in record.faces.iter().enumerate() {
-                    let [[u0, u1], [v0, v1]] = f.domain;
-                    assert!(u0 < u1 && v0 < v1, "{label}: face {i} {:?}", f.domain);
-                }
-            }
-            (_, r) => panic!("{label}: {r:?}"),
+        // every case is tried before the test fails
+        if let Err(e) = shell_with(&b, &o, &[end], -wall, Contract::Closed) {
+            misses.push(format!("{label}: {e}"));
+            continue;
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{label}");
+        assert!(
+            rel(volume(&b), want) < 1e-6,
+            "{label}: volume {}",
+            volume(&b)
+        );
+        let (record, _) = b.to_record().unwrap();
+        crate::record_check::validate_built(&record).unwrap();
+        for (i, f) in record.faces.iter().enumerate() {
+            let [[u0, u1], [v0, v1]] = f.domain;
+            assert!(u0 < u1 && v0 < v1, "{label}: face {i} {:?}", f.domain);
         }
     }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 /// A plate 108 x 216, 4.76 thick, its top at z = 0, on a block of the same outline 41.6 deep
