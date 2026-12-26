@@ -366,6 +366,79 @@ fn a_ring_a_tolerance_wide_keeps_its_volume() {
     }
 }
 
+/// The issue's leaning cone (tangency-labs/solidcraft#41119) from 2.5 to 10 m in radius: radius
+/// `5 s`, height `12 s`, its axis along (0, -0.6, 0.8) and its apex at the origin, cut flat `2 s`
+/// below the apex. Many of these sizes were refused by the body check: past about 1 m one unit in
+/// the last place of a length is no longer small against the check's fixed 1e-12, so the cone's
+/// apex, its radius there and the seam's interval failed it by their rounding alone.
+///
+/// The tip is `pi d^3 sin^2(a) cos(a) / (3 K^(3/2))`, `K = cos^2(lean) - sin^2(a)`, with
+/// `sin(a) = 5/13`, `cos(a) = 12/13`, `cos(lean) = 4/5` and `d = 2 s`; the rest is the cone,
+/// `pi r^2 h / 3`, less the tip. The tip has the side and the flat (2 faces; the flat's ellipse
+/// and the seam; the apex and the seam's foot), the rest the base with its circle too.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_large_leaning_cone_is_cut_flat_at_every_size() {
+    all_fixes();
+    let k: f64 = 0.64 - 25.0 / 169.0;
+    let mut refused = Vec::new();
+    for radius in [
+        2500.0, 3100.0, 3700.0, 4000.0, 4300.0, 5000.0, 5900.0, 6000.0, 6700.0, 7700.0, 8300.0,
+        8900.0, 9700.0, 10000.0,
+    ] {
+        let s: f64 = radius / 5.0;
+        let (height, d) = (12.0 * s, 2.0 * s);
+        let tip = PI * d.powi(3) * (100.0 / 2197.0) / (k * k.sqrt());
+        let rest = PI / 3.0 * radius * radius * height - tip;
+        for (op, exact, counts) in [
+            (BooleanOp::Intersect, tip, [2, 2, 2]),
+            (BooleanOp::Subtract, rest, [3, 3, 2]),
+        ] {
+            let cone = make_cone([0.0, 0.0, -height], radius, 0.0, height).unwrap();
+            cone.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.8, 0.6, 0.0],
+                [0.0, -0.6, 0.8, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let side = 8.0 * radius;
+            let above = make_box([-side, -side, -d], [2.0 * side, 2.0 * side, side]).unwrap();
+            let cut = boolean(cone, above, op).unwrap().unwrap();
+            let report = cut.check(CheckLevel::All).unwrap();
+            if !report.is_valid() {
+                refused.push(format!("radius {radius} {op:?}: {}", report.text));
+                continue;
+            }
+            let v = volume(&cut);
+            assert!(
+                (v - exact).abs() <= 1e-9 * exact,
+                "radius {radius} {op:?}: volume {v} where it is {exact}"
+            );
+            assert_eq!(cut.counts().unwrap(), counts, "radius {radius} {op:?}");
+            let (record, _) = cut.to_record().unwrap();
+            assert_eq!(record.shells.len(), 1, "radius {radius} {op:?}");
+            let cones = (record.faces.iter())
+                .filter(|f| matches!(f.surface, Surface::Cone { .. }))
+                .count();
+            let planes = (record.faces.iter())
+                .filter(|f| {
+                    matches!(
+                        f.surface,
+                        Surface::Plane { .. } | Surface::PlaneThrough { .. }
+                    )
+                })
+                .count();
+            assert_eq!(
+                (cones, planes),
+                (1, counts[0] - 1),
+                "radius {radius} {op:?}"
+            );
+        }
+    }
+    assert!(refused.is_empty(), "{}: {refused:#?}", refused.len());
+}
+
 /// The roofs touch at x = 0. For a positive gap they share only the
 /// vertical edge, even when the local curvature check accepts them as
 /// coincident (#32311). The cutter covers the overlap in both cases.

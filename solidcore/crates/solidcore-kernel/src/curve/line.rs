@@ -3162,6 +3162,38 @@ mod tests {
         assert_eq!(l.line_vector(), Vec3::new(-1.0, 0.0, 0.0));
     }
 
+    /// tangency-labs/solidcraft#41119: a trimmed line's interval is the one asked for, to the last
+    /// bit, however long the line is, and its ends are the line's own points there: an edge is
+    /// given the same interval and must not run past its curve's.
+    #[test]
+    fn a_trimmed_line_has_the_interval_asked_for() {
+        let step = Vec3::new(0.48, -0.64, 0.6);
+        for length in [12.0, 1234.5678, 9891.865483, 18233.50216, 39000.7] {
+            let whole = Extent1d::from_min_max(0.1 * length, length);
+            let line = Line::bounded(
+                Point3::new(3.0, -7.0, 11.0),
+                step,
+                &whole,
+                &BoundedLineOptions::default(),
+            );
+            for i in 1..200 {
+                let from = length * (0.1 + 0.004 * f64::from(i));
+                for asked in [
+                    Extent1d::from_min_max(from, length),
+                    Extent1d::from_min_max(whole.min(), from),
+                ] {
+                    let mut l = line.copy();
+                    l.trim(&asked, TrimMode::Notify).unwrap();
+                    assert_eq!(l.natural_interval(), asked, "length {length}, step {i}");
+                    assert_eq!(l.step_interval(), asked, "length {length}, step {i}");
+                    for t in [asked.min(), asked.max()] {
+                        assert_eq!(l.evaluate_step_point(t), line.evaluate_step_point(t));
+                    }
+                }
+            }
+        }
+    }
+
     /// tangency-labs/solidcraft#34135: a move turns an unbounded line's direction and leaves
     /// its length, however far the line is from the origin: a translation keeps both, and a
     /// quarter turn about z takes `(-0.6 c, -0.6 s, 0.8)` to `(0.6 s, -0.6 c, 0.8)`. Read off

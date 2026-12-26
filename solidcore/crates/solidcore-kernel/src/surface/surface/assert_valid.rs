@@ -5479,6 +5479,37 @@ mod tests {
         }
     }
 
+    /// tangency-labs/solidcraft#41119: a cone that ends on its apex is valid at every size, its
+    /// half angle as it was made and as a body's record gives it back (in radians and to degrees
+    /// again, which moves about one angle in seven by a unit in the last place). One that runs past
+    /// its apex by a billionth of its height is not.
+    #[test]
+    fn a_pointed_cone_is_valid_at_every_size_and_not_past_its_apex() {
+        let k = Kernel::default();
+        for i in 0..400 {
+            let radius = 10.0 * det::powi(1.02, i);
+            let height = radius * (0.5 + 0.0087 * f64::from(i % 397));
+            let made = Cone::new_bounded(
+                O, X, Y, radius, 0.0, 0.0, 360.0, height, false, false, false,
+            );
+            let mut read = made.clone();
+            read.semi_angle_deg = made.semi_angle_deg().to_radians().to_degrees();
+            for cone in [made.clone(), read] {
+                let (valid, failed) = failed_tests(&k, &Surface::from(cone));
+                assert!(valid, "radius {radius}, height {height}: {failed:?}");
+            }
+            let mut past = made;
+            past.semi_angle_deg = det::atan(-radius / (height * (1.0 - 1e-9))).to_degrees();
+            let (_, failed) = failed_tests(&k, &Surface::from(past));
+            for test in [0, 6] {
+                assert!(
+                    failed.contains(&(CONE_TYPE, test)),
+                    "radius {radius}, height {height}, test {test}: {failed:?}"
+                );
+            }
+        }
+    }
+
     /// Radial width 2.65e10 over height 1e-6: the line scale is 2.65e16 but the half angle rounds
     /// to 90 degrees (1/cos 1.6e16), so the angle cannot represent the cone and test 5 refuses.
     #[test]
