@@ -1,5 +1,5 @@
-//! The mitre of two rounds of one radius rolling on one plane, built section by section
-//! (#23151).
+//! The mitre of two rounds of one radius rolling on one plane, or of two chamfers held at
+//! every station on one plane, built section by section (#23151, #38005).
 //!
 //! Upstream: none (solidcore-native; the fork's mitre is `ExactMitreCurve` for cylinders,
 //! [`super::exact_mitre_curve`], and the rounds' traced intersection otherwise).
@@ -13,6 +13,10 @@
 //! | `meet` (private)          | none     |
 //! | `Leaving` (private)       | none     |
 //! | `leaving` (private)       | none     |
+//! | `ChordAt` (private)       | none     |
+//! | `crossing_step` (private) | none     |
+//! | `meet_on_chords` (private) | none    |
+//! | `leaving_on_chords` (private) | none |
 //!
 //! A Mitre turn's edge runs from X, where the two rounds' rails cross on the face they
 //! share, to S on the side edge between their other faces. Both rounds are tangent to the
@@ -53,6 +57,27 @@
 //! and with it the profile is the same on both (#36224: a drafted block's top edges, G2,
 //! were left open by their trace). A G2 pair whose mitre is not proved keeps its trace.
 //!
+//! **Chamfers held at every station** (#38005). Round the foot of a loft from a circle to a
+//! polygon the walls are tangent where a crease between two of them leaves the foot, and part
+//! above it. A chamfer that holds its setback `d` there runs a contact line on the foot very
+//! nearly `d` inside the circle on both sides of the crease, so the two contact lines cross at
+//! a small angle: 0.095 degrees for 1 mm at the foot of a loft from a circle of radius 10 to a
+//! square of side 10, 10 up. Both chords at X reach from X into the walls, so the bands'
+//! normals there part by that angle only, and the trace is not determined at X, as for the
+//! rounds above. Whether it closed was left to its rounding (0.25 built and 0.5 did not), and
+//! where it did not the chamfer was made again on one offset, 0.826 of its size wide at the
+//! corners. Two such bands, on one plane and touching at X within the kernel's parallel angle
+//! (`ang_tol_deg`, half a degree), take the mitre section by section; two that cross more
+//! openly are traced, as before.
+//!
+//! A chamfer's section is the chord between its feet, straight in `v`, and one height is not
+//! one value of `v` on both bands where the walls are not each other's mirror image. So the
+//! mitre's point at `v1` on the first band is where `S1(u1, v1) = S2(u2, v2)` with `v2` solved
+//! for too: three equations in three unknowns, whose determinant is the triple product of
+//! `dS1/du`, `dS2/du` and `dS2/dv`, the rails' angle `a` times the three lengths at X and more
+//! above it. At X and S `v2` must come out on the second band's side, within the corner's
+//! tolerance. A pair that is not proved keeps its trace, as a G2 pair does.
+//!
 //! **Its ends.** The curves take the mitre's own derivatives at X and S, from the same
 //! equations. A distance proved over the whole edge says nothing of the tangent at its ends,
 //! and a later round along the mitre is judged there: whether the plane square to the edge
@@ -84,6 +109,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
+use crate::surface::procedural_blend::chamfer::ChamferDefinition;
 use crate::surface::procedural_blend::exact::ExactClass;
 use crate::surface::procedural_blend::{BlendRef, NetScope};
 use crate::surface::surf_of_extrusion::SurfOfExtrusion;
@@ -214,6 +240,164 @@ fn leaving(
     }))
 }
 
+/// A chamfer's surface at a parameter pair ([`ChordAt::of`]): its point and its first partials.
+#[derive(Clone, Copy)]
+struct ChordAt {
+    point: Point3,
+    along: Vec3,
+    across: Vec3,
+}
+
+impl ChordAt {
+    /// The chamfer `surface` at `uv`. Its section is a straight chord in `v`, so past an end of
+    /// `v` (`side`: its least and greatest) it is the chord run on: a solve may step there, and
+    /// the surface's own evaluation would stop at the end. `None` where the evaluation returns
+    /// too few partials.
+    fn of(k: &Kernel, surface: &Surface, uv: Point2, side: [f64; 2]) -> Result<Option<Self>> {
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let v = uv.y.max(side[0]).min(side[1]);
+        let d = surface.evaluate(k, Point2::new(uv.x, v), 1, 1, flags)?;
+        let at = |i: usize, j: usize| d.get(i).and_then(|row| row.get(j)).copied();
+        let (Some(point), Some(along), Some(across)) = (at(0, 0), at(1, 0), at(0, 1)) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            point: point + across * (uv.y - v),
+            along,
+            across,
+        }))
+    }
+}
+
+/// The step `(du1, du2, dv2)` with `gap + a.along du1 = b.along du2 + b.across dv2`, by
+/// Cramer's rule. `None` where the three directions lie in one plane (the two bands' directions
+/// along are parallel, or the second's plane holds the first's).
+fn crossing_step(a: &ChordAt, b: &ChordAt, gap: Vec3) -> Option<[f64; 3]> {
+    let normal = b.along.cross(b.across);
+    let det = a.along.dot(normal);
+    let size = a.along.length() * b.along.length() * b.across.length();
+    // (written so that a determinant that is not a number is no step either)
+    if det.abs().partial_cmp(&(EFF_ZERO * size)) != Some(core::cmp::Ordering::Greater) {
+        return None;
+    }
+    Some([
+        -gap.dot(normal) / det,
+        -gap.dot(a.along.cross(b.across)) / det,
+        gap.dot(a.along.cross(b.along)) / det,
+    ])
+}
+
+/// [`meet`] for two chamfers: the station where the first one at its parameter across `v[0]`
+/// meets the second, from the guesses `u` of their parameters along and `v[1]` of the second's
+/// across, all three solved for by Newton's method. `sides` are the ends of each one's `v`.
+/// `None` where the directions lie in one plane or the solve does not bring the two points
+/// within `agree`.
+fn meet_on_chords(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    sides: [[f64; 2]; 2],
+    v: [f64; 2],
+    u: [f64; 2],
+    agree: f64,
+) -> Result<Option<Station>> {
+    let mut uv = [Point2::new(u[0], v[0]), Point2::new(u[1], v[1])];
+    let [s1, s2] = surfaces;
+    for _ in 0..STEPS {
+        k.check_cancelled(OP)?;
+        let (Some(a), Some(b)) = (
+            ChordAt::of(k, s1, uv[0], sides[0])?,
+            ChordAt::of(k, s2, uv[1], sides[1])?,
+        ) else {
+            return Ok(None);
+        };
+        let gap = a.point - b.point;
+        if gap.length() <= agree {
+            return Ok(Some(Station {
+                point: (a.point + b.point) * 0.5,
+                uv,
+            }));
+        }
+        let Some([du1, du2, dv2]) = crossing_step(&a, &b, gap) else {
+            return Ok(None);
+        };
+        uv = [
+            Point2::new(uv[0].x + du1, uv[0].y),
+            Point2::new(uv[1].x + du2, uv[1].y + dv2),
+        ];
+    }
+    Ok(None)
+}
+
+/// [`leaving`] for two chamfers: how their mitre leaves a station where the first one's
+/// parameter across runs at the rate `dv1`, the second's following from the equations of
+/// [`meet_on_chords`].
+fn leaving_on_chords(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    sides: [[f64; 2]; 2],
+    station: &Station,
+    dv1: f64,
+) -> Result<Option<Leaving>> {
+    let [s1, s2] = surfaces;
+    let (Some(a), Some(b)) = (
+        ChordAt::of(k, s1, station.uv[0], sides[0])?,
+        ChordAt::of(k, s2, station.uv[1], sides[1])?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(
+        crossing_step(&a, &b, a.across * dv1).map(|[du1, du2, dv2]| Leaving {
+            point: a.along * du1 + a.across * dv1,
+            uv: [Vec3::new(du1, dv1, 0.0), Vec3::new(du2, dv2, 0.0)],
+        }),
+    )
+}
+
+/// Whether two chamfers touch at `station` within the angle `within` (radians): their normals
+/// there are parallel, either way, to within it.
+fn touch_at(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    sides: [[f64; 2]; 2],
+    station: &Station,
+    within: f64,
+) -> Result<bool> {
+    let [s1, s2] = surfaces;
+    let (Some(a), Some(b)) = (
+        ChordAt::of(k, s1, station.uv[0], sides[0])?,
+        ChordAt::of(k, s2, station.uv[1], sides[1])?,
+    ) else {
+        return Ok(false);
+    };
+    let (n1, n2) = (a.along.cross(a.across), b.along.cross(b.across));
+    let sine = n1.cross(n2).length();
+    Ok(sine <= crate::math::det::sin(within) * n1.length() * n2.length())
+}
+
+/// `station` with its place across the second chamfer put on that one's side `v`, where the
+/// chamfer's point there is within `tol` of the station's: an end of the mitre is an end of
+/// both bands. `None` where it is farther.
+fn on_side(
+    k: &Kernel,
+    second: &Surface,
+    station: Station,
+    v: f64,
+    tol: f64,
+) -> Result<Option<Station>> {
+    let [uv1, uv2] = station.uv;
+    let uv2 = Point2::new(uv2.x, v);
+    let held = second.evaluate_point(k, uv2)?;
+    Ok((held.distance(station.point) <= tol).then_some(Station {
+        point: station.point,
+        uv: [uv1, uv2],
+    }))
+}
+
 const OP: &str = "blend::blend_corner::section_mitre::section_mitre_curve";
 
 /// A refusal of a mitre that is of this kind and is not proved.
@@ -230,9 +414,11 @@ const NO_STATION: &str = "two rounds meeting at an angle on one flat face: they 
                           at one of the mitre's sections";
 const NOT_PROVED: &str = "two rounds meeting at an angle on one flat face: their mitre is \
                           not proved within the tolerance of both rounds";
+const NOT_TOUCHING: &str = "two chamfers meeting on one flat face: they do not touch where \
+                            their contact lines cross, and their intersection is traced";
 
-/// Two rounds whose mitre is built section by section, and the mitre's ends
-/// ([`section_pair`]).
+/// Two rounds, or two chamfers held at every station, whose mitre is built section by section,
+/// and the mitre's ends ([`section_pair`]).
 pub struct SectionPair {
     /// S, on the side edge between the rounds' other faces.
     s: VertexId,
@@ -246,17 +432,60 @@ pub struct SectionPair {
     geoms: [FilletGeomId; 2],
     /// Their surfaces.
     surfaces: [Surface; 2],
-    /// Their sections' order: 1 circular, 2 curvature-continuous.
+    /// Their sections' order: 0 the chord of a chamfer held at every station, 1 circular, 2
+    /// curvature-continuous.
     order: u32,
 }
 
 impl SectionPair {
-    /// The rounds' sections' order: 1 circular, 2 curvature-continuous (G2 rounds take the
-    /// section mitre where it is proved, and keep their trace where it is not).
+    /// Whether the pair keeps its trace where its section mitre is not made: G2 rounds and
+    /// chamfers held at every station. A circular pair's is made or refused.
     #[must_use]
-    pub const fn order(&self) -> u32 {
-        self.order
+    pub const fn keeps_trace(&self) -> bool {
+        self.order != 1
     }
+}
+
+/// The plane (a point and its unit normal) that a chamfer holding its setbacks at every
+/// station has as its support `flat`. The chamfer is `surface`, read by its definition, its
+/// chords across `v`. `None` for any other surface.
+fn held_chamfer_plane(surface: &Surface, flat: usize) -> Option<(Point3, Vec3)> {
+    let Some(BlendRef::Procedural(blend)) = surface.procedural_blend() else {
+        return None;
+    };
+    let def = blend.definition();
+    let held = def
+        .chamfer
+        .and_then(ChamferDefinition::station_setbacks)
+        .is_some();
+    if !held || def.order != 0 || def.law.is_some() || def.swapped {
+        return None;
+    }
+    let SurfaceKind::Plane(plane) = blend.support(flat)?.kind() else {
+        return None;
+    };
+    let (origin, normal, _) = plane.is_planar();
+    let length = normal.length();
+    if length.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return None;
+    }
+    Some((origin, normal * (1.0 / length)))
+}
+
+/// Whether both surfaces are chamfers held at every station, on one plane.
+fn chamfers_held_on_one_plane(surface0: &Surface, surface1: &Surface) -> bool {
+    [(0, 0), (0, 1), (1, 0), (1, 1)]
+        .into_iter()
+        .any(|(flat0, flat1)| {
+            let (Some((o0, n0)), Some((o1, n1))) = (
+                held_chamfer_plane(surface0, flat0),
+                held_chamfer_plane(surface1, flat1),
+            ) else {
+                return false;
+            };
+            let size = 1.0 + o0.max_dimension() + o1.max_dimension();
+            n0.cross(n1).length() <= AGREE && (o1 - o0).dot(n0).abs() <= AGREE * size
+        })
 }
 
 /// A round of constant radius on a plane ([`round_on_plane`]).
@@ -380,7 +609,8 @@ fn round_on_plane(k: &Kernel, surface: &Surface, flat: usize) -> Result<Option<R
 /// anything is solved (module docs): a Mitre turn's edge between the rails' crossing X and
 /// the side vertex S, on two rounds read by their definitions, of one constant radius with
 /// circular or G2 sections (both alike), rolling on one plane, each one's other face square to
-/// that plane, or for G2 sections both leaning on it by one angle.
+/// that plane, or for G2 sections both leaning on it by one angle; or on two chamfers held at
+/// every station on one plane.
 /// `None` for every other edge, which keeps its own construction.
 ///
 /// # Errors
@@ -447,8 +677,10 @@ pub fn section_pair(k: &Kernel, pseudo: &FilletBrep, mitre: EdgeId) -> Result<Op
             break;
         }
     }
-    let Some(order) = shared else {
-        return Ok(None);
+    let order = match shared {
+        Some(order) => order,
+        None if chamfers_held_on_one_plane(surface0, surface1) => 0,
+        None => return Ok(None),
     };
     Ok(Some(SectionPair {
         s,
@@ -461,16 +693,16 @@ pub fn section_pair(k: &Kernel, pseudo: &FilletBrep, mitre: EdgeId) -> Result<Op
     }))
 }
 
-/// The mitre `mitre` of `corner` between the two rounds of `pair` ([`section_pair`]), built
+/// The mitre `mitre` of `corner` between the two bands of `pair` ([`section_pair`]), built
 /// section by section and proved (module docs): the edge's curve through the stations, its
 /// trims on both rounds, and X and S at the end stations.
 ///
 /// # Errors
 ///
 /// `Unsupported`, naming what failed, where the mitre's ends are not on the rounds' sides,
-/// the rounds do not meet at a section or the curve is not proved within the corner's
-/// tolerance of both rounds; [`crate::error::SolidError::NotFound`] for a dangling id;
-/// those of the evaluations, the drops, the curve fits and the enclosure; cancellation.
+/// the rounds do not meet at a section, two chamfers do not touch at X or the curve is not
+/// proved within the corner's tolerance of both rounds;
+/// [`crate::error::SolidError::NotFound`] for a dangling id; those of the evaluations, the drops, the curve fits and the enclosure; cancellation.
 #[allow(clippy::too_many_lines)] // one construction
 pub fn section_mitre_curve(
     k: &Kernel,
@@ -487,8 +719,9 @@ pub fn section_mitre_curve(
         eus,
         geoms,
         surfaces: [surface0, surface1],
-        order: _,
+        order,
     } = pair;
+    let chords = order == 0;
     // rounds kept as their definitions: each evaluates as itself here, not as its net
     let _scope = NetScope::exact(k);
     let surfaces = [&surface0, &surface1];
@@ -500,11 +733,20 @@ pub fn section_mitre_curve(
     // X and S on each round: on its sides across, one each
     let mut at_x = [Point2::default(); 2];
     let mut at_s = [Point2::default(); 2];
+    let mut sides = [[0.0; 2]; 2];
+    // how near a side of its band an end's foot counts as on it, as a part of the band's width.
+    // S lies on a chamfer's side to the corner's tolerance only: it is the one crossing of the
+    // side edge for both bands, whose contact lines each cross it where their own wall has them
+    let near = if chords {
+        (tol / x_pnt.distance(s_pnt)).clamp(1e-9, 0.25)
+    } else {
+        1e-9
+    };
     for (ii, surface) in surfaces.into_iter().enumerate() {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let (lo, hi) = (domain.min().y, domain.max().y);
         let side = |v: f64| {
-            let reach = 1e-9 * (hi - lo);
+            let reach = near * (hi - lo);
             if (v - lo).abs() <= reach {
                 Some(lo)
             } else if (v - hi).abs() <= reach {
@@ -513,6 +755,9 @@ pub fn section_mitre_curve(
                 None
             }
         };
+        if let Some(slot) = sides.get_mut(ii) {
+            *slot = [lo, hi];
+        }
         let mut found = [Point2::default(); 2];
         for (p, slot) in [x_pnt, s_pnt].into_iter().zip(&mut found) {
             let dropped =
@@ -542,7 +787,11 @@ pub fn section_mitre_curve(
     // the station at t: 0 at X, 1 at S, the rounds' parameters across running together
     let station = |t: f64, guess: [f64; 2]| {
         let v = [x0.y + t * (s0.y - x0.y), x1.y + t * (s1.y - x1.y)];
-        meet(k, surfaces, v, guess, agree)
+        if chords {
+            meet_on_chords(k, surfaces, sides, v, guess, agree)
+        } else {
+            meet(k, surfaces, v, guess, agree)
+        }
     };
     let between = |t: f64, a: &Station, b: &Station, ta: f64, tb: f64| {
         let w = (t - ta) / (tb - ta);
@@ -551,20 +800,43 @@ pub fn section_mitre_curve(
             a.uv[1].x + w * (b.uv[1].x - a.uv[1].x),
         ]
     };
-    let (Some(first), Some(last)) = (station(0.0, [x0.x, x1.x])?, station(1.0, [s0.x, s1.x])?)
+    let (Some(mut first), Some(mut last)) =
+        (station(0.0, [x0.x, x1.x])?, station(1.0, [s0.x, s1.x])?)
     else {
         return Err(refused(NO_STATION));
     };
+    if chords {
+        let (Some(x_held), Some(s_held)) = (
+            on_side(k, &surface1, first, x1.y, tol)?,
+            on_side(k, &surface1, last, s1.y, tol)?,
+        ) else {
+            return Err(refused(NO_ENDS));
+        };
+        (first, last) = (x_held, s_held);
+        if !touch_at(
+            k,
+            surfaces,
+            sides,
+            &first,
+            k.tolerances.ang_tol_deg.to_radians(),
+        )? {
+            return Err(refused(NOT_TOUCHING));
+        }
+    }
     if first.point.distance(x_pnt) > tol || last.point.distance(s_pnt) > tol {
         return Err(refused(NO_ENDS));
     }
 
     // how the mitre leaves its two ends, as the edge runs (from S, against t)
     let dv = [s0.y - x0.y, s1.y - x1.y];
-    let (Some(at_first), Some(at_last)) = (
-        leaving(k, surfaces, &first, dv)?,
-        leaving(k, surfaces, &last, dv)?,
-    ) else {
+    let leaves = |station: &Station| {
+        if chords {
+            leaving_on_chords(k, surfaces, sides, station, dv[0])
+        } else {
+            leaving(k, surfaces, station, dv)
+        }
+    };
+    let (Some(at_first), Some(at_last)) = (leaves(&first)?, leaves(&last)?) else {
         return Err(refused(NO_STATION));
     };
     let ends = |pick: &dyn Fn(&Leaving) -> Vec3| {
@@ -685,4 +957,36 @@ pub fn section_mitre_curve(
         .fillet_edge_mut(mitre)?
         .set_fillet_edge_type(FilletEdgeType::Precomputed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(along: Vec3, across: Vec3) -> ChordAt {
+        ChordAt {
+            point: Point3::default(),
+            along,
+            across,
+        }
+    }
+
+    /// The step of two chamfers' solve, by hand: along x on the first and along y on the
+    /// second, whose chord stands along z, a gap of (3, 4, 5) closes with 3 back along the
+    /// first, 4 along the second and 5 up its chord, both then at (0, 4, 5). Two bands running
+    /// one way have no step.
+    #[test]
+    fn crossing_step_closes_the_gap() {
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let gap = Vec3::new(3.0, 4.0, 5.0);
+        assert_eq!(
+            crossing_step(&at(x, z), &at(y, z), gap),
+            Some([-3.0, 4.0, 5.0])
+        );
+        assert_eq!(crossing_step(&at(x, z), &at(x, z), gap), None);
+    }
 }

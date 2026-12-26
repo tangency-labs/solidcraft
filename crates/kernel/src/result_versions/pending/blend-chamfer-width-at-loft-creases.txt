@@ -1,0 +1,1 @@
+blend: a chamfer round the foot of a loft from a circle to a polygon keeps the width asked at the polygon's corners, where it was built narrower without a message (#38005)

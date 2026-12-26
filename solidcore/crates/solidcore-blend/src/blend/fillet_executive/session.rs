@@ -5064,17 +5064,18 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 // two rounds. Cylinders take the plane conic above. Two rounds of one radius
                 // on one plane, their other faces square to it, take the mitre section by
                 // section, which ends at the rails' crossing, where the rounds touch and a
-                // trace is not determined; it is proved or refused. Any other pair is traced.
+                // trace is not determined; it is proved or refused. Two chamfers held at every
+                // station that touch there take it too (#38005). Any other pair is traced.
                 if !exact {
                     use crate::blend::blend_corner::section_mitre;
                     if let Some(pair) = section_mitre::section_pair(k, pseudo, e)? {
-                        // a G2 pair keeps its trace, as on main, wherever the section mitre
-                        // is not made (not proved, or any other failure but a cancel: pseudo
-                        // is written only once the mitre is made)
-                        let g2 = pair.order() == 2;
+                        // a G2 pair or a pair of chamfers keeps its trace, as before, wherever
+                        // the section mitre is not made (not proved, or any other failure but a
+                        // cancel: pseudo is written only once the mitre is made)
+                        let traced = pair.keeps_trace();
                         match section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)
                         {
-                            Err(err) if g2 && !err.is_cancelled() => {}
+                            Err(err) if traced && !err.is_cancelled() => {}
                             made => made?,
                         }
                     }

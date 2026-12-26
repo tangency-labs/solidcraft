@@ -7344,6 +7344,195 @@ fn a_tangent_chain_is_one_chamfer_held_at_every_station() {
     }
 }
 
+/// The least and the greatest of `width` over the whole of `b`'s contact lines on the plane
+/// z = 0 within 20 of the z axis: bounded, not sampled. `width` is a distance from a fixed
+/// curve, so it moves by no more than its point does; between two of 20 000 even stations a line
+/// strays from the nearer one by at most its greatest speed ([`Curve::speed_bound`], read off
+/// its control points) times half the step, which is added on both sides.
+///
+/// [`Curve::speed_bound`]: solidcore::curve::curve::Curve::speed_bound
+fn width_on_the_flat(b: &Body, width: impl Fn(Vec3) -> f64) -> [f64; 2] {
+    const STEPS: u32 = 20_000;
+    let samples = b
+        .edge_samples(&b.own_order(), &[0.0, 0.3, 0.7, 1.0])
+        .unwrap();
+    let (k, brep) = kernel_copy(b);
+    let edges = brep.edge_list();
+    assert_eq!(samples.len(), edges.len());
+    let mut range = [f64::INFINITY, f64::NEG_INFINITY];
+    for (points, &e) in samples.iter().zip(edges) {
+        let on_flat = |p: &[f64; 3]| p[2].abs() < 1e-6 && p[0].abs() < 20.0 && p[1].abs() < 20.0;
+        if points.is_empty() || !points.iter().all(on_flat) {
+            continue;
+        }
+        let curve = edge::evaluation_curve(&brep, e).unwrap().unwrap();
+        let ivl = brep.edge(e).unwrap().interval;
+        let step = (ivl.evaluate(1.0) - ivl.evaluate(0.0)).abs() / f64::from(STEPS);
+        let stray = curve.speed_bound(&ivl).unwrap() * step / 2.0;
+        assert!(stray < 2e-3, "{stray}");
+        for i in 0..=STEPS {
+            let t = ivl.evaluate(f64::from(i) / f64::from(STEPS));
+            let w = width(curve.evaluate_point(&k, t).unwrap());
+            range = [range[0].min(w - stray), range[1].max(w + stray)];
+        }
+    }
+    assert!(range[0] <= range[1], "no contact line on the flat face");
+    range
+}
+
+/// #38005: the foot of a loft from a circle to a polygon, chamfered 1 all round, is 1 wide on
+/// the flat face at the polygon's corners too. It was built 0.826 wide there on a square and
+/// 0.769 on a triangle, without a message: the walls are tangent at the foot of a crease, the
+/// two held chamfers touch there and their mitre was not found, and the chamfer was made again
+/// on one offset, `h(most lean) / h(least lean)` wide with `h(u) = (sqrt(u^2 + H^2) - u) / H`.
+///
+/// By hand, for the circle of radius 10 in z = 0 and the polygon H = 10 up. The ruling through
+/// the foot W on the wall runs from P on the circle to Q on the polygon. The tangent plane at W
+/// holds it, so that plane meets the flat face in a line L through P, and the chamfer's foot F
+/// on the flat face is `d = 1` from L. W is d from L too, so its height is at most d, and it is
+/// the part `l <= d / H = 0.1` of the way from P to Q. L runs along `(1 - l) P' + l Q'`, P' and
+/// Q' the rates of P and Q over the angle: |P'| = 10, along the circle's tangent; Q' along the
+/// polygon's side, at most A off it, A = 45 or 60 degrees half a side's sector. So L stands off
+/// the tangent at P by an angle g with `tan g <= l |Q'| sin A / (10 (1 - l) + l |Q'| cos A)`.
+/// F lies in the plane through W square to L, at the distance `t = l |(Q - P) . L|` along L
+/// from P, so `|F|` is `10 - d cos g` give or take `t sin g` towards the axis, and at most
+/// `t + d sin g` along the tangent. With |F| >= its part towards the axis:
+/// - the width `10 - |F|` is at most `d + t sin g`;
+/// - and at least `d cos g - t sin g - (t + d sin g)^2 / 18`.
+///
+/// How far round Q has run for a P is the loft's matching, by the arc's length or by its
+/// rational parameter; the bounds take the greater of the two.
+/// - The square of side 10: |Q'| <= 10 / sqrt(2) = 7.08 (the rational quarter arc's ends);
+///   `tan g <= 0.1 7.08 0.7072 / 9.5 = 0.0527`; Q lies at most 0.40 along the tangent at P and
+///   5 short of it, so `t <= 0.1 (0.40 + 5 0.053) = 0.067`. Width: 0.994 to 1.004.
+/// - The triangle of circumradius 6: |Q'| <= 6.0 (its side 10.4 over 1.732);
+///   `tan g <= 0.1 6.0 0.867 / 9.3 = 0.056`; Q at most 0.77 along the tangent and 7 short, so
+///   `t <= 0.1 (0.77 + 7 0.056) = 0.117`. Width: 0.990 to 1.007.
+///
+/// 0.002 more on each side for the stations' straying and the fitted contact lines.
+#[test]
+fn a_loft_foot_chamfer_is_as_wide_as_asked_at_the_polygons_corners() {
+    all_fixes();
+    for (name, sides, circumradius, [least, most]) in [
+        (
+            "square",
+            4_u32,
+            5.0 * std::f64::consts::SQRT_2,
+            [0.992, 1.006],
+        ),
+        ("triangle", 3, 6.0, [0.988, 1.009]),
+    ] {
+        let turn = 2.0 * PI / f64::from(sides);
+        let angle = |i: u32| turn * (f64::from(i) + 0.5);
+        let corner = |i: u32| {
+            let (sin, cos) = det::sin_cos(angle(i % sides));
+            [circumradius * cos, circumradius * sin, 10.0]
+        };
+        let circle: Vec<Curve> = (0..sides)
+            .map(|i| Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: angle(i),
+                end: angle(i + 1),
+            })
+            .collect();
+        let polygon: Vec<Curve> = (0..sides)
+            .map(|i| Curve::Line {
+                start: corner(i),
+                end: corner(i + 1),
+            })
+            .collect();
+        let b = solidcore_ops::sweep::loft(&[circle, polygon], 1, true).unwrap();
+        let foot: Vec<usize> = (0..sides)
+            .map(|i| {
+                let (sin, cos) = det::sin_cos(turn * f64::from(i + 1));
+                edge_at(&b, [10.0 * cos, 10.0 * sin, 0.0])
+            })
+            .collect();
+        blend(&b, Blend::Chamfer, &foot, &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+        let [lo, hi] = width_on_the_flat(&b, |p| 10.0 - det::sqrt(p.x * p.x + p.y * p.y));
+        assert!(least < lo && hi < most, "{name}: {lo} to {hi} wide");
+    }
+}
+
+/// #38005: the rim of a hole of radius 10 drilled 30 degrees off square through a plate,
+/// chamfered 1, is 1 wide on the plate's face all round, though its wedge runs from 60 to 120
+/// degrees.
+///
+/// By hand. The rim is the ellipse about the origin in z = 0 with the semi-axes
+/// `a = 10 / cos 30 = 11.547` along x and `b = 10` along y. The tangent plane at the foot W on
+/// the hole's wall holds the line of the wall through W, parallel to the axis, and is tangent
+/// along it, so it meets the face in the rim's tangent L at that line's end P. The foot F on the
+/// face is 1 from L on its outer side, and stands along L from P as far as W does: at most
+/// `tan 30 = 0.578`, the axis running at most 30 degrees off the plane square to L and W being
+/// 1 from L.
+/// - The ellipse lies on the inner side of L, so F is at least 1 from it.
+/// - The circle of the ellipse's least radius of curvature, `b^2 / a = 8.66`, touching it at P
+///   inside lies within it, so F is at most `sqrt(9.66^2 + 0.578^2) - 8.66 = 1.0173` from it.
+///
+/// 0.002 more on each side for the stations' straying and the fitted contact lines.
+///
+/// A point's distance from the ellipse is the greatest over the directions n of
+/// `n . F - sqrt(a^2 nx^2 + b^2 ny^2)` (a point outside a convex shape), which has one top
+/// within half a radian of F's own direction, the ellipse's normals being at most 8.3 degrees
+/// off it.
+#[test]
+fn a_slanted_hole_rim_chamfer_is_as_wide_as_asked_all_round() {
+    all_fixes();
+    let (sin, cos) = det::sin_cos(PI / 6.0);
+    let hole = make_cylinder([0.0, 0.0, -40.0], 10.0, 80.0).unwrap();
+    hole.transform(&[
+        [cos, 0.0, sin, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [-sin, 0.0, cos, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let plate = make_box([-30.0, -30.0, -10.0], [60.0, 60.0, 10.0]).unwrap();
+    let b =
+        solidcore_ops::boolean::boolean(plate, hole, solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    let samples = b
+        .edge_samples(&b.own_order(), &[0.0, 0.3, 0.7, 1.0])
+        .unwrap();
+    let rim: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            !samples[i].is_empty()
+                && samples[i]
+                    .iter()
+                    .all(|p| p[2].abs() < 1e-6 && p[0].abs() < 20.0 && p[1].abs() < 20.0)
+        })
+        .collect();
+    assert!(!rim.is_empty());
+    blend(&b, Blend::Chamfer, &rim, &[1.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let from_rim = |p: Vec3| {
+        let along = |angle: f64| {
+            let (ny, nx) = det::sin_cos(angle);
+            let (ax, by) = (10.0 / cos * nx, 10.0 * ny);
+            p.x * nx + p.y * ny - det::sqrt(ax * ax + by * by)
+        };
+        let middle = det::atan2(p.y, p.x);
+        let (mut from, mut to) = (middle - 0.5, middle + 0.5);
+        for _ in 0..50 {
+            let third = (to - from) / 3.0;
+            if along(from + third) < along(to - third) {
+                from += third;
+            } else {
+                to -= third;
+            }
+        }
+        along((from + to) / 2.0)
+    };
+    let [lo, hi] = width_on_the_flat(&b, from_rim);
+    assert!(0.998 < lo && hi < 1.0194, "{lo} to {hi} wide");
+}
+
 #[test]
 fn a_round_larger_than_its_faces_is_refused_with_the_size_that_fits() {
     all_fixes();
