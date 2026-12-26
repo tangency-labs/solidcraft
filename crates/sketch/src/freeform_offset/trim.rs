@@ -14,7 +14,7 @@ use super::{
     Certificate, H, MAX_CHAIN_PIECES, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point,
     too_many_pieces,
 };
-use crate::{CurveKind, Sketch, fit_beziers_mode};
+use crate::{CurveKind, END_TOL, Sketch, fit_beziers_mode};
 use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
@@ -33,6 +33,15 @@ const RUN_PIECES: usize = 128;
 const SLIVER: f64 = 1e-6;
 /// The widest source gap between consecutive chained curves.
 const SNAP: f64 = OFFSET_TOLERANCE / 8.0;
+/// Two chained curves whose ends are at most this far apart meet in one point, as they do
+/// everywhere else in a sketch: the end of a solved arc lies a little off the circle its start
+/// gives it (#33733). A wider gap is bridged by a line.
+const GAP: f64 = END_TOL;
+/// The gap offsets made before #33733 bridged from: a rebuild of one still can ([`Raw::chain_with`]).
+const OLD_GAP: f64 = 1e-9;
+/// How far an end of an offset arc may lie off its circle: with one at each end the arc's radii
+/// still agree within [`crate::CONSISTENT`], so the sketch counts as solved.
+const ARC_SLACK: f64 = crate::CONSISTENT / 4.0;
 /// How far a source end whose parameter speed vanishes (a zero-length Bézier handle) may
 /// bulge from the straight line that replaces it. Such an end has infinite curvature and
 /// no certifiable normal, so its tail is replaced by its chord; the offset is then that of
@@ -166,6 +175,16 @@ impl Raw {
 
     /// The plain offset of the oriented curves of a chain.
     fn chain(sk: &Sketch, order: &[(usize, bool)], d: f64) -> Result<Self> {
+        Self::chain_with(sk, order, d, GAP)
+    }
+
+    /// The source pieces, corners left out.
+    fn seg_count(&self) -> usize {
+        self.pieces.iter().filter(|p| matches!(p, Src::Seg(_))).count()
+    }
+
+    /// [`Raw::chain`], where a gap between two curves wider than `gap` is bridged by a line.
+    fn chain_with(sk: &Sketch, order: &[(usize, bool)], d: f64, gap: f64) -> Result<Self> {
         if order.is_empty() || !d.is_finite() || d.abs() < 1e-9 {
             return Err(bad("invalid offset"));
         }
@@ -229,13 +248,15 @@ impl Raw {
             if joint.dist(next_start) > SNAP {
                 return Err(bad("the offset chain has a gap between consecutive curves"));
             }
-            // Replaced tails and any gap are bridged by straight lines through the joints
-            // as given, so the chain stays exactly continuous.
+            // Replaced tails and any wider gap are bridged by straight lines through the joints
+            // as given, so the chain stays continuous.
             let mut path = vec![seg.point_at(1.0)];
             for p in [joint, next_start, next.point_at(0.0)] {
-                // A gap shorter than sketch coincidence (a few 1e-12 between two curves of a saved
-                // design) is no piece: a line that short has no tangent (#11597).
-                if path.last().is_some_and(|q: &Vec2| q.dist(p) > 1e-9) {
+                // A gap shorter than sketch coincidence is no piece. Its direction is chance, often
+                // across the curves, and as a piece it put two corners there whose offsets cross
+                // the curves' own at a grazing angle, where no crossing is found surely (#33733);
+                // the shortest have no tangent at all (#11597).
+                if path.last().is_some_and(|q: &Vec2| q.dist(p) > gap) {
                     path.push(p);
                 }
             }
@@ -1002,6 +1023,44 @@ fn fit_run(
     Err(failure)
 }
 
+/// Where the arc of `corner` ends, with the next piece's offset starting at `starts`: there, or
+/// on the arc's own circle where that start is too far off it (up to [`GAP`]).
+fn corner_end(raw: &Raw, corner: &(usize, f64, f64), starts: Vec2) -> Result<Vec2> {
+    let ends = raw.piece_point(corner.0, corner.2)?;
+    Ok(if ends.dist(starts) <= ARC_SLACK { starts } else { ends })
+}
+
+/// Where the pieces `before` and `after`, joined without a corner, share their node when a source
+/// line or arc keeps its form there (`held`: what a rebuild holds for the two outputs): on that
+/// line's or arc's own offset, so that it stays exact, and the other piece's fit takes up the gap.
+/// An arc goes before a line, whose offset can be turned by so little. Of two arcs the first keeps
+/// its form where the point midway is too far off a circle for either ([`ARC_SLACK`]). `None` where
+/// neither comes first or the ends are farther apart than [`GAP`].
+fn exact_node(raw: &Raw, before: &(usize, f64, f64), after: &(usize, f64, f64), held: [Option<&CurveKind>; 2]) -> Result<Option<Vec2>> {
+    let (end, start) = (raw.piece_point(before.0, before.2)?, raw.piece_point(after.0, after.1)?);
+    if end.dist(start) > GAP {
+        return Ok(None);
+    }
+    let rank = |piece: usize, held: Option<&CurveKind>| match raw.kinds.get(piece) {
+        _ if matches!(held, Some(CurveKind::Spline { .. })) => 0u8,
+        Some(Kind::Circle { .. }) => 2,
+        Some(Kind::Line) => 1,
+        _ => 0,
+    };
+    let (a, b) = (rank(before.0, held[0]), rank(after.0, held[1]));
+    let middle = end.lerp(start, 0.5);
+    let off = |piece: usize, own: Vec2| match raw.kinds.get(piece) {
+        Some(Kind::Circle { center, .. }) => (center.dist(middle) - center.dist(own)).abs() > ARC_SLACK,
+        _ => false,
+    };
+    Ok(match a.cmp(&b) {
+        std::cmp::Ordering::Equal if a == 2 && (off(before.0, end) || off(after.0, start)) => Some(end),
+        std::cmp::Ordering::Greater => Some(end),
+        std::cmp::Ordering::Less => Some(start),
+        std::cmp::Ordering::Equal => None,
+    })
+}
+
 /// Fit one kept arc: a spline for each run of offset pieces, an exact arc for each corner.
 /// `held`: the curves a rebuild holds for this arc's outputs, in order (empty for a new offset).
 /// A run whose held curve is a spline stays a spline: a source read back in another form (an
@@ -1013,8 +1072,20 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
         End::Crossing(i) => crossings.get(i).map(|c| c.at).ok_or_else(|| bad("offset crossing vanished")),
         End::Free | End::Seam => raw.point(u),
     };
-    let (first, last) = (at(arc.start, arc.a)?, at(arc.end, arc.b)?);
+    let (mut first, mut last) = (at(arc.start, arc.a)?, at(arc.end, arc.b)?);
     let is_corner = |p: &(usize, f64, f64)| matches!(raw.pieces.get(p.0), Some(Src::Corner { .. }));
+    // A closed offset without crossings starts and ends at one node, a joint like any other.
+    if mode == Fit::Exact
+        && arc.start == End::Seam
+        && let (Some(before), Some(after)) = (pieces.last(), pieces.first())
+    {
+        let node = if is_corner(before) {
+            corner_end(raw, before, first)?
+        } else {
+            exact_node(raw, before, after, [held.last(), held.first()])?.unwrap_or(first)
+        };
+        (first, last) = (node, node);
+    }
     // A fresh offset also ends a run where a source line or arc meets a piece of another kind
     // smoothly (no corner between them), so that line or arc keeps its form.
     let kind = |p: &(usize, f64, f64)| raw.kinds.get(p.0).copied().unwrap_or(Kind::Free);
@@ -1046,7 +1117,18 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[Curv
             None => last,
             Some(following @ (index, start_at, _)) => {
                 let starts = raw.piece_point(*index, *start_at)?;
-                if corner || is_corner(following) { starts } else { raw.piece_point(piece, to)?.lerp(starts, 0.5) }
+                if is_corner(following) {
+                    starts
+                } else if corner {
+                    corner_end(raw, &(piece, from, to), starts)?
+                } else {
+                    let forms = [held.get(outs.len()), held.get(outs.len() + 1)];
+                    let exact = if mode == Fit::Exact { exact_node(raw, &(piece, from, to), following, forms)? } else { None };
+                    match exact {
+                        Some(node) => node,
+                        None => raw.piece_point(piece, to)?.lerp(starts, 0.5),
+                    }
+                }
             }
         };
         if corner {
@@ -1309,8 +1391,9 @@ fn bspline_of(spans: &[(usize, f64, f64)], cubics: Vec<[Vec2; 4]>) -> Out {
 
 /// The offset of a run that is all one source line, or all one source arc, as that line or an
 /// arc about the arc's centre from `first` to `last`; `None` for any other run, and where an
-/// end is not on the exact offset to rounding (a joint joined directly, a crossing found off
-/// it), which is fitted as before. A run's ends are corners, crossings or the chain's ends, so
+/// end is not on the exact offset (a kink joined directly, a crossing found off it) within
+/// rounding or the little two curves that meet may be apart ([`GAP`] for a line, [`ARC_SLACK`]
+/// for an arc), which is fitted as before. A run's ends are corners, crossings or the chain's ends, so
 /// this gives as many curves as a fit does.
 fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> Option<Out> {
     let kind = *raw.kinds.get(run.first()?.0)?;
@@ -1331,14 +1414,16 @@ fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> O
             let (a, b) = (normal_point(seg, 0.0, raw.d).ok()?, normal_point(seg, 1.0, raw.d).ok()?);
             let direction = (b - a).normalized()?;
             let off = |p: Vec2| (p - a).cross(direction).abs();
-            (off(first) <= rounding && off(last) <= rounding && (last - first).dot(direction) > 0.0).then_some(Out::Line { start: first, end: last })
+            let near = rounding.max(GAP);
+            (off(first) <= near && off(last) <= near && (last - first).dot(direction) > 0.0).then_some(Out::Line { start: first, end: last })
         }
         Kind::Circle { center, radius, ccw } => {
             // The offset runs the source's way round while it stays on the source's side of
             // the centre; past it (a distance beyond the radius, inward) it turns back.
             let (r0, r1) = (center.dist(first), center.dist(last));
             let along = if ccw { radius - raw.d } else { radius + raw.d };
-            if !(along > 1e3 * rounding) || (r0 - along).abs() > rounding || (r1 - along).abs() > rounding {
+            let near = rounding.max(ARC_SLACK);
+            if !(along > 1e3 * rounding) || (r0 - along).abs() > near || (r1 - along).abs() > near {
                 return None;
             }
             let (u, v) = (first - center, last - center);
@@ -2028,7 +2113,13 @@ impl Sketch {
         }
         #[cfg(test)]
         rebuilt::FITS.with(|fits| fits.set(fits.get() + 1));
-        let (fitted, settled) = self.rebuild_fit(&raw, &order, &held)?;
+        // An offset made before #33733 may hold curves from the lines that bridged its source's
+        // tiny gaps then: where it does, it is rebuilt with them.
+        let bridged = Raw::chain_with(self, &order, record.distance, OLD_GAP).ok().filter(|old| old.seg_count() != raw.seg_count());
+        let (fitted, settled) = match bridged.and_then(|old| self.rebuild_fit(&old, &order, &held).ok()) {
+            Some(rebuilt) => rebuilt,
+            None => self.rebuild_fit(&raw, &order, &held)?,
+        };
         let fitted = std::sync::Arc::new(fitted);
         rebuilt::put(key, &fitted);
         self.move_chain_outputs(record, &fitted)?;
@@ -2880,6 +2971,144 @@ mod tests {
         sk.refresh_freeform_chain_offsets().unwrap();
         assert!(ids.iter().all(|id| sk.curve_index(id).is_some()), "the offset keeps its curves");
         check_offset(&sk, &source, &curves, 2.0, true);
+    }
+
+    /// A straight-ending spline from (-10, 0.5) to (0, 0) that leaves along +x.
+    fn spline_to_origin(sk: &mut Sketch) -> usize {
+        let pts = [(-10.0, 0.5), (-7.0, 0.0), (-3.0, 0.0), (0.0, 0.0)].map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).to_vec();
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap()
+    }
+
+    /// That spline and an arc about (0, -5) which goes on from it smoothly, clockwise. They share
+    /// their point at the origin, which lies `off` inside the circle the arc's start gives it.
+    fn spline_and_inexact_arc(off: f64) -> (Sketch, Vec<(usize, bool)>) {
+        let mut sk = Sketch::new();
+        let spline = spline_to_origin(&mut sk);
+        let CurveKind::Spline { pts, .. } = &sk.curves[spline].kind else { panic!("a spline") };
+        let joint = pts[3];
+        let c = sk.add_point(Vec2::new(0.0, -5.0), None).unwrap();
+        let far = sk.add_point(Vec2::new(5.0 + off, -5.0), None).unwrap();
+        let arc = sk.add_curve(CurveKind::Arc { c, a: far, b: joint }, None).unwrap();
+        (sk, vec![(spline, true), (arc, false)])
+    }
+
+    /// #33733: a solved arc's end lies a little off its circle, and a line across that gap was
+    /// offset as a piece of the chain. The offset was refused on one side ("crosses itself at an
+    /// ambiguous point") or got an arc a few ten-thousandths of a millimetre long. It is the
+    /// spline's offset and the arc's, 5 mm plus the distance about (0, -5), at every distance.
+    #[test]
+    fn a_chain_with_an_arc_end_a_hair_off_its_circle_offsets_both_ways() {
+        for off in [0.0, 3e-9, 1e-8, 1e-7, 9e-7] {
+            for distance in [0.05, 0.4, 1.0, -0.05, -0.4, -1.0] {
+                let case = format!("{off} off, distance {distance}");
+                let (mut sk, order) = spline_and_inexact_arc(off);
+                let source: Vec<Seg2> = order.iter().flat_map(|(c, _)| sk.exact_pieces(*c)).collect();
+                let curves = sk.offset_freeform_chain(&order, distance).unwrap_or_else(|error| panic!("{case}: {error}"));
+                let &[spline, arc] = curves.as_slice() else { panic!("{case}: {} curves", curves.len()) };
+                sk.record_freeform_chain_offset(&order, &curves, distance).unwrap();
+                // At the distance it was made with, then at another one, rebuilt in place.
+                for d in [distance, distance * 1.5] {
+                    sk.freeform_chain_offsets[0].distance = d;
+                    sk.refresh_freeform_chain_offsets().unwrap_or_else(|error| panic!("{case}, then {d}: {error}"));
+                    assert!(matches!(sk.curves[spline].kind, CurveKind::Spline { .. }), "{case}");
+                    let CurveKind::Arc { c, a, b } = sk.curves[arc].kind else { panic!("{case}: the arc's offset is an arc") };
+                    let [c, a, b] = [c, a, b].map(|p| sk.points[p].pos);
+                    assert!(c.dist(Vec2::new(0.0, -5.0)) < 1e-12, "{case}: centre {c:?}");
+                    for end in [a, b] {
+                        assert!((c.dist(end) - (5.0 + off + d)).abs() < 5e-7, "{case}: radius {}", c.dist(end));
+                    }
+                    check_offset(&sk, &source, &curves, d.abs(), false);
+                }
+            }
+        }
+    }
+
+    /// The same for a line that starts up to a hundred-thousandth of a millimetre beside, before
+    /// or after the spline's end: its offset is the parallel line, and there is no third curve.
+    #[test]
+    fn a_chain_with_a_hair_gap_before_a_line_offsets_both_ways() {
+        for gap in [3e-9, 1e-7, 1e-6, 9e-6] {
+            for (x, y) in [(0.0, gap), (0.0, -gap), (gap, 0.0), (-gap, 0.0)] {
+                for distance in [0.05, 0.4, -0.05, -0.4] {
+                    let case = format!("gap ({x}, {y}), distance {distance}");
+                    let mut sk = Sketch::new();
+                    let spline = spline_to_origin(&mut sk);
+                    let line = sk.add_line(Vec2::new(x, y), Vec2::new(8.0, y), None, None, None).unwrap();
+                    let order = [(spline, true), (line, true)];
+                    let source: Vec<Seg2> = order.iter().flat_map(|(c, _)| sk.exact_pieces(*c)).collect();
+                    let curves = sk.offset_freeform_chain(&order, distance).unwrap_or_else(|error| panic!("{case}: {error}"));
+                    let &[_, line] = curves.as_slice() else { panic!("{case}: {} curves", curves.len()) };
+                    let CurveKind::Line { a, b } = sk.curves[line].kind else { panic!("{case}: the line's offset is a line") };
+                    for end in [a, b] {
+                        assert!((sk.points[end].pos.y - (y + distance)).abs() < 1e-9, "{case}: {:?}", sk.points[end].pos);
+                    }
+                    check_offset(&sk, &source, &curves, distance.abs(), false);
+                }
+            }
+        }
+    }
+
+    /// Two arcs that go on from each other smoothly, the second's own start up to a hundred-thousandth
+    /// of a millimetre beside the first's end: they can't both be exact and meet, so where the gap is
+    /// more than an arc's ends may differ by, the first keeps its form and the second gives way.
+    #[test]
+    fn of_two_arcs_a_hair_apart_the_first_offset_stays_an_arc() {
+        for (gap, second_is_arc) in [(1e-7, true), (5e-6, false), (-5e-6, false)] {
+            for distance in [0.4, -0.4] {
+                let case = format!("gap {gap}, distance {distance}");
+                let mut sk = Sketch::new();
+                let spline = spline_to_origin(&mut sk);
+                let CurveKind::Spline { pts, .. } = &sk.curves[spline].kind else { panic!("a spline") };
+                let joint = pts[3];
+                // Clockwise about (0, -5) from the origin to (5, -5), then about (2, -5) down.
+                let [c, far, c2, start, end] = [(0.0, -5.0), (5.0, -5.0), (2.0 + gap, -5.0), (5.0 + gap, -5.0), (2.0 + gap, -8.0)]
+                    .map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+                let first = sk.add_curve(CurveKind::Arc { c, a: far, b: joint }, None).unwrap();
+                let second = sk.add_curve(CurveKind::Arc { c: c2, a: end, b: start }, None).unwrap();
+                let order = [(spline, true), (first, false), (second, false)];
+                let source: Vec<Seg2> = order.iter().flat_map(|(c, _)| sk.exact_pieces(*c)).collect();
+                let curves = sk.offset_freeform_chain(&order, distance).unwrap_or_else(|error| panic!("{case}: {error}"));
+                let &[_, first, second] = curves.as_slice() else { panic!("{case}: {} curves", curves.len()) };
+                let CurveKind::Arc { c, a, b } = sk.curves[first].kind else { panic!("{case}: the first arc's offset is an arc") };
+                let [c, a, b] = [c, a, b].map(|p| sk.points[p].pos);
+                for end in [a, b] {
+                    assert!((c.dist(end) - (5.0 + distance)).abs() < 5e-7, "{case}: radius {}", c.dist(end));
+                }
+                assert_eq!(matches!(sk.curves[second].kind, CurveKind::Arc { .. }), second_is_arc, "{case}");
+                check_offset(&sk, &source, &curves, distance.abs(), false);
+                // It rebuilds in those forms at another distance.
+                sk.record_freeform_chain_offset(&order, &curves, distance).unwrap();
+                sk.freeform_chain_offsets[0].distance = distance * 1.5;
+                sk.refresh_freeform_chain_offsets().unwrap_or_else(|error| panic!("{case}, rebuilt: {error}"));
+                check_offset(&sk, &source, &curves, distance.abs() * 1.5, false);
+            }
+        }
+    }
+
+    /// An offset saved before #33733 holds the sliver of an arc that the bridged gap made: it
+    /// rebuilds as it was, point for point.
+    #[test]
+    fn a_saved_chain_offset_with_a_bridged_gap_rebuilds_as_it_was() {
+        for distance in [0.4, -0.4] {
+            let (mut sk, order) = spline_and_inexact_arc(1e-7);
+            let raw = Raw::chain_with(&sk, &order, distance, OLD_GAP).unwrap();
+            let us = samples(&raw);
+            let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>().unwrap();
+            let crossings = crossings(&raw, &us, &pts).unwrap();
+            let fitted = sk.kept_curves(&raw, &us, &crossings, Fit::Exact, &[]).unwrap();
+            let curves = sk.add_fitted(&fitted, crossings.len()).unwrap();
+            assert_eq!(curves.len(), 3, "the bridge made a curve of its own ({distance})");
+            sk.record_freeform_chain_offset(&order, &curves, distance).unwrap();
+            let saved = sk.clone();
+            sk.refresh_freeform_chain_offsets().unwrap();
+            assert_eq!(sk.points.len(), saved.points.len(), "{distance}");
+            for (now, then) in sk.curves.iter().zip(&saved.curves) {
+                assert_eq!(now.kind, then.kind, "{} keeps its kind and points ({distance})", now.id);
+            }
+            for (now, then) in sk.points.iter().zip(&saved.points) {
+                assert!(now.pos.dist(then.pos) < 1e-12, "{} stays at {:?} ({distance})", now.id, then.pos);
+            }
+        }
     }
 
     /// A line, an arc tangent to it and a spline, cornered where the spline meets them.
