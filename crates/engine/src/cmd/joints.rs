@@ -3406,8 +3406,17 @@ fn symmetric(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.assembly.joints.len() + 2 > 10_000 {
         return Err(EngineError::Other("too many joints".into()));
     }
+    // The halves carry the pair name with a (1/2)/(2/2) suffix, so a base is free only when
+    // neither half name is taken: without this, every unnamed pair would be "Symmetric Joint1".
     let base = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
-        .unwrap_or_else(|| automatic_joint_name(&s.doc, JointKind::Symmetric));
+        .unwrap_or_else(|| {
+            let names: std::collections::BTreeSet<_> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
+            let taken = |n: &str| names.contains(n);
+            (1..=s.doc.assembly.joints.len().saturating_add(2))
+                .map(|n| format!("Symmetric Joint{n}"))
+                .find(|b| !taken(&format!("{b} (1/2)")) && !taken(&format!("{b} (2/2)")))
+                .unwrap_or_else(|| "Symmetric Joint".into())
+        });
     let warnings = border_picks(s, p, Some(&fa), Some(&fb));
 
     let mut halves = Vec::new();
