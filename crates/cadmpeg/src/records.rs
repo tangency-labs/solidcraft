@@ -7,11 +7,11 @@ use cadmpeg_ir::report::decode::DecodeReport;
 use cadmpeg_ir::tessellation::Meshed;
 
 use crate::validation::Origin;
-use crate::{ExchangeError, HiddenShapes, Refused, assembly, decode};
+use crate::{ExchangeError, HiddenShapes, LeftOut, Refused, assembly, decode};
 
-/// What [`records_of`] returns: the records, the decoder's warnings, the bodies refused and the
-/// records not to be built ([`crate::Imported::unbuilt`]).
-pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, Vec<usize>);
+/// What [`records_of`] returns: the records, the decoder's warnings, the bodies refused, the
+/// records not to be built ([`crate::Imported::unbuilt`]) and the hidden shapes left out.
+pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, Vec<usize>, LeftOut);
 
 /// A model cadmpeg's codec `codec` decoded from `bytes` (the contents of file `name`), read into
 /// records written by the program `system` names, with what cadmpeg could not bring over: a FreeCAD
@@ -34,7 +34,7 @@ pub(crate) fn records_of(
     hidden: HiddenShapes,
 ) -> Result<Read, ExchangeError> {
     let mut warnings = Vec::new();
-    let (_, kept) = decode::settle_freecad(name, &mut ir, bytes, limit, hidden, true, &mut warnings);
+    let (left_out, kept) = decode::settle_freecad(name, &mut ir, bytes, limit, hidden, true, &mut warnings);
     // A Creo assembly holds no geometry of its own: its parts are in the files it places.
     let placed_files = externals.is_some() && crate::creo::places_files(&ir);
     if !report.geometry_transferred() && !placed_files {
@@ -68,7 +68,7 @@ pub(crate) fn records_of(
         }
     }
     let unbuilt = origins.iter().enumerate().filter(|(_, origin)| kept.contains(origin.body.as_str())).map(|(i, _)| i).collect();
-    Ok((records, warnings, refused, unbuilt))
+    Ok((records, warnings, refused, unbuilt, left_out))
 }
 
 /// [`traced_records_with`], with no Creo assembly's files to read.

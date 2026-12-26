@@ -109,6 +109,8 @@ pub struct RecordsRead {
     /// The bodies of `records`, by their place there, that are not to be built
     /// ([`solidcraft_cadmpeg::Imported::unbuilt`]).
     pub unbuilt: Vec<usize>,
+    /// The shapes a FreeCAD file hides that were left out.
+    pub left_out: crate::LeftOut,
     /// A STEP file's FILE_NAME preprocessor version and FILE_DESCRIPTION text, as SolidCraft's
     /// own reader reads them (with the program, they say whether the file has Y up); empty for
     /// other files.
@@ -522,6 +524,7 @@ fn records_read(imported: solidcraft_cadmpeg::Imported) -> RecordsRead {
     RecordsRead {
         records: imported.records,
         unbuilt: imported.unbuilt,
+        left_out: imported.left_out,
         warnings: imported.warnings,
         preprocessor: String::new(),
         description: String::new(),
@@ -628,7 +631,14 @@ fn step_records(name: &str, bytes: &[u8]) -> Result<RecordsRead, String> {
     let producer = step_producer(&prepared);
     let (records, warnings) =
         solidcraft_cadmpeg::staged::step_records(name, &prepared, &producer.system, limit).map_err(crate::limits::import_error)?;
-    Ok(RecordsRead { records, warnings, unbuilt: Vec::new(), preprocessor: producer.preprocessor, description: producer.description })
+    Ok(RecordsRead {
+        records,
+        warnings,
+        unbuilt: Vec::new(),
+        left_out: crate::LeftOut::default(),
+        preprocessor: producer.preprocessor,
+        description: producer.description,
+    })
 }
 
 /// Read an IGES file (`file` is its name) with cadmpeg's IGES decoder into an import kept as

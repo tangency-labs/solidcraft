@@ -118,7 +118,8 @@ winreg = { workspace = true }
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 craft-plugin-wasm = { workspace = true }
 dhat = { workspace = true }
-solidcraft-io = { workspace = true }
+# test-support: the FreeCAD files its tests make.
+solidcraft-io = { workspace = true, features = ["test-support"] }
 # Tests report a context locked inside its own lock (#21091).
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.

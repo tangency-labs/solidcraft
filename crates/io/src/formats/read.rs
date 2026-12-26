@@ -78,6 +78,8 @@ pub struct BrepRead {
     pub feature: StepFeature,
     /// Whether the file says its Y axis is up; `None` when its format can't say.
     pub y_up: Option<bool>,
+    /// The shapes a FreeCAD file hides that were left out ([`ReadOptions::hidden`]).
+    pub left_out: crate::LeftOut,
 }
 
 /// A mesh file read into a MeshImport feature, with its component tree and looks where it has them.

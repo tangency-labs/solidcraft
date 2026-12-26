@@ -18,7 +18,7 @@ use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::products::{Occurrence, ProductDefinition, ProductDefinitionKind, RepresentationContent};
 use cadmpeg_ir::tessellation::{Meshed, Tessellation};
 
-use crate::{HiddenShapes, LeftOut};
+use crate::{HIDDEN_LEFT_OUT, HiddenShapes, LeftOut};
 
 /// The records of a FreeCAD file's native arena `name`; none for another format.
 fn arena<'a>(ir: &'a CadIr, name: &str) -> impl Iterator<Item = &'a NativeRecord> + use<'a> {
@@ -470,7 +470,7 @@ pub(crate) fn leave_out(
     let kept = ir.geometry.bodies.iter().filter(|b| gone(b)).map(|b| b.id.as_str().to_string()).collect();
     if left.shapes > 0 {
         warnings.push(format!(
-            "{name}: {} hidden shape{} of {} object{} left out; import the file with Include hidden shapes (`include_hidden: true`) to bring them in, hidden",
+            "{name}: {} hidden shape{} of {} object{} left out; {HIDDEN_LEFT_OUT} to bring them in, hidden",
             left.shapes,
             if left.shapes == 1 { "" } else { "s" },
             left.objects,

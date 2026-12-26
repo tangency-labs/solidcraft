@@ -402,58 +402,22 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An object of [`saved`]: its name, whether it is shown, its type and the property that says what
-/// it is made from, links to or holds.
+/// An object of [`solidcraft_io::freecad_blocks`].
 type Saved = (&'static str, bool, &'static str, &'static str);
-
-/// A FreeCAD file of `objects`, saved with a `window` (each one's view says whether it is shown) or
-/// without, in which each object of the Part workbench keeps the shape of `block.FCStd`, which no
-/// feature rebuilds.
-fn saved(objects: &[Saved], window: bool) -> Vec<u8> {
-    use std::io::{Cursor, Read, Write};
-    let mut source = zip::ZipArchive::new(Cursor::new(BLOCK_FCSTD)).unwrap();
-    let mut shape = Vec::new();
-    source.by_name("Block.Shape.brp").unwrap().read_to_end(&mut shape).unwrap();
-    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let (mut listed, mut data, mut views) = (String::new(), String::new(), String::new());
-    for (id, (name, shown, kind, links)) in objects.iter().enumerate() {
-        let mut own = links.to_string();
-        if kind.starts_with("Part::") {
-            out.start_file(format!("{name}.Shape.brp"), zip::write::SimpleFileOptions::default()).unwrap();
-            out.write_all(&shape).unwrap();
-            own += &format!(r#"<Property name="Shape" type="Part::PropertyPartShape"><Part file="{name}.Shape.brp"/></Property>"#);
-        }
-        own += &format!(r#"<Property name="Label" type="App::PropertyString"><String value="{name}"/></Property>"#);
-        let visibility = format!(r#"<Property name="Visibility" type="App::PropertyBool"><Bool value="{shown}"/></Property>"#);
-        own += &visibility;
-        views += &format!(r#"<ViewProvider name="{name}"><Properties Count="1">{visibility}</Properties></ViewProvider>"#);
-        listed += &format!(r#"<Object type="{kind}" name="{name}" id="{}"/>"#, id + 1);
-        let count = own.matches("<Property ").count();
-        data += &format!(r#"<Object name="{name}"><Properties Count="{count}">{own}</Properties></Object>"#);
-    }
-    out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
-    let n = objects.len();
-    let xml = format!(
-        r#"<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="4" ProgramVersion="1.1R20260928 (Git shallow)" FileVersion="1"><Properties Count="0"/><Objects Count="{n}">{listed}</Objects><ObjectData Count="{n}">{data}</ObjectData></Document>"#
-    );
-    out.write_all(xml.as_bytes()).unwrap();
-    if window {
-        out.start_file("GuiDocument.xml", zip::write::SimpleFileOptions::default()).unwrap();
-        let head = r#"<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="1">"#;
-        out.write_all(format!(r#"{head}<ViewProviderData Count="{n}">{views}</ViewProviderData></Document>"#).as_bytes()).unwrap();
-    }
-    out.finish().unwrap().into_inner()
-}
 
 /// The block as a chain of operations would leave it: twice more before it, hidden.
 fn chained_block() -> Vec<u8> {
     const CUT: &str = r#"<Property name="Base" type="App::PropertyLink"><Link value="Cut"/></Property>"#;
     const FUSE: &str = r#"<Property name="Base" type="App::PropertyLink"><Link value="Fuse"/></Property>"#;
-    saved(&[("Cut", false, "Part::Feature", ""), ("Fuse", false, "Part::Fuse", CUT), ("Block", true, "Part::Fillet", FUSE)], false)
+    solidcraft_io::freecad_blocks(
+        &[("Cut", false, "Part::Feature", ""), ("Fuse", false, "Part::Fuse", CUT), ("Block", true, "Part::Fillet", FUSE)],
+        false,
+    )
 }
 
 /// #26600: a FreeCAD file whose history is not rebuilt brings in only the solids it shows, with a
-/// warning that counts the others and names the option that brings them in, hidden.
+/// warning that counts the others and names the option that brings them in, hidden. The reply has
+/// their number for the window's own words.
 #[test]
 fn a_freecad_files_hidden_shapes_come_in_only_with_include_hidden() {
     let (dir, path) = file("hidden", "chain.FCStd", &chained_block());
@@ -471,17 +435,18 @@ fn a_freecad_files_hidden_shapes_come_in_only_with_include_hidden() {
                     .filter(|w| w.contains("left out"))
                     .map(str::to_string)
                     .collect();
-                (body_names(&s).len(), shown, said)
+                (body_names(&s).len(), shown, said, r.get("hidden_left_out").cloned())
             };
             for left_out in [Value::Null, json!(false)] {
-                let (bodies, shown, said) = of(left_out);
+                let (bodies, shown, said, counted) = of(left_out);
                 assert_eq!((bodies, shown), (1, 1), "{cmd} {reader}");
                 assert!(
                     said.len() == 1 && said[0].contains("2 hidden shapes") && said[0].contains("Include hidden shapes"),
                     "{cmd} {reader}: {said:?}"
                 );
+                assert_eq!(counted, Some(json!({"shapes": 2, "objects": 2})), "{cmd} {reader}");
             }
-            assert_eq!(of(json!(true)), (3, 1, vec![]), "{cmd} {reader}");
+            assert_eq!(of(json!(true)), (3, 1, vec![], None), "{cmd} {reader}");
         }
         let e = Session::default().execute(cmd, &json!({"path": path, "include_hidden": "yes"})).expect_err("neither true nor false");
         assert!(e.to_string().contains("include_hidden"), "{e}");
@@ -542,7 +507,7 @@ fn a_freecad_files_hidden_link_starts_hidden_and_leaves_the_object_it_shows_in_s
         ("the link first, a part", vec![part_copy, block, part]),
     ] {
         for window in [false, true] {
-            let bytes = saved(&objects, window);
+            let bytes = solidcraft_io::freecad_blocks(&objects, window);
             for (reader, flatten, include) in
                 ["solidcraft", "cadmpeg"].into_iter().flat_map(|r| [(r, false, false), (r, false, true), (r, true, false), (r, true, true)])
             {
@@ -563,7 +528,7 @@ fn a_freecad_files_shown_link_brings_in_the_hidden_object_it_places() {
     let block: Saved = ("Block", false, "Part::Feature", "");
     let copy: Saved = ("Copy", true, "App::Link", leads_to!("Block"));
     for objects in [[block, copy], [copy, block]] {
-        let bytes = saved(&objects, true);
+        let bytes = solidcraft_io::freecad_blocks(&objects, true);
         for flatten in [false, true] {
             let of = |reader, include| placed("shown-link", &bytes, reader, flatten, include);
             assert_eq!(of("solidcraft", false), (vec![(0, true), (100, true)], vec![]), "flatten {flatten}");
@@ -589,7 +554,7 @@ fn a_freecad_files_solids_start_hidden_where_its_window_hides_them() {
         ("one in a hidden part and one hidden", vec![block, part, ("Last", false, "Part::Feature", "")], [(0, false), (0, false)], every),
     ] {
         for (reader, flatten) in [("solidcraft", false), ("solidcraft", true), ("cadmpeg", false), ("cadmpeg", true)] {
-            let (placed, said) = placed("window-hides", &saved(&objects, true), reader, flatten, false);
+            let (placed, said) = placed("window-hides", &solidcraft_io::freecad_blocks(&objects, true), reader, flatten, false);
             assert_eq!(placed, bodies, "{what}, {reader}, flatten {flatten}: {said:?}");
             assert_eq!(said.len(), usize::from(warns.is_some()), "{what}, {reader}: {said:?}");
             assert!(warns.is_none_or(|w| said[0].contains(w)), "{what}, {reader}: {said:?}");

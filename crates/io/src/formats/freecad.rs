@@ -5,8 +5,7 @@ use super::{
     BrepRead, FREECAD_IMPORT, FormatReader, FormatSpec, FormatWriter, ImportSpec, ImportTarget, Imported, ReadOptions, Role, SourceFile, WriteKind,
     WriteRequest, write::Cadmpeg,
 };
-use crate::{HiddenShapes, IoError, Result, StepFeature, StepNames, StepReader};
-use solidcraft_cadmpeg::LeftOut;
+use crate::{HiddenShapes, IoError, LeftOut, Result, StepFeature, StepNames, StepReader};
 
 pub static FORMAT: FormatSpec = FormatSpec {
     id: "fcstd",
@@ -49,11 +48,12 @@ impl FormatWriter for Refused {
 /// Read a file cadmpeg decodes, whose content says which program wrote it (a Rhino file can be
 /// called `.FCStd`): into records with cadmpeg's reader, else restated as STEP.
 pub(super) fn read(file: &SourceFile<'_>, options: &ReadOptions) -> Result<Imported> {
-    let mut feature = if options.reader == StepReader::Cadmpeg {
+    let (mut feature, left_out) = if options.reader == StepReader::Cadmpeg {
         let records = crate::native_cad::native_cad_records_with(file.bytes, file.path, options.hidden).map_err(IoError::Invalid)?;
-        crate::records_import_feature(records, file.path, options.names)?
+        let left_out = records.left_out;
+        (crate::records_import_feature(records, file.path, options.names)?, left_out)
     } else {
-        restated(file.bytes, file.path, options.names, options.hidden)?.0
+        restated(file.bytes, file.path, options.names, options.hidden)?
     };
     if options.hidden == HiddenShapes::Include
         && let solidcraft_doc::FeatureKind::Import { skip, .. } = &mut feature.kind
@@ -61,7 +61,7 @@ pub(super) fn read(file: &SourceFile<'_>, options: &ReadOptions) -> Result<Impor
         // The shapes the file hides are built too, and start hidden ([`StepFeature::invisible`]).
         skip.clear();
     }
-    Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
+    Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None, left_out })))
 }
 
 /// The solids of a file restated as STEP, with the shapes it hides as `hidden` asks, and which of

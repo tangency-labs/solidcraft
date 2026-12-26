@@ -1,34 +1,50 @@
 {
   "en": {
     "import_options.include_hidden": "Include hidden shapes",
-    "import_options.include_hidden_help": "Brings in the shapes the file hides too. They start hidden. No effect when the file's features are rebuilt."
+    "import_options.include_hidden_help": "Brings in the shapes the file hides too. They start hidden. No effect when the file's features are rebuilt.",
+    "import_report.hidden_left_out_one": "1 hidden shape was left out. To bring it in, import the file again with {option}.",
+    "import_report.hidden_left_out_other": "{count} hidden shapes were left out. To bring them in, import the file again with {option}."
   },
   "ar": {
     "import_options.include_hidden": "تضمين الأشكال المخفية",
-    "import_options.include_hidden_help": "يستورد أيضًا الأشكال التي يخفيها الملف، وتبدأ مخفية. لا تأثير له عند إعادة بناء ميزات الملف."
+    "import_options.include_hidden_help": "يستورد أيضًا الأشكال التي يخفيها الملف، وتبدأ مخفية. لا تأثير له عند إعادة بناء ميزات الملف.",
+    "import_report.hidden_left_out_one": "تم استبعاد شكل مخفي واحد. لإدراجه، استورد الملف مرة أخرى مع الخيار «{option}».",
+    "import_report.hidden_left_out_other": "عدد الأشكال المخفية المستبعدة: {count}. لإدراجها، استورد الملف مرة أخرى مع الخيار «{option}»."
   },
   "de": {
     "import_options.include_hidden": "Ausgeblendete Formen einschließen",
-    "import_options.include_hidden_help": "Bringt auch die Formen mit, die die Datei ausblendet. Sie sind zunächst ausgeblendet. Ohne Wirkung, wenn die Merkmale der Datei neu aufgebaut werden."
+    "import_options.include_hidden_help": "Bringt auch die Formen mit, die die Datei ausblendet. Sie sind zunächst ausgeblendet. Ohne Wirkung, wenn die Merkmale der Datei neu aufgebaut werden.",
+    "import_report.hidden_left_out_one": "1 ausgeblendete Form wurde weggelassen. Um sie einzubeziehen, die Datei erneut mit „{option}“ importieren.",
+    "import_report.hidden_left_out_other": "{count} ausgeblendete Formen wurden weggelassen. Um sie einzubeziehen, die Datei erneut mit „{option}“ importieren."
   },
   "he": {
     "import_options.include_hidden": "הכללת צורות מוסתרות",
-    "import_options.include_hidden_help": "מייבא גם את הצורות שהקובץ מסתיר. הן מתחילות מוסתרות. אין לכך השפעה כשהתכונות של הקובץ נבנות מחדש."
+    "import_options.include_hidden_help": "מייבא גם את הצורות שהקובץ מסתיר. הן מתחילות מוסתרות. אין לכך השפעה כשהתכונות של הקובץ נבנות מחדש.",
+    "import_report.hidden_left_out_one": "צורה מוסתרת אחת הושמטה. כדי לכלול אותה, ייבאו את הקובץ שוב עם האפשרות \"{option}\".",
+    "import_report.hidden_left_out_other": "{count} צורות מוסתרות הושמטו. כדי לכלול אותן, ייבאו את הקובץ שוב עם האפשרות \"{option}\"."
   },
   "ja": {
     "import_options.include_hidden": "非表示の形状を含める",
-    "import_options.include_hidden_help": "ファイルで非表示になっている形状も読み込みます。読み込み後は非表示の状態です。ファイルのフィーチャーを再構築する場合は効果がありません。"
+    "import_options.include_hidden_help": "ファイルで非表示になっている形状も読み込みます。読み込み後は非表示の状態です。ファイルのフィーチャーを再構築する場合は効果がありません。",
+    "import_report.hidden_left_out_one": "非表示の形状が 1 個除外されました。読み込むには、「{option}」をオンにしてファイルをもう一度インポートしてください。",
+    "import_report.hidden_left_out_other": "非表示の形状が {count} 個除外されました。読み込むには、「{option}」をオンにしてファイルをもう一度インポートしてください。"
   },
   "ko": {
     "import_options.include_hidden": "숨겨진 형상 포함",
-    "import_options.include_hidden_help": "파일에서 숨긴 형상도 가져옵니다. 가져온 형상은 숨겨진 상태로 시작합니다. 파일의 피처를 다시 만드는 경우에는 효과가 없습니다."
+    "import_options.include_hidden_help": "파일에서 숨긴 형상도 가져옵니다. 가져온 형상은 숨겨진 상태로 시작합니다. 파일의 피처를 다시 만드는 경우에는 효과가 없습니다.",
+    "import_report.hidden_left_out_one": "숨겨진 형상 1개를 제외했습니다. 가져오려면 “{option}” 옵션을 켜고 파일을 다시 가져오세요.",
+    "import_report.hidden_left_out_other": "숨겨진 형상 {count}개를 제외했습니다. 가져오려면 “{option}” 옵션을 켜고 파일을 다시 가져오세요."
   },
   "vi": {
     "import_options.include_hidden": "Bao gồm các hình bị ẩn",
-    "import_options.include_hidden_help": "Đưa vào cả các hình mà tệp ẩn. Lúc đầu chúng ở trạng thái ẩn. Không có tác dụng khi các tính năng của tệp được dựng lại."
+    "import_options.include_hidden_help": "Đưa vào cả các hình mà tệp ẩn. Lúc đầu chúng ở trạng thái ẩn. Không có tác dụng khi các tính năng của tệp được dựng lại.",
+    "import_report.hidden_left_out_one": "Đã bỏ qua 1 hình bị ẩn. Để đưa hình đó vào, hãy nhập lại tệp với tùy chọn “{option}”.",
+    "import_report.hidden_left_out_other": "Đã bỏ qua {count} hình bị ẩn. Để đưa các hình đó vào, hãy nhập lại tệp với tùy chọn “{option}”."
   },
   "zh": {
     "import_options.include_hidden": "包含隐藏的形状",
-    "import_options.include_hidden_help": "同时导入文件中隐藏的形状，导入后处于隐藏状态。重建文件的特征时不起作用。"
+    "import_options.include_hidden_help": "同时导入文件中隐藏的形状，导入后处于隐藏状态。重建文件的特征时不起作用。",
+    "import_report.hidden_left_out_one": "已略去 1 个隐藏形状。要导入它，请选中“{option}”并重新导入该文件。",
+    "import_report.hidden_left_out_other": "已略去 {count} 个隐藏形状。要导入它们，请选中“{option}”并重新导入该文件。"
   }
 }

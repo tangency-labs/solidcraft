@@ -675,7 +675,7 @@ fn drawn(objects: &[Object]) -> Vec<u8> {
 /// rounded) and whether it starts hidden, and the warnings that say what became of hidden shapes.
 fn brought_in(bytes: &[u8], reader: crate::StepReader, hidden: crate::HiddenShapes) -> (Vec<(i64, bool)>, Vec<String>) {
     let options = crate::formats::ReadOptions { reader, hidden, ..Default::default() };
-    let sf = crate::step_import_feature_with(bytes, "steps.FCStd", &options).unwrap_or_else(|e| panic!("{reader:?}: {e}"));
+    let sf = crate::step_import_read(bytes, "steps.FCStd", &options).unwrap_or_else(|e| panic!("{reader:?}: {e}")).feature;
     let solidcraft_doc::FeatureKind::Import { skip, .. } = &sf.kind else { panic!("not an Import feature") };
     let built = sf.import.bodies.iter().zip(&sf.invisible).zip(0u64..).filter(|(_, i)| !skip.contains(i));
     let mut bodies: Vec<_> = built.map(|((b, hidden), _)| (solidcraft_kernel::measure(&b.body).unwrap().volume.round() as i64, *hidden)).collect();

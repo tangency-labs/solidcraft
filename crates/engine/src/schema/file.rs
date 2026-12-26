@@ -2100,6 +2100,10 @@ pub struct OpenedFile {
     /// `sketches`, the sketches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
+    /// A FreeCAD file only: the shapes it hides that were left out, as one of `warnings` says too.
+    /// Only when there are some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_left_out: Option<super::insert_step::HiddenLeftOut>,
     /// A KiCad PCB opened from a project file: the board file that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_path: Option<String>,

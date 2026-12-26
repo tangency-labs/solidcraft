@@ -486,6 +486,10 @@ pub struct StepInserted {
     /// why. Only when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_bodies: Vec<SurfaceBody>,
+    /// A FreeCAD file only: the shapes it hides that were left out, as one of `warnings` says too.
+    /// Only when there are some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_left_out: Option<HiddenLeftOut>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -522,6 +526,22 @@ pub struct StepImportHeader {
     pub originating_system: String,
     pub preprocessor_version: String,
     pub description: String,
+}
+
+/// The shapes a FreeCAD file hides that an import left out (without `include_hidden`).
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, JsonSchema)]
+pub struct HiddenLeftOut {
+    /// How many solids and surfaces.
+    pub shapes: usize,
+    /// How many objects of the file they belong to.
+    pub objects: usize,
+}
+
+impl HiddenLeftOut {
+    /// `left` for a reply: none when no shape was left out.
+    pub(crate) fn of(left: solidcraft_io::LeftOut) -> Option<Self> {
+        (left.shapes > 0).then_some(Self { shapes: left.shapes, objects: left.objects })
+    }
 }
 
 /// A body of a STEP file that came in as open surfaces instead of a closed solid.

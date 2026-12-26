@@ -1190,20 +1190,45 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
     result.import_report.as_deref().map(import_summary)
 }
 
+/// How many hidden shapes of a FreeCAD file an open or an import left out, by its `reply`, and what
+/// brings them in. `None` when it left out none.
+fn hidden_left_out(app: &SolveApp, reply: &Value) -> Option<String> {
+    let shapes = reply.pointer("/hidden_left_out/shapes").and_then(Value::as_u64).filter(|n| *n > 0)?;
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let key = if shapes == 1 { "import_report.hidden_left_out_one" } else { "import_report.hidden_left_out_other" };
+    let option = language.text("import_options.include_hidden");
+    Some(language.format(key, &[("count", &shapes.to_string()), ("option", &option)]))
+}
+
+/// The warnings of an open's or an import's `reply`, less the one [`hidden_left_out`] says in the
+/// app's language.
+fn other_warnings(reply: &Value) -> Vec<&str> {
+    let said = reply.get("hidden_left_out").is_some();
+    let warnings = reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    warnings.filter(|w| !(said && w.contains(solidcraft_engine::io::HIDDEN_LEFT_OUT))).collect()
+}
+
 /// Keep every warning of an open's or an import's `reply` in Messages. The status line has room
-/// for the first one only.
+/// for the first one only, and for the hidden shapes left out, which it says again once the check
+/// of the import's parts ends ([`tick_import_checks`]).
 pub(crate) fn keep_warnings(app: &mut SolveApp, reply: &Value) {
     use crate::i18n::LocaleNames as _;
 
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-    for warning in reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+    for warning in other_warnings(reply) {
         app.messages.push(&language.diagnostic(warning), false, crate::now_ms());
+    }
+    if let Some(note) = hidden_left_out(app, reply) {
+        // An open's reply names no feature: the design's import is the one it made.
+        let import = || app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Import { .. })).map(|f| f.id);
+        let feature = reply.get("feature").and_then(Value::as_u64).or_else(import);
+        app.tree.hidden_left_out = feature.map(|id| (app.session.uid, id, note));
     }
 }
 
 /// The status line after an open or an import that warns: the import's summary
-/// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
-/// warnings. The desktop's open, the web's open and an insert all say it the same way.
+/// ([`import_status`]), else how many warnings the reply has and the first of them, after the hidden
+/// shapes it left out ([`hidden_left_out`]). `None` without warnings. The desktop's open, the web's open and an insert all say it the same way.
 pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
     use crate::i18n::LocaleNames as _;
 
@@ -1215,15 +1240,13 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
     // it here to keep every sentence in the app's language.
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-    import_status(app, reply).or_else(|| {
-        let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
-        Some(tr!(
-            language,
-            "ui.import_warning_status",
-            count = &w.len().to_string(),
-            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
-        ))
-    })
+    let warnings = import_status(app, reply).or_else(|| {
+        let warnings = other_warnings(reply);
+        let first = warnings.first()?;
+        Some(tr!(language, "ui.import_warning_status", count = &warnings.len().to_string(), warning = &language.diagnostic(first)))
+    });
+    let said: Vec<String> = hidden_left_out(app, reply).into_iter().chain(warnings).collect();
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 /// The window shows a design's results without waiting for SMLib's check of the bodies its last
@@ -1426,7 +1449,10 @@ pub(crate) fn tick_import_checks(app: &mut SolveApp, ctx: &egui::Context) {
     app.session.settle_import_checks();
     for id in app.session.model.take_import_notices() {
         if let Some(summary) = app.session.model.result(id).and_then(|r| r.import_report.as_deref()).map(import_summary) {
-            app.set_status(summary, false);
+            let uid = app.session.uid;
+            // In place of what the open or the import said, with the hidden shapes it left out.
+            let left_out = app.tree.hidden_left_out.take_if(|(session, feature, _)| (*session, *feature) == (uid, id));
+            app.set_status(left_out.map(|(.., note)| note).into_iter().chain([summary]).collect::<Vec<_>>().join(" "), false);
         }
     }
 }

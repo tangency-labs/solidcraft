@@ -45,7 +45,7 @@ impl FormatReader for Reader {
     fn read(&self, file: &mut SourceFile<'_>, want: ImportTarget, options: &ReadOptions) -> Result<Imported> {
         if want == ImportTarget::Brep {
             let (feature, y_up) = crate::usd_import_feature(file.bytes, file.path, options.names)?;
-            return Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: Some(y_up) })));
+            return Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: Some(y_up), left_out: Default::default() })));
         }
         let (import, y_up) = crate::read_usd(file.bytes, file.path)?;
         Ok(Imported::Mesh(Box::new(MeshRead { import, y_up: Some(y_up), prepared: None })))
