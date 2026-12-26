@@ -29,7 +29,7 @@ mod gl_shader;
 mod gpu_cull;
 mod hiz;
 mod indirect;
-pub use clouds::{CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
+pub use clouds::{CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, DOT_SIZE, Dot, FILTERS, GpuCloud, cloud_cell, cloud_dot};
 pub mod ground_shadow;
 mod motions;
 use motions::MotionTable;
@@ -10067,7 +10067,7 @@ mod glass_tests {
         // A dot (labelled 2, red in the palette) and a bead across the view, filtered by 5 (a
         // range) and the label 2 (a set).
         let mut dots = Vec::new();
-        cloud_cell(&mut dots, &Cell { corners: [[5.0, 5.0, 0.0]; 3], rgb: [0, 0, 255], value: [2.0; 3], has: 16, ..Default::default() });
+        cloud_dot(&mut dots, &Dot { at: [5.0, 5.0, 0.0], rgb: [0, 0, 255], value: 2.0, has: 16, ..Default::default() });
         let mut segments = Vec::new();
         let ends = [[-3.0, -3.0, 0.0], [3.0, -3.0, 0.0], [3.0, -3.0, 0.0]];
         let bead = Cell {

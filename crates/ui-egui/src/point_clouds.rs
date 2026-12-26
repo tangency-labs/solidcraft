@@ -11,14 +11,15 @@ use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::Keep;
 use solidcraft_engine::doc::point_cloud::{ColorBy, On, PLAIN, PointCloud, Source, byte};
 use solidcraft_engine::doc::point_cloud_distribution::color_range_by;
-use solidcraft_viewport_gpu::view::{Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
+use solidcraft_viewport_gpu::view::{Cell, CloudFilter, CloudStyle, ColorMode, Dot, FILTERS, GpuCloud, cloud_cell, cloud_dot};
 
 use crate::SolveApp;
 use crate::browser::point_cloud_tracks::{Ask, Paint, Tracks};
 use crate::viewport::Proj;
 
 // What a large cloud is said to take is what its records take.
-const _: () = assert!(solidcraft_engine::doc::point_cloud::SHOWN_BYTES == solidcraft_viewport_gpu::view::CELL_SIZE);
+const _: () = assert!(solidcraft_engine::doc::point_cloud::DOT_BYTES == solidcraft_viewport_gpu::view::DOT_SIZE);
+const _: () = assert!(solidcraft_engine::doc::point_cloud::CELL_BYTES == solidcraft_viewport_gpu::view::CELL_SIZE);
 
 /// Most points the CPU viewport draws of all clouds together.
 const MAX_CPU_POINTS: usize = 100_000;
@@ -154,7 +155,7 @@ fn records(c: &PointCloud) -> Records {
                 cell.neighbours = [before.unwrap_or(cell.corners[0]), after.unwrap_or(cell.corners[1])];
                 cell.size = [width.and_then(|w| w.get(e)).copied().unwrap_or(0.0), height.and_then(|h| h.get(e)).copied().unwrap_or(0.0)];
             }
-            fill(&mut cell, values);
+            fill(&mut cell.has, &mut cell.value, &mut cell.filtered, values);
             cloud_cell(&mut out[kind], &cell);
         }
     }
@@ -164,30 +165,31 @@ fn records(c: &PointCloud) -> Records {
         if used.get(i).copied().unwrap_or(false) {
             continue;
         }
-        let mut cell = Cell { corners: [*p; 3], rgb: own(i as u32), ..Default::default() };
+        let mut dot = Dot { at: *p, rgb: own(i as u32), ..Default::default() };
         let values = sources.map(|s| {
             s.map(|s| match s {
-                Source::Coordinate(k) => [p[k]; 3],
-                Source::Corners(v) | Source::Element(v) => [v.get(i).copied().unwrap_or(0.0); 3],
+                Source::Coordinate(k) => p[k],
+                Source::Corners(v) | Source::Element(v) => v.get(i).copied().unwrap_or(0.0),
             })
         });
-        fill(&mut cell, values);
-        cloud_cell(&mut out[0], &cell);
+        fill(&mut dot.has, &mut dot.value, &mut dot.filtered, values);
+        cloud_dot(&mut out[0], &dot);
     }
     out.map(Arc::new)
 }
 
-/// The coloured value and the filtered values of a cell, where it has them.
-fn fill(cell: &mut Cell, values: [Option<[f32; 3]>; 1 + FILTERS]) {
-    let [value, filtered @ ..] = values;
-    if let Some(v) = value {
-        cell.value = v;
-        cell.has |= 1 << FILTERS;
+/// The coloured value and the filtered values of a dot (one each) or a cell (one a corner), where
+/// it has them.
+fn fill<V>(has: &mut u8, value: &mut V, filtered: &mut [V; FILTERS], values: [Option<V>; 1 + FILTERS]) {
+    let [own, rest @ ..] = values;
+    if let Some(v) = own {
+        *value = v;
+        *has |= 1 << FILTERS;
     }
-    for (k, f) in filtered.into_iter().enumerate() {
-        if let Some(f) = f {
-            cell.filtered[k] = f;
-            cell.has |= 1 << k;
+    for (k, (slot, v)) in filtered.iter_mut().zip(rest).enumerate() {
+        if let Some(v) = v {
+            *slot = v;
+            *has |= 1 << k;
         }
     }
 }
@@ -326,7 +328,7 @@ mod tests {
         assert!(crate::browser::is_open(&h.app, "point_clouds", true));
         let first = gpu_clouds(&h.app, &h.ctx);
         assert_eq!(first.len(), 1);
-        let size = solidcraft_viewport_gpu::view::CELL_SIZE;
+        let size = solidcraft_viewport_gpu::view::DOT_SIZE;
         assert_eq!((first[0].dots.len(), first[0].segments.len()), (2 * size, 0));
         // The second point: at x = 10, green.
         assert_eq!(&first[0].dots[size..size + 4], &10f32.to_le_bytes());

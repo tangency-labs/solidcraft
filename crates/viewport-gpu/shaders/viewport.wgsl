@@ -1701,7 +1701,7 @@ fn fs_ink_no_depth(i: InkOut) -> @location(0) vec4<f32> {
 }
 
 // Point clouds and their cells (`view/clouds.rs`): dots, segments as beads (or lines when they
-// have no size) and triangles, from one record per element. The cloud's style colours them by
+// have no size) and triangles, from one record per element, a dot's its own. The cloud's style colours them by
 // their own colour, a ramp or a palette, and shows only those whose filtered values lie in its
 // ranges or sets; values vary across an element, so a range cuts it where its value crosses an end.
 
@@ -1710,6 +1710,13 @@ struct Cloud {
     filters: array<vec4<f32>, 4>,   // x: kind (0 off, 1 range y…z, 2 whole values y + i for the bits i of w)
 };
 @group(1) @binding(3) var<uniform> cloud: Cloud;
+
+struct DotIn {
+    @location(0) at: vec3<f32>,
+    @location(3) v: f32,
+    @location(4) f: vec4<f32>,
+    @location(7) rgb: vec4<f32>,
+};
 
 struct CIn {
     @location(0) a: vec3<f32>,
@@ -1755,15 +1762,22 @@ fn behind(c: vec4<f32>) -> bool {
 }
 
 @vertex
-fn vs_cloud_dot(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
+fn vs_cloud_dot(@builtin(vertex_index) vi: u32, i: DotIn) -> COut {
     var xs = array<f32, 6>(-1.0, 1.0, 1.0, -1.0, 1.0, -1.0);
     var ys = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
     let at = vec2<f32>(xs[vi], ys[vi]);
     let size = max(cloud.style.y, 1.0);
-    let centre = u.vp * vec4<f32>(i.a, 1.0);
+    let centre = u.vp * vec4<f32>(i.at, 1.0);
     var pos = vec4<f32>(centre.xy + at * size / u.screen.xy * centre.w, centre.z, centre.w);
     if (behind(centre)) { pos = vec4<f32>(0.0, 0.0, 0.0, -1.0); }
-    var o = cloud_out(i, vec3<f32>(1.0, 0.0, 0.0), i.a, pos, vec3<f32>(0.0));
+    var o: COut;
+    o.pos = pos;
+    o.wp = i.at;
+    o.n = vec3<f32>(0.0);
+    o.v = i.v;
+    o.f = i.f;
+    o.rgb = i.rgb.rgb;
+    o.has = u32(round(i.rgb.a * 255.0));
     // Dots under two pixels are squares: a disc that small loses its centre pixel.
     o.at = at * select(1.0, 0.0, size < 2.0);
     return o;

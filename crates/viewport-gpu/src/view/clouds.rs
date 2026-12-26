@@ -1,8 +1,8 @@
 //! Point clouds and the cells between their points: dots, segments drawn as beads (or lines when
-//! they have no size), and triangles. Every element is uploaded once, as one record of a single
-//! layout whatever its kind; how they are coloured and which are shown is a [`CloudStyle`] of a
-//! few numbers the shaders read, so a new colour range or filter range draws again at once
-//! without uploading anything.
+//! they have no size), and triangles. Every element is uploaded once: a dot as a small record
+//! ([`Dot`]), as a scan has millions, a segment or a triangle as a [`Cell`]. How they are coloured
+//! and which are shown is a [`CloudStyle`] of a few numbers the shaders read, so a new colour
+//! range or filter range draws again at once without uploading anything.
 
 use std::sync::Arc;
 
@@ -16,9 +16,9 @@ pub struct GpuCloud {
     pub id: u128,
     /// Changes when the records change (they are uploaded again).
     pub version: u64,
-    /// [`CELL_SIZE`] bytes per element, written by [`cloud_cell`]: the points drawn as dots,
-    /// the segments and the triangles.
+    /// The points drawn as dots, [`DOT_SIZE`] bytes each, written by [`cloud_dot`].
     pub dots: Arc<Vec<u8>>,
+    /// The segments and the triangles, [`CELL_SIZE`] bytes each, written by [`cloud_cell`].
     pub segments: Arc<Vec<u8>>,
     pub triangles: Arc<Vec<u8>>,
     pub style: CloudStyle,
@@ -54,7 +54,7 @@ pub enum CloudFilter {
 /// Where an element's colour comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorMode {
-    /// Its own colour ([`Cell::rgb`]).
+    /// Its own colour ([`Dot::rgb`], [`Cell::rgb`]).
     #[default]
     Own,
     /// The ramp over [`CloudStyle::range`] at its value.
@@ -63,7 +63,35 @@ pub enum ColorMode {
     Palette,
 }
 
-/// One element: its corners (a point repeats its own, a segment its second), the coloured value
+/// A point drawn as a dot: where it is, its coloured and its filtered values, its own colour, and
+/// which of those values it has (as in [`Cell::has`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Dot {
+    pub at: [f32; 3],
+    pub value: f32,
+    pub filtered: [f32; FILTERS],
+    pub rgb: [u8; 3],
+    pub has: u8,
+}
+
+/// Bytes per [`Dot`].
+pub const DOT_SIZE: usize = 36;
+
+/// Append a dot's record.
+pub fn cloud_dot(out: &mut Vec<u8>, d: &Dot) {
+    for v in d.at.iter().chain([&d.value]).chain(&d.filtered) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&d.rgb);
+    out.push(d.has);
+}
+
+fn dot_layout() -> wgpu::VertexBufferLayout<'static> {
+    const A: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 3 => Float32, 4 => Float32x4, 7 => Unorm8x4];
+    wgpu::VertexBufferLayout { array_stride: DOT_SIZE as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &A }
+}
+
+/// A segment or a triangle: its corners (a segment repeats its second), the coloured value
 /// and the four filtered values at each corner, a bead's width and height (zero: a line), its own
 /// colour, and which of the four filters and the value it has (bits 0 to 3, and 4, of `has`). A
 /// segment also has the points before and after it on its bead (its own ends where it has none),
@@ -178,11 +206,11 @@ impl CloudPipes {
             bind_group_layouts: &[Some(viewport), Some(&layout)],
             immediate_size: 0,
         });
-        let pipe = |vs: &str, cull: Option<wgpu::Face>| {
+        let pipe = |vs: &str, records: wgpu::VertexBufferLayout<'static>, cull: Option<wgpu::Face>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(vs),
                 layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState { module, entry_point: Some(vs), buffers: &[Some(cell_layout())], compilation_options: Default::default() },
+                vertex: wgpu::VertexState { module, entry_point: Some(vs), buffers: &[Some(records)], compilation_options: Default::default() },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: cull, ..Default::default() },
                 depth_stencil: depth.clone(),
                 multisample: wgpu::MultisampleState { count: target.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
@@ -202,7 +230,11 @@ impl CloudPipes {
             .inspect_err(|e| log::warn!("point cloud line segments are not drawn: {e}"))
             .ok();
         CloudPipes {
-            pipes: [pipe("vs_cloud_dot", None), pipe("vs_cloud_segment", Some(wgpu::Face::Back)), pipe("vs_cloud_triangle", None)],
+            pipes: [
+                pipe("vs_cloud_dot", dot_layout(), None),
+                pipe("vs_cloud_segment", cell_layout(), Some(wgpu::Face::Back)),
+                pipe("vs_cloud_triangle", cell_layout(), None),
+            ],
             layout,
             bead,
         }
@@ -238,7 +270,8 @@ impl CloudDraws {
                     layout: &pipes.layout,
                     entries: &[wgpu::BindGroupEntry { binding: 3, resource: style.as_entire_binding() }],
                 });
-                let kinds = [&c.dots, &c.segments, &c.triangles].map(|bytes| upload(device, "sc_cloud", bytes, CELL_SIZE));
+                let kinds = [(&c.dots, DOT_SIZE), (&c.segments, CELL_SIZE), (&c.triangles, CELL_SIZE)]
+                    .map(|(bytes, size)| upload(device, "sc_cloud", bytes, size));
                 self.0.insert(c.id, Uploaded { version: c.version, kinds, style, bind });
             }
             if let Some(u) = self.0.get(&c.id) {
