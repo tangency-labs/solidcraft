@@ -219,22 +219,23 @@ pub(crate) fn written(pmi: &StepPmi, bodies: &[&Body]) -> Result<sp::Pmi<sp::On>
             PmiQualifier::Theoretical => sp::Qualifier::Theoretical,
             PmiQualifier::Auxiliary => sp::Qualifier::Auxiliary,
         });
-        out.dimensions.push(sp::Dimension { measured, value: d.value, limits, qualifier, datum: d.datum.clone() });
+        out.dimensions.push(sp::Dimension { limits, qualifier, datum: d.datum.clone(), ..sp::Dimension::new(measured, d.value) });
     }
     for t in &pmi.tolerances {
         out.tolerances.push(sp::Tolerance {
-            kind: kind_of(t.kind),
             name: t.name.clone(),
-            value_mm: t.value_mm,
             zone: match t.zone {
                 PmiZone::Width => sp::Zone::Width,
                 PmiZone::Diameter => sp::Zone::Diameter,
                 PmiZone::SphericalDiameter => sp::Zone::SphericalDiameter,
             },
-            material: t.material.map(material_of),
-            datums: t.datums.iter().map(|r| sp::DatumRef { letters: r.label.clone(), material: r.material.map(material_of) }.into()).collect(),
-            items: items(&t.items)?,
-            lower: Vec::new(),
+            modifiers: t.material.map(on_tolerance).into_iter().collect(),
+            datums: t
+                .datums
+                .iter()
+                .map(|r| sp::DatumRef { modifiers: r.material.map(on_datum).into_iter().collect(), ..sp::DatumRef::new(r.label.clone()) }.into())
+                .collect(),
+            ..sp::Tolerance::new(kind_of(t.kind), t.value_mm, items(&t.items)?)
         });
     }
     Ok(out)
@@ -252,10 +253,17 @@ fn on(item: PmiItem, bodies: &[&Body]) -> Result<sp::On> {
     Ok(sp::On { body, item })
 }
 
-fn material_of(m: PmiMaterial) -> sp::Material {
+fn on_tolerance(m: PmiMaterial) -> sp::ToleranceModifier {
     match m {
-        PmiMaterial::Maximum => sp::Material::Maximum,
-        PmiMaterial::Least => sp::Material::Least,
+        PmiMaterial::Maximum => sp::ToleranceModifier::MaximumMaterial,
+        PmiMaterial::Least => sp::ToleranceModifier::LeastMaterial,
+    }
+}
+
+fn on_datum(m: PmiMaterial) -> sp::DatumModifier {
+    match m {
+        PmiMaterial::Maximum => sp::DatumModifier::MaximumMaterial,
+        PmiMaterial::Least => sp::DatumModifier::LeastMaterial,
     }
 }
 
@@ -400,7 +408,7 @@ mod tests {
         let out = export(&bodies, &pmi).unwrap();
         let id = |f: PmiFace| out.face_ids[f.body][f.face];
         let on = |f: PmiFace| vec![sp::FileItem::Face(id(f))];
-        let plain = |measured, value| sp::Dimension { measured, value, limits: None, qualifier: None, datum: None };
+        let plain = sp::Dimension::new;
         let linear = |from, to| sp::Measured::Distance { location: sp::Location::Linear, from, to };
         let got = read(&out.text);
         assert_eq!(got.datums, [sp::Datum { letters: "A".into(), items: on(bottom) }]);
@@ -427,17 +435,14 @@ mod tests {
         assert_eq!(
             got.tolerances,
             [sp::Tolerance {
-                kind: sp::ToleranceKind::Position,
                 name: "F3".into(),
-                value_mm: 0.2,
                 zone: sp::Zone::Diameter,
-                material: Some(sp::Material::Maximum),
+                modifiers: vec![sp::ToleranceModifier::MaximumMaterial],
                 datums: vec![
-                    sp::DatumRef { letters: "A".into(), material: None }.into(),
-                    sp::DatumRef { letters: "B".into(), material: Some(sp::Material::Least) }.into(),
+                    sp::DatumRef::new("A").into(),
+                    sp::DatumRef { modifiers: vec![sp::DatumModifier::LeastMaterial], ..sp::DatumRef::new("B") }.into(),
                 ],
-                items: on(right),
-                lower: Vec::new(),
+                ..sp::Tolerance::new(sp::ToleranceKind::Position, 0.2, on(right))
             }]
         );
         assert_eq!(crate::step_import(&out.text).unwrap().bodies.len(), 2);
