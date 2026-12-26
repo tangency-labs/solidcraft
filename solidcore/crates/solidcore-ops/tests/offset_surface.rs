@@ -2781,3 +2781,119 @@ fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
         "expected DraftConeCloses refusal at 1.95°, got {err:?}"
     );
 }
+
+/// Start with the edges of the trimmed extrusion, then put them on the full surface
+/// with its internal knot just above the bottom edge.
+fn trimmed_extrusion(section: &[(f64, f64)], u: Vec<f64>, z_lo: f64, z_top: f64) -> Record {
+    let v_lo = z_lo / z_top;
+    let u_hi = *u.last().unwrap();
+    let homogeneous: Vec<Vec<[f64; 4]>> = section
+        .iter()
+        .map(|&(x, y)| vec![[x, y, z_lo, 1.0], [x, y, z_top, 1.0]])
+        .collect();
+    let mut rec = net_sheet(homogeneous, u.clone(), vec![v_lo, v_lo, 1.0, 1.0]);
+    let line_2d = |a: [f64; 2], b: [f64; 2], k0: f64, k1: f64| Curve2::Spline {
+        knots: vec![k0, k0, k1, k1],
+        points: vec![a, b],
+    };
+    let pcurves = [
+        line_2d([0.0, v_lo], [u_hi, v_lo], 0.0, u_hi),
+        line_2d([u_hi, v_lo], [u_hi, 1.0], v_lo, 1.0),
+        line_2d([0.0, 1.0], [u_hi, 1.0], 0.0, u_hi),
+        line_2d([0.0, v_lo], [0.0, 1.0], v_lo, 1.0),
+    ];
+    if let Loop::Edges { edges } = &mut rec.faces[0].loops[0] {
+        for (oe, pc) in edges.iter_mut().zip(pcurves) {
+            oe.pcurve = pc;
+        }
+    }
+    rec.faces[0].domain = [[0.0, u_hi], [0.0, 1.0]];
+    rec.edges[0].interval = [0.0, u_hi];
+    rec.edges[1].interval = [v_lo, 1.0];
+    rec.edges[2].interval = [0.0, u_hi];
+    rec.edges[3].interval = [v_lo, 1.0];
+    rec.faces[0].surface = Surface::Spline {
+        u_knots: u,
+        v_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        points: section
+            .iter()
+            .map(|&(x, y)| vec![[x, y, 0.0], [x, y, z_top / 2.0], [x, y, z_top]])
+            .collect(),
+    };
+    rec
+}
+
+/// Parabolic arc `y = 5 - x²/20` extruded along `z` with an internal surface knot at `z = 5`,
+/// trimmed `1e-7` mm below that knot. Thickening ±1 mm keeps the straight upright side rails in
+/// one span and produces a valid closed solid matching the closed-form Steiner volume.
+#[test]
+fn thicken_a_sheet_trimmed_just_past_a_surface_knot() {
+    let section = [
+        (-10.0, 0.0),
+        (-5.0, 5.0),
+        (0.0, 5.0),
+        (5.0, 5.0),
+        (10.0, 0.0),
+    ];
+    let u = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+    let bottom = 5.0 - 1e-7;
+    let rec = trimmed_extrusion(&section, u, bottom, 10.0);
+    let length = 10.0 * (2.0_f64.sqrt() + 1.0_f64.asinh());
+    for t in [1.0_f64, -1.0] {
+        let (sheet, _) = Body::from_record(&rec, true).unwrap();
+        solidcore_ops::thicken(&sheet, t, false).unwrap();
+        let report = sheet.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t}: {report}");
+        let (_, made) = sheet.to_record().unwrap();
+        assert_eq!((made.faces.len(), made.edges.len()), (6, 12));
+        let expected = (10.0 - bottom) * (length - t * std::f64::consts::FRAC_PI_4);
+        let volume = sheet.volume(1e-8).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-4,
+            "t={t}: {volume} vs {expected}"
+        );
+    }
+}
+
+/// The first half of a symmetric thicken already offsets the sheet. Its upright
+/// edges and their UV trims can both inherit the short span at the surface knot.
+#[test]
+fn symmetric_thicken_of_a_sheet_trimmed_just_past_a_surface_knot() {
+    all_fixes();
+    let section = [
+        (0.0, 0.0),
+        (1.527_768_744_687_855_8, -0.001_037_091_498_083_209_2),
+        (3.108_685_788_466_005, 0.150_028_744_595_792_52),
+        (4.608_610_715_861_098, 0.440_379_609_899_664_35),
+        (6.108_535_643_256_191, 0.730_730_475_203_536_2),
+        (7.620_687_663_811_164_5, 1.335_772_054_084_580_8),
+        (8.906_912_279_968_637, 2.160_214_077_270_229_6),
+    ];
+    let z_top = 32.892_552_294_097_88;
+    let z_lo = z_top / 2.0 - 1e-7;
+    let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    let rec = trimmed_extrusion(&section, u, z_lo, z_top);
+    // Integrating |C'| on the two cubic Bézier spans gives L. The change of
+    // tangent angle from the first control leg to the last gives the turn.
+    // At signed distance d the section length is L + d * turn. Integrating
+    // across the wall cancels the turn for a symmetric thicken.
+    let length = 9.293_141_917_811_546;
+    let turn = 0.570_685_712_334_169_9;
+    for (t, symmetric) in [(-2.0_f64, true), (2.0, true), (-2.0, false), (2.0, false)] {
+        let (sheet, _) = Body::from_record(&rec, true).unwrap();
+        let input = sheet.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(input.is_valid(), "{input}");
+        solidcore_ops::thicken(&sheet, t, symmetric).unwrap();
+        let report = sheet.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t} sym={symmetric}: {report}");
+        let (_, made) = sheet.to_record().unwrap();
+        assert_eq!((made.faces.len(), made.edges.len()), (6, 12));
+        let middle = if symmetric { 0.0 } else { t / 2.0 };
+        let expected = (z_top - z_lo) * t.abs() * (length + middle * turn);
+        let volume = sheet.volume(1e-8).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-4,
+            "t={t} sym={symmetric}: {volume} vs {expected}"
+        );
+    }
+}

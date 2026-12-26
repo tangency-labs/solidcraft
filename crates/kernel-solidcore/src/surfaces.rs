@@ -8248,6 +8248,35 @@ mod tests {
         }
     }
 
+    // y = 5 - x²/20, extruded along z. The underlying surface has a knot at z = 5,
+    // just inside the trim. The two upright edges themselves are straight.
+    #[test]
+    fn thicken_a_sheet_trimmed_just_past_a_surface_knot() {
+        let section = [(-10.0, 0.0), (-5.0, 5.0), (0.0, 5.0), (5.0, 5.0), (10.0, 0.0)];
+        let u = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let bottom = 5.0 - 1e-7;
+        let row = |z| section.map(|(x, y)| Vec3::new(x, y, z));
+        let points = [row(bottom), row(10.0)].concat();
+        let v = vec![bottom / 10.0, bottom / 10.0, 1.0, 1.0];
+        let sheet = tensor_sheet(&NurbsSurface::new([2, 1], [u.clone(), v], &points, &[1.0; 10]).unwrap()).unwrap();
+        let mut record = sheet.record().clone();
+        record.faces[0].surface = b::Surface::Spline {
+            u_knots: u,
+            v_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            points: section.map(|(x, y)| vec![[x, y, 0.0], [x, y, 5.0], [x, y, 10.0]]).to_vec(),
+        };
+        let sheet = surface_body(&record).unwrap();
+        // The cross section turns through π/2 and has length 10(√2 + asinh(1)).
+        let length = 10.0 * (2f64.sqrt() + 1f64.det_asinh());
+        for t in [1.0, -1.0] {
+            let wall = crate::validating(crate::Validation::EachStep, || thicken(&sheet, t, false)).0.unwrap();
+            let expected = (10.0 - bottom) * (length - t * std::f64::consts::FRAC_PI_4);
+            let m = measure(&wall).unwrap();
+            assert_eq!((m.faces, m.edges), (6, 12));
+            assert!((m.volume - expected).abs() < 1e-4, "{} vs {expected}", m.volume);
+        }
+    }
+
     /// A saddle B-spline patch thickened by 1.5 holds the volume its offsets sweep: by Steiner,
     /// the offset's area is quadratic in the distance, so Simpson's rule over sampled offsets
     /// (Offset Surface at 0, ¾ and 1.5) is exact.
