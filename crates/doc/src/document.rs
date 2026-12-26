@@ -7537,6 +7537,19 @@ pub struct SheetWalls {
     pub unsure: bool,
 }
 
+/// Where a name of a joined Pattern's piece comes from, while it is on another copy than its own
+/// ([`Feature::pattern_name_origins`]). Copies are given by their places among the pattern's copies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternNameOrigin {
+    /// The copy that has the name now.
+    pub at: usize,
+    /// The copy that had it first.
+    pub own: usize,
+    /// The copies of the piece it named there that have been in its piece ever since. A step made on
+    /// the name while the copies touched was made on a piece with all of them.
+    pub made_on: Vec<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     pub id: u64,
@@ -7676,6 +7689,12 @@ pub struct Feature {
     /// one after another too, see `eval::joined_name_places`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pattern_names_by_place: bool,
+    /// The names of this Pattern with Join that are on another copy than their own, because the
+    /// piece they name got another first copy, with the copies the steps on them were made on
+    /// (#36866). Only names a later step asks for. By place, as `body_names` is while
+    /// `pattern_names_by_place` is set, and unused without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pattern_name_origins: Vec<PatternNameOrigin>,
     /// The component this feature made by inserting a file (STEP, IGES or a mesh file) into the
     /// design: the top of the component tree it built. Deleting the feature removes that tree
     /// ([`Document::remove_component_tree`]) while the feature is still in it; once moved into
@@ -10987,6 +11006,7 @@ impl Document {
             closed_surface_models,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
+            pattern_name_origins: Vec::new(),
             made_component: None,
             link_faces: Default::default(),
             link_threads: Vec::new(),
