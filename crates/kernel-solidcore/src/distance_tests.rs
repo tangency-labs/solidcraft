@@ -90,7 +90,9 @@ fn a_tilted_rod_is_as_far_as_its_lower_rim() {
 
 /// A cone, or a part of one, from `base` along `axis`: radius `r0` there and `r1` at `height`.
 fn cone(base: Vec3, axis: Vec3, [r0, r1]: [f64; 2], height: f64) -> Body {
-    let mut made = crate::revolve_about_axis(base, axis * -1.0, &[[0.0, 0.0], [r0, 0.0], [r1, height], [0.0, height]]);
+    let mut side = vec![[0.0, 0.0], [r0, 0.0], [r1, height], [0.0, height]];
+    side.dedup();
+    let mut made = crate::revolve_about_axis(base, axis * -1.0, &side);
     assert_eq!(made.len(), 1);
     made.remove(0)
 }
