@@ -4242,21 +4242,16 @@ pub fn transform_with_notifications(
 }
 
 /// Not upstream (tangency-labs/solidcraft#34228): [`transform_with_notifications`] for a step
-/// of a matrix's transform that a mirror follows
-/// ([`crate::topology::brep::mirror::transform_matrix`], which takes a reflection apart into
-/// rigid moves and mirrors). The mirror replaces every face's surface and removes and makes
-/// again every UV trim (`RemoveUVTrimCurves`, `CreateUVTrimCurves`), so the trims this step
-/// moves are gone before anything reads them. A rigid move proves each of its trims covered
-/// again ([`crate::topology::edgeuse::p3::cover_moved_trims`]); here that proof would be of
-/// trims about to be dropped, and it was most of the time a reflection took on a body with
-/// many curved faces (an imported part: seconds for each mirror). This step skips it; the
-/// trims the mirror makes raise their edges as any new trim does, and the step after the last
-/// mirror proves them as any rigid move does. Otherwise as [`transform_with_notifications`].
+/// of a reflection ([`crate::topology::brep::mirror::transform_matrix`], which takes one apart
+/// into rigid moves and mirrors). A rigid move proves each of its trims covered again
+/// ([`crate::topology::edgeuse::p3::cover_moved_trims`]), which is most of the time a move takes
+/// on a body with many curved faces. The reflection is proved once, as a whole, after its last
+/// step, so its steps skip that. Otherwise as [`transform_with_notifications`].
 ///
 /// # Errors
 ///
 /// As [`transform_with_notifications`].
-pub(crate) fn transform_ahead_of_mirror(
+pub(crate) fn transform_without_proof(
     k: &mut Kernel,
     b: &mut Brep,
     placement: &Axis2Placement,
@@ -4481,8 +4476,8 @@ fn transform_in(
             )?);
             None
         }
-        // (#34228: not ahead of a mirror, which makes every trim again: `prove_trims` false,
-        // [`transform_ahead_of_mirror`])
+        // (#34228: not for a step of a transform that proves its trims later: `prove_trims` false,
+        // [`transform_without_proof`])
         _ if rigid && prove_trims => {
             crate::topology::edgeuse::p3::trims_before_move(k, b, &brep_edges(b)?)?
         }

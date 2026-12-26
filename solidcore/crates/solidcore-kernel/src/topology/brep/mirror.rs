@@ -37,14 +37,22 @@
 //! keeps the face's parameters. The debug drawing code is omitted. No recursion is
 //! introduced here.
 //!
-//! A torus stays a torus (not upstream, #26246). `CopyAndAddAnalytics` has no torus, so
-//! upstream's reflected torus face comes back as a surface of revolution or a bare B-spline,
-//! where a reflected plane, cylinder, cone or sphere keeps its kind. For a face whose surface
-//! is a torus the mirrored torus is built from the source's numbers (the mirror images of the
+//! A torus stays a torus (not upstream, #26246), and a cylinder, cone or sphere keeps its own
+//! numbers (#34228). `CopyAndAddAnalytics` has no torus, so upstream's reflected torus face
+//! comes back as a surface of revolution or a bare B-spline, and it reads a cylinder, cone or
+//! sphere back out of the reflected NURB, its radius and centre good to that fit's rounding.
+//! Here the mirrored surface is built from the source's numbers (the mirror images of the
 //! origin and of the x and y axes, the same radii) on the reflected NURB
 //! ([`AnalyticSupport::build_unless_found_stands`], which proves the two agree, turning the
 //! frame's x axis onto the NURB's first meridian where it must); where it does not prove, the
 //! face takes upstream's copy. Recognition is not changed: no other surface becomes a torus.
+//!
+//! A mirror keeps the UV trims it carries over exactly (not upstream, #34228). Upstream removes
+//! every face's trims and makes them again, projecting each edge onto the mirrored surface, which
+//! was nearly all of the time a mirror took (seconds on a part of a few hundred faces, where a
+//! rotation takes milliseconds). A mirror keeps every distance and every parameter, so the trims
+//! stay, checked one by one ([`keep_mirrored_trims`]), and are proved covered once over the whole
+//! reflection, as a rotation's are; a trim that does not check is made again.
 //!
 //! [`transform_matrix`] runs upstream's steps and branches in order: the low-work
 //! test (where its `AngleBetween` fails, `degenerate_low_work_transform` applies
@@ -70,13 +78,20 @@ use crate::topology::brep::p1::{
     SetRegionVoidType,
 };
 use crate::topology::brep::p5::{
-    brep_faces, brep_regions, brep_vertices, find_and_set_infinite_region, notify_edge_pre_edit,
-    notify_face_pre_edit, notify_pre_edit, notify_vertex_pre_edit, plain_edit, replace_surface,
-    set_edge_curve_owner, set_joined_edge_curve, set_vertex_point, transform_ahead_of_mirror,
-    transform_owner_key, transform_with_notifications, with_notifications, EditNotifyEnv,
+    brep_edges, brep_faces, brep_regions, brep_vertices, find_and_set_infinite_region,
+    notify_edge_pre_edit, notify_face_pre_edit, notify_pre_edit, notify_vertex_pre_edit,
+    plain_edit, replace_surface, set_edge_curve_owner, set_joined_edge_curve, set_vertex_point,
+    transform_owner_key, transform_with_notifications, transform_without_proof, with_notifications,
+    EditNotifyEnv,
 };
 use crate::topology::brep::validation::{check_brep_with_keys, CheckLevel};
-use crate::topology::Brep;
+use crate::topology::edgeuse::p1::{edge, loopuse_edgeuses, uv_trim_curve};
+use crate::topology::edgeuse::p3::{
+    cover_moved_trims, keep_mirrored_trims, trims_before_mirror, trims_before_move,
+    untrimmed_edges, TrimsBeforeMove,
+};
+use crate::topology::face::p2::upward_faceuse;
+use crate::topology::{Brep, EdgeId, FaceId};
 use crate::EntityRef;
 
 const OP: &str = "topology::brep::mirror::mirror";
@@ -110,6 +125,23 @@ pub fn mirror_with_notifications(
     mirror_plane: &Axis2Placement,
     notifications: Option<&mut EditNotifyEnv<'_>>,
 ) -> Result<()> {
+    let before = trims_before_move(k, b, &brep_edges(b)?)?;
+    let made = mirror_step(k, b, mirror_plane, notifications)?;
+    if let Some(before) = before {
+        cover_moved_trims(k, b, &before.without(&made), mirror_plane.mirror_matrix())?;
+    }
+    Ok(())
+}
+
+/// [`mirror_with_notifications`] without the proof that the trims it keeps are covered, for a
+/// step of a reflection by [`transform_matrix`], which proves them once, over the whole of it.
+/// Gives the edges with a trim it made again, whose tolerance covers that trim as it is now.
+fn mirror_step(
+    k: &mut Kernel,
+    b: &mut Brep,
+    mirror_plane: &Axis2Placement,
+    notifications: Option<&mut EditNotifyEnv<'_>>,
+) -> Result<Vec<EdgeId>> {
     if let Some(env) = notifications {
         mirror_in(k, b, mirror_plane, env)
     } else {
@@ -122,9 +154,10 @@ fn mirror_in(
     b: &mut Brep,
     mirror_plane: &Axis2Placement,
     env: &mut EditNotifyEnv<'_>,
-) -> Result<()> {
+) -> Result<Vec<EdgeId>> {
     let owner_keys = env.key_of;
     let mut notifications = Some(env);
+    let trims = trims_before_mirror(b, &brep_edges(b)?)?;
 
     // notify Brep of editing operation
     ignore_status(notify_pre_edit(k, b, notifications.as_deref_mut()))?;
@@ -201,10 +234,11 @@ fn mirror_in(
         let tmp_surface = source.create_mirror_surface(k, mirror_plane)?;
 
         // Copy pTmpSurface for new face, when possible as an analytic surface
-        // (not upstream, #26246: a torus from the source's own numbers)
+        // (not upstream, #26246, #34228: a cylinder, cone, sphere or torus from the source's own
+        // numbers)
         // A proof that cannot be run keeps upstream's copy; only a stop ends the mirror.
-        let new_surface = match mirrored_torus(k, source, &tmp_surface, mirror_plane) {
-            Ok(Some(torus)) => torus,
+        let new_surface = match mirrored_analytic(k, source, &tmp_surface, mirror_plane) {
+            Ok(Some(analytic)) => analytic,
             Err(e) if e.is_cancelled() => return Err(e),
             Ok(None) | Err(_) => tmp_surface.copy_and_add_analytics(k)?,
         };
@@ -217,7 +251,8 @@ fn mirror_in(
             new_surface,
             false,
             Some(&mut modified),
-            true,
+            // (not the trims: they are removed below, and set or made once at the end)
+            false,
             notifications.as_deref_mut(),
         )?;
         // (the face's own domain back, before its UV trims are made again)
@@ -232,8 +267,18 @@ fn mirror_in(
         }
     }
 
-    // Brep->Faces - rebuild UVTrimCurves
+    // Not upstream (#34228): the trims the mirror carries over exactly stay
+    keep_mirrored_trims(k, b, &trims, mirror_plane.mirror_matrix())?;
+    let made = untrimmed_edges(b, &brep_edges(b)?)?;
+
+    // Brep->Faces - rebuild UVTrimCurves (of the faces left without one: a face that kept all
+    // of them is as its source was, with the gaps between them and at its vertices, which a
+    // rotation leaves alone too)
     for f in brep_faces(b)? {
+        if face_is_trimmed(b, f)? {
+            b.sync_face_surface_tolerance(f)?;
+            continue;
+        }
         with_notifications(b, notifications.as_deref_mut(), None, |b, env, _| {
             crate::topology::face::p3::create_uv_trim_curves_notified(
                 k,
@@ -265,48 +310,78 @@ fn mirror_in(
         b.set_editing_enabled(previous);
         result?;
     }
-    Ok(())
+    Ok(made)
 }
 
-/// Not upstream (#26246): the mirror image of the torus `source` on `mirrored`, its NURB
-/// reflected: the torus at the mirrored origin, in the frame of the mirrored x and y axes (its
-/// axis is then against the image of the old one, so the sweep still runs positively about
-/// it), with the source's radii. `None` where `source` is no torus, or the torus does not prove on the
-/// reflected NURB ([`AnalyticSupport::build_unless_found_stands`]).
+/// Whether every edge use of `f` has its UV trim curve.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn face_is_trimmed(b: &Brep, f: FaceId) -> Result<bool> {
+    let Some(fu) = upward_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    for &lu in &b.faceuse(fu)?.loopuses {
+        for eu in loopuse_edgeuses(b, lu)? {
+            if edge(b, eu)?.is_some() && uv_trim_curve(b, eu)?.0.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream (#26246, #34228): the mirror image of the cylinder, cone, sphere or torus
+/// `source` on `mirrored`, its NURB reflected: the same kind of surface at the mirrored origin,
+/// in the frame of the mirrored x and y axes, with the source's radii. That frame's axis is
+/// against the image of the old one, so the sweep still runs positively about it, and a cone's
+/// radius, which grew along the old axis, falls along the new one: its semi-angle is negated.
+/// `None` where `source` is no such surface, or where it does not prove on the reflected NURB
+/// ([`AnalyticSupport::build_unless_found_stands`]).
 ///
 /// # Errors
 ///
 /// An unported or cancelled error of [`AnalyticSupport::build_unless_found_stands`].
-fn mirrored_torus(
+fn mirrored_analytic(
     k: &Kernel,
     source: &Surface,
     mirrored: &Surface,
     mirror_plane: &Axis2Placement,
 ) -> Result<Option<Surface>> {
-    let (
-        Some(AnalyticSupport::Torus {
-            placement,
-            major_radius,
-            minor_radius,
-        }),
-        SurfaceKind::BSpline(form),
-    ) = (AnalyticSupport::of(source), mirrored.kind())
+    let (Some(mut support), SurfaceKind::BSpline(form)) =
+        (AnalyticSupport::of(source), mirrored.kind())
     else {
         return Ok(None);
     };
-    // the z axis is x cross y of the images: the reflection turns the sweep round, and the
-    // frame's axis with it
-    let support = AnalyticSupport::Torus {
-        placement: Axis2Placement::new(
-            mirror_plane.mirror_point(placement.origin()),
-            mirror_plane.mirror_vector(placement.x_axis()),
-            mirror_plane.mirror_vector(placement.y_axis()),
-        ),
-        major_radius,
-        minor_radius,
-    };
-    // (with no surface found beforehand: `None` unless the torus proves)
+    match &mut support {
+        AnalyticSupport::Plane { .. } => return Ok(None),
+        AnalyticSupport::Cone {
+            placement,
+            semi_angle_deg,
+            ..
+        } => {
+            *placement = mirrored_frame(placement, mirror_plane);
+            *semi_angle_deg = -*semi_angle_deg;
+        }
+        AnalyticSupport::Cylinder { placement, .. }
+        | AnalyticSupport::Sphere { placement, .. }
+        | AnalyticSupport::Torus { placement, .. } => {
+            *placement = mirrored_frame(placement, mirror_plane);
+        }
+    }
+    // (with no surface found beforehand: `None` unless it proves)
     support.build_unless_found_stands(k, form, None)
+}
+
+/// The frame of the mirror images of `placement`'s origin, x axis and y axis (its z axis, their
+/// cross product, is against the image of the old one: the reflection turns the sweep round).
+fn mirrored_frame(placement: &Axis2Placement, mirror_plane: &Axis2Placement) -> Axis2Placement {
+    Axis2Placement::new(
+        mirror_plane.mirror_point(placement.origin()),
+        mirror_plane.mirror_vector(placement.x_axis()),
+        mirror_plane.mirror_vector(placement.y_axis()),
+    )
 }
 
 /// Replace mapped vertices, edge curves, and face surfaces on `b`, rebuild UV trim curves
@@ -320,12 +395,9 @@ pub fn apply_deformed_geometry(
     k: &mut Kernel,
     b: &mut Brep,
     mapped_vertices: &std::collections::BTreeMap<crate::topology::VertexId, crate::math::Point3>,
-    mapped_curves: std::collections::BTreeMap<
-        crate::topology::EdgeId,
-        crate::curve::curve::p2::Curve,
-    >,
-    mapped_surfaces: std::collections::BTreeMap<crate::topology::FaceId, Surface>,
-    rebuild_faces: &std::collections::BTreeSet<crate::topology::FaceId>,
+    mapped_curves: std::collections::BTreeMap<EdgeId, crate::curve::curve::p2::Curve>,
+    mapped_surfaces: std::collections::BTreeMap<FaceId, Surface>,
+    rebuild_faces: &std::collections::BTreeSet<FaceId>,
 ) -> Result<()> {
     plain_edit(k, b, |k, b, env| {
         let mut notifications = Some(env);
@@ -674,6 +746,87 @@ pub fn transform_matrix_with_notifications(
     transform_matrix_svd(k, b, rows, disp, scale_tolerances, notifications)
 }
 
+/// The steps of [`transform_matrix_svd`] on a body, and what they leave to prove. Each step of a
+/// `reflection` leaves out the proof of the trims it carries over: they are proved covered once,
+/// over the whole of it ([`Self::prove`]). A trim that a mirror makes again covers its edge as
+/// made, so its edge is proved over each step after that. Otherwise each step proves its own.
+struct MatrixSteps {
+    reflection: bool,
+    /// The trims before the first step of a reflection, where they are proved at all.
+    before: Option<TrimsBeforeMove>,
+    /// The edges with a trim that a mirror of the reflection made again.
+    made: Vec<EdgeId>,
+}
+
+impl MatrixSteps {
+    fn new(k: &Kernel, b: &Brep, reflection: bool) -> Result<Self> {
+        let before = if reflection {
+            trims_before_move(k, b, &brep_edges(b)?)?
+        } else {
+            None
+        };
+        Ok(Self {
+            reflection,
+            before,
+            made: Vec::new(),
+        })
+    }
+
+    fn transform(
+        &self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        placement: &Axis2Placement,
+        scale: Option<Vec3>,
+        scale_tolerances: bool,
+        notifications: Option<&mut EditNotifyEnv<'_>>,
+    ) -> Result<()> {
+        if !self.reflection {
+            return transform_with_notifications(
+                k,
+                b,
+                placement,
+                scale,
+                scale_tolerances,
+                notifications,
+            );
+        }
+        let made = trims_before_move(k, b, &self.made)?;
+        transform_without_proof(k, b, placement, scale, scale_tolerances, notifications)?;
+        if let Some(made) = made {
+            cover_moved_trims(k, b, &made, placement.matrix())?;
+        }
+        Ok(())
+    }
+
+    fn mirror(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        plane: &Axis2Placement,
+        notifications: Option<&mut EditNotifyEnv<'_>>,
+    ) -> Result<()> {
+        if !self.reflection {
+            return mirror_with_notifications(k, b, plane, notifications);
+        }
+        let earlier = trims_before_move(k, b, &self.made)?;
+        let made = mirror_step(k, b, plane, notifications)?;
+        if let Some(earlier) = earlier {
+            cover_moved_trims(k, b, &earlier.without(&made), plane.mirror_matrix())?;
+        }
+        self.made.extend(made);
+        Ok(())
+    }
+
+    /// Proves the trims a reflection of matrix `whole` carried over covered.
+    fn prove(self, k: &Kernel, b: &mut Brep, whole: [[f64; 4]; 4]) -> Result<()> {
+        match self.before {
+            Some(before) => cover_moved_trims(k, b, &before.without(&self.made), whole),
+            None => Ok(()),
+        }
+    }
+}
+
 fn transform_matrix_svd(
     k: &mut Kernel,
     b: &mut Brep,
@@ -758,34 +911,30 @@ fn transform_matrix_svd(
 
     let mut worst = None;
 
+    // Not upstream (#34228): a reflection keeps every distance, so its trims are proved covered
+    // once over the whole of it, from the body as given to its image, and not at each step. With
+    // a scale, which changes the tolerances, each step proves its own.
+    let ones = Vec3::new(1.0, 1.0, 1.0);
+    let reflection = (mirror_v || mirror_ut) && scale_v.approx_eq(ones) && scale_ut.approx_eq(ones);
+    let mut steps = MatrixSteps::new(k, b, reflection)?;
+
     // Transform the brep, applying the mirrors as necessary. Note that the translation
     // comes at the very end.
-    // (#34228: a step a mirror follows does not prove its trims, which the mirror makes again:
-    // [`transform_ahead_of_mirror`])
-    let first = if mirror_v || mirror_ut {
-        transform_ahead_of_mirror(
+    fold_status(
+        &mut worst,
+        steps.transform(
             k,
             b,
             &transform_v,
             Some(scale_v),
             scale_tolerances,
             notifications.as_deref_mut(),
-        )
-    } else {
-        transform_with_notifications(
-            k,
-            b,
-            &transform_v,
-            Some(scale_v),
-            scale_tolerances,
-            notifications.as_deref_mut(),
-        )
-    };
-    fold_status(&mut worst, first)?;
+        ),
+    )?;
     if mirror_v {
         fold_status(
             &mut worst,
-            mirror_with_notifications(k, b, &transform_v, notifications.as_deref_mut()),
+            steps.mirror(k, b, &transform_v, notifications.as_deref_mut()),
         )?;
     }
 
@@ -793,7 +942,7 @@ fn transform_matrix_svd(
         transform_ut.set_canonical(origin, utx / utx_len, uty / uty_len)?;
         fold_status(
             &mut worst,
-            transform_ahead_of_mirror(
+            steps.transform(
                 k,
                 b,
                 &transform_ut,
@@ -804,7 +953,7 @@ fn transform_matrix_svd(
         )?;
         fold_status(
             &mut worst,
-            mirror_with_notifications(k, b, &transform_ut, notifications.as_deref_mut()),
+            steps.mirror(k, b, &transform_ut, notifications.as_deref_mut()),
         )?;
 
         let v_x = Vec3::new(1.0, 0.0, 0.0);
@@ -814,14 +963,14 @@ fn transform_matrix_svd(
         // the defaults: no scale, bScaleTol = TRUE
         fold_status(
             &mut worst,
-            transform_with_notifications(k, b, &transform_ut, None, true, notifications),
+            steps.transform(k, b, &transform_ut, None, true, notifications),
         )?;
     } else {
         // transform without mirror
         transform_ut.set_canonical(disp, utx / utx_len, uty / uty_len)?;
         fold_status(
             &mut worst,
-            transform_with_notifications(
+            steps.transform(
                 k,
                 b,
                 &transform_ut,
@@ -830,6 +979,17 @@ fn transform_matrix_svd(
                 notifications,
             ),
         )?;
+    }
+
+    // (only where every step ran: a failed one leaves no image to prove)
+    if reflection && worst.is_none() {
+        let whole = [
+            [row0.x, row1.x, row2.x, disp.x],
+            [row0.y, row1.y, row2.y, disp.y],
+            [row0.z, row1.z, row2.z, disp.z],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        steps.prove(k, b, whole)?;
     }
 
     // all done
@@ -884,11 +1044,9 @@ mod tests {
     /// (tangency-labs/solidcraft#34228). `SmBrep::Transform` takes the reflection in y = 5
     /// (diag(1, −1, 1), translated by 10 along y) apart into a rigid turn, a mirror and a
     /// rigid move. Each rigid move proves every trim it moves covered again
-    /// (`cover_moved_trims`), but the mirror removes and makes again every face's UV trims,
-    /// so the turn's proof was of trims about to be dropped: every trim was proved twice, and
-    /// on an imported part of many curved faces that took most of the seconds the mirror took.
-    /// Now only the last move proves them: at most once per trim the box has, and at least
-    /// one (the move after the mirror still proves the trims the mirror made).
+    /// (`cover_moved_trims`), so every trim was proved at each step, and on an imported part of
+    /// many curved faces that took most of the seconds the mirror took. Now the reflection is
+    /// proved once, as a whole: at most once per trim the box has, and at least one.
     #[test]
     fn a_reflection_proves_each_trim_once_after_its_mirror() {
         let mut k = Kernel::default();
@@ -930,6 +1088,207 @@ mod tests {
             );
         }
         assert!(level2_valid(&mut k, &mut b));
+    }
+
+    /// A block (40 x 30 x 20 from the origin) less a cylinder of radius 5 about (8, 10), a cone
+    /// about (30, 10) of radius 2 at z = 0 and 7 at z = 20, both through it, and a ball of radius
+    /// 6 about (18, 22, 20): a face of each kind, apart from each other.
+    fn block_with_a_bore_a_cone_and_a_dimple(k: &mut Kernel) -> Brep {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder, create_sphere};
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
+        let bore = create_cylinder(k, Vec3::new(8.0, 10.0, -1.0), 5.0, 22.0).unwrap();
+        let b = boolean_difference(k, block, bore).unwrap();
+        // (radius 2 + z / 4, from z = -2 to 22)
+        let cone = create_cone(k, Vec3::new(30.0, 10.0, -2.0), 1.5, 7.5, 24.0).unwrap();
+        let b = boolean_difference(k, b, cone).unwrap();
+        let ball = create_sphere(k, Vec3::new(18.0, 22.0, 20.0), 6.0).unwrap();
+        boolean_difference(k, b, ball).unwrap()
+    }
+
+    /// The reflection in x = 0.
+    const IN_X: [[f64; 4]; 4] = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    /// A mirror keeps every distance and every surface parameter, so each UV trim of the
+    /// mirrored body is the one the body had, bit for bit, and each edge and vertex keeps its
+    /// tolerance, as after a rotation (tangency-labs/solidcraft#34228): no trim is built. Every
+    /// one was, by projecting its edge onto the mirrored surface, twice, and that was nearly all
+    /// of a mirror's time. In x = 0, and in the oblique plane through (0, 0, 7) normal to
+    /// (0.6, 0.48, 0.64) (`I - 2 n nᵀ`, whose entries round). Volume: the block's 24000 less the
+    /// bore's 500 π, the cone's 20 π (4 + 14 + 49) / 3 and the half ball's 144 π.
+    #[test]
+    fn a_reflection_keeps_every_uv_trim_and_tolerance() {
+        use crate::mass::integrator::properties::brep_volume_default;
+        let n = [0.6, 0.48, 0.64];
+        let mut oblique = [[0.0; 4]; 4];
+        for (i, row) in oblique.iter_mut().enumerate().take(3) {
+            for (j, x) in row.iter_mut().enumerate().take(3) {
+                *x = f64::from(u8::from(i == j)) - 2.0 * n[i] * n[j];
+            }
+        }
+        oblique[3] = [
+            2.0 * 7.0 * n[2] * n[0],
+            2.0 * 7.0 * n[2] * n[1],
+            2.0 * 7.0 * n[2] * n[2],
+            1.0,
+        ];
+        let want = 24_000.0 - (500.0 + 20.0 * 67.0 / 3.0 + 144.0) * crate::math::PI;
+        for (name, matrix) in [("x = 0", IN_X), ("oblique", oblique)] {
+            let mut k = Kernel {
+                fixes: crate::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let mut b = block_with_a_bore_a_cone_and_a_dimple(&mut k);
+            let faces = p1::faces(&b, None).unwrap();
+            for &f in &faces {
+                crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, f, true, None)
+                    .unwrap();
+            }
+            let trims = |b: &Brep| -> Vec<_> {
+                let mut out = Vec::new();
+                for e in p1::edges(b, None).unwrap() {
+                    let mut uses = b.edge(e).unwrap().edgeuses.clone();
+                    uses.sort();
+                    for eu in uses {
+                        let trim = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref();
+                        out.push((eu, trim.map(|c| c.content_id().unwrap())));
+                    }
+                }
+                out
+            };
+            let tolerances = |b: &Brep| -> Vec<f64> {
+                let edges = p1::edges(b, None).unwrap();
+                let vertices = p1::vertices(b, None).unwrap();
+                edges
+                    .iter()
+                    .map(|&e| b.edge(e).unwrap().tolerance)
+                    .chain(vertices.iter().map(|&v| b.vertex(v).unwrap().tolerance))
+                    .collect()
+            };
+            let (trims_before, tolerances_before) = (trims(&b), tolerances(&b));
+            assert!(trims_before.iter().filter(|(_, t)| t.is_some()).count() >= 24);
+            let built = k.work_counters.uv_trim_builds();
+            transform_matrix(&mut k, &mut b, &matrix, true).unwrap();
+            assert_eq!(k.work_counters.uv_trim_builds() - built, 0, "{name}");
+            assert!(trims(&b) == trims_before, "{name}: a trim changed");
+            assert_eq!(tolerances(&b), tolerances_before, "{name}");
+            assert!(level2_valid(&mut k, &mut b), "{name}");
+            let volume = brep_volume_default(&k, &mut b, 1e-8).unwrap();
+            assert!(
+                (volume - want).abs() <= 1e-7 * want,
+                "{name}: {volume} {want}"
+            );
+        }
+    }
+
+    /// A trim that a mirror makes covers its edge as made, and the move after it rounds the edge
+    /// and the surface again: it is proved over that move, as any rigid move proves its trims.
+    /// The box here has no trims yet, so the mirror makes all of them (4 for each of its 6
+    /// faces), and its reflection in y = 5 ends with a translation by 10.
+    #[test]
+    fn a_reflection_proves_the_trims_its_mirror_makes() {
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut b = create_box(&mut k, Vec3::new(1.0, 2.0, 3.0), 40.0, 30.0, 20.0).unwrap();
+        for f in p1::faces(&b, None).unwrap() {
+            crate::topology::face::p1::remove_uv_trim_curves(&mut b, f).unwrap();
+        }
+        let reflection = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 10.0, 0.0, 1.0],
+        ];
+        let built = k.work_counters.uv_trim_builds();
+        let proved = k.work_counters.moved_trims_proved();
+        transform_matrix(&mut k, &mut b, &reflection, true).unwrap();
+        assert_eq!(k.work_counters.uv_trim_builds() - built, 24);
+        assert_eq!(k.work_counters.moved_trims_proved() - proved, 24);
+        assert!(level2_valid(&mut k, &mut b));
+    }
+
+    /// A trim whose drop left a failure on record is made again by a mirror, and so judged
+    /// anew: kept, it would come out without its record, as a good one.
+    #[test]
+    fn a_mirror_makes_a_trim_with_a_failure_on_record_again() {
+        use crate::error::topology::DropStop;
+        use crate::surface::surface::p2::{DropCurveFail, DropOutcome};
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut b = create_box(&mut k, Vec3::new(1.0, 2.0, 3.0), 40.0, 30.0, 20.0).unwrap();
+        for f in p1::faces(&b, None).unwrap() {
+            crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, f, true, None).unwrap();
+        }
+        let e = p1::edges(&b, None).unwrap()[0];
+        let eu = b
+            .edge(e)
+            .unwrap()
+            .edgeuses
+            .iter()
+            .copied()
+            .find(|&eu| b.edgeuse(eu).unwrap().uv_trim_curve.is_some())
+            .unwrap();
+        b.edgeuse_mut(eu).unwrap().drop_curve_fail = Some(Box::new(DropCurveFail {
+            outcome: DropOutcome::Stopped(DropStop::from_status(1).unwrap()),
+            ..DropCurveFail::default()
+        }));
+        let built = k.work_counters.uv_trim_builds();
+        transform_matrix(&mut k, &mut b, &IN_X, true).unwrap();
+        assert_eq!(k.work_counters.uv_trim_builds() - built, 1);
+    }
+
+    /// A mirrored cylinder, cone and sphere keep the numbers they were made with, to the last
+    /// bit where the mirror is exact (x = 0): the radii 5 and 6 and the images of the axis and
+    /// the centre. The cone's radius is still 2 at z = 0 and 7 at z = 20, whichever way its axis
+    /// runs. They were read back out of the reflected NURB, good to that fit's rounding.
+    #[test]
+    fn a_reflected_cylinder_cone_and_sphere_keep_their_numbers() {
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut b = block_with_a_bore_a_cone_and_a_dimple(&mut k);
+        transform_matrix(&mut k, &mut b, &IN_X, true).unwrap();
+        let mut seen = [0; 3];
+        for f in p1::faces(&b, None).unwrap() {
+            match AnalyticSupport::of(b.face(f).unwrap().surface.as_ref().unwrap()) {
+                Some(AnalyticSupport::Cylinder { placement, radius }) => {
+                    seen[0] += 1;
+                    let o = placement.origin();
+                    assert_eq!((o.x, o.y, radius), (-8.0, 10.0, 5.0));
+                }
+                Some(AnalyticSupport::Cone {
+                    placement,
+                    base_radius,
+                    semi_angle_deg,
+                }) => {
+                    seen[1] += 1;
+                    let (o, z) = (placement.origin(), placement.z_axis());
+                    assert_eq!((o.x, o.y), (-30.0, 10.0));
+                    let slope = det::tan(semi_angle_deg.to_radians());
+                    for (height, want) in [(0.0, 2.0), (20.0, 7.0)] {
+                        let radius = base_radius + (height - o.z) * z.z * slope;
+                        assert!((radius - want).abs() < 1e-12, "{radius} at z = {height}");
+                    }
+                }
+                Some(AnalyticSupport::Sphere { placement, radius }) => {
+                    seen[2] += 1;
+                    let o = placement.origin();
+                    assert_eq!((o.x, o.y, o.z, radius), (-18.0, 22.0, 20.0, 6.0));
+                }
+                _ => {}
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
     }
 
     /// A reflection keeps each face's UV domain, as a rotation does. A box (x 6 to 8, y ±0.25,

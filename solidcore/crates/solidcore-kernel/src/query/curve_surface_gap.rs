@@ -8685,6 +8685,187 @@ pub(crate) fn moved_pair_data(
     }))
 }
 
+/// Not upstream (tangency-labs/solidcraft#34228): an upper bound on how far a curve and a
+/// surface after a move of matrix `m` lie from the exact image of the ones before it, at equal
+/// parameters, over `range` and over the UV trim `uv`, which is on both surfaces: the larger of
+/// the curve's and the surface's. `None` where the two have other knots, degrees or weights, or
+/// a part is not enclosed.
+///
+/// Surfaces: with the nets' knots and weights equal, both nets have at each parameter one
+/// rational basis, so the net after is within the largest control point distance
+/// ([`moved_points_room`]) of the image of the net before. (The trim's own rounding, a line's,
+/// moves the point on both nets alike.) Each surface lies within its residual
+/// ([`bisection_residual`]) of its net, and both residuals are counted, but for two cylinders,
+/// cones, spheres or tori of the same radii and semi-angle ([`same_analytic_shape`]): their
+/// point is one function of those numbers and of the net's parametrisation in the frame that
+/// the move carries over, so it lies off the net alike before and after, and only what the
+/// bound after exceeds the bound before by is counted.
+///
+/// Curves: the same by their control points, with what each lies off its data. Two lines are
+/// taken at the ends of `range` instead, because a line's data may span a domain far longer than
+/// its edge, whose ends round by far more than the edge does. The exact lines are affine in the
+/// parameter, and so is the difference of one and the image of the other, whose length is then
+/// at most the larger of its values at the two ends ([`moved_line_point_room`]).
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+pub(crate) fn moved_pair_image_room(
+    k: &Kernel,
+    before: (&Surface, &Curve),
+    after: (&Surface, &Curve),
+    uv: &Curve,
+    range: [f64; 2],
+    m: [[f64; 4]; 4],
+) -> Result<Option<f64>> {
+    use crate::curve::curve::CurveKind;
+    let [lo, hi] = range;
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return Ok(None);
+    }
+    k.check_cancelled(OP)?;
+    let ((s0, c0), (s1, c1)) = (before, after);
+    let Some(norm) = affine_linear_norm_upper(m).map(Ivl::from) else {
+        return Ok(None);
+    };
+    let curve = if let (CurveKind::Line(_), CurveKind::Line(_)) = (c0.kind(), c1.kind()) {
+        let mut worst = 0.0_f64;
+        for t in range {
+            let Some(room) = moved_line_point_room(k, c0, c1, t, norm, m)? else {
+                return Ok(None);
+            };
+            worst = worst.max(room);
+        }
+        worst
+    } else {
+        let (Some((a0, e0)), Some((a1, e1))) =
+            (exact_curve_data(c0, false)?, exact_curve_data(c1, false)?)
+        else {
+            return Ok(None);
+        };
+        if a0.p != a1.p || a0.n != a1.n || a0.u != a1.u {
+            return Ok(None);
+        }
+        let Some(points) = moved_points_room(&a0.pw, &a1.pw, a0.n, m) else {
+            return Ok(None);
+        };
+        (Ivl::from(points) + norm * Ivl::from(e0) + Ivl::from(e1)).hi
+    };
+    let Some((wn, _)) = exact_curve_data(uv, true)? else {
+        return Ok(None);
+    };
+    let mut probes = Vec::new();
+    for i in 0..TRIM_PROBES {
+        let t = if i + 1 == TRIM_PROBES {
+            hi
+        } else {
+            lo + (hi - lo) * (i as f64) / ((TRIM_PROBES - 1) as f64)
+        };
+        let p = uv.evaluate_point(k, t)?;
+        probes.push(Point2::new(p.x, p.y));
+    }
+    let (Some(net0), Some(net1)) = (
+        NetSurface::of_exact(k, s0, &probes)?,
+        NetSurface::of_exact(k, s1, &probes)?,
+    ) else {
+        return Ok(None);
+    };
+    let (n0, n1) = (&net0.net, &net1.net);
+    if net0.offset.is_some()
+        || net1.offset.is_some()
+        || (n0.p, n0.q, n0.nu, n0.nv) != (n1.p, n1.q, n1.nu, n1.nv)
+        || n0.u != n1.u
+        || n0.v != n1.v
+        || !trim_within_knots(&wn, n1)
+    {
+        return Ok(None);
+    }
+    let Some(net) = n0
+        .nu
+        .checked_mul(n0.nv)
+        .and_then(|count| moved_points_room(&n0.pw, &n1.pw, count, m))
+    else {
+        return Ok(None);
+    };
+    let window = nurbs_uv_box(&wn);
+    let (Some(r0), Some(r1)) = (
+        bisection_residual(k, s0, &net0, window)?,
+        bisection_residual(k, s1, &net1, window)?,
+    ) else {
+        return Ok(None);
+    };
+    let (r0, r1) = (Ivl::from(r0), Ivl::from(r1));
+    let off_net = if same_analytic_shape(s0, s1) {
+        Ivl::from((r1 - r0).hi.max(0.0))
+    } else {
+        norm * r0 + r1
+    };
+    let surface = Ivl::from(net) + off_net;
+    let room = surface.hi.max(curve);
+    Ok(room.is_finite().then_some(room))
+}
+
+/// Whether `a` and `b` are both cylinders, cones, spheres or tori, of the same radii and
+/// semi-angle to the last bit. A cone's semi-angle may have the other sign: a mirrored frame's
+/// axis runs against the image of the old one.
+fn same_analytic_shape(a: &Surface, b: &Surface) -> bool {
+    use crate::surface::implicit::AnalyticSupport as Support;
+    let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
+    match (Support::of(a), Support::of(b)) {
+        (Some(Support::Cylinder { radius: x, .. }), Some(Support::Cylinder { radius: y, .. }))
+        | (Some(Support::Sphere { radius: x, .. }), Some(Support::Sphere { radius: y, .. })) => {
+            same(x, y)
+        }
+        (
+            Some(Support::Cone {
+                base_radius: x,
+                semi_angle_deg: ax,
+                ..
+            }),
+            Some(Support::Cone {
+                base_radius: y,
+                semi_angle_deg: ay,
+                ..
+            }),
+        ) => same(x, y) && same(ax.abs(), ay.abs()),
+        (
+            Some(Support::Torus {
+                major_radius: x,
+                minor_radius: mx,
+                ..
+            }),
+            Some(Support::Torus {
+                major_radius: y,
+                minor_radius: my,
+                ..
+            }),
+        ) => same(x, y) && same(mx, my),
+        _ => false,
+    }
+}
+
+/// [`moved_pair_image_room`]'s distance at `t` between the exact line `c1` and the image by `m`
+/// (of norm at most `norm`) of the exact line `c0`, enclosed; `None` where an end is not.
+fn moved_line_point_room(
+    k: &Kernel,
+    c0: &Curve,
+    c1: &Curve,
+    t: f64,
+    norm: Ivl,
+    m: [[f64; 4]; 4],
+) -> Result<Option<f64>> {
+    let (q0, q1) = (c0.evaluate_point(k, t)?, c1.evaluate_point(k, t)?);
+    let (Some(e0), Some(e1)) = (c0.point_error_bound(t), c1.point_error_bound(t)) else {
+        return Ok(None);
+    };
+    let Some(points) = moved_points_room(&[q0.x, q0.y, q0.z, 1.0], &[q1.x, q1.y, q1.z, 1.0], 1, m)
+    else {
+        return Ok(None);
+    };
+    let slack = Ivl::from(3.0).sqrt() * (norm * Ivl::from(e0) + Ivl::from(e1));
+    Ok(Some((Ivl::from(points) + slack).hi))
+}
+
 /// Not upstream (#19910): an upper bound on the spectral norm of the upper 3x3 block `L` of
 /// `m` ([`moved_pair_data`]): `‖L‖² = λmax(LᵀL) <= 1 + ‖LᵀL - I‖`, and the spectral norm of
 /// the symmetric `LᵀL - I` is at most its Frobenius norm, enclosed. `None` unless finite.
@@ -13886,6 +14067,31 @@ mod tests {
             .collect();
         let net = NetSurface::of(k, s, &probes).unwrap().unwrap();
         (cn, wn, net.net)
+    }
+
+    /// The image of a pair under a mirror is measured only over a proper range: an edge whose
+    /// interval is empty, inside out or not a number is not compared, and does not panic.
+    #[test]
+    fn a_moved_pair_with_a_bad_range_is_not_compared() {
+        let (k, trims) = cylinder_trims();
+        let (s, curve, trim, range) = &trims[0];
+        let same = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let room =
+            |range| moved_pair_image_room(&k, (s, curve), (s, curve), trim, range, same).unwrap();
+        assert!(room(*range).is_some_and(|room| room < 1e-9));
+        for bad in [
+            [range[1], range[0]],
+            [range[0], range[0]],
+            [f64::NAN, range[1]],
+            [range[0], f64::INFINITY],
+        ] {
+            assert!(room(bad).is_none(), "{bad:?}");
+        }
     }
 
     /// #20373: a circle's trims in the UV of its plane caps, with the edge's knots and
