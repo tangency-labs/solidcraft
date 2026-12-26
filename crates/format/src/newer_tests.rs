@@ -57,11 +57,10 @@ fn a_section_that_clashes_with_the_one_written_since_is_named() {
     }
 }
 
-/// Elements that repeat an id or a name share the first one as their partner. A design nobody edited
-/// gets the first element's fields back there and no later one's mixed in, and none is named as lost,
-/// whether the fields of the later ones go together with the first's or clash, one level down too.
+/// Elements that repeat an id or a name are told apart by their place: a design nobody edited gets the
+/// fields of each back in it, whether they go together or clash, one level down too.
 #[test]
-fn elements_that_repeat_an_id_are_not_mixed_into_the_first() {
+fn elements_that_repeat_an_id_each_keep_their_own_fields() {
     let fields = [[json!({"a": 1}), json!({"b": 2}), json!({"c": 3})], [json!({"a": 1}), json!({"a": 2}), json!({"a": 2})]];
     for (key, same) in [("id", json!(1)), ("name", json!("Bolt"))] {
         for x in &fields {
@@ -69,24 +68,188 @@ fn elements_that_repeat_an_id_are_not_mixed_into_the_first() {
                 let element = |x: Option<&Value>| {
                     let own = x.map_or_else(|| json!({}), |x| json!({ "x": x }));
                     let mut element = if deep { json!({ "part": own }) } else { own };
-                    if deep && x.is_none() {
+                    if deep {
                         element["part"]["y"] = json!(1);
                     }
                     element[key] = same.clone();
                     element
                 };
-                let mut file: Vec<Value> = x.iter().map(|x| element(Some(x))).collect();
-                if deep {
-                    file.iter_mut().for_each(|element| element["part"]["y"] = json!(1));
-                }
+                let file = json!({ "items": x.iter().map(|x| element(Some(x))).collect::<Vec<_>>() });
                 let known = json!({"items": [element(None), element(None), element(None)]});
-                let mut said = NewerFile::new("App", &newer());
-                said.compare(&json!({ "items": file }), &known, "placeholder", &[]);
-                let mut saved = known.clone();
-                assert!(said.restore_into(&mut saved).is_empty(), "{key} {x:?} {deep}");
-                assert_eq!(saved, json!({"items": [file[0], element(None), element(None)]}), "{key} {x:?} {deep}");
+                assert_eq!(saved_after(&file, &known, known.clone()), (file.clone(), vec![]), "{key} {x:?} {deep}");
             }
         }
+    }
+    // A field only the second has never goes into the first: a scan's `quality` on its points, and
+    // on its triangles.
+    let file = json!({"columns": [{"name": "quality"}, {"name": "quality", "on": "triangle"}]});
+    let known = json!({"columns": [{"name": "quality"}, {"name": "quality"}]});
+    assert_eq!(saved_after(&file, &known, known.clone()), (file, vec![]));
+}
+
+/// What `written` becomes when `file`, read as `known`, is saved as it, and what couldn't go back.
+fn saved_after(file: &Value, known: &Value, mut written: Value) -> (Value, Vec<String>) {
+    let mut said = NewerFile::new("App", &newer());
+    said.compare(file, known, "placeholder", &[]);
+    let lost = said.restore_into(&mut written);
+    (written, lost)
+}
+
+/// A newer version gave the elements of a list ids, which this one drops: their other unknown fields
+/// are named and go back with the ids, whether the elements have names or not.
+#[test]
+fn fields_beside_an_id_this_version_doesnt_know_are_kept() {
+    for (first, second) in [(json!(5), json!(6)), (json!("a"), json!("b")), (json!(5), json!(5)), (json!(0), json!(1))] {
+        let file = json!({
+            "filters": [{"id": first, "range": [0, 5], "invert": true}, {"id": second, "range": [1, 2]}],
+            "params": [{"id": first, "name": "w", "tint": "red"}, {"id": second, "name": "h", "tint": "blue"}],
+        });
+        let known = json!({"filters": [{"range": [0, 5]}, {"range": [1, 2]}], "params": [{"name": "w"}, {"name": "h"}]});
+        let mut said = NewerFile::new("App", &newer());
+        said.compare(&file, &known, "placeholder", &[]);
+        assert!(said.not_understood.iter().any(|line| line.starts_with("field `filters[") && line.ends_with(".invert`")), "{said:?}");
+        assert!(said.not_understood.contains(&"field `params[h].tint`".to_string()), "{said:?}");
+        assert_eq!(saved_after(&file, &known, known.clone()), (file.clone(), vec![]));
+        // Named elements are found by their names in another order, and with one more before them.
+        let written = json!({"filters": known["filters"], "params": [{"name": "d"}, {"name": "h"}, {"name": "w"}]});
+        let params = json!([{"name": "d"}, file["params"][1], file["params"][0]]);
+        assert_eq!(saved_after(&file, &known, written), (json!({"filters": file["filters"], "params": params}), vec![]));
+    }
+}
+
+/// Elements whose ids are text, as a sketch's curves have, are found by them: the fields of one stay
+/// with it when another was deleted, and don't go to one made since in its place.
+#[test]
+fn elements_with_text_ids_keep_their_fields_through_edits() {
+    let file = json!({"curves": [{"id": "c1", "r": 1, "ink": "red"}, {"id": "c2", "r": 2, "ink": "blue"}]});
+    let known = json!({"curves": [{"id": "c1", "r": 1}, {"id": "c2", "r": 2}]});
+    let written = json!({"curves": [{"id": "c2", "r": 7}, {"id": "c3", "r": 1}]});
+    let saved = json!({"curves": [{"id": "c2", "r": 7, "ink": "blue"}, {"id": "c3", "r": 1}]});
+    assert_eq!(saved_after(&file, &known, written), (saved, vec![]));
+}
+
+/// A sketch's equation records, found by the curve each places, keep their fields when they are
+/// edited, moved, deleted and added to. Another list's `curve` is a setting and tells nothing apart.
+#[test]
+fn equation_records_keep_their_fields_by_their_curves() {
+    let record = |curve: &str, y: &str, later: Option<&str>| {
+        let mut record = json!({"degrees": {"curve": curve, "y": y}});
+        if let Some(later) = later {
+            record["degrees"]["later"] = json!(later);
+        }
+        record
+    };
+    let file = json!({"equations": [record("w1", "t", Some("a")), record("w2", "t", Some("b")), record("w3", "t", None)]});
+    let known = json!({"equations": [record("w1", "t", None), record("w2", "t", None), record("w3", "t", None)]});
+    // `w1` edited and so moved to the end, `w3` deleted, `w4` made.
+    let written = json!({"equations": [record("w2", "t", None), record("w4", "t", None), record("w1", "2 * t", None)]});
+    let saved = json!({"equations": [record("w2", "t", Some("b")), record("w4", "t", None), record("w1", "2 * t", Some("a"))]});
+    assert_eq!(saved_after(&file, &known, written), (saved, vec![]));
+    // Two records of one curve can't be told apart by it, and `w1` was deleted, its field with it.
+    let written = json!({"equations": [record("w2", "t", None), record("w2", "3 * t", None)]});
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element w2 of `equations`".into()]));
+
+    let file = json!({"stops": [{"curve": "w1", "at": 1, "later": "a"}, {"curve": "w2", "at": 2}]});
+    let known = json!({"stops": [{"curve": "w1", "at": 1}, {"curve": "w2", "at": 2}]});
+    let written = json!({"stops": [{"curve": "w2", "at": 1}, {"curve": "w1", "at": 2}]});
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element 0 of `stops`".into()]));
+}
+
+/// The fields of an element known only by its place go back while it is as it was read there. One
+/// edited, replaced, moved or shifted since can't be told for certain: its fields are named, and no
+/// other element gets them.
+#[test]
+fn fields_of_an_element_that_cant_be_told_are_named() {
+    let file = json!({"filters": [{"on": "x", "range": [0, 5], "invert": true}, {"on": "y", "range": [1, 2]}]});
+    let known = json!({"filters": [{"on": "x", "range": [0, 5]}, {"on": "y", "range": [1, 2]}]});
+    let (x, y) = (known["filters"][0].clone(), known["filters"][1].clone());
+    let edited = json!({"on": "x", "range": [0, 6]});
+    let filled = json!({"on": "x", "range": [0, 5], "min": 1});
+    for list in [json!([edited, y]), json!([y, x]), json!([y]), json!([y, edited]), json!([{"on": "z"}, y]), json!([filled, y])] {
+        let written = json!({ "filters": list });
+        assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element 0 of `filters`".to_string()]));
+    }
+    // The other one edited costs nothing.
+    let (saved, lost) = saved_after(&file, &known, json!({"filters": [x, {"on": "y", "range": [1, 3]}]}));
+    assert_eq!((&saved["filters"][0], lost), (&file["filters"][0], vec![]));
+
+    // Edited, or the last one deleted and one added: the file looks the same, so the fields are named.
+    let file = json!({"holes": [{"d": 1}, {"d": 2, "fit": "H7"}]});
+    let known = json!({"holes": [{"d": 1}, {"d": 2}]});
+    let written = json!({"holes": [{"d": 1}, {"d": 3}]});
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element 1 of `holes`".to_string()]));
+
+    // Two that differ only far down a long list, swapped.
+    let (long, other): (Vec<usize>, Vec<usize>) = ((0..100).collect(), (0..99).chain([7]).collect());
+    let file = json!({"paths": [{"at": long, "ink": "red"}, {"at": other}]});
+    let known = json!({"paths": [{"at": long}, {"at": other}]});
+    let written = json!({"paths": [{"at": other}, {"at": long}]});
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element 0 of `paths`".to_string()]));
+}
+
+/// Of elements that read alike, one can have moved to the place of another that was deleted. Their
+/// fields go back only while each of those places holds one like it.
+#[test]
+fn fields_of_elements_that_read_alike_are_named_when_one_may_have_moved() {
+    let file = json!({"holes": [{"d": 1, "fit": "H7"}, {"d": 1, "fit": "H8"}, {"d": 2}]});
+    let known = json!({"holes": [{"d": 1}, {"d": 1}, {"d": 2}]});
+    let written = json!({"holes": [{"d": 1}, {"d": 2}, {"d": 3}]});
+    let lost = vec!["unread fields of element 0 of `holes`".to_string(), "unread fields of element 1 of `holes`".to_string()];
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, lost));
+    // Another one edited leaves them where they are.
+    let (saved, lost) = saved_after(&file, &known, json!({"holes": [{"d": 1}, {"d": 1}, {"d": 3}]}));
+    assert_eq!((&saved["holes"][0], &saved["holes"][1], lost), (&file["holes"][0], &file["holes"][1], vec![]));
+}
+
+/// A container keeps a mesh's lists in a part, so they are empty in the file's record and full in the
+/// design's, or the other way round. That is no edit.
+#[test]
+fn lists_a_container_keeps_in_a_part_are_no_edit() {
+    let in_part = json!({"size": 2, "at": [], "mesh_part": "blobs/1"});
+    let plain = json!({"size": 2, "at": [1, 2, 3]});
+    for (from, read, to) in [(&in_part, json!({"size": 2, "at": []}), &plain), (&plain, plain.clone(), &in_part)] {
+        let mut file = from.clone();
+        file["glow"] = json!(1);
+        let mut said = NewerFile::new("App", &newer());
+        said.compare(&json!({"meshes": [file]}), &json!({"meshes": [read]}), "placeholder", &["mesh_part"]);
+        assert_eq!(said.not_understood, ["field `meshes[0].glow`"]);
+        let mut kept = to.clone();
+        kept["glow"] = json!(1);
+        let mut saved = json!({ "meshes": [to] });
+        assert!(said.restore_into(&mut saved).is_empty());
+        assert_eq!(saved, json!({ "meshes": [kept] }));
+        let mut edited = json!({ "meshes": [to] });
+        edited["meshes"][0]["size"] = json!(3);
+        assert_eq!(said.restore_into(&mut edited), ["unread fields of element 0 of `meshes`"]);
+    }
+}
+
+/// What couldn't go back says which record it was in.
+#[test]
+fn fields_that_cant_go_back_are_named_with_the_records_around_them() {
+    let file = json!({"features": [{"id": 7, "name": "Pad", "holes": [{"d": 1, "fit": "H7"}]}, {"id": 8, "holes": [{"d": 1, "fit": "H7"}]}]});
+    let known = json!({"features": [{"id": 7, "name": "Pad", "holes": [{"d": 1}]}, {"id": 8, "holes": [{"d": 1}]}]});
+    let written = json!({"features": [{"id": 7, "name": "Pad", "holes": [{"d": 2}]}, {"id": 8, "holes": [{"d": 2}]}]});
+    let lost =
+        vec!["unread fields of element 0 of `features[Pad].holes`".to_string(), "unread fields of element 0 of `features[8].holes`".to_string()];
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, lost));
+}
+
+/// The fields of an element known by its name are named when no element has the name any more and
+/// one has a new name, which may be the same element renamed. With no new name it was deleted.
+#[test]
+fn fields_of_a_renamed_element_are_named() {
+    let file = json!({"params": [{"name": "w", "tint": "red"}, {"name": "h"}]});
+    let known = json!({"params": [{"name": "w"}, {"name": "h"}]});
+    let named = vec!["unread fields of element w of `params`".to_string()];
+    for (list, lost) in [
+        (json!([{"name": "width"}, {"name": "h"}]), named.clone()),
+        (json!([{"name": "h"}]), vec![]),
+        (json!([{"name": "width"}]), named.clone()),
+        (json!([{"name": "w"}, {"name": "h"}, {"name": "w"}]), named),
+    ] {
+        let written = json!({ "params": list });
+        assert_eq!(saved_after(&file, &known, written.clone()), (written, lost));
     }
 }
 
@@ -119,18 +282,6 @@ fn unreadable_sections_are_left_out_and_kept() {
     assert_eq!(saved, json!({"name": "A", "good": 1, "bad": 2}));
 }
 
-/// The element a search from the start of `list` finds for `anchor`, as each element looked for
-/// its partner before lists were indexed. That is the first with the anchor's id, or the first
-/// with its name, or the one at its place while the list keeps its length.
-fn first_match(list: &[Value], anchor: &Anchor) -> Option<usize> {
-    match anchor {
-        Anchor::Id(id) => list.iter().position(|x| x.get("id").and_then(Value::as_u64) == Some(*id)),
-        Anchor::Name(name) => list.iter().position(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str())),
-        Anchor::Index { at, of } => (list.len() == *of && *at < list.len()).then_some(*at),
-        Anchor::Curve(curve) => list.iter().position(|x| curve_of(x) == Some(curve.as_str())),
-    }
-}
-
 /// `len` elements from `seed` that repeat ids and names, lack them, have both, or have an id or a
 /// name that anchors nothing (a negative or text id, a number for a name), with ids and names
 /// below `spread`. Each has a field `x` that the read lists below leave out.
@@ -150,138 +301,6 @@ fn mixed_list(seed: &mut u64, len: usize, spread: u64) -> Vec<Value> {
             }
         })
         .collect()
-}
-
-/// The anchor comparing gives `element`, at `at` in a list of `of`.
-fn anchor_at(element: &Value, at: usize, of: usize) -> Anchor {
-    anchor_of(element).unwrap_or(Anchor::Index { at, of })
-}
-
-/// Each element of a list gets the partner a search from the start finds, now that a list is
-/// indexed instead of searched for each element. The lists repeat ids and names, miss some, have
-/// elements with both, and anchor by place the elements that have neither. A list longer than
-/// [`SEARCHED_LEN`] is indexed once the first element looks in it by id or name, and not before,
-/// and a shorter one never.
-#[test]
-fn each_element_gets_the_partner_a_search_from_the_start_finds() {
-    let mut seed = 7;
-    // Found by id, by name, by place, and not found.
-    let mut seen = [0usize; 4];
-    for (raw_len, known_len) in [(0, 5), (5, 0), (1, 1), (8, 8), (12, 9), (40, 40), (64, 23), (300, 300)] {
-        for _ in 0..20 {
-            let raw = mixed_list(&mut seed, raw_len, 8);
-            let known = mixed_list(&mut seed, known_len, 6);
-            let (mut lists, mut partners, mut by_id_or_name) = (Lists::default(), None, false);
-            for (at, element) in raw.iter().enumerate() {
-                let anchor = anchor_at(element, at, raw.len());
-                let found = lists.find(&mut partners, &known, &anchor);
-                assert_eq!(found, first_match(&known, &anchor), "{anchor:?} in {known:?}");
-                by_id_or_name |= !matches!(anchor, Anchor::Index { .. });
-                let indexed = by_id_or_name && known.len() > SEARCHED_LEN;
-                assert_eq!(partners.is_some(), indexed, "{anchor:?} in {}", known.len());
-                assert_eq!(lists.indexed, usize::from(indexed));
-                let kind = match (&anchor, found) {
-                    (_, None) => 3,
-                    (Anchor::Id(_), _) => 0,
-                    (Anchor::Name(_), _) => 1,
-                    (Anchor::Index { .. } | Anchor::Curve(_), _) => 2,
-                };
-                seen[kind] += 1;
-            }
-        }
-    }
-    assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
-}
-
-/// The comparison as it was before lists were indexed, copied from it. Each element searched its
-/// list from the start ([`first_match`]), and each path was written out whole. The placeholder
-/// and container fields, which these tests don't use, are left out.
-fn vanished_before(raw: &Value, known: &Value, path: &str, paths: &mut Vec<String>) -> Option<Kept> {
-    match (raw, known) {
-        (Value::Object(raw), Value::Object(known)) => {
-            let mut kept = BTreeMap::new();
-            for (key, value) in raw {
-                if path.is_empty() && matches!(key.as_str(), "format" | "format_pending") {
-                    continue;
-                }
-                let inner = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
-                match known.get(key) {
-                    None => {
-                        if !looks_default(value) {
-                            paths.push(format!("field `{inner}`"));
-                        }
-                        kept.insert(key.clone(), Kept::Field(value.clone()));
-                    }
-                    Some(known) => {
-                        if let Some(k) = vanished_before(value, known, &inner, paths) {
-                            kept.insert(key.clone(), k);
-                        }
-                    }
-                }
-            }
-            (!kept.is_empty()).then_some(Kept::Fields(kept))
-        }
-        (Value::Array(raw), Value::Array(known)) => {
-            let mut items = Vec::new();
-            for (at, element) in raw.iter().enumerate() {
-                let anchor = anchor_at(element, at, raw.len());
-                let Some(partner) = first_match(known, &anchor).and_then(|place| known.get(place)) else { continue };
-                let label = match (element.get("name").and_then(Value::as_str), &anchor) {
-                    (Some(name), _) => format!("{path}[{name}]"),
-                    (None, Anchor::Id(id)) => format!("{path}[{id}]"),
-                    _ => format!("{path}[{at}]"),
-                };
-                if let Some(k) = vanished_before(element, partner, &label, paths) {
-                    items.push((anchor, k));
-                }
-            }
-            (!items.is_empty()).then_some(Kept::Items(items))
-        }
-        _ => None,
-    }
-}
-
-/// Putting kept fields back as it was before lists were indexed, copied from it. `moved` counts the
-/// elements that found their partner somewhere else than in the list as it was when this put
-/// started on it, because a name was put back into an earlier element.
-fn apply_before(kept: &Kept, value: &mut Value, path: &str, lost: &mut Vec<String>, moved: &mut usize) {
-    match kept {
-        Kept::Field(_) => {}
-        Kept::Fields(fields) => {
-            let Some(object) = value.as_object_mut() else {
-                lost.push(format!("field `{path}`"));
-                return;
-            };
-            for (key, sub) in fields {
-                let inner = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
-                match (sub, object.get_mut(key)) {
-                    (Kept::Field(v), None) => {
-                        object.insert(key.clone(), v.clone());
-                    }
-                    (Kept::Field(_), Some(_)) => {}
-                    (sub, Some(inner_value)) => apply_before(sub, inner_value, &inner, lost, moved),
-                    (Kept::Items(_), None) => {}
-                    (_, None) => lost.push(format!("field `{inner}`")),
-                }
-            }
-        }
-        Kept::Items(items) => {
-            let Some(list) = value.as_array_mut() else {
-                lost.push(format!("field `{path}`"));
-                return;
-            };
-            let first = list.clone();
-            for (anchor, sub) in items {
-                let place = first_match(list, anchor);
-                *moved += usize::from(place != first_match(&first, anchor));
-                match (place.and_then(|at| list.get_mut(at)), anchor) {
-                    (Some(element), _) => apply_before(sub, element, path, lost, moved),
-                    (None, Anchor::Index { at, .. }) => lost.push(format!("element {at} of `{path}`")),
-                    (None, _) => {}
-                }
-            }
-        }
-    }
 }
 
 /// The next number from `seed`.
@@ -329,139 +348,76 @@ fn read_of(raw: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// `known` as this build writes it after an edit, from `seed`. Some of its lists lost their last
-/// element, so their places no longer tell.
-fn written_of(seed: &mut u64, known: &[Value]) -> Vec<Value> {
-    let mut list: Vec<Value> = known
-        .iter()
-        .map(|element| match element {
-            Value::Object(fields) => {
-                let mut written = fields.clone();
-                if let Some(Value::Array(inner)) = fields.get("s") {
-                    written.insert("s".into(), Value::Array(written_of(seed, inner)));
-                }
-                Value::Object(written)
-            }
-            other => other.clone(),
-        })
-        .collect();
-    if next(seed).is_multiple_of(3) {
-        list.pop();
-    }
-    list
-}
-
-/// Comparing and saving keep, name and put back what they did when each element searched its
-/// list from the start. The lists hold lists, their elements repeat ids and names (so many share
-/// one partner and the lists it holds), saving puts names back that later elements look for, and
-/// some lists are one element shorter when saved.
+/// A file nobody edited saves back as it was, every field in its place, whatever its lists hold: ids and
+/// names that repeat, are missing or tell nothing, names that reading dropped, and lists in them.
 #[test]
-fn comparing_and_saving_do_what_searching_each_list_from_the_start_did() {
+fn an_unedited_file_saves_back_whole() {
     let mut seed = 11;
-    let (mut kept, mut lost, mut moved) = (0, 0, 0);
+    let mut kept = 0;
     for len in [1, 2, 7, 30, 120] {
         for _ in 0..30 {
             let raw = nested_list(&mut seed, len, 6, 2);
-            let known = read_of(&raw);
-            let saved = written_of(&mut seed, &known);
-            let (file, known, saved) = (json!({ "items": raw }), json!({ "items": known }), json!({ "items": saved }));
-            let mut paths = Vec::new();
-            let before = vanished_before(&file, &known, "", &mut paths);
-            let mut said = NewerFile::new("App", &newer());
-            said.compare(&file, &known, "placeholder", &[]);
-            assert_eq!(said.kept, before);
-            assert_eq!(said.not_understood, paths);
-            let (mut expected, mut written, mut not_back) = (saved.clone(), saved, Vec::new());
-            if let Some(k) = &before {
-                apply_before(k, &mut expected, "", &mut not_back, &mut moved);
-            }
-            assert_eq!(said.restore_into(&mut written), not_back);
-            assert_eq!(written, expected);
-            kept += usize::from(before.is_some());
-            lost += not_back.len();
+            let (file, known) = (json!({ "items": raw }), json!({ "items": read_of(&raw) }));
+            kept += usize::from(file != known);
+            assert_eq!(saved_after(&file, &known, known.clone()), (file, vec![]));
         }
     }
-    assert!(kept > 0 && lost > 0 && moved > 0, "{kept} {lost} {moved}");
+    assert!(kept > 0);
 }
 
-/// A list that many elements share as their partner, because they repeat its element's id, is
-/// indexed once when comparing and once when saving, not once for each of them. That keeps it as
-/// fast as one element looking in it. A name put back into it for one element is then found when
-/// the next element that shares it looks in it, as a search from the start found it.
+/// After elements were deleted, moved, edited and copied, no element gets another's fields, and each
+/// that is still there without its own is named. `k` tells which element of the file one is, and `x`,
+/// which reading drops, says the same.
 #[test]
-fn a_list_many_elements_share_is_indexed_once() {
-    // Each element compares its own `s` with the first element's, which is long. Some of theirs
-    // are empty, and some look for its last element.
-    let mut raw = vec![json!({"id": 0, "s": (0..300).map(|i| json!({"id": i, "x": 1})).collect::<Vec<_>>()})];
-    raw.extend((1..200).map(|i| match i % 3 {
-        0 => json!({"id": 0, "s": []}),
-        1 => json!({"id": 0, "s": [{"id": 299, "x": i}]}),
-        _ => json!({"id": 0, "x": i}),
-    }));
-    let read = read_of(&raw);
-    let (file, known) = (json!({ "items": raw }), json!({ "items": read }));
-    let mut paths = Vec::new();
-    let before = vanished_before(&file, &known, "", &mut paths);
-    let mut walk = Compare::new("placeholder", &[]);
-    let kept = vanished(&file, &known, &TOP, &mut walk);
-    // `items`, and the first element's `s`.
-    assert_eq!(walk.lists.indexed, 2);
-    assert_eq!(kept, before);
-    assert_eq!(walk.named.lines, paths);
-    let Some(kept) = kept else { panic!("nothing kept") };
-    let (mut written, mut expected, mut not_back) = (known.clone(), known.clone(), Vec::new());
-    let mut put = Restore::default();
-    apply(&kept, &mut written, &TOP, false, &mut put);
-    assert_eq!(put.lists.indexed, 2);
-    apply_before(&kept, &mut expected, "", &mut not_back, &mut 0);
-    assert_eq!(written, expected);
-    assert_eq!(put.named.lines, not_back);
-
-    // Both elements share the first one's `s`, which is long enough to be indexed. The first puts
-    // the name `a` back into its first element, so the second's `x` finds that one and stays out,
-    // since it already has an `x`.
-    let more: Vec<Value> = (10..10 + SEARCHED_LEN as u64).map(|id| json!({ "id": id })).collect();
-    let s = |head: [Value; 2]| Value::Array(head.into_iter().chain(more.iter().cloned()).collect());
-    let file = json!({"items": [
-        {"id": 1, "s": s([json!({"id": 5, "name": "a", "x": 1}), json!({"name": "a"})])},
-        {"id": 1, "s": [{"name": "a", "x": 2}]},
-    ]});
-    let known = json!({"items": [{"id": 1, "s": s([json!({"id": 5}), json!({"name": "a"})])}, {"id": 1, "s": [{"name": "a"}]}]});
-    let mut said = NewerFile::new("App", &newer());
-    said.compare(&file, &known, "placeholder", &[]);
-    assert_eq!(said.not_understood, ["field `items[1].s[a].name`", "field `items[1].s[a].x`", "field `items[1].s[a].x`"]);
-    let mut saved = known.clone();
-    assert!(said.restore_into(&mut saved).is_empty());
-    let first = s([json!({"id": 5, "name": "a", "x": 1}), json!({"name": "a"})]);
-    assert_eq!(saved, json!({"items": [{"id": 1, "s": first}, {"id": 1, "s": [{"name": "a"}]}]}));
-}
-
-/// A list is indexed only when an element looks in it by its id or name and it is longer than
-/// [`SEARCHED_LEN`], when comparing and when saving. Lists of numbers, lists whose elements are
-/// told apart by place and short lists, which most of a design's lists are, take no index and no
-/// room in the store.
-#[test]
-fn only_long_lists_looked_in_by_id_or_name_are_indexed() {
-    let points: Vec<Value> = (0..50).map(|i| json!({"at": [i, 0, 1], "x": i})).collect();
-    let mut long: Vec<Value> = (0..=SEARCHED_LEN).map(|i| json!({"id": i, "size": [1, 2], "x": 1})).collect();
-    long.push(json!({"name": "b", "x": 2}));
-    let short = vec![json!({"id": 7, "x": 1}), json!({"name": "c", "x": 1})];
-    let pairs = vec![json!([0, 0]); 40];
-    let file = json!({"points": points, "pairs": pairs, "long": long, "short": short});
-    let known = json!({"points": read_of(&points), "pairs": pairs, "long": read_of(&long), "short": read_of(&short)});
-    let mut walk = Compare::new("placeholder", &[]);
-    let kept = vanished(&file, &known, &TOP, &mut walk);
-    // `long` alone.
-    assert_eq!((walk.lists.indexed, walk.lists.partners.len()), (1, 1));
-    let mut paths = Vec::new();
-    assert_eq!(kept, vanished_before(&file, &known, "", &mut paths));
-    assert_eq!(walk.named.lines, paths);
-    let Some(kept) = kept else { panic!("nothing kept") };
-    let mut written = known.clone();
-    let mut put = Restore::default();
-    apply(&kept, &mut written, &TOP, false, &mut put);
-    assert_eq!((put.lists.indexed, put.lists.partners.len()), (1, 1));
-    assert_eq!(written, file);
+fn no_edit_puts_a_field_into_another_element() {
+    let mut seed = 23;
+    let (mut back, mut missing) = (0, 0);
+    for len in [2, 5, 12, 40] {
+        for _ in 0..60 {
+            let mut raw = mixed_list(&mut seed, len, 9);
+            for (at, element) in raw.iter_mut().enumerate().filter(|(_, element)| element.is_object()) {
+                element["k"] = json!(at);
+                element["e"] = json!(1);
+            }
+            let known = read_of(&raw);
+            let mut written = known.clone();
+            let mut any = |of: usize| next(&mut seed) as usize % of;
+            for _ in 0..any(3) {
+                written.remove(any(written.len()));
+                if written.is_empty() {
+                    break;
+                }
+            }
+            if !written.is_empty() {
+                let (a, b, edited, copied) = (any(written.len()), any(written.len()), any(written.len()), any(written.len()));
+                if any(2) == 0 {
+                    written.swap(a, b);
+                }
+                if written[edited].is_object() {
+                    written[edited]["e"] = json!(2);
+                }
+                let mut copy = written[copied].clone();
+                if any(2) == 0 && copy.is_object() {
+                    copy["k"] = json!(1000);
+                    written.push(copy);
+                }
+            }
+            let (saved, lost) = saved_after(&json!({ "items": raw }), &json!({ "items": known }), json!({ "items": written }));
+            let mut without = 0;
+            for element in saved["items"].as_array().unwrap().iter().filter(|element| element.is_object()) {
+                match element.get("x") {
+                    Some(x) => {
+                        assert_eq!(*x, element["k"], "{raw:?} {written:?}");
+                        back += 1;
+                    }
+                    None => without += usize::from(element["k"] != 1000),
+                }
+            }
+            assert!(lost.len() >= without, "{lost:?} {raw:?} {written:?}");
+            missing += without;
+        }
+    }
+    assert!(back > 0 && missing > 0, "{back} {missing}");
 }
 
 /// Putting the elements left out of a top-level list back as it was before their names were
@@ -585,7 +541,7 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
     if let Some(Value::Array(list)) = saved.get_mut(&key) {
         list.pop();
     }
-    let mut expected: Vec<String> = (0..15).map(|i| format!("element {i} of `{key}`")).collect();
+    let mut expected: Vec<String> = (0..15).map(|i| format!("unread fields of element {i} of `{key}`")).collect();
     expected.push("5 more fields or elements".into());
     assert_eq!(said.restore_into(&mut saved), expected);
 
