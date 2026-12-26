@@ -2810,6 +2810,7 @@ mod join_beside_chamfered_bore;
 mod join_copies_saved;
 mod join_cylinder_sliver_saved;
 mod join_targets_merged_saved;
+mod join_pieces_copied;
 mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;

@@ -10,6 +10,7 @@ use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::{AxisRef, Feature, FeatureKind, Mat, PART_SCOPE, PlaneRef};
 
 use super::CommandSpec;
+use super::component_clone::split_off;
 use crate::params::{bad, move3, name_or_id_values};
 use crate::schema::timeline_clipboard::{CopyParams, CopyResult, PasteError, PasteParams, PasteResult, Pasted};
 use crate::schema::{TypedContract, output_schema_for};
@@ -71,6 +72,8 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let names: Vec<String> = copied.iter().map(|f| f.name.clone()).collect();
     s.copied_profiles = copied_profiles(s, &copied);
     s.clipboard_ups = up_frames(s, &copied);
+    let pieces = |f: &solidcraft_doc::Feature| s.model.result(f.id).map(|r| (f.id, split_off(&r.state, f.id)));
+    s.clipboard_splits = copied.iter().filter_map(pieces).filter(|(_, pieces)| !pieces.is_empty()).collect();
     s.clipboard = copied;
     s.clipboard_doc = Some(s.doc.clone());
     s.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of_features(s)));
@@ -174,6 +177,29 @@ fn up_frame(s: &Session, f: &solidcraft_doc::Feature) -> Option<(u64, solidcraft
     Some((body.feature, solidcraft_doc::mat_inverse(&carried)?))
 }
 
+/// Name the pieces that copied joins split off after those of the same targets. A join reads its
+/// `split_names` in the order the model has its targets, which can be another one for the copy: a
+/// target that was not copied comes before one that was, whichever was made first. `joins` has the
+/// pieces' names by join, each with its target, as the copy calls them; `s` is evaluated.
+pub(in crate::cmd) fn name_pieces_by_target(s: &mut Session, joins: &[(u64, Vec<(String, String)>)]) {
+    for (id, pieces) in joins {
+        let Some(result) = s.model.result(*id) else { continue };
+        let mut left: Vec<&(String, String)> = pieces.iter().collect();
+        let names: Vec<String> = split_off(&result.state, *id)
+            .iter()
+            .map(|(_, target)| left.iter().position(|(_, of)| of == target).map(|at| left.remove(at).0.clone()).unwrap_or_default())
+            .collect();
+        let stored = s.doc.feature(*id).map(|f| f.split_names.as_slice()).unwrap_or_default();
+        if names.is_empty() || stored.starts_with(&names) {
+            continue;
+        }
+        if let Some(f) = s.doc_mut().feature_mut(*id) {
+            f.split_names = names;
+        }
+        s.refresh();
+    }
+}
+
 /// What a pasted feature's exact face attachment follows: the paste's move and the bodies it copies.
 struct AnchorPaste<'a> {
     cmd: &'a str,
@@ -220,7 +246,8 @@ impl AnchorPaste<'_> {
 /// later features that name it, and the body is renamed.
 pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
     let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
-    let mut names: std::collections::BTreeSet<String> = later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).cloned()).collect();
+    let mut names: std::collections::BTreeSet<String> =
+        later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).cloned()).collect();
     // A Frame Member keeps the names its lines' bodies are given with the feature's own settings.
     for f in later {
         if let FeatureKind::FrameMember { names: given, .. } = &f.kind {
@@ -383,6 +410,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // original parameter (an offset's instances), and each gets its own.
     let mut fresh_params: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut made = Vec::new();
+    // The pieces the pasted joins are to split off, by join.
+    let mut splits: Vec<(u64, Vec<(String, String)>)> = Vec::new();
     let renames = s.clipboard_doc.as_ref().map(|copied| copied.body_renames_to(&s.doc)).unwrap_or_default();
     let mut turned: Vec<Turned> = Vec::new();
     for f in feats {
@@ -525,6 +554,20 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 name
             })
             .collect();
+        // Nor are the pieces a join split off its targets among them: they count as made by the
+        // feature that made the target, and are named in the join's `split_names`.
+        // As they were when the join was copied: that is how the features copied with it name them.
+        let mut split: Vec<(String, String)> = Vec::new();
+        for (piece, target) in s.clipboard_splits.get(&f.id).into_iter().flatten() {
+            // A later join can split off the same piece again.
+            let name = bodies.get(piece).cloned().unwrap_or_else(|| solidcraft_doc::copy_name(piece, |n| used.contains(n)));
+            used.insert(name.clone());
+            for piece in [Some(piece), renames.get(piece)].into_iter().flatten() {
+                bodies.insert(piece.clone(), name.clone());
+            }
+            let target = bodies.get(target).or_else(|| renames.get(target)).unwrap_or(target);
+            split.push((name, target.clone()));
+        }
         let outputs = if f.body_names.is_empty() { built.clone() } else { f.body_names.clone() };
         // A later feature names a body as the model shows it, and that is not always the name stored
         // on the feature: solids that share a label are stored as `X`, `X`, `X` and shown as `X`,
@@ -632,6 +675,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // design and Paste New keep them.
             nf.keep_removed = f.keep_removed;
             nf.kept_names = kept_names;
+            nf.split_names = split.iter().map(|(name, _)| name.clone()).collect();
             nf.touching = f.touching;
             nf.suppressed = f.suppressed;
             for (old, new) in f.param_names.iter().zip(&nf.param_names).filter(|(old, new)| !old.is_empty() && !new.is_empty()) {
@@ -644,6 +688,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
         }
         sketches.insert(f.id, id);
+        if !split.is_empty() {
+            splits.push((id, split));
+        }
         if let Some(before) = s.copied_profiles.get(&f.id) {
             turned.push(Turned { id, original: f.kind.clone(), before: before.clone(), moved: m });
         }
@@ -695,6 +742,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.refresh();
     keep_axes_with_profiles(s, &turned);
+    // After that: a pasted revolve has the pieces of its copy only with its axis in place.
+    name_pieces_by_target(s, &splits);
     let errors: Vec<PasteError> = made
         .iter()
         .map(|m| m.id)
