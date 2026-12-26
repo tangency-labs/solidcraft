@@ -11,6 +11,7 @@
 //! | [`closure_traversal_from_both_sides`] | `ClosureTraversalFromBothSides` (fork tangency-labs/smlib@69c5198, WR-584) |
 //! | [`remove_shell`], [`faceuse_shell_replacement`] | `RemoveShell`, `FaceuseShellReplacement` |
 //! | [`shell_traversal`], `shell_connectivity` (private) | `ShellTraversal`, `sm_ShellConnectivity` |
+//! | `whole_shell_from` (crate) | not upstream: `FaceuseTraversal` ended when it has found all a shell holds |
 //! | `shell_traversal_to_vertices` (crate) | not upstream: `ShellTraversal` ended when the vertices it is asked about are marked |
 //! | [`is_inner_shell`] | `IsInnerShell`, `IsOdd` |
 //! | [`has_lamina_edge`] | `SmFace::HasLaminaEdge` (CO-PORTED, `topology.face_p3`; re-exported there) |
@@ -38,9 +39,10 @@
 //! Existing co-ported accessors are reused.
 //! `ClosureTraversalFromBothSides` is not in the pinned upstream: it is the fork's
 //! (tangency-labs/smlib@69c5198), used by `SmBrep::TestClosureSplitRegion` in place of
-//! `ClosureTraversal` (WR-584). Its `std::unordered_map` side table becomes a vector indexed by face-use
-//! arena slot (lookups only, as the fork; no iteration).
+//! `ClosureTraversal` (WR-584). Its `std::unordered_map` side table becomes an ordered map of the face
+//! uses reached (lookups only, as the fork; no iteration).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use cad_geom::interval::Ivl;
@@ -615,10 +617,12 @@ pub fn closure_traversal(
 
 /// `ClosureTraversalFromBothSides` (fork tangency-labs/smlib@69c5198, WR-584):
 /// [`closure_traversal`]'s answer, found by two breadth-first searches through edge-use
-/// radials, one from `start` and one from its mate, expanding one face use of each in
-/// turn. The searches meet (the mate is reachable: not closed) or one side runs out
-/// first (closed). Visits at most twice the face uses on the smaller side; marks
-/// nothing and claims no mark. A face with a lamina edge is not closed. Not the fork:
+/// radials, one from `start` and one from its mate, taking one edge use of each in turn.
+/// The searches meet (the mate is reachable: not closed) or one side runs out first
+/// (closed). Neither side takes more than one edge use beyond those of the smaller side;
+/// marks nothing and claims no mark. A face with a lamina edge is not closed. Not the fork:
+/// it takes a whole face use in turn, which reads the rims of every hole in a plate each
+/// time a cut closes one more (solidcraft#35333). Not the fork either:
 /// a missing radial or radial face use on an edge use the search expands fails, as in
 /// [`closure_traversal`]'s walk, where the fork skips it and could report a broken
 /// shell closed. In `TestClosureSplitRegion` the search runs before anything is added.
@@ -635,64 +639,127 @@ pub fn closure_traversal_from_both_sides(b: &Brep, start: FaceuseId) -> Result<b
     }
     let mate = link(b.faceuse(start)?.mate, NO_FACEUSE_MATE)?;
 
-    // the side (0 = from the face use, 1 = from its mate) each visited face use was
-    // reached from, by arena slot
-    let mut side: Vec<Option<usize>> = Vec::new();
-    let set_side = |side: &mut Vec<Option<usize>>, fu: FaceuseId, k: usize| {
-        let i = fu.index() as usize;
-        if side.len() <= i {
-            side.resize(i + 1, None);
-        }
-        if let Some(slot) = side.get_mut(i) {
-            *slot = Some(k);
-        }
-    };
-    set_side(&mut side, start, 0);
-    set_side(&mut side, mate, 1);
-
-    // a breadth-first queue per side: the face uses still to expand are [head[k], len)
-    let mut queue: [Vec<FaceuseId>; 2] = [vec![start], vec![mate]];
-    let mut head = [0usize; 2];
-
+    let mut sides = [SideWalk::new(start), SideWalk::new(mate)];
+    // the side (0 = from the face use, 1 = from its mate) each face use was reached from
+    let mut reached = BTreeMap::from([(start, 0_usize), (mate, 1)]);
     loop {
-        for k in 0..2 {
-            let (Some(q), Some(h)) = (queue.get(k), head.get_mut(k)) else {
-                return Err(SolidError::invalid_input(OP, "closure search side"));
-            };
-            // this side has nothing left: its component does not hold the other start
-            let Some(&fu) = q.get(*h) else {
+        for (k, side) in sides.iter_mut().enumerate() {
+            // a side with nothing left: its component does not hold the other start
+            let Some(edgeuse) = side.next_edgeuse(b)? else {
                 return Ok(true);
             };
-            *h += 1;
-
-            // for every faceuse->loopuse->edgeuse: the edgeuse's radial neighbour's faceuse
-            let mut found = Vec::new();
-            let mut met = false;
-            for &lu in &b.faceuse(fu)?.loopuses {
-                for_each_loopuse_edgeuse(b, lu, |edgeuse| {
-                    // a missing link fails, as in faceuse_traversal (the fork skips it)
-                    let radial = link(eu::radial(b, edgeuse)?, NO_RADIAL)?;
-                    let neighbor = link(eu::faceuse(b, radial)?, NO_RADIAL_FACEUSE)?;
-                    match side.get(neighbor.index() as usize).copied().flatten() {
-                        None => {
-                            set_side(&mut side, neighbor, k);
-                            found.push(neighbor);
-                        }
-                        // the two searches meet: the mate is reachable, the shell is open
-                        Some(other) if other != k => {
-                            met = true;
-                            return Ok(false);
-                        }
-                        Some(_) => {}
-                    }
-                    Ok(true)
-                })?;
-                if met {
-                    return Ok(false);
+            // a missing link fails, as in faceuse_traversal (the fork skips it)
+            let radial = link(eu::radial(b, edgeuse)?, NO_RADIAL)?;
+            let neighbor = link(eu::faceuse(b, radial)?, NO_RADIAL_FACEUSE)?;
+            match reached.entry(neighbor) {
+                Entry::Vacant(slot) => {
+                    slot.insert(k);
+                    side.queue.push_back(neighbor);
                 }
+                // the two searches meet: the mate is reachable, the shell is open
+                Entry::Occupied(slot) if *slot.get() != k => return Ok(false),
+                Entry::Occupied(_) => {}
             }
-            if let Some(q) = queue.get_mut(k) {
-                q.extend(found);
+        }
+    }
+}
+
+/// Not upstream (solidcraft#35333): the face uses [`faceuse_traversal`] reaches from `start`,
+/// where they are `count` face uses of `shell` and those are all it holds; `None` where the
+/// search ends short of them or meets a face use of another shell, and only the full walk can
+/// tell. It ends as soon as it has found them all, where the walk goes on to read every loop
+/// of each: in a plate with many holes one large face leads to every wall. In the order found,
+/// marking nothing; a missing link on an edge use it does not get to is not reported.
+///
+/// # Errors
+/// Those of [`faceuse_traversal`]'s links.
+pub(crate) fn whole_shell_from(
+    b: &Brep,
+    start: FaceuseId,
+    shell: ShellId,
+    count: usize,
+) -> Result<Option<Vec<FaceuseId>>> {
+    if b.faceuse(start)?.shell != Some(shell) {
+        return Ok(None);
+    }
+    let mut seen = vec![false; b.faceuses().slot_count()];
+    if let Some(slot) = seen.get_mut(start.index() as usize) {
+        *slot = true;
+    }
+    let mut found = vec![start];
+    let mut next = 0;
+    let mut foreign = false;
+    while found.len() < count && !foreign {
+        let Some(&fu) = found.get(next) else {
+            return Ok(None);
+        };
+        next += 1;
+        for &lu in &b.faceuse(fu)?.loopuses {
+            for_each_loopuse_edgeuse(b, lu, |edgeuse| {
+                let radial = link(eu::radial(b, edgeuse)?, NO_RADIAL)?;
+                let neighbor = link(eu::faceuse(b, radial)?, NO_RADIAL_FACEUSE)?;
+                if let Some(slot) = seen.get_mut(neighbor.index() as usize) {
+                    if !std::mem::replace(slot, true) {
+                        foreign |= b.faceuse(neighbor)?.shell != Some(shell);
+                        found.push(neighbor);
+                    }
+                }
+                Ok(found.len() < count && !foreign)
+            })?;
+            if found.len() >= count || foreign {
+                break;
+            }
+        }
+    }
+    Ok((!foreign && found.len() == count).then_some(found))
+}
+
+/// One side of [`closure_traversal_from_both_sides`]: the face uses it reached and has still
+/// to take, and where it stands in the first of them.
+struct SideWalk {
+    queue: VecDeque<FaceuseId>,
+    /// The next loop use of the first face use.
+    next_loop: usize,
+    /// The loop being walked: its first edge use, the next one and how many were taken.
+    in_loop: Option<(EdgeuseId, EdgeuseId, usize)>,
+}
+
+impl SideWalk {
+    fn new(start: FaceuseId) -> Self {
+        Self {
+            queue: VecDeque::from([start]),
+            next_loop: 0,
+            in_loop: None,
+        }
+    }
+
+    /// The next edge use, in the order of the face uses reached, their loop uses and each
+    /// loop's CCW order ([`for_each_loopuse_edgeuse`]); `None` when nothing is left.
+    fn next_edgeuse(&mut self, b: &Brep) -> Result<Option<EdgeuseId>> {
+        loop {
+            if let Some((first, at, taken)) = self.in_loop.take() {
+                if taken > b.edgeuses().len() {
+                    return Err(SolidError::invalid_input(
+                        "topology::loopuse",
+                        "loop use CCW chain does not close",
+                    ));
+                }
+                if let Some(next) = b.edgeuse(at)?.ccw.filter(|&next| next != first) {
+                    self.in_loop = Some((first, next, taken + 1));
+                }
+                return Ok(Some(at));
+            }
+            let Some(&fu) = self.queue.front() else {
+                return Ok(None);
+            };
+            let Some(&lu) = b.faceuse(fu)?.loopuses.get(self.next_loop) else {
+                self.queue.pop_front();
+                self.next_loop = 0;
+                continue;
+            };
+            self.next_loop += 1;
+            if let LoopuseStart::Edgeuse(Some(first)) = b.loopuse(lu)?.start {
+                self.in_loop = Some((first, first, 0));
             }
         }
     }
@@ -2293,6 +2360,50 @@ mod tests {
             None
         );
     }
+    /// On two boxes joined at a corner (12 faces), from each side of each face, the short search
+    /// finds the 12 face uses the full walk marks; told of a 13th, or with one of them in
+    /// another shell, it leaves the answer to the walk.
+    #[test]
+    fn the_short_search_finds_the_shell_the_full_walk_finds() {
+        use crate::boolean::api_brep::boolean;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::geom::context::ALL_MARKS;
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let one = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let two = create_box(&mut k, Vec3::new(5.0, 5.0, 5.0), 10.0, 10.0, 10.0).unwrap();
+        let mut b = boolean(&mut k, one, two, BooleanOperation::Union)
+            .unwrap()
+            .result;
+        let starts: Vec<FaceuseId> = b.faceuses().iter().map(|(id, _)| id).collect();
+        assert_eq!(starts.len(), 24);
+        // the join removed face uses, so the ids left run past their number
+        assert!(b.faceuses().slot_count() > starts.len());
+        for &start in &starts {
+            let shell = b.faceuse(start).unwrap().shell.unwrap();
+            let mut walked = Vec::new();
+            let mut lock =
+                MarkLock::new(std::slice::from_mut(&mut k.context), 0, ALL_MARKS).unwrap();
+            lock.new_mark(std::slice::from_mut(&mut k.context)).unwrap();
+            let (mark, mut marks) = (lock.mark_type(), Marks::default());
+            faceuse_traversal(&k, &b, &mut marks, start, mark, Some(&mut walked)).unwrap();
+            lock.release(std::slice::from_mut(&mut k.context)).unwrap();
+            let mut found = whole_shell_from(&b, start, shell, 12).unwrap().unwrap();
+            assert_eq!(found.first(), Some(&start));
+            walked.sort_unstable();
+            found.sort_unstable();
+            assert_eq!(found, walked);
+            assert_eq!(whole_shell_from(&b, start, shell, 13).unwrap(), None);
+        }
+        let start = starts[0];
+        let shell = b.faceuse(start).unwrap().shell.unwrap();
+        let next = whole_shell_from(&b, start, shell, 12).unwrap().unwrap()[1];
+        let mate = b.faceuse(start).unwrap().mate.unwrap();
+        let other = b.faceuse(mate).unwrap().shell;
+        b.faceuse_mut(next).unwrap().shell = other;
+        assert_eq!(whole_shell_from(&b, start, shell, 11).unwrap(), None);
+    }
+
     use crate::geom::context::MarkType;
     use crate::topology::{Edgeuse, EdgeuseOwner, Vertexuse, VertexuseOwner};
 

@@ -1769,15 +1769,28 @@ fn split_closed(
     let shells = brep.region(old_region)?.shells.clone();
     let mut replaced = Vec::new();
     tr::faceuse_shell_replacement(k, brep, marks, start, new_shell, &mut replaced, lock)?;
-    let mut other = Vec::new();
-    tr::faceuse_traversal(
-        k,
-        brep,
-        marks,
-        split_link(brep.faceuse(start)?.mate)?,
-        lock.mark_type(),
-        Some(&mut other),
-    )?;
+    let mate = split_link(brep.faceuse(start)?.mate)?;
+    // Not upstream (solidcraft#35333): where the mate leads to all the old shell still holds,
+    // that is known long before each of their loops is read.
+    let mut left = 0;
+    for &fu in &faceuses {
+        left += usize::from(brep.faceuse(fu)?.shell == Some(old_shell));
+    }
+    let whole = if replaced.len() + left == faceuses.len() {
+        tr::whole_shell_from(brep, mate, old_shell, left)?
+    } else {
+        None
+    };
+    let other = if let Some(other) = whole {
+        for &fu in &other {
+            marks.mark(k, Entity::Faceuse(fu), lock.mark_type());
+        }
+        other
+    } else {
+        let mut other = Vec::new();
+        tr::faceuse_traversal(k, brep, marks, mate, lock.mark_type(), Some(&mut other))?;
+        other
+    };
     // Upstream publishes these pointers only after both traversals. They stay
     // available to unchecked callers when a later native operation fails.
     attempt.shell = Some(new_shell);
