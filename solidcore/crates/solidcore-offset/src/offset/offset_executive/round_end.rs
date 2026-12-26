@@ -116,6 +116,34 @@ fn before(b: &Brep, e: EdgeId, g: FaceId) -> Result<Option<(Option<FaceId>, Face
     Ok(None)
 }
 
+/// Whether `f` runs smoothly into `wall` along their edge at the vertex `at`. A face that only
+/// crosses the round there is no piece of it: a tube's rounded side ends on its flat end, and
+/// where that end stands out of another tube by less than the wall, the strip of the side between
+/// them has all else a last piece has.
+fn smooth_at(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    wall: FaceId,
+    at: VertexId,
+    tangency_degrees: f64,
+) -> Result<bool> {
+    let Some(fu) = face::upward_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    for lu in b.faceuse(fu)?.loopuses.clone() {
+        for u in eu::loopuse_edgeuses(b, lu)? {
+            let Some((e, across)) = neighbour(b, f, u)? else {
+                continue;
+            };
+            if across == wall && ends(b, e)?.is_some_and(|both| both.contains(&at)) {
+                return eu2::is_tangent_sector(k, b, u, tangency_degrees, false, true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Face `piece` read as the last piece of a round on a plane, none of the faces beside it in
 /// `open`; `None` for any other face.
 fn last_piece(
@@ -189,6 +217,10 @@ fn last_piece(
             let mut others = vertex::faces(b, far)?;
             others.extend(vertex::faces(b, near)?);
             if others.iter().any(|f| !known.contains(&Some(*f))) {
+                break;
+            }
+            // the piece before is of the same round: smooth to the same wall
+            if !smooth_at(k, b, before, wall, near, tangency_degrees)? {
                 break;
             }
             along.push((e, near, far));

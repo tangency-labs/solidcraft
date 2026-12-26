@@ -281,6 +281,10 @@ pub fn create_loft_primitive(
 /// The stations between the first and the last section at which a straight wall is measured.
 const WALL_STATIONS: i32 = 32;
 
+/// How thick (mm) the piece two crossing walls turn inside out must be for the loft to be refused
+/// ([`turned_piece`], [`gap_beside`]). A thinner one cannot be seen, and the body still closes.
+const TURNED_PIECE: f64 = 0.01;
+
 /// The part of `p` square to the unit direction `d`.
 fn square_to(p: Vec3, d: Vec3) -> Vec3 {
     p - d * p.dot(d)
@@ -418,29 +422,60 @@ fn wall_beside<'a>(
     beside.next().is_none().then_some(*found)
 }
 
-/// Whether two segments cross: they come within `near` of each other at a point more than `near`
-/// from all four of their ends.
-fn segments_cross([p0, p1]: [Vec3; 2], [q0, q1]: [Vec3; 2], near: f64) -> bool {
-    let Some(((length_p, way_p), (length_q, way_q))) =
-        (p1 - p0).length_and_unit().zip((q1 - q0).length_and_unit())
-    else {
-        return false;
-    };
+/// The point where two segments cross, on the first: they come within `near` of each other there,
+/// more than `near` from all four of their ends. `None` where they do not.
+fn segments_cross([p0, p1]: [Vec3; 2], [q0, q1]: [Vec3; 2], near: f64) -> Option<Vec3> {
+    let ((length_p, way_p), (length_q, way_q)) = (p1 - p0)
+        .length_and_unit()
+        .zip((q1 - q0).length_and_unit())?;
     let gap = p0 - q0;
     // The squared sine of their angle, from the cross product: `1 - cos²` rounds to 0 for segments
     // nearly along each other.
     let across = way_p.cross(way_q);
     let apart = across.length_squared();
     if apart <= 0.0 {
-        return false;
+        return None;
     }
     // How far along each segment the two lines are nearest.
     let at_p = way_q.cross(gap).dot(across) / apart;
     let at_q = way_p.cross(gap).dot(across) / apart;
     let inside = |at: f64, length: f64| at > near && at < length - near;
-    inside(at_p, length_p)
+    (inside(at_p, length_p)
         && inside(at_q, length_q)
-        && (gap + way_p * at_p - way_q * at_q).length() <= near
+        && (gap + way_p * at_p - way_q * at_q).length() <= near)
+        .then_some(p0 + way_p * at_p)
+}
+
+/// How thick the piece is that the walls beside a straight wall turn inside out where they cross at
+/// `crossing`: the least height of the triangle of that point and the wall's two ends, which is the
+/// narrowest gap the triangle fits through.
+fn turned_piece([first, last]: [Vec3; 2], crossing: Vec3) -> f64 {
+    let (own, to_first, to_last) = (last - first, crossing - first, crossing - last);
+    let longest = own.length().max(to_first.length()).max(to_last.length());
+    if longest > 0.0 {
+        own.cross(to_first).length() / longest
+    } else {
+        0.0
+    }
+}
+
+/// How far apart the walls beside a straight wall are, `a` leaving it at its first end and `b` at
+/// its last, in the plane with this `normal`: the lesser distance of each one's corner from the
+/// other's line. It has the other sign where the two have changed places. `None` where they leave
+/// the wall to opposite sides, as at a step.
+///
+/// The sign does not depend on how far the section has turned. The wall's own width does not tell
+/// it: a short wall can swing round without its neighbours changing places.
+fn gap_beside([first, last]: [Vec3; 2], [a, b]: [Vec3; 2], normal: Vec3) -> Option<f64> {
+    let ((_, way_a), (_, way_b)) = a.length_and_unit().zip(b.length_and_unit())?;
+    let own = last - first;
+    let (from_a, from_b) = (own.cross(way_a).dot(normal), own.cross(way_b).dot(normal));
+    let least = if from_a.abs() < from_b.abs() {
+        from_a
+    } else {
+        from_b
+    };
+    (from_a * from_b > 0.0).then_some(least)
 }
 
 /// Whether the walls on either side of the wall `s` over `v` pass through each other where it turns
@@ -451,8 +486,13 @@ fn segments_cross([p0, p1]: [Vec3; 2], [q0, q1]: [Vec3; 2], near: f64) -> bool {
 /// turns round. That alone proves nothing (a twisted wall may do it), so the crossing itself is
 /// looked for: at one station, the two walls beside it, both straight there, cross away from
 /// their ends ([`segments_cross`]). Those are two parts of the built outline with a point in
-/// common, so a loft whose walls stay apart is never refused. Curved walls beside it are not
-/// judged.
+/// common, so a loft whose walls stay apart is never refused.
+///
+/// Nor is one where the piece they turn inside out is thinner than [`TURNED_PIECE`]. That piece is
+/// the triangle at the crossing. The sides of a slot, nearly along each other, cross only at the
+/// moment they change places, and then the whole slot is inside out: so where a crossing was
+/// seen, the gap between the two walls is measured too, before and after they change places.
+/// Curved walls beside it are not judged.
 fn crosses_where_it_turns_round(
     s: &BSplineSurface,
     v: (f64, f64),
@@ -506,11 +546,44 @@ fn crosses_where_it_turns_round(
         let ends = [*row.first()?, *row.last()?];
         is_segment(&row, bound).then_some(ends)
     };
-    Ok((0..WALL_STATIONS).any(|station| {
-        segment(a, a_span, station)
+    // The way a wall with these ends leaves `corner`, the end of this wall it shares.
+    let leaving = |[p, q]: [Vec3; 2], corner: Vec3| {
+        if (p - corner).length() <= (q - corner).length() {
+            q - p
+        } else {
+            p - q
+        }
+    };
+    // The normal of the sections' plane, seen so that the gap at the station `at` is positive.
+    let Some((_, normal)) =
+        segment(a, a_span, at).and_then(|wall| d.cross(leaving(wall, *first)).length_and_unit())
+    else {
+        return Ok(false);
+    };
+    // Whether a crossing was seen, and the widest gap with the walls beside in their order at the
+    // station `at` and with their places changed.
+    let mut crossed = false;
+    let (mut in_order, mut changed) = (0.0_f64, 0.0_f64);
+    for station in 0..WALL_STATIONS {
+        let Some(((wall_a, wall_b), own)) = segment(a, a_span, station)
             .zip(segment(b, b_span, station))
-            .is_some_and(|(p, q)| segments_cross(p, q, near))
-    }))
+            .zip(segment(s, v, station))
+        else {
+            continue;
+        };
+        if let Some(crossing) = segments_cross(wall_a, wall_b, near) {
+            if turned_piece(own, crossing) >= TURNED_PIECE {
+                return Ok(true);
+            }
+            crossed = true;
+        }
+        let [first, last] = own;
+        let ways = [leaving(wall_a, first), leaving(wall_b, last)];
+        let gap = gap_beside(own, ways, normal).unwrap_or(0.0);
+        in_order = in_order.max(gap);
+        changed = changed.max(-gap);
+    }
+    Ok(crossed && in_order.min(changed) >= TURNED_PIECE)
 }
 
 /// The refusal of a loft whose walls pass through each other.
@@ -1044,9 +1117,47 @@ mod tests {
     fn segments_at_a_very_small_angle_cross_halfway() {
         let line = |y0: f64, y1: f64| [Vec3::new(0.0, y0, 0.0), Vec3::new(1000.0, y1, 0.0)];
         let along = line(0.0, 0.0);
-        assert!(segments_cross(along, line(5e-7, -5e-7), 1e-6));
-        assert!(!segments_cross(along, line(0.0, 1e-6), 1e-6));
-        assert!(!segments_cross(along, line(5e-7, 5e-7), 1e-6));
+        let halfway = Vec3::new(500.0, 0.0, 0.0);
+        let crossing = segments_cross(along, line(5e-7, -5e-7), 1e-6);
+        assert!(crossing.is_some_and(|p| (p - halfway).length() < 1e-3));
+        assert!(segments_cross(along, line(0.0, 1e-6), 1e-6).is_none());
+        assert!(segments_cross(along, line(5e-7, 5e-7), 1e-6).is_none());
+    }
+
+    /// A wall 6 wide with its neighbours crossing 4 over its middle: the triangle's sides are 6, 5
+    /// and 5, its area 12, and its least height 2 * 12 / 6 = 4. Crossing 0.002 over it, it is 0.002
+    /// thick, however wide the wall. Neighbours nearly along each other, crossing 1000 off a wall
+    /// 0.02 wide: 0.02 thick.
+    #[test]
+    fn a_turned_piece_is_as_thick_as_its_least_height() {
+        let wall = |half: f64| [Vec3::new(0.0, -half, 0.0), Vec3::new(0.0, half, 0.0)];
+        for (half, over, thick) in [(3.0, 4.0, 4.0), (3.0, 0.002, 0.002), (0.01, 1000.0, 0.02)] {
+            let got = turned_piece(wall(half), Vec3::new(0.0, 0.0, over));
+            assert!((got - thick).abs() < 1e-9, "{half} {over}: {got}");
+        }
+    }
+
+    /// The floor of a slot, 4 wide along x. Its sides straight up are 4 apart. Leaning 3 in 5 to
+    /// the right, each corner is 4 * 4 / 5 = 3.2 from the other's line. One side up and one down is
+    /// a step, not a slot. With the floor's ends 0.5 past each other the sides have changed places,
+    /// 0.5 apart. A floor that swung round, its ends 0.001 past each other and 0.06 apart along the
+    /// sides, has its sides 0.001 apart, not 0.06. The first slot turned half round with its section
+    /// is still 4 wide.
+    #[test]
+    fn a_gap_is_measured_square_to_the_walls_beside_and_has_a_sign() {
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let lean = Vec3::new(3.0, 4.0, 0.0);
+        let gap = |last: [f64; 2], a: Vec3, b: Vec3| {
+            let floor = [Vec3::ZERO, Vec3::new(last[0], last[1], 0.0)];
+            gap_beside(floor, [a, b], Vec3::new(0.0, 0.0, 1.0))
+        };
+        let is = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < 1e-12);
+        assert!(is(gap([4.0, 0.0], y, y), 4.0));
+        assert!(is(gap([4.0, 0.0], lean, lean), 3.2));
+        assert!(gap([4.0, 0.0], y, -y).is_none());
+        assert!(is(gap([-0.5, 0.0], y, y), -0.5));
+        assert!(is(gap([-0.001, 0.06], y, y), -0.001));
+        assert!(is(gap([-4.0, 0.0], -y, -y), 4.0));
     }
 
     #[test]

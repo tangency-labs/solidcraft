@@ -97,6 +97,43 @@ fn a_flange_after_the_move_keeps_it() {
     near(flat_area(&mut p.s), twice, "flat with both flanges");
 }
 
+/// A sheet with a flange on both long sides and one on its end, the end moved or cut in between the
+/// first two or drawn there: the part is the same, in one piece in the flat. The first of the later
+/// flanges has the sheet's outline take the cut in, and the cut still took the strip up to the old
+/// end from the last one's bend, which left that flange loose.
+#[test]
+fn a_flange_on_the_moved_end_after_one_on_each_long_side_is_joined_to_the_sheet() {
+    for ([x, y], d) in [([120.0, 60.0], 2.0), ([80.0, 50.0], 0.1), ([120.0, 60.0], 12.5)] {
+        let end = x - d;
+        let part = |drawn: f64, by_cut: bool| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [drawn, y]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[x / 2.0, 0, 2.5]], "height": 15}));
+            if drawn > end && by_cut {
+                run(&mut s, "solid.box", json!({"corner": [end, -50, -50], "length": 50, "width": 200, "height": 100, "operation": "cut"}));
+            } else if drawn > end {
+                run(&mut s, "solid.offset_face", json!({"distance": -d, "faces": [[drawn, y / 2.0, 1.25]]}));
+            }
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[x / 2.0, y, 2.5]], "height": 15}));
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[end, y / 2.0, 2.5]], "height": 10}));
+            let sizes = sizes(&mut s);
+            (sizes, s.model.state().surface_sheets.first().unwrap().regions.len())
+        };
+        let (want, one) = part(end, false);
+        assert_eq!(one, 1);
+        for by_cut in [false, true] {
+            let (got, pieces) = part(x, by_cut);
+            assert_eq!(pieces, 1, "{x} x {y} less {d}, by a cut: {by_cut}: {got:?}, not {want:?}");
+            for (g, w) in got.into_iter().zip(want) {
+                near(g, w, &format!("{x} x {y} less {d}, by a cut: {by_cut}"));
+            }
+        }
+    }
+}
+
 /// Moved out, the end asks for material the sheet can't take on yet: said, and refused as before.
 #[test]
 fn an_end_moved_out_is_still_refused_by_the_flat_pattern() {

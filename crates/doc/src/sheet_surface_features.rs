@@ -346,25 +346,10 @@ fn edge_loop(region: &Region2, a: Vec2, b: Vec2) -> &Loop2 {
     edge_hole(region, a, b).unwrap_or(&region.outer)
 }
 
-/// Whether the straight edge past the rounded corner at each end of `e`, an edge of `region`, runs
-/// on into the material from there (square to `e` or at a slant), or back out to a corner that a
-/// cut across a bend has taken: at `a` and at `b`. `None` at an end that is no rounded corner.
+/// Which way the outline of `region` runs past the rounded corner at each end of `e`, one of its
+/// edges: see [`cad_geom::loop_corner::past_rounds`].
 fn past_rounds(region: &Region2, e: &FreeEdge) -> [Option<bool>; 2] {
-    let segs = &edge_loop(region, e.a, e.b).segs;
-    let n = segs.len();
-    let on = |s: &Seg2| matches!(*s, Seg2::Line { a, b } if a.dist(e.a) <= AT_CORNER && b.dist(e.b) <= AT_CORNER);
-    let (Some(k), Ok((_, _, d))) = (segs.iter().position(on), straight(e)) else { return [None, None] };
-    let inward = d.perp();
-    let past = |back: bool| {
-        let at = |m: usize| segs.get(if back { (k + n - m) % n } else { (k + m) % n });
-        if matches!(at(1)?, Seg2::Line { .. }) {
-            return None;
-        }
-        let line = (2..n).filter_map(at).find(|s| matches!(s, Seg2::Line { .. }))?;
-        let way = if back { line.start() - line.end() } else { line.end() - line.start() };
-        Some(way.dot(inward) > 0.0)
-    };
-    [past(true), past(false)]
+    cad_geom::loop_corner::past_rounds(&edge_loop(region, e.a, e.b).segs, e.a, e.b, AT_CORNER)
 }
 
 /// A turn sharper than this (its sine) between two edges of an outline is a corner. The outline is
@@ -4187,7 +4172,8 @@ impl SurfaceSheet {
 
     /// Gives back from the sheet's cuts across joints (see [`Cut`]) what the panels and bends
     /// added since `before` cover in the flat, and what `panels`, whose outlines took the cuts in
-    /// (see [`SurfaceSheet::take_cuts_into_panel_at`]), gained since then. A flange on an edge
+    /// (see [`SurfaceSheet::take_cuts_into_panel_at`]), gained since then. `panels` is empty where
+    /// an earlier flange had the outline take them in: the bend on it is still new. A flange on an edge
     /// such a cut left lies flat where the cut took the material: the cut takes what was there
     /// when it was made, not what is added on its edge later, as a tab over it fills it (see
     /// `tab_on`). Refused where what it would give back lies on the flat of a panel or a bend
@@ -4196,7 +4182,7 @@ impl SurfaceSheet {
     /// tangent line move onto the panels' outlines (#34174, step 2), so don't build anything new
     /// on it.
     pub fn give_back_cuts(&mut self, before: &SurfaceSheet, panels: &[usize]) -> Result<()> {
-        if self.sheet.cuts.is_empty() || panels.is_empty() {
+        if self.sheet.cuts.is_empty() {
             return Ok(());
         }
         let (n0, j0) = (before.sheet.panels.len(), before.sheet.joints.len());
