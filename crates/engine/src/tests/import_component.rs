@@ -1131,6 +1131,49 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A joint between two parts of one import moves neither while the import is locked, and says so
+/// as it is made, driven and listed, naming what to unlock (#40329: it did nothing without a word,
+/// or was called a closed loop with its Flip the wrong way round). Unlocked, the same joint moves
+/// its part.
+#[test]
+fn a_joint_between_two_parts_of_a_locked_import_says_what_to_unlock() {
+    let dir = temp_dir("locked-joint");
+    let path = rig_file(&dir);
+    for flip in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        let (base, pin) = (occurrence_named(&s, "Base-1"), occurrence_named(&s, "Pin-3"));
+        let told = |text: &serde_json::Value| {
+            let text = text.as_str().unwrap_or_default();
+            assert!(text.contains("Base-1 and Pin-3 are locked together in rig") && text.contains("component.unlock"), "flip {flip}: {text}");
+            assert!(text.contains("right-click rig in the Browser and choose Placement > Unlock Contents"), "flip {flip}: {text}");
+        };
+        let made = run(&mut s, "joint.as_built", json!({"type": "revolute", "a": base, "b": pin, "name": "Turn"}));
+        told(&made["warnings"][0]);
+        if flip {
+            run(&mut s, "joint.edit", json!({"joint": "Turn", "flip": true}));
+        }
+        let before = corner_of(&s, "Pin-3");
+        let driven = run(&mut s, "joint.drive", json!({"joint": "Turn", "value": "60 deg"}));
+        assert_eq!(driven["moved"], json!(false), "{driven}");
+        told(&driven["reason"]);
+        assert!(close(corner_of(&s, "Pin-3"), before));
+        for conflict in run(&mut s, "joint.list", json!({}))["conflicts"].as_array().unwrap() {
+            told(&conflict["why"]);
+        }
+        // A rigid joint asks for no motion, so there is nothing to say.
+        let rigid = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": base, "b": pin, "name": "Glue"}));
+        assert!(rigid["warnings"].is_null(), "{rigid}");
+        run(&mut s, "joint.delete", json!({"joint": "Glue"}));
+
+        run(&mut s, "component.unlock", json!({"component": "rig"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+        let driven = run(&mut s, "joint.drive", json!({"joint": "Turn", "value": "30 deg"}));
+        assert!(driven["moved"] == json!(true) && driven["reason"].is_null(), "{driven}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The box around boxes.
 fn union(boxes: &[[i64; 6]]) -> [i64; 6] {
     let mut u = [i64::MAX, i64::MAX, i64::MAX, i64::MIN, i64::MIN, i64::MIN];

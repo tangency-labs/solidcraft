@@ -4727,7 +4727,9 @@ fn solve_built(
             // Two grounded parts (or a grounded part and the root) close a loop with nothing on
             // it to move: that, not the other joints, is why it doesn't hold (#12867).
             let held_by = found.both_held(j);
-            let why = held_by.clone().unwrap_or_else(|| {
+            // So do two parts of one import: its rigid group holds them, whatever the joint says (#40329).
+            let locked = || doc.locked_together(j.a.occurrence, j.b.occurrence);
+            let why = held_by.clone().or_else(locked).unwrap_or_else(|| {
                 let off = format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees());
                 match unclosable_hint(j.kind, &want_frame, &got_frame) {
                     Some(hint) => format!("{off}; {hint}"),

@@ -1139,6 +1139,39 @@ mod delete {
         }
     }
 
+    /// A joint between two parts of an imported assembly says on the status line that they are
+    /// locked together, and what to unlock, as it is made and as it is driven (#40329).
+    #[test]
+    fn a_joint_between_locked_parts_says_so_on_the_status_line() {
+        let path = std::env::temp_dir().join(format!("solidcraft-locked-joint-{}.step", std::process::id()));
+        assembly().app.run("file.export", json!({"path": path.to_string_lossy()})).unwrap();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("file.insert_step", json!({"path": path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let part = |h: &Harness, name: &str| h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with(name)).unwrap().id;
+        let (a, b) = (part(&h, "A"), part(&h, "B"));
+        let told = |h: &Harness| h.app.status.as_ref().is_some_and(|s| s.0.contains("locked together") && s.0.contains("Unlock Contents"));
+        assert!(!told(&h));
+        h.app.run("joint.as_built", json!({"type": "revolute", "a": a, "b": b, "name": "Turn"})).unwrap();
+        assert!(told(&h), "{:?}", h.app.status);
+        // The place it names is there: Placement > Unlock Contents, on the menu of what holds both.
+        let holder = h.app.session.doc.occurrences.iter().find(|o| o.id == a).unwrap().parent;
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id: holder });
+        let placement = menu.iter().find(|i| i.label == "Placement").unwrap();
+        assert!(placement.children.iter().any(|i| i.id == "component.unlock" && i.label == "Unlock Contents"));
+        let reply = h.app.run("joint.drive", json!({"joint": "Turn", "value": 30})).unwrap();
+        assert!(crate::dialogs_assembly::drive_stop(&reply).is_some_and(|why| why.contains("Unlock Contents")), "{reply}");
+
+        // A joint that would also have to pull the parts apart doesn't hold: an error, said once.
+        h.app.messages.clear();
+        // A's underside is 10 mm below B's, which stands on A.
+        let (a, b) = (json!({"occurrence": a, "face": [10, 10, 0]}), json!({"occurrence": b, "face": [10, 10, 10]}));
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": b, "name": "Pin"})).unwrap();
+        assert!(told(&h) && h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+        assert_eq!(h.app.messages.iter().filter(|m| m.text.contains("locked together")).count(), 1);
+    }
+
     #[test]
     fn joint_delete_does_not_run_while_a_dialog_or_history_command_is_active() {
         let mut h = assembly();

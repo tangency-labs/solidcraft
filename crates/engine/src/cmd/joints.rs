@@ -1059,6 +1059,10 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
         let held = |o: u64| if o == 0 { "the root".to_string() } else { occurrence_name(s, o) };
         return Some((format!("both sides are held by grounded parts: {}, {}", held(j.a.occurrence), held(j.b.occurrence)), None));
     }
+    // Nor between two parts an import's rigid group holds together (#40329).
+    if let Some(why) = s.doc.locked_together(j.a.occurrence, j.b.occurrence) {
+        return Some((why, None));
+    }
     // The solver places what it reaches from the root and grounded occurrences, and holds one of
     // each other joined group. A pair joined to nothing grounded is a floating chain however its
     // group's joints place it (afloat, #26373): driving the joint moves nothing but its own
@@ -3039,6 +3043,13 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
         && let Some(why) = s.doc.assembly.joints.iter().find(|j| j.id == id).and_then(|j| joints::both_held(&s.doc, j))
     {
         warnings.push(format!("{name}: {why}; unground one to let the joint place it"));
+    }
+    // Between two parts of one import it moves nothing until they are unlocked (#40329). A rigid
+    // joint asks for no motion.
+    if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id && j.kind != JointKind::Rigid)
+        && let Some(why) = s.doc.locked_together(j.a.occurrence, j.b.occurrence)
+    {
+        warnings.push(format!("{name}: {why}"));
     }
     // A joint that moved parts captures the move at once and holds from that point of the
     // timeline: the features before it keep the parts where they were (#26617).
