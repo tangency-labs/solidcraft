@@ -1943,7 +1943,10 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, false, false, None)
 }
 
-/// Sew for the explicit Sew command, using its requested gap limit in both sewing passes.
+/// Sew for the explicit Sew command, using its requested gap limit in both sewing passes. With no
+/// limit requested (`tol` not positive) this is [`stitch`]: the working tolerance is this
+/// adapter's own choice, not a gap the user asked to keep open, so edges that meet within their
+/// own stated tolerances (a tangent Boundary Surface's fitted side on the wall it follows) join.
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, true, false, None)
 }
@@ -1999,7 +2002,10 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, 
         b.require_brep("stitch")?;
     }
     let size = bodies.iter().map(|b| b.size()).fold(0.0, f64::max);
-    let tol = if tol.is_finite() && tol > 0.0 { tol } else { size * 1e-6 + 1e-6 };
+    let given = tol.is_finite() && tol > 0.0;
+    let tol = if given { tol } else { size * 1e-6 + 1e-6 };
+    // Only a limit someone gave is a hard one (#38961).
+    let requested = requested && given;
     let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
