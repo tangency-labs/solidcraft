@@ -42868,12 +42868,21 @@ fn an_equal_chamfer_round_the_end_of_a_slope_between_two_rounds_builds_up_to_the
 /// `ball_regular` with a clamped-UV offset across the round's closed-turn extension or built a
 /// closed solid whose slope-side rails failed level-2 validation (`Test #15 Bad Repeated CPts`
 /// and `Test #13/#14 Bad CurveCusp`), surfacing as `NotSolid`. Near-fold sizes must build to the
-/// closed-form volume of [`slope_end_chamfer_volume`] and pass `CheckLevel::All`, and sizes right
-/// at the limit must never fail as `NotSolid`.
+/// closed-form volume of [`slope_end_chamfer_volume`] with exact topology counts and pass
+/// `CheckLevel::All`, and sizes whose Hermite blend net cannot be certified without doubling back
+/// must refuse cleanly as `BlendNotCertified` instead of `NotSolid`.
 #[test]
 fn an_equal_chamfer_round_a_slope_end_just_below_the_fold_limit_builds_or_refuses_cleanly() {
+    use solidcore::math::Point3;
+    use solidcore::query::curve_surface_gap::point_face_gap_bound;
+    use solidcore::surface::procedural_blend::NetScope;
     all_fixes();
-    for (round, d) in [(3.0, 1.235), (3.0, 1.238), (3.0, 1.24), (2.0, 0.827)] {
+    for (round, d, want_counts) in [
+        (3.0, 1.235, (14, 32, 20, 1)),
+        (3.0, 1.238, (14, 34, 22, 1)),
+        (3.0, 1.24, (14, 34, 22, 1)),
+        (2.0, 0.827, (14, 34, 22, 1)),
+    ] {
         let case = format!("round {round}, chamfer {d}");
         let (body, edges) = slope_end_part(round);
         let part = volume(&body);
@@ -42885,58 +42894,88 @@ fn an_equal_chamfer_round_a_slope_end_just_below_the_fold_limit_builds_or_refuse
             .unwrap_or_else(|e| panic!("{case}: {e:?}"));
         let report = body.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{case}: {report:?}");
-        let (_, made) = kernel_copy(&body);
+        let (k, made) = kernel_copy(&body);
         assert_eq!(
             (
                 made.face_list().len(),
+                made.edge_list().len(),
+                made.vertex_list().len(),
                 body.to_record().unwrap().0.shells.len(),
             ),
-            (14, 1),
+            want_counts,
             "{case}"
         );
         let (mut planes, mut defined) = (0, 0);
         for &f in made.face_list() {
-            let surface = made.face(f).unwrap().surface.as_ref().unwrap();
+            let face_rec = made.face(f).unwrap();
+            let surface = face_rec.surface.as_ref().unwrap();
             planes += usize::from(matches!(surface.kind(), SurfaceKind::Plane(_)));
-            defined += usize::from(matches!(
-                surface.procedural_blend(),
-                Some(BlendRef::Procedural(_))
-            ));
+            if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+                defined += usize::from(matches!(
+                    surface.procedural_blend(),
+                    Some(BlendRef::Procedural(_))
+                ));
+                // `point_face_gap_bound` must keep `pb.def.bound` both outside and inside a
+                // `NetScope` (never dropping the net-to-definition bound to zero).
+                let dom = face_rec.uv_domain;
+                let mid_uv = Point2::new(
+                    0.5 * (dom.u_interval().min() + dom.u_interval().max()),
+                    0.5 * (dom.v_interval().min() + dom.v_interval().max()),
+                );
+                let pt = surface.evaluate_point(&k, mid_uv).unwrap();
+                let outside = point_face_gap_bound(&k, &made, f, pt, mid_uv)
+                    .unwrap()
+                    .expect("certified procedural blend bound outside NetScope");
+                let inside = {
+                    let _scope = NetScope::within(&k, 1.0);
+                    point_face_gap_bound(&k, &made, f, pt, mid_uv)
+                        .unwrap()
+                        .expect("certified procedural blend bound inside NetScope")
+                };
+                assert!(
+                    outside >= pb.def.bound
+                        && outside <= pb.def.bound + 1e-6
+                        && inside >= pb.def.bound
+                        && inside <= pb.def.bound + 1e-6,
+                    "{case}: gap bound out of range for pb.def.bound ({:e}): out={outside:e} in={inside:e}",
+                    pb.def.bound
+                );
+                assert!(
+                    point_face_gap_bound(&k, &made, f, Point3::new(f64::NAN, 0.0, 0.0), mid_uv)
+                        .unwrap()
+                        .is_none(),
+                    "{case}: NaN point must return None"
+                );
+            }
         }
         assert_eq!((planes, defined), (10, 2), "{case}");
         let want = slope_end_part_volume(round) - slope_end_chamfer_volume(round, d);
         let got = volume(&body);
         assert!(rel(got, want) < 1e-8, "{case}: {got}, not {want}");
     }
-    // Under a micrometre below the fold limit for R=3 (1.24264) and R=2 (0.82843): must either
-    // build cleanly or refuse without failing as NotSolid, leaving the body unchanged.
-    for (round, d) in [(3.0, 1.242), (2.0, 0.828)] {
+    // Under a micrometre below the fold limit for R=3 (1.24264) and R=2 (0.82843): when the
+    // blend net folds back (R=3, d=1.242) it refuses as `NoRoom` (triggering the host fit search),
+    // and when the certificate exceeds its halving budget (R=2, d=0.828) it refuses as
+    // `BlendNotCertified`, never `NotSolid`, leaving the body unchanged.
+    for (round, d, want_no_room) in [(3.0, 1.242, true), (2.0, 0.828, false)] {
         let case = format!("round {round}, chamfer {d}");
         let (body, edges) = slope_end_part(round);
         let part = volume(&body);
-        match blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled) {
-            Ok(_) => {
-                let report = body.check(CheckLevel::All).unwrap();
-                assert!(report.is_valid(), "{case}: {report:?}");
-                let want = slope_end_part_volume(round) - slope_end_chamfer_volume(round, d);
-                let got = volume(&body);
-                assert!(rel(got, want) < 1e-8, "{case}: {got}, not {want}");
-            }
-            Err(e) => {
-                assert!(
-                    !matches!(e, Error::NotSolid) && e.not_solid_test().is_none(),
-                    "{case}: returned NotSolid: {e:?}"
-                );
-                assert!(
-                    matches!(
-                        e,
-                        Error::NoRoom | Error::TooLarge { .. } | Error::BlendNotCertified { .. }
-                    ),
-                    "{case}: unexpected error: {e:?}"
-                );
-                assert_eq!(volume(&body).to_bits(), part.to_bits(), "{case}");
-            }
+        let Err(err) = blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled) else {
+            panic!("{case}: expected clean refusal");
+        };
+        if want_no_room {
+            assert!(
+                matches!(err, Error::NoRoom),
+                "{case}: expected NoRoom, got {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, Error::BlendNotCertified { .. }),
+                "{case}: expected BlendNotCertified, got {err:?}"
+            );
         }
+        assert_eq!(volume(&body).to_bits(), part.to_bits(), "{case}");
     }
 }
 

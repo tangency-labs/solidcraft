@@ -748,9 +748,60 @@ impl<'d> NetSurface<'d> {
         Ok(self.agrees(k, surface, probe)?.then_some(self))
     }
 
+    /// Net of a certified [`crate::surface::surface::SurfaceKind::ProceduralBlend`] for callers
+    /// that add [`net_to_surface_bound_within`] (`pb.def.bound`). Never bypasses
+    /// `!pb.def.uncertified` or drops `pb.def.bound` inside a `NetScope`, and never continues past
+    /// the net's natural domain, where the blend's certificate holds.
+    fn of_procedural_blend(
+        k: &Kernel,
+        surface: &Surface,
+        probe: &[Point2],
+    ) -> Result<Option<Self>> {
+        let crate::surface::surface::SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
+            return Ok(None);
+        };
+        if pb.def.uncertified || !pb.def.bound.is_finite() || pb.def.bound < 0.0 {
+            return Ok(None);
+        }
+        let Ok(net) = Nurbs::of(pb.net()) else {
+            return Ok(None);
+        };
+        let far_from_origin = is_far_from_origin(&net);
+        let candidate = Self {
+            net,
+            ends: EndContinuation::default(),
+            offset: None,
+            far_from_origin,
+            memo: Box::default(),
+            def: None,
+        };
+        Ok(candidate
+            .agrees_within(k, surface, probe, pb.def.bound)?
+            .then_some(candidate))
+    }
+
     /// Whether this net's point and `surface`'s agree at every parameter of `probe` (to `1e-9`
     /// relative).
     fn agrees(&self, k: &Kernel, surface: &Surface, probe: &[Point2]) -> Result<bool> {
+        self.agrees_within(k, surface, probe, 0.0)
+    }
+
+    /// Whether this net's point and `surface`'s agree at every parameter of `probe` within
+    /// `slack + 1e-9` relative. For a [`crate::surface::surface::SurfaceKind::ProceduralBlend`],
+    /// forces evaluation of the exact definition `S` (`NetScope::within(k, 0.0)`) so a wide
+    /// enclosing `NetScope` never compares the net `B` against itself.
+    fn agrees_within(
+        &self,
+        k: &Kernel,
+        surface: &Surface,
+        probe: &[Point2],
+        slack: f64,
+    ) -> Result<bool> {
+        let _exact_def = matches!(
+            surface.kind(),
+            crate::surface::surface::SurfaceKind::ProceduralBlend(_)
+        )
+        .then(|| crate::surface::procedural_blend::NetScope::within(k, 0.0));
         for &uv in probe {
             let Some(on_net) = self.point(uv) else {
                 return Ok(false);
@@ -766,8 +817,16 @@ impl<'d> NetSurface<'d> {
             else {
                 return Ok(false);
             };
+            if !(on_surface.x.is_finite()
+                && on_surface.y.is_finite()
+                && on_surface.z.is_finite()
+                && slack.is_finite())
+            {
+                return Ok(false);
+            }
             let scale = 1.0 + on_surface.x.abs() + on_surface.y.abs() + on_surface.z.abs();
-            if on_net.distance(on_surface) > 1.0e-9 * scale {
+            let dist = on_net.distance(on_surface);
+            if !(dist.is_finite() && dist <= slack + 1.0e-9 * scale) {
                 return Ok(false);
             }
         }
@@ -3930,12 +3989,25 @@ pub fn point_face_gap_bound(
     };
     let surface = surface.clone_for_evaluation()?;
     let uv_dom = Point2::new(uv_hint.x.max(u0).min(u1), uv_hint.y.max(v0).min(v1));
-    let mut net = match NetSurface::of(k, &surface, &[uv_dom])? {
-        Some(n) => n,
-        None => match NetSurface::of_exact(k, &surface, &[uv_dom])? {
-            Some(n) => n,
-            None => return Ok(None),
-        },
+    let is_procedural_blend = matches!(
+        surface.kind(),
+        crate::surface::surface::SurfaceKind::ProceduralBlend(_)
+    );
+    let net = if is_procedural_blend {
+        let Some(n) = NetSurface::of_procedural_blend(k, &surface, &[uv_dom])? else {
+            return Ok(None);
+        };
+        n
+    } else if let Some(n) = NetSurface::of(k, &surface, &[uv_dom])? {
+        n
+    } else if let Some(n) = NetSurface::of_exact(k, &surface, &[uv_dom])? {
+        n
+    } else {
+        return Ok(None);
+    };
+    let probe_slack = match surface.kind() {
+        crate::surface::surface::SurfaceKind::ProceduralBlend(pb) => pb.def.bound,
+        _ => 0.0,
     };
     let (nu, nv) = net.domain();
     let mut uv = uv_dom;
@@ -3945,14 +4017,16 @@ pub fn point_face_gap_bound(
         let (iv0, iv1) = (v0.max(nv.lo), v1.min(nv.hi));
         if iu0 <= iu1 && iv0 <= iv1 {
             uv = Point2::new(uv.x.max(iu0).min(iu1), uv.y.max(iv0).min(iv1));
-            let Some(reprobed) = net.probed(k, &surface, &[uv])? else {
+            if !net.agrees_within(k, &surface, &[uv], probe_slack)? {
                 return Ok(None);
-            };
-            net = reprobed;
+            }
         }
     }
     let (nu, nv) = net.domain();
     let outside_net = !(nu.lo <= uv.x && uv.x <= nu.hi && nv.lo <= uv.y && uv.y <= nv.hi);
+    if outside_net && is_procedural_blend {
+        return Ok(None);
+    }
     let lk = usize::from(outside_net);
     let box_uv = [V3 {
         x: Ivl::from(uv.x),
@@ -4479,6 +4553,10 @@ fn net_to_surface_bound_within(
         | SurfaceKind::SurfOfExtrusion(_) => Some(0.0),
         SurfaceKind::Cone(c) => return cone_residual::cone_net_residual_within(k, c, net, window),
         SurfaceKind::Plane(plane) => plane_net_to_surface_bound(plane, net),
+        SurfaceKind::ProceduralBlend(pb) => {
+            (!pb.def.uncertified && pb.def.bound.is_finite() && pb.def.bound >= 0.0)
+                .then_some(pb.def.bound)
+        }
         _ => None,
     })
 }

@@ -603,17 +603,8 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
         let slot = ops.solver().surface(rail)?.ok_or_else(surfaces_checked)?;
         let offset: &OffsetSurface = &slot.surface.surface;
         let uv = uvs.get(rail).copied().unwrap_or(Point2::UNDEF);
+        let at = offset.evaluated_uv(k, uv)?;
         let base = offset.base_surface();
-        let mut acting = base;
-        if let Some(extended) = offset.extended_base_surface() {
-            if !base.natural_uv_domain_with_nurb(k)?.contains_point(uv, 0.0)
-                && extended
-                    .natural_uv_domain_with_nurb(k)?
-                    .contains_point(uv, 0.0)
-            {
-                acting = extended;
-            }
-        }
         // a ball's centre is the first face's offset point, for both faces
         let own = if ball {
             c
@@ -627,7 +618,20 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
             .copied()
             .flatten()
             .is_some();
-        let Some(jet) = support_jet(k, acting, uv, own, onto_edge)? else {
+        let Some(jet) = offset.with_extended_base_surface(|extended| {
+            let acting = match extended {
+                Some(ext)
+                    if !onto_edge
+                        && !base.natural_uv_domain_with_nurb(k)?.contains_point(at, 0.0)
+                        && ext.natural_uv_domain_with_nurb(k)?.contains_point(at, 0.0) =>
+                {
+                    ext
+                }
+                _ => base,
+            };
+            support_jet(k, acting, at, own, onto_edge)
+        })?
+        else {
             return Ok(station);
         };
         // a ball's radius is the solver's there (the law's, or its constant), for both faces
