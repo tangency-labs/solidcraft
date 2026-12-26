@@ -372,7 +372,14 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
 
 The 5 and 2 degree thresholds are where interior loops go missing: a small loop between nearly
 tangent surfaces has every seed below them. The port (WR-79) traces such
-seeds on probation and keeps the trace only as a closed crossing loop larger than twice the tolerance.
+seeds on probation and keeps the trace only as a closed crossing loop larger than twice the tolerance,
+or as an arc a domain side cuts such a loop into. A ring in a ball that touches it all round, but for
+the ball's centre a hair off the ring's axis, crosses it in a loop round a sliver half the ring long,
+along the ring's seam, which cuts it into two arcs. The traces of both were dropped as open, and the cut
+came out as if the centres were one. Between two exact surfaces the trace is now proved to be a crossing
+(going out across it, the two sides come to lie clear of the other surface on opposite sides of it) and
+the arc is found over the seam, one root per point, with its ends where the seam itself crosses the
+other surface, so both arcs end at the same points (`adv_surface_intersector/side_arcs.rs`).
 
 In `ssi` (`ssi/src/intersect.rs`, `piece.rs`) completeness is proved instead of seeded:
 1. each B-spline is cut into rational Bézier pieces by knot insertion [12];
