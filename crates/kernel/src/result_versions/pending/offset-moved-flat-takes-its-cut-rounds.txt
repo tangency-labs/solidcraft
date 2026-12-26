@@ -1,0 +1,1 @@
+offset: Transform Face on a flat face moved straight out takes the fillets in its inside corners along where a slot or a notch cuts through them, where they stayed in a pit as deep as the move (#38382)

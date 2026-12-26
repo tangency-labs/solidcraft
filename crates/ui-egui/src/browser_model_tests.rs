@@ -552,6 +552,68 @@ fn browser_move_copy_takes_a_group_or_the_bodies_folder_in_one_click() {
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
 }
 
+/// #36443: Move/Copy in a body group's menu opens with every body of the group and of the groups
+/// inside it, whatever was selected before.
+#[test]
+fn move_copy_in_a_body_groups_menu_takes_every_body_in_the_group() {
+    use crate::context_menu::{Target, entries, run_item};
+    use solidcraft_engine::doc::ids::ObjectId;
+    let mut h = crate::scenario::Harness::new();
+    two_bodies(&mut h);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "Other"})).unwrap();
+    let mut group = |params: serde_json::Value| ObjectId::from_json(&h.app.run("browser.group", params).unwrap()["group"]).unwrap();
+    let outer = group(json!({"component": 0, "folder": "bodies", "name": "Set", "items": ["Left"]}));
+    group(json!({"component": 0, "folder": "bodies", "name": "Inner", "items": ["Right"], "parent": outer}));
+    let empty = group(json!({"component": 0, "folder": "bodies", "name": "Empty", "items": []}));
+    let item = |app: &crate::SolveApp, id| {
+        entries(app, &Target::Group { id, scope: "c0".into() }).into_iter().find(|i| i.label == "Move/Copy").expect("the group's menu has Move/Copy")
+    };
+
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Other"}]})).unwrap();
+    let entry = item(&h.app, outer);
+    assert!(entry.enabled);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(body_names(&h.app), ["Left", "Right"], "the group's bodies, and not the one selected before");
+    h.app.dialog = None;
+
+    // A component picked before lets go too: its bodies are not in the group.
+    h.app.run("component.from_bodies", json!({"bodies": ["Other"]})).unwrap();
+    let leg = h.app.session.doc.components.last().unwrap().id;
+    assert!(!crate::browser::bodies_of_component(&h.app, leg).is_empty(), "the component has a body of its own");
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.tree.picked_components = vec![leg];
+    let mut entry = item(&h.app, outer);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(move_bodies(&h.app), ["Left", "Right"], "the group's bodies, and not those of the component picked before");
+    h.app.dialog = None;
+
+    // A body's own menu still takes a component picked together with the body.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Left"}]})).unwrap();
+    h.app.tree.picked_components = vec![leg];
+    let body = entries(&h.app, &Target::Body { name: "Left".into() }).into_iter().find(|i| i.label == "Move/Copy").unwrap();
+    run_item(&mut h.app, &body, egui::pos2(0.0, 0.0));
+    assert_eq!(move_bodies(&h.app).len(), 2, "the body and the component's body: {:?}", move_bodies(&h.app));
+    h.app.dialog = None;
+
+    // More bodies than a selection holds: Move/Copy says so and does not open on the old selection.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Left"}]})).unwrap();
+    entry.params = Some(json!({"bodies": vec!["Left"; 10_001]}));
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert!(h.app.dialog.is_none(), "nothing opens on a selection the group did not make");
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "and the refusal is shown");
+
+    // A hidden group still moves; the menu is how its bodies are reached.
+    h.app.run("browser.visibility", json!({"tree_folders": [format!("c0/g{outer}")], "visible": false})).unwrap();
+    let entry = item(&h.app, outer);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(body_names(&h.app), ["Left", "Right"]);
+    h.app.dialog = None;
+
+    assert!(!item(&h.app, empty).enabled, "an empty group has nothing to move");
+    h.app.session.visibility.locked_bodies.push("Right".into());
+    assert!(!item(&h.app, outer).enabled, "a locked body keeps the set from moving, as for several selected bodies");
+}
+
 /// #4771: one click on a component adds every body it owns. The design row does the same.
 #[test]
 fn browser_move_copy_takes_a_component_clicked_in_the_tree() {
