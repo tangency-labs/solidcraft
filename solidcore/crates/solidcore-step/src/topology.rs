@@ -2044,7 +2044,11 @@ fn projection_resolution(t: f64) -> f64 {
 /// `P_{j-p} ..= P_j` and `W ≥ min w_{j-p ..= j}` (positive weights); both index ranges lie in
 /// `i + 1 − p ..= i + p`, so `|C'| ≤ max p (w_i + w_{i+1}) D_i / (Δ_i m_i)`, with `D_i` the
 /// diagonal of the box of `P_{i+1-p} ..= P_{i+p}` and `m_i` their least weight (local, so a long
-/// rational curve's bound is not its whole extent over each span). The bound is raised by 16 ε,
+/// rational curve's bound is not its whole extent over each span). The same term is also
+/// `w_{i+1} (P_{i+1} − P_i) + (w_{i+1} − w_i) (P_i − C)`, and the smaller bound is taken: on a
+/// span far shorter than its neighbours (an edge trimmed just past a joint of the curve's pieces)
+/// the first is the box's size over the span, however close the two points are, and the knots it
+/// asked for passed what the kernel takes. The bound is raised by 16 ε,
 /// past the rounding of the at most 16 operations behind each term (γ_16 is below 8.1 ε). A curve whose bound is not finite is refused (only a file whose spans are far
 /// below any rounding of its points gets one).
 fn resolvable(curve: BCurve) -> R<BCurve> {
@@ -2060,9 +2064,9 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
     let n = points.len();
     let Some(degree) = knots.len().checked_sub(n + 1) else { return Ok(curve) };
     let p = degree as f64;
-    // The rational bound's factor `D_i / min w` over the points `i + 1 − p ..= i + p` (weights
+    // The rational bound's `D_i` and `min w` over the points `i + 1 − p ..= i + p` (weights
     // are positive, `check_values`).
-    let spread = |w: &[f64], i: usize| -> Option<f64> {
+    let spread = |w: &[f64], i: usize| -> Option<(f64, f64)> {
         let (from, to) = ((i + 1).saturating_sub(degree), (i + degree).min(n.saturating_sub(1)));
         let (near, weights) = (points.get(from..=to)?, w.get(from..=to)?);
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -2074,7 +2078,7 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
             }
         }
         let least = weights.iter().copied().fold(f64::INFINITY, f64::min);
-        Some(v3(hi).dist(v3(lo)) / least)
+        Some((v3(hi).dist(v3(lo)), least))
     };
     let mut speed: f64 = 0.0;
     for (i, pair) in points.windows(2).enumerate() {
@@ -2087,8 +2091,10 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
         let term = match &weights {
             None => p * b.dist(*a) / span,
             Some(w) => {
-                let (Some(wa), Some(wb), Some(d)) = (w.get(i), w.get(i + 1), spread(w, i)) else { continue };
-                p * (wa + wb) * d / span
+                let (Some(wa), Some(wb), Some((d, least))) = (w.get(i), w.get(i + 1), spread(w, i)) else { continue };
+                // In weights over the least: `span * least` itself can round to zero.
+                let (wa, wb) = (wa / least, wb / least);
+                p * ((wa + wb) * d).min(wb * b.dist(*a) + (wb - wa).abs() * d) / span
             }
         };
         speed = speed.max(term);
