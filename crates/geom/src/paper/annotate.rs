@@ -16,14 +16,14 @@
 //! - A drawing saves how its lines end by name ([`EndStyle`]), never by size: the sizes are its own.
 //! - Anything outside these rules is refused, never drawn differently.
 
+use cad_geom::catmull_rom::open_beziers;
 use cad_geom::det::DetMath;
-use cad_geom::hermite::{arriving_along, hermite_bezier};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::ops::RangeInclusive;
 
 use super::{Invalid, Item, MAX_COORDINATE_MM, MAX_SIDE_MM, Result, require};
 use crate::prelude::*;
-use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 /// A leader's dot on a surface, in line widths across (ISO 128-2 clause 9).
 pub const DOT_PER_LINE_WIDTH: f64 = 5.0;
@@ -178,25 +178,6 @@ fn fill(outer: Loop2) -> Item {
     Item::Fill { region: Region2 { outer, holes: vec![] } }
 }
 
-/// The smooth curve through `points` (two or more), a cubic from each to the next: the centripetal
-/// Catmull-Rom spline a 3D sketch draws through its points ([`crate::catmull_rom`]), which has no
-/// loops or cusps between them, or one piece for two points. It leaves the first point straight towards
-/// the second, and arrives at the last one along `arrives` when that is given. `None` when it doesn't
-/// come out finite.
-fn curve_through(points: &[Vec2], arrives: Option<Vec2>) -> Option<Vec<Seg2>> {
-    let mut pieces: Vec<[Vec2; 4]> = match points {
-        [a, b] => vec![hermite_bezier(*a, *b, &[*b - *a], &[*b - *a])?.try_into().ok()?],
-        _ => {
-            let fit: Vec<Vec3> = points.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect();
-            crate::catmull_rom::beziers(&fit)?.into_iter().map(|piece| piece.map(|q| Vec2::new(q.x, q.y))).collect()
-        }
-    };
-    if let (Some(way), Some(last)) = (arrives, pieces.last_mut()) {
-        *last = arriving_along(*last, way)?;
-    }
-    Some(pieces.into_iter().map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect())
-}
-
 impl Leader {
     /// The leader's line, a straight piece from each point to the next, then its terminator over it.
     pub fn items(&self) -> Result<Vec<Item>> {
@@ -204,11 +185,14 @@ impl Leader {
     }
 
     /// The leader as one smooth curve through the same points, one piece from each point to the next
-    /// ([`curve_through`]), then its terminator over it. It leaves the arrowhead the way that points,
+    /// ([`open_beziers`]), then its terminator over it. It leaves the arrowhead the way that points,
     /// straight towards the next point, and arrives along `arrives` at its last point when that is
     /// given, so it runs on into its landing without a corner.
     pub fn curved(&self, arrives: Option<Vec2>) -> Result<Vec<Item>> {
-        self.marked(|points| curve_through(points, arrives))
+        self.marked(|points| {
+            let pieces = open_beziers(points, arrives)?;
+            Some(pieces.into_iter().map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect())
+        })
     }
 
     /// The leader's line, its pieces drawn by `run` through its points from where the terminator stops

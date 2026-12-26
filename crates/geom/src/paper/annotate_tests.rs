@@ -199,7 +199,15 @@ fn a_curved_leader_runs_smoothly_through_the_same_points() {
     let line = leader(&[p(0.0, 0.0), p(30.0, 18.0)], None, Terminator::None).curved(None).unwrap();
     let middle = pieces(&line[0])[0].point_at(0.5);
     assert!(same(middle, p(15.0, 9.0)), "{middle:?}");
-    valid([curved, bare, line].concat());
+    // Ending where its arrowhead's base is, it still leaves the base along the arrowhead, and comes back
+    // along its last piece: its ends don't join into one loop.
+    let round = leader(&[p(0.0, 0.0), p(0.0, 21.0), p(15.0, 33.0), p(0.0, 3.0)], None, arrow(ArrowShape::Filled, 3.0, FRAC_PI_6));
+    let round = round.curved(None).unwrap();
+    let path = pieces(&round[0]);
+    assert_eq!(path[0].start(), path[2].end(), "its ends meet");
+    assert!(same(path[0].start_tangent(), p(0.0, 1.0)), "{:?}", path[0]);
+    assert!(same(path[2].end_tangent(), p(-1.0, -2.0).normalized().unwrap()), "{:?}", path[2]);
+    valid([curved, bare, line, round].concat());
     // What a straight leader refuses, a curved one refuses too.
     let short = leader(&[p(0.0, 0.0), p(3.0, 0.0), p(9.0, 9.0)], None, arrow(ArrowShape::Filled, 3.0, FRAC_PI_6));
     assert_eq!(short.curved(None).unwrap_err().0, "a leader's first piece is longer than its arrowhead");

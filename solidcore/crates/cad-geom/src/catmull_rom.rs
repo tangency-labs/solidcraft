@@ -19,10 +19,13 @@
 //! Ends: an open spline mirrors its end points (`P(-1) = 2 P(0) - P(1)`, and so at the far end),
 //! which leaves it leaving each end straight towards the next fit point. A spline of more than
 //! three points whose last point is its first (within 1e-9) is closed: its neighbours wrap round,
-//! so it is as smooth where it closes as anywhere else.
+//! so it is as smooth where it closes as anywhere else. [`open_beziers`], a curve in the plane that
+//! starts and ends on its own, is open wherever its ends are.
 
-use crate::prelude::*;
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
+
+use crate::hermite::{arriving_along, hermite_bezier};
+use crate::vec_geom::Vec3Geom;
 
 /// Samples per span of [`samples`].
 pub const SPAN_SAMPLES: usize = 24;
@@ -36,16 +39,25 @@ struct Span {
 /// Whether the spline through `fit` closes on itself (see the module notes).
 pub fn is_closed(fit: &[Vec3]) -> bool {
     let n = fit.len();
-    n > 3 && fit.first().zip(fit.last()).is_some_and(|(a, b)| a.dist(*b) < 1e-9)
+    n > 3
+        && fit
+            .first()
+            .zip(fit.last())
+            .is_some_and(|(a, b)| a.dist(*b) < 1e-9)
 }
 
-/// The spans of the spline through `fit` (three or more points), in order.
-fn spans(fit: &[Vec3]) -> Vec<Span> {
+/// The spans of the spline through `fit` (three or more points), in order, its ends wrapping round
+/// when it is `closed`.
+fn spans(fit: &[Vec3], closed: bool) -> Vec<Span> {
     let n = fit.len();
-    let (Some(&first), Some(&second), Some(&last), Some(&before_last)) = (fit.first(), fit.get(1), fit.last(), fit.get(n.wrapping_sub(2))) else {
+    let (Some(&first), Some(&second), Some(&last), Some(&before_last)) = (
+        fit.first(),
+        fit.get(1),
+        fit.last(),
+        fit.get(n.wrapping_sub(2)),
+    ) else {
         return Vec::new();
     };
-    let closed = is_closed(fit);
     let at = |i: isize| -> Vec3 {
         match usize::try_from(i) {
             Ok(i) if i < n => fit.get(i).copied().unwrap_or(last),
@@ -65,7 +77,10 @@ fn spans(fit: &[Vec3]) -> Vec<Span> {
             let t1 = t0 + tj(p0, p1);
             let t2 = t1 + tj(p1, p2);
             let t3 = t2 + tj(p2, p3);
-            Span { p: [p0, p1, p2, p3], t: [t0, t1, t2, t3] }
+            Span {
+                p: [p0, p1, p2, p3],
+                t: [t0, t1, t2, t3],
+            }
         })
         .collect()
 }
@@ -77,7 +92,11 @@ pub fn samples(fit: &[Vec3]) -> Vec<Vec3> {
         return fit.to_vec();
     }
     let mut out = fit.first().copied().into_iter().collect::<Vec<_>>();
-    for Span { p: [p0, p1, p2, p3], t: [t0, t1, t2, t3] } in spans(fit) {
+    for Span {
+        p: [p0, p1, p2, p3],
+        t: [t0, t1, t2, t3],
+    } in spans(fit, is_closed(fit))
+    {
         for s in 1..=SPAN_SAMPLES {
             let t = t1 + (t2 - t1) * s as f64 / SPAN_SAMPLES as f64;
             let a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
@@ -101,14 +120,54 @@ pub fn beziers(fit: &[Vec3]) -> Option<Vec<[Vec3; 4]>> {
     if fit.len() < 3 {
         return Some(Vec::new());
     }
-    let out: Vec<[Vec3; 4]> = spans(fit)
+    pieces(spans(fit, is_closed(fit)))
+}
+
+/// `spans` as cubic Béziers. `None` when one does not come out finite.
+fn pieces(spans: Vec<Span>) -> Option<Vec<[Vec3; 4]>> {
+    let out: Vec<[Vec3; 4]> = spans
         .into_iter()
-        .map(|Span { p: [p0, p1, p2, p3], t: [t0, t1, t2, t3] }| {
-            let h = t2 - t1;
-            let m1 = (p1 - p0) * (1.0 / (t1 - t0)) - (p2 - p0) * (1.0 / (t2 - t0)) + (p2 - p1) * (1.0 / h);
-            let m2 = (p2 - p1) * (1.0 / h) - (p3 - p1) * (1.0 / (t3 - t1)) + (p3 - p2) * (1.0 / (t3 - t2));
-            [p1, p1 + m1 * (h / 3.0), p2 - m2 * (h / 3.0), p2]
-        })
+        .map(
+            |Span {
+                 p: [p0, p1, p2, p3],
+                 t: [t0, t1, t2, t3],
+             }| {
+                let h = t2 - t1;
+                let m1 = (p1 - p0) * (1.0 / (t1 - t0)) - (p2 - p0) * (1.0 / (t2 - t0))
+                    + (p2 - p1) * (1.0 / h);
+                let m2 = (p2 - p1) * (1.0 / h) - (p3 - p1) * (1.0 / (t3 - t1))
+                    + (p3 - p2) * (1.0 / (t3 - t2));
+                [p1, p1 + m1 * (h / 3.0), p2 - m2 * (h / 3.0), p2]
+            },
+        )
         .collect();
     out.iter().flatten().all(|p| p.is_finite()).then_some(out)
 }
+
+/// The open spline in the plane through `points` (two or more), one cubic Bézier from each to the
+/// next, or one straight cubic for two points. It leaves the first point straight towards the
+/// second, also when it ends where it starts, and arrives at the last one along `arrives` when that
+/// is given, so it runs on without a corner into a line that goes that way. `None` for fewer than
+/// two points, an `arrives` with no direction, or a curve that does not come out finite.
+#[must_use]
+pub fn open_beziers(points: &[Vec2], arrives: Option<Vec2>) -> Option<Vec<[Vec2; 4]>> {
+    let mut out: Vec<[Vec2; 4]> = match points {
+        [] | [_] => return None,
+        [a, b] => vec![hermite_bezier(*a, *b, &[*b - *a], &[*b - *a])?
+            .try_into()
+            .ok()?],
+        _ => {
+            let fit: Vec<Vec3> = points.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect();
+            let flat = |piece: [Vec3; 4]| piece.map(|q| Vec2::new(q.x, q.y));
+            pieces(spans(&fit, false))?.into_iter().map(flat).collect()
+        }
+    };
+    if let (Some(way), Some(last)) = (arrives, out.last_mut()) {
+        *last = arriving_along(*last, way)?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[path = "catmull_rom_tests.rs"]
+mod tests;
