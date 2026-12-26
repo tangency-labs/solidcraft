@@ -514,6 +514,13 @@ hollow where it should enter it, and the difference took the hollow for material
 empty. So the test for a shell's side (`topology_traverser::is_inner_shell`) asks the rays that
 start on a sliver last (`a_hollow_added_by_0_71_0_is_taken_off_when_its_design_is_opened`).
 
+A face that runs through the point where a dip's ball touches the face beside the round, a pocket's
+wall cut down there, is not tangent to the ball and can cross its zone once both have moved. Most
+such shells build with the two taken as only touching, as the tangent faces there are, and are made
+so. One that is refused is made again with the pair cut (`ZoneCrossings`), and kept where no hollow
+is lost and the wall is nowhere thinner than asked
+(`a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell`).
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
