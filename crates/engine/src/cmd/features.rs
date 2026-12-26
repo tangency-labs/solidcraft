@@ -6864,13 +6864,50 @@ impl Session {
 
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
+        let Some(form) = self.pattern_form(command, p, editing)? else { return Ok(solidcraft_doc::PatternMarkerInfo::default()) };
+        let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        let mut info =
+            solidcraft_doc::pattern_marker_info_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
+        for marker in &mut info.markers {
+            marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(frame, point));
+        }
+        Ok(info)
+    }
+
+    /// What a drag handle on a circular pattern's total angle, or on a Pattern on Path's spacing or
+    /// distance, moves on, in world coordinates: the axis or the path as the pattern in `p` builds
+    /// on it, a new one or an edit of `editing`. `None` where that value places no copy by itself
+    /// (one instance, even spacing) and for a pattern of components.
+    pub fn pattern_guide_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<Option<solidcraft_doc::PatternGuide>> {
+        use solidcraft_doc::PatternGuide;
+        let Some(form) = self.pattern_form(command, p, editing)? else { return Ok(None) };
+        let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        let guide = solidcraft_doc::pattern_guide_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
+        Ok(guide.map(|guide| match guide {
+            PatternGuide::Turn(mut turn) => {
+                turn.origin = solidcraft_doc::apply_point(frame, turn.origin);
+                turn.axis = solidcraft_doc::apply_vector(frame, turn.axis);
+                PatternGuide::Turn(turn)
+            }
+            PatternGuide::Run(mut run) => {
+                for (_, point) in &mut run.points {
+                    *point = solidcraft_doc::apply_point(frame, *point);
+                }
+                PatternGuide::Run(run)
+            }
+        }))
+    }
+
+    /// The pattern that `command` makes from `p`, or that it makes of `editing`, as its feature
+    /// holds it. `None` for one of components, which has no features or bodies.
+    fn pattern_form(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<Option<PatternForm>> {
         // The preview of an edit takes a listed body that is left out for now as the edit itself
         // does (#37850).
         if editing.is_some() && self.redefining.is_none() {
             let mut trial = self.scratch();
             trial.redefining = editing;
             if !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
-                return trial.pattern_marker_info_for_edit(command, p, editing);
+                return trial.pattern_form(command, p, editing);
             }
         }
         let (features, mut pattern, ResolvedBodies { bodies, placements, .. }) = match command {
@@ -6880,7 +6917,7 @@ impl Session {
             _ => return Err(bad(command, "this command has no selectable pattern copies")),
         };
         if features.is_empty() && bodies.is_empty() {
-            return Ok(solidcraft_doc::PatternMarkerInfo::default());
+            return Ok(None);
         }
         if let Some(feature) = editing.and_then(|id| self.doc.feature(id)) {
             keep_path_pattern_placement(&feature.kind, &mut pattern);
@@ -6910,7 +6947,7 @@ impl Session {
                 *expr = self.doc.with_design_unit(expr, unit).into();
             }
         }
-        let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = &kind else {
+        let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = kind else {
             return Err(bad(command, "the selection is not a pattern"));
         };
         // An edited Pattern's feature copies are planned on the model as it is just before it, with
@@ -6923,13 +6960,22 @@ impl Session {
             Some(id) if copier.is_some() => self.model.state_before(id),
             _ => self.model.state(),
         };
-        let mut info =
-            solidcraft_doc::pattern_marker_info_within(&self.doc, &state, self.active_component, pattern, features, bodies, placements, copier)?;
-        for marker in &mut info.markers {
-            marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(&frame, point));
-        }
-        Ok(info)
+        Ok(Some(PatternForm { features, pattern, bodies, placements, frame, state, copier }))
     }
+}
+
+/// A pattern as its window gives it, ready to be placed ([`Session::pattern_form`]).
+struct PatternForm {
+    features: Vec<solidcraft_doc::FeatureId>,
+    pattern: solidcraft_doc::PatternKind,
+    bodies: Vec<BodyName>,
+    placements: Vec<Vec<u64>>,
+    /// The active component's place in the world, whose frame the rest is in.
+    frame: solidcraft_doc::Mat,
+    /// The model its sources are read in.
+    state: std::sync::Arc<solidcraft_doc::ModelState>,
+    /// Its place in the timeline, for an edited pattern of features.
+    copier: Option<usize>,
 }
 
 /// One direction of a rectangular pattern as the command gives it (#8523).
