@@ -127,6 +127,8 @@ mod points;
 mod profile_refs;
 pub mod progress;
 mod refused_faces;
+pub mod round_names;
+pub use round_names::RenamedFaces;
 pub mod routes;
 pub mod worker_scope;
 pub use thread_forms::ScrewThread;
