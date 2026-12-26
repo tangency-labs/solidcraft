@@ -2734,3 +2734,65 @@ fn a_pin_switched_on_in_a_0_18_2_design_keeps_to_its_cap() {
         }
     }
 }
+
+/// A hole through both lugs of a fork, cut by a pin that is kept: the hole's wall is two pieces, and
+/// the pin's side has the same name. Offset Face on both pieces widens the hole in the fork alone,
+/// as it does when the pin is not kept.
+#[test]
+fn offset_face_on_a_hole_through_two_lugs_works_beside_the_kept_tool() {
+    let r = |radius: f64| 6720.0 - 16.0 * std::f64::consts::PI * radius * radius;
+    for keep in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 20, "operation": "new", "body_name": "Fork"}));
+        run(&mut s, "solid.box", json!({"corner": [-6, -11, 8], "length": 17, "width": 22, "height": 4, "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"base": [2, 0, 0], "radius": 5, "height": 20, "operation": "new", "body_name": "Pin"}));
+        run(&mut s, "solid.combine", json!({"target": "Fork", "tools": ["Pin"], "operation": "cut", "keep_tools": keep}));
+        assert!((body_volume(&mut s, "Fork") - r(5.0)).abs() < 1e-6);
+        run(&mut s, "solid.offset_face", json!({"body": "Fork", "faces": [[7, 0, 4], [7, 0, 16]], "distance": -0.2, "name": "Clearance"}));
+        assert!((body_volume(&mut s, "Fork") - r(5.2)).abs() < 1e-6, "kept {keep}: {}", body_volume(&mut s, "Fork"));
+        run(&mut s, "timeline.edit", json!({"feature": "Clearance", "set": {"distance": "-0.5"}}));
+        assert!((body_volume(&mut s, "Fork") - r(5.5)).abs() < 1e-6, "kept {keep}, edited: {}", body_volume(&mut s, "Fork"));
+        if keep {
+            assert!((body_volume(&mut s, "Pin") - 500.0 * std::f64::consts::PI).abs() < 1e-6, "the pin stays as it is");
+        }
+    }
+}
+
+/// The same hole in a fork with a long tail: a slit between them is edited to go right through, the
+/// tail keeps the name `Fork`, and both pieces of the wall are on the part that is split off. The
+/// Offset Face made before the edit still widens the hole there.
+#[test]
+fn offset_face_on_a_hole_follows_its_wall_onto_a_part_that_is_split_off() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 40, "width": 20, "height": 20, "operation": "new", "body_name": "Fork"}));
+    run(&mut s, "solid.box", json!({"corner": [-6, -11, 8], "length": 17, "width": 22, "height": 4, "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [2, 0, 0], "radius": 5, "height": 20, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-8, -11, 1], "length": 1, "width": 22, "height": 30, "operation": "cut", "name": "Slit"}));
+    run(&mut s, "solid.offset_face", json!({"body": "Fork", "faces": [[7, 0, 4], [7, 0, 16]], "distance": -0.2}));
+    run(&mut s, "timeline.edit", json!({"feature": "Slit", "set": {"corner": [-8, -11, -1]}}));
+    s.refresh();
+    assert_eq!(failures(&s), Vec::<String>::new());
+    let holed = 5520.0 - 16.0 * std::f64::consts::PI * 5.2 * 5.2;
+    assert!((body_volume(&mut s, "Fork") - 8800.0).abs() < 1e-6, "the tail stays as it is");
+    let total = total_volume(&mut s);
+    assert!((total - 8800.0 - holed).abs() < 1e-6, "{total}");
+}
+
+/// A pocket cut by a block that is kept, with a ring groove round the middle of its floor: the
+/// island inside the groove keeps the floor's own name. Offset Face on the island lowers it alone,
+/// not the floor outside the groove.
+#[test]
+fn offset_face_on_an_island_in_a_pocket_leaves_the_floor_round_it_beside_the_kept_tool() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 10], "length": 40, "width": 40, "height": 10, "operation": "new", "body_name": "Tool"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "keep_tools": true}));
+    run(&mut s, "solid.torus", json!({"center": [0, 0, 10], "major": 10, "minor": 2, "operation": "cut", "into": "Block"}));
+    let before = body_volume(&mut s, "Block");
+    run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": [[1, 1, 10]], "distance": -1}));
+    // The island's top disc, r 8, goes down 1 mm, out to the groove's wall: r(z) = 10 - sqrt(4 - z^2).
+    let taken = before - body_volume(&mut s, "Block");
+    let root = std::f64::consts::PI / 3.0 + 3f64.sqrt() / 2.0;
+    let by_hand = std::f64::consts::PI * (100.0 - 20.0 * root + 4.0 - 1.0 / 3.0);
+    assert!((taken - by_hand).abs() < 1e-3, "{taken}, by hand {by_hand}");
+}
