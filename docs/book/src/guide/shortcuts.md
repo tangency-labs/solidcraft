@@ -87,9 +87,9 @@ While a value box has the keyboard (a dimension being added, a dialog field), ke
 it and single-letter shortcuts don't fire; Home and End move the caret. A focused list (a panel menu)
 keeps Home and End for its first and last row. With Sketch Dimension (D), the box opens as soon as
 you click a line, circle or arc (or the second point or line), so D, click, type the value,
-Enter. With Preferences › Design › Step values with the arrow keys and the wheel on, ↑ ↓ in a
-value box, or the wheel over it, step a plain number by 1 (with Shift by 10, with Alt by 0.1);
-see [Parameters and expressions](parameters.md).
+Enter. With **Preferences › Design › Step values with arrows and wheel** enabled, ↑ ↓ step
+a plain number in the active field. Choose **Focused only** to make the wheel work only
+over that field. See [Parameters and expressions](parameters.md).
 
 In an Extrude that is being made, Shift+Enter applies it as a new body, whatever it would have joined
 or cut; Enter alone applies it as the dialog shows.
@@ -191,6 +191,7 @@ While drawing or dragging a sketch point:
 |---|---|
 | Ctrl/Cmd or Alt/Option (default) | suppress auto-snap for that gesture |
 | Shift | prefer a line midpoint when targeting (skips a curve-curve crossing) |
+| `]` and `[`, while drawing | hold the snap on the next or previous element near the cursor (see [Sketching](sketching.md#choosing-the-snap)) |
 | Shift, while drawing a Two-Point, Center, Rounded or 3-Point Rectangle | draw a square and keep adjacent straight sides equal; enable in Preferences › Sketch (off by default) |
 
 Two-Point and Rounded Rectangles use the larger cursor extent. Center Rectangles use twice

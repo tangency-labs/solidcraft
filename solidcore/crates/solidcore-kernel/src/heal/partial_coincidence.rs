@@ -235,55 +235,43 @@ where
     tol_snap.extra_max_edge_tol = extra_edge_tol_cap;
     tol_snap.extra_max_vertex_tol = extra_vertex_tol_cap;
 
-    let backup = b.snapshot()?;
+    let point = b.undo_point()?;
     k.work_counters.add_heal_candidate_snapshot();
-    let applied = match op(k, b) {
-        Ok(true) => true,
-        Err(e) if e.is_cancelled() => {
-            b.restore(backup);
-            return Err(e);
+    // The edit, the pointer check and the tolerance gate: `Ok(false)` for a refusal.
+    let tried = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
+        match op(k, b) {
+            Ok(true) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => return Ok(false),
         }
-        Ok(false) | Err(_) => {
-            b.restore(backup);
-            return Ok(false);
+        let naming = match b.naming() {
+            NamingScheme::Unknown => NamingScheme::Arena,
+            other => other,
+        };
+        let recorded = b.shared_geometry_owner_keys();
+        let key_fn = |e: EntityRef| owner_identity_of(naming, recorded.get(&e).copied(), e);
+        match validate_pointers(k, b, None, 0, false, &key_fn) {
+            Ok(PointerCheck::Passed) => {}
+            // A stop while the pointers are read is the caller's stop, not a failed check.
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => return Ok(false),
         }
-    };
-
-    if !applied {
-        b.restore(backup);
-        return Ok(false);
-    }
-
-    let naming = match b.naming() {
-        NamingScheme::Unknown => NamingScheme::Arena,
-        other => other,
-    };
-    let recorded = b.geometry_owner_keys().clone();
-    let key_fn = |e: EntityRef| owner_identity_of(naming, recorded.get(&e).copied(), e);
-    match validate_pointers(k, b, None, 0, false, &key_fn) {
-        Ok(PointerCheck::Passed) => {}
-        // A stop while the pointers are read is the caller's stop, not a failed check.
-        Err(e) if e.is_cancelled() => {
-            b.restore(backup);
-            return Err(e);
-        }
-        Ok(_) | Err(_) => {
-            b.restore(backup);
-            return Ok(false);
-        }
-    }
-    if !tol_snap.verify_no_growth(b)? {
-        b.restore(backup);
-        return Ok(false);
-    }
-
+        tol_snap.verify_no_growth(b)
+    }));
     // `b` as it was, for the checks that compare with it: the edit is set aside, the body put
     // back to make them, then set aside again so a refusal below can still put it back.
-    let Ok(edited) = b.snapshot() else {
-        b.restore(backup);
+    let edited = match &tried {
+        Ok(Ok(true)) => b.snapshot().ok(),
+        _ => None,
+    };
+    let copied = b.settle(point, false);
+    k.work_counters.add_heal_undo_records(copied);
+    if !tried.unwrap_or_else(|panic| resume_unwind(panic))? {
+        return Ok(false);
+    }
+    let Some(edited) = edited else {
         return Ok(false);
     };
-    b.restore(backup);
     k.work_counters.add_heal_candidate_check();
     let before = (|| -> Result<_> {
         let before_edges = face_incident_edges(b, watch_faces)?;
@@ -366,7 +354,7 @@ fn try_with_rollback_env<F>(
 where
     F: FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<bool>,
 {
-    let saved_records = env.records.clone();
+    let records = env.records.undo_point();
     let saved_attributes = env.attributes.clone();
     // Observers hear of the candidate only once it is kept: a refused one is rolled back, and
     // a destruction already sent would name an edge the rollback restores.
@@ -387,8 +375,9 @@ where
     if let (Some(scope), Some(context)) = (scope, env.context.as_deref_mut()) {
         context.close_candidate(scope, keep);
     }
+    let copied = env.records.settle_undo(records, keep);
+    k.work_counters.add_heal_undo_records(copied);
     if !keep {
-        *env.records = saved_records;
         *env.attributes = saved_attributes;
     }
     match outcome {
@@ -777,6 +766,8 @@ fn line_in_spline_basis(line_curve: &Curve, target_basis: &Curve) -> Result<Opti
 /// Computes an outward-rounded upper bound on the bidirectional curve distance between `(c1, r1)`
 /// and `(c2, r2)`, falling back to a certified monotone piecewise correspondence when the two
 /// curves differ only in parameterization speed and a uniform correspondence exceeds `tol`.
+/// `None` when no bound is found, or when the curves are proved farther than `tol` apart
+/// ([`bounds::proved_apart`]); a bound over `tol` says only that they were not proved within it.
 fn bounded_curve_distance_within(
     k: &Kernel,
     c1: &Curve,
@@ -797,6 +788,14 @@ fn bounded_curve_distance_within(
             } else if let Some((elev, e_err)) = line_in_spline_basis(&sc2, &sc1)? {
                 sc2 = elev;
                 err2 += e_err;
+            }
+            // Most pairs tried are the two sides of a real, thin face: one point of one side
+            // farther than `tol` from the whole other side refuses them, where the bounds below
+            // take thousands of cells to find how far apart they are, which no caller reads.
+            if let Ok(true) = bounds::proved_apart(&sc1, [0.0, 1.0], &sc2, [0.0, 1.0], tol) {
+                // The proof polls nothing itself: a stop must not read as a refused pair.
+                k.check_cancelled(OP)?;
+                return Ok(None);
             }
             if let Ok(d) = bounds::curves(&sc1, [0.0, 1.0], &sc2, [0.0, 1.0]) {
                 if d.is_finite() {
@@ -3229,6 +3228,86 @@ mod tests {
         assert!(
             too_far.is_none_or(|b| b > 2e-3),
             "expected refusal, got {too_far:?}"
+        );
+    }
+
+    /// A short arc of radius 5 and its chord, the two sides of a thin flat face (#36322), and
+    /// the arc's rise over the chord, `5 (1 - cos h)` for the half angle `h`: their largest gap.
+    /// `tan(h / 2)` is 1/100, so `cos h` is 9999/10001 and `sin h` is 200/10001.
+    fn arc_and_chord() -> (Curve, Curve, f64) {
+        let (cos, sin) = (9999.0 / 10001.0, 200.0 / 10001.0);
+        let (x, y) = (5.0 * cos, 5.0 * sin);
+        // The arc's rational Bezier form: the middle control point where the end tangents
+        // meet, at 5 / cos h, weighted by cos h (stored multiplied by it).
+        let cpts = [(x, -y, 1.0), (5.0, 0.0, cos), (x, y, 1.0)]
+            .map(|(x, y, w)| CPoint { x, y, z: 0.0, w })
+            .to_vec();
+        let nurb = Nurbs::new(cpts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).expect("arc nurb");
+        let arc = Curve::from(BSplineCurve::from_nurb(nurb, 3, true));
+        let (start, end) = (Point3::new(x, -y, 0.0), Point3::new(x, y, 0.0));
+        let chord = Curve::from(Line::create_line_segment(3, start, end, None).expect("chord"));
+        (arc, chord, 10.0 / 10001.0)
+    }
+
+    /// An arc and its chord are proved farther apart than any tolerance under the arc's rise,
+    /// in either order and direction, and never than one over it.
+    #[test]
+    fn two_curves_are_proved_apart_only_under_their_true_gap() {
+        let (arc, chord, rise) = arc_and_chord();
+        let iv = chord.natural_interval();
+        for along in [[iv.min(), iv.max()], [iv.max(), iv.min()]] {
+            for (share, apart) in [(0.01, true), (0.9, true), (1.001, false), (10.0, false)] {
+                let tol = share * rise;
+                let ab =
+                    super::bounds::proved_apart(&arc, [0.0, 1.0], &chord, along, tol).expect("ok");
+                let ba =
+                    super::bounds::proved_apart(&chord, along, &arc, [0.0, 1.0], tol).expect("ok");
+                assert_eq!((ab, ba), (apart, apart), "{share} of the rise, {along:?}");
+            }
+            let nan = super::bounds::proved_apart(&arc, [0.0, 1.0], &chord, along, f64::NAN);
+            assert!(!nan.expect("ok"), "nothing is proved against a NaN");
+        }
+    }
+
+    /// The two sides of a thin face whose gap is over the tolerance are refused by the proof
+    /// that they lie apart, with no bound of how far (#36322: finding that bound for every such
+    /// face of a body was nearly the whole repair). Within the tolerance they are still bounded.
+    #[test]
+    fn the_sides_of_a_thin_face_wider_than_the_tolerance_get_no_bound() {
+        let k = Kernel::default();
+        let (arc, chord, rise) = arc_and_chord();
+        let iv = chord.natural_interval();
+        let distance = |tol: f64| {
+            let along = [iv.min(), iv.max()];
+            bounded_curve_distance_within(&k, &arc, [0.0, 1.0], &chord, along, tol).expect("ok")
+        };
+        assert_eq!(distance(1e-5), None);
+        let bound = distance(2.0 * rise).expect("a bound within the tolerance");
+        assert!(
+            (rise * (1.0 - 1e-9)..=2.0 * rise).contains(&bound),
+            "{bound} against a rise of {rise}"
+        );
+    }
+
+    /// A repair stopped while the two sides of a thin face are proved apart says that it was
+    /// stopped, not that the face was refused.
+    #[test]
+    fn a_stop_while_two_sides_are_proved_apart_is_not_a_refusal() {
+        let (arc, chord, _) = arc_and_chord();
+        let iv = chord.natural_interval();
+        let token = crate::kernel::CancelToken::new();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token.clone());
+        let distance = |k: &Kernel| {
+            let along = [iv.min(), iv.max()];
+            bounded_curve_distance_within(k, &arc, [0.0, 1.0], &chord, along, 1e-5)
+        };
+        assert_eq!(distance(&k).expect("ok"), None);
+        token.cancel();
+        let stopped = distance(&k);
+        assert!(
+            matches!(stopped, Err(crate::SolidError::Cancelled { .. })),
+            "{stopped:?}"
         );
     }
 

@@ -63,6 +63,7 @@ trait Kept: PartialEq {
 impl Kept for String {}
 impl Kept for crate::appearance::Look {}
 impl Kept for crate::CollisionShape {}
+impl Kept for crate::component_color::Tint {}
 impl Kept for crate::config::ConfigFaceTarget {
     fn alike(&self, other: &Self, pair: &Pair<'_>) -> bool {
         self.name == other.name || pair.same_place(self.point, other.point)
@@ -126,6 +127,7 @@ const BODY_RECORDS: &[BodyRecord] = &[
     BodyRecord { what: "material", get: |d| &d.materials, get_mut: |d| &mut d.materials },
     BodyRecord { what: "material from its file", get: |d| &d.file_materials, get_mut: |d| &mut d.file_materials },
     BodyRecord { what: "appearance", get: |d| &d.appearances.bodies, get_mut: |d| &mut d.appearances.bodies },
+    BodyRecord { what: "identification colour", get: |d| &d.identification.bodies, get_mut: |d| &mut d.identification.bodies },
     BodyRecord { what: "face appearances", get: |d| &d.appearances.faces, get_mut: |d| &mut d.appearances.faces },
     BodyRecord { what: "collision shape", get: |d| &d.collision_shapes, get_mut: |d| &mut d.collision_shapes },
     BodyRecord { what: "edge lines", get: |d| &d.edgeless_bodies, get_mut: |d| &mut d.edgeless_bodies },
@@ -157,7 +159,7 @@ impl Document {
     }
 
     /// The joints held from a Capture Position marker at or after the history marker.
-    fn joints_waiting_for_marker(&self) -> Vec<u64> {
+    pub fn joints_waiting_for_marker(&self) -> Vec<u64> {
         let Some(marker) = self.marker else { return Vec::new() };
         self.assembly
             .joints
@@ -373,6 +375,7 @@ impl Document {
             }
         }
         self.components.retain(|c| !removed_components.contains(&c.id));
+        self.identification.assemblies.retain(|id, _| !removed_components.contains(id));
         for c in self.components.iter_mut() {
             if let Some(up) = kept_up.get(&c.id) {
                 c.parent = *up;
