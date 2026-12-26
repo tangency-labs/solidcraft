@@ -521,6 +521,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 pieces_never_asked: _,
                 joins_saved_as_one: _,
                 weld_touches: _,
+                copied_bodies: _,
                 body_name_log: _,
                 container_generator: _,
                 kernel: _,
