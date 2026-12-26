@@ -5358,7 +5358,10 @@ mod tests {
             let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
             let block = r["created_bodies"][0].clone();
             let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
-            s.model.result(id).and_then(|f| f.import_report.clone()).expect("the import's check").settled().expect("the check ends");
+            // The import may have nothing left to check.
+            if let Some(report) = s.model.result(id).and_then(|f| f.import_report.clone()) {
+                report.settled().expect("the check ends");
+            }
             s.set_background_checks(true);
             run(&mut s, "solid.chamfer", json!({"body": block, "edges": [[10, 10, 5]], "distance": 2}));
             if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {

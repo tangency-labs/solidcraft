@@ -645,8 +645,17 @@ fn an_edit_before_the_switch_loses_no_later_work() {
     crate::wait_for_kept_designs();
 }
 
+/// The plate of these designs rebuilt (mm³): 40 x 40 x 10, less a bore of radius 5 at 30 degrees to
+/// its normal, its top rim chamfered 1 along the top and 0.8 down the bore, each measured along its
+/// face square to the rim (behaviour decision 99). The chamfer takes 13.427791, integrated over its
+/// top, wall and ruled face by the divergence theorem. Main's 15079.545 measures both from a ball
+/// tangent to the two faces.
+const REBUILT_PLATE: f64 = 15_079.672_526_645;
+
 /// A sketch on the kept body's top face moves with the boss on it when a slot across the whole top
 /// splits that face, whichever of the two came first.
+///
+/// Test change (r45, behaviour decision 99): the rebuilt plate is [`REBUILT_PLATE`].
 #[test]
 fn a_sketch_on_a_face_a_later_cut_splits_moves_to_the_rebuilt_body() {
     let dir = tempfile::tempdir().unwrap();
@@ -672,7 +681,7 @@ fn a_sketch_on_a_face_a_later_cut_splits_moves_to_the_rebuilt_body() {
         let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
         assert!(reply.get("failing").is_none(), "sketch first {sketch_first}: {reply}");
         // The saved plate and the rebuilt one differ by their bore alone.
-        assert!((shown - volume(&s, "Body1") - (15087.726 - 15079.545)).abs() < 1e-2, "sketch first {sketch_first}: {shown} {:?}", volumes(&s));
+        assert!((shown - volume(&s, "Body1") - (15087.726 - REBUILT_PLATE)).abs() < 1e-2, "sketch first {sketch_first}: {shown} {:?}", volumes(&s));
     }
     crate::wait_for_kept_designs();
 }
@@ -780,6 +789,8 @@ fn a_sketch_on_a_face_an_edit_moved_stays_in_place() {
 /// 0.69.0, which keeps the plate as it was saved. Made 14 thick, the plate's top moves from z = 0 to
 /// 4, and the boss goes with it: it reaches z = 9. The extra 4 mm of plate is the 40 x 40 square
 /// less the bore of radius 5 at 30 degrees to its axis (an ellipse of area 25 pi / cos 30).
+///
+/// Test change (r45, behaviour decision 99): the rebuilt plate is [`REBUILT_PLATE`].
 #[test]
 fn a_boss_on_a_moved_face_follows_to_the_rebuilt_body_after_a_save_and_an_open() {
     let dir = tempfile::tempdir().unwrap();
@@ -799,8 +810,7 @@ fn a_boss_on_a_moved_face_follows_to_the_rebuilt_body_after_a_save_and_an_open()
     let pi = std::f64::consts::PI;
     let slab = 4.0 * (40.0 * 40.0 - 25.0 * pi / (3.0_f64.sqrt() / 2.0));
     let boss = pi * 9.0 * 5.0;
-    // 15079.545: the rebuilt plate 10 thick, as above.
-    assert!((volume(&s, "Body1") - (15079.545 + slab + boss)).abs() < 1e-2, "{:?}", volumes(&s));
+    assert!((volume(&s, "Body1") - (REBUILT_PLATE + slab + boss)).abs() < 1e-2, "{:?}", volumes(&s));
     let top = s.model.state().body("Body1").unwrap().measure().unwrap().bbox.max;
     assert!((top.z - 9.0).abs() < 1e-6, "{top:?}");
     assert!(s.doc.kept_faces.is_empty());
@@ -957,6 +967,8 @@ fn an_edit_computed_beside_the_window_is_said_once() {
 /// An edit of the feature that made a kept body sends that body's name, as its window does (Body
 /// Name shows it): the edited body stays hidden behind the kept one, never beside it, and the edit
 /// says so. A new name goes to the body shown.
+///
+/// Test change (r45, behaviour decision 99): the rebuilt plate is [`REBUILT_PLATE`].
 #[test]
 fn an_edit_that_names_the_body_leaves_one_body_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
@@ -998,7 +1010,7 @@ fn an_edit_that_names_the_body_leaves_one_body_and_says_so() {
         assert!(reply.get("failing").is_none(), "{reply}");
         assert_eq!(volumes(&s).len(), 1);
         // 20 mm more of the 40 x 10 section.
-        assert!((volume(&s, "Slab") - (15079.545 + 8000.0)).abs() < 1e-2, "{:?}", volumes(&s));
+        assert!((volume(&s, "Slab") - (REBUILT_PLATE + 8000.0)).abs() < 1e-2, "{:?}", volumes(&s));
     }
     // The reply of the command itself says it.
     let mut s = Session::default();
@@ -1044,6 +1056,8 @@ fn a_piece_an_edit_splits_off_a_hidden_body_stays_hidden() {
 /// What was put on the faces of a kept body follows to the rebuilt one: a sketch on its top face
 /// with a boss, and that face's colour, though an edit made the face longer since. The fixture is a
 /// 40 x 40 x 10 plate saved by 0.67.0 whose chamfered bore this version rebuilds differently.
+///
+/// Test change (r45, behaviour decision 99): the rebuilt plate is [`REBUILT_PLATE`].
 #[test]
 fn what_is_on_a_kept_bodys_faces_moves_to_the_rebuilt_body() {
     let dir = tempfile::tempdir().unwrap();
@@ -1065,7 +1079,7 @@ fn what_is_on_a_kept_bodys_faces_moves_to_the_rebuilt_body() {
     let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
     assert!(reply.get("failing").is_none(), "{reply}");
     // 20 mm more of the 40 x 10 section on the rebuilt plate, and the boss.
-    assert!((volume(&s, "Body1") - (15079.545 + 20.0 * 40.0 * 10.0 + boss)).abs() < 1e-2, "{:?}", volumes(&s));
+    assert!((volume(&s, "Body1") - (REBUILT_PLATE + 20.0 * 40.0 * 10.0 + boss)).abs() < 1e-2, "{:?}", volumes(&s));
     // The boss stands where it was drawn: from z = 0 to 5.
     let top = s.model.state().body("Body1").unwrap().measure().unwrap().bbox.max;
     assert!((top.z - 5.0).abs() < 1e-6 && (top.x - 40.0).abs() < 1e-6, "{top:?}");

@@ -133,11 +133,15 @@ crates/engine/src/cmd/motion_collide_tests.rs::degenerate_and_non_finite_bodies_
 crates/engine/src/cmd/motion_tests.rs::contact_check_decides_a_spline_shell_by_its_shared_volume unknown main asserts the shell holds a face solidcore keeps as an offset blend record (Surface::Blend with...
 crates/engine/src/cmd/open_kept_tests.rs::a_body_an_older_version_kept_hides_one_that_came_out_differently D180 our words, and one undo step to the rebuilt body
 crates/engine/src/cmd/open_kept_tests.rs::a_body_renamed_before_the_rebuild_ended_is_there_once_under_its_new_name D180 a body that came out differently is said in our words
+crates/engine/src/cmd/open_kept_tests.rs::a_boss_on_a_moved_face_follows_to_the_rebuilt_body_after_a_save_and_an_open D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
 crates/engine/src/cmd/open_kept_tests.rs::a_configuration_that_leaves_an_older_versions_copy_out_still_does D180 only a body that came out differently is said
 crates/engine/src/cmd/open_kept_tests.rs::a_drawing_of_an_older_versions_copy_keeps_its_dimension D180 nothing is said where the two are the same
 crates/engine/src/cmd/open_kept_tests.rs::a_kept_body_that_builds_again_beside_the_window_stays_the_only_one D180 the copy proved the same is left out, with no undo step
 crates/engine/src/cmd/open_kept_tests.rs::a_kept_body_that_builds_again_stays_the_only_one D180 the copy proved the same is left out, with no undo step
 crates/engine/src/cmd/open_kept_tests.rs::a_linked_design_that_went_through_0_69_2_comes_in_with_its_body_once D180 the copy is left out only where the rebuilt body is proved the same
+crates/engine/src/cmd/open_kept_tests.rs::a_sketch_on_a_face_a_later_cut_splits_moves_to_the_rebuilt_body D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
+crates/engine/src/cmd/open_kept_tests.rs::an_edit_that_names_the_body_leaves_one_body_and_says_so D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
+crates/engine/src/cmd/open_kept_tests.rs::what_is_on_a_kept_bodys_faces_moves_to_the_rebuilt_body D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
 crates/engine/src/cmd/open_saved_model.rs::a_crowned_patch_turned_by_a_third_of_a_turn_is_another_shape D97 main names the centre of mass, which it measures for this; here the faces themselves are found apart, so...
 crates/engine/src/cmd/open_saved_model.rs::a_divided_face_with_many_edges_is_the_same_shape D97 main also counts the exact queries of its own comparison...
 crates/engine/src/cmd/open_saved_model.rs::a_hollow_plate_with_its_faces_in_another_order_is_the_same D97 main's a_cavity_turned_inside_out_is_said_with_its_faces_in_another_order goes on with the cavity's...
@@ -496,6 +500,7 @@ crates/ui-egui/src/colour_vision_tests.rs::every_token_is_measured_or_carries_no
 crates/ui-egui/src/context_menu.rs::body_menu_keeps_repair_part_after_partial_repair_and_clears_when_fully_repaired D11 on solidcore the part failed the check
 crates/ui-egui/src/context_menu.rs::body_menu_offers_repair_part_for_a_step_part_whose_shell_is_open D13 the writer declares the unstitched box a surface (an open shell), which is open by definition and gets no...
 crates/ui-egui/src/context_menu.rs::body_menu_shows_no_repair_part_for_a_step_block_read_valid D11 on solidcore the block failed the check, so the import flagged it as needing repair and its menus offered...
+crates/ui-egui/src/control.rs::the_edit_window_of_a_kept_bodys_feature_leaves_one_body_and_says_so D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
 crates/ui-egui/src/dialogs_all_tests.rs::editing_a_coil_in_a_moved_component_uses_the_picked_world_plane unknown the coil's extent is read from its exact geometry (Body::exact_bounds, the decision-47 direction), not...
 crates/ui-egui/src/dialogs_dense.rs::a_too_large_fillet_names_the_fit_size_and_asks_whether_to_use_it D39 the oversized fillet was the 14 x 6 x 10 bar's four uprights at 3.5 (fit 3)
 crates/ui-egui/src/dialogs_dense.rs::edit_feature_lists_the_edges_an_upstream_edit_removed_and_drops_them_on_request D182 the form has one row more, so its question scrolls into view first

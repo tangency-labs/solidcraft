@@ -182,7 +182,7 @@ fn hole_drilled() -> f64 {
 /// top at `z = 15`, integrated round the hole from that alone, not read from a build. The rim runs
 /// on past the slanted face's edge until the chamfer is above the top.
 ///
-/// Test change (r45): a chamfer's distance is measured along each face in the plane square to the
+/// On scx a chamfer's distance is measured along each face in the plane square to the
 /// edge (behaviour decision 99), so on the wall it is an arc of that length, not the ball's touching
 /// point. The same volumes under that rule, integrated along the rim from the hole and the slanted
 /// face alone, are 24.01373, 11.18396 and 3.91324 where the ball's are 25.834, 11.773 and 4.038.
@@ -201,6 +201,9 @@ const TAKEN_0_6: f64 = 3.9132;
 /// its lower line is level with the top. So it runs over the seam at turns up to 30 and from 45 on
 /// (from the rim's other end) for 1.444, and at 10 for 1.0, though the seam is up to 45 degrees
 /// from the rim's end.
+///
+/// Test change (r45, behaviour decision 99): the volumes are those of distances held along the
+/// faces ([`TAKEN_1_444`]).
 #[test]
 fn a_chamfer_on_a_holes_rim_has_its_size_where_its_end_runs_over_the_seam() {
     for turn in [0.0, 20.0, 25.0, 30.0, 40.0, 45.0, 50.0, 80.0, 180.0, 240.0, 280.0, 320.0, 340.0] {
@@ -222,6 +225,9 @@ fn a_chamfer_on_a_holes_rim_has_its_size_where_its_end_runs_over_the_seam() {
 /// [`hole_rim_chamfered`] with no turn and a distance of 1.444, the chamfer 0.69.0 made too
 /// narrow. The design opens as saved, the note says A came out differently, and Undo shows the
 /// chamfer of its set size.
+///
+/// Test change (r45, behaviour decision 99): the volumes are those of distances held along the
+/// faces ([`TAKEN_1_444`]).
 #[test]
 fn a_chamfer_0_69_0_made_too_narrow_past_a_seam_gets_its_size() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-hole-rim-past-a-seam-0.69.0.sc");

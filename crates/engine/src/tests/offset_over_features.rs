@@ -745,7 +745,9 @@ fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
             before + slice(d)
         } else {
             let e = moved.unwrap_err().to_string();
-            assert!(e.contains("offset faces: ") && e.contains("could not be traced"), "by {d}: {e}");
+            // By -3.6 it is told as the wall beside the flat, which is left behind.
+            let why = ["could not be traced", "past the end of a wall beside it"];
+            assert!(e.contains("offset faces: ") && why.iter().any(|w| e.contains(w)), "by {d}: {e}");
             before
         };
         let got = volume(&mut s);

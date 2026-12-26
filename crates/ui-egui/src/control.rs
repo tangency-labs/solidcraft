@@ -3658,9 +3658,10 @@ pub(crate) mod tests {
         h.app.run("timeline.use_rebuilt", json!({})).unwrap();
         let state = h.app.session.model.state();
         assert_eq!(state.bodies.len(), 1);
-        // 30 mm more of the 40 x 10 section than the rebuilt 15079.545.
+        // 30 mm more of the 40 x 10 section than the rebuilt 15079.6725
+        // (Test change (r45, behaviour decision 99): the chamfer's distances are held along its faces).
         let volume = state.body("Plate").unwrap().measure().unwrap().volume;
-        assert!((volume - 27079.545).abs() < 1e-2, "{volume}");
+        assert!((volume - 27079.6725).abs() < 1e-2, "{volume}");
     }
 
     #[test]
