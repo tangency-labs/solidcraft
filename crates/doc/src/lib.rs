@@ -179,6 +179,7 @@ mod sheet_surface_junction;
 mod sheet_surface_perforation;
 mod sheet_surface_profile;
 mod sheet_surface_shadow;
+mod sheet_surface_sides;
 mod sheet_surface_split;
 mod sheet_surface_tab;
 pub mod sketch_equation;
