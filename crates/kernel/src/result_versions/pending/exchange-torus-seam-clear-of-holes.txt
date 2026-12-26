@@ -1,1 +1,0 @@
-exchange: a STEP torus face with holes gets a seam that misses them, so a branched elbow keeps its bend (#36321)
