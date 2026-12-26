@@ -2605,6 +2605,17 @@ impl OffsetExecutive {
         })
     }
 
+    /// The refusal of an offset whose collapsed face `face` the faces beside it could not be
+    /// mated across (not upstream, WR-346): built on, it would leave the offset open there.
+    fn unbridged(&self, kernel: &Kernel, original: &Brep, face: FaceId) -> SolidError {
+        let displacement = self
+            .collapsed_displacements
+            .iter()
+            .find(|&&(f, _)| f == face)
+            .map(|&(_, d)| d);
+        collapses(kernel, original, face, self.offset_distance(), displacement)
+    }
+
     /// Builds an extended-offset prefix with the original's face-selection order.
     ///
     /// Unlike rounded offset, this does not set `doing_boolean`. Empty inputs still
@@ -2712,8 +2723,6 @@ impl OffsetExecutive {
             // Not upstream (WR-346): mate the faces beside each collapsed face across it,
             // the round's rails becoming one sharp edge (their ends are trimmed by
             // TrimExtendedEdge, which also looks across collapsed faces).
-            // the first collapsed face the mating could not bridge
-            let mut unbridged: Option<FaceId> = None;
             let mut squeezed_extras: BTreeSet<EdgeuseId> = BTreeSet::new();
             if !self.eliminated_strip_extras.is_empty() {
                 self.squeeze_eliminated_strip_extras(
@@ -2749,8 +2758,9 @@ impl OffsetExecutive {
                     let (Some(across), Some(offset_edgeuse), Some(offset_across)) =
                         (across, offset_edgeuse, offset_across)
                     else {
-                        unbridged = unbridged.or(Some(collapsed));
-                        continue;
+                        // no later step bridges it: refused before the other faces'
+                        // intersections are worked out
+                        return Err(self.unbridged(kernel, original, collapsed));
                     };
                     let mut stores = NotificationStores {
                         records: &mut *notifications.records,
@@ -2771,8 +2781,8 @@ impl OffsetExecutive {
                             notifications.result_key_of,
                         ))?;
                     if mated.is_none() {
-                        unbridged = unbridged.or(Some(collapsed));
-                        continue;
+                        kernel.check_cancelled(OP_EXTENDED)?;
+                        return Err(self.unbridged(kernel, original, collapsed));
                     }
                     marked.insert(edgeuse);
                     marked.insert(input_edgeuse_mate(original, edgeuse, OP_EXTENDED)?);
@@ -3020,17 +3030,8 @@ impl OffsetExecutive {
                         continue;
                     }
                     if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
-                        unbridged = unbridged.or(Some(collapsed));
+                        return Err(self.unbridged(kernel, original, collapsed));
                     }
-                }
-                if let Some(face) = unbridged {
-                    let distance = self.offset_distance();
-                    let displacement = self
-                        .collapsed_displacements
-                        .iter()
-                        .find(|&&(f, _)| f == face)
-                        .map(|&(_, d)| d);
-                    return Err(collapses(kernel, original, face, distance, displacement));
                 }
             }
 
@@ -6005,6 +6006,11 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream) An inward shell leaves out of its inset the chamfers beside curved faces that
+/// close up in it (`curved_strip`, solidcraft#38322). One refused so, or that fails the validity
+/// check ([`passes_its_check`]), is made again with them left in, as it was before: a hollow without
+/// the chamfer need not close where one with it does. That shell, or its refusal, stands.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6014,10 +6020,42 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.curved_strips.take_out(true);
+    let made = shell_leaving_short_walls(kernel, original, options, faces);
+    if !kernel.curved_strips.take_out(false) {
+        return made;
+    }
+    match made {
+        Ok(made) if passes_its_check(kernel, &made.shell)? => Ok(made),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => shell_leaving_short_walls(kernel, original, options, faces),
+    }
+}
+
+/// Whether `made` passes the validity check at its last level, which a caller holds a shell to. A
+/// check that cannot be run counts as passed: the caller's own decides.
+fn passes_its_check(kernel: &mut Kernel, made: &Brep) -> Result<bool> {
+    use crate::topology::brep::validation::{check_brep, CheckLevel};
+    let mut read = made.clone_standing_for_self_keeping_definitions()?;
+    match check_brep(kernel, &mut read, CheckLevel::Level2) {
+        Ok(check) => Ok(check.is_valid()),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(true),
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the closed chamfers beside curved faces
+/// taken as the kernel says: with the short walls of its inset taken out, then without.
+fn shell_leaving_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     kernel.short_walls.leave_alone(false);
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);

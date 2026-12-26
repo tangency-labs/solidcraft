@@ -729,6 +729,15 @@ pub(super) fn rails(
         }
         let (Some(strip), Some(n1), Some(n2)) = (plane(b, p)?, plane(b, f1)?, plane(b, f2)?) else {
             let Some(ridge) = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)? else {
+                // (solidcraft#38322) a chamfer beside curved faces
+                let beside = [(ua, e1, f1), (ub, e2, f2)];
+                if k.curved_strips.taken_out()
+                    && super::curved_strip::closes(k, b, p, beside, d, tan_tol_deg)?
+                    && super::curved_strip::closes_on_both_ways(k, b, p, &uses, ua, d, tan_tol_deg)?
+                {
+                    k.curved_strips.note();
+                    return Ok(Some(Eliminated::Mated([e1, e2])));
+                }
                 continue;
             };
             if ridge > tolerance {
