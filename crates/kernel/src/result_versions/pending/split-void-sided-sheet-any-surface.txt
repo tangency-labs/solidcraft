@@ -1,0 +1,1 @@
+split: a closed-tool split whose merge leaves a sheet of any surface kind with the outside on both sides, and whose interior an exact classification without it puts in open void, drops it, as it dropped cone sheets; a slice does not run this merge clean-up and is unchanged (#35742)

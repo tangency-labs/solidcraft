@@ -430,6 +430,31 @@ intersected, and makes no curve, edge definition or vertex definition for such a
 (`topology_intersector/coincident_strip.rs`, `crossing_inside_coincident_pair`; test
 `solidcore/tests/wr_614_coincident_strip_crossing.rs`). The rule is for planes only and the default.
 
+The merge classifies each face of such a pair by itself and can keep both. A region of the result
+bounded by faces on the pair's two planes and no other is then no solid: the normals of a bounded
+solid's planar faces span space, so a wall of it is missing, and only one lower than the tolerance
+is, made one edge by the imprint. The merge deletes that region's faces
+(`drop_coincident_pair_lenses`, `merge/p4.rs`) when one region, void where it is solid, lies on the
+other side of all of them, and when a solid is left without it. Its size is never read: a part with
+a face on any third plane stays, however small. A sliver that shares a face with the body, and a
+result that is nothing but the sliver, are refused (`coincident_strips_kept_once`,
+`boolean/api_brep.rs`; tests `solidcore/tests/wr_619_imprint_skips_collapsed_definition.rs`).
+
+The merge can also keep a sheet of such a pair hanging in the outside, a face with the outside on
+both sides, and deletes it (`void_sided_sheet`, `merge/p4.rs`). In the result alone it looks like a
+face of a piece that is open to the outside, whose material the outside has taken over: each of
+those has the outside on both sides too. So the operands decide, as they stood before the merge
+deleted its faces (`sheets_bounding_nothing`). At points along each face left in the outside, twice
+the intersection tolerance off it on both sides, the result must be void by the operands' own
+classes and the operation's truth table, and beside the faces that stay it must have material at one
+such point at least. The distance is past the other face of the pair, at most the tolerance away, by
+as much again, where a point has a class. An undecided class proves nothing, and one face without
+its proof keeps every sheet: the result is then refused as not closed. So does a result whose volume
+without the sheets isn't certified positive, a sliver come out inside out. A real piece has faces
+across its width, whose points lie in its material, so only one thinner than twice the tolerance
+along every face's normal could pass for sheets (test
+`solidcore/tests/wr_619_imprint_skips_collapsed_definition.rs`).
+
 Two decisions it relies on are made once, before intersecting, for line edges. A vertex of one
 operand within the intersection tolerance of a line edge of the other, off its ends and off its line
 by more than rounding (a near miss), is an event there: the edge is split at the vertex's drop and

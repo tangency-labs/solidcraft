@@ -403,6 +403,24 @@ fn beside(own: PlanePos, plane: PlanePos, sine: f64, edge_zone: f64, q: Point3) 
 }
 
 /// The plane of `face` when its surface is planar with a valid normal.
+/// Not upstream (#35697): the z axis of the frame of the plane `face` lies on, as its surface
+/// carries it, unnormalised: the faces the merge cuts from that surface carry it too, so a
+/// result face is told to lie on a plane of that direction by equality
+/// (`TopologyIntersector::coincident_strip_normals`). `None` for a face that is not planar.
+pub(crate) fn plane_axis<O: ClassObject>(
+    brep: &impl IntersectorBrepP2<O>,
+    face: O,
+) -> Option<Vec3> {
+    let srf = brep
+        .face_surface(face)
+        .flatten()
+        .and_then(|s| brep.surface(s))?;
+    let SurfaceKind::Plane(plane) = srf.kind() else {
+        return None;
+    };
+    Some(plane.position().z_axis())
+}
+
 fn plane_pos<O: ClassObject>(brep: &impl IntersectorBrepP2<O>, face: O) -> Option<PlanePos> {
     let srf = brep
         .face_surface(face)

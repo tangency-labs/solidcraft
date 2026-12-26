@@ -8504,6 +8504,31 @@ fn a_cut_whose_tool_corner_is_a_hair_above_the_face_it_ends_in_builds() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #35742: a 14 x 6 x 3 block cut by a 1 mm bar that ends 4e-6 mm past the block's far side at one
+/// corner and 6e-6 mm short of it at the other. The cut leaves pieces of 198 and 36 mm³. Where the
+/// boolean can't tell the bar's end from the block's side it may refuse the cut, but it must not
+/// give one of the two pieces for the whole: the 198 mm³ piece was once taken for a stray sheet.
+#[test]
+fn a_cut_through_to_a_hair_beside_the_far_side_never_loses_a_piece() {
+    let mut s = crate::session();
+    let mut built = Ok(());
+    for (command, params) in [
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 14, "width": 6, "height": 3, "body_name": "P"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, -1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"})),
+        ("sketch.line", json!({"points": [[11, -1], [12, -1], [12, 6.000004], [11, 5.999994]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S", "distance": 5, "operation": "new", "body_name": "T"})),
+        ("solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"})),
+    ] {
+        built.unwrap();
+        built = s.execute(command, &params).map(drop);
+    }
+    let total = s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    // refused, the block (252) and the bar (1 x 7 x 5, less 5e-6 at its end) stay as they were
+    let want = if built.is_ok() { 234.0 } else { 252.0 + 35.0 };
+    assert!((total - want).abs() < 1e-4, "{total} mm³, not {want}; the cut: {built:?}");
+}
+
 /// A block on a slab, over the curvature-continuous round of one top edge and the round of the
 /// one beside it, joined either way round. Where the block's bottom plane meets the first round
 /// the whole intersection curve is a run a few thousandths long beside an edge, ending at its
@@ -9360,6 +9385,32 @@ fn blend_that_ends_on_a_slot() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()) && bodies.len() == 1 && bodies[0].is_closed(), "{what}");
         let made = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
         assert!((made - 58571.585).abs() < 1e-2, "{what}: {made} mm³");
+    }
+}
+
+/// #35742, in review: a tool that takes the whole block but for slivers under 0.00005 mm thick. The
+/// cut may leave nothing, leave slivers that can be measured, or be refused. It once left a second
+/// sliver inside out, which has no volume, beside one that has.
+#[test]
+fn a_cut_leaves_no_solid_without_a_volume() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"})),
+        ("sketch.line", json!({"points": [[0, 0], [8, 0], [8, 1.5], [0, 1.5]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "A", "distance": 10, "operation": "new", "body_name": "Block"})),
+        ("sketch.create", json!({"plane": {"origin": [-1, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "B"})),
+        ("sketch.line", json!({"points": [[-0.6, -1], [8.5, -1], [8.5, 1.49995], [4.3, 1.50001], [3.6, 1.499987], [-0.6, 1.50002]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "B", "distance": 12, "operation": "new", "body_name": "Tool"})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    if s.execute("solid.combine", &json!({"target": "Block", "tools": ["Tool"], "operation": "cut"})).is_err() {
+        return;
+    }
+    for b in &s.model.state().bodies {
+        assert!(solidcraft_kernel::measure(&b.body).is_ok_and(|m| m.volume > 0.0), "{} has no volume", b.name);
     }
 }
 

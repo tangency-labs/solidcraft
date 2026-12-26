@@ -20960,6 +20960,97 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
     }
 }
 
+/// tangency-labs/solidcraft#35697: the block x in [0, 14.4], y in [0, 2], z in [-3, 0] cut by a
+/// prism along x from -13.6 to 1 whose top is two planes over the block's top, from a ridge at
+/// y = 1.4, 2e-6 above it, down to (2.5, -3e-5) on one side and (-0.6, -6e-6) on the other
+/// (`data/coincident_pair_crumb.bodies.json.gz`, the operands as SolidCraft 0.69.0 made them).
+/// The cut left the 13.4 x 2 x 3 block right and, beside it, a lens over y in [1.4, 2] of 4e-6
+/// mm³ closed by the two faces of one pair the intersection took for coincident: the lens goes.
+/// Exactly, the cut also leaves the material between the tool's top and the block's, two wedges
+/// thinner than the tolerance, 0.9 x 3.6e-6 / 2 and 0.53125 x 1.5455e-5 / 2 mm³, less than
+/// 6e-6 together, so the volume lies between the block's and 6e-6 above it.
+#[test]
+fn a_cut_leaves_no_crumb_beside_the_block() {
+    all_fixes();
+    let gz: &[u8] = include_bytes!("data/coincident_pair_crumb.bodies.json.gz");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: Value = serde_json::from_str(&text).unwrap();
+    let body = |name: &str| {
+        let record: Record = serde_json::from_value(records[name].clone()).unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    let r = boolean(body("block"), body("tool"), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(r.is_manifold_solid().unwrap(), "one solid");
+    assert_eq!(
+        r.counts().unwrap()[0],
+        6,
+        "a box: the lens's two faces went"
+    );
+    let v = r.volume(1e-8).unwrap();
+    assert!(v > 80.4 - 1e-7 && v < 80.4 + 6e-6 + 1e-7, "volume {v}");
+    assert!(r.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// tangency-labs/solidcraft#35742, in review: a block divided by a bar 1 wide whose ends stand up
+/// to 1.8e-5 past or short of the block's sides, its corners each by another distance. The two
+/// pieces come back, or the cut is refused; one piece never passes for the whole. (Of these cuts
+/// the first gave 36 mm³ for 180, the second 63 for 72 and the third 18 for 234.)
+#[test]
+fn a_cut_beside_the_sides_loses_no_piece() {
+    all_fixes();
+    for ([l, w, h], x, near, far, top) in [
+        (
+            [11.0, 6.0, 3.0],
+            8.0,
+            [6e-6, -1.8e-5],
+            [1.6e-5, 1.1e-5],
+            4.0,
+        ),
+        ([9.0, 3.0, 3.0], 1.0, [5e-6, -1.8e-5], [2e-6, 7e-6], 4.0),
+        (
+            [14.0, 6.0, 3.0],
+            1.0,
+            [-1.0, -1.0],
+            [-1.4e-5, 1.4e-5],
+            3.000_003,
+        ),
+    ] {
+        let at = |x: f64, y: f64| Vec2 { x, y };
+        let corners = [
+            at(x, near[0]),
+            at(x + 1.0, near[1]),
+            at(x + 1.0, w + far[0]),
+            at(x, w + far[1]),
+        ];
+        let segs = (0..4)
+            .map(|i| Seg2::Line {
+                a: corners[i],
+                b: corners[(i + 1) % 4],
+            })
+            .collect();
+        let bar = Region2 {
+            outer: Loop2 { segs },
+            holes: Vec::new(),
+        };
+        let tool = extrude_planar_regions(&Plane::XY, &[bar], -1.0, top).unwrap();
+        let block = make_box([0.0; 3], [l, w, h]).unwrap();
+        let Ok(result) = boolean(block, tool, BooleanOp::Subtract) else {
+            continue;
+        };
+        let (result, want) = (result.unwrap(), (l - 1.0) * w * h);
+        assert_eq!(result.solid_count().unwrap(), 2, "bar at {x}");
+        // every end within the operands' intersection tolerance, 4e-5, of the block's sides
+        let bound = 4e-5 * (2.0 * h + w);
+        let v = volume(&result);
+        assert!((v - want).abs() <= bound, "bar at {x}: {v}, want {want}");
+    }
+}
+
 /// #38174: a block with two leaning sides (`LEANING_SIDES`) and a cylinder of radius 4.5 and
 /// length 8 about a leaning axis. The axis leans 0.000106 and 0.0000996 from the two sides, so over
 /// the cylinder's length its wall runs from 0.00033 past the first side to 0.00052 short of it, and

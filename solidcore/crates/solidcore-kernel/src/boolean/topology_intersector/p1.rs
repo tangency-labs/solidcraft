@@ -212,7 +212,7 @@ use crate::intersect::point_class::{
 use crate::intersect::topology_solver::p1::{CurveRef, TopologyObjects, TopologySolver};
 use crate::intersect::topology_solver::p2::TopologySolveOptions;
 use crate::kernel::Kernel;
-use crate::math::{max2, min2, Point2, Point3, BIG_DOUBLE, EFF_ZERO, PI};
+use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
@@ -1372,6 +1372,12 @@ pub struct TopologyIntersector<O> {
     /// (`coincident_line_edges`), as `(B-rep 1's edge, B-rep 2's edge, threshold)` where
     /// `threshold` is the exact `xsect_tol_3d_from_zones` that mated the pair.
     pub(super) coincident_line_edges: Vec<(O, O, f64)>,
+    /// Not upstream (#35697): the planar face pairs whose crossing the intersection declared
+    /// to lie inside one coincident pair of their pieces
+    /// (`coincident_strip::crossing_inside_coincident_pair`), so that it made no curve, edge
+    /// or vertex for the crossing, each as the z axes of the two surfaces' plane frames
+    /// ([`Self::coincident_strip_normals`]).
+    pub(super) coincident_strip_normals: Vec<[Vec3; 2]>,
     /// Not upstream (#35699): the first failure of an edge definition that
     /// [`TopologyIntersector::intersect_insert_relate`] left out and went on past (an
     /// imprint that stopped before its first edit: [`ImprintOutcome::dropped`]), kept so
@@ -1877,6 +1883,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             proto_topo_mgr: None,
             vertices_on_edges: Vec::new(),
             coincident_line_edges: Vec::new(),
+            coincident_strip_normals: Vec::new(),
             dropped_definition: None,
         }
     }
@@ -2472,6 +2479,19 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     #[must_use]
     pub const fn proto_topology_manager(&self) -> Option<&ProtoTopologyManager<O>> {
         self.proto_topo_mgr.as_ref()
+    }
+
+    /// Not upstream (#35697): each planar face pair whose crossing the intersection declared
+    /// to lie inside one coincident pair of their pieces, and so made no curve for
+    /// (`coincident_strip`), as the z axes of the two surfaces' plane frames, in the order the
+    /// pairs were met. The faces the merge cuts from those surfaces carry the same axes: the
+    /// merge's temporary origin shift is a translation, which leaves them bit for bit. A
+    /// result that keeps a face on each of the pair's planes, both bounded by the same edges,
+    /// did not treat the pair as the intersection declared it
+    /// (`api_brep::coincident_strips_kept_once`).
+    #[must_use]
+    pub fn coincident_strip_normals(&self) -> &[[Vec3; 2]] {
+        &self.coincident_strip_normals
     }
 
     /// Mutable access to the proto topology manager.

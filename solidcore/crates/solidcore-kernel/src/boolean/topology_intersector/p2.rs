@@ -1919,6 +1919,16 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 // whose crossing lies inside a coincident pair of their faces make no curve,
                 // no edge definition and no vertex definitions for it
                 if !are_coincident && crossing_inside_coincident_pair(k, brep, f1, f2)? {
+                    // (#35697) kept, for the result check that the merge left at most one
+                    // face of the pair where both lie
+                    if let (Some(a), Some(b)) = (
+                        super::coincident_strip::plane_axis(brep, f1),
+                        super::coincident_strip::plane_axis(brep, f2),
+                    ) {
+                        if !self.coincident_strip_normals.contains(&[a, b]) {
+                            self.coincident_strip_normals.push([a, b]);
+                        }
+                    }
                     continue;
                 }
 
