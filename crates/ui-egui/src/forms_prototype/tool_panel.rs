@@ -285,7 +285,9 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::EditCurve | Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
+    if matches!(mode, Mode::EditCurve | Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull)
+        && surface::cap_selected(app)
+    {
         return Some("forms.fill.cap_rim_editing");
     }
     if mode == Mode::EditCurve && curve_panel::Inputs::new(form, &tool_selection(app, mode).0).is_none() {
