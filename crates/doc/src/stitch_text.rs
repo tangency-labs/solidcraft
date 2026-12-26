@@ -29,7 +29,7 @@ pub(crate) fn stitch_feet_left(count: usize, at: Vec3) -> String {
 }
 
 /// A point to a micrometre, never `-0.000`.
-fn point(p: Vec3) -> String {
+pub(crate) fn point(p: Vec3) -> String {
     let r = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
     format!("({:.3}, {:.3}, {:.3})", r(p.x), r(p.y), r(p.z))
 }

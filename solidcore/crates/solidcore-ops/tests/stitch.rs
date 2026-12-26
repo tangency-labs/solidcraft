@@ -4,8 +4,8 @@
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::cancel::{self, CancelToken};
 use solidcore_ops::stitch::{
-    edges_on_shared_edges, foot_lines, gather, open_edges, open_slots, sew, stitch,
-    stitch_at_requested_tolerance, stitch_sharing_ends,
+    edges_on_shared_edges, foot_lines, gather, open_edges, open_slots, overhangs, runs_through,
+    sew, stitch, stitch_at_requested_tolerance, stitch_sharing_ends,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -396,6 +396,87 @@ fn any_number_of_sheets_on_one_line_share_its_ends() {
     let (wall, below) = (upright(ends, 0.0), upright(ends, -30.0));
     sewn_both_ways(&[&floor, &wall], ([3, 13, 12], 2), ([3, 13, 10], 1));
     sewn_both_ways(&[&floor, &wall, &below], ([4, 16, 14], 2), ([4, 16, 12], 1));
+}
+
+/// A floor 40 x 40 and a wall 20 high on its side y 0, whose foot runs on 10 past either end, with a
+/// corner where the floor ends: two edges run on past the floor, from the middle of the joint
+/// (20, 0, 0). The joint runs through neither sheet, being a side of the floor and of the wall; it
+/// runs through a floor that goes on behind it. A second wall that fills what the first leaves at
+/// one end leaves the other. A wall that ends where the floor does has none.
+#[test]
+fn the_edges_that_run_on_past_a_joint_are_listed() {
+    all_fixes();
+    let floor = square(0.0, 40.0);
+    let wide: Vec<[f64; 3]> = [
+        [-10., 0.],
+        [0., 0.],
+        [40., 0.],
+        [50., 0.],
+        [50., 20.],
+        [-10., 20.],
+    ]
+    .iter()
+    .map(|&[x, z]| [x, 0., z])
+    .collect();
+    let wide = sheet(&wide);
+    let same = sheet(&[[0., 0., 0.], [40., 0., 0.], [40., 0., 20.], [0., 0., 20.]]);
+    let under = sheet(&[
+        [40., 0., 0.],
+        [50., 0., 0.],
+        [50., 0., -20.],
+        [40., 0., -20.],
+    ]);
+    for (sheets, xs) in [
+        (vec![&floor, &wide], vec![-5.0, 45.0]),
+        (vec![&wide, &floor], vec![-5.0, 45.0]),
+        (vec![&floor, &wide, &under], vec![-5.0]),
+        (vec![&floor, &same], vec![]),
+    ] {
+        let sewn = sew(&sheets, 1e-6).unwrap().body;
+        let (_, order) = sewn.to_record().unwrap();
+        let of: Vec<Option<usize>> = (0..sheets.len()).map(Some).collect();
+        let slots = open_slots(&sewn, &order, &of, 1e-6).unwrap();
+        assert!(slots.is_empty(), "{xs:?}: {slots:?}");
+        let found = overhangs(&sewn, &order, &of, &slots, 1e-6).unwrap();
+        let mut at: Vec<f64> = found.iter().map(|o| o.at.x).collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at.len(), xs.len(), "{xs:?}: {found:?}");
+        assert!(at.iter().zip(&xs).all(|(a, b)| (a - b).abs() < 1e-9));
+        for o in &found {
+            assert!((o.joint.x - 20.0).abs() < 1e-9 && o.joint.z.abs() < 1e-9);
+            for (whole, through) in [(&floor, false), (&wide, false)] {
+                assert_eq!(runs_through(whole, o.joint, 1e-6).unwrap(), through);
+            }
+            let behind = sheet(&[
+                [0., -30., 0.],
+                [40., -30., 0.],
+                [40., 40., 0.],
+                [0., 40., 0.],
+            ]);
+            assert!(runs_through(&behind, o.joint, 1e-6).unwrap());
+            assert!(!runs_through(&same, o.at, 1e-6).unwrap());
+        }
+    }
+    let sewn = sew(&[&floor, &wide], 1e-6).unwrap().body;
+    let (_, order) = sewn.to_record().unwrap();
+    let of = [Some(0), Some(1)];
+    let search = || overhangs(&sewn, &order, &of, &[], 1e-6);
+    let counted = CancelToken::after_polls(u64::MAX);
+    let want = cancel::within(&counted, search).unwrap();
+    assert_eq!(want.len(), 2);
+    for n in 1..=counted.polls().unwrap() {
+        match cancel::within(&CancelToken::after_polls(n), search) {
+            Err(Error::Cancelled) => {}
+            Ok(found) => assert_eq!(found, want, "poll {n}"),
+            Err(other) => panic!("poll {n}: {other:?}"),
+        }
+    }
+    for reach in [-1.0, f64::NAN, f64::INFINITY] {
+        let refused = overhangs(&sewn, &order, &of, &[], reach).unwrap_err();
+        assert_eq!(refused, Error::Argument, "{reach}");
+        let refused = runs_through(&floor, want[0].joint, reach).unwrap_err();
+        assert_eq!(refused, Error::Argument, "{reach}");
+    }
 }
 
 /// Entity tolerances describe uncertainty, not permission to close a wider gap.

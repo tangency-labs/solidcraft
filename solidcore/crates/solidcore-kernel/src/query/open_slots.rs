@@ -232,7 +232,7 @@ pub fn open_slots(
 }
 
 /// `answer`, or `None` where the kernel has none; a cancellation is passed on.
-fn known<T>(answer: Result<T>) -> Result<Option<T>> {
+pub(super) fn known<T>(answer: Result<T>) -> Result<Option<T>> {
     match answer {
         Ok(answer) => Ok(Some(answer)),
         Err(e) if e.is_cancelled() => Err(e),
@@ -339,7 +339,12 @@ fn rim(k: &Kernel, brep: &Brep, id: EdgeId, face: FaceId, member: usize) -> Resu
 }
 
 /// The point of edge `id` at `t` and its unit tangent there.
-fn point_and_tangent(k: &Kernel, brep: &Brep, id: EdgeId, t: f64) -> Result<(Point3, Vec3)> {
+pub(super) fn point_and_tangent(
+    k: &Kernel,
+    brep: &Brep,
+    id: EdgeId,
+    t: f64,
+) -> Result<(Point3, Vec3)> {
     let curve = edge::curve(brep, id)?
         .ok_or_else(|| SolidError::invalid_input(OP, "an edge without a curve"))?;
     let values = curve.evaluate(k, t, 1, true, true)?;

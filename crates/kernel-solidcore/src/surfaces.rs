@@ -23,7 +23,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
-use solidcraft_kernel_api::op_values::{DividedFaces, FeetDivided, OpenSlot};
+use solidcraft_kernel_api::op_values::{DividedFaces, FeetDivided, LeftOpen, OpenSlot, RunsPast};
 use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
 use crate::body::Body;
@@ -1383,13 +1383,42 @@ pub fn sewn_beside_shared_edge(sewn: &Body, tol: f64) -> Result<Option<usize>> {
 /// [`KernelError::Failed`] for a mesh body and the kernel's failure; [`KernelError::Stopped`]
 /// where the work was stopped.
 pub fn sewn_open_slots(sewn: &Body, tol: f64) -> Result<Vec<OpenSlot>> {
+    Ok(sewn_left_open(sewn, &[], tol)?.slots)
+}
+
+/// What a body sewn from several leaves open between them, where they were to meet: the narrow
+/// gaps of [`sewn_open_slots`], and the edges of one that run on past the end of the line it is
+/// joined to another on ([`solidcore_ops::stitch::overhangs`], which says what counts as one: a
+/// hole or a notch under that line is none, nor is a side that a gap ends). `wholes` are the bodies
+/// sewn as they were before they were cut to each other, in their order and the frame they were
+/// sewn in: they tell through which of them the line runs. One whose whole is not given is not
+/// looked at for such an edge.
+///
+/// # Errors
+/// As [`sewn_open_slots`], and for a mesh among `wholes`.
+pub fn sewn_left_open(sewn: &Body, wholes: &[&Body], tol: f64) -> Result<LeftOpen> {
     const WHAT: &str = "gaps a stitch leaves open";
-    let form = sewn.ops_body_result(WHAT, || failed(format!("{WHAT}: a mesh body has none")))?;
+    let mesh = || failed(format!("{WHAT}: a mesh body has none"));
+    let form = sewn.ops_body_result(WHAT, mesh)?;
     let (body, order) = &*form;
     let sheets: Vec<Option<usize>> = (0..order.faces.len()).map(|f| sewn_from(sewn, f)).collect();
-    let found = crate::watch::under_stop(|| solidcore_ops::stitch::open_slots(body, order, &sheets, pairing_distance(sewn.size(), tol)))
-        .map_err(|e| crate::body::ops_failure(WHAT, e))?;
+    let reach = pairing_distance(sewn.size(), tol);
     let sheet = |face: usize| sheets.get(face).copied().flatten();
+    let failure = |e| crate::body::ops_failure(WHAT, e);
+    let found = crate::watch::under_stop(|| solidcore_ops::stitch::open_slots(body, order, &sheets, reach)).map_err(failure)?;
+    let mut left = LeftOpen::default();
+    if !wholes.is_empty() {
+        let past = crate::watch::under_stop(|| solidcore_ops::stitch::overhangs(body, order, &sheets, &found, reach)).map_err(failure)?;
+        for o in &past {
+            let (Some(from), Some(past)) = (sheet(o.face), sheet(o.past)) else { continue };
+            let (Some(own), Some(theirs)) = (wholes.get(from), wholes.get(past)) else { continue };
+            let through = |whole: &Body| -> Result<bool> {
+                let form = whole.ops_body_result(WHAT, mesh)?;
+                crate::watch::under_stop(|| solidcore_ops::stitch::runs_through(&form.0, o.joint, o.tolerance)).map_err(failure)
+            };
+            left.runs_past.push(RunsPast { body: from, past, at: Vec3::new(o.at.x, o.at.y, o.at.z), through: [through(own)?, through(theirs)?] });
+        }
+    }
     let at = |side: &solidcore_ops::stitch::ShortSide| Vec3::new(side.at.x, side.at.y, side.at.z);
     let named = found.iter().filter_map(|s| {
         Some(OpenSlot {
@@ -1399,7 +1428,8 @@ pub fn sewn_open_slots(sewn: &Body, tol: f64) -> Result<Vec<OpenSlot>> {
             width: s.gap,
         })
     });
-    Ok(named.collect())
+    left.slots = named.collect();
+    Ok(left)
 }
 
 /// The seams of a surface body sewn from two (by [`stitch`], whose history it carries): each

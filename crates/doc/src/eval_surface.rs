@@ -2927,7 +2927,7 @@ fn mutual_trim(
     let (first, shown) = (trimmed_as_a_surface(&a, a.traced())?, trimmed_as_a_surface(&b, shown)?);
     let (ta, tb) = kernel::mutual_trim(&first.body, &shown.body, keeps, keeps_with, extend)?;
     let (ta, tb) = (filled_where_still_closed(&a, Traced::step(ta, &[&first]))?, filled_where_still_closed(&b, Traced::step(tb, &[&shown]))?);
-    let mut kept = Kept { pieces: vec![ta.body.clone(), tb.body.clone()], sewn: None };
+    let mut kept = Kept { pieces: vec![ta.body.clone(), tb.body.clone()], sewn: None, wholes: vec![first.body, shown.body] };
     if stitch {
         let pair = [&ta.body, &tb.body];
         let sewn = kernel::stitch(&pair, 0.0)?;
@@ -3011,7 +3011,8 @@ fn several_trim(
         let tools: Vec<(&Traced, &[Vec3])> = members.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, m)| (&m.3, m.4)).collect();
         trimmed.push(kept_cells(shown, picks, &tools, extend)?);
     }
-    let mut kept = Kept { pieces: trimmed.iter().map(|t| t.body.clone()).collect(), sewn: None };
+    let wholes = members.iter().map(|m| m.3.body.clone()).collect();
+    let mut kept = Kept { pieces: trimmed.iter().map(|t| t.body.clone()).collect(), sewn: None, wholes };
     if stitch {
         if !all_joined(&trimmed)? {
             return Err(DocError::Invalid("the trimmed surfaces don't all meet along edges: they can't be stitched into one".into()));
@@ -3128,6 +3129,11 @@ fn left_at_shared_edges(sewn: &Body, distance: f64, sharing_ends: bool) -> Resul
 /// give them. An error only for work that was stopped.
 fn gaps_left_open(sewn: &Body, distance: f64, names: &[&str]) -> Result<Option<String>> {
     let slots = unless_stopped(kernel::sewn_open_slots(sewn, distance).map_err(DocError::from))?.unwrap_or_default();
+    Ok(said_of_gaps(&slots, names))
+}
+
+/// The sentences for the gaps `slots` between the bodies `names`; `None` for none.
+fn said_of_gaps(slots: &[kernel::OpenSlot], names: &[&str]) -> Option<String> {
     let gaps: Vec<crate::slot_text::Gap<'_>> = slots
         .iter()
         .filter_map(|s| {
@@ -3135,7 +3141,26 @@ fn gaps_left_open(sewn: &Body, distance: f64, names: &[&str]) -> Result<Option<S
             Some(crate::slot_text::Gap { body: names.get(body)?, at, other: names.get(s.other)?, other_at: s.other_short, width: s.width })
         })
         .collect();
-    Ok(crate::slot_text::left_open(&gaps))
+    crate::slot_text::left_open(&gaps)
+}
+
+/// The sentences for the sides of the bodies `names` that run on past the end of the line they are
+/// joined on ([`kernel::sewn_left_open`]), one for each pair of bodies; `None` for none.
+///
+/// Where the line runs through one of the two and only reaches the other, the first is the base:
+/// what runs on past it is said (a wall wider than the floor it stands on), and what of the base
+/// goes on beside the other is not (a floor under a narrower wall). Where it runs through both, or
+/// through neither, either may be the base, and what runs on past either is said.
+fn said_past(runs_past: &[kernel::RunsPast], names: &[&str]) -> Option<String> {
+    let mut past: Vec<crate::slot_text::Past<'_>> = Vec::new();
+    for r in runs_past.iter().filter(|r| r.through != [true, false]) {
+        let (Some(&body), Some(&base)) = (names.get(r.body), names.get(r.past)) else { continue };
+        match past.iter_mut().find(|p| (p.body, p.base) == (body, base)) {
+            Some(p) => p.count += 1,
+            None => past.push(crate::slot_text::Past { count: 1, body, base, at: r.at }),
+        }
+    }
+    crate::slot_text::runs_past(&past)
 }
 
 /// What a Trim kept of its surfaces, in the first one's frame ([`note_kept_apart`]).
@@ -3144,11 +3169,14 @@ struct Kept {
     pieces: Vec<Body>,
     /// The pieces sewn into one, where the Trim stitched them.
     sewn: Option<Body>,
+    /// The surfaces as they were before the Trim, in their order.
+    wholes: Vec<Body>,
 }
 
 /// Says in `warning` what a Trim that `kept` this of the surfaces `names` left apart: where it
 /// sewed them, the faces at an edge that already joins two others ([`left_at_shared_edges`]), as a
-/// Stitch of the same pieces does; then the gaps ([`note_gaps_after_trim`]).
+/// Stitch of the same pieces does; then the gaps and the sides that run on past another surface
+/// ([`note_left_open_after_trim`]).
 fn note_kept_apart(kept: &Kept, names: &[&str], extend: bool, warning: &mut Option<String>) -> Result<()> {
     if let Some(sewn) = &kept.sewn {
         let pieces: Vec<&Body> = kept.pieces.iter().collect();
@@ -3156,15 +3184,17 @@ fn note_kept_apart(kept: &Kept, names: &[&str], extend: bool, warning: &mut Opti
             append_warning(warning, left);
         }
     }
-    note_gaps_after_trim(kept, names, extend, warning)
+    note_left_open_after_trim(kept, names, extend, warning)
 }
 
-/// Adds to a Trim's warning the narrow gaps left open between what it `kept` of the surfaces
-/// `names`. Only where the Trim extends its surfaces, which asks for them to meet: one without
-/// Extend leaves a surface short by the user's choice. Pieces it left apart are sewn here to look,
-/// so that a Trim says the same whether it stitches or not; a sew that fails says nothing.
-fn note_gaps_after_trim(kept: &Kept, names: &[&str], extend: bool, warning: &mut Option<String>) -> Result<()> {
-    if !extend {
+/// Adds to a Trim's warning what stays open between what it `kept` of the surfaces `names`, where
+/// they were to meet: the narrow gaps, then the sides of one that run on past another
+/// ([`said_past`]). The gaps only where the Trim extends its surfaces, which asks for them to meet:
+/// one without Extend leaves a surface short by the user's choice. The sides wherever the Trim
+/// extends or stitches. Pieces it left apart are sewn here to look, so that a Trim that extends says
+/// the same whether it stitches or not; a sew that fails says nothing.
+fn note_left_open_after_trim(kept: &Kept, names: &[&str], extend: bool, warning: &mut Option<String>) -> Result<()> {
+    if !extend && kept.sewn.is_none() {
         return Ok(());
     }
     let pieces: Vec<&Body> = kept.pieces.iter().collect();
@@ -3175,8 +3205,12 @@ fn note_gaps_after_trim(kept: &Kept, names: &[&str], extend: bool, warning: &mut
             None => return Ok(()),
         },
     };
-    if let Some(gaps) = gaps_left_open(&sewn, kernel::stitch_distance(&pieces, 0.0), names)? {
-        append_warning(warning, gaps);
+    let wholes: Vec<&Body> = kept.wholes.iter().collect();
+    let left = unless_stopped(kernel::sewn_left_open(&sewn, &wholes, kernel::stitch_distance(&pieces, 0.0)).map_err(DocError::from))?;
+    let left = left.unwrap_or_default();
+    let gaps = said_of_gaps(&left.slots, names).filter(|_| extend);
+    for said in gaps.into_iter().chain(said_past(&left.runs_past, names)) {
+        append_warning(warning, said);
     }
     Ok(())
 }
