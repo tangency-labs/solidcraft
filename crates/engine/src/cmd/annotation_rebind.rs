@@ -526,10 +526,13 @@ impl<'a> End<'a> {
         {
             return Err(format!("it is on a part of component {component}, and the end is on one of component {owner}"));
         }
-        // What was saved without a placement is where the plane's component has the part.
-        let here = match self.was.path.is_empty() {
-            true => self.s.doc.is_saved_at(self.owner, self.plane.component, &target.place),
-            false => self.was.path == target.reference.path || self.was.path == target.place,
+        // What was saved without a placement is where the plane's component has the part. The part's own
+        // place is also named with its path, and `place` is empty there.
+        let doc = &self.s.doc;
+        let here = match (self.was.path.is_empty(), target.place.is_empty()) {
+            (true, _) => doc.is_saved_at(self.owner, self.plane.component, &target.place),
+            (false, true) => doc.is_saved_at(component, 0, &self.was.path),
+            (false, false) => self.was.path == target.place,
         };
         if here { Ok(()) } else { Err("it is on another placement of the part. Give the `path` of the one the end is on".to_owned()) }
     }

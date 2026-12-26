@@ -1625,12 +1625,13 @@ fn a_rebind_keeps_to_the_placement_the_dimension_is_on() {
         let path = |of: &Value| of.get("path").cloned().unwrap_or(json!([]));
         assert_eq!(
             (&shown["after"]["nominal"], &shown["after"]["status"], path(&shown["to"])),
-            (&json!(35.0), &json!("ok"), place.clone()),
+            (&json!(35.0), &json!("ok"), place),
             "{row}: {shown}"
         );
         let untold = shown.get("notes").is_some_and(|notes| notes.to_string().contains("can't be told"));
         assert_eq!(untold, anew, "{row}: {shown}");
-        // The faces listed are those of the part the end was on.
+        // The faces listed are those of the part the end was on, by the placement the dimension names.
+        let place = json!([if on_the_copy { &second } else { &first }]);
         let listed: Vec<_> = shown["candidates"].as_array().unwrap().iter().map(|c| (c["reason"].clone(), path(c))).collect();
         let wanted = if anew { vec![] } else { vec![(json!("same_place"), place)] };
         assert_eq!(listed, wanted, "{row}: {shown}");
