@@ -12718,3 +12718,14 @@ fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
     let error = step_import(&format!("{head}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
     assert!(error.contains("no bodies (the file's schema HAND_MADE"), "{error}");
 }
+
+/// A face the file leaves open, and one it contradicts itself on, are counted, each once; a face
+/// that was turned for a stated reason is not.
+#[test]
+fn faces_the_file_does_not_settle_are_counted() {
+    use scx_step::Note;
+    let notes =
+        [Note::TurnedFace { face: 3 }, Note::RestUnsettled { face: 5 }, Note::FaceAndShellTurned { face: 8 }, Note::RestUnsettled { face: 8 }];
+    assert_eq!(super::unsettled(&notes), 2);
+    assert_eq!(super::unsettled(&notes[..1]), 0);
+}

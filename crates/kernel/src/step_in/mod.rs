@@ -1694,6 +1694,24 @@ fn build_error(why: &scx_step::BuildError) -> String {
     }
 }
 
+/// What is said of the faces [`unsettled`] counts, after their number.
+const POSSIBLY_WRONG: &str = "faces may be read as the wrong part of their surface, because the file does not say clearly which part is meant: \
+     this body may be wrong, check its shape and volume";
+
+/// How many faces scx read as written though the file leaves open, or contradicts, which part of
+/// their surface is meant. Such a body is closed and sound, so no check of it finds the fault.
+fn unsettled(notes: &[scx_step::Note]) -> usize {
+    use scx_step::Note;
+    let faces: HashSet<u64> = notes
+        .iter()
+        .filter_map(|n| match n {
+            Note::RestUnsettled { face } | Note::FaceAndShellTurned { face } => Some(*face),
+            _ => None,
+        })
+        .collect();
+    faces.len()
+}
+
 /// What the build of `b` changed in the file's data, in words, each kind once with its count.
 /// Left unsaid: what reads the file as written (a surface recognized as the quadric it is, a
 /// spline patch continued to its edges, a pcurve fitted within the edge's accuracy, a shell
@@ -1740,6 +1758,7 @@ fn notes_said(b: &scx_step::Built) -> Vec<String> {
             out.push(format!("{n} {what}"));
         }
     };
+    say(unsettled(&b.notes), POSSIBLY_WRONG);
     say(faces, "faces turned over: their loops disagree with their same_sense");
     say(edges, "edges turned: their vertices disagree with their same_sense");
     say(loops, "faces whose loops touch at a vertex joined into one loop");
