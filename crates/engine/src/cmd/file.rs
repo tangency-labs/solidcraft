@@ -3158,11 +3158,18 @@ fn nothing_at(path: &str) -> bool {
 /// CAD program reaches the design reader because nothing else claims it, and its words about a
 /// "design container" or an environment resource say nothing of that. An importer plugin can add
 /// support for the format (Preferences › Plugins) (#19238). A path that names no file is said to
-/// be not found, whatever its extension (#28160). The reader's words follow only where they say
-/// something of the file: not for one that is no design at all (#33751).
+/// be not found, whatever its extension (#28160). A folder is said to be a folder, not a file of
+/// an unknown kind (#36230). The reader's words follow only where they say something of the file:
+/// not for one that is no design at all (#33751).
 fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError {
     if let Some(error) = lock_file_advice(path) {
         return error;
+    }
+    if solidcraft_io::vfs::stat(path).is_ok_and(|stat| !stat.is_file) {
+        return EngineError::Other(format!(
+            "{path}: this is a folder, not a file; choose a design file inside it. \
+             For Blender models, use Import Blender Forms (SURFACE › FORMS)"
+        ));
     }
     // A path with nothing at it is not a file of an unknown kind (#28160). Only said of a path
     // this caller may read: outside its folders the reader's refusal stands, and inside them a
@@ -7498,6 +7505,17 @@ pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, nam
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    /// #36230: File > Open says a folder is a folder, not a file of an unknown kind.
+    #[test]
+    fn opening_a_folder_says_that_the_path_is_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        let error = s.execute("doc.open", &json!({"path": dir.path()})).unwrap_err().to_string();
+        assert!(error.contains("this is a folder, not a file"), "{error}");
+        assert!(error.contains("Import Blender Forms"), "{error}");
+        assert!(!error.contains("export STEP"), "{error}");
+    }
 
     #[test]
     fn plain_json_decal_reports_error_without_losing_image() {
