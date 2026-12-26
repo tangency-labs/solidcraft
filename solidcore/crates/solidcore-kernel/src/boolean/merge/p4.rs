@@ -99,7 +99,9 @@ use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::TemporaryMove;
 use crate::topology::face::p2 as face;
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
+use crate::topology::{
+    edge, vertex, Brep, BrepEdit, EdgeId, FaceId, FaceuseId, RegionId, VertexId,
+};
 use crate::EntityRef;
 
 mod arena_pair;
@@ -2529,8 +2531,8 @@ fn classify_edge_faces(
 /// The B-rep walks'; unported dependencies and cancellations of the sector reading.
 fn clear_sector_class(
     kernels: &mut BooleanKernels<'_>,
-    primary: &mut Brep,
-    other: &mut Brep,
+    mut primary: BrepEdit<'_>,
+    mut other: BrepEdit<'_>,
     operation: BooleanOperation,
     in_other: bool,
     edgeuse: crate::topology::EdgeuseId,
@@ -2539,18 +2541,18 @@ fn clear_sector_class(
     let sector = if in_other {
         ignored(edge::find_radial_sector_at_edge(
             kernels.primary,
-            primary,
+            primary.reborrow(),
             edge_id,
-            Some(&mut *other),
+            Some(other.reborrow()),
             edgeuse,
             OrientType::Same,
         ))?
     } else {
         ignored(edge::find_radial_sector_at_edge(
             kernels.other(),
-            other,
+            other.reborrow(),
             other_edge,
-            Some(&mut *primary),
+            Some(primary.reborrow()),
             edgeuse,
             OrientType::Same,
         ))?
@@ -2558,7 +2560,7 @@ fn clear_sector_class(
     let Some(radial) = sector.flatten() else {
         return Ok(None);
     };
-    let opposite: &Brep = if in_other { primary } else { other };
+    let opposite: &Brep = if in_other { &primary } else { &other };
     sector_keep(opposite, radial, operation, in_other)
 }
 
@@ -2659,7 +2661,16 @@ fn clear_edges_disagree(
     if !matches!(
         operation,
         BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-    ) || clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, at)?.is_some()
+    ) || clear_sector_class(
+        kernels,
+        (&mut *primary).into(),
+        (&mut *other).into(),
+        operation,
+        in_other,
+        edgeuse,
+        at,
+    )?
+    .is_some()
     {
         return Ok(None);
     }
@@ -2687,7 +2698,15 @@ fn clear_edges_disagree(
             let Some(face) = eu::face(source, edgeuse)?.filter(|f| set.contains(f)) else {
                 continue;
             };
-            match clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, pair)? {
+            match clear_sector_class(
+                kernels,
+                (&mut *primary).into(),
+                (&mut *other).into(),
+                operation,
+                in_other,
+                edgeuse,
+                pair,
+            )? {
                 Some(class) if class == keep => return Ok(None),
                 Some(_) => refuting.push((face, edgeuse, pair)),
                 None => {}
@@ -2742,10 +2761,12 @@ fn on_one_side(
 }
 
 /// Not upstream (#23570): [`sector_conflict`] run so that it can change neither operand and fail
-/// no boolean: both B-reps are snapshotted ([`Brep::snapshot`]) and put back exactly after the
-/// readings, whatever they built or adjusted (trim caches, tolerances), and any error of theirs
-/// but a cancellation or a spent work budget is no evidence. A B-rep that cannot be snapshotted
-/// gives no evidence.
+/// no boolean: a B-rep is snapshotted before the first reading that writes to it, and put back
+/// exactly after the readings ([`Brep::with_rollback_on_write`]), whatever they built or adjusted
+/// (trim caches, tolerances), and any error of theirs but a cancellation or a spent work budget
+/// is no evidence. A reading that would write to a B-rep that cannot be snapshotted gives none.
+/// Most merges only read: a Shell of a plate with 196 pockets merges once a pocket, and two
+/// copies of the whole body for each were a quarter of its time (#40977).
 ///
 /// # Errors
 ///
@@ -2772,21 +2793,26 @@ fn open_loop_evidence(
     if pairs.is_empty() {
         return Ok(proved);
     }
-    let (Ok(saved_primary), Ok(saved_other)) = (primary.snapshot(), other.snapshot()) else {
-        return Ok(proved);
-    };
-    let found = sector_conflict(
-        kernels,
-        primary,
-        other,
-        &pairs,
-        operation,
-        faces,
-        clear,
-        &mut proved,
+    let found = primary.with_rollback_on_write(
+        |primary| {
+            other.with_rollback_on_write(
+                |other| {
+                    sector_conflict(
+                        kernels,
+                        primary,
+                        other,
+                        &pairs,
+                        operation,
+                        faces,
+                        clear,
+                        &mut proved,
+                    )
+                },
+                |_| false,
+            )
+        },
+        |_| false,
     );
-    primary.restore(saved_primary);
-    other.restore(saved_other);
     match found {
         Err(e) if e.is_cancelled() => Err(e),
         Ok(()) | Err(_) => Ok(proved),
@@ -3023,8 +3049,8 @@ fn agrees_by_formula(
 /// The B-rep walks'; unported dependencies and cancellations of the sector reading.
 fn sector_conflict(
     kernels: &mut BooleanKernels<'_>,
-    primary: &mut Brep,
-    other: &mut Brep,
+    mut primary: BrepEdit<'_>,
+    mut other: BrepEdit<'_>,
     pairs: &[(EdgeId, EdgeId)],
     operation: BooleanOperation,
     faces: &Faces,
@@ -3052,12 +3078,12 @@ fn sector_conflict(
     for &(edge_id, other_edge) in pairs {
         for in_other in [false, true] {
             let edgeuses = if in_other {
-                edge::edgeuses(other, other_edge, None, None)?
+                edge::edgeuses(&other, other_edge, None, None)?
             } else {
-                edge::edgeuses(primary, edge_id, None, None)?
+                edge::edgeuses(&primary, edge_id, None, None)?
             };
             for &edgeuse in edgeuses.iter().step_by(2) {
-                let source: &Brep = if in_other { other } else { primary };
+                let source: &Brep = if in_other { &other } else { &primary };
                 if eu::is_shell_edgeuse(source, edgeuse)? {
                     continue;
                 }
@@ -3069,8 +3095,8 @@ fn sector_conflict(
                 };
                 let class = clear_sector_class(
                     kernels,
-                    primary,
-                    other,
+                    primary.reborrow(),
+                    other.reborrow(),
                     operation,
                     in_other,
                     edgeuse,
@@ -3079,10 +3105,11 @@ fn sector_conflict(
                 if class.is_none_or(|k| k == recorded) {
                     continue;
                 }
+                // (the point's readings may write anywhere: both B-reps are saved first)
                 let Some(at) = witness(
                     kernels,
-                    primary,
-                    other,
+                    primary.edit()?,
+                    other.edit()?,
                     in_other,
                     face,
                     edgeuse,
@@ -3097,8 +3124,8 @@ fn sector_conflict(
                 // Beside a zero-width slit the nearest wall is two walls that face opposite ways,
                 // and the region a point is found in can be that of the wrong one (#33496).
                 if clear > 0.0
-                    && (borders_slit(&*kernels.primary, primary, edge_id)?
-                        || borders_slit(kernels.other(), other, other_edge)?)
+                    && (borders_slit(&*kernels.primary, &primary, edge_id)?
+                        || borders_slit(kernels.other(), &other, other_edge)?)
                 {
                     continue;
                 }

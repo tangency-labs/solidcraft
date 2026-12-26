@@ -3150,14 +3150,14 @@ fn saved_errored_feature(doc: &Document, saved: &solidcraft_doc::SavedModel, val
 }
 
 /// The design in `bytes` as the model cache another build saved for it has it, nothing evaluated
-/// ([`Session::opened_from_another_build`]). `None` when the file keeps no such model, one saved
+/// ([`solidcraft_doc::Model::adopt_for_link_recovery`]). `None` when the file keeps no such model, one saved
 /// while its checks ran, one this build cannot take, or one with a failing feature of its own.
 fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validation) -> Option<Session> {
     let (doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
     if stale.is_unchecked() {
         return None;
     }
-    let mut part = Session::opened_from_another_build(doc, &stale, validation).ok()?;
+    let mut part = Session::from_other_build_cache(doc, &stale, validation, solidcraft_doc::Model::adopt_for_link_recovery).ok()?;
     settle_pending_import_checks(&mut part);
     part.model.results.iter().all(|r| r.error.is_none()).then_some(part)
 }
@@ -10510,6 +10510,8 @@ mod tests {
 
     #[test]
     fn update_links_reads_again_only_the_designs_that_changed() {
+        // The evaluation counts below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-reads-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (plate, block) = (dir.join("plate.solidcraft"), dir.join("block.solidcraft"));
@@ -12360,6 +12362,8 @@ mod tests {
 
     #[test]
     fn update_links_batches_refreshes_and_deduplicates_duplicate_sources() {
+        // The evaluation counts below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for with_sketch in [false, true] {
             let dir = std::env::temp_dir().join(format!("solidcraft-link-batch-par-{with_sketch}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);

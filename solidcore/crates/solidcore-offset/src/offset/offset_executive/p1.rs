@@ -301,6 +301,13 @@ pub struct OffsetExecutive {
     /// (`covered_recess`), found before any face is offset and rebuilt once every edge is
     /// mated.
     pub(super) covered_recesses: Vec<super::covered_recess::CoveredRecess>,
+    /// Not upstream (solidcraft#29693): the recesses a local operation's move leaves behind
+    /// (`left_recess`), found before any face is offset and rebuilt once every edge is mated.
+    pub(super) left_recesses: Vec<super::left_recess::LeftRecess>,
+    /// Not upstream (solidcraft#29693): whether such a recess is looked for, and whether one was
+    /// found ([`Self::closed_a_recess`]).
+    pub(super) close_recesses: bool,
+    pub(super) closed_a_recess: bool,
     /// Not upstream: the faces of a local operation that move to surfaces of their own
     /// (the others keep theirs), for their neighbours' reach
     /// ([`super::reach::local_extension_reach`]).
@@ -363,10 +370,16 @@ pub struct OffsetExecutive {
     /// the merged inset is checked for edges left unjoined (`merge::leaves_doubled_edge`).
     pub(super) rebuilt_with_seam: bool,
     /// Not upstream (solidcraft#37404): `resolve_crossing_loops` cut the outer loop of a face
-    /// with inner loops where it crosses itself. Such a body was refused or lost its hollow
+    /// with inner loops where it crosses itself, or all its loops where one of them does
+    /// (solidcraft#34146). Such a body was refused or lost its hollow
     /// before, so the merged inset is checked for lost pockets under its openings too
     /// (`cavity::points_under_openings`).
     pub(super) outer_loop_cut: bool,
+    /// Not upstream (solidcraft#38155): `resolve_crossing_loops` rebuilt a face of several loops
+    /// beside its uncut seam. Only crossings of two loops are cut there, so a loop of it that
+    /// crosses itself stays as it is, and the cavity is tried for a lost pocket
+    /// (`cavity::solid_where_hollow`).
+    pub(super) rebuilt_beside_seam: bool,
     /// Genuine endpoints beyond a periodic chart seam, resolved before gap closure.
     pub(super) periodic_boundary_ends: Vec<super::periodic_boundary::BoundaryEnd>,
     /// Not in the fork (solidcore#3329): each wall carried on past a region of a face its
@@ -604,6 +617,9 @@ impl OffsetExecutive {
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
+            left_recesses: Vec::new(),
+            close_recesses: true,
+            closed_a_recess: false,
             moved_faces: Vec::new(),
             carries_round: super::reach::Rounds::default(),
             reads_tori: false,
@@ -622,6 +638,7 @@ impl OffsetExecutive {
             inverted_faces: BTreeSet::new(),
             rebuilt_with_seam: false,
             outer_loop_cut: false,
+            rebuilt_beside_seam: false,
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
@@ -753,6 +770,19 @@ impl OffsetExecutive {
     /// Sets `m_bExtendConvexEdges`.
     pub fn set_extend_convex_edges(&mut self, value: bool) {
         self.extend_convex_edges = value;
+    }
+
+    /// (not upstream, solidcraft#29693) Whether a recess that the move leaves behind is closed into
+    /// a window of the side beside it (the default); without it the move is refused at the
+    /// recess's corners.
+    pub(crate) fn set_close_recesses(&mut self, value: bool) {
+        self.close_recesses = value;
+    }
+
+    /// (not upstream, solidcraft#29693) Whether the last offset found a recess to close
+    /// ([`Self::set_close_recesses`]), however it ended.
+    pub(crate) fn closed_a_recess(&self) -> bool {
+        self.closed_a_recess
     }
 
     /// Sets `m_bMergeResults`.
@@ -1230,6 +1260,8 @@ impl OffsetExecutive {
         self.faceuse_extension_reaches.clear();
         self.edge_bounds.clear();
         self.covered_recesses.clear();
+        self.left_recesses.clear();
+        self.closed_a_recess = false;
         self.crossing_edgeuses.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
