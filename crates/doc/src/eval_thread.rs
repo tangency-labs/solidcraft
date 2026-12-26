@@ -174,6 +174,8 @@ pub(super) struct ThreadAsk<'a> {
     /// it. Another body, such as a plate in a slot across the hole, can have a wall at that point
     /// too (#40892).
     pub wall: Option<(usize, Vec3, Vec3)>,
+    /// The numbers of the bodies the thread may go on; `None` for any.
+    pub among: Option<&'a [usize]>,
     /// A design saved before holes were sized by their nominal diameter: with no designation, a
     /// hole is matched by its drill alone ([`forms::fit`] with `FitRule::DrillOnly`), so it keeps
     /// its size.
@@ -390,6 +392,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         st.bodies
             .iter()
             .enumerate()
+            .filter(|(i, _)| ask.among.is_none_or(|among| among.contains(i)))
             .filter(|(_, b)| own(b) == want_own && !super::more::beyond_cylinder_reach(b, p))
             .filter_map(|(i, b)| {
                 #[cfg(test)]
@@ -1590,6 +1593,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         clearance,
         tapped: false,
         wall: None,
+        among: None,
         old_auto_size: *old_auto_size,
         face_as_drawn: *face_as_drawn,
         start_on_face: *start_on_face,
@@ -2641,6 +2645,7 @@ mod tests {
             clearance: 0.0,
             tapped: false,
             wall: None,
+            among: None,
             old_auto_size: false,
             face_as_drawn: false,
             start_on_face: false,

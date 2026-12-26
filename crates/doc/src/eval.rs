@@ -22048,16 +22048,17 @@ type TappedWall = (f64, f64, Vec3, usize);
 //
 // A hole drilled across a pocket or a slot leaves its wall in pieces along the axis (#13505):
 // every piece the hole reaches (`reach`, its depth from `entry`) is returned, nearest the entry
-// first ([`TappedWall`]). Pieces of one body
-// less than `across` apart are one ([`joined_walls`]).
-fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64, across: f64) -> Vec<TappedWall> {
+// first ([`TappedWall`]). Pieces of one body less than `across` apart are one ([`joined_walls`]).
+// Only the bodies `among` are read, in that order ([`tapped_bodies`]); one the hole does not cut
+// has no part in it where a wall of its overlaps one found before.
+fn parallel_tapped_wall(st: &ModelState, among: &TapBodies, entry: Vec3, inward: Vec3, radius: f64, reach: f64, across: f64) -> Vec<TappedWall> {
     let tol = (radius * 1e-6).max(1e-6);
     let mut walls: Vec<TappedWall> = Vec::new();
     // The lengths of the wall faces of the bodies before, as they are, not joined: a body in the
     // gap of another one's wall, or round it, has a wall of its own there. Where two bodies overlap
     // in space, the hole's wall there is threaded once, in the first of them, as it always was.
     let mut taken: Vec<(f64, f64)> = Vec::new();
-    for (index, body) in st.bodies.iter().enumerate() {
+    for (place, index, body) in among.order.iter().enumerate().filter_map(|(n, &i)| Some((n, i, st.bodies.get(i)?))) {
         // A wall found lies on the line through `entry` along `inward`, give or take its radius
         // (and the slant its axis may have off `inward` over the body's distance), and its
         // faces lie in the body's exact box: a body whose box that line misses by more holds
@@ -22089,7 +22090,10 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
             let lo = a.min(b).max(0.0);
             let hi = a.max(b);
             let mid = (lo + hi) * 0.5;
-            if hi > lo + 1e-9 && lo < reach - 1e-6 && !taken.iter().any(|(l, h)| (*l..=*h).contains(&mid)) {
+            if hi > lo + 1e-9
+                && lo < reach - 1e-6
+                && !taken.iter().any(|(l, h)| if place < among.own { (*l..=*h).contains(&mid) } else { lo < h - tol && hi > l + tol })
+            {
                 found.push((lo, hi, face));
             }
         }
@@ -22106,6 +22110,29 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
     }
     walls.sort_by(|a, b| a.0.total_cmp(&b.0));
     walls
+}
+
+/// The bodies a hole's thread may go on, by their numbers, in the order their walls are read
+/// ([`parallel_tapped_wall`]).
+struct TapBodies {
+    order: Vec<usize>,
+    /// How many of them, from the first, the hole cuts or may cut.
+    own: usize,
+}
+
+/// The bodies the thread of a hole goes on, as they are once the hole is cut: those its cut
+/// changed, by the bodies `before` it, then the others it may cut (`targets`, by name), then the
+/// rest. A plate in line with the hole that already has a bore of its size is threaded with it,
+/// whichever body the hole names; a body in the same place as the hole's own is not: two parts
+/// built alike in two components have their bores at the same place, each in its own coordinates.
+fn tapped_bodies(st: &ModelState, before: &[Body], targets: &[String]) -> TapBodies {
+    let kept = |i: usize, b: &ModelBody| before.get(i).is_some_and(|old| old.same(&b.body)) || before.iter().any(|old| old.same(&b.body));
+    let (kept, mut order): (Vec<usize>, Vec<usize>) = (0..st.bodies.len()).partition(|&i| st.bodies.get(i).is_some_and(|b| kept(i, b)));
+    let (named, rest): (Vec<usize>, Vec<usize>) = kept.into_iter().partition(|&i| st.bodies.get(i).is_some_and(|b| targets.contains(&b.name)));
+    order.extend(named);
+    let own = order.len();
+    order.extend(rest);
+    TapBodies { order, own }
 }
 
 /// The pieces of a hole's wall, nearest its entry first, from its `faces`, each (its start and end
@@ -33997,6 +34024,7 @@ fn replay_planned(
             }
             _ => None,
         };
+        let uncut: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
         // New bodies from a pattern join their source when they touch it (as one feature would).
         if let Some(per) = &per_instance {
             // Each copy changes its own instance's targets, in instance order.
@@ -34039,7 +34067,9 @@ fn replay_planned(
         }
         inputs.note_drilled(src, &axes);
         let short = std::cell::Cell::new(None);
-        let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches, &exits, &short)?;
+        let into: Vec<String> = miss_scope(st, f, &scope_targets).map(|b| b.name.clone()).collect();
+        let among = tapped_bodies(st, &uncut, &into);
+        let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &among, &axes, &reaches, &exits, &short)?;
         if unthreaded > 0 {
             append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
         }
@@ -34069,7 +34099,8 @@ fn replay_planned(
         let multi = batch.entries.len() > 1;
         let saved = multi.then(|| st.clone());
         let scoped = &batch.scoped;
-        let (before, shown, count, all_copies, applied) = {
+        let uncut: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+        let (into, before, shown, count, all_copies, applied) = {
             let _frames = ToolFrames::install(doc, first_src, st);
             let into: Vec<String> = miss_scope(st, scoped, &batch.targets).map(|b| b.name.clone()).collect();
             let before: Vec<ModelBody> = st.bodies.iter().filter(|b| into.contains(&b.name)).cloned().collect();
@@ -34077,7 +34108,7 @@ fn replay_planned(
             let count = st.bodies.len();
             let all_copies = batch.copies.clone();
             let applied = apply_traced(doc, st, scoped, batch.copies, Operation::Cut, &batch.targets);
-            (before, shown, count, all_copies, applied)
+            (into, before, shown, count, all_copies, applied)
         };
         if let Some(saved) = saved {
             let topology_changed = applied.is_err() || st.bodies.len() != count || before.iter().any(|b| st.body(&b.name).is_none());
@@ -34100,10 +34131,11 @@ fn replay_planned(
             *missed += m + cut.iter().filter(|c| **c == CopyCut::Missed).count();
             *total += t + (entry.instances.len() - unsure.len());
         }
+        let among = tapped_bodies(st, &uncut, &into);
         for entry in &batch.entries {
             inputs.note_drilled(entry.src, &entry.axes);
             let short = std::cell::Cell::new(None);
-            let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches, &entry.exits, &short)?;
+            let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &among, &entry.axes, &entry.reaches, &entry.exits, &short)?;
             if unthreaded > 0 {
                 append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
             }
@@ -35491,7 +35523,8 @@ pub(crate) mod tab_slot;
 
 /// Cuts or lists a tapped hole's thread at `spots`, drilled along `dir` as deep as `reaches`
 /// (measured before the hole was cut). `exits`, aligned with `reaches`, is true when that depth
-/// ends on the face the drill leaves. `id` names the thread's faces. A `copy` whose spot
+/// ends on the face the drill leaves. `id` names the thread's faces, and `among` the bodies the
+/// thread may go on ([`tapped_bodies`]). A `copy` whose spot
 /// has no bore wall missed the material and is skipped; one whose wall cannot take the thread
 /// is left unthreaded and counted in the result. A thread whose depth runs past the wall it
 /// reaches threads that whole wall and sets `short` to that depth and the wall's length, for a warning.
@@ -35502,6 +35535,7 @@ fn hole_threads(
     st: &mut ModelState,
     src: &Feature,
     id: u64,
+    among: &TapBodies,
     spots: impl Iterator<Item = Vec3>,
     dir: Vec3,
     reaches: &[f64],
@@ -35573,6 +35607,7 @@ fn hole_threads(
             designation: Some(d),
             class: thread_class.as_deref(),
             tapped: true,
+            among: Some(&among.order),
             hand: *hand,
             face_as_drawn,
             ..Default::default()
@@ -35649,7 +35684,7 @@ fn hole_threads(
             None => &mut own,
         };
         for &(p, reach, leaves) in &spots {
-            let walls = parallel_tapped_wall(st, p, dir, r, reach, across);
+            let walls = parallel_tapped_wall(st, among, p, dir, r, reach, across);
             if copy && walls.is_empty() {
                 continue;
             }
@@ -35671,7 +35706,7 @@ fn hole_threads(
     }
     let mut skipped = 0;
     for (p, reach, leaves) in spots {
-        let walls = parallel_tapped_wall(st, p, dir, r, reach, across);
+        let walls = parallel_tapped_wall(st, among, p, dir, r, reach, across);
         if copy && walls.is_empty() {
             continue;
         }
@@ -35719,6 +35754,7 @@ fn hole_threads_copies(
     st: &mut ModelState,
     src: &Feature,
     id: u64,
+    among: &TapBodies,
     axes: &[Vec<(Vec3, Vec3)>],
     reaches: &[Vec<f64>],
     exits: &[Vec<bool>],
@@ -35731,7 +35767,7 @@ fn hole_threads_copies(
         for (i, (on, reach)) in axes.iter().zip(reaches).enumerate() {
             if let Some((_, d)) = on.first() {
                 let leaves = exits.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, leaves, true, Some(&mut batch), short)?;
+                hole_threads(doc, vals, st, src, id, among, on.iter().map(|(at, _)| *at), *d, reach, leaves, true, Some(&mut batch), short)?;
             }
         }
         if !batch.failed
@@ -35746,7 +35782,7 @@ fn hole_threads_copies(
     for (i, (on, reach)) in axes.iter().zip(reaches).enumerate() {
         if let Some((_, d)) = on.first() {
             let leaves = exits.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, leaves, true, None, short)?;
+            unthreaded += hole_threads(doc, vals, st, src, id, among, on.iter().map(|(at, _)| *at), *d, reach, leaves, true, None, short)?;
         }
     }
     Ok(unthreaded)
@@ -38654,6 +38690,7 @@ fn eval_feature_kind(
                 Vec::new()
             };
             let (tools, cut_slots) = hole_feature_tools(doc, vals, st, f, &mut report, spotted.then_some((spots.as_slice(), dir)))?;
+            let uncut: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
             // A drill square through a flat panel of a sheet made from surfaces the hole cuts goes
             // into its outline, and one along the panel into its rim is a bore of it.
             let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(f, st, &tools)? };
@@ -38667,14 +38704,13 @@ fn eval_feature_kind(
                 let missed = tools.iter().filter(|tool| hole_misses(st, f, &tool.body)).count().max(report.shallow);
                 let total = tools.len();
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
-                let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
                 // Whether the depth runs past the body, read before the cut, from the exact body as it is.
                 st.past_holes.remove(&f.id);
                 let past_body =
                     if missed == 0 && spotted && !*position_in_component { hole_past_body_note(doc, vals, st, f, &spots, dir) } else { None };
                 let mesh = mesh_left_alone(st, f, &[], &tools);
                 apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], &[], cut_slots)?;
-                removed_nothing = cut_left_bodies_unchanged(&before, st);
+                removed_nothing = cut_left_bodies_unchanged(&uncut, st);
                 match (missed, total) {
                     (0, _) if removed_nothing => {
                         let msg = if spots.len() <= 1 {
@@ -38720,8 +38756,23 @@ fn eval_feature_kind(
             // A wall that is there but cannot take the thread leaves the hole unthreaded: say so,
             // as the copies of a tapped hole do.
             let short = std::cell::Cell::new(None);
-            let unthreaded =
-                hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, &report.exits, removed_nothing, None, &short)?;
+            let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
+            let among = tapped_bodies(st, &uncut, &targets);
+            let unthreaded = hole_threads(
+                doc,
+                vals,
+                st,
+                f,
+                f.id,
+                &among,
+                spots.iter().map(|spot| spot.at),
+                dir,
+                &reaches,
+                &report.exits,
+                removed_nothing,
+                None,
+                &short,
+            )?;
             warn_short_thread(warning, short.get());
             if unthreaded > 0 {
                 // The wording follows the spot count: one unthreaded spot of several is not the

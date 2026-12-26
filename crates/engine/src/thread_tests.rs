@@ -8208,3 +8208,89 @@ fn tapped_holes_saved_by_0_72_0_open_as_saved() {
         }
     }
 }
+
+/// #40892: the thread of a tapped hole goes on the body the hole is drilled in. Two parts built alike
+/// in two components have their holes at the same place, each in its own coordinates: the second
+/// one's thread, and its pattern copy's, is its own part's, which comes out like the first.
+#[test]
+fn a_tapped_hole_in_the_second_of_two_like_components_threads_its_own_part() {
+    for thread in ["M5x0.8", "M6x1", "M8x1.25"] {
+        for modeled in [true, false] {
+            let mut s = Session::default();
+            for (component, body) in [("One", "A"), ("Two", "B")] {
+                run(&mut s, "component.create", json!({"name": component}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [0, 0, 0], "length": 50, "width": 20, "height": 12, "operation": "new", "body_name": body}),
+                );
+                let name = format!("Tap {body}");
+                run(
+                    &mut s,
+                    "solid.hole",
+                    json!({"position": [10, 10, 12], "direction": [0, 0, -1], "thread": thread, "modeled": modeled, "name": name}),
+                );
+                run(&mut s, "solid.pattern.rectangular", json!({"features": [name], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25}));
+            }
+            let volume = |body: &str| s.model.state().body(body).unwrap().body.volume_at(0.0).unwrap();
+            assert!((volume("A") - volume("B")).abs() < 1e-6, "{thread}, modelled {modeled}: {} and {}", volume("A"), volume("B"));
+            let listed = run(&mut s, "model.threads", json!({}));
+            let on = |body: &str| listed["threads"].as_array().unwrap().iter().filter(|t| t["body"] == body).count();
+            assert_eq!((on("A"), on("B")), (2, 2), "{thread}, modelled {modeled}: {listed}");
+        }
+    }
+}
+
+/// #40892: a tapped hole that names its body threads that one, not another body in the same place
+/// that has a plain hole of the drill's size there.
+#[test]
+fn a_tapped_hole_that_names_its_body_leaves_a_plain_hole_in_the_same_place_plain() {
+    for (thread, drill) in [("M4x0.7", 3.3), ("M5x0.8", 4.2), ("M6x1", 5.0), ("M8x1.25", 6.8), ("M10x1.5", 8.5)] {
+        let mut s = Session::default();
+        for (body, length, hole) in [("A", 20, json!({"diameter": drill})), ("B", 30, json!({"thread": thread}))] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, 0, 0], "length": length, "width": 20, "height": 12, "operation": "new", "body_name": body}),
+            );
+            let mut asked = json!({"position": [10, 10, 12], "direction": [0, 0, -1], "body": body});
+            asked.as_object_mut().unwrap().extend(hole.as_object().unwrap().clone());
+            run(&mut s, "solid.hole", asked);
+        }
+        assert_eq!((thread_spans(&s, "A").len(), thread_spans(&s, "B").len()), (0, 1), "{thread}");
+    }
+}
+
+/// #40892: a tapped hole through two plates in line, the lower with a bore of the thread's size
+/// already, threads both, as in 0.72.0: whether it names the upper one, no body, or the lower one is
+/// in another component. A thin named plate in the same place as a thicker one with such a bore leaves
+/// that one plain.
+#[test]
+fn a_tapped_hole_threads_a_bored_plate_in_line_with_it_but_none_in_the_same_place() {
+    let plate = |z: f64, height: f64, name: &str| json!({"corner": [0, 0, z], "length": 20, "width": 20, "height": height, "operation": "new", "body_name": name});
+    let bore = json!({"position": [10, 10, 12], "direction": [0, 0, -1], "diameter": 6.8});
+    let tap = |z: f64, named: bool| {
+        let mut hole = json!({"position": [10, 10, z], "direction": [0, 0, -1], "thread": "M8x1.25"});
+        if named {
+            hole["body"] = json!("Top");
+        }
+        hole
+    };
+    for (named, apart) in [(true, false), (false, false), (false, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", plate(0.0, 12.0, "Low"));
+        run(&mut s, "solid.hole", bore.clone());
+        if apart {
+            run(&mut s, "component.create", json!({"name": "Two"}));
+        }
+        run(&mut s, "solid.box", plate(12.0, 10.0, "Top"));
+        run(&mut s, "solid.hole", tap(22.0, named));
+        assert_eq!((thread_spans(&s, "Low").len(), thread_spans(&s, "Top").len()), (1, 1), "named {named}, apart {apart}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", plate(0.0, 12.0, "Low"));
+    run(&mut s, "solid.hole", bore);
+    run(&mut s, "solid.box", plate(8.0, 4.0, "Top"));
+    run(&mut s, "solid.hole", tap(12.0, true));
+    assert_eq!((thread_spans(&s, "Low").len(), thread_spans(&s, "Top").len()), (0, 1), "a thin plate in the same place");
+}
