@@ -632,7 +632,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     say_distance_notes(&notes, d, &f.name, warning);
                     (out, notes)
                 }
-                Some(crate::ExtendTo::Bounds) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?, Vec::new()),
+                Some(crate::ExtendTo::Bounds) => {
+                    let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?;
+                    // Never silent: a face that could not be sewn back to the faces beside it.
+                    for said in notes.iter().filter_map(left_apart) {
+                        super::append_warning(warning, said);
+                    }
+                    (out, notes)
+                }
                 Some(crate::ExtendTo::EachOther) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?, Vec::new()),
                 Some(crate::ExtendTo::Plane(plane)) => {
                     // A plane given by its place is kept in the sheet's frame; one the design
@@ -3504,6 +3511,19 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
              look it over, and if it does run back through the face, extend it a shorter distance, or in another mode"
                 .to_string(),
         ),
+        _ => None,
+    }
+}
+
+/// What Surface Extend says of a face back on its bounds that is left apart from the faces it
+/// was sewn to ([`kernel::ExtendNote::BoundsLeftApart`], #34039), in the user's terms: the
+/// kernel's reason is for the log. Nothing for another note.
+fn left_apart(n: &kernel::ExtendNote) -> Option<String> {
+    match n {
+        kernel::ExtendNote::BoundsLeftApart { why } => {
+            log::debug!("Surface Extend: the face was not sewn back: {why}");
+            Some("the face is back on its bounds but could not be sewn back to the faces beside it, so it is left apart from them, its edges there open".into())
+        }
         _ => None,
     }
 }

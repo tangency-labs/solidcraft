@@ -9418,6 +9418,117 @@ mod tests {
         assert!((area(&s, "Half") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Half")); // (measured on meshes)
     }
 
+    /// #34039's sheet as its issue builds it: two cubic control-point spans, each the parabola
+    /// y = x (24 − x) / 48 over 0…24 (the second turned a quarter about (24, 0), up to (24, 24)),
+    /// extruded 20 along Z as `P` and trimmed at z = 10. Each arc is
+    /// L = ∫₀²⁴ √(1 + (1/2 − x/24)²) dx = 48 ∫₀^½ √(1 + t²) dt = 6√5 + 24 asinh(1/2)
+    /// = 24.965491666…, which it returns: the sheet as trimmed is 2 · 10 L.
+    fn parabola_pair_trimmed(s: &mut Session) -> f64 {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.spline.control_point", json!({"points": [[0, 0], [8, 4], [16, 4], [24, 0]]}));
+        run(s, "sketch.spline.control_point", json!({"points": [[24, 0], [28, 8], [28, 16], [24, 24]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "s2"], "distance": 20, "body_name": "P"}));
+        run(s, "surface.trim", json!({"body": "P", "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}, "keep": [[12, 3, 5], [27, 12, 5]]}));
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
+        assert!((area(s, "P") - 20.0 * l).abs() < 1e-6, "{} vs {}", area(s, "P"), 20.0 * l);
+        l
+    }
+
+    /// The sheet's faces, edges and shells.
+    fn sheet_topology(s: &Session, name: &str) -> (usize, usize, usize) {
+        let state = s.world_state().unwrap();
+        let b = &state.body(name).unwrap().body;
+        (b.face_count(), b.edge_count(), b.shell_count())
+    }
+
+    /// #34039: both top edges of the two-face sheet back to the bounds in one Surface Extend:
+    /// each face back to 0…20 on its own surface, 2 · 20 L, sewn along the whole seam (one shell,
+    /// 4 + 4 − 1 = 7 edges). 0.69.0 refused it ("not supported yet: going back to the bounds of
+    /// more than one face at a time"). Saved and opened again, it is the same.
+    #[test]
+    fn extend_two_faces_back_to_their_bounds_in_one_feature() {
+        let mut s = Session::default();
+        let l = parabola_pair_trimmed(&mut s);
+        run(&mut s, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10], [27, 12, 10]], "up_to": "bounds"}));
+        assert!((area(&s, "P") - 40.0 * l).abs() < 1e-6, "{} vs {}", area(&s, "P"), 40.0 * l);
+        assert_eq!(sheet_topology(&s, "P"), (2, 7, 1));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "P") - 40.0 * l).abs() < 1e-6);
+        assert_eq!(sheet_topology(&cold, "P"), (2, 7, 1));
+    }
+
+    /// #34039: a face whose bounds no longer meet its neighbour's is left apart from it, and the
+    /// user is told. One parabola span of [`parabola_pair_trimmed`] extruded 0…20 twice, one copy
+    /// cut to z 0…10 and the other to 10…20, the two stitched along the cut (2 · 10 L, one shell,
+    /// 4 + 4 − 1 = 7 edges). The low one back to its bounds is the whole 0…20, lying over the high
+    /// one, so it can't be sewn along the cut again: 20 L + 10 L in two shells of 4 edges each, as
+    /// 0.69.0 built it without a word. Opened again, the warning is still there. A face that is
+    /// sewn back gives none.
+    #[test]
+    fn a_face_back_on_its_bounds_left_apart_from_its_neighbour_says_so() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [8, 4], [16, 4], [24, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (name, z) in [("Low", 5), ("High", 15)] {
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 20, "body_name": name}));
+            run(&mut s, "surface.trim", json!({"body": name, "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}, "keep": [12, 3, z]}));
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": ["Low", "High"]}));
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
+        assert!((area(&s, "Low") - 20.0 * l).abs() < 1e-6, "{}", area(&s, "Low"));
+        assert_eq!(sheet_topology(&s, "Low"), (2, 7, 1));
+        let reply = run(&mut s, "surface.extend", json!({"body": "Low", "edges": [[12, 3, 0]], "up_to": "bounds"}));
+        assert!((area(&s, "Low") - 30.0 * l).abs() < 1e-6, "{} vs {}", area(&s, "Low"), 30.0 * l);
+        assert_eq!(sheet_topology(&s, "Low"), (2, 8, 2));
+        let apart =
+            "the face is back on its bounds but could not be sewn back to the faces beside it, so it is left apart from them, its edges there open";
+        assert_eq!(reply["warning"], apart, "{reply}");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let extend = cold.doc.features.last().unwrap().id;
+        assert_eq!(cold.model.result(extend).unwrap().warning.as_deref(), Some(apart));
+        // The command's schema names this outcome too, not only the sewn one.
+        let help = run(&mut s, "engine.describe", json!({"command": "surface.extend"}));
+        let input = help["input"].to_string();
+        assert!(input.contains("one face picked alone is left apart from them, with a warning, and several are refused"), "{input}");
+
+        let mut sewn = Session::default();
+        parabola_pair_trimmed(&mut sewn);
+        let reply = run(&mut sewn, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10]], "up_to": "bounds"}));
+        assert!(reply["warning"].is_null(), "{reply}");
+    }
+
+    /// `extend-bounds-one-face-of-two-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI
+    /// from [`parabola_pair_trimmed`] with only the first face's top edge (12, 3, 10) back to the
+    /// bounds. 0.69.0 untrimmed that face apart from the other: 10 L + 20 L = 30 L in two shells
+    /// of 4 edges each. This build sews it back to the other face along the seam they shared
+    /// (z 0…10), its side free on above (split at the other face's corner): the same 30 L, one
+    /// shell of 4 + 1 + 4 − 1 = 8 edges (the offset family's pending result version,
+    /// `offset-extend-bounds-sews-the-faces-back.txt`). Opened, the design is shown as saved,
+    /// the rebuild says the sheet came out differently (2 shells saved, 1 rebuilt) and keeps it,
+    /// and Undo shows it rebuilt, as the design built fresh here.
+    #[test]
+    fn one_face_back_to_its_bounds_saved_by_0_69_0_says_it_came_out_differently() {
+        let mut fresh = Session::default();
+        let l = parabola_pair_trimmed(&mut fresh);
+        run(&mut fresh, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10]], "up_to": "bounds"}));
+        assert!((area(&fresh, "P") - 30.0 * l).abs() < 1e-6, "built here: {}", area(&fresh, "P"));
+        assert_eq!(sheet_topology(&fresh, "P"), (2, 8, 1), "built here: sewn");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-bounds-one-face-of-two-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        assert_eq!(sheet_topology(&opened, "P"), (2, 8, 2), "shown as 0.69.0 saved it: apart");
+        assert!((area(&opened, "P") - 30.0 * l).abs() < 1e-6);
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("P came out differently") && said.contains("2 shells saved, 1 rebuilt"), "{said}");
+        assert_eq!(sheet_topology(&opened, "P"), (2, 8, 2), "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        assert_eq!(sheet_topology(&opened, "P"), (2, 8, 1), "rebuilt here: sewn");
+        assert!((area(&opened, "P") - 30.0 * l).abs() < 1e-6);
+    }
+
     /// Tangent off a straight side of a face trimmed within its cylinder runs off flat (a face
     /// offset from a solid and trimmed, as an offset of an imported part's face is): the half of
     /// the cylinder r 5.75, 10.5 high, on x < 0 (its surface the whole closed cylinder), each side

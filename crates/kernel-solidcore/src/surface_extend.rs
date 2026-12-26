@@ -58,8 +58,10 @@
 //! smaller than the extension, so that part of it would run on past the body, it is cut instead
 //! where it first meets the surfaces of the faces it meets first, each extended, as up to one face
 //! ([`past_the_body`]). [`extend_surface_growing_target`] grows those faces of a surface body
-//! too, so the two meet. Back to the bounds is the face untrimmed to its surface's box
-//! ([`crate::untrim`]). A plane's straight edges pushed out with their neighbours lengthened
+//! too, so the two meet. Back to the bounds is each picked edge's face untrimmed to its
+//! surface's box ([`crate::untrim`]); on a sheet of several faces, each is untrimmed alone and
+//! sewn back to the faces it shared edges with, wherever their boundaries still meet
+//! ([`back_to_bounds`]). A plane's straight edges pushed out with their neighbours lengthened
 //! keep the exact planar extension ([`crate::surfaces::extend`]).
 //!
 //! Up to each other ([`ExtendLimit::EachOther`]): the end edges of two faces at a corner they
@@ -137,10 +139,12 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
 /// middle of the side its edge runs along only where it could not be met all along the edge
 /// ([`ExtendNote::MiddleOnly`], one for each such edge); a tangent extension of an edge trimmed
 /// within a curved surface that could not run off flat and grew along the surface
-/// ([`ExtendNote::TangentFollowsSurface`]); and an extension by a distance of a face (of a sheet
+/// ([`ExtendNote::TangentFollowsSurface`]); an extension by a distance of a face (of a sheet
 /// of one face or of several) that could not be checked for running back through the face it extends
-/// ([`ExtendNote::SelfCrossingUnchecked`]). Otherwise the limits stop where they are asked to (a
-/// target, the bounds, each other), and say nothing.
+/// ([`ExtendNote::SelfCrossingUnchecked`]); and a face back on its bounds
+/// ([`ExtendLimit::Bounds`]) that could not be sewn back to the faces beside it and is left
+/// apart from them ([`ExtendNote::BoundsLeftApart`]). Otherwise the limits stop where they are
+/// asked to (a target, the bounds, each other), and say nothing.
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
     let mut notes = Vec::new();
     let (out, _) = extend_meeting(body, at, opts, &mut notes)?;
@@ -242,7 +246,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
     let out = match opts.limit {
         ExtendLimit::Bounds => {
             let faces: BTreeSet<usize> = picked.iter().map(|(_, f)| *f).collect();
-            back_to_bounds(body, &faces.into_iter().collect::<Vec<_>>()).map(alone)
+            back_to_bounds(body, &faces.into_iter().collect::<Vec<_>>(), notes).map(alone)
         }
         // Not returned early: a tangent refusal is taken below.
         ExtendLimit::Distance(d) => {
@@ -2484,19 +2488,131 @@ fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
     Ok(best.map(|(i, d, _)| (i, d)))
 }
 
-/// The faces of the picked edges back on their surfaces' bounds: each untrimmed in place, its
-/// holes kept. One already there is refused.
-fn back_to_bounds(body: &Body, faces: &[usize]) -> Result<Body> {
-    let [face] = faces else {
-        return Err(KernelError::Invalid("not supported yet: going back to the bounds of more than one face at a time".into()));
-    };
+/// The faces of the picked edges (`faces`, each once) back on their surfaces' bounds, their
+/// holes kept. A one-face sheet is untrimmed in place ([`untrimmed_in_place`]). On a sheet of
+/// several faces ([`sewn_back_to_bounds`]) each picked face is untrimmed alone and the faces are
+/// sewn back where they shared edges, so that a trim undone across a seam leaves the seam
+/// joined. Where that can't be sewn for one face alone, the face is untrimmed in place as
+/// before, so what built before still builds, and `notes` says when that left it apart from the
+/// faces beside it ([`ExtendNote::BoundsLeftApart`]); work stopped is passed on. A face already
+/// on its bounds is refused.
+fn back_to_bounds(body: &Body, faces: &[usize], notes: &mut Vec<ExtendNote>) -> Result<Body> {
+    if body.face_count() == 1 {
+        let [face] = faces else { return Err(KernelError::Invalid("pick edges of the sheet's one face".into())) };
+        return untrimmed_in_place(body, *face);
+    }
+    match (sewn_back_to_bounds(body, faces), faces) {
+        (Ok(out), _) => Ok(out),
+        (Err(e), [face]) if falls_back(&e) => {
+            let out = untrimmed_in_place(body, *face)?;
+            // A face that shared no edge has none to lose, and is not said to be left apart.
+            if joining_edges(out.record()) < joining_edges(body.record()) {
+                notes.push(ExtendNote::BoundsLeftApart { why: e.failed_words().unwrap_or_else(|| e.to_string()) });
+            }
+            Ok(out)
+        }
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// Whether a single face that could not be sewn back to its bounds ([`back_to_bounds`]) is
+/// untrimmed in place instead: for every failure but work stopped (cancelled, or its allowance
+/// spent, whether the thread's stop says so or the kernel only reports it), a kernel failure
+/// inside included, since the in-place untrim built before.
+fn falls_back(e: &KernelError) -> bool {
+    !(stopped() || matches!(e, KernelError::Stopped(_)))
+}
+
+/// Face `face` of `body` untrimmed in place (SMLib's own untrim of it in the whole body: a face of
+/// a sheet of several is left apart from the faces it shared edges with); one already on its
+/// bounds is refused.
+fn untrimmed_in_place(body: &Body, face: usize) -> Result<Body> {
     let before = crate::measure(body)?.area;
-    let back = crate::untrim(body, *face, crate::UntrimHoles::At(&[]), true, true)?;
+    let back = crate::untrim(body, face, crate::UntrimHoles::At(&[]), true, true)?;
     let after = crate::measure(&back)?.area;
     if (after - before).abs() <= 1e-9 * before.abs().max(1e-12) {
-        return Err(KernelError::Invalid("the edge already lies on its surface's bounds".into()));
+        return Err(already_on_bounds());
     }
     Ok(back)
+}
+
+/// The refusal of a picked edge whose face is already its surface's whole box.
+fn already_on_bounds() -> KernelError {
+    KernelError::Invalid("the edge already lies on its surface's bounds".into())
+}
+
+/// The faces `faces` of `body` (a sheet of several) each untrimmed alone on its surface's box
+/// ([`untrimmed_in_place`] of the face taken out of the body), and every group of faces that
+/// shared edges sewn back together, each face the face it was: picked ones bounded differently,
+/// the others kept. The sewing splits an edge where another piece's vertex lies inside it
+/// ([`crate::surfaces::sewn_split`]), so a face untrimmed past the end of the edge it shared
+/// with a face left trimmed is sewn to it along that edge and runs on free past its end. Where
+/// two faces' new boundaries no longer meet along the edge they shared (a face whose trim ran
+/// across its surface there, not along its box), or an untrimmed face now lies along another's
+/// edges, it is refused: nothing is left apart here ([`back_to_bounds`] does that, for one face
+/// alone). Faces that shared no edge are not sewn.
+fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<Body> {
+    let r = body.record();
+    let mut back: BTreeMap<usize, Piece> = BTreeMap::new();
+    for &f in faces {
+        let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
+        let untrimmed = untrimmed_in_place(&alone, 0)?;
+        back.insert(f, (untrimmed.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
+    }
+    let mut joined = Vec::new();
+    for group in connected_faces(r) {
+        let mut pieces: Vec<Piece> = group.iter().filter_map(|f| back.remove(f)).collect();
+        let kept: Vec<(usize, bool)> = group.iter().filter(|f| !faces.contains(f)).map(|f| (*f, false)).collect();
+        if !kept.is_empty() {
+            pieces.push(kept_piece(r, &kept)?);
+        }
+        if pieces.len() > 1 {
+            joined.push(crate::surfaces::sewn_split(pieces)?.0);
+        } else {
+            joined.extend(pieces);
+        }
+    }
+    let out = crate::surfaces::sheet_of(joined, false, &[body])?;
+    if out.face_count() != body.face_count() {
+        return Err(failed("bounds", "a face was lost sewing the faces back"));
+    }
+    // Each two faces share as many edges as before (one split where a face runs on past the end
+    // of the edge is still one shared; which edges is not compared). Fewer, and their bounds part
+    // where they were joined; more, and an untrimmed face now lies along another's edges.
+    let history = out.history().ok_or_else(|| failed("bounds", "the faces sewn back can't be told apart"))?;
+    let was: Vec<Option<usize>> = history
+        .faces
+        .iter()
+        .map(|h| match h.origins.as_slice() {
+            [FaceOrigin::Face { operand: 0, face }] => Some(*face),
+            _ => None,
+        })
+        .collect();
+    if shared_pairs(out.record(), |f| was.get(f).copied().flatten()) != shared_pairs(r, Some) {
+        return Err(KernelError::Invalid(
+            "the faces' bounds don't meet again along the edges they shared: back on their bounds the faces would part, or lie along each other (a face picked alone goes back, left apart from the others)".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// How many edges of `r` join two different faces.
+fn joining_edges(r: &brep::Brep) -> usize {
+    shared_pairs(r, Some).iter().filter(|((a, b), _)| a != b).map(|(_, n)| n).sum()
+}
+
+/// How many edges each two faces of `r` share, the faces named by `name` (a face it names none
+/// counts as no face).
+fn shared_pairs(r: &brep::Brep, name: impl Fn(usize) -> Option<usize>) -> BTreeMap<(Option<usize>, Option<usize>), usize> {
+    let mut pairs = BTreeMap::new();
+    for e in &r.edges {
+        if let [a, b] = e.uses.as_slice() {
+            let (x, y) = (name(a.face as usize), name(b.face as usize));
+            let n = pairs.entry((x.min(y), x.max(y))).or_insert(0usize);
+            *n = n.saturating_add(1);
+        }
+    }
+    pairs
 }
 
 // ---- Up to each other -----------------------------------------------------------------------
@@ -3961,6 +4077,132 @@ mod tests {
         let a = area(&back);
         assert!(rel(a, 150.0 * PI) < 1e-3, "{a} vs {}", 150.0 * PI); // (measured on meshes)
         assert!((measure(&back).unwrap().bbox.max.z - 15.0).abs() < 1e-6);
+    }
+
+    /// #34039's sheet: the parabola y = x (24 − x) / 48 from (0, 0) to (24, 0) (its quadratic
+    /// Bézier (0, 0), (12, 6), (24, 0) raised to the cubic (0, 0), (8, 4), (16, 4), (24, 0)), and
+    /// the same arc turned a quarter about (24, 0) up to (24, 24), extruded 0…20 along Z and cut
+    /// at z = 10: two faces sewn along x = 24, y = 0 from z = 0 to 10. Each arc is
+    /// L = ∫₀²⁴ √(1 + (1/2 − x/24)²) dx = 48 ∫₀^½ √(1 + t²) dt = 6√5 + 24 asinh(1/2)
+    /// = 24.965491666…; the sheet as cut is 2 · 10 L. Returns it and L.
+    fn parabola_pair() -> (Body, f64) {
+        let v = Vec2::new;
+        let c = |p0, p1, p2, p3| Seg2::Cubic { p0, p1, p2, p3 };
+        let chain = vec![c(v(0.0, 0.0), v(8.0, 4.0), v(16.0, 4.0), v(24.0, 0.0)), c(v(24.0, 0.0), v(28.0, 8.0), v(28.0, 16.0), v(24.0, 24.0))];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[chain], 0.0, 20.0).unwrap();
+        let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::Z).unwrap());
+        let half = crate::trim(&sheet, &cut, Vec3::new(12.0, 3.0, 5.0)).unwrap();
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
+        assert_eq!((half.face_count(), half.shell_count()), (2, 1));
+        assert!(rel(area(&half), 20.0 * l) < 1e-7, "{} vs {}", area(&half), 20.0 * l);
+        (half, l)
+    }
+
+    /// #34039: both faces' top edges back to the bounds in one feature, each face back on its own
+    /// surface's box (0…20 high): 2 · 20 L, the two faces sewn along the whole of x = 24, y = 0
+    /// (z 0…20), one shell of 4 + 4 − 1 = 7 edges. Before, refused ("not supported yet"). Both
+    /// faces are the faces they were, bounded differently. Picked again, they are refused: already
+    /// on their bounds.
+    #[test]
+    fn two_faces_go_back_to_their_bounds_sewn_along_their_seam() {
+        let (half, l) = parabola_pair();
+        let bounds = with(ExtendMode::Natural, ExtendLimit::Bounds, true);
+        let tops = [Vec3::new(12.0, 3.0, 10.0), Vec3::new(27.0, 12.0, 10.0)];
+        let back = extend_surface(&half, &tops, &bounds).unwrap();
+        assert!(rel(area(&back), 40.0 * l) < 1e-7, "{} vs {}", area(&back), 40.0 * l);
+        assert_eq!((back.face_count(), back.shell_count(), edges(&back)), (2, 1, 7));
+        assert!(edge_between(&back, Vec3::new(24.0, 0.0, 0.0), Vec3::new(24.0, 0.0, 20.0), 2), "the seam is sewn all along");
+        let changes: Vec<Change> = back.history().unwrap().faces.iter().map(|f| f.change).collect();
+        assert_eq!(changes, [Change::Modified, Change::Modified]);
+        let again = [Vec3::new(12.0, 3.0, 20.0), Vec3::new(27.0, 12.0, 20.0)];
+        assert!(extend_surface(&back, &again, &bounds).unwrap_err().to_string().contains("already lies on its surface's bounds"));
+    }
+
+    /// One face of #34039's sheet back to its bounds stays sewn to the other: 10 L + 20 L = 30 L,
+    /// one shell, the seam shared from z = 0 to 10 and the untrimmed face's side free on from 10
+    /// to 20 (its side split at the other face's corner): 4 + 1 + 4 − 1 = 8 edges. Before, the
+    /// face was untrimmed apart from the other: two shells. Only the picked face changed.
+    #[test]
+    fn one_face_back_to_its_bounds_stays_sewn_to_the_face_beside_it() {
+        let (half, l) = parabola_pair();
+        let bounds = with(ExtendMode::Natural, ExtendLimit::Bounds, true);
+        let back = extend_surface(&half, &[Vec3::new(12.0, 3.0, 10.0)], &bounds).unwrap();
+        assert!(rel(area(&back), 30.0 * l) < 1e-7, "{} vs {}", area(&back), 30.0 * l);
+        assert_eq!((back.face_count(), back.shell_count(), edges(&back)), (2, 1, 8));
+        let (low, mid, top) = (Vec3::new(24.0, 0.0, 0.0), Vec3::new(24.0, 0.0, 10.0), Vec3::new(24.0, 0.0, 20.0));
+        assert!(edge_between(&back, low, mid, 2) && edge_between(&back, mid, top, 1), "sewn up to z = 10, free above");
+        let mut changes: Vec<Change> = back.history().unwrap().faces.iter().map(|f| f.change).collect();
+        changes.sort_by_key(|c| *c == Change::Modified);
+        assert_eq!(changes, [Change::Kept, Change::Modified]);
+    }
+
+    /// #34039 on three faces: the spans of [`spline_spans`] are congruent (the second the first
+    /// mirrored in x = 15, the third the first moved 30 along x), so each is a third of the sheet
+    /// `A`, cut at z = 10 to `A / 2`. The middle one back to its bounds: `A / 2 + A / 6`; the two
+    /// ends: `A / 2 + A / 3`. Either way one shell, every seam shared as before.
+    #[test]
+    fn faces_of_three_go_back_to_their_bounds_sewn_to_the_rest() {
+        let whole = area(&spline_spans());
+        let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::Z).unwrap());
+        let half = crate::trim(&spline_spans(), &cut, Vec3::new(7.5, 2.5, 5.0)).unwrap();
+        assert_eq!((half.face_count(), edges(&half)), (3, 10));
+        assert!(rel(area(&half), whole / 2.0) < 1e-7);
+        let bounds = with(ExtendMode::Natural, ExtendLimit::Bounds, true);
+        let middle = extend_surface(&half, &[Vec3::new(22.5, 2.5, 10.0)], &bounds).unwrap();
+        assert!(rel(area(&middle), whole * 2.0 / 3.0) < 1e-7, "{} vs {}", area(&middle), whole * 2.0 / 3.0);
+        let ends = extend_surface(&half, &[Vec3::new(7.5, 2.5, 10.0), Vec3::new(37.5, 2.5, 10.0)], &bounds).unwrap();
+        assert!(rel(area(&ends), whole * 5.0 / 6.0) < 1e-7, "{} vs {}", area(&ends), whole * 5.0 / 6.0);
+        // Cut, 3 · 4 edges less the 2 seams: 10. The middle back: its two seams split at z = 10,
+        // 6 + 4 + 4 − 2 = 12; the ends back: one seam of each split, 5 + 4 + 5 − 2 = 12.
+        for (out, what, modified) in [(&middle, "middle", 1), (&ends, "ends", 2)] {
+            assert_eq!((out.face_count(), out.shell_count(), edges(out)), (3, 1, 12), "{what}");
+            let changes: Vec<Change> = out.history().unwrap().faces.iter().map(|f| f.change).collect();
+            assert_eq!(changes.iter().filter(|c| **c == Change::Modified).count(), modified, "{what}: {changes:?}");
+            assert_eq!(changes.iter().filter(|c| **c == Change::Kept).count(), 3 - modified, "{what}: {changes:?}");
+            for (x, y) in [(15.0, 5.0), (30.0, 0.0)] {
+                assert!(edge_between(out, Vec3::new(x, y, 0.0), Vec3::new(x, y, 10.0), 2), "{what}: the seam at x = {x} is sewn");
+            }
+        }
+    }
+
+    /// A single face that can't be sewn back is untrimmed in place for any failure, a kernel
+    /// failure inside included, but not for work stopped: that is passed on.
+    #[test]
+    fn a_face_not_sewn_back_falls_back_unless_the_work_stopped() {
+        assert!(falls_back(&KernelError::Invalid("apart".into())));
+        assert!(falls_back(&KernelError::Failed("sew".into())));
+        assert!(falls_back(&KernelError::Internal("panic".into())));
+        assert!(!falls_back(&KernelError::Stopped("cancelled".into())));
+    }
+
+    /// A face whose trim ran across its surface, not along its box: the saddle of
+    /// [`extended_back_to_the_surfaces_bounds`] cut at x = 5 into halves sewn along the cut. One
+    /// half back on its bounds is the whole saddle, lying over the other half: it can't be sewn
+    /// back along the cut, so it is untrimmed apart from it as before (two shells, area the saddle
+    /// and the other half) and said to be. Both halves back together would lie on each other:
+    /// refused. A face sewn back says nothing.
+    #[test]
+    fn faces_whose_bounds_part_are_untrimmed_apart_or_refused() {
+        let front = (Plane::XZ, vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }]);
+        let back = (Plane { origin: Vec3::new(0.0, 10.0, 0.0), ..Plane::XZ }, vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, -10.0) }]);
+        let saddle = crate::loft_sheet(&[front, back]).unwrap();
+        let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(5.0, 0.0, 0.0), Vec3::X).unwrap());
+        let a = crate::trim(&saddle, &cut, Vec3::new(1.0, 5.0, 0.5)).unwrap();
+        let b = crate::trim(&saddle, &cut, Vec3::new(9.0, 5.0, 4.5)).unwrap();
+        let sewn = crate::surfaces::stitch(&[&a, &b], 1e-4).unwrap();
+        assert_eq!((sewn.face_count(), sewn.shell_count()), (2, 1));
+        let bounds = with(ExtendMode::Natural, ExtendLimit::Bounds, true);
+        let (one, said) = extend_surface_noted(&sewn, &[Vec3::new(0.0, 5.0, 0.0)], &bounds).unwrap();
+        assert_eq!((one.face_count(), one.shell_count()), (2, 2));
+        assert!(matches!(said.as_slice(), [ExtendNote::BoundsLeftApart { .. }]), "{said:?}");
+        assert_eq!((joining_edges(sewn.record()), joining_edges(one.record())), (1, 0));
+        let want = area(&saddle) + area(&b);
+        assert!(rel(area(&one), want) < 1e-7, "{} vs {want}", area(&one));
+        let both = extend_surface(&sewn, &[Vec3::new(0.0, 5.0, 0.0), Vec3::new(10.0, 5.0, 5.0)], &bounds).unwrap_err();
+        assert!(both.to_string().contains("don't meet again along the edges they shared"), "{both}");
+        let (half, _) = parabola_pair();
+        let (_, said) = extend_surface_noted(&half, &[Vec3::new(12.0, 3.0, 10.0)], &bounds).unwrap();
+        assert_eq!(said, Vec::new(), "sewn back");
     }
 
     /// Three cubic spans of a spline meeting tangent, extruded 0…20 along Z: a sheet of three
