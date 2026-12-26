@@ -1,0 +1,1 @@
+offset: Delete Face takes a chamfer's flat and round strips off together, its walls run on to the face they were cut from
