@@ -10,6 +10,9 @@ use crate::model::{Result, SketchError};
 
 /// Polyline samples per knot span.
 const SPAN_SAMPLES: usize = 24;
+/// Chords a knot span is first followed by in [`Nurbs::chords`], and the most points it is given.
+const SPAN_CHORDS: usize = 8;
+const MAX_SPAN_POINTS: usize = 2048;
 
 /// The knot vector and weights of a control spline of `degree` over `n` points: clamped (each
 /// end knot `degree + 1` times, no interior knot more than `degree` times), `n + degree + 1`
@@ -255,6 +258,21 @@ impl Nurbs {
         }
         out.extend(self.eval(&h, d, hi));
         out
+    }
+
+    /// Points along the spline over `p` for chords within `tol` of it, and how far it was found to leave
+    /// them: more than `tol` only when a knot span needs more than [`MAX_SPAN_POINTS`]. Each span is
+    /// followed by itself, so what a short one does isn't stepped over. `None` when the knots don't fit
+    /// the points.
+    pub fn chords(&self, p: &[Vec2], degree: u8, tol: f64) -> Option<(Vec<Vec2>, f64)> {
+        let (mut out, mut left) = (Vec::new(), 0.0_f64);
+        for span in self.spans(p, degree)? {
+            let (points, off) = cad_geom::bezier::bezier_chords(&span, SPAN_CHORDS, tol, MAX_SPAN_POINTS)?;
+            // A span starts where the one before it ended.
+            out.extend(points.iter().skip(usize::from(!out.is_empty())).map(|q| Vec2::new(q.x, q.y)));
+            left = left.max(off);
+        }
+        (!out.is_empty()).then_some((out, left))
     }
 }
 

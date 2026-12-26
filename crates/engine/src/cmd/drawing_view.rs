@@ -1637,7 +1637,12 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CopyParams = crate::schema::read(COPY, p)?;
     let id = request.view.resolve(s, COPY)?;
     let record = s.drawing(COPY)?.clone();
-    find(&record, id, COPY)?;
+    let view = find(&record, id, COPY)?;
+    if let Some(parent) = view.kind.parent().filter(|_| record.is_revolved(id)) {
+        let parent = ids::encode(parent);
+        let why = format!("a revolved section is drawn in its parent view: copy view {parent} with `with_linked: true`, and it is copied too");
+        return Err(bad(COPY, why));
+    }
     let linked = record.lined_up_with(id);
     let with_linked = match request.with_linked {
         Some(with) => with,

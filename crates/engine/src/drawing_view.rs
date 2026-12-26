@@ -1119,7 +1119,7 @@ fn measure_cut_faces(set: &ShownSet, cut: &Cut, view: &ResolvedView, parent: Opt
     // ([`CuttingLine::basis`]), so on the parent's plane the faces only shift, square to the line,
     // until their middle is on it.
     let about = match (parent, cut.line.points()) {
-        (Some(parent), &[a, b]) => cad_geom::loop_lines::foot(model.center(), [a, b]).map(|on_line| parent + model.center() - on_line),
+        (Some(parent), &[a, b]) => cad_geom::loop_lines::stood_off_as(parent, model.center(), [a, b]),
         _ => None,
     };
     Ok(Extents { model, error_mm, bodies: faces.len(), about })

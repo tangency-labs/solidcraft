@@ -6509,8 +6509,8 @@ fn a_cut_only_section_keeps_holes_and_shows_only_the_bodies_it_cuts() {
 
 /// What can't be shown is said and changes nothing: a line beside the part or along its end face, which
 /// cuts nothing; a design with nothing but a mesh; a line that isn't straight; a place for a revolved
-/// section; a view made from one. A line moved off the part later is kept, and says what is wrong
-/// until it crosses the part again.
+/// section; a view made from one; one of a detail view. A line moved off the part later is kept, and
+/// says what is wrong until it crosses the part again.
 #[test]
 fn a_cut_only_section_says_why_it_has_nothing_to_show() {
     let (mut s, front) = bar_drawing();
@@ -6531,6 +6531,12 @@ fn a_cut_only_section_says_why_it_has_nothing_to_show() {
     let (_, id) = create(&mut s, SECTION, cut_only_at(front, 210.0, "revolved"));
     let why = create_refused(&mut s, SECTION, cut_only_at(id, 210.0, "removed"));
     assert!(why.contains("a view made from a revolved or removed section"), "{why}");
+    let region = json!({"circle": {"centre": [0.0, 0.0], "radius": 10.0}});
+    let (_, detail) = create(&mut s, DETAIL, json!({"parent": ids::encode(front), "boundary": region, "place": {"at": [300.0, 60.0]}}));
+    for only in ["revolved", "removed"] {
+        let why = create_refused(&mut s, SECTION, cut_only_at(detail, 300.0, only));
+        assert!(why.contains("a view made from a detail view"), "{only}: {why}");
+    }
     for set in [json!({"place": {"at": [300.0, 100.0]}}), json!({"scale": "2:1"}), json!({"rotation": 90})] {
         let why = edit_refused(&mut s, id, set.clone());
         assert!(why.contains("a revolved section"), "{set}: {why}");
@@ -6552,8 +6558,8 @@ fn a_cut_only_section_says_why_it_has_nothing_to_show() {
 }
 
 /// A revolved section goes with its parent view and nowhere by itself, by either move command, and is
-/// copied with it; a removed one moves alone and stands still when the parent moves. Neither copy
-/// loses what it shows.
+/// copied with it, not alone; a removed one moves alone and stands still when the parent moves. Neither
+/// copy loses what it shows.
 #[test]
 fn a_revolved_section_moves_and_copies_with_its_parent() {
     let (mut s, front) = bar_drawing();
@@ -6577,6 +6583,12 @@ fn a_revolved_section_moves_and_copies_with_its_parent() {
     assert_outline(&s, revolved, [212.0, 143.5], [228.0, 153.5]);
 
     run(&mut s, "drawing.sheet.add", json!({"name": "Other"}));
+    let record = s.drawing("test").unwrap().clone();
+    for sheet in ["Sheet 1", "Other"] {
+        let why = s.execute(COPY, &json!({"view": ids::encode(revolved), "sheet": sheet})).unwrap_err().to_string();
+        assert!(why.contains(&format!("copy view {} with `with_linked: true`", ids::encode(front))), "{sheet}: {why}");
+    }
+    assert_eq!(s.drawing("test").unwrap(), &record);
     let copy = run(&mut s, COPY, json!({"view": ids::encode(front), "sheet": "Other", "position_mm": [150.0, 200.0], "with_linked": true}));
     let d = s.drawing("test").unwrap().clone();
     let other = d.sheets.iter().find(|sheet| sheet.name == "Other").unwrap().id;
@@ -7048,6 +7060,33 @@ fn a_section_view_marks_no_hole_the_cut_takes_away() {
     run(&mut s, "drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true}));
     let (_, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
     assert!(lines.len() == 1 && (lines[0].ends[0].x - 50.0).abs() < 1e-9, "offset: {lines:?}");
+}
+
+/// A section of its cut faces alone marks the holes in them: the block's hole along X wherever it is cut,
+/// though both of its rims are off the cutting plane, and a blind one only where the cut runs through it.
+/// What stands before or behind the cut, as the upright hole does, has neither mark nor line.
+#[test]
+fn a_cut_only_section_marks_the_holes_in_its_cut_faces() {
+    let mut s = block();
+    for (name, base, height, radius) in [("Through", [-1, 15, 10], 102, 4), ("Blind", [90, 35, 10], 11, 3)] {
+        let p = json!({"radius": radius, "height": height, "base": base, "axis": "X", "operation": "cut", "targets": ["Block"], "name": name});
+        run(&mut s, "solid.cylinder", p);
+    }
+    let p = json!({"radius": 5, "height": 22, "base": [70, 25, -1], "operation": "cut", "targets": ["Block"], "name": "Upright"});
+    run(&mut s, "solid.cylinder", p);
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 150]}));
+    for (x, only, marked) in [(50, "revolved", vec![4.0]), (95, "revolved", vec![3.0, 4.0]), (95, "removed", vec![3.0, 4.0])] {
+        let line = cutting("full", json!([[x, -10], [x, 30]]), "right");
+        let (_, id) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "cut_only": only}));
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(id), "enabled": true}));
+        let (marks, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+        let mut radii: Vec<f64> = marks.iter().map(|mark| mark.radius).collect();
+        radii.sort_by(f64::total_cmp);
+        let near = radii.iter().zip(&marked).all(|(a, b): (&f64, &f64)| (a - b).abs() < 1e-9);
+        assert!(radii.len() == marked.len() && near, "{only} at {x}: {radii:?}");
+        assert!(lines.is_empty(), "{only} at {x}: {lines:?}");
+    }
 }
 
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.

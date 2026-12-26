@@ -789,7 +789,7 @@ fn face_outline(shown: usize, body: &Body, telling: &CutFaces, planes: &[Plane],
 }
 
 /// An edge's `pieces` as one run: their own segments, or, for a rational spline with none, chords
-/// through points on it, halved until the curve between two leaves them by no more than `chord_mm`.
+/// within `chord_mm` of it.
 fn edge_run(pieces: &[PlanarPiece], chord_mm: f64) -> Option<EdgeRun> {
     let mut run = EdgeRun { segs: Vec::new(), sampled_mm: None };
     for piece in pieces {
@@ -800,21 +800,7 @@ fn edge_run(pieces: &[PlanarPiece], chord_mm: f64) -> Option<EdgeRun> {
         let PlanarPiece::Spline(spline) = piece else { return None };
         let degree = u8::try_from(spline.degree).ok()?;
         let nurbs = solidcraft_sketch::Nurbs { knots: spline.knots.clone(), weights: spline.weights.clone() };
-        let mut chords = (spline.points.len() * SPLINE_SAMPLES).clamp(2, MAX_SPLINE_SAMPLES);
-        let (points, off) = loop {
-            let points: Vec<Vec2> =
-                (0..=2 * chords).map(|i| nurbs.point(&spline.points, degree, i as f64 / (2 * chords) as f64)).collect::<Option<_>>()?;
-            // Every other point ends a chord, and the one between says how far the curve leaves it.
-            let off = points.windows(3).step_by(2).map(|w| match w {
-                &[a, between, b] => Seg2::Line { a, b }.distance_to(between),
-                _ => 0.0,
-            });
-            let off = off.fold(0.0, f64::max);
-            if off <= chord_mm || chords >= MAX_SPLINE_SAMPLES {
-                break (points, off);
-            }
-            chords *= 2;
-        };
+        let (points, off) = nurbs.chords(&spline.points, degree, chord_mm)?;
         run.segs.extend(points.windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })));
         run.sampled_mm = Some(run.sampled_mm.unwrap_or(0.0).max(off));
     }
@@ -1018,6 +1004,45 @@ mod tests {
     use solidcraft_kernel::{BoolOp, boolean, box_solid, half_space};
 
     use super::*;
+
+    /// A rational spline with a knot span a millionth of its length, a loop 30 mm high there: the run
+    /// goes round it, and says how far it was found to leave the curve.
+    #[test]
+    fn an_edges_run_follows_a_short_knot_span() {
+        let at = |x: f64, y: f64| Vec2::new(x, y);
+        let spline = solidcraft_kernel::PlanarSpline {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.500_001, 0.500_001, 1.0, 1.0, 1.0],
+            points: vec![at(0.0, 0.0), at(5.0, 1.0), at(10.0, 0.0), at(15.0, 40.0), at(20.0, 0.0), at(25.0, 1.0), at(30.0, 0.0)],
+            weights: vec![1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 1.0],
+        };
+        // Read as conics it is exact; raised off them by one weight it has no pieces of its own.
+        let raised = solidcraft_kernel::PlanarSpline {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.500_001, 0.500_001, 0.500_001, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                at(0.0, 0.0),
+                at(3.0, 1.0),
+                at(7.0, 1.0),
+                at(10.0, 0.0),
+                at(13.0, 40.0),
+                at(17.0, 40.0),
+                at(20.0, 0.0),
+                at(23.0, 1.0),
+                at(27.0, 1.0),
+                at(30.0, 0.0),
+            ],
+            weights: vec![1.0, 2.0, 1.0, 1.0, 3.0, 1.0, 1.0, 2.0, 1.0, 1.0],
+        };
+        let high = |run: &EdgeRun| run.segs.iter().fold(Aabb2::EMPTY, |all, seg| all.union(&seg.bounds())).max.y;
+        let exact = edge_run(&[PlanarPiece::Spline(spline)], 0.01).unwrap();
+        assert!(exact.sampled_mm.is_none() && (high(&exact) - 30.0).abs() < 1e-6, "{exact:?}");
+        let run = edge_run(&[PlanarPiece::Spline(raised)], 0.01).unwrap();
+        let left = run.sampled_mm.unwrap();
+        assert!(left > 0.0 && left <= 0.01, "{left}");
+        assert!(high(&run) > 30.0, "{}", high(&run));
+        assert!(run.segs.windows(2).all(|w| w[0].end().dist(w[1].start()) < 1e-9), "one run");
+    }
 
     #[test]
     fn thin_section_hatches_cross_strips_and_small_islands() {

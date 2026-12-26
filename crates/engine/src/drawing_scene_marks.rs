@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_values::{Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
@@ -497,7 +497,10 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
         // A section view marks only what its cut keeps. A part drawn uncut keeps all of it.
         let cut = view.cut.as_ref().filter(|cut| !item.reference && drawing_view::not_cut_yet_kind(cut.line.kind()).is_none());
         let mut found = circular_edges(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
-        found.retain(|edge| cut_keeps(cut, view.basis.offset(edge.depth).to_world(edge.center)));
+        match cut.filter(|cut| cut.faces_only.is_some()) {
+            Some(cut) => found = cut_circles(found, cut, &view.basis),
+            None => found.retain(|edge| cut_keeps(cut, view.basis.offset(edge.depth).to_world(edge.center))),
+        }
         edges.extend(found);
         if edges.len() > MAX_GROUP_EDGES {
             return Err(bad(CMD, format!("more than {MAX_GROUP_EDGES} automatic-mark edges to group")));
@@ -512,6 +515,27 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
 
 /// How near, in millimetres, a point and a cutting line count as the same place.
 const ON_CUT_MM: f64 = 1e-6;
+
+/// The circles that a section showing its cut faces alone marks, of `found`, one body's circular edges on
+/// its plane `basis`: those in the cutting plane, and both rims of every round wall that runs through it,
+/// as a hole drilled through the part or a shaft does. The cut leaves such a wall a circle, which its
+/// rims name.
+fn cut_circles(found: Vec<CircularEdge>, cut: &Cut, basis: &Plane) -> Vec<CircularEdge> {
+    let Some(on) = cut.line.points().first().map(|point| basis.height(cut.parent.to_world(*point))) else { return Vec::new() };
+    let mut walls: BTreeMap<u32, Vec<&CircularEdge>> = BTreeMap::new();
+    for edge in &found {
+        edge.faces.iter().for_each(|face| walls.entry(*face).or_default().push(edge));
+    }
+    // A flat face's circles all lie at one depth, so only a wall has some on either side.
+    walls.retain(|_, rims| rims.iter().any(|rim| rim.depth < on) && rims.iter().any(|rim| rim.depth > on));
+    let round = |a: &CircularEdge, b: &CircularEdge| a.center.dist(b.center) <= ON_CUT_MM && (a.radius - b.radius).abs() <= ON_CUT_MM;
+    let through = |edge: &CircularEdge| {
+        let rims = edge.faces.iter().filter_map(|face| walls.get(face)).flatten();
+        rims.into_iter().any(|other| (other.depth < on) != (edge.depth < on) && round(edge, other))
+    };
+    let kept: Vec<bool> = found.iter().map(|edge| (edge.depth - on).abs() <= ON_CUT_MM || through(edge)).collect();
+    found.into_iter().zip(kept).filter_map(|(edge, kept)| kept.then_some(edge)).collect()
+}
 
 /// Whether a section view's `cut` keeps the model point `at`: it lies on the arrows' side of the
 /// cutting line, or on the line. A section of its cut faces alone keeps only what lies on the line, for

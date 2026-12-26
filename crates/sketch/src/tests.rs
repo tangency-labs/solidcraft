@@ -3277,6 +3277,18 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
     let [Seg2::Conic { w: cw, .. }] = quarter.segs(&arc, 2).unwrap()[..] else { panic!("conic") };
     assert!((cw - w).abs() < 1e-12);
     assert!((quarter.point(&arc, 2, 0.5).unwrap().len() - 2.0).abs() < 1e-12);
+    // Chords follow every knot span, however short: here the middle one, a millionth of the domain, is
+    // a loop 40 mm high that even steps over the whole domain step over.
+    let short = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.500_001, 0.500_001, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 1.0] };
+    let loops = [v(0.0, 0.0), v(5.0, 1.0), v(10.0, 0.0), v(15.0, 40.0), v(20.0, 0.0), v(25.0, 1.0), v(30.0, 0.0)];
+    let top = short.point(&loops, 2, 0.500_000_5).unwrap();
+    assert!((top.y - 30.0).abs() < 1e-3, "{top:?}");
+    assert!((0..=1000).all(|i| short.point(&loops, 2, f64::from(i) / 1000.0).unwrap().y < 1.0), "stepped over");
+    let (points, left) = short.chords(&loops, 2, 0.01).unwrap();
+    assert!(left > 0.0 && left <= 0.01, "{left}");
+    let high = points.iter().map(|p| p.y).fold(0.0, f64::max);
+    assert!((high - 30.0).abs() < 0.01, "{high}");
+    assert!(points.first().unwrap().dist(loops[0]) < 1e-12 && points.last().unwrap().dist(loops[6]) < 1e-12);
     // Knots that don't fit: the wrong count, not clamped, decreasing, not finite, an interior knot
     // past the degree, a weight that isn't positive; and knots on a fit spline.
     let bad = [
@@ -3298,6 +3310,7 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
             "{i}"
         );
         assert!(k.point(&ctrl, 3, 0.5).is_none() && k.segs(&ctrl, 3).is_none() && k.polyline(&ctrl, 3).is_empty(), "{i}");
+        assert!(k.chords(&ctrl, 3, 0.01).is_none(), "{i}");
     }
     let fourfold = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 3.0], weights: Vec::new() };
     assert!(fourfold.check(8, 3).is_err());
