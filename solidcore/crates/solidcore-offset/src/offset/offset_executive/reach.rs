@@ -4112,6 +4112,32 @@ fn net_pair_piece(
     })
 }
 
+/// The certified bound over a piece of an edge whose two nets are tangent and touch along it
+/// ([`net::section_nets_touch`]), within the sine and the tolerance `within`.
+///
+/// # Errors
+///
+/// A cancel.
+fn touching_nets_piece(
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    (a, b): (&net::Net, &net::Net),
+    feet: &std::cell::Cell<[Option<[f64; 3]>; 2]>,
+    (tangent_sine, tolerance): (f64, f64),
+) -> Result<PieceBound> {
+    let (over, mid) = (moving_of(over), moving_of(mid));
+    let found = net::section_nets_touch(a, b, &over, &mid, dt, feet, tangent_sine, tolerance)?;
+    Ok(match found {
+        Some((upper, lower)) => PieceBound::Value {
+            upper,
+            lower,
+            crosses: false,
+        },
+        None => PieceBound::Unknown,
+    })
+}
+
 /// Two quadrics met in every normal section of an edge piece, proved by the shared
 /// three-equation certificate. The midpoint's root only guides refinement; an unproved
 /// section stays unknown and is subdivided, never classified as apart.
@@ -4484,11 +4510,13 @@ fn point_and_tangent(cn: &NurbsCurve, s: Ivl) -> Result<Option<(Dv, Dv)>> {
 
 /// What an edge's bound in [`local_extension_reach`] is of: a moved face's surface's distance
 /// from the edge (the shift), or how far past the edge its two new surfaces meet
-/// (the reach), by the faces whose surfaces they are, the pair in id order.
+/// (the reach) or are proved to touch (the reach where they are tangent), by the faces whose
+/// surfaces they are, the pair in id order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum EdgeQuantity {
     Shift(Option<FaceId>),
     Meeting(Option<FaceId>, Option<FaceId>),
+    Touching(Option<FaceId>, Option<FaceId>),
 }
 
 /// A bound [`edge_interval_maximum`] found, with what it was found on, as bits
@@ -5530,6 +5558,14 @@ fn kept_straight_edge_corner(
 /// the edge's end a quadric meets them where the row, continued, crosses it
 /// ([`net::quadric_and_joined_nets_meet`]).
 ///
+/// Two walls tangent along their edge that share no row there (each trimmed by the edge where it
+/// runs on its own surface, or known as the offset of a surface a wall's thickness away) touch
+/// along the curve the edge is carried to where both moved alike: each is followed along it on
+/// its own, and the two are proved within the tolerance of each other and tangent all along
+/// ([`net::section_nets_touch`]). It is looked for only where nothing above is proved. At the
+/// edge's end a plane or a quadric meets the two where that curve, carried on, crosses it
+/// ([`touching_corner`], [`net::touching_nets_meet`]).
+///
 /// A quadric and a net: the edge's normal section, the plane through `p` across the edge's
 /// tangent, meets both at a point proved by Krawczyk's operator for every section of a piece
 /// of the edge's parameters, on the quadric's own nappe and on the net as built
@@ -6122,7 +6158,31 @@ pub fn local_extension_reach_across(
                     } else {
                         Slack::Tolerance
                     };
-                    pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
+                    match pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice())) {
+                        // no crossing and no row proved all along the edge: tangent walls that
+                        // moved alike still touch along it, wherever each one's net ends
+                        Err(err) if reach_uncertified(&err) => {
+                            let feet = std::cell::Cell::new([None; 2]);
+                            let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                                let nets = (&**first, &**second);
+                                let within = (tangent_sine, tolerance);
+                                match touching_nets_piece(over, mid, dt, nets, &feet, within)? {
+                                    // (an edge whose walls are tangent along a part of it)
+                                    PieceBound::Unknown => {
+                                        net_pair_piece(over, mid, dt, first, second, &guess)
+                                    }
+                                    found => Ok(found),
+                                }
+                            };
+                            let pair = EdgeQuantity::Touching(
+                                own_face.min(other_face),
+                                own_face.max(other_face),
+                            );
+                            surfaces.push(tangent_sine.to_bits());
+                            pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
+                        }
+                        found => found?,
+                    }
                 }
                 (Exact::Torus(q), Exact::Net(n)) | (Exact::Net(n), Exact::Torus(q)) => {
                     match coaxial(q, n, bounds)? {
@@ -7274,14 +7334,30 @@ fn corner(
                         }
                         nearest
                     };
+                    let meeting = if meeting.is_some() {
+                        meeting
+                    } else {
+                        let plane = Implicit::Plane {
+                            origin: x.point,
+                            normal: x.raw,
+                        };
+                        let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
+                        touching_corner(b, at, p, &faces, (m, n), &plane)?
+                    };
                     Some(meeting.ok_or_else(refuse)?)
                 }
                 // a quadric and two nets that run on into each other (solidcraft#11377: a
                 // spring's helical walls, stored in half-turn pieces, at the seam between two
-                // of them): where the row the nets share crosses the quadric; nets that share
-                // no row at the vertex stay refused
+                // of them): where the row the nets share crosses the quadric, or, for nets
+                // that share no row at the vertex, where the edge they touch along does
                 (&[], [q], [m, n]) => {
-                    let meeting = net::quadric_and_joined_nets_meet(m, n, q, p, at.tolerance)?;
+                    let joined = net::quadric_and_joined_nets_meet(m, n, q, p, at.tolerance)?;
+                    let meeting = if joined.is_some() {
+                        joined
+                    } else {
+                        let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
+                        touching_corner(b, at, p, &faces, (m, n), q)?
+                    };
                     Some(meeting.ok_or_else(refuse)?)
                 }
                 // two quadrics and a net: where the net crosses the quadrics' meeting; one
@@ -7467,6 +7543,66 @@ fn corner(
         found.shift = found.shift.max(on.ok_or_else(refuse)?);
     }
     Ok(())
+}
+
+/// The faces, of the three at a corner, whose surfaces are nets, in the surfaces' order.
+fn net_faces(faces: [Option<FaceId>; 3], three: [&Exact; 3]) -> Vec<FaceId> {
+    faces
+        .into_iter()
+        .zip(three)
+        .filter(|(_, x)| matches!(x, Exact::Net(_)))
+        .filter_map(|(f, _)| f)
+        .collect()
+}
+
+/// Where two nets tangent along the edge their `faces` share at the corner's vertex `p` meet the
+/// third surface `q`: the distance from `p` of the point where the edge, carried on along the
+/// two moved nets, crosses it ([`net::touching_nets_meet`]). `None` where the two faces share
+/// no edge at the vertex, or nothing is proved.
+///
+/// # Errors
+///
+/// A cancel; [`SolidError::NotFound`] for a dangling id.
+fn touching_corner(
+    b: &Brep,
+    at: &Corner,
+    p: Vec3,
+    faces: &[FaceId],
+    (m, n): (&net::Net, &net::Net),
+    q: &Implicit,
+) -> Result<Option<f64>> {
+    let [f, g] = faces else {
+        return Ok(None);
+    };
+    let mut nearest: Option<f64> = None;
+    for e in crate::topology::vertex::edges(b, at.vertex, Some(*f))? {
+        if !edge::faces(b, e, None)?.contains(g) {
+            continue;
+        }
+        let Some(cn) = edge_nurbs(b, e)? else {
+            continue;
+        };
+        // the edge's direction at its end at the vertex
+        let interval = edge::interval(b, e)?;
+        let mut end: Option<(f64, Vec3)> = None;
+        for t in [interval.min(), interval.max()] {
+            if let Some((x, d)) = point_and_tangent(&cn, Ivl::from(t))? {
+                let numbers = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
+                let off = (numbers(x) - p).length();
+                if end.is_none_or(|(nearest, _)| off < nearest) {
+                    end = Some((off, numbers(d)));
+                }
+            }
+        }
+        let Some(Ok(along)) = end.map(|(_, d)| d.unitize()) else {
+            continue;
+        };
+        let within = (at.tangent_sine, at.tolerance);
+        if let Some(reach) = net::touching_nets_meet(m, n, q, p, along, within.0, within.1)? {
+            nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
+        }
+    }
+    Ok(nearest)
 }
 
 /// Where the planes `a` and `b` and the net `n` meet at a corner, from the vertex `p`: within

@@ -1,0 +1,1 @@
+offset: a face that is itself an offset (a shell's wall, a face moved before) is offset again from the surface it was made from, by both distances, not from its approximate net, and a mirrored one keeps what it was made from, so a shelled spline wall moves where it was refused as having no certified reach (tangency-labs/solidcore#3307, #33512)

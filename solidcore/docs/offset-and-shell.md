@@ -80,6 +80,7 @@ negates it (`OffsetGeometryCreation::faceuse_offset_with_backend`, `offset/offse
 | ball patch | the net scaled about the sphere's centre | exact | `surface/ball_patch.rs` |
 | surface of revolution | the generator offset in its plane and swept again: a line or circle stays a line or circle; a B-spline or conic generator is offset by `create_simple_offset` within the approximation tolerance | exact for lines and arcs; **fitted, not certified**, otherwise | `surface/surf_of_revolution/p2.rs` |
 | extrusion, B-spline, curve-bounded, STEP | an `OffsetSurface`: S + d n of a copy of the surface, evaluated on demand (`base_create_offset_surface`); the extrusion's own override is not ported (commented out upstream) | exact as a definition; its net is §3.2's | `surface/surface/p1.rs`, `surface/offset_surface.rs` |
+| offset sheet: a net that keeps its definition S + d₁ n (a shell's wall, a face moved before) | the offset of S by d₁ + d, on the net's parameters: S turned by the definition's map, d₁ changing sign with each reversal and swap; S itself where the distances cancel. S is the surface the face was offset from, not cut to what the net covers, so a move that makes the face grow follows S as far as S runs: two walls tangent along an edge, each cut at its own height, stay tangent where they grow. An offset surface remembers its B-spline base from before its first cut (that base as the face had it, and as much of its extension as the face covers), the definition is put on it, its knots lined up with the cut's, and the net's bound is proved again there; where that proof fails the definition stays on the cut base. A mirror image keeps its definition: the image of S by −d₁, a reflection turning the normal over. Never an offset of the net, whose patches meet at small angles that an offset opens | as the offset of S | `surface/offset_definition.rs`, `OffsetDefinition::offset_by`, `sheet_on_whole_base`, `mirrored`; `surface/offset_surface.rs`, `OffsetSurface::whole_base` |
 | round of the ball's circle, one radius | the round of radius r + τd on the supports offset by σᵢd, the same spine, leader and seeds; its net built on the stations and certified; r + τd ≤ 0: collapsed | certified | `surface/procedural_blend/offset.rs` |
 | round of an exact class whose kind offsets as itself (line, circle, point: a cylinder, torus or sphere) | its kind's exact offset (a cylinder of r to a cylinder of r ± d) carrying the definition of the new radius, re-certified by identity | exact | same |
 | round of a rational exact class (a conic, a conic pair or a nodal quartic spine) | the canal surface of radius r + τd about the same centre line [15]: each point of the net moved along its radius, `c + ((r + τd) / r)(S − c)`, a rational net over the round's own spans (its degree along the spine raised by the spine's), carrying the definition of the new radius on the offset supports, re-certified by identity; r + τd ≤ 0: collapsed. A net not paired with its centre line span by span (no centre line kept, or a net cut across the line's joints), and an offset at which one of the round's supports collapses (no supports to define the new round on), keep the kind's offset, the offset surface of the net (S + d n, the net being S), with no definition; its net is §3.2's | exact | `surface/procedural_blend/offset.rs`; `surface/implicit.rs`, `canal_of_radius` |
@@ -796,6 +797,17 @@ its old edge, and the moved one runs on to meet it. Any other pair of curved fac
 of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified`). An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+
+Two B-spline walls tangent along their edge do not cross in its normal sections, so no crossing
+bounds the reach there; where their nets do not end on one row along the edge either (a shell's
+walls, each the offset of a surface a wall's thickness away), it is proved that they touch
+(`section_nets_touch`, `reach/net.rs`). Each net is followed along the path its normal line's foot
+takes as the edge's point moves; over a piece of the edge the two points are enclosed within the
+tolerance of each other and the two tangent planes within the tangency angle, polynomial piece by
+polynomial piece: where a net's curvature jumps at a knot, its offset's partials jump in length and
+keep their plane. Walls moved unlike are apart and stay refused. At the edge's end the path, carried
+on, is cut by the third face's plane or quadric (`touching_nets_meet`). A B-spline wall tangent to a
+plane is not covered.
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the

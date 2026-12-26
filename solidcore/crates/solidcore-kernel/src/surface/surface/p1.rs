@@ -2720,6 +2720,7 @@ impl Surface {
     /// virtual): a plane moves a copy along its normal, a surface of revolution offsets
     /// its generator within `approx_tol_3d`, a cone offsets its radii within
     /// `approx_tol_3d`, an offset surface offsets its base by the compound distance;
+    /// an offset sheet that keeps its definition does the same (`OffsetDefinition::offset_by`);
     /// the other kinds run the base body (also what `SmBSplineSurface`'s override
     /// calls), an `SmOffsetSurface` that owns a copy of this surface (default
     /// singularities). A fully collapsed cone offset succeeds with no surface
@@ -2734,6 +2735,12 @@ impl Surface {
         signed_offset_distance: f64,
         approx_tol_3d: f64,
     ) -> Result<Option<Self>> {
+        // an offset sheet by its definition: the offset of its base by the two distances, never
+        // of its net
+        if let Some(definition) = self.offset_definition() {
+            let domain = self.natural_uv_domain_with_nurb(k)?;
+            return definition.offset_by(k, &domain, signed_offset_distance, approx_tol_3d);
+        }
         // a blend by its definition (#2487): the round of the moved radius on the offset
         // supports, built from its definition S, never an offset of its net
         if let Some(blend) = self.procedural_blend() {
@@ -2862,6 +2869,11 @@ impl Surface {
         signed_offset_distance: f64,
         tol: f64,
     ) -> Result<bool> {
+        // an offset sheet, as `create_offset_surface` builds it: its base, by the two distances
+        if let Some(definition) = self.offset_definition() {
+            let domain = self.natural_uv_domain_with_nurb(k)?;
+            return definition.offset_by_collapses(k, &domain, signed_offset_distance, tol);
+        }
         // a round of the ball's circle (#2487): its radius moved to zero or past it
         if let Some(crate::surface::procedural_blend::BlendRef::Procedural(p)) =
             self.procedural_blend()

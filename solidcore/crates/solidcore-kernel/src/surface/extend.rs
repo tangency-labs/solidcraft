@@ -119,7 +119,7 @@ use crate::nurbs::math::{CPoint, RealMatrix, NOW};
 use crate::nurbs::srf_basic::{Direction, Surface as Net};
 use crate::nurbs::srf_tool::p1::insert_knot;
 use crate::surface::implicit::AnalyticSupport;
-use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::side::{Across, BoxSide};
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -692,13 +692,7 @@ fn offset_extended(
     else {
         return Ok(None);
     };
-    let surface = Surface::from(OffsetSurface::new(
-        k,
-        o.offset_distance(),
-        base.surface,
-        true,
-        SS_UNKNOWN,
-    )?);
+    let surface = Surface::from(o.on_extended_base(k, base.surface)?);
     Ok(Some(Extended { surface, ..base }))
 }
 

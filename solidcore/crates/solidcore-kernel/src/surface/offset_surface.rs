@@ -131,7 +131,7 @@ use crate::math::det;
 use core::f64::consts::PI;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::curve::curve::Curve;
 use crate::error::surface::SurfaceFailure;
@@ -231,6 +231,21 @@ pub struct OffsetSurface {
     /// `m_lSingularities`: `SS_NONE` or an or of `SS_UMIN`, `SS_VMIN`, `SS_UMAX`,
     /// `SS_VMAX`.
     singularities: u32,
+    /// What the base was before it was extended or cut ([`OffsetSurface::whole_base`]; not
+    /// upstream).
+    origin: BaseOrigin,
+}
+
+/// What an offset's base was before it was extended or cut, at the base's own parameters (an
+/// extension and a cut keep them). Kept by copies, by the extension of the offset and by its
+/// cuts; forgotten by any other edit of the base, which it would no longer describe. Not written
+/// to a file, and no part of what the offset is: only what surface it is a part of.
+#[derive(Clone, Debug, Default)]
+struct BaseOrigin {
+    /// The base's domain before it was first extended or cut.
+    own: Option<Extent2d>,
+    /// The base, extended as it then was, before it was first cut.
+    uncut: Option<Arc<Surface>>,
 }
 
 /// A field-wise copy (the Rust `Clone`, also standing for the same object in a
@@ -249,6 +264,7 @@ impl Clone for OffsetSurface {
             is_periodic_on_u: self.is_periodic_on_u,
             is_periodic_on_v: self.is_periodic_on_v,
             singularities: self.singularities,
+            origin: self.origin.clone(),
         }
     }
 }
@@ -898,6 +914,7 @@ impl OffsetSurface {
             is_periodic_on_u,
             is_periodic_on_v,
             singularities,
+            origin: BaseOrigin::default(),
         };
         // if( m_bOwnsSurface == TRUE) { m_pSurface->SetOwner(this) ; } (a new offset has
         // no owner, so its base reaches no face yet)
@@ -1126,6 +1143,7 @@ impl OffsetSurface {
             is_periodic_on_u,
             is_periodic_on_v,
             singularities,
+            origin: _,
         } = self;
         d.tag(0x000F_F5E7);
         d.f64(offset_distance.get());
@@ -1231,6 +1249,7 @@ impl OffsetSurface {
         if let Some(e) = self.with_current_extension(|e| e.map(|e| e.copy(k)).transpose())? {
             sur.extended_surface = Some(Box::new(e));
         }
+        sur.origin = self.origin.clone();
         Ok(sur)
     }
 
@@ -1402,6 +1421,7 @@ impl OffsetSurface {
             is_periodic_on_u: self.is_periodic_on_u,
             is_periodic_on_v: self.is_periodic_on_v,
             singularities: self.singularities,
+            origin: self.origin.clone(),
         }
     }
 
@@ -1435,6 +1455,7 @@ impl OffsetSurface {
             is_periodic_on_u: self.is_periodic_on_u,
             is_periodic_on_v: self.is_periodic_on_v,
             singularities: self.singularities,
+            origin: self.origin.clone(),
         })
     }
 
@@ -1486,6 +1507,11 @@ impl OffsetSurface {
 
         let mut right_off = Self::new(k, self.offset_distance.get(), sur_right, true, SS_UNKNOWN)?;
         right_off.allow_extension = self.allow_extension;
+        // (not upstream) each half is cut from what this one was
+        let mut whole = self.clone();
+        whole.remember_uncut(self.surface.natural_uv_domain_with_nurb(k)?);
+        left_off.origin = whole.origin.clone();
+        right_off.origin = whole.origin;
 
         if self.with_current_extension(|e| e.is_some()) {
             // (upstream splits m_pSurface, not m_pExtendedSurface)
@@ -3149,6 +3175,7 @@ impl OffsetSurface {
     /// Those of [`Surface::reverse`].
     pub fn reverse(&mut self, k: &Kernel, param: SurfParamType) -> Result<()> {
         self.fold_pending_extension();
+        self.origin = BaseOrigin::default();
         self.surface.reverse(k, param)?;
         if let Some(e) = self.extended_surface.as_deref_mut() {
             e.reverse(k, param)?;
@@ -3182,6 +3209,7 @@ impl OffsetSurface {
         notify: &mut crate::surface::surface::p2::SurfaceEditNotify<'_>,
     ) -> Result<()> {
         self.fold_pending_extension();
+        self.origin = BaseOrigin::default();
         let mut swapped_extension = false;
         if let Some(e) = self.extended_surface.as_deref_mut() {
             e.swap_uv_notifying(k, notify)?;
@@ -3236,6 +3264,7 @@ impl OffsetSurface {
         {
             return Ok(());
         }
+        self.origin = BaseOrigin::default();
         if let Some(s) = scale {
             if are_same(s.x, s.y) && are_same(s.x, s.z) {
                 // (upstream: x * distance; the product is the same either way round)
@@ -3264,6 +3293,64 @@ impl OffsetSurface {
         Ok(())
     }
 
+    /// Keeps the base as it is, of `domain` where nothing extended it before, as what this offset
+    /// is about to be cut from, unless it was cut before ([`OffsetSurface::whole_base`]).
+    fn remember_uncut(&mut self, domain: Extent2d) {
+        self.origin.own.get_or_insert(domain);
+        if self.origin.uncut.is_none() {
+            let base = self.with_current_extension(|e| e.unwrap_or(&self.surface).clone());
+            self.origin.uncut = Some(Arc::new(base));
+        }
+    }
+
+    /// The offset of `base`, this offset's base extended past its sides, by the same distance: it
+    /// is still known what domain the base had on its own ([`OffsetSurface::whole_base`]). A
+    /// base cut before it was extended runs on from its cut, not on what it was cut from, which
+    /// is no longer kept.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetSurface::new`] and of the base's domain.
+    pub(crate) fn on_extended_base(&self, k: &Kernel, base: Surface) -> Result<Self> {
+        let mut extended = Self::new(k, self.offset_distance.get(), base, true, SS_UNKNOWN)?;
+        extended.origin.own = Some(match self.origin.own {
+            Some(own) => own,
+            None => self.surface.natural_uv_domain_with_nurb(k)?,
+        });
+        Ok(extended)
+    }
+
+    /// The surface this offset's base was cut from, at the base's parameters: over the domain it
+    /// had on its own, before an extension or a cut, and over what this offset covers now, past
+    /// that domain on its extension. `None` where the base was not cut, or is all of it still.
+    ///
+    /// # Errors
+    ///
+    /// Those of the domains and of [`Surface::trim_with_domain`].
+    pub fn whole_base(&self, k: &Kernel) -> Result<Option<Surface>> {
+        let (Some(own), Some(uncut)) = (self.origin.own, self.origin.uncut.as_deref()) else {
+            return Ok(None);
+        };
+        let (now, all) = (
+            self.natural_uv_domain_with_nurb(k)?,
+            uncut.natural_uv_domain_with_nurb(k)?,
+        );
+        let mut kept = Extent2d::from_bounds(
+            own.min().x.min(now.min().x).max(all.min().x),
+            own.min().y.min(now.min().y).max(all.min().y),
+            own.max().x.max(now.max().x).min(all.max().x),
+            own.max().y.max(now.max().y).min(all.max().y),
+        );
+        if kept == now {
+            return Ok(None);
+        }
+        let mut whole = uncut.clone();
+        if kept != all {
+            whole.trim_with_domain(k, &mut kept)?;
+        }
+        Ok(Some(whole))
+    }
+
     /// Trims to `trim_domain` (`TrimWithDomain`): corners outside the base domain are
     /// evaluated first (which may extend and store the extended surface); the extended
     /// surface is trimmed, and the owned base surface when the domain does not grow.
@@ -3285,6 +3372,7 @@ impl OffsetSurface {
             self.evaluate_point_extending(k, trim_domain.max())?;
             gets_bigger = true;
         }
+        self.remember_uncut(base_domain);
         if let Some(e) = self.extended_surface.as_deref_mut() {
             e.trim_with_domain(k, trim_domain)?;
         }
@@ -3479,6 +3567,7 @@ fn read_body(k: &Kernel, db: &mut DatabaseReader, version: u64) -> Result<Offset
         is_periodic_on_u,
         is_periodic_on_v,
         singularities,
+        origin: BaseOrigin::default(),
     })
 }
 
@@ -9044,5 +9133,73 @@ mod tests {
             "expected repaired non-zero O_v, got {:?}",
             ev_zero[0][1]
         );
+    }
+
+    /// An offset keeps what its base was cut from ([`OffsetSurface::whole_base`]): the base's own
+    /// domain however often it is cut, with as much of an extension as the offset still covers,
+    /// and nothing once an edit of the base makes that another surface.
+    #[test]
+    fn an_offset_keeps_the_surface_its_base_was_cut_from() {
+        use crate::surface::extend::Continuity;
+        use crate::surface::side::BoxSide;
+        let k = Kernel::default();
+        let base = biquadratic_base();
+        let offset = |s: &Surface| match s.kind() {
+            SurfaceKind::OffsetSurface(o) => o.clone(),
+            other => panic!("an offset, not {other:?}"),
+        };
+        let same = |whole: &Surface, of: &Surface, box_: [f64; 4]| {
+            let want = Extent2d::from_bounds(box_[0], box_[1], box_[2], box_[3]);
+            let got = whole.natural_uv_domain_with_nurb(&k).unwrap();
+            assert!(
+                (got.min() - want.min()).length() < 1e-12
+                    && (got.max() - want.max()).length() < 1e-12,
+                "{got:?}, not {want:?}"
+            );
+            for (fu, fv) in [(0.0, 0.0), (0.3, 0.8), (0.9, 0.1), (1.0, 1.0)] {
+                let uv = want.evaluate(fu, fv);
+                let off = (whole.evaluate_point(&k, uv).unwrap()
+                    - of.evaluate_point(&k, uv).unwrap())
+                .length();
+                assert!(off < 1e-12, "{off:e} off at {uv:?}");
+            }
+        };
+        let cut = |s: &mut Surface, b: [f64; 4]| {
+            s.trim_with_domain(&k, &mut Extent2d::from_bounds(b[0], b[1], b[2], b[3]))
+                .unwrap();
+        };
+
+        let made =
+            Surface::from(OffsetSurface::new(&k, 0.1, base.clone(), true, SS_UNKNOWN).unwrap());
+        assert!(offset(&made).whole_base(&k).unwrap().is_none(), "not cut");
+        let mut s = made.clone();
+        for b in [[0.2, 0.1, 0.9, 1.0], [0.3, 0.2, 0.6, 0.7]] {
+            cut(&mut s, b);
+            same(
+                &offset(&s).whole_base(&k).unwrap().unwrap(),
+                &base,
+                [0.0, 0.0, 1.0, 1.0],
+            );
+        }
+
+        // extended all round, then cut to a part that runs past u = 1 only
+        let extended = |s: &Surface| {
+            s.extended_sides_keeping_parameters(&k, &BoxSide::ALL, Continuity::Natural, 0.3)
+                .unwrap()
+                .surface
+        };
+        let (mut s, long) = (extended(&made), extended(&base));
+        let end = s.natural_uv_domain_with_nurb(&k).unwrap().max().x;
+        assert!(end > 1.0, "{end}");
+        let past = 0.5 * (1.0 + end);
+        cut(&mut s, [0.4, 0.2, past, 0.8]);
+        same(
+            &offset(&s).whole_base(&k).unwrap().unwrap(),
+            &long,
+            [0.0, 0.0, past, 1.0],
+        );
+
+        s.reverse(&k, SurfParamType::U).unwrap();
+        assert!(offset(&s).whole_base(&k).unwrap().is_none(), "reversed");
     }
 }

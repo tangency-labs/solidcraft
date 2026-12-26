@@ -2522,6 +2522,7 @@ impl Surface {
     /// revolution or extrusion) inherits the B-spline override: the result is a plain
     /// B-spline surface over the NURB the kind makes first. The offset surface and the
     /// surface in a volume mirror what they wrap; the base default is `SM_ERR`.
+    /// A certified offset sheet keeps its definition, mirrored (not upstream).
     ///
     /// # Errors
     ///
@@ -2609,7 +2610,16 @@ impl Surface {
                 ));
             }
         };
-        Ok(Self::from(base))
+        // an offset sheet's image is the offset of its base's image
+        let definition = self
+            .offset_definition()
+            .map(|definition| definition.mirrored(k, mirror_plane, &base))
+            .transpose()?;
+        let mut image = Self::from(base);
+        if let Some(definition) = definition {
+            image.set_offset_definition(definition);
+        }
+        Ok(image)
     }
 
     // ---- evaluation -----------------------------------------------------------------

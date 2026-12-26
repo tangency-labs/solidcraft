@@ -174,6 +174,7 @@ use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_definition::sheet_bound;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
+use crate::surface::procedural_blend::UNCERTIFIED_CEILING;
 use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -1844,7 +1845,9 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
 /// within `tol` of `target`. The definition the net keeps is within its own stored bound
 /// of the net, so within `tol` plus that bound of `target`; it is not shown to be
 /// `target`'s base continued, which a decision to a tolerance does not need (a plane is
-/// taken for its target the same way, by its distance). A surface that is no such net, whose domain does not meet `S`'s in
+/// taken for its target the same way, by its distance). A net built with "Certify geometry" off
+/// is held to [`UNCERTIFIED_CEILING`] times its sampled bound where that is more. A surface
+/// that is no such net, whose domain does not meet `S`'s in
 /// a box, or whose patches do not refine `S`'s there (each breakpoint of `S` inside the box
 /// one of the net's, as a net certified on `S` has them) is not on `target`.
 ///
@@ -1867,11 +1870,19 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     }
     let d = target.offset_distance();
     // the record of the construction: the net of an offset by this distance
-    if s.offset_definition()
-        .is_none_or(|definition| definition.distance().to_bits() != d.to_bits())
-    {
+    let Some(definition) = s
+        .offset_definition()
+        .filter(|definition| definition.distance().to_bits() == d.to_bits())
+    else {
         return Ok(false);
-    }
+    };
+    // a net built with "Certify geometry" off states a sampled bound: it is held here to what its
+    // own proof holds it to (`OffsetDefinition::prove_in_place`), not refused as never moved
+    let limit = if definition.is_uncertified() {
+        tol.max(UNCERTIFIED_CEILING * definition.bound())
+    } else {
+        tol
+    };
     let (Some(base), Some(form)) = (as_b_spline(k, target.base_surface())?, as_b_spline(k, s)?)
     else {
         return Ok(false);
@@ -1928,7 +1939,7 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
         extract_patch(net, Rectangle { ul, ur, vb, vt })?,
         false,
     );
-    Ok(sheet_bound(k, target.base_surface(), &part, d)? <= tol)
+    Ok(sheet_bound(k, target.base_surface(), &part, d)? <= limit)
 }
 
 /// Whether the plane `s` is proved to lie on the implicit offset surface `target` (`S + d n`,

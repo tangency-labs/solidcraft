@@ -1,0 +1,1 @@
+offset: a shell's spline wall keeps the whole surface it was made from, not the part cut to the face, so a later move that makes it grow follows that surface instead of a straight extension, and two walls that run on into each other move together
