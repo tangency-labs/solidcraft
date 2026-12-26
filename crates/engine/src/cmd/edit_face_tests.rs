@@ -223,7 +223,7 @@ fn round_cornered_strips_round_a_rim_with_an_inside_corner_are_as_wide_as_asked(
     run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "s2", "s3", "s4"], "distance": height, "body_name": "W"}));
     // The middle of a cubic: (p0 + 3 p1 + 3 p2 + p3) / 8.
     let middle = |c: &[[f64; 2]; 4]| [0, 1].map(|i| (c[0][i] + 3.0 * c[1][i] + 3.0 * c[2][i] + c[3][i]) / 8.0);
-    let edges: Vec<Value> = curves.iter().map(middle).map(|[x, y]| json!([x, y, height])).collect();
+    let edges: Vec<_> = curves.iter().map(middle).map(|[x, y]| json!([x, y, height])).collect();
     let strip = json!({"body": "W", "edges": edges, "distance": 0.24358202251029265, "mode": "angle", "angle": "54.3 deg", "corners": "round", "body_name": "St"});
     run(&mut s, "surface.ruled", strip);
     let st = s.world_state().unwrap();
