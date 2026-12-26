@@ -1452,6 +1452,15 @@ solid.move .origin<PointExpr3>.x LengthExpr
 solid.move .origin<PointExpr3>.y LengthExpr
 solid.move .origin<PointExpr3>.z LengthExpr
 solid.move .origin<PointExpr3>[] LengthExpr
+solid.move .point_to_point[]<GeoRef>.edge Point3
+solid.move .point_to_point[]<GeoRef>.face Point3
+solid.move .point_to_point[]<GeoRef>.plane<Plane>.origin PointExpr3
+solid.move .point_to_point[]<GeoRef>.plane<Plane>.origin<PointExpr3>.x LengthExpr
+solid.move .point_to_point[]<GeoRef>.plane<Plane>.origin<PointExpr3>.y LengthExpr
+solid.move .point_to_point[]<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
+solid.move .point_to_point[]<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
+solid.move .point_to_point[]<GeoRef>.point Point3
+solid.move .point_to_point[]<GeoRef>.vertex Point3
 solid.move .translate PointExpr3
 solid.move .translate<PointExpr3>.x LengthExpr
 solid.move .translate<PointExpr3>.y LengthExpr
