@@ -1027,6 +1027,19 @@ impl Document {
         found.pieces.first().and_then(|(_, line)| cad_geom::polyline::polyline_fraction_at(line, at))
     }
 
+    /// A face picked at one point inside its trim, kept in the body's own frame.
+    pub fn balloon_surface(&self, model: &Model, point: Vec3, path: &[u64]) -> Result<super::balloon::Surface> {
+        let face = self.face_reference(model, &EdgePick::Point(point), path)?;
+        let state = model.state();
+        let body = state
+            .bodies
+            .iter()
+            .find(|b| b.name == face.body && b.feature == face.origin_feature)
+            .ok_or_else(|| DocError::Invalid("the balloon's body is missing".into()))?;
+        let back = mat_inverse(&self.body_frame_at(body, path)?).ok_or_else(|| DocError::Invalid("the part has no inverse placement".into()))?;
+        Ok(super::balloon::Surface { face, local: apply_point(&back, point).into() })
+    }
+
     /// The face `pick` names, by its persistent name, as [`Document::edge_reference`] names an edge:
     /// a point must be on one face of one body (to the body's pick tolerance).
     pub fn face_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelFace> {
@@ -2947,6 +2960,27 @@ impl<'a> Lookup<'a> {
     fn names(&mut self, i: usize) -> std::result::Result<&BodyEdges, Status> {
         let b = self.state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
         Ok(self.named.entry(i).or_insert_with(|| BodyEdges::new(b)))
+    }
+
+    /// A face is resolved by its saved name before testing the saved point against its current trim.
+    pub(super) fn surface_tip(&mut self, surface: &super::balloon::Surface) -> (Status, Option<Vec3>, bool) {
+        let f = &surface.face;
+        let (i, frame) = match self.body(&f.body, f.origin_feature, &f.path) {
+            Ok(found) => found,
+            Err(status) => return (status, None, false),
+        };
+        let Some(body) = self.state.bodies.get(i) else { return (Status::lost("its part is missing"), None, false) };
+        let (faces, exact) = faces_named(body, &f.name);
+        let index = match faces.as_slice() {
+            [] => return (self.lost_face(i, &f.name), None, false),
+            [index] if face_has_name(body, *index, &f.name) => *index,
+            _ => return (Status::Ambiguous(face_candidates(body, &faces)), None, false),
+        };
+        let local = Vec3::from(surface.local);
+        match body.body.point_lies_on_face(index, local, point_tolerance(local)) {
+            Ok(Some(p)) => (Status::Ok, Some(apply_point(&frame, p)), exact),
+            _ => (Status::lost("the dot no longer lies inside its named face"), None, false),
+        }
     }
 
     /// Where a balloon's arrow or a note's leader ends on the edge `edge` names, in the design's

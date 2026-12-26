@@ -5397,7 +5397,8 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
         d.balloons.add([Arc::new(solidcraft_doc::drawing::balloon::Balloon {
             id,
             view: flat,
-            edge,
+            edge: Some(edge),
+            surface: None,
             at: [40.0, 40.0],
             parts_list: None,
             along: None,

@@ -35,7 +35,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::table::Ballooned;
 
 use super::by_id::Record;
-use super::dimension::{Lookup, ModelEdge, Status, check_edge};
+use super::dimension::{Lookup, ModelEdge, ModelFace, Reference, Status, check_edge, check_face};
 use super::table::{Kind, PartsList};
 use super::{Drawing, require};
 use crate::bom::{self, Bom, Tree, Unlisted, item_text};
@@ -43,6 +43,14 @@ use crate::{DocError, Document, Model, ModelState, Result, ids};
 
 /// The most balloons a drawing may have.
 pub const MAX_BALLOONS: usize = 10_000;
+
+/// Named face and interior point in the component's own coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Surface {
+    pub face: ModelFace,
+    pub local: [f64; 3],
+}
 
 /// One balloon of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -54,7 +62,11 @@ pub struct Balloon {
     #[serde(with = "crate::ids")]
     pub view: u64,
     /// The edge its arrow points at. Its occurrence path is the part the balloon numbers.
-    pub edge: ModelEdge,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<ModelEdge>,
+    /// A filled dot on a face, mutually exclusive with an edge attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<Surface>,
     /// The balloon's centre, in millimetres of paper from its view's centre.
     pub at: [f64; 2],
     /// The parts list it names, when it names one.
@@ -73,7 +85,16 @@ pub struct Balloon {
 impl Balloon {
     /// The part it numbers: the occurrences its edge's body is placed through, from the top.
     pub fn occurrence(&self) -> &[u64] {
-        &self.edge.path
+        self.reference().map_or(&[], |r| r.path())
+    }
+
+    /// The geometry the balloon follows, absent on a malformed record.
+    pub fn reference(&self) -> Option<Reference<'_>> {
+        match (&self.edge, &self.surface) {
+            (Some(edge), None) => Some(Reference::Edge(edge)),
+            (None, Some(surface)) => Some(Reference::Face(&surface.face)),
+            _ => None,
+        }
     }
 }
 
@@ -143,8 +164,17 @@ impl Drawing {
             let named = || format!("it names table {}, which isn't one of the drawing's parts lists", ids::encode(list));
             require(self.tables.by_id(list).is_some_and(|t| matches!(t.kind, Kind::PartsList(_))), named)?;
         }
-        check_edge(&b.edge)?;
-        require(!b.edge.path.is_empty(), || {
+        match (&b.edge, &b.surface) {
+            (Some(edge), None) => check_edge(edge)?,
+            (None, Some(surface)) => {
+                check_face(&surface.face)?;
+                require(surface.local.iter().all(|x| x.is_finite()) && b.along.is_none() && b.tip.is_none(), || {
+                    "a face balloon has a finite point and no manual tip or edge fraction".into()
+                })?;
+            }
+            _ => return Err(DocError::Invalid("a balloon requires exactly one edge or face".into())),
+        }
+        require(!b.occurrence().is_empty(), || {
             "a balloon points at a part placed as a component of an assembly: an edge with no `path` is on the design's own body, so place the part as a component and give its occurrence in the edge's `path`".into()
         })?;
         require(b.along.is_none_or(|t| (0.0..=1.0).contains(&t)), || "where its arrow ends along its edge is a part of it from 0 to 1".into())?;
@@ -231,7 +261,11 @@ impl Document {
             .iter()
             .map(|id| {
                 let b = drawing.balloons.by_id(*id).ok_or_else(|| DocError::Unknown(format!("balloon {}", ids::encode(*id))))?;
-                let (status, point, exact) = lookup.along(&b.edge, b.along);
+                let (status, point, exact) = match (&b.edge, &b.surface) {
+                    (Some(edge), None) => lookup.along(edge, b.along),
+                    (None, Some(surface)) => lookup.surface_tip(surface),
+                    _ => return Err(DocError::Invalid("a balloon requires exactly one edge or face".into())),
+                };
                 Ok(Resolved { status, point, exact })
             })
             .collect()

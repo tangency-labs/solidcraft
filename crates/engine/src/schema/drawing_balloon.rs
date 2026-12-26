@@ -59,7 +59,13 @@ pub struct AddParams {
     /// the occurrences its body is placed through, from the top (at least one), which is the part
     /// the balloon numbers. Example: `{"point": [40, 0, 0], "path": [3]}`. A design of one part,
     /// with no component, has no occurrence to name: place the part as a component first.
-    pub edge: EdgeParam,
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "EdgeParam")]
+    pub edge: Option<EdgeParam>,
+    /// An interior point on a placed face, with the same occurrence path as an edge.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "EdgeParam")]
+    pub face: Option<EdgeParam>,
     /// The balloon's centre on paper, in millimetres from the view's centre.
     pub at: [f64; 2],
     /// The parts list it reads. Left out, its sheet's only one, else the drawing's only one.

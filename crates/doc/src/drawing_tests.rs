@@ -134,7 +134,8 @@ pub(crate) fn plate() -> Drawing {
     d.balloons.add([Arc::new(Balloon {
         id,
         view: front,
-        edge: edge("F1:front|F1:top"),
+        edge: Some(edge("F1:front|F1:top")),
+        surface: None,
         at: [60.0, 45.0],
         parts_list: None,
         along: None,

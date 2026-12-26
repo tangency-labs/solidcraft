@@ -657,7 +657,7 @@ fn a_parts_list_row_without_a_balloon_is_listed() {
     let reply = checked(&mut s, json!({}));
     assert_eq!((rows(&reply), of_kind(&reply, "lost")), (vec![], vec![]), "{reply}");
     let mut d = (**s.drawing("test").unwrap()).clone();
-    d.balloons.first_mut().map(Arc::make_mut).unwrap().edge.path = vec![999];
+    d.balloons.first_mut().map(Arc::make_mut).unwrap().edge.as_mut().unwrap().path = vec![999];
     s.doc_mut().put_drawing(Arc::new(d));
     let reply = checked(&mut s, json!({}));
     assert_eq!((rows(&reply), of_kind(&reply, "lost")), (vec![row], vec![named("balloon", &balloon)]), "{reply}");

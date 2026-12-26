@@ -1782,7 +1782,13 @@ impl Drawing {
             }
         }
         for b in self.balloons.iter_mut() {
-            name(&mut Arc::make_mut(b).edge.body, renames);
+            let b = Arc::make_mut(b);
+            if let Some(edge) = &mut b.edge {
+                name(&mut edge.body, renames);
+            }
+            if let Some(dot) = &mut b.surface {
+                name(&mut dot.face.body, renames);
+            }
         }
         for m in self.centre_marks.iter_mut() {
             name(&mut Arc::make_mut(m).edge.body, renames);

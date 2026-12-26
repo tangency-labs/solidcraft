@@ -2704,6 +2704,84 @@ fn note_text(s: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> Stri
     })
 }
 
+/// A dot must have room on the target face and be seen from the viewer without
+/// passing through another part. The world bodies already include occurrence transforms.
+pub(crate) fn surface_visible(
+    s: &Session,
+    d: &Drawing,
+    id: u64,
+    surface: &solidcraft_doc::drawing::balloon::Surface,
+    point: cad_values::Vec3,
+) -> std::result::Result<(), &'static str> {
+    use solidcraft_geom::paper::annotate::DOT_PER_LINE_WIDTH;
+    let view = crate::drawing_view::drawn_view(s, d, id).map_err(|_| "the view is unavailable")?;
+    if view.flat.is_some() {
+        return Err("a flat pattern does not retain the placed model face");
+    }
+    let mut sessions = ViewSessions::new(s);
+    let bodies = crate::drawing_view::shown_by(&mut sessions, &view);
+    let (visible, extents) = crate::drawing_view::measured(&bodies, &view).map_err(|_| "the view has no model")?;
+    let normal = view.basis.normal();
+    let radius = DOT_PER_LINE_WIDTH * LineKind::Thin.width_mm(view.line_group.value) / (2.0 * view.scale.value.factor());
+    if let Some(detail) = view.detail {
+        let p = view.basis.to_local(point);
+        let fits = match detail.shape() {
+            Shape::Circle { centre, radius: r } => centre.dist(p) + radius < r,
+            Shape::Rectangle(bounds) => bounds.inflated(-radius).contains(p),
+        };
+        if !fits {
+            return Err("the dot would cross the detail boundary");
+        }
+    }
+    if let Some(breaks) = &view.breaks {
+        let frame = crate::drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, CMD).map_err(|_| "missing view frame")?;
+        let map = breaks.map(view.scale.value).map_err(|_| "the view break is invalid")?;
+        if solidcraft_feature_drawing::view_break::paper_point(&frame, &map, frame.to_paper(point)).ok().flatten().is_none() {
+            return Err("the view break removes this point");
+        }
+    }
+    let target = visible.bodies.iter().find(|p| p.path == surface.face.path && p.body == surface.face.body).ok_or("the view excludes this face")?;
+    for shown in &visible.bodies {
+        if shown.reference && !view.reference_hides_model.value && !target.reference {
+            continue;
+        }
+        let b = &visible.body(shown).ok_or("a shown body is unavailable")?.body;
+        let tol = b.ray_tolerance().max(1e-7);
+        if shown == target {
+            if b.is_mesh() {
+                return Err("a dot needs a named model face");
+            }
+            let face = b.face_at_point(point).map_err(|_| "the face cannot be read")?.ok_or("the face is missing")?;
+            let outward = b.face_normal_at(face, point).map_err(|_| "the face has no normal")?.ok_or("the face has no normal")?;
+            let facing = cad_geom::vector::dot(outward.into(), normal.into());
+            if facing <= 0.0 {
+                return Err("the picked face does not face the viewer");
+            }
+            for edge in solidcraft_kernel::face_edge_indices(b, face) {
+                let distance = solidcraft_kernel::edge_distance(b, edge, point).map_err(|_| "the face boundary cannot be read")?;
+                if !distance.is_some_and(|mm| mm > radius / facing + tol) {
+                    return Err("the dot would touch a face boundary");
+                }
+            }
+        }
+        // Native mesh bodies are valid occluders. The kernel tests their own triangles.
+        if b.fire_ray(point + normal * (2.0 * tol), normal).map_err(|_| "surface visibility cannot be established")?.is_some() {
+            return Err("the selected face is occluded in this view");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_surface(s: &Session, d: &Drawing, balloon: &Balloon, resolved: &mut solidcraft_doc::drawing::balloon::Resolved) {
+    if let (Some(surface), Some(point)) = (&balloon.surface, resolved.point)
+        && let Err(why) = surface_visible(s, d, balloon.view, surface, point)
+    {
+        resolved.status = dimension::Status::Unmeasurable(why.into());
+        resolved.point = None;
+        resolved.exact = false;
+    }
+}
+
 /// `balloons`, each on its view (`frame`, as [`draw_dimensions`] gives it), read once, their edges
 /// as dimensions are ([`read_with`]): their rows by the one rule `drawing.balloon.inspect` reads them
 /// by ([`balloon_rows`]), and each one's leader to its edge's middle now, through the view's
@@ -2721,7 +2799,12 @@ fn drawn_balloons(
         return Vec::new();
     }
     let on: Vec<(u64, u64)> = balloons.iter().map(|balloon| (balloon.id, balloon.view)).collect();
-    let read = read_with(s, sessions, d, &on, solidcraft_doc::Document::resolve_balloons);
+    let mut read = read_with(s, sessions, d, &on, solidcraft_doc::Document::resolve_balloons);
+    if let Ok(values) = &mut read {
+        for (b, r) in balloons.iter().zip(values) {
+            check_surface(s, d, b, r);
+        }
+    }
     let records: Vec<&Balloon> = balloons.iter().map(|balloon| balloon.as_ref()).collect();
     let rows = balloon_rows(d, &records, |source| s.source_design(d, source));
     let one = |(at, (balloon, row)): (usize, (&Balloon, RowRead))| {
@@ -2749,10 +2832,21 @@ fn drawn_balloons(
             return DrawnDimension { row: Some(row), why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return DrawnDimension { row: Some(row), ..base } };
-        let tip = balloon.tip.map(Vec2::from).or_else(|| resolved.point.map(|p| frame.to_paper(p)));
+        let tip = balloon.tip.map(Vec2::from).or_else(|| {
+            let paper = frame.to_paper(resolved.point?);
+            let Some(breaks) = d.view(view).and_then(|v| v.breaks.as_ref()) else { return Some(paper) };
+            let map = breaks.map(frame.scale()).ok()?;
+            solidcraft_feature_drawing::view_break::paper_point(&frame, &map, paper).ok().flatten()
+        });
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
-        let paper =
-            crate::drawing_balloon_paper::balloon_group(balloon, row.item(), tip, LineKind::Thin.width_mm(group), d.view_terminator(view), lettering);
+        let paper = crate::drawing_balloon_paper::balloon_group(
+            balloon,
+            row.item(),
+            tip,
+            LineKind::Thin.width_mm(group),
+            if balloon.surface.is_some() { solidcraft_geom::paper::annotate::EndStyle::Dot } else { d.view_terminator(view) },
+            lettering,
+        );
         let why = base.why.clone().or(paper.why);
         DrawnDimension {
             row: Some(row),

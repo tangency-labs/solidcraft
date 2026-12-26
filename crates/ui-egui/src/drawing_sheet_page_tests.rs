@@ -3084,7 +3084,7 @@ fn balloon_tool_points_a_balloon_at_the_part_clicked_and_stays_in_hand() {
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
     assert_eq!(drawing.balloons.len(), 1, "the second click places one");
     let balloon = drawing.balloons[0].clone();
-    assert_eq!(balloon.edge.path, [part], "it numbers the part whose edge was clicked");
+    assert_eq!(balloon.occurrence(), [part], "it numbers the part whose edge was clicked");
     assert_eq!(balloon.view, drawing.views[0].id);
     let centre = drawing.view_centre(balloon.view).unwrap();
     let [x, y] = balloon.at;
@@ -11147,7 +11147,7 @@ fn balloon_tool_points_at_the_edge_drawn_on_a_section() {
     click_paper(&mut h, 330.0, 150.0);
     let balloons = h.app.session.drawing("drawing.inspect").unwrap().balloons.clone();
     assert_eq!(balloons.len(), 1, "{:?}", status(&h));
-    assert_eq!(balloons[0].edge, bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0), "it points at the flange's rim");
+    assert_eq!(balloons[0].edge, Some(bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0)), "it points at the flange's rim");
 }
 
 /// A circle or an arc picked with a straight edge is measured from its centre, or from the far side
