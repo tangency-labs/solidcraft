@@ -1295,6 +1295,7 @@ fn remove_joints(d: &mut Document, gone: &BTreeSet<u64>) {
     if gone.is_empty() {
         return;
     }
+    d.keep_shown_link_values(|link| (gone.contains(&link.a) || gone.contains(&link.b)) && !gone.contains(&link.b));
     d.assembly.joints.retain(|j| !gone.contains(&j.id));
     d.assembly.links.retain(|l| !gone.contains(&l.a) && !gone.contains(&l.b));
     for study in &mut d.assembly.studies {

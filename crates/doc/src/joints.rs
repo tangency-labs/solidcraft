@@ -5429,6 +5429,46 @@ impl SolutionTarget for std::borrow::Cow<'_, Document> {
 }
 
 impl Document {
+    /// Before motion links stop driving, store the value each one is showing on a driven joint
+    /// that stays. The joint then keeps that place when the link, or the joint that drove it, is
+    /// gone (#41613). The shown value is already held inside the driven joint's limits.
+    ///
+    /// A driven value that follows an expression keeps that expression: writing the shown number
+    /// would leave the expression in place and the next rebuild would put the expression's value
+    /// back. `leaving` names the links that are about to go. A driven joint that is itself going
+    /// is left alone.
+    pub fn keep_shown_link_values(&mut self, leaving: impl Fn(&MotionLink) -> bool) {
+        let shown = {
+            let active = self.active_assembly();
+            joint_values(&active.assembly)
+        };
+        let writes: Vec<(u64, usize, f64)> = self
+            .assembly
+            .links
+            .iter()
+            .filter(|link| leaving(link))
+            .filter_map(|link| {
+                let joint = self.assembly.joints.iter().find(|joint| joint.id == link.b)?;
+                if joint.exprs.values.get(link.ib).is_some_and(Option::is_some) {
+                    return None;
+                }
+                let value = *shown.get(&link.b)?.get(link.ib)?;
+                value.is_finite().then_some((link.b, link.ib, value))
+            })
+            .collect();
+        for (id, index, value) in writes {
+            let Some(joint) = self.assembly.joints.iter_mut().find(|joint| joint.id == id) else {
+                continue;
+            };
+            if joint.values.len() <= index {
+                joint.values.resize(index + 1, 0.0);
+            }
+            if let Some(slot) = joint.values.get_mut(index) {
+                *slot = value;
+            }
+        }
+    }
+
     /// Apply a solution: occurrence transforms (in their parents) for the occurrences it places,
     /// and the values of the joints that moved to close loops. Returns true when something moved.
     pub fn apply_joint_solution(&mut self, sol: &Solution) -> bool {

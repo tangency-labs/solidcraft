@@ -5813,6 +5813,9 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
     for id in emptied {
         let _ = doc.delete_feature(id);
     }
+    // A driven joint keeps the value its link was showing, so deleting the driving joint does
+    // not send it back to the value stored before the link (#41613).
+    doc.keep_shown_link_values(|link| (ids_set.contains(&link.a) || ids_set.contains(&link.b)) && !ids_set.contains(&link.b));
     doc.assembly.joints.retain(|joint| !ids_set.contains(&joint.id));
     doc.assembly.links.retain(|link| !ids_set.contains(&link.a) && !ids_set.contains(&link.b));
     // A motion study keeps no key on a joint the design no longer has: listed, it would show the
@@ -5861,6 +5864,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         let Some((a, b)) = s.doc.assembly.links.get(i).map(|link| (link.a, link.b)) else { return Err(bad(cmd, "no such motion link")) };
         if let Some(why) = super::component_link::linked_coupling_refusal(s, a, b) {
             return Err(bad(cmd, why));
+        }
+        // The driven joint keeps the value the link was showing (#41613). Only this link:
+        // another link can join the same two joints on a different value.
+        let leaving = s.doc.assembly.links.get(i).cloned();
+        if let Some(leaving) = leaving {
+            s.doc_mut().keep_shown_link_values(|link| link == &leaving);
         }
         s.doc_mut().assembly.links.remove(i);
         return reply(cmd, DeleteJointResult { deleted: JointDeleted::Link { deleted_link: i }, param_warnings: Vec::new() });

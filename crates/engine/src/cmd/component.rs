@@ -1200,6 +1200,7 @@ fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let doc = s.doc_mut();
     doc.assembly.rigid_groups.retain(|g| Some(g.id) != group);
+    doc.keep_shown_link_values(|link| (gone.contains(&link.a) || gone.contains(&link.b)) && !gone.contains(&link.b));
     doc.assembly.joints.retain(|j| !gone.contains(&j.id));
     for group in &mut doc.timeline_groups {
         group.joints.retain(|id| !gone.contains(id));
