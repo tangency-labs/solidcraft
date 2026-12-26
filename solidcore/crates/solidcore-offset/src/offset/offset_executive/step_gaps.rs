@@ -3130,7 +3130,7 @@ fn farthest_quarter(
 /// Whether intersection error `e` is the typed empty result
 /// (`IntersectFailure::NoIntersection`: the surfaces were intersected and have no section),
 /// not a failure to intersect them.
-fn is_no_section(e: &SolidError) -> bool {
+pub(super) fn is_no_section(e: &SolidError) -> bool {
     e.intersect_failure() == Some(&IntersectFailure::NoIntersection)
 }
 

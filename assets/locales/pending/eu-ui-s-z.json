@@ -170,7 +170,7 @@
     "ui.torus": "Toroa",
     "ui.total_angle": "Angelu osoa",
     "ui.trace": "Kalkatu",
-    "ui.trace_region_item": "Kalkatu eskualdea...",
+    "ui.trace_region_item": "Kalkatu eskualdea…",
     "ui.trackpad_pan_tip": "Bi hatzeko korritzeak panoramika egiten du; Fusion-en, Shift + bi hatz orbitatzen du; Blender-en, bi hatzek orbitatzen dute eta Shift + bi hatzek panoramika egiten dute. Desaktibatuta: korritzeak zooma egiten du. Saguaren gurpilak eta atximurkadak zooma egiten dute; erpuruaren gurpilak alboetara mugitzen du.",
     "ui.transform_face.invalid_axis": "Sartu zero ez den norabide bat hiru zenbaki finiturekin.",
     "ui.transform_face.length_range": "Sartu 1.000.000.000 mm-tik beherako magnitudea duen luzera bat.",
