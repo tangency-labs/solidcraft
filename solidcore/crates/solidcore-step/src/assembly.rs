@@ -2703,7 +2703,12 @@ impl<'t> Assembly<'t> {
                             "a face that winds {turns:.1} turns about its axis on a surface that is not a cylinder or a cone"
                         )));
                     }
-                    crate::kernel::form::wound_surface(&label, extent, tol).ok_or_else(|| {
+                    // The form ends where the boundary does to a tenth of the tolerance, as the
+                    // pcurves on it follow their edges ([`wound`]): on one that ends a whole
+                    // tolerance short, the edges past its end lie as far off it, and that is all
+                    // the tolerance they have. (All of it where the form has no quarter left.)
+                    let on_form = |reach: f64| crate::kernel::form::wound_surface(&label, extent, reach);
+                    on_form(wound::LIFT * tol).or_else(|| on_form(tol)).ok_or_else(|| {
                         unsupported(format!(
                             "a face that winds {turns:.1} turns about its axis, past the {} a form takes",
                             crate::kernel::form::MAX_WOUND_QUARTERS / 4

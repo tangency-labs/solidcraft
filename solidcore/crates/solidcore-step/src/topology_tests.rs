@@ -2829,6 +2829,80 @@ fn a_long_wound_rational_edge_with_coarse_accuracy_is_split_for_its_pcurve_fit()
     assert_eq!(pcurves, s.brep.edges.len(), "every split edge keeps its pcurve");
 }
 
+/// #41474: a cylinder strip of two turns between two helices of quarter arcs that end in one very
+/// short arc, as a coil cut a hair past a quarter line is written. The short arc's knots are
+/// `short` apart for `share` of a quarter turn: where the two differ, the edges' speed steps at
+/// their last joint. The pcurves took one slope there for both sides and left their edges by up to
+/// 0.008 mm in the arc before it; and the face's form ended on the quarter line the edges run
+/// past by nearly the file's 1e-5 mm. Either raised the edges' tolerances, by a proof that takes
+/// most of a long coil's import time. Each edge keeps the file's tolerance.
+#[test]
+fn a_wound_edge_that_ends_in_a_very_short_arc_keeps_its_tolerance() {
+    use std::f64::consts::FRAC_PI_2;
+    let (radius, rise, quarters) = (5.0, 0.225, 8);
+    for (short, share) in [(1e-1, 1e-1), (1.0, 1e-1), (1e-3, 1e-3), (1e-3, 9e-4), (1e-6, 1e-6), (1e-8, 1e-8)] {
+        let mut w = W::default();
+        // The arcs' ends in quarter turns, and their knots.
+        let ends: Vec<f64> = (0..=quarters).map(f64::from).chain([f64::from(quarters) + share]).collect();
+        let knots: Vec<f64> = (0..=quarters).map(f64::from).chain([f64::from(quarters) + short]).collect();
+        let mut helix = |z: f64| {
+            let at = |t: f64, r: f64| [r * det::cos(t * FRAC_PI_2), r * det::sin(t * FRAC_PI_2), z + rise * t];
+            let (mut points, mut weights) = (vec![at(0.0, radius)], vec![1.0]);
+            for e in ends.windows(2) {
+                let weight = det::cos(0.5 * (e[1] - e[0]) * FRAC_PI_2);
+                points.extend([at(0.5 * (e[0] + e[1]), radius / weight), at(e[1], radius)]);
+                weights.extend([weight, 1.0]);
+            }
+            let ids: Vec<u64> = points.iter().map(|p| w.pt(*p)).collect();
+            let multiplicities: Vec<&str> = (0..knots.len()).map(|i| if i == 0 || i + 1 == knots.len() { "3" } else { "2" }).collect();
+            let reals = |v: &[f64]| v.iter().map(|x| real(*x)).collect::<Vec<_>>().join(",");
+            let curve = w.add(format!(
+                "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(({}),({}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+                list(&ids),
+                multiplicities.join(","),
+                reals(&knots),
+                reals(&weights)
+            ));
+            (curve, [points[0], points[points.len() - 1]])
+        };
+        let (low_curve, [low_start, low_end]) = helix(0.0);
+        let (high_curve, [high_start, high_end]) = helix(0.5);
+        let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+        let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+        let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+        let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+        let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+        let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+        let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+        let bound = w.bound(&uses, true, true);
+        let face = w.face(&[bound], cylinder, true);
+        let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+        // one_solid asserts that import has no refusals and validates the complete record.
+        let s = one_solid(&w.file_with_uncertainty(&[model], 1e-5));
+        assert_eq!(s.brep.faces.len(), 1);
+        let raised: Vec<f64> = s.brep.edges.iter().map(|e| e.tolerance).filter(|t| *t > 1.000_001e-5).collect();
+        assert!(raised.is_empty(), "{short:e} for {share:e}: edges raised to {raised:?}");
+        // Each pcurve's point is under its edge's at the same parameter.
+        let Loop::Edges { edges } = &s.brep.faces[0].loops[0] else { panic!("edge loop") };
+        for u in edges {
+            let edge = &s.brep.edges[u.edge as usize];
+            let BCurve::RationalSpline { .. } = &edge.curve else { continue };
+            let on = crate::kernel::CurveEval::new(&edge.curve).unwrap();
+            let [a, b] = u.pcurve.interval().unwrap();
+            for i in 0..=2000 {
+                let t = a + (b - a) * f64::from(i) / 2000.0;
+                let [turned, z] = solidcore_ops::pcurve::eval(&u.pcurve, t).unwrap();
+                let angle = crate::kernel::form::angle(turned.rem_euclid(4.0));
+                let p = on.point(t).unwrap();
+                let off = det::hypot(det::hypot(p.x - radius * det::cos(angle), p.y - radius * det::sin(angle)), p.z - z);
+                assert!(off <= 5e-6, "{short:e} for {share:e}: {off:e} off at {t}");
+            }
+        }
+    }
+}
+
 /// A ball screw's crest: a cylinder strip of radius 8 between two rational-quadratic helices of
 /// lead 5 mm, 1 mm apart, over 150 turns (750 mm), in a file of 1e-5 mm uncertainty. Its form
 /// runs 600 quarters along the axis angle, within the record's 4096 control points along a
