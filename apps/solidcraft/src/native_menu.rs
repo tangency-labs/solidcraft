@@ -408,6 +408,7 @@ mod tests {
     /// language.
     #[test]
     fn the_edit_menu_names_the_system_editing_entries() {
+        solidcraft_ui_text::pin_system_language();
         let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let bar = menu_bar(&app, &[]);
         assert_eq!(bar.menus.iter().filter(|m| m.id == native_menu::EDIT).count(), 1, "one Edit menu");
