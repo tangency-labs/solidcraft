@@ -3052,7 +3052,7 @@ fn a_body_transfer_names_what_it_moves_and_leads_back_to_where_it_was_built() {
     // The tooltip line both Histories and the Browser row show.
     let tip = crate::timeline::transfer_tip(&app.session.doc, &kind).unwrap();
     assert_eq!(tip, format!("Moves {cap} from Housing to Cap"));
-    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "BodyTransferFeature", None, false, None, Some(tip.clone()));
+    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "Body transfer", None, false, None, Some(tip.clone()));
     assert!(shown.tail.lines().any(|line| line == tip), "{:?}", shown.tail);
     // Any other feature has none.
     assert_eq!(crate::timeline::transfer_tip(&app.session.doc, &app.session.doc.feature(disc).unwrap().kind), None);

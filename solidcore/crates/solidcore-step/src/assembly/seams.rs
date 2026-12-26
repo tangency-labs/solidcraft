@@ -3199,7 +3199,10 @@ impl Assembly<'_> {
     fn sphere_patch(&self, l: &[(u32, bool)], o: Vec3, x: Vec3, y: Vec3, radius: f64) -> R<Option<(Vec<Vec3>, Option<f64>)>> {
         let z = x.cross(y);
         let mut through_pole = false;
-        let (mut points, mut path): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
+        // Even along each edge: the mean of these points is where the sphere's pole is turned to, and
+        // for a circle that is its middle.
+        let points = self.loop_samples(l)?;
+        let mut path: Vec<[f64; 2]> = Vec::new();
         for &(e, forward) in l {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
@@ -3213,7 +3216,6 @@ impl Assembly<'_> {
             at.pop();
             for t in at {
                 let p = c.point(t).ok_or("edge point")?;
-                points.push(p);
                 let d = p - o;
                 let h = d.dot(z);
                 let q = [det::atan2(d.dot(y), d.dot(x)), det::atan2(h, (d - z * h).len())];

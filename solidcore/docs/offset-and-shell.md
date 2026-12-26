@@ -986,6 +986,13 @@ the direction of the move, as the offset surface would move it, by `(√2 − 1)
 surface moves it by `d`. Where the two faces meet at the angle `α` on the round's side, the middle
 moves `(1 / sin(α/2) − 1) d`.
 
+A flat face moved straight out with a slot or a notch through the fillet in its inside corner
+(solidcraft#38382) moves as one with the pieces of fillet beside it (`offset_faces/slide.rs`): the
+removal cannot make the cut's walls shrink to the sharp corner, and nothing has to come off. The
+topology stays, the edges and vertices of those faces move with them, and the walls between them and
+the rest are continued or trimmed. Only planes and cylinders parallel to the move may stand near the
+space swept; anything else there leaves the move to the local operation, as before.
+
 "Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
 extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
 measured by its implicit equation at nine points of the face, and any other kind but an implicit
