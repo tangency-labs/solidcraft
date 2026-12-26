@@ -15,7 +15,9 @@
 //!
 //! A curve that crosses the sheet as it was is told by splitting that sheet with the same tool
 //! ([`crosses_the_sheet`]). One that crosses the picked edge itself is taken: the sheet ends on it,
-//! longer on one side and trimmed on the other. Any other part of the sheet cut off is refused.
+//! longer on one side and trimmed on the other. Any other part of the sheet cut off is refused, but where
+//! only the curve's straight run-on past an end cuts it, and there is a gap before it, the run-on stops in
+//! that gap ([`clear_of_the_sheet`]).
 //!
 //! The new edge is then measured against the curve all along ([`solidcore_ops::curve_spread`]: the
 //! largest distance, with a bound on what is missed). Where it is farther off than two such edges may be
@@ -38,7 +40,7 @@ use super::{
     on_tolerance, picked_edges, searched,
 };
 use crate::body::Body;
-use crate::splitface::{Over, ToolSide, split_if_crossed, swept_over};
+use crate::splitface::{Over, ToolSide, run_on_to_gaps, split_if_crossed, swept_over};
 use crate::{KernelError, PathSeg, Result, SplitTool};
 
 /// `body`'s boundary edges picked by `at` extended up to the curve `curves`, one or more pieces that
@@ -69,7 +71,7 @@ pub fn extend_up_to_curve(
     let record = crate::native::brep_record(body)?;
     let picked = picked_edges(&record, body.size(), &off_seams(&record, body.size(), at)?)?;
     let (tool, first) = tool_of(body, at, &picked, &chain, mode)?;
-    crosses_the_sheet(body, &picked, &tool)?;
+    let tool = clear_of_the_sheet(body, at, &picked, tool, first, mode)?;
     let mut notes = Vec::new();
     let opts = ExtendOptions { mode, limit: ExtendLimit::UpTo(&tool), neighbours, angle: 0.0 };
     let (out, _) = extend_meeting(body, at, &opts, first, &mut notes)?;
@@ -154,8 +156,7 @@ fn tool_of(body: &Body, at: &[Vec3], picked: &[(usize, usize)], chain: &[PathSeg
     let mut some: Option<(SplitTool<'static>, f64)> = None;
     let found = searched((FIRST_ROOM * far).max(super::FIRST_REACH * size).min(longest), longest, "curve", |length| {
         let (long, faces) = lengthened(body, at, picked, length, mode).map_err(|r| short_of_a_turn(r, picked))?;
-        let grows = |sheet: &Vec<usize>| sheet.iter().any(|f| faces.contains(f));
-        let sheet: Vec<usize> = connected_faces(long.record()).into_iter().filter(grows).flatten().collect();
+        let sheet = sheet_of_faces(&long, &faces);
         let (over, beside) = swept_over(&long, &faces, &sheet, chain, on)?;
         let tool = match over {
             Over::Swept(tool) => tool,
@@ -226,6 +227,40 @@ fn runs_past(body: &Body, long: &Body, faces: Vec<usize>, beside: &[Vec3], tol: 
     Ok(false)
 }
 
+/// `tool`, the curve's, where it cuts no part of the sheet `body` off ([`crosses_the_sheet`]). Where it does,
+/// the tool with the curve's run-on stopped in the gap before the next part of the sheet
+/// ([`run_on_to_gaps`], read on the extension `first` long), where that cuts none off: another arm of a U is
+/// not in the way of a line drawn over one arm alone.
+///
+/// # Errors
+/// [`crosses_the_sheet`]'s, where the curve itself cuts a part off, or its run-on does with no gap before it.
+fn clear_of_the_sheet(
+    body: &Body,
+    at: &[Vec3],
+    picked: &[(usize, usize)],
+    tool: SplitTool<'static>,
+    first: Option<f64>,
+    mode: ExtendMode,
+) -> Result<SplitTool<'static>> {
+    let crossed = match crosses_the_sheet(body, picked, &tool) {
+        Ok(()) => return Ok(tool),
+        Err(e @ KernelError::Invalid(_)) => e,
+        Err(e) => return Err(e),
+    };
+    let Some(length) = first else { return Err(crossed) };
+    let record = crate::native::brep_record(body)?;
+    let (long, faces) = lengthened(body, &off_seams(&record, body.size(), at)?, picked, length, mode)?;
+    let sheet = sheet_of_faces(&long, &faces);
+    let Some(stopped) = run_on_to_gaps(&long, &faces, &sheet, &tool, on_tolerance(body, &long))? else { return Err(crossed) };
+    crosses_the_sheet(body, picked, &stopped)?;
+    Ok(stopped)
+}
+
+/// The faces of `body` joined to one of `faces`, those too.
+fn sheet_of_faces(body: &Body, faces: &[usize]) -> Vec<usize> {
+    connected_faces(body.record()).into_iter().filter(|sheet| sheet.iter().any(|f| faces.contains(f))).flatten().collect()
+}
+
 /// Refuses a curve whose `tool` cuts the sheet `body` as it is, asked by splitting it there: the faces
 /// joined to a grown one. A picked face cut only into parts that each keep some of a picked edge is
 /// taken: the curve crosses that edge, and the sheet ends on it, longer on one side and trimmed on the
@@ -238,9 +273,10 @@ fn crosses_the_sheet(body: &Body, picked: &[(usize, usize)], tool: &SplitTool) -
     let grows = |sheet: &Vec<usize>| picked.iter().any(|(_, f)| sheet.contains(f));
     let faces: Vec<usize> = connected_faces(body.record()).into_iter().filter(grows).flatten().collect();
     let crosses = || {
-        KernelError::Invalid(
-            "the target crosses the sheet itself: an extension only goes on past the picked edge (Trim cuts a sheet back to a curve)".into(),
-        )
+        let or_its_run_on = if matches!(tool, SplitTool::Curves3d { .. }) { ", or the straight line it runs on along past an end," } else { "" };
+        KernelError::Invalid(format!(
+            "the target{or_its_run_on} crosses the sheet itself: an extension only goes on past the picked edge (Trim cuts a sheet back to a curve)"
+        ))
     };
     let (split, map) = match split_if_crossed(body, &faces, tool) {
         Ok(Some(split)) => split,

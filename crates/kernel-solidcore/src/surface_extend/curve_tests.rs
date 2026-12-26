@@ -249,6 +249,50 @@ fn a_curve_across_the_sheet_or_never_reached_is_refused() {
     }
 }
 
+/// A U, its left arm 20 wide and 40 high, its right one from x = 40 to 60 and 60 high: 60 · 20 + 20 · 20 + 20 · 40 = 2400.
+fn a_u() -> Body {
+    let corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 60.0], [40.0, 60.0], [40.0, 20.0], [20.0, 20.0], [20.0, 40.0], [0.0, 40.0]];
+    let outer = Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y)));
+    patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap()
+}
+
+/// The left arm of a U up to a curve over it alone: the right arm, which only the curve's straight run-on
+/// crosses, keeps its size. The line y = 50 adds 20 · 10, whichever way it is drawn, and as much where it is
+/// drawn from x = 5 to 15 only, which is said. The quarter of the circle of radius √200 about (10, 40), from
+/// (20, 50) round to (0, 50), adds the segment over that line too, 100 (π / 2 - 1); its tangent at (20, 50) meets the
+/// right arm at (40, 30).
+#[test]
+fn one_arm_of_a_u_goes_up_to_a_curve_over_it_alone() {
+    let pick = [at(10.0, 40.0, 0.0)];
+    let (left, right) = (at(0.0, 50.0, 0.0), at(20.0, 50.0, 0.0));
+    let bow = vec![arc(right, at(10.0, 40.0, 0.0), FRAC_PI_2)];
+    for mode in MODES {
+        for (what, curve, wanted, within) in [
+            ("to the right", line(left, right), 2600.0, 1e-8),
+            ("to the left", line(right, left), 2600.0, 1e-8),
+            // (measured on meshes)
+            ("bowed", bow.clone(), 2600.0 + 100.0 * (FRAC_PI_2 - 1.0), 1e-3),
+        ] {
+            let (out, notes) = up_to(&a_u(), &pick, &[curve], mode).unwrap();
+            assert!(rel(area(&out), wanted) < within, "{what} {mode:?}: {}", area(&out));
+            assert!(notes.is_empty(), "{what} {mode:?}: {notes:?}");
+        }
+        let (out, notes) = up_to(&a_u(), &pick, &[line(at(5.0, 50.0, 0.0), at(15.0, 50.0, 0.0))], mode).unwrap();
+        assert!(rel(area(&out), 2600.0) < 1e-8, "short {mode:?}: {}", area(&out));
+        assert!(matches!(notes.as_slice(), [ExtendNote::RunsPastCurveEnd { distance, .. }] if (distance - 5.0).abs() < 1e-6), "{mode:?}: {notes:?}");
+    }
+}
+
+/// A line over the left arm that itself goes on over the right one, or ends inside it, still crosses the sheet.
+#[test]
+fn a_curve_drawn_over_the_other_arm_of_a_u_is_refused() {
+    for to in [60.0, 50.0] {
+        let refused = up_to(&a_u(), &[at(10.0, 40.0, 0.0)], &[line(at(0.0, 50.0, 0.0), at(to, 50.0, 0.0))], ExtendMode::Natural);
+        let refused = refused.map(|(b, n)| (area(&b), n));
+        assert!(matches!(&refused, Err(KernelError::Invalid(m)) if m.contains("crosses the sheet itself")), "to {to}: {refused:?}");
+    }
+}
+
 /// Bad input is refused with its reason: no curve, pieces that don't join, a point that is not finite, and
 /// an Angle extension. Two ends a ten-thousandth of a mm apart are no joint, and the gap is given.
 #[test]

@@ -19,6 +19,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 
 use solidcore_ops::eval_curve::ExactCurve;
@@ -130,7 +131,7 @@ pub fn curves3d_tool(body: &Body, faces: &[usize], wires: Vec<Vec<PathSeg>>, alo
             })
         })?;
         let segs = reach_short_ends(body, faces, segs, v3(dir));
-        out.push(SweptCurve { segs: segs.iter().map(space_seg).collect(), along: v3(dir), span: None });
+        out.push(SweptCurve { segs: segs.iter().map(space_seg).collect(), along: v3(dir), span: None, run_on: [None; 2] });
     }
     Ok(SplitTool::Curves3d { wires: out })
 }
@@ -224,8 +225,74 @@ pub(crate) fn swept_over(body: &Body, faces: &[usize], sheet: &[usize], segs: &[
         .ok_or_else(|| invalid("the curve is too far off the extension to tell where it meets it from the next place its sweep does"))?;
     let segs = reach_short_ends(body, faces, segs.to_vec(), way);
     let span = span.iter().any(|h| h.is_finite()).then_some(span);
-    let wires = vec![SweptCurve { segs: segs.iter().map(space_seg).collect(), along: way, span }];
+    let wires = vec![SweptCurve { segs: segs.iter().map(space_seg).collect(), along: way, span, run_on: [None; 2] }];
     Ok((Over::Swept(SplitTool::Curves3d { wires }), beside))
+}
+
+/// `tool`, a 3D curve over the faces `faces` of the sheet `sheet` of `body`, with an end that runs on into
+/// another part of that sheet stopped before it: half way across the gap between the sheet's edge there and
+/// the next one its run-on meets. So a line over one arm of a U cuts that arm alone. The edges are met by the
+/// kernel where they cross the run-on's plane ([`solidcore_ops::curve::plane_section`]); those of holes are
+/// passed over. `None` where no end is stopped, as where the run-on comes to the rest of the sheet with no
+/// gap between, and for any other tool.
+///
+/// # Errors
+/// The kernel's, where an edge or a face of the sheet can't be read.
+pub(crate) fn run_on_to_gaps(body: &Body, faces: &[usize], sheet: &[usize], tool: &SplitTool, on: f64) -> Result<Option<SplitTool<'static>>> {
+    use solidcore_ops::curve::{PlaneSection, plane_section};
+    let SplitTool::Curves3d { wires } = tool else { return Ok(None) };
+    let record = body.record();
+    let inner = record.faces.iter().flat_map(|f| f.loops.iter().skip(1));
+    let holes: BTreeSet<usize> =
+        inner.flat_map(|l| if let brep::Loop::Edges { edges } = l { edges.as_slice() } else { &[] }).map(|u| u.edge as usize).collect();
+    let rim: Vec<&brep::Edge> = body.rim_edges(sheet)?.into_iter().filter(|e| !holes.contains(e)).filter_map(|e| record.edges.get(e)).collect();
+    let mut wires = wires.clone();
+    let mut stopped = false;
+    for w in &mut wires {
+        let segs = path_segs(w)?;
+        let (Some(first), Some(last)) = (segs.first(), segs.last()) else { continue };
+        if solidcore_ops::curve_sweep::closes(a3(first.start()), a3(last.end())) {
+            continue;
+        }
+        let ends = [first.along(0.0).map(|(p, t)| (p, -t)), last.along(1.0)];
+        let [low, high] = w.span.unwrap_or(ALL);
+        for (end, room) in ends.into_iter().zip(&mut w.run_on) {
+            let Some((p, way)) = end.and_then(|(p, t)| Some((p, (t - w.along * t.dot(w.along)).normalized()?))) else { continue };
+            // The run-on's plane: how far on from the end, and how high along the sweep.
+            let plane = Plane { origin: p, x: way, y: w.along };
+            let mut met: Vec<f64> = Vec::new();
+            for e in &rim {
+                let section = plane_section(e.parameters(), e.interval, &plane).map_err(|e| crate::body::ops_failure("the sheet's edges", e))?;
+                let (points, along) = match section {
+                    PlaneSection::InPlane => {
+                        let ends = e.vertices.iter().filter_map(|v| record.vertices.get(*v as usize)).map(|v| v3(v.point)).collect();
+                        (Vec::new(), ends)
+                    }
+                    PlaneSection::Meets { points, in_plane } => (points, in_plane.iter().flat_map(|part| part.ends).collect::<Vec<Vec3>>()),
+                };
+                let along = along.into_iter().map(|q| Vec2::new((q - p).dot(way), (q - p).dot(w.along)));
+                met.extend(points.into_iter().chain(along).filter(|q| q.x >= -on && q.y >= low - on && q.y <= high + on).map(|q| q.x));
+            }
+            met.sort_by(f64::total_cmp);
+            // Where the run-on has left the part the curve is over: at once where its end is on the edge of it,
+            // or beside it.
+            let mut left = 0.0;
+            if met.first().is_some_and(|x| *x > on) {
+                let mut over = false;
+                for (dir, far) in [(w.along, high), (-w.along, -low)] {
+                    over |= body.face_hits_by_ray(a3(p), a3(dir))?.iter().any(|h| faces.contains(&h.face) && h.distance <= far + on);
+                }
+                if over {
+                    left = met.first().copied().unwrap_or(0.0);
+                }
+            }
+            if let Some(next) = met.iter().find(|x| **x > left + 8.0 * on) {
+                *room = Some(0.5 * (left + next));
+                stopped = true;
+            }
+        }
+    }
+    Ok(stopped.then_some(SplitTool::Curves3d { wires }))
 }
 
 /// Most points of one closed 3D curve the span of its sheet is measured at.
@@ -451,7 +518,8 @@ fn bounds_of_points(points: &[Vec3]) -> Option<([f64; 3], [f64; 3])> {
 
 /// One 3D curve swept along its direction: a patch for each segment, unbounded along the sweep
 /// where its surface is (a line's plane, an arc's cylinder) or over the curve's own span, and an
-/// open curve's ends continued along their tangents past `reach`. Each patch's normal points to
+/// open curve's ends continued along their tangents past `reach`, or as far as [`SweptCurve::run_on`]
+/// says. Each patch's normal points to
 /// the curve's left as the sweep sees it (the sweep crossed with the direction of travel).
 fn wire_patches(w: &SweptCurve, reach: &Aabb3) -> Result<Vec<Patch>> {
     use solidcore_ops::curve_sweep as cs;
@@ -474,8 +542,8 @@ fn wire_patches(w: &SweptCurve, reach: &Aabb3) -> Result<Vec<Patch>> {
         // part of its run): further for a tangent steep to the sweep.
         let far = cs::reach_past(lo, hi, a3(s0)).max(cs::reach_past(lo, hi, a3(s1)));
         let steep = || invalid("an end of the 3D split curve runs along the split direction");
-        let before = cs::run_on_across(a3(s0), a3(t0), dir, -far).map(v3).ok_or_else(steep)?;
-        let after = cs::run_on_across(a3(s1), a3(t1), dir, far).map(v3).ok_or_else(steep)?;
+        let before = cs::run_on_across(a3(s0), a3(t0), dir, -w.run_on[0].map_or(far, |room| room.min(far))).map(v3).ok_or_else(steep)?;
+        let after = cs::run_on_across(a3(s1), a3(t1), dir, w.run_on[1].map_or(far, |room| room.min(far))).map(v3).ok_or_else(steep)?;
         // An end line is lengthened; any other end gets a line added.
         match segs.first_mut() {
             Some(PathSeg::Line { a, .. }) => *a = before,
