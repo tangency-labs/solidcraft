@@ -154,3 +154,25 @@ fn deleting_a_component_takes_its_notes_and_annotation_planes() {
     assert_eq!(run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().len(), 4, "one step, which Undo brings back");
     assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"].as_array().unwrap().len(), 2);
 }
+
+/// #40210: a note's color is set, changed and taken away, each one undo step, and saved.
+#[test]
+fn a_note_keeps_its_color() {
+    let mut s = crate::session();
+    let id = run(&mut s, "note.add", json!({"anchor": [0, 0, 0], "text": "Deburr", "color": "red"}))["note"].clone();
+    run(&mut s, "note.add", json!({"anchor": [1, 0, 0], "text": "Plain"}));
+    let color = |s: &mut crate::Session, i: usize| run(s, "note.list", json!({}))["notes"][i].get("color").cloned();
+    assert_eq!((color(&mut s, 0), color(&mut s, 1)), (Some(json!("red")), None));
+    run(&mut s, "note.update", json!({"note": id, "color": "green"}));
+    run(&mut s, "note.update", json!({"note": id, "text": "Deburr all edges"}));
+    assert_eq!(color(&mut s, 0), Some(json!("green")), "a new text keeps the color");
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_str(&saved).unwrap());
+    assert_eq!(color(&mut reopened, 0), Some(json!("green")));
+    run(&mut s, "note.update", json!({"note": id, "color": "default"}));
+    assert_eq!(color(&mut s, 0), None);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(color(&mut s, 0), Some(json!("green")));
+    assert!(s.execute("note.update", &json!({"note": id, "color": "teal"})).is_err());
+    assert_eq!(color(&mut s, 0), Some(json!("green")));
+}

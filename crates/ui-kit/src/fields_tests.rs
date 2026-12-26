@@ -573,7 +573,7 @@ fn a_note_field_is_as_wide_as_asked_and_scrolls_a_long_note() {
             let (mut frame, mut field) = (Rect::NOTHING, Rect::NOTHING);
             raw_frame(&ctx, RawInput { time: Some(time), events, ..Default::default() }, |ui| {
                 assert!(ui.available_width() > 2.0 * WIDTH, "there is room for a frame that is too wide");
-                let shown = egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| note_field(ui, id, &mut value, "", WIDTH, HEIGHT).0.rect);
+                let shown = egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| note_field(ui, id, &mut value, "", None, WIDTH, HEIGHT).0.rect);
                 (frame, field) = (shown.response.rect, shown.inner);
             });
             (frame, field)
