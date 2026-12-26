@@ -58,6 +58,7 @@ pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, lo
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
+pub use offset_backend::{KeptRounds, kept_rounds_scope};
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
@@ -598,6 +599,7 @@ pub use point_path::PastFace;
 pub use point_path::PointPath;
 pub use point_path::PointPiece;
 pub use point_path::SpaceBezier;
+pub use point_path::Turning;
 pub use point_path::along_path;
 pub use point_path::curve_path;
 pub use point_path::edge_line;
@@ -609,6 +611,7 @@ pub use point_path::piece_spans;
 pub use point_path::point_path_outline;
 pub use point_path::point_path_points;
 pub use point_path::project_onto_face;
+pub use point_path::project_onto_face_with_turns;
 pub use point_path::project_past_face;
 pub use point_path::projection_folds;
 pub use point_path::projection_hidden;
@@ -627,7 +630,7 @@ pub use prism::offset_planar_regions;
 pub use prism::subtract_planar_openings;
 pub use prism::{
     BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
-    plane_section_regions, region_place, region_reach_lower, regions_overlap,
+    plane_section_regions, region_place, region_reach_lower, regions_overlap, section_measure,
 };
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
@@ -886,6 +889,7 @@ pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_relimited;
 pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_connected;
 pub use surfaces::loft_sheet_space_with_rails;

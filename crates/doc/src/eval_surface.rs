@@ -131,13 +131,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                 }
                 for (k, (i, found)) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)).enumerate() {
-                    let p = found.and_then(|k| ss.profiles_3d.get(k)).ok_or_else(|| {
+                    let (at, p) = found.and_then(|at| Some((at, ss.profiles_3d.get(at)?))).ok_or_else(|| {
                         DocError::Invalid(if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i)) {
                             format!("a 3D loop of this patch is no longer in sketch `{}`: edit the patch and pick its boundary again", ss.name)
                         } else {
                             format!("sketch {sk} has no 3D profile {i}")
                         })
                     })?;
+                    if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i) && crate::patch_loop_mostly_new(ss, l, at)) {
+                        append_warning(
+                            warning,
+                            format!(
+                                "most of the loop of this patch was drawn again in sketch `{}`: it uses the only loop there that fits; if that is another one, edit the patch and pick its boundary again",
+                                ss.name
+                            ),
+                        );
+                    }
                     made.push(kernel::patch_region(&p.plane, &p.region)?);
                 }
             }
@@ -376,19 +385,27 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round)
         }
-        FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend, picks_on_bodies, up } => {
+        FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, reference, flip, trim, extend, picks_on_bodies, up } => {
             let d = val(vals, distance, Kind::Length)?;
             if !(d.is_finite() && d > 0.0) {
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
             }
-            let two_sided = distance2.is_some() || angle.is_some();
-            if two_sided && up.is_some_and(|up| !crate::is_direction(up)) {
+            let by_up = f.kind.chamfers_by_up();
+            if by_up && up.is_some_and(|up| !crate::is_direction(up)) {
                 return Err(DocError::Invalid("Surface Chamfer: the up saved with it is not a direction: pick one of its surfaces again".into()));
             }
-            // In the frame the two are cut in, as the sewn body is.
-            let first = kernel::FirstFace { along: up.map(|[x, y, z]| Vec3::new(x, y, z)), flip: *flip };
+            // A surface is sewn before a solid's faces ([`round_to_faces`]), otherwise `a` before `b`
+            // ([`mutual_trim`]).
+            let place_of_a = usize::from(!st.body(&a.body).is_some_and(|m| m.body.is_surface()));
+            let sewn_from = match reference {
+                crate::ChamferReference::Upward => None,
+                crate::ChamferReference::First => Some(place_of_a),
+                crate::ChamferReference::Second => Some(1 - place_of_a),
+            };
+            // `up` is in the frame the two are cut in, as the sewn body is.
+            let first = kernel::FirstFace { along: up.map(|[x, y, z]| Vec3::new(x, y, z)), flip: *flip, sewn_from };
             let bevel = |body: &kernel::Body, seams: &[Vec<Vec3>], whole: bool| {
-                if two_sided && whole {
+                if by_up && whole {
                     one_reference_along_each_seam(body, seams, first)?;
                 }
                 super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, first)
@@ -1053,6 +1070,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // offset); the walls lean from there to the far end.
                 let d = val(vals, &extent.distance, Kind::Length)?;
                 let reach = if extent.direction == crate::Direction::Negative { -d } else { d };
+                extrude_within_reach([off, off + reach])?;
                 let regions = tapered_sheet_regions(&ss, profiles.as_ref(), curves)?;
                 let mut notes = Vec::new();
                 let corners = regions
@@ -1095,6 +1113,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => {
                     let d = val(vals, &extent.distance, Kind::Length)?;
                     let (a, b) = extent_sides(vals, extent, d, extent.direction, None)?;
+                    extrude_within_reach([a + off, b + off])?;
                     sheet_walls(&ss, &chains, a + off, b + off, *whole_curves)?
                 }
             };
@@ -1287,6 +1306,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             leave,
             sampled_ends,
             sampled_sections,
+            keep_between,
             rails_leaning,
             measured_spacing,
             measured_ends,
@@ -1294,6 +1314,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
             let homogeneous_spacing = !*measured_spacing;
             use kernel::Continuity::{G0, G1};
+            let keep_between = loft_keep_between(*keep_between, sections.len())?;
+            // Kept between two sections: only where the walls are skinned through the sections
+            // exactly, each section a line of its walls' surfaces.
+            let blended = |why: &str| -> Result<()> {
+                match keep_between {
+                    Some(_) => Err(DocError::Invalid(format!(
+                        "this surface loft cannot stop at an inner section: {why}, so the sections are not lines of its walls"
+                    ))),
+                    None => Ok(()),
+                }
+            };
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
             let planar = !in_space && sketch_only;
@@ -1334,6 +1365,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         "a surface loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
                     ));
                 }
+                if keep_between.is_some() {
+                    return Err(DocError::Invalid(
+                        "not supported yet: keeping the part between two sections of a surface loft along a centerline: keep the whole loft, or remove the centerline"
+                            .into(),
+                    ));
+                }
                 return surface_loft_along_centerline(doc, st, f, sections, line, planar, rails, *continuity, *stays_surface, homogeneous_spacing);
             }
             if space_connected && !connectors.is_empty() {
@@ -1341,6 +1378,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let points = space_connector_points(doc, st, f, sections, connectors)?;
                 let body =
                     kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced, homogeneous_spacing).map_err(space_connected_failure)?;
+                let body = loft_kept_between(body, keep_between, &secs)?;
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
                 stays_a_surface(st, *stays_surface);
@@ -1364,6 +1402,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
                     let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown, homogeneous_spacing, !*measured_ends)?;
+                    let body = planar_loft_kept_between(body, keep_between, &secs)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
                     let traced = crate::lineage::SectionRoles {
                         sections: sketches.iter().zip(&loops).map(|(s, lp)| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
@@ -1424,6 +1463,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     // answer, the blend still builds them, saying why. A stop is passed on.
                     Err(e) => {
                         let note = space_loft_blend_note(e)?;
+                        blended(&note)?;
                         loft_blend(st, f, sections, *continuity, *crown, doc)?;
                         append_warning(
                             warning,
@@ -1435,12 +1475,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         return Ok(());
                     }
                 };
+                let body = loft_kept_between(body, keep_between, &secs)?;
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
             }
             if !plain && tangent_end.is_none() {
+                blended("its sections are blended through points sampled along them")?;
                 loft_blend(st, f, sections, *continuity, *crown, doc)?;
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
@@ -1461,6 +1503,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if !pair.iter().all(|(_, chain)| kernel::loft_section_closed(chain)) {
                     // Open sections still use the frame construction. A closed pair,
                     // on the other hand, must never be rebuilt from sampled points.
+                    blended("its sections are blended through points sampled along them")?;
                     loft_blend(st, f, sections, *continuity, *crown, doc)?;
                     stays_a_surface(st, *stays_surface);
                     return Ok(());
@@ -1482,6 +1525,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // off, each wall along its skinned surface's normal, as designs saved before it.
                 kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
             };
+            let body = planar_loft_kept_between(body, keep_between, &secs)?;
             // Each wall named by the section curves it runs between, as a loft's sides are.
             let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
             let traced = crate::lineage::SectionRoles {
@@ -1694,6 +1738,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
         _ => Err(DocError::Invalid("not a surface feature".into())),
     }
+}
+
+/// A Surface Loft's `keep_between` checked against its `count` sections: `None` for none, or
+/// for the first and the last section (the whole loft, nothing to cut).
+fn loft_keep_between(keep: Option<[usize; 2]>, count: usize) -> Result<Option<[usize; 2]>> {
+    match keep {
+        None => Ok(None),
+        Some([a, b]) if a < b && b < count => Ok(((a, b) != (0, count - 1)).then_some([a, b])),
+        Some([a, b]) => Err(DocError::Invalid(format!(
+            "a surface loft keeps the part between two of its {count} sections, the first before the second, counted from 0: not sections {a} and {b}"
+        ))),
+    }
+}
+
+/// `body`, a loft through the sections `secs`, kept between the two `keep` names.
+fn loft_kept_between(body: kernel::Body, keep: Option<[usize; 2]>, secs: &[kernel::SpaceLoftSection]) -> Result<kernel::Body> {
+    match keep {
+        Some(keep) => Ok(kernel::loft_sheet_relimited(&body, secs, keep)?),
+        None => Ok(body),
+    }
+}
+
+/// [`loft_kept_between`] for a loft through planar sections.
+fn planar_loft_kept_between(body: kernel::Body, keep: Option<[usize; 2]>, secs: &[(Plane, Vec<Seg2>)]) -> Result<kernel::Body> {
+    if keep.is_none() {
+        return Ok(body);
+    }
+    let sections: Vec<kernel::SpaceLoftSection> =
+        secs.iter().map(|(plane, segs)| kernel::SpaceLoftSection::Planar { plane: *plane, segs: segs.clone() }).collect();
+    loft_kept_between(body, keep, &sections)
 }
 
 /// A surface extrude to a curved or slanted face runs its walls out further, each time
@@ -2486,14 +2560,15 @@ fn seam_point(p: Vec3) -> String {
 }
 
 /// A two-sided Surface Chamfer (`distance` along the reference surface, `distance2` or `angle` on
-/// the other) of the seams of `sewn` (each its edges' middles), refused where the reference
-/// surface would change partway along a seam. The reference is chosen at each edge by `first` (the
+/// the other) whose `reference` is upward, of the seams of `sewn` (each its edges' middles),
+/// refused where the reference surface would change partway along a seam. The reference is chosen at each edge by `first` (the
 /// face whose normal there points most upward, the design's +Z when the chamfer was made, most
 /// downward with `flip`, as the chamfer builds it: [`kernel::sewn_seam_changing_chamfer_side`]);
 /// along a seam that crosses faces leaning in turn more and less than the other surface's, it
 /// would be one surface at some edges and the other at the rest, the two distances swapping sides
 /// partway along. Which way a sewn face points is the stitch's choice, so such a swap is no result
-/// to build: the seam is refused, naming it, and an equal bevel (`distance` alone) builds it.
+/// to build: the seam is refused, naming it, and an equal bevel (`distance` alone) builds it, as
+/// does a `reference` that names the surface.
 fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], first: kernel::FirstFace) -> Result<()> {
     let Some(k) = kernel::sewn_seam_changing_chamfer_side(sewn, seams, first)? else { return Ok(()) };
     let at = seams.get(k).and_then(|seam| seam.first()).map(|p| seam_point(*p)).unwrap_or_default();
@@ -2501,7 +2576,7 @@ fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], first
     Err(DocError::Invalid(format!(
         "Surface Chamfer: along the seam through {at} mm the reference surface (the one whose normal points most {way}, chosen at each \
          edge of the seam) is one surface at some edges and the other at the rest, so the two distances would swap sides partway along \
-         the seam: give `distance` alone for an equal bevel, which builds it"
+         the seam: give `distance` alone for an equal bevel, which builds it, or set `reference` to first or second"
     )))
 }
 
