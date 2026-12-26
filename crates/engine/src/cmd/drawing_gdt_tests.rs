@@ -3320,6 +3320,15 @@ fn a_datum_not_found_leaves_self_datum_unchecked_and_choices_bring_the_model_up_
     let unchecked = checked["unchecked"].as_array().unwrap();
     assert_eq!((unchecked.len(), &unchecked[0]["rule"], &unchecked[0]["object"]["id"]), (1, &json!("self_datum"), &frame), "{checked}");
     assert!(unchecked[0]["why"].as_str().unwrap().contains("datum B"), "{checked}");
+    // Without datum A the frame names a letter that is missing, which is a finding and nothing unchecked.
+    // What can't be told of B still is.
+    let [a, b] = ["A", "B"].map(|l| s.doc.annotations.planes[0].datums.iter().find(|d| d.letters == l).unwrap().id);
+    for (gone, untold) in [(a, checked["unchecked"].clone()), (b, Value::Null)] {
+        run(&mut s, "annotation.datum.delete", json!({"datum": gone}));
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert!(checked["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "missing_datum"), "{checked}");
+        assert_eq!(checked["unchecked"], untold, "{checked}");
+    }
 
     run(&mut s, "sketch.edit", json!({"sketch": sketch}));
     run(&mut s, "sketch.drag", json!({"entity": format!("{line}.end"), "from": [40, 100], "to": [45, 103], "live": true}));
