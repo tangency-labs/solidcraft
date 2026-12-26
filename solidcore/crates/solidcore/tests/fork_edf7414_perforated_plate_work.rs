@@ -445,6 +445,89 @@ fn plate_cut_solves_no_proto_vertex_that_has_proto_edges() {
     assert_eq!(solves, (0, 0));
 }
 
+/// Not the fork's: the solid plate, 12 thick, minus `n` x `n` hexagonal prisms through it on
+/// the 20 mm pitch (corners at radius 4), in one `boolean_lists` call with SolidCraft's fixes:
+/// checks the cut (six walls for each hole, three edges for each wall, the exact volume) and
+/// returns the plane faces it boxed for the plane strip test
+/// ([`solidcore::kernel::WorkCounters::plane_strip_boxes`]).
+fn hexagon_cut_boxes(n: u32) -> u64 {
+    use solidcore::eval::Frame;
+    use solidcore::math::Point2;
+    use solidcore::prism::extrude::extrude_region;
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (w, thick, radius) = (PITCH * f64::from(n), 12.0, 4.0);
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), w, w, thick).unwrap();
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let mut tools = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (PITCH * (f64::from(i) + 0.5), PITCH * (f64::from(j) + 0.5));
+            let corners: Vec<Point2> = (0..6)
+                .map(|c| {
+                    let (sin, cos) = det::sin_cos(f64::from(c) * PI / 3.0);
+                    Point2::new(x + radius * cos, y + radius * sin)
+                })
+                .collect();
+            let outer = Loop2 {
+                segs: (0..6)
+                    .map(|c| Seg2::Line {
+                        a: corners[c],
+                        b: corners[(c + 1) % 6],
+                    })
+                    .collect(),
+            };
+            let cell = Region2 {
+                outer,
+                holes: Vec::new(),
+            };
+            tools.push(extrude_region(&mut k, &frame, &cell, -1.0, thick + 1.0).unwrap());
+        }
+    }
+    let holes = (n * n) as usize;
+    k.work_counters.reset();
+    let mut cut = boolean_lists(&mut k, &[plate], &[], &tools, &[], 3)
+        .unwrap()
+        .breps;
+    let boxes = k.work_counters.plane_strip_boxes();
+    assert_eq!(cut.len(), 1);
+    let cut = &mut cut[0];
+    assert_eq!(p1::faces(cut, None).unwrap().len(), 6 * holes + 6);
+    assert_eq!(p1::edges(cut, None).unwrap().len(), 18 * holes + 12);
+    let volume = brep_volume_default(&k, cut, 1e-6).unwrap();
+    // a regular hexagon with corners at radius r covers 3 sqrt(3) / 2 r^2
+    let hexagon = 1.5 * 3.0_f64.sqrt() * radius * radius;
+    let exact = thick * (w * w - holes as f64 * hexagon);
+    println!("plate minus {holes} hexagons: volume {volume:.6}, exact {exact:.6}");
+    println!("  {boxes} plane faces boxed for the strip test");
+    assert!(
+        (volume - exact).abs() <= 1e-6 * exact,
+        "volume {volume}, exact {exact}"
+    );
+    boxes
+}
+
+/// Each wall of a cell copied into the plate is asked whether it is a strip along one of the
+/// plate's plane faces, the walls copied before it among them. It can only be one along a
+/// plane every corner of it lies on within the tolerance, and no wall here has such a face, so
+/// none is boxed: 0 and 0. Boxing every face that crosses the wall's plane and faces its way
+/// first boxed two of the six walls of each hole copied before, about 6 N^2 for N holes, so
+/// a body perforated many times took longer for every cell it already had
+/// (tangency-labs/solidcraft#33108).
+#[test]
+fn a_hexagon_cut_boxes_no_wall_that_is_no_strip() {
+    let boxes = [3, 6].map(hexagon_cut_boxes);
+    assert_eq!(boxes, [0, 0]);
+}
+
 // ---- the plate as a solid, cut a group of holes at a time ---------------------------------
 
 /// The solid version, as SolidCraft cuts a pattern of holes: a 2 mm plate with `n` x `n`

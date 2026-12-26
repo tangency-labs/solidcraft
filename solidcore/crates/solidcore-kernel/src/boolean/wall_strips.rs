@@ -661,7 +661,6 @@ fn plane_strip_witness(
     let size = vertices
         .iter()
         .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
-    let own_box = crate::query::api_queries::face_bounding_box(k, source, f, false)?;
     for g in bp1::faces(opposite, None)? {
         let Some((origin, normal)) = outward_plane(opposite, g)? else {
             continue;
@@ -674,6 +673,18 @@ fn plane_strip_witness(
         if own.cross(normal).length() <= PARALLEL || own.dot(normal) <= 0.0 {
             continue;
         }
+        let size = size.max(origin.max_dimension());
+        let offset = |p: &Point3| (*p - origin).dot(normal);
+        // every vertex within the intersection tolerance of the plane: read before any box, as
+        // it turns down nearly every face of a body with many (in a perforated box, each new
+        // cell's walls boxed the walls of every cell cut before it, #33108)
+        if !vertices
+            .iter()
+            .all(|p| within_contact_tol(offset(p).abs(), reach, size))
+        {
+            continue;
+        }
+        let offsets: Vec<f64> = vertices.iter().map(offset).collect();
         // the planes part across the two faces by more than the intersection tolerance: two
         // planes whose gap changes by less over both faces' box stand within the tolerance of
         // each other everywhere either face reaches, the coincident case of §5, not a crossing
@@ -681,20 +692,12 @@ fn plane_strip_witness(
         // 80 mm, are 1e-5 apart at most: taken for a strip, the ring's rib side took the class
         // of a point past the tube's and the union deleted it,
         // `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`)
+        k.work_counters.add_plane_strip_box();
+        let own_box = crate::query::api_queries::face_bounding_box(k, source, f, false)?;
         let bounds = crate::query::api_queries::face_bounding_box(k, opposite, g, false)?;
         let gap = own.cross(normal).length() * bounds.union(&own_box).size().length();
         // (a NaN gap is not proved to part)
         if gap.is_nan() || gap <= reach {
-            continue;
-        }
-        let size = size.max(origin.max_dimension());
-        let offset = |p: &Point3| (*p - origin).dot(normal);
-        let offsets: Vec<f64> = vertices.iter().map(offset).collect();
-        // every vertex within the intersection tolerance of the plane
-        if !offsets
-            .iter()
-            .all(|d| within_contact_tol(d.abs(), reach, size))
-        {
             continue;
         }
         // an edge on the plane: the crossing (the longest, where the face has more)
