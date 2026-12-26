@@ -29,7 +29,9 @@ use super::read::{
     arc_before_line, circular_boundary, planar_curves, planar_curves_within, planar_pieces,
     PlanarPiece, Run, NET_WORK,
 };
-use super::sheet::{parallel_faces, region_loops, sheet_regions, weld_lines};
+use super::sheet::{
+    close_short_steps, parallel_faces, region_loops, sheet_regions, weld_lines, LoopWithData,
+};
 use crate::boolean::api_brep::{boolean_2d, Boolean2dOutcome};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::eval::Frame;
@@ -1992,6 +1994,77 @@ fn a_plate_bounded_by_a_weighted_cubic_has_its_flat_faces_read() {
         let area = f.regions[0].outer.signed_area().unwrap().value;
         assert!((area - want).abs() < 1e-9, "{area}, closed form {want}");
     }
+}
+
+/// A step shorter than the tolerance (`d` = 2⁻¹⁷ mm, under 1e-5) closed beside a rational cubic of
+/// weights 1, 2, 4, 8. Its end at the step is carried across and the control next to it goes the
+/// same way, so it leaves along the same leg at the same speed, `3 (w₁ / w₀) (p₁ − p₀)`; the other
+/// two controls and every weight stay. With the step from (8, 0) up to its start (8, d), the start
+/// goes to (8, 0) and (9, 2) to (9, 2 − d), and its middle, where the controls weigh 1, 6, 12 and 8
+/// of 27, goes down by 7 d / 27. Run the other way the loop has the step at the piece's end, and
+/// closes to the same loop run the other way. Between two rational pieces each comes halfway.
+/// All coordinates are sums of small integers and powers of two, so exact.
+#[test]
+fn a_short_step_beside_a_rational_piece_is_closed_along_its_tangent() {
+    let d = 1.0 / 131_072.0;
+    let rational = |c: [(f64, f64); 4], weights: [f64; 4]| {
+        let (mut q, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        for ((slot, (x, y)), (weight, k)) in q.iter_mut().zip(c).zip(w.iter_mut().zip(weights)) {
+            (*slot, *weight) = (p(x, y), k);
+        }
+        Seg2::Rational { n: 3, p: q, w }
+    };
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+        a: p(a.0, a.1),
+        b: p(b.0, b.1),
+    };
+    let weights = [1.0, 2.0, 4.0, 8.0];
+    let (bottom, step) = (line((0.0, 0.0), (8.0, 0.0)), line((8.0, 0.0), (8.0, d)));
+    let (top, left) = (line((8.0, 6.0), (0.0, 6.0)), line((0.0, 6.0), (0.0, 0.0)));
+    let given = rational([(8.0, d), (9.0, 2.0), (7.0, 4.0), (8.0, 6.0)], weights);
+    let want = rational(
+        [(8.0, 0.0), (9.0, 2.0 - d), (7.0, 4.0), (8.0, 6.0)],
+        weights,
+    );
+    let closed = |segs: Vec<Seg2>| {
+        let data = (0..segs.len()).collect();
+        let mut lp = LoopWithData {
+            boundary: Loop2 { segs },
+            data,
+        };
+        close_short_steps(&mut lp, 1e-5);
+        lp
+    };
+
+    let at_start = closed(vec![bottom, step, given, top, left]);
+    assert_eq!(at_start.boundary.segs, [bottom, want, top, left]);
+    assert_eq!(at_start.data, [0, 2, 3, 4]);
+    let moved = given.point_at(0.5) - want.point_at(0.5);
+    assert!(
+        moved.x.abs() < 1e-13 && (moved.y - 7.0 * d / 27.0).abs() < 1e-13,
+        "{moved:?}"
+    );
+
+    let round = Loop2 {
+        segs: vec![bottom, step, given, top, left],
+    };
+    let at_end = closed(round.reversed().segs);
+    assert_eq!(at_end.boundary, at_start.boundary.reversed());
+    assert_eq!(at_end.data, [0, 1, 2, 4]);
+
+    let before = [(0.0, 0.0), (2.0, -2.0), (5.0, -1.0), (8.0, 0.0)];
+    let between = closed(vec![rational(before, weights), step, given, top, left]);
+    let h = 0.5 * d;
+    let carried = [(0.0, 0.0), (2.0, -2.0), (5.0, h - 1.0), (8.0, h)];
+    assert_eq!(
+        between.boundary.segs,
+        [
+            rational(carried, weights),
+            rational([(8.0, h), (9.0, 2.0 - h), (7.0, 4.0), (8.0, 6.0)], weights),
+            top,
+            left,
+        ]
+    );
 }
 
 #[test]
