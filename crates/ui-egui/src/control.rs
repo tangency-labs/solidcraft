@@ -1450,7 +1450,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         // What is selected, described for an agent (the MCP server adds it to every reply).
         "document.selection" => ok(document_selection(app, in_chat_turn)),
         // A host that keeps the files itself (an editing embed, #8517).
-        "document.export" => wrap(crate::documents::export(&mut app.session)),
+        "document.export" => {
+            // As a save, it has the part where a release still computing puts it.
+            crate::joint_drag::land(app);
+            wrap(crate::documents::export(&mut app.session))
+        }
         "document.import" => wrap(crate::documents::import(app, p)),
         "document.saved" => wrap(crate::documents::saved(&mut app.session, p)),
         "document.close" => wrap(crate::documents::close_clean(app, p)),

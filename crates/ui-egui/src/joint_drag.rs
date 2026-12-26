@@ -2014,6 +2014,53 @@ mod tests {
         assert!((top - shown_y).abs() < 1e-3, "{top} for {shown_y}");
     }
 
+    /// What an agent or a host takes of the shown design has the part where it was let go too: an
+    /// export computed off the window thread, and the design's own text.
+    #[test]
+    fn an_export_of_the_shown_design_has_a_slow_release() {
+        for off_thread in [true, false] {
+            let (mut h, _, _, shown_y, gate) = computing_release();
+            gate.send(()).unwrap();
+            h.app.preferences.agent_off_thread = off_thread;
+            let path = h.dir.join("arm.stl").to_string_lossy().into_owned();
+            let export = json!({"command": "file.export_stl", "params": {"path": path}, "animate": false});
+            let reply = h.call_queued("engine.execute", export).0;
+            assert_eq!(reply["ok"], true, "{reply}");
+            let mut read = solidcraft_engine::Session::default();
+            read.execute("doc.open", &json!({"path": path})).unwrap();
+            let top = read.world_state().unwrap().bodies.iter().map(|b| b.mesh().bounds().max.y).fold(f64::NEG_INFINITY, f64::max);
+            assert!((top - shown_y).abs() < 1e-3, "off the window thread {off_thread}: {top} for {shown_y}");
+        }
+        let (mut h, end, _, _, gate) = computing_release();
+        gate.send(()).unwrap();
+        let arm = occurrence(&h, "Arm");
+        let reply = h.call_queued("document.export", json!({})).0;
+        let design = solidcraft_engine::io::read_design(reply["result"]["text"].as_str().unwrap().as_bytes()).unwrap();
+        assert!(apply_point(&joints::occurrence_world(&design, arm), end).dist(end) > 1.0, "the design's text");
+    }
+
+    /// An agent's Save All leaves a design outside its folders alone: its release goes on
+    /// computing, and can still be cancelled.
+    #[test]
+    fn a_save_all_leaves_a_slow_release_outside_its_folders_computing() {
+        let (mut h, _, _, _, _gate) = computing_release();
+        let outside = h.dir.join("outside");
+        let inside = h.dir.join("inside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        h.app.session.path = Some(outside.join("arm.sc").to_string_lossy().into_owned());
+        h.app.session.mark_saved();
+        put_behind(&mut h);
+        let mut save = json!({"command": "file.save_all", "params": {}, "allow_paths": [inside]});
+        let reply = h.call_queued("engine.execute", save.clone()).0;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.docs.background_mut().next().unwrap().jobs.has_release(), "left computing");
+        save["allow_paths"] = json!([outside]);
+        let reply = h.call_queued("engine.execute", save).0;
+        assert_eq!(reply["result"]["saved_count"], 1, "{reply}");
+        assert!(!h.app.docs.background_mut().next().unwrap().jobs.has_release());
+    }
+
     /// The copy kept when no file dialog can be made has the part where it was let go, for the
     /// design shown and one behind it, and so does the copy left by Don't Save.
     #[test]

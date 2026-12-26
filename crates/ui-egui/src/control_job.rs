@@ -2134,6 +2134,11 @@ impl SolveApp {
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+        // A file has the part where a release still computing puts it.
+        if writes_file {
+            crate::joint_drag::land(self);
+        }
         let mut copy = copy_session_for_read(&self.session, id);
         if let Some(level) = level {
             copy.param_check = level;
@@ -2166,7 +2171,6 @@ impl SolveApp {
             Some(reply)
         });
         let Some(rx) = rx else { return Some(req) };
-        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         let job = ControlJob {
             label: label(self, id),
             req,

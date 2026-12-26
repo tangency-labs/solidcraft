@@ -943,9 +943,15 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
     started > 0
 }
 
-/// Land the releases still computing for designs behind the shown one, before all are saved.
+/// Land the releases still computing for designs behind the shown one, before all are saved. One
+/// outside the folders of the agent asking, which its save skips, goes on computing.
 pub(crate) fn land_behind(app: &mut SolveApp) {
-    let refused: Vec<_> = app.docs.background_mut().filter_map(|slot| crate::joint_drag::land_behind(slot).err()).collect();
+    let refused: Vec<_> = app
+        .docs
+        .background_mut()
+        .filter(|slot| solidcraft_engine::save_all_skip_reason(&slot.session) != Some("outside_allowed_paths"))
+        .filter_map(|slot| crate::joint_drag::land_behind(slot).err())
+        .collect();
     if let Some(e) = refused.into_iter().next() {
         app.set_status(crate::friendly_error("joint.reach", &e), true);
     }
