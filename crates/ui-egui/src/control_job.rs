@@ -219,6 +219,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.classify_points",
     // The same classification, then the closest point on every face, for each point asked.
     "inspect.distance_to_body",
+    // The nearest of every face to a point, then the values there.
+    "inspect.value_at",
     // Every hole of every body, and the screws fitted in them.
     "inspect.hole_stacks",
     "inspect.fastener_rationalize",
@@ -439,6 +441,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "assembly.mass_properties"
             | "inspect.compare"
             | "inspect.classify_points"
+            | "inspect.value_at"
             | "inspect.hole_stacks"
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
@@ -3870,7 +3873,15 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
+        for read in [
+            "model.edges",
+            "model.faces",
+            "model.select",
+            "inspect.machinability",
+            "inspect.center_of_mass",
+            "inspect.value_at",
+            "assembly.mass_properties",
+        ] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
     }

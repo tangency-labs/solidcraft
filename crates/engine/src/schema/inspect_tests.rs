@@ -8,6 +8,7 @@ use super::{
     CommandsParams, DescribeParams, DistanceToBodyParams, DistanceToBodyResult, DocInfoParams, DocInfoResult, DocumentInspectParams,
     DocumentInspectResult, DocumentRevisionParams, MaterialAssignParams, MaterialAssignResult, MaterialListParams, MaterialListResult, MeasureParams,
     MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelThreads, ModelThreadsParams, RevisionResult, SketchInspectParams, SketchInspected,
+    ValueAtParams, ValueAtResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -19,6 +20,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BodyListParams>(), &["body"]);
     assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "face", "points"]);
     assert_keys(input_schema_for::<DistanceToBodyParams>(), &["body", "points"]);
+    assert_keys(input_schema_for::<ValueAtParams>(), &["at", "body", "pull", "values"]);
     assert_keys(input_schema_for::<ModelThreadsParams>(), &[]);
     assert_keys(input_schema_for::<BodyFeaturesParams>(), &["body"]);
     assert_keys(input_schema_for::<ColoredComponentsParams>(), &["enabled"]);
@@ -1615,6 +1617,177 @@ fn distance_to_body_refuses_mesh_and_open_surface_bodies() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "surface.patch", json!({"sketch":"S", "body_name":"Sheet"}));
     assert!(matches!(s.execute(id, &json!({"body":"Sheet", "points":[[1,1,1]]})), Err(crate::EngineError::BadParams { .. })));
+}
+
+/// `inspect.value_at` of both values, checked against its output schema.
+fn value_at(s: &mut Session, body: &str, at: impl Into<[f64; 3]>, pull: Value) -> Value {
+    let id = "inspect.value_at";
+    let r = run(s, id, json!({"body": body, "at": at.into(), "values": ["draft", "curvature"], "pull": pull}));
+    matches::<ValueAtResult>(id, &r, false);
+    assert_eq!((r["body"].as_str(), r["exact"].as_bool()), (Some(body), Some(true)));
+    r
+}
+
+/// The larger and the smaller principal curvature of a reply, and its smallest radius.
+fn curvature(r: &Value) -> [f64; 3] {
+    let c = &r["curvature"];
+    [num(&c["max_per_mm"]), num(&c["min_per_mm"]), num(&c["min_radius_mm"])]
+}
+
+/// A cylinder of diameter 20 is bent by 1/10 round its axis and by 0 along it: R 10 at every
+/// point. The middles of the display mesh's triangles lie up to a chord inside it, at each display
+/// quality another one; every one is read on the exact face, with the same values. One fixed point
+/// gives the same reply, to the last digit, whichever quality is set.
+#[test]
+fn value_at_reads_a_cylinder_between_mesh_corners_at_every_display_quality() {
+    use solidcraft_doc::display_quality::{DisplayQuality, set_current};
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "solid.cylinder", json!({"radius":10, "height":40, "body_name":"Shaft"}));
+    let before = s.design_token();
+    let mut deepest = 0.0_f64;
+    let mut fixed = Vec::new();
+    for quality in DisplayQuality::ALL {
+        set_current(quality);
+        fixed.push(value_at(&mut s, "Shaft", [7.0, 7.0, 13.0], json!([0, 0, 1])));
+        let mesh = s.model.state().body("Shaft").unwrap().plan_mesh_at(quality).unwrap();
+        let radius = |p: cad_values::Vec3| p.x.det_hypot(p.y);
+        let middles = mesh.triangles.iter().map(|t| t.map(|i| mesh.positions[i as usize])).filter(|t| t[0].z != t[1].z || t[1].z != t[2].z);
+        let middles: Vec<_> = middles.map(|[a, b, c]| (a + b + c) * (1.0 / 3.0)).collect();
+        assert!(middles.len() >= 24, "{quality:?}: {} triangles on the side", middles.len());
+        for p in middles.iter().step_by(middles.len().div_ceil(12)) {
+            deepest = deepest.max(10.0 - radius(*p));
+            let r = value_at(&mut s, "Shaft", *p, json!([0, 0, 1]));
+            let [max, min, tightest] = curvature(&r);
+            assert!((max - 0.1).abs() < 1e-9 && min.abs() < 1e-9 && (tightest - 10.0).abs() < 1e-7, "{quality:?}: {r}");
+            let on = crate::params::vec3(&r["at"]).unwrap();
+            // The nearest point of the cylinder is the one straight out from the axis.
+            let out = 10.0 / radius(*p);
+            assert!((on - cad_values::Vec3::new(p.x * out, p.y * out, p.z)).len() < 1e-7, "{r} from {p:?}");
+            let normal = crate::params::vec3(&r["normal"]).unwrap();
+            assert!((normal - cad_values::Vec3::new(on.x, on.y, 0.0) * 0.1).len() < 1e-7 && num(&r["draft_deg"]).abs() < 1e-7, "{r}");
+        }
+    }
+    set_current(DisplayQuality::Normal);
+    assert!(fixed.windows(2).all(|pair| pair[0] == pair[1]), "{fixed:?}");
+    assert!(deepest > 0.01, "points off the face were read: {deepest}");
+    assert_eq!(s.design_token(), before);
+}
+
+/// A ball of radius 10 is bent by 1/10 every way; a flat face is not bent and has no radius; the
+/// wall of a bore of radius 4 is bent round the hole, away from the material, by -1/4.
+#[test]
+fn value_at_reads_a_ball_a_flat_face_and_a_bore() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "solid.sphere", json!({"radius":10, "center":[100,0,0], "body_name":"Ball"}));
+    run(&mut s, "solid.box", json!({"length":20, "width":20, "height":20, "body_name":"Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius":4, "height":20, "base":[10,10,0], "operation":"cut", "targets":["Block"]}));
+    for [x, y, z] in [[0.6, 0.0, 0.8], [-0.48, 0.64, 0.6], [0.0, -0.8, -0.6], [1.0, 0.0, 0.0]] {
+        // Half a millimetre inside the ball.
+        let r = value_at(&mut s, "Ball", [100.0 + 9.5 * x, 9.5 * y, 9.5 * z], json!("Z"));
+        let [max, min, tightest] = curvature(&r);
+        assert!((max - 0.1).abs() < 1e-9 && (min - 0.1).abs() < 1e-9 && (tightest - 10.0).abs() < 1e-7, "{r}");
+        // The normal is the radius' direction, so its rise is the sine of the draft.
+        assert!((num(&r["draft_deg"]) - z.det_asin().to_degrees()).abs() < 1e-7, "{r}");
+    }
+    let r = value_at(&mut s, "Block", [3, 4, 20].map(f64::from), json!([0, 0, 5]));
+    assert_eq!(r["curvature"], json!({"max_per_mm": 0.0, "min_per_mm": 0.0, "min_radius_mm": null}));
+    assert_eq!((&r["normal"], &r["at"]), (&json!([0.0, 0.0, 1.0]), &json!([3.0, 4.0, 20.0])), "{r}");
+    assert!((num(&r["draft_deg"]) - 90.0).abs() < 1e-9, "{r}");
+    let r = value_at(&mut s, "Block", [14, 10, 7].map(f64::from), json!("Z"));
+    let [max, min, tightest] = curvature(&r);
+    assert!(max.abs() < 1e-9 && (min + 0.25).abs() < 1e-9 && (tightest - 4.0).abs() < 1e-7, "{r}");
+    let face = &listed_faces(&mut s, "Block")[r["face"].as_u64().unwrap() as usize];
+    assert!((num(&face["cylinder"]["radius"]) - 4.0).abs() < 1e-9, "{face}");
+    // Only what is asked for is read, and the pull is +Z when none is given.
+    let id = "inspect.value_at";
+    let r = run(&mut s, id, json!({"body":"Block", "at":[3,4,20], "values":["draft"], "pul":[1,0,0]}));
+    matches::<ValueAtResult>(id, &r, true);
+    assert!(r.get("curvature").is_none() && (num(&r["draft_deg"]) - 90.0).abs() < 1e-9, "{r}");
+    let r = run(&mut s, id, json!({"body":"Block", "at":[3,4,20], "values":["curvature"]}));
+    assert!(r.get("draft_deg").is_none() && r.get("note").is_none() && r["curvature"].is_object(), "{r}");
+}
+
+/// The walls of a 40 by 30 block drawn in by 3° as it rises have 3° of draft to +Z everywhere,
+/// and -3° with the pull turned round; so has the placed copy, read where it is.
+#[test]
+fn value_at_reads_the_draft_of_a_tapered_wall_for_both_pulls() {
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let part = run(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[40,30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Base", "distance":20, "taper":-3, "body_name":"Housing"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":part["component"], "translate":[100,0,0]}));
+    let slope = 3.0_f64.to_radians().det_tan();
+    for (body, shift) in [("Housing", 0.0), ("Housing (Part:2)", 100.0)] {
+        for z in [1.0, 10.0, 19.0] {
+            let inset = z * slope;
+            for at in [[shift + inset, 12.0, z], [shift + 40.0 - inset, 20.0, z], [shift + 7.0, inset, z], [shift + 33.0, 30.0 - inset, z]] {
+                for (pull, draft) in [([0, 0, 1], 3.0), ([0, 0, -1], -3.0)] {
+                    let r = value_at(&mut s, body, at, json!(pull));
+                    assert!((num(&r["draft_deg"]) - draft).abs() < 1e-6, "{pull:?}: {r}");
+                    assert_eq!(r["curvature"]["min_radius_mm"], Value::Null, "{r}");
+                }
+            }
+        }
+    }
+}
+
+/// The tip of a cone looks no way: no normal, no draft and no curvature there, and a note.
+#[test]
+fn value_at_says_where_a_face_has_no_direction() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius":10, "height":15, "body_name":"Cone"}));
+    let r = value_at(&mut s, "Cone", [0, 0, 15].map(f64::from), json!("Z"));
+    assert!(r["normal"].is_null() && r.get("draft_deg").is_none() && r.get("curvature").is_none(), "{r}");
+    assert!(r["note"].as_str().is_some_and(|why| why.contains("no normal")), "{r}");
+    // Half way up, at radius 5: the wall leans in by the angle whose tangent is 10/15.
+    let r = value_at(&mut s, "Cone", [5.0, 0.0, 7.5], json!("Z"));
+    let half = (10.0_f64 / 15.0).det_atan();
+    assert!((num(&r["draft_deg"]) - half.to_degrees()).abs() < 1e-7, "{r}");
+    // Round the axis the radius along the normal is 5 / cos(half angle).
+    assert!((curvature(&r)[2] - 5.0 / half.det_cos()).abs() < 1e-7, "{r}");
+}
+
+#[test]
+fn value_at_refuses_what_it_cannot_read_with_a_reason_in_every_mode() {
+    let id = "inspect.value_at";
+    let refused = |s: &mut Session, params: &Value| match s.execute(id, params) {
+        Err(crate::EngineError::BadParams { msg, .. }) => msg,
+        other => panic!("{params}: {other:?}"),
+    };
+    let both = json!(["draft", "curvature"]);
+    let bad = [
+        (json!({"body":"Block", "at":[5,5,15], "values":both}), "5.000 mm"),
+        (json!({"body":"Block", "at":[5,5,5], "values":both}), "5.000 mm"),
+        (json!({"body":"Block", "at":[5,5,110], "values":both}), "100.000 mm"),
+        (json!({"body":"Block", "at":[5,5,2010], "values":both}), "at least 2000 mm"),
+        (json!({"body":"Block", "at":[0,0,-9e8], "values":both}), "at least 900000000 mm"),
+        (json!({"body":"missing", "at":[5,5,10], "values":both}), "no body `missing`"),
+        (json!({"body":"", "at":[5,5,10], "values":both}), "`body`"),
+        (json!({"body":"Block", "at":[5,5,10], "values":["thickness"]}), "thickness"),
+        (json!({"body":"Block", "at":[5,5,10], "values":[]}), "`values`"),
+        (json!({"body":"Block", "at":[5,5,10]}), "`values`"),
+        (json!({"body":"Block", "at":[5,5,10], "values":both, "pull":[0,0,0]}), "`pull` must be"),
+        (json!({"body":"Block", "at":[5,5,10], "values":both, "pull":[1e300,0,0]}), "`pull` must be"),
+        (json!({"body":"Block", "at":[5,5,10], "values":both, "pull":[f64::NAN,0,1]}), "`pull` must be"),
+        (json!({"body":"Block", "at":[5,f64::NAN,10], "values":both}), "`at` must be a point"),
+        (json!({"body":"Block", "at":[5,1e300,10], "values":both}), "`at` must be a point"),
+        (json!({"body":"Block", "at":[5,5], "values":both}), "`at` must be a point"),
+    ];
+    for mode in ParamCheck::ALL {
+        let mut s = Session { param_check: mode, ..Session::default() };
+        run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+        let before = s.design_token();
+        for (params, reason) in &bad {
+            let message = refused(&mut s, params);
+            assert!(message.contains(reason), "{mode:?}: {params}: {message}");
+        }
+        assert_eq!(s.design_token(), before);
+    }
+    let message = refused(&mut mesh_box_session(), &json!({"body":"Mesh", "at":[5,5,30], "values":both}));
+    assert!(message.contains("mesh body"), "{message}");
 }
 
 /// An assembly inventory lists placements, not just definitions (#21797). The three boxes'

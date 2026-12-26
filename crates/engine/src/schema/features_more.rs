@@ -67,7 +67,7 @@ fn curves_required(schema: &mut Schema) {
 pub(crate) const RIB_PULL_MESSAGE: &str = "`pull` must be X, Y, Z or a non-zero [x, y, z]";
 
 /// Read an axis with the same error message for `pull` as the command.
-fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir>, D::Error> {
+pub(super) fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir>, D::Error> {
     Option::<Value>::deserialize(d)?
         .as_ref()
         .map(crate::cmd::axis_dir_form)

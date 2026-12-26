@@ -1,0 +1,10 @@
+{
+  "ar": { "cmd.inspect.value_at": "القيمة عند نقطة" },
+  "de": { "cmd.inspect.value_at": "Wert am Punkt" },
+  "en": { "cmd.inspect.value_at": "Value at Point" },
+  "he": { "cmd.inspect.value_at": "ערך בנקודה" },
+  "ja": { "cmd.inspect.value_at": "点の値" },
+  "ko": { "cmd.inspect.value_at": "점의 값" },
+  "vi": { "cmd.inspect.value_at": "Giá trị tại điểm" },
+  "zh": { "cmd.inspect.value_at": "点处的值" }
+}
