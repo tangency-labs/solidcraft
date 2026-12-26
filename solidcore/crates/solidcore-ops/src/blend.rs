@@ -11329,9 +11329,9 @@ fn blend_running_out(
     which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
-        plan, plan_chamfer_cut, plan_past_narrow_ends, plan_past_narrow_side,
-        plan_past_overlapping_strips, plan_past_swallowed_chain, plan_past_swallowed_strip,
-        plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
+        plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_past_narrow_ends,
+        plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
+        plan_past_swallowed_strip, plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -11379,6 +11379,10 @@ fn blend_running_out(
                 RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each, meeting)?,
                 RunOutKind::Round => None,
             },
+            RunOutPlan::ChamferThroughWalls => match kind {
+                RunOutKind::Chamfer => plan_chamfer_through_walls(k, b, &picked, each)?,
+                RunOutKind::Round => None,
+            },
             RunOutPlan::PastNarrowSide { keep_edges, rims } => {
                 plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?
             }
@@ -11393,8 +11397,11 @@ fn blend_running_out(
         return Ok(None);
     };
     // a chamfer that keeps the far edge leaves all that stands on its faces standing, and never
-    // a piece loose: what stood on the floor of a pocket in the strip it takes off, say
-    let whole = if kind == RunOutKind::Chamfer && matches!(which, RunOutPlan::PastNarrowSide { .. })
+    // a piece loose: what stood on the floor of a pocket in the strip it takes off, say. One
+    // through a wall leaves none loose either: a rim that nothing holds together would fall in two
+    let through_walls = which == RunOutPlan::ChamferThroughWalls;
+    let whole = if kind == RunOutKind::Chamfer
+        && (through_walls || matches!(which, RunOutPlan::PastNarrowSide { .. }))
     {
         Some(snapshot.solid_count()?)
     } else {
@@ -11539,7 +11546,12 @@ fn blend_running_out(
         // has to stay.
         // What stands on a swallowed strip stands on neither face the round runs on to: it would
         // be carried down askew, so the part coming apart is refused below.
-        if !p.concave && !p.cut_together && which != RunOutPlan::PastOverlappingStrips {
+        // Nothing stands on the band of a chamfer through a wall: its plan asks that.
+        if !p.concave
+            && !p.cut_together
+            && !through_walls
+            && which != RunOutPlan::PastOverlappingStrips
+        {
             match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
                 Ok(Some(standing)) => blended = standing,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -11982,6 +11994,10 @@ enum RunOutPlan {
         /// Chamfers that meet at a vertex are cut too, together.
         meeting: bool,
     },
+    /// In place of [`RunOutPlan::ChamferCut`]: equal chamfers whose plane breaks through a wall into
+    /// the open air behind it, cut between the planes square to their edges' ends
+    /// ([`solidcore::blend::run_out::plan_chamfer_through_walls`]).
+    ChamferThroughWalls,
 }
 
 /// A run-out's section carried along its edge's line, as the record's planar region.
@@ -13064,6 +13080,10 @@ fn chamfer_sides_tried(
 /// is what the cuts leave of it, and where the blend failed to build: a refusal for want of room
 /// names what does fit, and stands.
 ///
+/// A chamfer refused because it breaks through a wall is cut between its edge's ends instead
+/// ([`RunOutPlan::ChamferThroughWalls`]), unless the caller keeps hollows closed
+/// ([`with_voids_kept`]).
+///
 /// # Errors
 /// `refused`, with what was noted of it, where the cut is not made; a cancel, a spent budget or a
 /// change of the body meanwhile as it comes.
@@ -13087,9 +13107,25 @@ fn cut_where_refused(
         return Err(refused);
     }
     let meeting = mitred && matches!(refused, Error::BlendFailed { .. });
+    let through_a_wall = matches!(
+        refused,
+        Error::TooLarge {
+            why: Some(RoomReason::BreaksThrough),
+            ..
+        }
+    ) && !past_voids::voids_kept();
+    // no part whose chamfer breaks through a wall is convex round it, as the plane's cut asks
+    let (name, which) = if through_a_wall {
+        (
+            "ops.blend.chamfer_through_walls",
+            RunOutPlan::ChamferThroughWalls,
+        )
+    } else {
+        ("ops.blend.chamfer_cut", RunOutPlan::ChamferCut { meeting })
+    };
     let note = crate::session::note();
     let code = crate::session::code_now();
-    match crate::attempts::run_opt("ops.blend.chamfer_cut", || {
+    match crate::attempts::run_opt(name, || {
         blend_running_out(
             body,
             order,
@@ -13098,7 +13134,7 @@ fn cut_where_refused(
             each,
             contract,
             judge,
-            RunOutPlan::ChamferCut { meeting },
+            which,
         )
     }) {
         Ok(Some(made)) => Ok(made),

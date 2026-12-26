@@ -3663,6 +3663,61 @@ pub fn plan_to_square_ends(
     edges: &[EdgeId],
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
+    let planned = between_square_ends(k, b, edges, each, RunOutKind::Round)?;
+    Ok(planned.and_then(|(plans, missed)| missed.then_some(plans)))
+}
+
+/// The run-outs of equal chamfers (distances `each`) of convex `edges` that end on planes square
+/// to them, for chamfers refused because their plane breaks through a wall into the open air
+/// behind it (the corner of a rim standing on a plate, chamfered past the rim's inner corner);
+/// `None` where that is not the case.
+///
+/// The chamfer itself is plain there: between its ends' planes it takes off the part's material
+/// between its plane and the edge, and nothing past them. Where its plane meets the hollow there
+/// is nothing to take, and its face is left in as many pieces as the walls it cuts. A plan is made
+/// only where the edges are as [`plan_to_square_ends`] takes them, and where nothing stands in the
+/// hollow within the chamfer ([`ends_once_from_the_edge`]): a boss there is no wall of the edge's,
+/// and would be cut away with it. [`RunOut::inside`] lies close to the edge ([`NEAR_EDGE`]): the
+/// middle of the section may be in the hollow.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_chamfer_through_walls(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    let Some((mut plans, _)) = between_square_ends(k, b, edges, each, RunOutKind::Chamfer)? else {
+        return Ok(None);
+    };
+    for p in &mut plans {
+        if !ends_once_from_the_edge(k, b, p)? {
+            return Ok(None);
+        }
+        let middle = p.origin + p.x.cross(p.y) * (0.5 * (p.from + p.to));
+        p.inside = middle + (p.inside - middle) * NEAR_EDGE;
+    }
+    Ok(Some(plans))
+}
+
+/// How near the edge [`plan_chamfer_through_walls`] looks for the material its chamfer takes, of the
+/// way [`RunOut::inside`] otherwise lies in: within any wall a hundredth of the chamfer thick.
+const NEAR_EDGE: f64 = 0.02;
+
+/// The prisms of blends of `kind` and sizes `each` on convex `edges`, each from one end of its
+/// edge to the other, and whether at some end the faces there miss a contact point of the blend:
+/// [`plan_to_square_ends`]'s conditions but that one. `None` where one of them does not hold.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+fn between_square_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    kind: RunOutKind,
+) -> Result<Option<(Vec<RunOut>, bool)>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -3684,10 +3739,10 @@ pub fn plan_to_square_ends(
         if w.concave {
             return Ok(None);
         }
-        let Some(mut p) = one(&w, RunOutKind::Round, r, size, tolerance) else {
+        let Some(mut p) = one(&w, kind, r, size, tolerance) else {
             return Ok(None);
         };
-        // faces so nearly level that the round leaves the edge where it is, to the zone tolerance
+        // faces so nearly level that the blend leaves the edge where it is, to the zone tolerance
         let depth = (p.face_point - (w.start + w.end) * 0.5).length();
         if depth.is_nan() || depth <= zone || p.reach <= zone {
             return Ok(None);
@@ -3708,10 +3763,10 @@ pub fn plan_to_square_ends(
         wedges.push(w);
         plans.push(p);
     }
-    if !missed || !clear_of_each_other(&wedges, &plans, each, tolerance) {
+    if !clear_of_each_other(&wedges, &plans, each, tolerance) {
         return Ok(None);
     }
-    Ok(Some(plans))
+    Ok(Some((plans, missed)))
 }
 
 /// Whether every face at `w`'s ends but its own two is flat and square to it, to the tolerance
@@ -3893,6 +3948,14 @@ impl Trough {
         from.is_nan() || to.is_nan() || from <= to
     }
 
+    /// Whether `points` lie wholly on the outer side of one of the three planes, to `near`: what
+    /// they hold between them has then nothing within the prism.
+    fn is_clear_of(&self, points: &[Point3], near: f64) -> bool {
+        self.0
+            .iter()
+            .any(|(n, at)| points.iter().all(|q| (*q - *at).dot(*n) >= -near))
+    }
+
     /// Whether the box from `min` to `max` may touch the prism: `false` only where it lies wholly
     /// more than `near` outside one of the three planes.
     fn may_meet_box(&self, min: Point3, max: Point3, near: f64) -> bool {
@@ -3952,6 +4015,96 @@ fn convex_within(k: &Kernel, b: &mut Brep, p: &RunOut, tolerance: f64) -> Result
         if trough.meets_segment(start, end, tolerance)
             && (faces.len() != 2 || is_concave_edge(k, b, e)?)
         {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the part's material within `p`'s prism ends only once on every way square out from the
+/// edge: first the material at the edge, then the open, and nothing past it. That is so where no
+/// face within the prism turns its outward side to the edge: at each point `q` of it, the outward
+/// normal `n` has `n . (q - e) >= 0`, `e` being the edge's point square across from `q`.
+///
+/// - A flat face is judged at its edges' control points, which hold it: the product is linear on
+///   it. One whose plane, or whose edges, stay clear of the prism has no part in it.
+/// - A round wall about an axis along the edge, hollow side in (a rounded inner corner), has
+///   `n` towards its axis `c`: `(c - q) . (q - e) >= 0` holds `q` in the circle on `e` and `c`
+///   as a diameter. That circle is convex, so a wall whose boundary lies in it does too.
+/// - Any other curved face whose box may touch the prism is not judged: `false`.
+///
+/// # Errors
+/// The kernel's errors from the topology lookups, the boxes and the edges' curves.
+fn ends_once_from_the_edge(k: &Kernel, b: &mut Brep, p: &RunOut) -> Result<bool> {
+    const OP: &str = "blend::run_out::ends_once_from_the_edge";
+    let tolerance = p.tolerance;
+    let (Some(trough), RunOutSection::Triangle(corners)) = (Trough::of(p), &p.section) else {
+        return Ok(false);
+    };
+    let along = p.x.cross(p.y);
+    let across = |v: Vec3| v - along * v.dot(along);
+    let prism =
+        [p.from, p.to].map(|h| corners.map(|[x, y]| p.origin + p.x * x + p.y * y + along * h));
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    for f in b.face_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let mut hull = Vec::new();
+        for e in face_edges(b, f)? {
+            hull.extend(edge_hull(k, b, e, tolerance)?);
+        }
+        let flat = plane_normal(k, b, f, tolerance)?.is_some();
+        let clear = if flat {
+            trough.is_clear_of(&hull, tolerance)
+                || hull
+                    .iter()
+                    .all(|q| (*q - p.origin).dot(along) <= p.from + tolerance)
+                || hull
+                    .iter()
+                    .all(|q| (*q - p.origin).dot(along) >= p.to - tolerance)
+        } else {
+            let held = face_bounding_box(k, b, f, false)?;
+            !trough.may_meet_box(held.min, held.max, tolerance)
+        };
+        if clear {
+            continue;
+        }
+        let mut on_it = None;
+        for e in face_edges(b, f)? {
+            if let Some(v) = edge::start_vertex(b, e)? {
+                on_it = Some(vertex::point(b, v)?);
+                break;
+            }
+        }
+        let Some(at) = on_it else {
+            return Ok(false);
+        };
+        let Some(out) = face_normal_at(k, b, f, at, zone)? else {
+            return Ok(false);
+        };
+        let turned_away = if flat {
+            let past = |q: &Point3| (*q - at).dot(out);
+            prism.iter().flatten().all(|q| past(q) >= -tolerance)
+                || prism.iter().flatten().all(|q| past(q) <= tolerance)
+                || hull
+                    .iter()
+                    .all(|q| across(out).dot(*q - p.origin) >= -tolerance)
+        } else if let Some(Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        }) = exact_implicit_of(k, b, f)?
+        {
+            tan_angle == 0.0
+                && axis.cross(along).length() * (p.to - p.from) <= tolerance
+                && across(at - origin).dot(out) < 0.0
+                && hull
+                    .iter()
+                    .all(|q| across(origin - *q).dot(*q - p.origin) >= 0.0)
+        } else {
+            false
+        };
+        if !turned_away {
             return Ok(false);
         }
     }
