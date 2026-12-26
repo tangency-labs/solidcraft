@@ -1,1 +1,0 @@
-make: Midsurface covers a floor once beside a wall that is thicker on one side over part of its length, where two floor sheets overlapped (#38552)
