@@ -1338,6 +1338,48 @@ fn the_arrows_of_a_new_shape_in_a_turned_component_stand_where_it_is_made() {
     }
 }
 
+/// A direction typed for a new coil turns it about the place it has without one, the origin of the
+/// active component: its arrows stay on it, however the direction is written.
+#[test]
+fn a_new_coils_arrows_stay_on_it_when_its_direction_is_typed_in_a_turned_component() {
+    let down = Vec3::new(0.0, -1.0, 0.0);
+    for (typed, way) in [
+        (json!("Z"), Vec3::Z),
+        (json!("x"), Vec3::X),
+        (json!(" Y "), Vec3::Y),
+        (json!([0, 0, 2]), Vec3::Z),
+        (json!([0, "-1", 0]), down),
+        (json!({"x": 0, "y": "-1", "z": 0}), down),
+    ] {
+        let mut h = turned_component();
+        start(&mut h, "solid.coil");
+        for (key, text) in [("diameter", "40"), ("revolutions", "4"), ("pitch", "8"), ("section_size", "3")] {
+            set_size(&mut h, key, text);
+        }
+        h.app.dialog.as_mut().unwrap().extra.insert("axis".into(), typed.clone());
+        h.settle();
+        let side = if way == Vec3::X { Vec3::Y } else { Vec3::X };
+        let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("its window"), &|_, _| Some(side));
+        let wall = |key: &str| {
+            let size = sizes.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{typed} {key}: {sizes:?}"));
+            size.wall.at(size.mm.expect("a number"))
+        };
+        let (end, out) = (wall("pitch"), wall("diameter"));
+        let origin = Vec3::new(0.0, 0.0, 10.0);
+        assert!(end.dist(origin + way * 32.0) < 1e-9 && out.dist(origin + way * 16.0 + side * 21.5) < 1e-9, "{typed}: {end:?} {out:?}");
+        // The coil is made there: its wire reaches half its size past the last turn's middle.
+        ok(&mut h);
+        let (_, low, high) = measured(&mut h);
+        let reach = |dir: Vec3| low.dot(dir).max(high.dot(dir));
+        assert!((reach(way) - end.dot(way) - 1.5).abs() < 0.1 && (reach(side) - out.dot(side)).abs() < 0.1, "{typed}: {low:?} {high:?}");
+    }
+    // A name that no axis has places no coil, so it has no arrows either.
+    let mut h = sized("solid.coil", &[]);
+    h.app.dialog.as_mut().unwrap().extra.insert("axis".into(), json!("Nowhere"));
+    h.settle();
+    assert!(arrows(&mut h).is_empty());
+}
+
 /// In a component that is placed turned every shape lies turned, and so do its walls and arrows.
 #[test]
 fn the_arrows_of_every_shape_in_a_turned_component_stand_on_its_walls() {

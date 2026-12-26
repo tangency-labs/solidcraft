@@ -192,11 +192,14 @@ impl<'a> Shape<'a> {
         Some(if saved.is_some_and(|s| *v == crate::dialogs::pt_expr(s)) { apply_point(&self.frame, p) } else { p })
     }
 
-    /// The typed or saved axis, in the world; with none the shape stands along its component's Z.
+    /// The typed or saved axis, in the world, in every form the command reads as a direction; with
+    /// none the shape stands along its component's Z.
     fn placed_axis(&self, saved: Option<&PointExpr>) -> Option<Vec3> {
         let Some(v) = self.d.extra.get("axis") else { return Some(apply_vector(&self.frame, Vec3::Z)) };
-        let axis = crate::dialogs::axis_now(&self.app.session, v)
-            .or_else(|| serde_json::from_value::<solidcraft_engine::schema::AxisDir>(v.clone()).ok().map(|a| a.0))?;
+        let axis = crate::dialogs::axis_now(&self.app.session, v).or_else(|| {
+            let typed = serde_json::from_value::<solidcraft_engine::schema::AxisDirExpr>(v.clone()).ok()?;
+            crate::dialogs::axis_now(&self.app.session, &crate::dialogs::pt_expr(&typed.0))
+        })?;
         Some(if saved.is_some_and(|s| *v == crate::dialogs::pt_expr(s)) { apply_vector(&self.frame, axis) } else { axis })
     }
 
@@ -316,12 +319,17 @@ impl<'a> Shape<'a> {
         }
     }
 
-    /// The line a coil climbs along, in the world: its base, and its axis the way it climbs.
+    /// The line a coil climbs along, in the world: its base, and its axis the way it climbs. None
+    /// while its axis is a pick or a reference that is not found.
     fn coil_line(&self) -> Option<(Vec3, Vec3)> {
         let (d, s) = (self.d, &self.app.session);
-        let reference = d.extra.get("axis").is_some_and(|axis| !axis.is_array());
-        if reference || !crate::dialogs::sels(d, 1).is_empty() {
-            return super::frame(self.app, d);
+        let reversed = d.extra.get("reversed").and_then(Value::as_bool) == Some(true);
+        let climbs = |(point, axis): (Vec3, Vec3)| (point, if reversed { -axis } else { axis });
+        if let Some(line) = super::coil_axis(self.app, d) {
+            return Some(climbs(line));
+        }
+        if !crate::dialogs::sels(d, 1).is_empty() {
+            return None;
         }
         let (base, axis) = match self.kind() {
             Some(FeatureKind::Coil { base, axis, .. }) => (Some(base), Some(axis)),
@@ -337,8 +345,7 @@ impl<'a> Shape<'a> {
         let (point, normal) = place.map_or((None, None), |(p, n)| (Some(p), n));
         let point = point.map_or_else(|| self.placed_point("base", base), Some)?;
         let direction = normal.filter(|_| !d.extra.contains_key("axis")).map_or_else(|| self.placed_axis(axis), Some)?;
-        let reversed = d.extra.get("reversed").and_then(Value::as_bool) == Some(true);
-        Some((point, if reversed { -direction } else { direction }))
+        Some(climbs((point, direction)))
     }
 
     /// The outside of the wire, and the end of the climb by whichever of the pitch and the height
