@@ -9,6 +9,7 @@
 //! radians), so another display unit changes nothing. Tighter and looser are said only of limits
 //! that can be compared: the same size, the same kind of tolerance, on the same faces.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::persistent_name::{self, EdgeName};
 use solidcraft_geom::gdt::{DatumReference, MaterialModifier};
 use solidcraft_kernel::api::record::{Plane, Vec3};
-use solidcraft_sketch::{Constraint, DimensionTolerance, Link, LinkGeom, LinkPlacement, LinkSource, Sketch};
+use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance, LinearAxis, Link, LinkGeom, LinkPlacement, LinkSource, Sketch};
 
 use super::CommandSpec;
 use super::annotation::{dimension_links, dimension_text, has_component, plane_now};
@@ -306,6 +307,7 @@ struct Size {
     /// What it measures now, in mm or radians.
     value: Option<f64>,
     angle: bool,
+    tolerance: Option<DimensionTolerance>,
 }
 
 /// A curve or point of its plane's sketch that a dimension measures.
@@ -331,6 +333,15 @@ fn parts(sketch: &Sketch, c: &Constraint, curves: &HashMap<&str, usize>) -> Vec<
         Some(Part { id: point.id.clone(), reads: LinkGeom::Point(point.pos), whole: projected(&point.link) == Some(0) })
     });
     lines.chain(points).collect()
+}
+
+/// How many curves of `sketch` each link projects.
+fn projected_curves(sketch: &Sketch) -> HashMap<&str, usize> {
+    let mut out = HashMap::new();
+    for link in sketch.curves.iter().filter_map(|c| c.link.as_deref()) {
+        *out.entry(link).or_default() += 1;
+    }
+    out
 }
 
 /// Two lists held against each other ([`paired`]).
@@ -369,6 +380,8 @@ struct Item<'a> {
     refs: Vec<Ref>,
     /// What it, or the size it is on, measures of them.
     parts: Vec<Part>,
+    /// The direction in the model it measures them along, when that is its plane's x or y ([`along`]).
+    along: Option<Vec3>,
     /// For a frame or datum on a size.
     size: Option<Size>,
     /// Its status on its own model, and why when it isn't ok.
@@ -479,6 +492,22 @@ fn measures(c: &Constraint) -> String {
     out
 }
 
+/// The direction in the model that a dimension on `plane` measures along, when it is the plane's x or y
+/// and not what the geometry it is on gives: the plane turned in itself, it measures something else.
+fn along(kind: &ConstraintKind, plane: &Plane) -> Option<Vec3> {
+    let axis = match kind {
+        ConstraintKind::DistanceX { .. } => LinearAxis::Horizontal,
+        ConstraintKind::DistanceY { .. } => LinearAxis::Vertical,
+        ConstraintKind::PointCircleDistance { axis, .. } | ConstraintKind::CircleCircleDistance { axis, .. } => *axis,
+        _ => LinearAxis::Aligned,
+    };
+    match axis {
+        LinearAxis::Aligned => None,
+        LinearAxis::Horizontal => Some(plane.x),
+        LinearAxis::Vertical => Some(plane.y),
+    }
+}
+
 /// A status as a record says it, and why when it isn't ok; `what` is what it is the status of.
 fn words(status: Status, what: &str) -> (&'static str, Option<String>) {
     let (word, why, found) = status_words(status);
@@ -498,6 +527,18 @@ struct Version<'a> {
     planes: HashMap<u64, Option<Plane>>,
     /// The datum features of each component, by letters.
     datums: HashMap<(u64, &'a str), Vec<usize>>,
+}
+
+impl<'a> Version<'a> {
+    /// The one datum feature `letters` of `component`, when it is found on the model, else why not.
+    fn datum(&self, component: u64, letters: &str) -> std::result::Result<&Item<'a>, String> {
+        let found = self.datums.get(&(component, letters)).map(Vec::as_slice).unwrap_or_default();
+        match found {
+            [i] => self.items.get(*i).filter(|d| d.status.0 == "ok").ok_or_else(|| format!("datum {letters} isn't found on its model")),
+            [] => Err(format!("no datum feature {letters}")),
+            many => Err(format!("{} datum features {letters}", many.len())),
+        }
+    }
 }
 
 /// The requirements of `s`, in plane order and on each plane datums, dimensions, frames. Lengths in
@@ -524,37 +565,41 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
         if super::caller_cancelled() {
             return Err(EngineError::Cancelled(COMPARE.into()));
         }
-        found.planes.insert(plane.id, s.doc.annotation_plane_frame(&values, &state, plane).ok());
+        let frame = s.doc.annotation_plane_frame(&values, &state, plane).ok();
+        found.planes.insert(plane.id, frame);
         let standard = annotations.standard_in_use(plane.component, &s.doc.units);
         let now = (dimensions(plane) > 0).then(|| plane_now(s, plane));
         let by_id: HashMap<&str, &Constraint> =
             now.iter().flat_map(|n| &n.sketch.constraints).filter(|c| c.kind.is_dimension()).map(|c| (c.id.as_str(), c)).collect();
-        let mut curves: HashMap<&str, usize> = HashMap::new();
-        for link in now.iter().flat_map(|n| &n.sketch.curves).filter_map(|c| c.link.as_deref()) {
-            *curves.entry(link).or_default() += 1;
-        }
-        let measured = |id: &str| -> (Vec<Ref>, Vec<Part>) {
-            let Some((now, c)) = now.as_ref().zip(by_id.get(id)) else { return Default::default() };
-            let refs = dimension_links(&now.sketch, c).into_iter().map(|l| Ref::of_link(l, renamed, plane.component, &placed_first)).collect();
-            (refs, parts(&now.sketch, c, &curves))
+        // A dimension on what the model no longer has may be gone from the plane as it is now, whose
+        // points and curves are others then: it is read as it was saved, and is lost.
+        let read = |id: &str| -> Option<(&Sketch, &Constraint)> {
+            let now = now.as_ref()?;
+            by_id.get(id).map(|c| (&now.sketch, *c)).or_else(|| now.dimension(plane, id))
         };
-        let value = |c: &Constraint| now.as_ref().and_then(|n| solidcraft_sketch::measure_dimension(&n.sketch, &c.kind));
-        // `PlaneNow::lost` has the projections whose face, edge or corner name finds nothing. One whose
-        // placement, plane or sketch was deleted is only marked lost: it keeps its last geometry too.
-        let lost_links: HashSet<&str> = now.iter().flat_map(|n| &n.sketch.links).filter(|l| l.lost).map(|l| l.id.as_str()).collect();
-        let is_lost = |id: &str| {
-            let Some(now) = now.as_ref() else { return false };
-            let on_lost = |c: &&Constraint| dimension_links(&now.sketch, c).iter().any(|l| lost_links.contains(l.id.as_str()));
-            now.is_lost(id) || (!lost_links.is_empty() && by_id.get(id).is_some_and(on_lost))
+        let curves = now.as_ref().map(|n| projected_curves(&n.sketch)).unwrap_or_default();
+        let saved_curves = LazyCell::new(|| projected_curves(&plane.sketch));
+        let measured = |id: &str| -> (Vec<Ref>, Vec<Part>, Option<Vec3>) {
+            let Some((sketch, c)) = read(id) else { return Default::default() };
+            let refs = dimension_links(sketch, c).into_iter().map(|l| Ref::of_link(l, renamed, plane.component, &placed_first)).collect();
+            let as_saved = std::ptr::eq(sketch, &plane.sketch);
+            (refs, parts(sketch, c, if as_saved { &saved_curves } else { &curves }), frame.and_then(|f| along(&c.kind, &f)))
         };
+        let value = |sketch: &Sketch, c: &Constraint| solidcraft_sketch::measure_dimension(sketch, &c.kind);
+        let is_lost = |id: &str| now.as_ref().is_some_and(|n| n.is_lost(id));
         // What is on a plane that isn't found reads as its plane does.
         let on_plane = words(s.doc.annotation_plane_status(&s.model, plane), "the plane it is on");
         let on = |controls: &ModelControls| match controls {
             ModelControls::Dimension { constraint } => {
-                let size = by_id.get(constraint.as_str()).map(|c| Size { measures: measures(c), value: value(c), angle: c.kind.is_angle() });
+                let size = read(constraint).map(|(sketch, c)| Size {
+                    measures: measures(c),
+                    value: value(sketch, c),
+                    angle: c.kind.is_angle(),
+                    tolerance: c.tolerance.clone(),
+                });
                 (measured(constraint), size)
             }
-            _ => ((Ref::of(controls, renamed).into_iter().collect(), Vec::new()), None),
+            _ => ((Ref::of(controls, renamed).into_iter().collect(), Vec::new(), None), None),
         };
         let status = |controls: &ModelControls| match controls {
             _ if on_plane.0 != "ok" => on_plane.clone(),
@@ -564,7 +609,7 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
             _ => words(s.doc.resolve_model_controls(&s.model, plane, controls).0, "what it is on"),
         };
         for d in &plane.datums {
-            let ((refs, parts), size) = on(&d.controls);
+            let ((refs, parts, along), size) = on(&d.controls);
             found.datums.entry((plane.component, d.letters.as_str())).or_default().push(found.items.len());
             found.items.push(Item {
                 kind: ComparedKind::Datum,
@@ -572,6 +617,7 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
                 key: Key::Record(d.id),
                 refs,
                 parts,
+                along,
                 size,
                 status: status(&d.controls),
                 content: Content::Datum(d),
@@ -579,8 +625,8 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
             });
         }
         for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
-            let current = by_id.get(c.id.as_str()).copied().unwrap_or(c);
-            let value = value(current);
+            let (sketch, current) = read(&c.id).unwrap_or((&plane.sketch, c));
+            let value = value(sketch, current);
             let status = if on_plane.0 != "ok" {
                 on_plane.clone()
             } else if is_lost(&c.id) {
@@ -590,13 +636,14 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
             } else {
                 ("ok", None)
             };
-            let (refs, parts) = measured(&c.id);
+            let (refs, parts, along) = measured(&c.id);
             found.items.push(Item {
                 kind: ComparedKind::Dimension,
                 plane,
                 key: Key::Dimension(plane.id, &c.id),
                 refs,
                 parts,
+                along,
                 size: None,
                 status,
                 text: value.map(|v| dimension_text(current, v, scale)),
@@ -604,13 +651,14 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
             });
         }
         for f in &plane.frames {
-            let ((refs, parts), size) = on(&f.controls);
+            let ((refs, parts, along), size) = on(&f.controls);
             found.items.push(Item {
                 kind: ComparedKind::Frame,
                 plane,
                 key: Key::Record(f.id),
                 refs,
                 parts,
+                along,
                 size,
                 status: status(&f.controls),
                 content: Content::Frame(f),
@@ -957,7 +1005,7 @@ fn causes(old: &Version, a: &Item, new: &Version, b: &Item, scopes: &mut Scopes)
             }
         }
         (Content::Dimension(x, from), Content::Dimension(y, to)) => out.extend(dimension(x, *from, y, *to, one_thing)),
-        (Content::Frame(x), Content::Frame(y)) => out.extend(frame((old, a.component(), x), (new, b.component(), y), as_it_was, scopes)),
+        (Content::Frame(x), Content::Frame(y)) => out.extend(frame((old, a, x), (new, b, y), as_it_was, scopes)),
         _ => out.push(cause(ComparedPart::Controls, Unresolved, "the two aren't of one kind")),
     }
     let shown = |p: Option<[f64; 2]>| p.map_or(Value::Null, |[x, y]| json!([rounded(x), rounded(y)]));
@@ -995,6 +1043,14 @@ fn what_it_is_on(a: &Item, b: &Item, still: bool, scopes: &mut Scopes) -> Vec<Co
     let one_type = a.kind != ComparedKind::Dimension || a.type_name() == b.type_name();
     if one_kind && one_type && !out.iter().any(|c| matches!(c.change, Unresolved | MovedToOtherFaces)) {
         out.extend(which_part(a, b, still && out.is_empty()));
+    }
+    if let (Some(v), Some(w), true) = (a.along, b.along, one_kind && one_type) {
+        // Either way along one line is one direction: the distance between two points has no sign.
+        if !within(v, w, SAME_LENGTH) && !within(v, -w, SAME_LENGTH) {
+            let shown = |v: Vec3| json!(<[f64; 3]>::from(v).map(rounded));
+            let why = "it measures along another direction of the model, as the plane it is read on lies another way";
+            out.push(cause(ComparedPart::Measures, Changed, why).values(shown(v), shown(w)));
+        }
     }
     if let (Some(x), Some(y), true) = (&a.size, &b.size, one_kind) {
         match (x.value, y.value) {
@@ -1167,7 +1223,7 @@ fn dimension(x: &Constraint, from: Option<f64>, y: &Constraint, to: Option<f64>,
         out.extend(size);
     }
     let why_not = if !one_thing {
-        Some("it isn't certain that both are on the same thing, so their limits aren't compared")
+        Some("it isn't certain that both measure the same thing, so their limits aren't compared")
     } else if !one_type || x.role != y.role {
         Some("it is another kind of dimension, so its limits aren't compared")
     } else if !one_size {
@@ -1262,9 +1318,20 @@ fn with_limits(c: CompareCause, old: Limited, new: Limited, angle: bool) -> Comp
     CompareCause { delta, unit: Some(unit.into()), ..c.values(value(old), value(new)) }
 }
 
-/// What changed in a frame, each with its version and component. `as_it_was`: what it is on, and the
-/// plane it is read on, are as they were.
-fn frame(old: (&Version, u64, &ModelFrame), new: (&Version, u64, &ModelFrame), as_it_was: bool, scopes: &mut Scopes) -> Vec<CompareCause> {
+/// What changed in the limits of the size `a` and `b` are on, for a frame that reads them: with a
+/// material condition the room it gives grows with the size, from one of its limits on. Written another
+/// way they are the same. `why_not` when the two aren't comparable.
+fn size_limits(a: &Item, b: &Item, why_not: Option<&str>) -> Option<CompareCause> {
+    let (x, y) = a.size.as_ref().zip(b.size.as_ref())?;
+    tolerance((x.tolerance.as_ref(), x.value), (y.tolerance.as_ref(), y.value), y.angle, why_not)
+        .filter(|c| c.change != CompareChange::PresentationOnly)
+}
+
+/// A frame, with its version and its row.
+type Framed<'v> = (&'v Version<'v>, &'v Item<'v>, &'v ModelFrame);
+
+/// What changed in a frame. `as_it_was`: what it is on, and the plane it is read on, are as they were.
+fn frame(old: Framed, new: Framed, as_it_was: bool, scopes: &mut Scopes) -> Vec<CompareCause> {
     use CompareChange::{Changed, Looser, Tighter};
     let mut out = Vec::new();
     let ((_, _, x), (_, _, y)) = (old, new);
@@ -1303,22 +1370,45 @@ fn frame(old: (&Version, u64, &ModelFrame), new: (&Version, u64, &ModelFrame), a
         out.push(cause(ComparedPart::Datums, Changed, why).values(list(x), list(y)));
     }
     out.extend(datum_features(old, new, scopes));
+    let standard = |(v, item, _): Framed| v.s.doc.annotations.standard_in_use(item.component(), &v.s.doc.units);
+    // A datum with a material condition lets the zone move by what its size leaves of its limits.
+    let unsized_datum = || {
+        let (version, item, _) = new;
+        y.datums.iter().any(|d| d.material.is_some() && version.datum(item.component(), &d.identifier).is_ok_and(|d| d.size.is_none()))
+    };
+    let why_not = if !as_it_was {
+        Some("what it is on changed too, or isn't certain, so it can't be said which is tighter")
+    } else if !out.is_empty() {
+        Some("more than its value changed, so it can't be said which is tighter")
+    } else if standard(old) != standard(new) {
+        Some("the two read by different standards, so it can't be said which is tighter")
+    } else if unsized_datum() {
+        Some("it names a datum with a material condition that isn't on a size, whose limits aren't known, so it can't be said which is tighter")
+    } else {
+        None
+    };
+    // With a material condition its zone and the limits of its size decide together which parts pass.
+    // Limits inside the old ones give no size more room, on a hole or a shaft, at maximum or least
+    // material: they and a smaller zone are tighter. One way for the limits and the other for the zone
+    // can give more room at one size and less at another.
+    let limits = if x.zone.material.is_some() && x.zone.material == y.zone.material { size_limits(old.1, new.1, why_not) } else { None };
     let (was, is) = (x.zone.value_mm, y.zone.value_mm);
-    if (was - is).abs() > SAME_TYPED {
-        let standard = |(v, component, _): (&Version, u64, &ModelFrame)| v.s.doc.annotations.standard_in_use(component, &v.s.doc.units);
-        let (change, why) = if !as_it_was {
-            (Changed, "what it is on changed too, or isn't certain, so it can't be said which is tighter")
-        } else if !out.is_empty() {
-            (Changed, "more than its value changed, so it can't be said which is tighter")
-        } else if standard(old) != standard(new) {
-            (Changed, "the two read by different standards, so it can't be said which is tighter")
-        } else if is < was {
-            (Tighter, "the same zone, smaller")
-        } else {
-            (Looser, "the same zone, larger")
+    let value = ((was - is).abs() > SAME_TYPED).then(|| {
+        let alone = if is < was { (Tighter, "the same zone, smaller") } else { (Looser, "the same zone, larger") };
+        let (change, why) = match (why_not, &limits) {
+            (Some(why), _) => (Changed, why),
+            (None, Some(limits)) if limits.change != alone.0 => {
+                (Changed, "the limits of the size it is on changed too and not the same way, so it can't be said which is tighter")
+            }
+            _ => alone,
         };
-        out.push(cause(ComparedPart::Tolerance, change, why).numbers(was, is, "mm"));
-    }
+        cause(ComparedPart::Tolerance, change, why).numbers(was, is, "mm")
+    });
+    out.extend(limits.map(|c| {
+        let why = format!("the limits of the size it is on, which its material condition reads: {}", c.why);
+        CompareCause { what: ComparedPart::Material, why, ..c }
+    }));
+    out.extend(value);
     out
 }
 
@@ -1329,24 +1419,18 @@ fn datum_text(d: &DatumReference) -> String {
 
 /// The datum features behind the letters both frames name: whether they are the same ones, where they
 /// were. A flat one that only covers another area gives the same plane; its own row says so.
-fn datum_features(old: (&Version, u64, &ModelFrame), new: (&Version, u64, &ModelFrame), scopes: &mut Scopes) -> Vec<CompareCause> {
+/// With a material condition the limits of the size a datum is on count too.
+fn datum_features(old: Framed, new: Framed, scopes: &mut Scopes) -> Vec<CompareCause> {
     use CompareChange::{Changed, MovedToOtherFaces, Unresolved};
-    fn one<'v>(v: &'v Version, component: u64, letters: &str) -> std::result::Result<&'v Item<'v>, String> {
-        let found = v.datums.get(&(component, letters)).map(Vec::as_slice).unwrap_or_default();
-        match found {
-            [i] => v.items.get(*i).filter(|d| d.status.0 == "ok").ok_or_else(|| format!("datum {letters} isn't found on its model")),
-            [] => Err(format!("no datum feature {letters}")),
-            many => Err(format!("{} datum features {letters}", many.len())),
-        }
-    }
     let mut out = Vec::new();
-    let ((v, c, x), (w, e, y)) = (old, new);
+    let ((v, a, x), (w, b, y)) = (old, new);
+    let modified = |f: &ModelFrame, letters: &str| f.datums.iter().any(|d| d.identifier == letters && d.material.is_some());
     let both: BTreeSet<&str> = y.datums.iter().map(|d| d.identifier.as_str()).filter(|l| x.datums.iter().any(|d| d.identifier == *l)).collect();
     for letters in both {
         let open = |why: String| cause(ComparedPart::DatumFeature, Unresolved, why);
-        match (one(v, c, letters), one(w, e, letters)) {
+        match (v.datum(a.component(), letters), w.datum(b.component(), letters)) {
             (Ok(p), Ok(q)) => {
-                let still = on_plane(v, p, w, q).is_none();
+                let (still, before) = (on_plane(v, p, w, q).is_none(), out.len());
                 let gravest = what_it_is_on(p, q, still, scopes).into_iter().filter(|c| c.lost_mm2.is_none()).min_by_key(|c| c.change);
                 out.extend(gravest.map(|c| {
                     let (change, why) = match c.change {
@@ -1356,6 +1440,10 @@ fn datum_features(old: (&Version, u64, &ModelFrame), new: (&Version, u64, &Model
                     };
                     CompareCause { what: ComparedPart::DatumFeature, change, why, ..c }
                 }));
+                if out.len() == before && modified(x, letters) && modified(y, letters) {
+                    let why = format!("datum {letters}: the limits of its size changed, which its material condition reads");
+                    out.extend(size_limits(p, q, Some(&why)).map(|c| CompareCause { what: ComparedPart::DatumFeature, ..c }));
+                }
             }
             (Err(why), _) => out.push(open(format!("in the saved design: {why}"))),
             (_, Err(why)) => out.push(open(format!("in the open design: {why}"))),

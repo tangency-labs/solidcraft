@@ -671,7 +671,8 @@ pub enum ComparedPart {
     Tolerance,
     /// How the same limits are written.
     ToleranceForm,
-    /// What a dimension measures: its type, or which side, corner or end of what it is on.
+    /// What a dimension measures: its type, which side, corner or end of what it is on, or the
+    /// direction in the model it measures along.
     Measures,
     /// Normal, auxiliary or exact.
     Role,
@@ -679,7 +680,8 @@ pub enum ComparedPart {
     Count,
     Characteristic,
     ZoneShape,
-    /// The maximum or least material condition of a frame's tolerance.
+    /// The maximum or least material condition of a frame's tolerance, or the limits of the size it
+    /// is on, which decide with that condition how much room its zone gives.
     Material,
     ProjectedHeight,
     /// A frame's datum letters, their order and their modifiers.
@@ -701,8 +703,9 @@ pub enum ComparedPart {
 pub struct CompareCause {
     pub what: ComparedPart,
     pub change: CompareChange,
-    /// The old value, a number in `unit` or a word. A dimension's limits: `{text, upper, lower}`
-    /// (the deviations) with `max` and `min` (the size they allow).
+    /// The old value: a number in `unit`, a word, or a point or direction by its coordinates. A
+    /// dimension's limits: `{text, upper, lower}` (the deviations) with `max` and `min` (the size they
+    /// allow).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<Value>,
     /// The new value.
