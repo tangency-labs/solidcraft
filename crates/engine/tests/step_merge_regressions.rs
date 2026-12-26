@@ -81,6 +81,33 @@ fn shelled_thin_wide_tube_keeps_its_volume() {
     }
 }
 
+/// `step-folded-spline-offset-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI after
+/// importing a STEP `OFFSET_SURFACE` of a parabolic B-spline arch (`R = 2.0`) offset past its
+/// curvature (`d = -2.5`), which 0.69.0 imported as a folded 1-face sheet `P` (`1.13556 mm²`,
+/// #33611). Opened now, the exchange pending version re-imports the embedded STEP blob, refuses
+/// the folded offset, reports `P came out differently` while keeping the saved body, and records
+/// the fold refusal on the import feature.
+#[test]
+fn a_folded_spline_offset_step_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-folded-spline-offset-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let area = |s: &Session| {
+        let body = &s.model.state().bodies[0].body;
+        measure(body).unwrap().area
+    };
+    let saved = area(&opened);
+    assert!((saved - 1.1355609533725548).abs() < 1e-5, "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "kept as saved");
+    assert!((area(&opened) - saved).abs() < 1e-6, "kept area matches saved");
+    let import_id = opened.doc.features.iter().find(|f| f.name == "P").unwrap().id;
+    let err = opened.model.result(import_id).and_then(|r| r.error.as_deref()).unwrap_or("");
+    assert!(err.contains("fold") || err.contains("curvature"), "expected fold refusal on re-import, got: {err:?}");
+}
+
 /// `step-closed-surface-model-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --in
 /// closed_surface_box.step --save`): imports a STEP `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`
 /// holding a `SHELL_BASED_SURFACE_MODEL` of one `CLOSED_SHELL` (20 × 20 × 20 mm box, which
@@ -254,4 +281,392 @@ fn a_loose_step_part_saved_by_an_older_version_can_be_measured() {
             assert!((rebuilt - opened).abs() < 1e-9 * exact, "{file}: {rebuilt} vs {opened}");
         }
     });
+}
+
+/// #33611 review: a STEP solid topped by an `OFFSET_SURFACE` of a bicubic B-spline with a gentle
+/// crown and a sharp boss at (30, 20) (`z = -(x - 20)^2 / 160 + 3 exp(-((x - 30)^2 + (y - 20)^2)
+/// / 12.5)`, offset -3 mm) must import closed with its true volume when a round hole or an
+/// L-shaped outline removes the boss, while refusing the offset face when the boss lies inside
+/// the face.
+#[test]
+fn step_offset_spline_with_hole_or_l_outline_around_bend_imports_with_true_volume() {
+    use std::f64::consts::TAU;
+
+    // 40 x 30 mm bicubic spline with 2 mm spans and control points at the Greville abscissae.
+    let u_knots: Vec<f64> = [0.0, 0.0, 0.0].into_iter().chain((0..=20).map(|i| 2.0 * i as f64)).chain([40.0, 40.0, 40.0]).collect();
+    let v_knots: Vec<f64> = [0.0, 0.0, 0.0].into_iter().chain((0..=15).map(|i| 2.0 * i as f64)).chain([30.0, 30.0, 30.0]).collect();
+    let greville = |ks: &[f64]| -> Vec<f64> { (0..ks.len() - 4).map(|i| (ks[i + 1] + ks[i + 2] + ks[i + 3]) / 3.0).collect() };
+    let gx = greville(&u_knots);
+    let gy = greville(&v_knots);
+    let ctrl_z: Vec<Vec<f64>> = gx
+        .iter()
+        .map(|&x| {
+            gy.iter()
+                .map(|&y| {
+                    let (dx, dy) = (x - 30.0, y - 20.0);
+                    -(x - 20.0) * (x - 20.0) / 160.0 + 3.0 * (-(dx * dx + dy * dy) / 12.5).det_exp()
+                })
+                .collect()
+        })
+        .collect();
+
+    // Cubic B-spline basis values and first derivatives on a clamped knot vector.
+    let basis = |ks: &[f64], n: usize, t: f64| -> (usize, [f64; 4], [f64; 4]) {
+        let mut span = 3usize;
+        while span + 1 < n && t >= ks[span + 1] {
+            span += 1;
+        }
+        let mut b = [[0.0_f64; 4]; 4];
+        b[0][0] = 1.0;
+        for p in 1..=3 {
+            for r in 0..=p {
+                let mut val = 0.0;
+                if r < p {
+                    let denom = ks[span + 1 + r] - ks[span + 1 + r - p];
+                    if denom > 0.0 {
+                        val += ((ks[span + 1 + r] - t) / denom) * b[p - 1][r];
+                    }
+                }
+                if r > 0 {
+                    let denom = ks[span + r] - ks[span + r - p];
+                    if denom > 0.0 {
+                        val += ((t - ks[span + r - p]) / denom) * b[p - 1][r - 1];
+                    }
+                }
+                b[p][r] = val;
+            }
+        }
+        let mut d = [0.0_f64; 4];
+        for r in 0..=3 {
+            if r < 3 {
+                let denom = ks[span + 1 + r] - ks[span + r - 2];
+                if denom > 0.0 {
+                    d[r] -= 3.0 * b[2][r] / denom;
+                }
+            }
+            if r > 0 {
+                let denom = ks[span + r] - ks[span + r - 3];
+                if denom > 0.0 {
+                    d[r] += 3.0 * b[2][r - 1] / denom;
+                }
+            }
+        }
+        (span, b[3], d)
+    };
+
+    let d_off = -3.0_f64;
+    let z_bot = -6.0_f64;
+
+    let offset_pt = |u: f64, v: f64| -> [f64; 3] {
+        let (su, bu, du) = basis(&u_knots, gx.len(), u);
+        let (sv, bv, dv) = basis(&v_knots, gy.len(), v);
+        let (mut z, mut zu, mut zv) = (0.0, 0.0, 0.0);
+        for a in 0..4 {
+            for b in 0..4 {
+                let cz = ctrl_z[su - 3 + a][sv - 3 + b];
+                z += bu[a] * bv[b] * cz;
+                zu += du[a] * bv[b] * cz;
+                zv += bu[a] * dv[b] * cz;
+            }
+        }
+        let nlen = (zu * zu + zv * zv + 1.0).sqrt();
+        [u + d_off * (-zu / nlen), v + d_off * (-zv / nlen), z + d_off * (1.0 / nlen)]
+    };
+
+    // High-order numerical volume integral of `(z_off - z_bot) * det(d(x_off, y_off)/d(u, v))`.
+    let integrate_volume = |inside: &dyn Fn(f64, f64) -> bool| -> f64 {
+        let (nu, nv) = (180usize, 130usize);
+        let (u0, u1, v0, v1) = (2.0, 38.0, 2.0, 28.0);
+        let (du, dv) = ((u1 - u0) / nu as f64, (v1 - v0) / nv as f64);
+        let h = 1e-4;
+        let mut vol = 0.0;
+        for i in 0..nu {
+            let u = u0 + (i as f64 + 0.5) * du;
+            for j in 0..nv {
+                let v = v0 + (j as f64 + 0.5) * dv;
+                if !inside(u, v) {
+                    continue;
+                }
+                let p = offset_pt(u, v);
+                let pu0 = offset_pt(u - h, v);
+                let pu1 = offset_pt(u + h, v);
+                let pv0 = offset_pt(u, v - h);
+                let pv1 = offset_pt(u, v + h);
+                let dxdu = (pu1[0] - pu0[0]) / (2.0 * h);
+                let dydu = (pu1[1] - pu0[1]) / (2.0 * h);
+                let dxdv = (pv1[0] - pv0[0]) / (2.0 * h);
+                let dydv = (pv1[1] - pv0[1]) / (2.0 * h);
+                let jac = dxdu * dydv - dydu * dxdv;
+                vol += (p[2] - z_bot) * jac * du * dv;
+            }
+        }
+        vol
+    };
+
+    // Interpolate `pts` (m+1 points) with a clamped cubic B-spline on uniform knots 0..=m,
+    // using 3-point quadratic end tangents at t = 0 and t = m.
+    let fit_cubic = |pts: &[[f64; 3]]| -> (Vec<[f64; 3]>, Vec<usize>, Vec<f64>) {
+        let m = pts.len() - 1;
+        let mut cpts = vec![[0.0; 3]; m + 3];
+        for axis in 0..3 {
+            let mut ks = vec![0.0; 4];
+            for k in 1..m {
+                ks.push(k as f64);
+            }
+            ks.extend([m as f64; 4]);
+            let n = m + 3;
+            let mut mat = vec![vec![0.0_f64; n]; n];
+            let mut rhs = vec![0.0_f64; n];
+            mat[0][0] = 1.0;
+            rhs[0] = pts[0][axis];
+            mat[n - 1][n - 1] = 1.0;
+            rhs[n - 1] = pts[m][axis];
+            // End-tangent rows: C'(0) = 3 * (d[1] - d[0]) = (-3 p[0] + 4 p[1] - p[2]) / 2.
+            mat[1][0] = -3.0;
+            mat[1][1] = 3.0;
+            rhs[1] = 0.5 * (-3.0 * pts[0][axis] + 4.0 * pts[1][axis] - pts[2][axis]);
+            mat[n - 2][n - 2] = -3.0;
+            mat[n - 2][n - 1] = 3.0;
+            rhs[n - 2] = 0.5 * (pts[m - 2][axis] - 4.0 * pts[m - 1][axis] + 3.0 * pts[m][axis]);
+            for i in 1..m {
+                let (sp, b, _) = basis(&ks, n, i as f64);
+                for a in 0..4 {
+                    mat[i + 1][sp - 3 + a] = b[a];
+                }
+                rhs[i + 1] = pts[i][axis];
+            }
+            // Gaussian elimination with partial pivoting (n <= 40).
+            for col in 0..n {
+                let mut piv = col;
+                for r in (col + 1)..n {
+                    if mat[r][col].abs() > mat[piv][col].abs() {
+                        piv = r;
+                    }
+                }
+                mat.swap(col, piv);
+                rhs.swap(col, piv);
+                let diag = mat[col][col];
+                let piv_row = mat[col].clone();
+                for r in (col + 1)..n {
+                    let f = mat[r][col] / diag;
+                    if f == 0.0 {
+                        continue;
+                    }
+                    for (dst, &src) in mat[r][col..n].iter_mut().zip(&piv_row[col..n]) {
+                        *dst -= f * src;
+                    }
+                    rhs[r] -= f * rhs[col];
+                }
+            }
+            let mut sol = vec![0.0_f64; n];
+            for r in (0..n).rev() {
+                let mut s = rhs[r];
+                for c in (r + 1)..n {
+                    s -= mat[r][c] * sol[c];
+                }
+                sol[r] = s / mat[r][r];
+                cpts[r][axis] = sol[r];
+            }
+        }
+        let mut mults = vec![4usize];
+        mults.extend(std::iter::repeat_n(1usize, m - 1));
+        mults.push(4);
+        let vals: Vec<f64> = (0..=m).map(|k| k as f64).collect();
+        (cpts, mults, vals)
+    };
+
+    // Build a closed STEP MANIFOLD_SOLID_BREP from an outer UV loop (CCW) and optional hole UV loops (CW).
+    // Each loop is a list of edges, each edge given as a list of (u, v) samples (len >= 4).
+    let build_step = |outer_edges: &[Vec<(f64, f64)>], hole_edges: &[Vec<(f64, f64)>]| -> String {
+        let mut lines = Vec::new();
+        let mut next_id = 100usize;
+        let mut push = |body: String| -> usize {
+            let id = next_id;
+            next_id += 1;
+            lines.push(format!("#{id}={body};"));
+            id
+        };
+
+        // Base bicubic B-spline surface + OFFSET_SURFACE(d = -3).
+        let mut grid = Vec::new();
+        for (ix, &x) in gx.iter().enumerate() {
+            let mut row = Vec::new();
+            for (iy, &y) in gy.iter().enumerate() {
+                let pid = push(format!("CARTESIAN_POINT('',({x:.10},{y:.10},{:.10}))", ctrl_z[ix][iy]));
+                row.push(format!("#{pid}"));
+            }
+            grid.push(format!("({})", row.join(",")));
+        }
+        let u_mults = std::iter::once("4").chain(std::iter::repeat_n("1", 19)).chain(std::iter::once("4")).collect::<Vec<_>>().join(",");
+        let v_mults = std::iter::once("4").chain(std::iter::repeat_n("1", 14)).chain(std::iter::once("4")).collect::<Vec<_>>().join(",");
+        let u_vals = (0..=20).map(|i| format!("{:.1}", 2.0 * i as f64)).collect::<Vec<_>>().join(",");
+        let v_vals = (0..=15).map(|i| format!("{:.1}", 2.0 * i as f64)).collect::<Vec<_>>().join(",");
+        let base_srf = push(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,.F.,.F.,.F.,({u_mults}),({v_mults}),({u_vals}),({v_vals}),.UNSPECIFIED.)",
+            grid.join(",")
+        ));
+        let top_srf = push(format!("OFFSET_SURFACE('',#{base_srf},{d_off:.10},.F.)"));
+
+        // Bottom plane at z = z_bot (normal +z; face uses same_sense = .F. so outward is -z).
+        let bp = push(format!("CARTESIAN_POINT('',(0.,0.,{z_bot:.10}))"));
+        let bz = push("DIRECTION('',(0.,0.,1.))".to_string());
+        let bx = push("DIRECTION('',(1.,0.,0.))".to_string());
+        let bpl = push(format!("AXIS2_PLACEMENT_3D('',#{bp},#{bz},#{bx})"));
+        let bot_srf = push(format!("PLANE('',#{bpl})"));
+
+        let down_dir = push("DIRECTION('',(0.,0.,-1.))".to_string());
+        let down_vec = push(format!("VECTOR('',#{down_dir},1.)"));
+
+        let mut faces = Vec::new();
+        let add_spline_curve = |push: &mut dyn FnMut(String) -> usize, pts: &[[f64; 3]]| -> usize {
+            let (cpts, mults, vals) = fit_cubic(pts);
+            let pids: Vec<String> =
+                cpts.iter().map(|p| format!("#{}", push(format!("CARTESIAN_POINT('',({:.10},{:.10},{:.10}))", p[0], p[1], p[2])))).collect();
+            let ms: Vec<String> = mults.iter().map(ToString::to_string).collect();
+            let vs: Vec<String> = vals.iter().map(|v| format!("{v:.1}")).collect();
+            push(format!(
+                "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.)",
+                pids.join(","),
+                ms.join(","),
+                vs.join(",")
+            ))
+        };
+
+        let mut build_loop = |edges_uv: &[Vec<(f64, f64)>]| -> (Vec<usize>, Vec<usize>) {
+            let ne = edges_uv.len();
+            let top_pts: Vec<Vec<[f64; 3]>> = edges_uv.iter().map(|e| e.iter().map(|&(u, v)| offset_pt(u, v)).collect()).collect();
+            let top_vs: Vec<usize> = top_pts
+                .iter()
+                .map(|ep| {
+                    let p = ep[0];
+                    let cp = push(format!("CARTESIAN_POINT('',({:.10},{:.10},{:.10}))", p[0], p[1], p[2]));
+                    push(format!("VERTEX_POINT('',#{cp})"))
+                })
+                .collect();
+            let bot_vs: Vec<usize> = top_pts
+                .iter()
+                .map(|ep| {
+                    let p = ep[0];
+                    let cp = push(format!("CARTESIAN_POINT('',({:.10},{:.10},{z_bot:.10}))", p[0], p[1]));
+                    push(format!("VERTEX_POINT('',#{cp})"))
+                })
+                .collect();
+            let vert_es: Vec<usize> = (0..ne)
+                .map(|i| {
+                    let p = top_pts[i][0];
+                    let cp = push(format!("CARTESIAN_POINT('',({:.10},{:.10},{:.10}))", p[0], p[1], p[2]));
+                    let ln = push(format!("LINE('',#{cp},#{down_vec})"));
+                    push(format!("EDGE_CURVE('',#{},#{},#{ln},.T.)", top_vs[i], bot_vs[i]))
+                })
+                .collect();
+            let mut top_oes = Vec::new();
+            let mut bot_oes = Vec::new();
+            for i in 0..ne {
+                let next = (i + 1) % ne;
+                let tc = add_spline_curve(&mut push, &top_pts[i]);
+                let te = push(format!("EDGE_CURVE('',#{},#{},#{tc},.T.)", top_vs[i], top_vs[next]));
+                let bpts: Vec<[f64; 3]> = top_pts[i].iter().map(|p| [p[0], p[1], z_bot]).collect();
+                let bc = add_spline_curve(&mut push, &bpts);
+                let be = push(format!("EDGE_CURVE('',#{},#{},#{bc},.T.)", bot_vs[i], bot_vs[next]));
+
+                // Side wall extruded downward along (0, 0, -1) from `tc`.
+                let wsrf = push(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{tc},#{down_vec})"));
+                let oe0 = push(format!("ORIENTED_EDGE('',*,*,#{te},.T.)"));
+                let oe1 = push(format!("ORIENTED_EDGE('',*,*,#{},.T.)", vert_es[next]));
+                let oe2 = push(format!("ORIENTED_EDGE('',*,*,#{be},.F.)"));
+                let oe3 = push(format!("ORIENTED_EDGE('',*,*,#{},.F.)", vert_es[i]));
+                let el = push(format!("EDGE_LOOP('',(#{oe0},#{oe1},#{oe2},#{oe3}))"));
+                let fb = push(format!("FACE_OUTER_BOUND('',#{el},.T.)"));
+                let af = push(format!("ADVANCED_FACE('',(#{fb}),#{wsrf},.T.)"));
+                faces.push(af);
+
+                top_oes.push(push(format!("ORIENTED_EDGE('',*,*,#{te},.T.)")));
+                bot_oes.push(push(format!("ORIENTED_EDGE('',*,*,#{be},.F.)")));
+            }
+            (top_oes, bot_oes)
+        };
+
+        let (top_outer, bot_outer) = build_loop(outer_edges);
+        let hole_loops = (!hole_edges.is_empty()).then(|| build_loop(hole_edges));
+        drop(build_loop);
+        let top_outer_loop = push(format!("EDGE_LOOP('',({}))", top_outer.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",")));
+        let top_outer_fb = push(format!("FACE_OUTER_BOUND('',#{top_outer_loop},.T.)"));
+        let bot_outer_loop = push(format!("EDGE_LOOP('',({}))", bot_outer.iter().rev().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",")));
+        let bot_outer_fb = push(format!("FACE_OUTER_BOUND('',#{bot_outer_loop},.T.)"));
+
+        let mut top_bounds = vec![format!("#{top_outer_fb}")];
+        let mut bot_bounds = vec![format!("#{bot_outer_fb}")];
+        if let Some((top_hole, bot_hole)) = hole_loops {
+            let thl = push(format!("EDGE_LOOP('',({}))", top_hole.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",")));
+            let thb = push(format!("FACE_BOUND('',#{thl},.T.)"));
+            let bhl = push(format!("EDGE_LOOP('',({}))", bot_hole.iter().rev().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",")));
+            let bhb = push(format!("FACE_BOUND('',#{bhl},.T.)"));
+            top_bounds.push(format!("#{thb}"));
+            bot_bounds.push(format!("#{bhb}"));
+        }
+        faces.push(push(format!("ADVANCED_FACE('',({}),#{top_srf},.T.)", top_bounds.join(","))));
+        faces.push(push(format!("ADVANCED_FACE('',({}),#{bot_srf},.F.)", bot_bounds.join(","))));
+
+        let shell = push(format!("CLOSED_SHELL('',({}))", faces.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",")));
+        let brep = push(format!("MANIFOLD_SOLID_BREP('part',#{shell})"));
+        let ctx = push(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#10))GLOBAL_UNIT_ASSIGNED_CONTEXT((#11,#12,#13))REPRESENTATION_CONTEXT('',''))"
+                .to_string(),
+        );
+        let _rep = push(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{brep}),#{ctx})"));
+
+        format!(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t.step','2026-12-25',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+#10=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-4),#11,'distance_accuracy_value','');\n\
+#11=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n\
+#12=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
+#13=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n\
+{}\nENDSEC;\nEND-ISO-10303-21;\n",
+            lines.join("\n")
+        )
+    };
+
+    let sample_seg = |a: (f64, f64), b: (f64, f64), m: usize| -> Vec<(f64, f64)> {
+        (0..=m).map(|k| (a.0 + (b.0 - a.0) * k as f64 / m as f64, a.1 + (b.1 - a.1) * k as f64 / m as f64)).collect()
+    };
+    let poly_edges = |corners: &[(f64, f64)]| -> Vec<Vec<(f64, f64)>> {
+        (0..corners.len()).map(|i| sample_seg(corners[i], corners[(i + 1) % corners.len()], 48)).collect()
+    };
+
+    // 1. Round hole of radius 7 at (30, 20) removes the boss: imports closed with true volume.
+    let rect_edges = poly_edges(&[(2.0, 2.0), (38.0, 2.0), (38.0, 28.0), (2.0, 28.0)]);
+    let hole_arc = |a0: f64, a1: f64| -> Vec<(f64, f64)> {
+        (0..=48)
+            .map(|k| {
+                let th = a0 + (a1 - a0) * k as f64 / 48.0;
+                (30.0 + 7.0 * th.det_cos(), 20.0 + 7.0 * th.det_sin())
+            })
+            .collect()
+    };
+    // CW in UV so the hole wall normal points into the hole.
+    let hole_edges = vec![hole_arc(0.0, -0.5 * TAU), hole_arc(-0.5 * TAU, -TAU)];
+    let hole_step = build_step(&rect_edges, &hole_edges);
+    let hole_imp = step_import(&hole_step).expect("round hole import");
+    assert_eq!(hole_imp.bodies.len(), 1, "{:?}", hole_imp.warnings);
+    assert!(hole_imp.bodies[0].closed && hole_imp.warnings.is_empty(), "{:?}", hole_imp.warnings);
+    let hole_vol = measure(&hole_imp.bodies[0].body).unwrap().volume;
+    let hole_true = integrate_volume(&|u, v| (u - 30.0) * (u - 30.0) + (v - 20.0) * (v - 20.0) >= 49.0);
+    assert!((hole_vol - hole_true).abs() < 0.005 * hole_true, "round hole vol {hole_vol} vs true {hole_true}");
+
+    // 2. L-shaped outline leaving the boss out: imports closed with true volume.
+    let l_edges = poly_edges(&[(2.0, 2.0), (38.0, 2.0), (38.0, 12.0), (22.0, 12.0), (22.0, 28.0), (2.0, 28.0)]);
+    let l_step = build_step(&l_edges, &[]);
+    let l_imp = step_import(&l_step).expect("L-shape import");
+    assert_eq!(l_imp.bodies.len(), 1, "{:?}", l_imp.warnings);
+    assert!(l_imp.bodies[0].closed && l_imp.warnings.is_empty(), "{:?}", l_imp.warnings);
+    let l_vol = measure(&l_imp.bodies[0].body).unwrap().volume;
+    let l_true = integrate_volume(&|u, v| !(u > 22.0 && v > 12.0));
+    assert!((l_vol - l_true).abs() < 0.005 * l_true, "L-shape vol {l_vol} vs true {l_true}");
+
+    // 3. Full untrimmed rectangle covering the boss: offset face folds and must be refused.
+    let full_step = build_step(&rect_edges, &[]);
+    let full_imp = step_import(&full_step).expect("full rect import returns open shell with warning");
+    assert!(!full_imp.bodies.iter().any(|b| b.closed), "folded offset solid must not import closed: {:?}", full_imp.warnings);
+    let warns = full_imp.warnings.join(" ");
+    assert!(warns.contains("fold") || warns.contains("curvature"), "expected fold refusal warning, got: {warns:?}");
 }

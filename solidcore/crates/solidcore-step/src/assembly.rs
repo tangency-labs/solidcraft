@@ -957,8 +957,9 @@ impl<'t> Assembly<'t> {
                         let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                         let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
                         let [lo, hi] = edge.interval;
-                        for k in 0..8 {
-                            let s = f64::from(k) / 8.0;
+                        let steps: u32 = if matches!(edge.curve, BCurve::Line { .. }) { 8 } else { 32 };
+                        for k in 0..steps {
+                            let s = f64::from(k) / f64::from(steps);
                             walk.push(c.point(if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s }).ok_or("edge point")?);
                         }
                     }
