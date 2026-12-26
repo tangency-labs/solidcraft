@@ -753,7 +753,10 @@ fn concave_overflow_round(
 /// [`concave_overflow_round`] of a round of `radius`, which rolls on over the end of a face lower than
 /// it ([`solidcore_ops::blend_over_holes`]).
 fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, (true, PastTurn::SameSection, Beside::Read), blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || {
+        carried_on_round(body, pick, radius, (true, PastTurn::SameSection, Beside::Read), blend)
+    })
+    .0
 }
 
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
