@@ -10,6 +10,7 @@
 use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier};
+use crate::profile::Seg2Geom as _;
 use crate::sketch::{
     cross3, len3, plane_dir_to_world, plane_new, plane_normal, plane_to_world, seg_end,
     seg_end_tangent, seg_polyline, seg_reversed, seg_start, seg_start_tangent, unit3,
@@ -122,6 +123,44 @@ pub fn rotate_about(p: Vec3, center: Vec3, k: Vec3, angle: f64) -> Vec3 {
 }
 
 impl PathSpan {
+    /// The segment made longer along its own curve by `before` mm at its start and `after` mm at
+    /// its end: an arc turned further about its axis, a free-form span carried on past its
+    /// parameters ([`SpaceBezier::extended`]). `None` for a line (move its end instead), for an
+    /// arc of no radius or made longer than a whole turn, and where a span can't be carried on.
+    #[must_use]
+    pub fn lengthened(&self, before: f64, after: f64) -> Option<PathSpan> {
+        match *self {
+            PathSpan::Line { .. } => None,
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                let k = unit3(axis)?;
+                let spoke = cross3(k, a - center);
+                let radius = len3(spoke);
+                // a negative angle runs the other way round the axis
+                let s = if angle < 0.0 { -1.0 } else { 1.0 };
+                let turned = angle + s * (before + after) / radius;
+                (radius > 0.0 && turned.abs() <= std::f64::consts::TAU).then(|| PathSpan::Arc {
+                    a: rotate_about(a, center, k, -s * before / radius),
+                    center,
+                    axis,
+                    angle: turned,
+                })
+            }
+            PathSpan::Curve {
+                plane,
+                seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
+            } => PathSpan::of_sketch(&plane, &seg).lengthened(before, after),
+            PathSpan::Curve { .. } | PathSpan::Bezier(_) => self
+                .space_bezier()?
+                .extended(before, after)
+                .map(PathSpan::Bezier),
+        }
+    }
+
     /// Where the segment starts.
     #[must_use]
     pub fn start(&self) -> Vec3 {
@@ -624,6 +663,137 @@ pub fn runs_square_to(path: &[PathSpan], normal: Vec3, samples: usize, tol: f64)
         })
 }
 
+/// Where a path bends more tightly than a section swept along it allows ([`folding_bend`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldingBend {
+    /// The point on the path.
+    pub at: Vec3,
+    /// The path's radius of curvature there.
+    pub radius: f64,
+    /// How far the section reaches from the path there towards the inside of the bend, square to
+    /// the path.
+    pub reach: f64,
+    /// The most it may reach there, square to the path, tilted to the path as it is: `radius`
+    /// for a section square to the path, less for a tilted one, which folds sooner.
+    pub allowed: f64,
+}
+
+/// Stations a free-form span's curvature is read at by [`folding_bend`].
+const BEND_STATIONS: u32 = 256;
+
+/// The free-form bend of `path` at which a section swept along it, turning with it, folds back
+/// through itself, the worst of them. The section is the outlines `segs` drawn on `plane`, where
+/// the path starts.
+///
+/// Along a path in one plane the section keeps its offsets along the direction of travel `T` and
+/// across it, `N = up × T`. A point carried at offsets `a` and `b` moves at `(1 − κb) T + κa N`,
+/// which passes through the section's plane (normal `n`) as `n_T (1 − κ (b − a n_N / n_T))`: it
+/// turns back where `κ` times its offset along `d = N − T n_N / n_T` exceeds one. The section
+/// folds where that holds for part of it and not for the rest.
+///
+/// The offset along `d` decides, but it is a distance from the path only where the section is
+/// square to it (`n_N = 0`). So the answer gives the reach along `N`, and as the most allowed
+/// that reach shrunk in the ratio of the radius to the offset along `d`: the section scaled
+/// about the start to that size folds no longer.
+///
+/// Curvature is read at 257 stations of each free-form span lying in a plane; lines
+/// and arcs are not looked at (the sweep turns a section about an arc's own axis). `None` when no
+/// station folds, when the path leaves a plane, or when the section lies along the path.
+#[must_use]
+pub fn folding_bend(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> Option<FoldingBend> {
+    let curve = |s: &PathSpan| match s.flat().unwrap_or(*s) {
+        PathSpan::Curve {
+            plane,
+            seg: seg @ (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }),
+        } => Some((plane, seg)),
+        PathSpan::Curve { .. }
+        | PathSpan::Line { .. }
+        | PathSpan::Arc { .. }
+        | PathSpan::Bezier(_) => None,
+    };
+    let up = plane_normal(&path.iter().find_map(curve)?.0);
+    if !runs_square_to(path, up, 64, 1e-6) {
+        return None;
+    }
+    let dot = |a: Vec3, b: Vec3| crate::vector::dot(a.into(), b.into());
+    let t = path.first()?.tangents()?.0;
+    let across = cross3(up, t);
+    let n = unit3(plane_normal(plane))?;
+    let through = dot(n, t);
+    if through.abs() < 1e-6 {
+        return None;
+    }
+    let d = across - t * (dot(n, across) / through);
+    let start = path.first()?.start();
+    let extent = |d: Vec3| section_reach(plane, segs, start, d);
+    let (most, least) = (extent(d), -extent(d * -1.0));
+    let mut worst: Option<(f64, FoldingBend)> = None;
+    for (plane, seg) in path.iter().filter_map(curve) {
+        for i in 0..=BEND_STATIONS {
+            let u = f64::from(i) / f64::from(BEND_STATIONS);
+            let ds = seg.derivatives(u, 2)?;
+            let first = plane_dir_to_world(&plane, *ds.first()?);
+            let second = plane_dir_to_world(&plane, *ds.get(1)?);
+            let speed = len3(first);
+            if speed <= 1e-9 {
+                continue;
+            }
+            let k = dot(cross3(first, second), up) / (speed * speed * speed);
+            let (far, near, offset, inward) = if k > 0.0 {
+                (k * most, k * least, most, across)
+            } else {
+                (k * least, k * most, -least, across * -1.0)
+            };
+            if far > 1.0 + 1e-6 && near < 1.0 && worst.is_none_or(|(w, _)| far > w) {
+                let radius = 1.0 / k.abs();
+                let reach = extent(inward);
+                let bend = FoldingBend {
+                    at: plane_to_world(&plane, seg.point_at(u)),
+                    radius,
+                    reach,
+                    allowed: radius * reach / offset,
+                };
+                worst = Some((far, bend));
+            }
+        }
+    }
+    worst.map(|(_, b)| b)
+}
+
+/// The farthest the outlines `segs` on `plane` reach from `start` along `d`, never more than
+/// they really do: exactly for lines and arcs, by 65 points on a free-form piece.
+fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
+    let along = |q: Vec2| crate::vector::dot((plane_to_world(plane, q) - start).into(), d.into());
+    let toward = Vec2::new(
+        crate::vector::dot(plane.x.into(), d.into()),
+        crate::vector::dot(plane.y.into(), d.into()),
+    );
+    segs.iter().fold(f64::MIN, |most, seg| match *seg {
+        Seg2::Line { a, b } => most.max(along(a)).max(along(b)),
+        Seg2::Arc {
+            center,
+            radius,
+            start: from,
+            sweep,
+        } => {
+            let ends = most
+                .max(along(seg.point_at(0.0)))
+                .max(along(seg.point_at(1.0)));
+            let at = crate::det::atan2(toward.y, toward.x);
+            let turned = if sweep >= 0.0 { at - from } else { from - at };
+            match toward.normalized() {
+                Some(u) if turned.rem_euclid(std::f64::consts::TAU) <= sweep.abs() => {
+                    ends.max(along(center + u * radius))
+                }
+                Some(_) | None => ends,
+            }
+        }
+        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => (0..=64)
+            .map(|i| along(seg.point_at(f64::from(i) / 64.0)))
+            .fold(most, f64::max),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +903,62 @@ mod tests {
         let long = arc(350f64.to_radians());
         assert!(long.starting_at(long.start() + off, 1e-3).is_none());
         assert!(long.starting_at(long.start() + off, 1e-2).is_some());
+    }
+
+    /// #30862 review. The quadratic (0, 0), (5, 0), (5, 5) starts along +x and turns towards +y;
+    /// its tightest bend is at its middle, (3.75, 1.25), curvature sqrt 2 / 5, radius
+    /// 5 / sqrt 2. A rectangle of half-width 4 along (-1, 1, 0) / sqrt 2 stands on a plane with
+    /// normal (1, 1, 0) / sqrt 2, at 45 degrees to the path. Its corner reaches 4 / sqrt 2 =
+    /// 2 sqrt 2 square to the path, within the radius, but its offset along d = (-1, 1, 0) is
+    /// 4 sqrt 2, past it: it folds, and at half that size (offset 2 sqrt 2) it would not, so it
+    /// may reach sqrt 2 square to the path at half-width 2, and at most 2 sqrt 2 * radius /
+    /// (4 sqrt 2) = radius / 2 at the tightest point. Square to the path (the plane of y and z)
+    /// it reaches 4 and may reach the radius.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own expected values
+    fn a_tilted_section_is_told_its_reach_and_limit_square_to_the_path() {
+        let seg = Seg2::Conic {
+            a: Vec2::new(0.0, 0.0),
+            apex: Vec2::new(5.0, 0.0),
+            b: Vec2::new(5.0, 5.0),
+            w: 1.0,
+        };
+        let path = [PathSpan::Curve {
+            plane: Plane::XY,
+            seg,
+        }];
+        let rect = |x: Vec3| {
+            let plane = Plane {
+                origin: Vec3::new(0.0, 0.0, 0.0),
+                x,
+                y: Vec3::new(0.0, 0.0, 1.0),
+            };
+            let c =
+                [(-4.0, -1.0), (4.0, -1.0), (4.0, 1.0), (-4.0, 1.0)].map(|(x, y)| Vec2::new(x, y));
+            let sides: Vec<Seg2> = (0..4)
+                .map(|i| Seg2::Line {
+                    a: c[i],
+                    b: c[(i + 1) % 4],
+                })
+                .collect();
+            folding_bend(&path, &plane, &sides).unwrap()
+        };
+        let radius = 5.0 / 2f64.sqrt();
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let tilted = rect(Vec3::new(-half, half, 0.0));
+        assert!(
+            len3(tilted.at - Vec3::new(3.75, 1.25, 0.0)) < 1e-9,
+            "{tilted:?}"
+        );
+        assert!((tilted.radius - radius).abs() < 1e-9, "{tilted:?}");
+        assert!(
+            (tilted.reach - 2.0 * 2f64.sqrt()).abs() < 1e-9,
+            "{tilted:?}"
+        );
+        assert!((tilted.allowed - radius / 2.0).abs() < 1e-9, "{tilted:?}");
+        let square = rect(Vec3::new(0.0, 1.0, 0.0));
+        assert!((square.reach - 4.0).abs() < 1e-9, "{square:?}");
+        assert!((square.allowed - radius).abs() < 1e-9, "{square:?}");
     }
 
     /// #29057: a circle and a line on XY run square to Z; a line that rises does not; nothing
