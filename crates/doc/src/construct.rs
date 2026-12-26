@@ -1396,8 +1396,13 @@ pub fn canonical_dir(d: Vec3) -> Vec3 {
 /// sketch line, a world, construction or component origin axis. Not a round edge or face (whose
 /// axis [`model_axis`] would give).
 pub fn straight_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, g: &GeoRef) -> Result<Vec3> {
+    straight_line(doc, vals, st, g).map(|(_, d)| d)
+}
+
+/// [`straight_direction`], with a point on the line.
+pub fn straight_line(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     let ctx = Ctx { doc, vals, st, depth: 0, component: 0 };
-    let (_, d) = match g {
+    let (p, d) = match g {
         GeoRef::Edge { at, name } => {
             let (b, i, _) = edge_pick(st, *at, name)?;
             kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))?
@@ -1405,7 +1410,7 @@ pub fn straight_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         GeoRef::Face { .. } => return Err(bad("pick a straight edge, line or axis")),
         _ => line(&ctx, g)?,
     };
-    d.normalized().filter(|d| d.is_finite()).ok_or_else(|| bad("the line has no direction"))
+    d.normalized().filter(|d| d.is_finite() && p.is_finite()).map(|d| (p, d)).ok_or_else(|| bad("the line has no direction"))
 }
 
 /// A reference as a line (origin, unit direction).

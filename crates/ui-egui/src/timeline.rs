@@ -1402,7 +1402,21 @@ pub(crate) fn kept_items(session: &solidcraft_engine::Session, id: u64) -> Vec<I
 /// A running check asks for no frames: it wakes the window once when it ends, for the frame its
 /// result needs. (Asking every frame it runs kept an untouched window redrawing at 4 Hz for the
 /// minutes a large import's parts take to check.)
+///
+/// The browser's page has no thread to run the checks on: they wait for it
+/// ([`solidcraft_engine::kernel::ImportChecks::defer_on_this_thread`]), and it runs them here, a part at a time for
+/// about a staged read's share of each frame, from the frame after the import shows, asking for
+/// the next frame while any are left. While a file still opens a frame at a time, its frames are
+/// its own: what it imports shows only once the whole file is read, and the checks begin after.
+/// The desktop's run on their own thread, so nothing waits here.
 pub(crate) fn tick_import_checks(app: &mut SolveApp, ctx: &egui::Context) {
+    use solidcraft_engine::kernel::ImportChecks;
+    let began = web_time::Instant::now();
+    let in_budget = || began.elapsed().as_secs_f64() * 1000.0 < crate::file_load::STAGED_FRAME_MS;
+    let left = if app.file_load.busy() { ImportChecks::hold_deferred() } else { ImportChecks::run_deferred(in_budget) };
+    if left {
+        ctx.request_repaint();
+    }
     // Asked before the checks are settled: a check that ends between the two calls is woken for
     // (or wakes at once), never left for the next frame nobody asks for.
     if app.session.model.checking_imports() {
