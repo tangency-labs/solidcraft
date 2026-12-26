@@ -123,6 +123,9 @@ pub const ORIGIN: Accept = 4096;
 pub const SKETCH_LINES: Accept = 8192;
 /// Sketch points with an explicit source sketch; only for commands that consume external references.
 pub const EXTERNAL_POINTS: Accept = 16384;
+/// What Scale's Base point takes: a point of the model as [`POINT_PICKS`] has them, and a face for
+/// its middle or its round end ([`SelInput::is_scale_base`]).
+pub const SCALE_BASE_PICKS: Accept = POINT_PICKS | EXTERNAL_POINTS | FACES;
 /// Named construction points.
 pub const CONSTRUCTION_POINTS: Accept = 32768;
 /// Snap points: an edge or face hovered wakes its centre, middle and ends (`snap_wake`).
@@ -139,6 +142,11 @@ pub const CURVE_PLACES: Accept = 524288;
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
+/// What a field for one point of the model takes (Offset Plane's Through point, Plane at Angle's
+/// Pivot, Cell Grid's Anchor): a vertex, a sketch point, a construction point, a snap point (the
+/// middle of an edge, a circle's centre) and the origin. A round edge stands for its centre
+/// (`Dialog::circle_centre_pick`), so edges are not among the kinds.
+pub const POINT_PICKS: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
 
 /// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
 /// the view and how its chips read, so every field of one purpose behaves the same (#39314).
@@ -150,6 +158,8 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One point of the model ([`SelInput::point`]).
+    Point,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -236,6 +246,12 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
+    /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
+    /// what was picked, or that says it keeps the place alone.
+    pub fn point(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
+    }
+
     /// Is this a field for an axis ([`SelInput::axis`])?
     pub fn is_axis(&self) -> bool {
         self.purpose == Purpose::Axis
@@ -284,6 +300,14 @@ impl SelInput {
         self
     }
 
+    /// Is this Scale's Base point? It takes the points of a point field but has no point purpose: a
+    /// face there is a pick of its own. So an edge under the pointer offers its middle, as in a point
+    /// field, and a face offers none of its points, which would take the click from the face
+    /// (`snap_wake::update`).
+    pub(crate) fn is_scale_base(&self) -> bool {
+        self.accept == SCALE_BASE_PICKS
+    }
+
     /// This input with points picked in order, repeats allowed (see [`SelInput::ordered_points`]).
     pub fn ordered_points(mut self) -> SelInput {
         self.ordered_points = true;
@@ -302,11 +326,18 @@ impl SelInput {
     /// here so every path into a `SNAPS` input shares one definition. Only an input that takes
     /// exactly the joint-origin kinds: one that takes more besides them (Measure's items take
     /// sketch curves too) handles them itself.
+    ///
+    /// A field for one point of the model ([`SelInput::point`]) has no reference to a sketch point
+    /// on another copy of its part, which `fits` lets through with the snap points: OK would fail
+    /// on it.
     pub fn rejects(&self, sel: &Sel) -> bool {
         (self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            || (self.purpose == Purpose::Point && matches!(sel, Sel::PlacedSketchPoint { .. }))
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
             || (self.other_sketches
                 && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))
+            // As in a field for one point of the model.
+            || (self.is_scale_base() && matches!(sel, Sel::PlacedSketchPoint { .. }))
     }
 
     /// The selection a hit stands for, if this input accepts it. A curve of another sketch than

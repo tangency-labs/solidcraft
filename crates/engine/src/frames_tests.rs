@@ -3099,6 +3099,9 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
         // The plane halfway between the block's ends, and the block's top corner.
         run(&mut s, "construct.plane.midplane", json!({"a": {"face": at(0.0, 10.0, 5.0)}, "b": {"face": at(30.0, 10.0, 5.0)}, "name": "Half"}));
         run(&mut s, "construct.point.vertex", json!({"point": {"vertex": at(30.0, 20.0, 10.0)}, "name": "Corner"}));
+        // The middle of its top front edge, 30 long, as the window gives it: the edge picked 12 along.
+        let middle = json!({"type": "snap", "of": {"type": "edge", "at": at(12.0, 0.0, 10.0)}, "kind": "middle", "at": at(15.0, 0.0, 10.0)});
+        run(&mut s, "construct.point.vertex", json!({"point": middle, "name": "Middle"}));
         let plane = |name: &str| construction_planes(&s).into_iter().find(|(_, n, _)| n == name).map(|(.., p)| p).unwrap();
         let touch = plane("Touch");
         assert!(
@@ -3113,8 +3116,9 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
         let (_, _, o, d) = construction_axes(&s).into_iter().find(|(_, n, ..)| n == "Spin").unwrap();
         let off = placed(50.0, 10.0, 0.0) - o;
         assert!(d.dot(turned(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (off - d * off.dot(d)).length() < 1e-6, "{placing:?}: {o:?} {d:?}");
-        let (.., corner) = construction_points(&s).into_iter().find(|(_, n, _)| n == "Corner").unwrap();
-        assert!(near(corner, placed(30.0, 20.0, 10.0)), "{placing:?}: {corner:?}");
+        let point = |name: &str| construction_points(&s).into_iter().find(|(_, n, _)| n == name).map(|(.., p)| p).unwrap();
+        assert!(near(point("Corner"), placed(30.0, 20.0, 10.0)), "{placing:?}: {:?}", point("Corner"));
+        assert!(near(point("Middle"), placed(15.0, 0.0, 10.0)), "{placing:?}: {:?}", point("Middle"));
     }
 }
 
@@ -3680,28 +3684,36 @@ fn scale_about_a_face_is_about_the_picked_body_not_another_with_a_face_there() {
     assert!(near(a.0, Vec3::ZERO) && near(a.1, Vec3::new(25.0, 50.0, 10.0)), "A changed: {a:?}");
 }
 
-/// Scale about a corner or the top face of a part's 40 x 30 x 10 block, picked where the part is
-/// shown, with the part, the root or another component active, the moves captured or not: the
-/// block doubles about the corner (40, 30, 10) or the face's centre (20, 15, 10) of its own frame,
-/// as it does in the part left where it was. The pick stayed in the world and was looked for in
+/// Scale about a corner, the top face or the middle of a top edge of a part's 40 x 30 x 10 block,
+/// picked where the part is shown, with the part, the root or another component active, the moves
+/// captured or not: the block doubles about the corner (40, 30, 10), the face's centre
+/// (20, 15, 10) or the edge's middle (20, 30, 10) of its own frame, as it does in the part left
+/// where it was. The pick stayed in the world and was looked for in
 /// the block's own frame, so the block grew about some other point of the part.
 #[test]
 fn scale_about_a_pick_on_a_moved_and_turned_part_is_about_that_pick() {
     let block = |s: &mut Session| {
         run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
     };
+    let (corner, middle, top) = (Vec3::new(40.0, 30.0, 10.0), Vec3::new(20.0, 30.0, 10.0), Vec3::new(20.0, 15.0, 10.0));
     let cases = [
-        ("vertex", Vec3::new(40.0, 30.0, 10.0), (Vec3::new(-40.0, -30.0, -10.0), Vec3::new(40.0, 30.0, 10.0))),
-        ("face", Vec3::new(20.0, 15.0, 10.0), (Vec3::new(-20.0, -15.0, -10.0), Vec3::new(60.0, 45.0, 10.0))),
+        ("vertex", corner, corner, (Vec3::new(-40.0, -30.0, -10.0), Vec3::new(40.0, 30.0, 10.0))),
+        ("face", top, top, (Vec3::new(-20.0, -15.0, -10.0), Vec3::new(60.0, 45.0, 10.0))),
+        // Picked 10 mm from the corner, the edge stands for its middle.
+        ("edge", Vec3::new(10.0, 30.0, 10.0), middle, (Vec3::new(-20.0, -30.0, -10.0), Vec3::new(60.0, 30.0, 10.0))),
     ];
-    for (key, at, want) in cases {
+    for (key, pick, at, want) in cases {
+        let about = |frame: &solidcraft_doc::Mat| {
+            let point = shown(frame, pick.x, pick.y, pick.z);
+            if key == "edge" { json!({"edge": point, "snap": "middle"}) } else { json!({key: point}) }
+        };
         let (mut flat, frame) = turned_part(block, false, (Active::Part, true));
-        run(&mut flat, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": {key: shown(&frame, at.x, at.y, at.z)}}));
+        run(&mut flat, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": about(&frame)}));
         let got = own_bounds(&flat, "Block");
         assert!(near(got.0, want.0) && near(got.1, want.1), "{key} in place: {got:?}, want {want:?}");
         for placing in PLACINGS {
             let (mut s, frame) = turned_part(block, true, placing);
-            run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": {key: shown(&frame, at.x, at.y, at.z)}}));
+            run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": about(&frame)}));
             let got = own_bounds(&s, "Block");
             assert!(near(got.0, want.0) && near(got.1, want.1), "{key}, {placing:?}: {got:?}, want {want:?}");
             // Edit Feature gives the pick back as it was saved: tripled about the same point, the
@@ -3722,6 +3734,186 @@ fn scale_about_a_pick_on_a_moved_and_turned_part_is_about_that_pick() {
             assert_eq!(now, definition["about"]["at"], "{key}, {placing:?}: the saved pick");
         }
     }
+}
+
+/// Scale about a construction point (#39319), with the part, the root or another component active:
+/// a 40 x 30 x 10 block doubles about the point at its corner (40, 30, 10), wherever its part is
+/// placed, and the Scale keeps the point itself, not where it was.
+#[test]
+fn scale_about_a_construction_point_of_a_moved_and_turned_part_is_about_that_point() {
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(s, "construct.point.vertex", json!({"point": {"vertex": [40, 30, 10]}, "name": "Pin"}));
+    };
+    let want = (Vec3::new(-40.0, -30.0, -10.0), Vec3::new(40.0, 30.0, 10.0));
+    for placing in PLACINGS {
+        let (mut s, _) = turned_part(build, true, placing);
+        run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": {"construct_point": "Pin"}}));
+        let got = own_bounds(&s, "Block");
+        assert!(near(got.0, want.0) && near(got.1, want.1), "{placing:?}: {got:?}, want {want:?}");
+        let at = run(&mut s, "timeline.inspect", json!({"feature": "Scale1"}))["definition"]["about"]["at"].clone();
+        assert_eq!(at["type"], "construct_point", "{placing:?}: {at}");
+    }
+}
+
+/// Two parts placed apart: Block (40 x 30 x 10) at x = 10, and Post (5 x 5 x 5) from x = 100 of its
+/// own part, which is moved 100 along x, with the points Pin at its corner (100, 0, 0) and End at
+/// (105, 0, 0). Pin is shown at (200, 0, 0), which is (190, 0, 0) for the block, and End 5 mm
+/// further.
+fn block_and_pin() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartBlock", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PartPost", "grounded": false}));
+    let post = json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new", "body_name": "Post"});
+    run(&mut s, "solid.box", post);
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [100, 0, 0]}, "name": "Pin"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [105, 0, 0]}, "name": "End"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for (part, x) in [("PartBlock:1", 10), ("PartPost:1", 100)] {
+        run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [x, 0, 0], "capture": true}));
+    }
+    s
+}
+
+/// A block scaled about a construction point or the middle of an edge of another part grows about
+/// the point where it is shown (#39319), follows it as either part moves, and does so after saving
+/// and opening.
+///
+/// Doubled about x = 190 of its own frame, the block runs from 2 * 0 - 190 to 2 * 40 - 190. Pin's
+/// own x of 100 would put it at -100 to -20. The middle of the post's 5 mm edge along x is 2.5 mm
+/// further, at x = 192.5.
+#[test]
+fn scale_about_a_point_of_another_part_is_about_the_point_shown() {
+    let along = |s: &Session| {
+        let (low, high) = own_bounds(s, "Block");
+        assert!(low.y.abs() < 1e-6 && low.z.abs() < 1e-6 && (high.y - 60.0).abs() < 1e-6 && (high.z - 20.0).abs() < 1e-6, "{low:?} {high:?}");
+        (low.x, high.x)
+    };
+    let is = |got: (f64, f64), low: f64, what: &str| {
+        assert!((got.0 - low).abs() < 1e-6 && (got.1 - low - 80.0).abs() < 1e-6, "{what}: {got:?}, want {low} to {}", low + 80.0);
+    };
+    let points = [(json!({"construct_point": "Pin"}), 0.0), (json!({"edge": [202.5, 0, 0], "snap": "middle"}), 2.5)];
+    for (active, (about, on)) in ["root", "PartBlock", "PartPost"].into_iter().flat_map(|active| points.iter().map(move |point| (active, point))) {
+        let what = format!("{about}, {active} active");
+        let mut s = block_and_pin();
+        run(&mut s, "component.activate", json!({"component": active}));
+        run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": about}));
+        is(along(&s), -190.0 - on, &what);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        // The post 30 mm further away, then the block 5 mm nearer to it.
+        run(&mut s, "occurrence.move", json!({"occurrence": "PartPost:1", "translate": [30, 0, 0], "capture": true}));
+        is(along(&s), -220.0 - on, &what);
+        run(&mut s, "occurrence.move", json!({"occurrence": "PartBlock:1", "translate": [5, 0, 0], "capture": true}));
+        is(along(&s), -215.0 - on, &what);
+        let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        is(along(&opened), -215.0 - on, &what);
+        run(&mut opened, "occurrence.move", json!({"occurrence": "PartPost:1", "translate": [-30, 0, 0], "capture": true}));
+        is(along(&opened), -185.0 - on, &what);
+    }
+}
+
+/// Bodies of two parts scaled together about a point are scaled as one where they stand (#39319).
+/// Near, 40 x 30 x 10, has a corner at the origin and the point Zero there. Far, as large, is in a
+/// part moved 200 along x, first turned a quarter turn about z in the second half.
+///
+/// Halved about x = 0, Near runs from 0 to 20 and Far from 200 / 2 to 240 / 2; about the middle of
+/// Near's edge, at x = 20, from 10 to 30 and from 110 to 130. The turned Far is at 170 to 200 in x
+/// and 0 to 40 in y. Halved along the first body's x alone, with Near first it runs from 85 to 100 and
+/// keeps its y; Far's own x is the y shown, so with Far first both are halved along that.
+#[test]
+fn bodies_of_two_parts_scaled_about_a_point_are_scaled_where_they_stand() {
+    let near_and_far = |turned: bool| {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "PartNear", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Near"}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [0, 0, 0]}, "name": "Zero"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "PartFar", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Far"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        if turned {
+            run(&mut s, "occurrence.move", json!({"occurrence": "PartFar:1", "axis": [0, 0, 1], "angle": "90 deg", "capture": true}));
+        }
+        run(&mut s, "occurrence.move", json!({"occurrence": "PartFar:1", "translate": [200, 0, 0], "space": "world", "capture": true}));
+        s
+    };
+    let fills = |s: &Session, body: &str, low: [f64; 3], high: [f64; 3], what: &str| {
+        let got = world_bbox(s, body);
+        assert!(near(got.0, Vec3::from(low)) && near(got.1, Vec3::from(high)), "{what}, {body}: {got:?}, want {low:?} to {high:?}");
+    };
+    for (about, x) in [(json!({"construct_point": "Zero"}), 0.0), (json!({"edge": [10, 0, 0], "snap": "middle"}), 10.0)] {
+        let what = about.to_string();
+        let mut s = near_and_far(false);
+        run(&mut s, "solid.scale", json!({"bodies": ["Near", "Far"], "factor": 0.5, "about": about}));
+        fills(&s, "Near", [x, 0.0, 0.0], [x + 20.0, 15.0, 5.0], &what);
+        fills(&s, "Far", [x + 100.0, 0.0, 0.0], [x + 120.0, 15.0, 5.0], &what);
+        // Far 30 further is 15 further once halved, before and after opening the design again.
+        run(&mut s, "occurrence.move", json!({"occurrence": "PartFar:1", "translate": [30, 0, 0], "capture": true}));
+        let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&s, &opened] {
+            fills(s, "Near", [x, 0.0, 0.0], [x + 20.0, 15.0, 5.0], &what);
+            fills(s, "Far", [x + 115.0, 0.0, 0.0], [x + 135.0, 15.0, 5.0], &what);
+        }
+    }
+    let halved_along_x = |bodies: [&str; 2]| {
+        let mut s = near_and_far(true);
+        fills(&s, "Far", [170.0, 0.0, 0.0], [200.0, 40.0, 10.0], "turned");
+        run(&mut s, "solid.scale", json!({"bodies": bodies, "factors": [0.5, 1, 1], "about": {"construct_point": "Zero"}}));
+        s
+    };
+    let s = halved_along_x(["Near", "Far"]);
+    fills(&s, "Near", [0.0; 3], [20.0, 30.0, 10.0], "Near first");
+    fills(&s, "Far", [85.0, 0.0, 0.0], [100.0, 40.0, 10.0], "Near first");
+    let s = halved_along_x(["Far", "Near"]);
+    fills(&s, "Near", [0.0; 3], [40.0, 15.0, 10.0], "Far first");
+    fills(&s, "Far", [170.0, 0.0, 0.0], [200.0, 20.0, 10.0], "Far first");
+}
+
+/// A Scale saved before it took a construction point from where its part is placed keeps its
+/// result (#39319): opened, and edited with the same point, it still reads the point's own
+/// coordinates as the block's, so x = 100: doubled about it the block runs from 2 * 0 - 100, and
+/// tripled from 3 * 0 - 2 * 100. Another point is a new pick, given by a redefine or by an edit of
+/// the saved values, which has it in its own part: End at 105 is at x = 195 of the block, and the
+/// middle of the post's edge at 102.5 is at x = 192.5.
+#[test]
+fn an_older_scale_about_a_construction_point_of_another_part_keeps_its_result() {
+    let mut s = block_and_pin();
+    run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": {"construct_point": "Pin"}}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let scale = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Scale1").unwrap();
+    let about = scale["about"].as_object_mut().unwrap();
+    assert_eq!(about.remove("placed"), Some(json!(true)), "{about:?}");
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let along = |s: &Session| (own_bounds(s, "Block").0.x, own_bounds(s, "Block").1.x);
+    let is = |got: (f64, f64), want: (f64, f64)| (got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6;
+    assert!(is(along(&old), (-100.0, -20.0)), "opened: {:?}", along(&old));
+    let middle = json!({"type": "snap", "of": {"type": "edge", "at": [101, 0, 0]}, "kind": "middle", "at": [102.5, 0, 0]});
+    for (at, tripled, x) in
+        [(json!({"type": "construct_point", "feature": s.doc.find_feature("End").unwrap().id}), -390.0, 195.0), (middle, -385.0, 192.5)]
+    {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        run(&mut s, "timeline.edit", json!({"feature": "Scale1", "set": {"factor": "3"}}));
+        assert!(is(along(&s), (-200.0, -80.0)), "the factor edited: {:?}", along(&s));
+        run(&mut s, "timeline.edit", json!({"feature": "Scale1", "set": {"about.at": at}}));
+        assert!(is(along(&s), (tripled, tripled + 120.0)), "the point edited to {at}, x = {x}: {:?}", along(&s));
+        run(&mut s, "timeline.edit", json!({"feature": "Scale1", "set": {"factor": "2"}}));
+        assert!(is(along(&s), (-x, 80.0 - x)), "and the factor again, x = {x}: {:?}", along(&s));
+    }
+    let kept = run(&mut old, "timeline.inspect", json!({"feature": "Scale1"}))["definition"]["about"]["at"].clone();
+    let redefine = |s: &mut Session, about: Value| {
+        run(
+            s,
+            "timeline.redefine",
+            json!({"feature": "Scale1", "command": "solid.scale", "params": {"bodies": ["Block"], "factor": 3, "about": about}}),
+        )
+    };
+    redefine(&mut old, kept);
+    assert!(is(along(&old), (-200.0, -80.0)), "edited: {:?}", along(&old));
+    // About another point it is a new pick: tripled about x = 195, from 3 * 0 - 2 * 195.
+    redefine(&mut old, json!({"construct_point": "End"}));
+    assert!(is(along(&old), (-390.0, -270.0)), "another point: {:?}", along(&old));
 }
 
 /// An extrude up to a point on another body, and a revolve up to one, in a part moved and turned

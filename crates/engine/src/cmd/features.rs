@@ -11008,6 +11008,16 @@ pub(crate) fn envelope_in(s: &mut Session, p: &Value, component: u64, margin: Ex
     out
 }
 
+/// Whether a Scale given the point `at` takes it from where its part is placed, which can be
+/// another one than the bodies' (`ScaleAbout::Pick::placed`).
+pub(super) fn scale_point_is_placed(at: &GeoRef) -> bool {
+    match at {
+        GeoRef::ConstructPoint { .. } | GeoRef::Datum { .. } => true,
+        GeoRef::Snap { of, .. } => matches!(**of, GeoRef::Edge { .. }),
+        _ => false,
+    }
+}
+
 fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.scale";
     let bodies = string_list(cmd, p, "bodies")?;
@@ -11062,12 +11072,14 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(c)) if c == "centre" || c == "center" => Some(solidcraft_doc::ScaleAbout::Centre),
         // A pick on the placed model is named on the body under it, which the pick was taken into
         // the frame of: another body whose own frame has a face there is not taken instead.
-        Some(v) => Some(solidcraft_doc::ScaleAbout::Pick {
-            at: match picked_body(s, v) {
+        Some(v) => {
+            let at = match picked_body(s, v) {
                 Some(body) => super::construct::geo_on_body(s, Some(v), cmd, "about", &body)?,
                 None => super::construct::geo(s, Some(v), cmd, "about")?,
-            },
-        }),
+            };
+            let placed = scale_point_is_placed(&at);
+            Some(solidcraft_doc::ScaleAbout::Pick { at, placed })
+        }
     };
     add_feature(
         s,

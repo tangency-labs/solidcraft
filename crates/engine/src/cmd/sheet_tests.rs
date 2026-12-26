@@ -17233,14 +17233,17 @@ fn a_flange_pick_on_a_disconnected_tab_explains_the_gap() {
 #[test]
 fn scaling_a_perforated_sheet_scales_its_holes() {
     // A 20 x 10 x 0.8 panel with two radius-1 holes at (2, 2) and (12, 2).
+    let make = |s: &mut Session| {
+        run(s, "sheet.manage_rules", json!({"name": "Panel 0.8", "thickness": "0.8", "active": true}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Panel"}));
+        run(s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"}));
+    };
     let panel = || {
         let mut s = Session::default();
-        run(&mut s, "sheet.manage_rules", json!({"name": "Panel 0.8", "thickness": "0.8", "active": true}));
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
-        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Panel"}));
-        run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"}));
+        make(&mut s);
         s
     };
     let mut s = panel();
@@ -17267,6 +17270,22 @@ fn scaling_a_perforated_sheet_scales_its_holes() {
     let com = run(&mut s, "inspect.center_of_mass", json!({"bodies": [copy]}))["center"].clone();
     for (i, want) in [-centre[0] * 3.0, centre[1] * 3.0, centre[2] * 3.0].into_iter().enumerate() {
         assert!((com[i].as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "mirrored: {com}, axis {i} not {want}");
+    }
+    // In a part moved 200 along x, halved with a body of another part about the point Zero at the
+    // origin (#39319): the holes stay where the panel's are, 200 / 2 along x.
+    let mut two = Session::default();
+    run(&mut two, "component.create", json!({"name": "PartBlock", "grounded": false}));
+    run(&mut two, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Block"}));
+    run(&mut two, "construct.point.vertex", json!({"point": {"vertex": [0, 0, 0]}, "name": "Zero"}));
+    run(&mut two, "component.activate", json!({"component": "root"}));
+    run(&mut two, "component.create", json!({"name": "PartPanel", "grounded": false}));
+    make(&mut two);
+    run(&mut two, "component.activate", json!({"component": "root"}));
+    run(&mut two, "occurrence.move", json!({"occurrence": "PartPanel:1", "translate": [200, 0, 0], "capture": true}));
+    run(&mut two, "solid.scale", json!({"bodies": ["Block", "Panel"], "factor": 0.5, "about": {"construct_point": "Zero"}}));
+    let com = run(&mut two, "inspect.center_of_mass", json!({"bodies": ["Panel"]}))["center"].clone();
+    for (i, want) in [100.0 + centre[0] / 2.0, centre[1] / 2.0, centre[2] / 2.0].into_iter().enumerate() {
+        assert!((com[i].as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "of two parts: {com}, axis {i} not {want}");
     }
     // Factors that differ give a hole no exact area: said, never a wrong number.
     run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factors": [2, 1, 1]}));
