@@ -23,6 +23,9 @@ use super::{NotUsed, NotUsedKind, placement_looks, pmi};
 const NAMES: usize = 3;
 const NAME_CHARS: usize = 85;
 
+/// How many records are looked at between two checks for a Cancel.
+const CHECK_EVERY: usize = 4096;
+
 /// How one kind is written.
 struct Written {
     kind: NotUsedKind,
@@ -591,10 +594,11 @@ struct Counted<'a> {
 }
 
 /// What the import had no use for in `ex`, by kind, in the kinds' order: at most one entry for
-/// each. One look at every record; empty for a file with nothing but parts.
-pub(super) fn find(ex: &Exchange) -> Vec<NotUsed> {
+/// each. A few looks at every record, which take a while in a large file: none once `stopped`
+/// says so. Empty for a file with nothing but parts.
+pub(super) fn find(ex: &Exchange, stopped: &dyn Fn() -> bool) -> Option<Vec<NotUsed>> {
     let mut kinds: BTreeMap<NotUsedKind, Tally> = BTreeMap::new();
-    for one in counted(ex) {
+    for one in counted(ex, stopped)? {
         kinds.entry(one.kind).or_default().add(one.name);
     }
     let drawn = pmi::notes_and_drawn(ex);
@@ -602,12 +606,12 @@ pub(super) fn find(ex: &Exchange) -> Vec<NotUsed> {
         // Several records make up a note or a drawing, so it gives no name of one.
         kinds.entry(NotUsedKind::Pmi).or_default().count += drawn;
     }
-    kinds.into_iter().map(|(kind, tally)| tally.entry(kind)).collect()
+    (!stopped()).then(|| kinds.into_iter().map(|(kind, tally)| tally.entry(kind)).collect())
 }
 
 /// The records of `ex` that count, each once, but for the notes and drawings of the PMI
-/// ([`pmi::notes_and_drawn`]).
-fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
+/// ([`pmi::notes_and_drawn`]). None once `stopped`.
+fn counted<'a>(ex: &'a Exchange, stopped: &dyn Fn() -> bool) -> Option<Vec<Counted<'a>>> {
     let mut found: Vec<(Class, &str, u64)> = Vec::new();
     // Products the file calls requirements, once each.
     let mut requirements: BTreeSet<u64> = BTreeSet::new();
@@ -615,7 +619,10 @@ fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
     let mut classes: HashMap<&str, Class> = HashMap::new();
     // The plain instances' own: only they can be PMI by one name alone.
     let mut plain: HashMap<&str, Class> = HashMap::new();
-    for (&id, e) in &ex.entities {
+    for (at, (&id, e)) in ex.entities.iter().enumerate() {
+        if at % CHECK_EVERY == 0 && stopped() {
+            return None;
+        }
         let (class, name) = if e.is_complex() {
             let classed = e.records.iter().map(|r| {
                 let name = r.name.as_str();
@@ -644,6 +651,9 @@ fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
     found.extend(placement_looks::find(ex).into_iter().map(|(kind, name, id)| (Class::Main(kind, 0), name, id)));
     let same = Same::new(ex, &found);
     let kinds: BTreeSet<NotUsedKind> = found.iter().filter_map(|(class, ..)| class.main_kind()).collect();
+    if stopped() {
+        return None;
+    }
     let kind_of = |class: Class, id: u64| match class {
         Class::Main(kind, at) => (at == 0 || !same.holds(kind, at, id)).then_some(kind),
         Class::Camera => Some(NotUsedKind::SavedView),
@@ -651,7 +661,8 @@ fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
         Class::Other => Some(NotUsedKind::Other),
         Class::Category | Class::Quiet => None,
     };
-    found.into_iter().filter_map(|(class, name, id)| Some(Counted { kind: kind_of(class, id)?, name })).collect()
+    let counted = found.into_iter().filter_map(|(class, name, id)| Some(Counted { kind: kind_of(class, id)?, name })).collect();
+    (!stopped()).then_some(counted)
 }
 
 /// The records of a kind that a record which says more stands for: a joint its pair refers to, the

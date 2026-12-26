@@ -3057,7 +3057,12 @@ impl LiveReading {
         }
         let bodies = std::mem::take(&mut rd.bodies);
         // The rest of a file one body is read of is left out on purpose.
-        let not_used = if self.body_index.is_some() { Vec::new() } else { not_used::find(&ex) };
+        let not_used = if self.body_index.is_some() {
+            Vec::new()
+        } else {
+            let watch = self.rd.watch.as_ref();
+            not_used::find(&ex, &|| watch.is_some_and(|w| w.cancelled())).ok_or_else(|| crate::watch::cancelled_error("STEP import"))?
+        };
         Ok(StepImport {
             bodies,
             tree,

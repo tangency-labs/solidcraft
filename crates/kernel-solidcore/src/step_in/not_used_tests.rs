@@ -1,9 +1,14 @@
-use super::super::{p21, step_import, step_import_selection_shared, step_read_pmi, store};
+use super::super::{StepReading, p21, step_import, step_import_selection_shared, step_read_pmi, store};
 use super::*;
 
 /// The entities `data` as an exchange structure.
 fn file(data: &str) -> Exchange {
     p21::parse(&format!("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{data}\nENDSEC;\nEND-ISO-10303-21;\n")).unwrap()
+}
+
+/// [`super::find`] with nobody to stop it.
+fn find(ex: &Exchange) -> Vec<NotUsed> {
+    super::find(ex, &|| false).unwrap()
 }
 
 /// What is not used of the entities `data`, as `(kind, count)` pairs.
@@ -384,6 +389,41 @@ fn an_instance_that_is_several_pmi_items_counts_as_each() {
         let read = step_read_pmi(&text, &import.bodies).unwrap();
         let items = read.pmi.datums.len() + read.pmi.tolerances.len() + read.pmi.dimensions.len() + read.not_read.len();
         assert_eq!((listed, items), (Some(count), count), "{data}: {:?}", read.not_read);
+    }
+}
+
+/// Cancel while the rest of a large file is counted stops the import, at any of the count's own
+/// checks, and nothing of it is kept.
+#[test]
+fn a_cancel_while_counting_stops_the_import() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    /// Cancels from the `after`th time on that it is asked.
+    struct Asked(AtomicUsize, usize);
+    impl crate::watch::Watch for Asked {
+        fn cancelled(&self) -> bool {
+            self.0.fetch_add(1, Relaxed) >= self.1
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let pairs: String = (0..10_000).map(|i| format!("#{}=KINEMATIC_PAIR('','',$,$,$);\n", 9001 + i)).collect();
+    let text = block_with(&pairs);
+    let read = |body: Option<usize>, after: usize| {
+        let watch = std::sync::Arc::new(Asked(AtomicUsize::new(0), after));
+        let import = crate::watch::watching(watch.clone(), || StepReading::new_selection(&text, body)?.finish_shared());
+        (watch.0.load(Relaxed), import)
+    };
+    // One body read alone counts nothing, so what the whole file asks more is the count's.
+    let (alone, import) = read(Some(0), usize::MAX);
+    assert_eq!(import.unwrap().not_used, []);
+    for after in alone.. {
+        match read(None, after).1 {
+            Err(e) => assert!(e.to_string().contains("cancelled"), "{after}: {e}"),
+            Ok(import) => {
+                assert_eq!(import.not_used.iter().map(|n| n.count).sum::<usize>(), 10_000);
+                assert!(after >= alone + 3, "{after} checks, {alone} without the count");
+                break;
+            }
+        }
     }
 }
 
