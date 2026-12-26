@@ -723,6 +723,31 @@ fn boundary_fill_classifies_cells_on_exact_surfaces() {
     assert_eq!(model.state().bodies.len(), 1, "the original tool is kept on failure");
 }
 
+#[test]
+fn saved_section_attachment_survives_an_older_writers_name_based_round_trip() {
+    use crate::saved_sections::{SectionAttachment, SectionGeometry, SectionSupport};
+    use serde_json::json;
+    let support = SectionSupport { component: 0, path: vec![], feature: 7, output: None, geometry: SectionGeometry::Plane, label: "Datum".into() };
+    let attachment = SectionAttachment {
+        support,
+        local: Plane::named("XY").unwrap(),
+        pivot: None,
+        offset: "0 mm".into(),
+        flip: false,
+        last_support: IDENTITY,
+        stale: false,
+    };
+    let plane = SavedSectionPlane { id: 1, origin: Vec3::ZERO, normal: Vec3::Z, hidden: false, slice: None, attachment: Some(Box::new(attachment)) };
+    let saved = SavedSection { id: 8, name: "Bore".into(), planes: vec![plane], hatch: true };
+    let file = json!({"saved_sections":[saved]});
+    // Before Follow reference, a section had a name and only its planes had ids.
+    let mut legacy = json!({"saved_sections":[{"name":"Bore","planes":[{"id":1,"origin":[0.,0.,0.],"normal":[0.,0.,1.]}],"hatch":true}]});
+    let mut fields = newer_file::newer_file(&format::Newer { format: 2, reads_up_to: 1, unknown_changes: vec![] });
+    fields.compare(&file, &legacy, "newer_file_feature", &[]);
+    assert!(fields.restore_into(&mut legacy).is_empty());
+    assert_eq!(serde_json::from_value::<SavedSection>(legacy["saved_sections"][0].clone()).unwrap(), saved);
+}
+
 /// A design saved before Boundary Fill took planes has none, and one without planes saves as it did.
 #[test]
 fn boundary_fill_without_planes_reads_and_saves_as_before() {
@@ -1078,7 +1103,7 @@ fn a_saved_pick_split_at_a_touch_keeps_the_disc_and_plate() {
 
     // Earlier designs (#9964, #9596) recorded the walk before removing zero-area lobes.
     let whole = ["c1", "c1", "c1", "c1", "l1", "c1", "l1", "l2", "l3", "l4", "c1", "l1", "c1"];
-    let pick = ProfileSel::Curves { loops: vec![whole.map(String::from).to_vec()], sides: Vec::new() };
+    let pick = ProfileSel::Curves { loops: vec![whole.map(String::from).to_vec()], sides: Vec::new(), holes: Vec::new() };
     let ss = &state.sketches[0];
     let (pieces, notes) = profile_selection_indices_lenient(ss, &pick).unwrap();
     assert!(notes.is_empty());
@@ -2180,6 +2205,37 @@ fn a_combine_reads_only_its_target_and_tools() {
     doc.set_param("w", "32 mm", None, None).unwrap();
     m.evaluate(&doc);
     assert_eq!((m.last_recomputed, m.last_restored), (2, 7), "the first body and its cut");
+    assert_eq!(summary(&m.state()), from_scratch(&doc));
+}
+
+/// A cone reads only what its operation works on, as the other primitives do: a parameter of an
+/// earlier body leaves a cone of its own, a cone joined to another body and what follows them
+/// restored.
+#[test]
+fn a_cone_reads_only_its_targets() {
+    let mut doc = Document::new("cones");
+    doc.set_param("w", "20 mm", None, None).unwrap();
+    let c = doc.add_component(Some("Cones"), 0).unwrap();
+    let cone = |x: &str, r: &str, operation: &str| serde_json::json!({"type": "cone", "base": [x, "7.5", "5"], "axis": [0.0, 0.0, 1.0], "radius": r, "top_radius": "1", "height": "6", "operation": operation});
+    let plate = |x: &str, length: &str| serde_json::json!({"type": "box", "corner": [x, "0", "0"], "length": length, "width": "15", "height": "5", "operation": "new_body"});
+    add_in(&mut doc, c, "Edited", plate("0", "w"));
+    add_in(&mut doc, c, "Plate", plate("50", "20"));
+    add_in(&mut doc, c, "Cone", cone("80", "4", "new_body"));
+    for f in &mut doc.features {
+        f.body_names = vec![f.name.clone()];
+    }
+    add_in(&mut doc, c, "Boss", cone("60", "5", "join"));
+    if let Some(f) = doc.features.iter_mut().find(|f| f.name == "Boss") {
+        f.participants = vec!["Plate".into()];
+    }
+    add_in(&mut doc, c, "Joined", serde_json::json!({"type": "combine", "target": "Plate", "tools": ["Cone"], "operation": "join"}));
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert_eq!(m.last_recomputed, 5);
+    doc.set_param("w", "32 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (1, 4), "only the edited box");
     assert_eq!(summary(&m.state()), from_scratch(&doc));
 }
 
@@ -6404,6 +6460,38 @@ fn thread_target_body_identities_follow_face_slots_and_reference_remapping() {
     assert_eq!(saved["target_bodies"], serde_json::json!(["Renamed", "B", "Renamed"]));
     let reopened: FeatureKind = serde_json::from_value(saved).unwrap();
     assert_eq!(reopened, kind);
+}
+
+/// The tool face of Surface Trim, Split Face and Surface Extend is a face pick on the tool (#38548):
+/// it is moved with the other picks, after the faces a Split Face divides, and names its own body.
+#[test]
+fn a_surface_tool_face_is_a_pick_on_its_own_body() {
+    let plane = serde_json::json!({"type": "origin", "name": "XY"});
+    let at = serde_json::json!({"body": "T", "point": [4, 5, 6]});
+    let (tool, face) = (Vec3::new(4.0, 5.0, 6.0), Vec3::new(1.0, 2.0, 3.0));
+    for (kind, points, bodies) in [
+        (serde_json::json!({"type": "surface_trim", "body": "B", "plane": plane, "keep": [0, 0, 0], "tool": at}), vec![tool], [Some("T"), None]),
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "0 mm", "up_to": {"face": at}}),
+            vec![tool],
+            [Some("T"), None],
+        ),
+        (
+            serde_json::json!({"type": "split_face", "body": "B", "faces": [[1, 2, 3]], "plane": plane, "tool": at}),
+            vec![face, tool],
+            [None, Some("T")],
+        ),
+        (
+            serde_json::json!({"type": "split_face", "face_bodies": ["B"], "faces": [[1, 2, 3]], "plane": plane, "tool": at}),
+            vec![face, tool],
+            [Some("B"), Some("T")],
+        ),
+    ] {
+        let mut kind: FeatureKind = serde_json::from_value(kind).unwrap();
+        assert_eq!(kind.face_points(), points, "{kind:?}");
+        assert_eq!(kind.face_points_mut().into_iter().map(|p| *p).collect::<Vec<_>>(), points, "{kind:?}");
+        assert_eq!([kind.face_slot_body(0), kind.face_slot_body(1)], bodies, "{kind:?}");
+    }
 }
 
 /// Surface Fillet and Chamfer name and find each pick on its own body (#769): `a` on `a.body`,
