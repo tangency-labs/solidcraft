@@ -9011,6 +9011,22 @@ fn pictorial_and_isometric_views_default_to_true_readings() {
         assert_eq!(horiz["record"]["kind"]["length"]["reading"], "projected");
     }
 
+    // A `Looking` base view with isometric axes and a nonzero origin also defaults to Reading::True.
+    let iso_looking = run(
+        &mut s,
+        "drawing.view.base",
+        json!({
+            "sheet": "Sheet 1",
+            "view": {"direction": [-1, 1, -1], "up": [0, 0, 1], "origin": [10, 20, 30]},
+            "scale": "1:1",
+            "position_mm": [340, 100]
+        }),
+    )["view"]
+        .clone();
+    let looking_len = run(&mut s, ADD, json!({"view": iso_looking, "kind": {"length": {"edge": x_edge}}}));
+    assert_eq!(looking_len["record"]["kind"]["length"]["reading"], "true");
+    reads(&looking_len, 50.0, "50.00");
+
     // Orthographic base and projected views keep Reading::Projected by default.
     for ortho_view in [&front, &right] {
         let len = run(&mut s, ADD, json!({"view": ortho_view, "kind": {"length": {"edge": z_edge}}}));

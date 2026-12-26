@@ -1506,6 +1506,7 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            traced: None,
         };
         // Pulled clearly past the (34.64, -20) end with |pull.y| > |pull.x| so `linear_axis` snaps to horizontal.
         let past_end = Vec2::new(45.0, -50.0);

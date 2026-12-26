@@ -2770,4 +2770,60 @@ fn isometric_dimensions_draw_oblique_extension_lines_and_drag_round_trip() {
             assert!(centre.dist(target) < 1e-5, "{label} {text_dir:?}: text centre {centre:?} vs {target:?}");
         }
     }
+
+    // A non-aligned (vertical) dimension on an X-edge must keep perpendicular extension lines so
+    // the dimension line keeps its projected 20.41 mm span rather than collapsing to zero length.
+    let vert = dimension(
+        DimensionKind::Length { edge: edge(), direction: LinearDirection::Vertical, reading: Reading::Projected },
+        12.0,
+        TextPlace::Centred,
+    );
+    let r_x = resolved_edge(Vec3::ZERO, Vec3::new(50.0, 0.0, 0.0), "20.41");
+    let on_vert = paper_group(
+        &vert,
+        &r_x,
+        &iso,
+        0.0,
+        None,
+        LineGroup::DEFAULT,
+        [EndStyle::default(); 2],
+        TextDirection::Aligned,
+        &fonts,
+        ViewShape::default(),
+        TEXT_MM,
+    )
+    .unwrap();
+    assert_eq!(on_vert.layout.arrows.len(), 2);
+    let span = on_vert.layout.arrows[0].0.dist(on_vert.layout.arrows[1].0);
+    let want_span = (50.0 * (2.0_f64 / 3.0).sqrt()) * 0.5;
+    assert!((span - want_span).abs() < 1e-5, "vertical dim on X-edge span {span} vs {want_span}");
+
+    // On a 90°-rotated isometric view (`frame.basis()` already rotated by 90°), oblique extension
+    // lines still follow a projected world axis (60° to the edge), not perpendicular (90°).
+    let (sin, cos) = solidcraft_doc::drawing::view::turn_sin_cos(90.0);
+    let rot_basis = Plane { origin: basis.origin, x: basis.x * cos - basis.y * sin, y: basis.x * sin + basis.y * cos };
+    let iso_rot = ViewFrame::new(rot_basis, scale, Vec2::ZERO, Vec2::ZERO).unwrap();
+    let d_rot =
+        dimension(DimensionKind::Length { edge: edge(), direction: LinearDirection::Aligned, reading: Reading::True }, 12.0, TextPlace::Centred);
+    let on_rot = paper_group(
+        &d_rot,
+        &r_x,
+        &iso_rot,
+        90.0,
+        None,
+        LineGroup::DEFAULT,
+        [EndStyle::default(); 2],
+        TextDirection::Aligned,
+        &fonts,
+        ViewShape::default(),
+        TEXT_MM,
+    )
+    .unwrap();
+    let rot_px = Vec2::new(Vec3::X.dot(rot_basis.x), Vec3::X.dot(rot_basis.y)).normalized().unwrap();
+    let rot_exts: Vec<&Vec<Vec2>> = on_rot.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+    assert_eq!(rot_exts.len(), 2);
+    for ext_line in &rot_exts {
+        let u = (ext_line[1] - ext_line[0]).normalized().unwrap();
+        assert!((u.dot(rot_px).abs() - 0.5).abs() < 1e-6, "rotated iso ext {u:?} should be at 60 deg to {rot_px:?}");
+    }
 }

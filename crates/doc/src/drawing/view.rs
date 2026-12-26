@@ -1179,7 +1179,11 @@ impl Drawing {
                 ViewKind::Detail { .. } => continue,
                 ViewKind::Pictorial { .. } => return true,
                 ViewKind::Base { view: direction, .. } => {
-                    return direction.named_and_angle().is_some_and(|(named, _)| named.is_isometric());
+                    let at_origin = match *direction {
+                        ViewDirection::Named(named) => return named.is_isometric(),
+                        ViewDirection::Looking(looking) => ViewDirection::Looking(crate::drawing_view::Looking { origin: [0.0; 3], ..looking }),
+                    };
+                    return at_origin.named_and_angle().is_some_and(|(named, _)| named.is_isometric());
                 }
                 _ => return false,
             }

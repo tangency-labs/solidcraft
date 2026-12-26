@@ -479,7 +479,7 @@ pub(crate) fn laid_out(
             Vec::new()
         };
         let basis = frame.basis();
-        for piece in pieces(dimension, resolved, &on, &reach, &centre_strokes, edges, &basis, &set, text, text_height_mm)? {
+        for piece in pieces(dimension, resolved, &on, &reach, &centre_strokes, edges, &basis, turn, &set, text, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
             let swapped = piece.swapped;
             let half = piece.text.half;
@@ -773,6 +773,21 @@ fn extend_reach(anchor: Vec2, coords: LineCoords, segments: &[(Vec2, Vec2)], exi
 /// or a corner's edge (`reach`) and, from a hole's centre, past its centre mark or line
 /// (`centre_strokes`); else along a visible edge of its view in line with them (`edges`), as a length,
 /// chain or baseline dimension's do.
+/// Oblique axonometric extension axis in view-local coordinates when `direction` is `Aligned`
+/// (so the dimension line length matches the measured segment) and `turn` maps between
+/// view-local axes and `basis`'s rotated paper frame.
+///
+/// Why: `frame.basis()` already includes the view's paper rotation while `anchor_points` removes
+/// it, so the selector must run in `basis`'s frame and transform the chosen axis back. Restricting
+/// oblique extension lines to aligned measurements ensures non-aligned dimensions (horizontal,
+/// vertical, along) never collapse or distort their dimension line length.
+fn oblique_ext(basis: &Plane, turn: Turn, direction: LinearDirection, dir: Vec2) -> Option<Vec2> {
+    if direction != LinearDirection::Aligned {
+        return None;
+    }
+    cad_geom::annotation::axonometric_extension_axis(basis, turn.on(dir)).map(|ext| turn.back(ext))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pieces(
     dimension: &Dimension,
@@ -782,6 +797,7 @@ fn pieces(
     centre_strokes: &[(Vec2, Vec2)],
     edges: Edges<'_>,
     basis: &Plane,
+    turn: Turn,
     set: &impl Fn(Option<&str>) -> Text,
     text: &dyn Fn() -> Text,
     cap_mm: f64,
@@ -790,7 +806,7 @@ fn pieces(
     match (&dimension.kind, on) {
         (DimensionKind::Linear { a: a_ref, b: b_ref, direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
-            let ext = cad_geom::annotation::axonometric_extension_axis(basis, coords.unit);
+            let ext = oblique_ext(basis, turn, *direction, coords.unit);
             // A rim seen edge-on or a corner's edge (#31612), past a hole's centre mark, else a
             // visible edge in line (#32542). On axonometric views with oblique extension lines,
             // reach along visible edges in line with the oblique extension axis.
@@ -814,7 +830,7 @@ fn pieces(
         }
         (DimensionKind::Length { direction, .. } | DimensionKind::FlatLength { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
-            let ext = cad_geom::annotation::axonometric_extension_axis(basis, coords.unit);
+            let ext = oblique_ext(basis, turn, *direction, coords.unit);
             let reach = [a, b].map(|p| match ext {
                 Some(ext_axis) => edges.reach(p, ext_axis),
                 None => square_reach(&coords, edges.reach(p, coords.normal)),
@@ -830,9 +846,9 @@ fn pieces(
         (DimensionKind::Radial { diameter, .. } | DimensionKind::FlatRadial { diameter, .. }, &[centre, start, mid, end]) => {
             Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?])
         }
-        (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, basis, offset, resolved, edges, set),
+        (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, basis, turn, offset, resolved, edges, set),
         (DimensionKind::Baseline { direction, .. }, points) => {
-            baseline(points, *direction, basis, offset, resolved, edges, set, stack_mm_for(cap_mm))
+            baseline(points, *direction, basis, turn, offset, resolved, edges, set, stack_mm_for(cap_mm))
         }
         // As a circle's or an arc's, on the arc of its contour it reads on.
         (DimensionKind::Sphere { .. }, &[centre, start, mid, end]) => {
@@ -841,9 +857,11 @@ fn pieces(
         }
         // The tube's circle on the view, as an arc's radius.
         (DimensionKind::Torus { .. }, &[centre, start, mid, end]) => Some(vec![radial(centre, [start, mid, end], false, offset, place, text())?]),
-        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => across([a0, a1], [b0, b1], LinearDirection::Aligned, basis, offset, place, text()),
+        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => {
+            across([a0, a1], [b0, b1], LinearDirection::Aligned, basis, turn, offset, place, text())
+        }
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1]) => {
-            across([a0, a1], [b0, b1], *direction, basis, offset, place, text())
+            across([a0, a1], [b0, b1], *direction, basis, turn, offset, place, text())
         }
         _ => None,
     }
@@ -959,14 +977,14 @@ pub(crate) fn dragged_with(
             _,
         ) => {
             let coords = LineCoords::forward(*direction, b - a).ok_or(NotDragged::NoPlace)?;
-            let ext = cad_geom::annotation::axonometric_extension_axis(&basis, coords.unit);
+            let ext = oblique_ext(&basis, turn, *direction, coords.unit);
             linear_dragged(a, b, coords, ext, place, &sizes, drag, half)
         }
         (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1], _) => {
-            across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, &basis, place, &sizes, drag, half)
+            across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, &basis, turn, place, &sizes, drag, half)
         }
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1], _) => {
-            across_dragged([a0, a1], [b0, b1], *direction, &basis, place, &sizes, drag, half)
+            across_dragged([a0, a1], [b0, b1], *direction, &basis, turn, place, &sizes, drag, half)
         }
         (DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. }, _, Drag::Text(_)) => {
             Err(NotDragged::MemberTexts)
@@ -1047,6 +1065,7 @@ fn across_dragged(
     b: [Vec2; 2],
     direction: LinearDirection,
     basis: &Plane,
+    turn: Turn,
     place: TextPlace,
     sizes: &DimSizes,
     drag: Drag,
@@ -1054,7 +1073,8 @@ fn across_dragged(
 ) -> Result<(f64, TextPlace), NotDragged> {
     let between = |side| {
         let (p, q, coords) = across_ends(a, b, direction, side).ok_or(NotDragged::NoPlace)?;
-        let ext = cad_geom::annotation::axonometric_extension_axis(basis, coords.unit);
+        let aligned = coords.across(q - p).abs() <= 1e-5 * q.dist(p);
+        let ext = aligned.then(|| oblique_ext(basis, turn, direction, coords.unit)).flatten();
         linear_dragged(p, q, coords, ext, place, sizes, drag, half)
     };
     on_its_side(between, NotDragged::BetweenEnds)
@@ -1189,10 +1209,12 @@ fn centred(a: Vec2, b: Vec2, coords: LineCoords, ext: Option<Vec2>, across: f64,
 /// A chain's members, each a line from one point to the next, all on one line `offset` from the
 /// middle of the chain's two ends, each member's text set by `set`. Each point's extension line
 /// starts past a visible edge in line with it (`edges`), as a linear dimension's does.
+#[allow(clippy::too_many_arguments)]
 fn chain(
     points: &[Vec2],
     direction: LinearDirection,
     basis: &Plane,
+    turn: Turn,
     offset: f64,
     resolved: &Resolved,
     edges: Edges<'_>,
@@ -1200,7 +1222,8 @@ fn chain(
 ) -> Option<Vec<Piece>> {
     let (first, last) = (*points.first()?, *points.last()?);
     let coords = LineCoords::forward(direction, last - first)?;
-    let ext = cad_geom::annotation::axonometric_extension_axis(basis, coords.unit);
+    let collinear = points.iter().all(|p| coords.across(*p - first).abs() <= EPS);
+    let ext = collinear.then(|| oblique_ext(basis, turn, direction, coords.unit)).flatten();
     let line = coords.across((first + last) * 0.5) + offset;
     // Each point's once: neighbouring members share the point between them.
     let reach: Vec<Option<(Vec2, Vec2)>> = points
@@ -1227,6 +1250,7 @@ fn baseline(
     points: &[Vec2],
     direction: LinearDirection,
     basis: &Plane,
+    turn: Turn,
     offset: f64,
     resolved: &Resolved,
     edges: Edges<'_>,
@@ -1235,7 +1259,8 @@ fn baseline(
 ) -> Option<Vec<Piece>> {
     let (origin, targets) = points.split_first()?;
     let coords = set_coords(points, direction)?;
-    let ext = cad_geom::annotation::axonometric_extension_axis(basis, coords.unit);
+    let collinear = targets.iter().all(|p| coords.across(*p - *origin).abs() <= EPS);
+    let ext = collinear.then(|| oblique_ext(basis, turn, direction, coords.unit)).flatten();
     let side = side_of(offset);
     let outer = coords.reach(points, side);
     let value = |i: usize| resolved.members.get(i).map_or(0.0, |m| m.measured.value);
@@ -1468,9 +1493,20 @@ pub(crate) fn face_end_clearance(
 
 /// A line between two silhouettes or faces, each from one end to the other, at the ends on the side `offset`
 /// is on, so a positive one clears what it measures. `Aligned` runs straight across them.
-fn across(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, basis: &Plane, offset: f64, place: &TextPlace, text: Text) -> Option<Vec<Piece>> {
+#[allow(clippy::too_many_arguments)]
+fn across(
+    a: [Vec2; 2],
+    b: [Vec2; 2],
+    direction: LinearDirection,
+    basis: &Plane,
+    turn: Turn,
+    offset: f64,
+    place: &TextPlace,
+    text: Text,
+) -> Option<Vec<Piece>> {
     let (p, q, coords) = across_ends(a, b, direction, side_of(offset))?;
-    let ext = cad_geom::annotation::axonometric_extension_axis(basis, coords.unit);
+    let aligned = coords.across(q - p).abs() <= 1e-5 * q.dist(p);
+    let ext = aligned.then(|| oblique_ext(basis, turn, direction, coords.unit)).flatten();
     Some(vec![linear(p, q, coords, ext, offset, place, text)])
 }
 
