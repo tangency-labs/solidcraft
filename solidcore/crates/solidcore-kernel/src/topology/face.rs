@@ -10,6 +10,7 @@ pub mod p1;
 pub mod p2;
 pub mod p3;
 pub mod p4;
+mod round_rail;
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use p1::delete_inner_loop_with_kernel_callbacks;
