@@ -804,7 +804,7 @@ fn orbit_after_home_turns_the_model_in_place_beside_the_browser() {
         moved_block(&mut h);
         h.app.ui.show_browser = browser;
         h.settle();
-        assert_eq!(h.app.preferences.orbit_around, crate::prefs::OrbitAround::ViewCentre);
+        assert_eq!(h.app.preferences.orbit_around, crate::prefs::OrbitAround::ModelCentre);
         assert_eq!(h.app.shell.browser.is_some(), browser, "exercise both Browser visibility states");
         h.app.animate_view("home");
         h.settle();
@@ -878,7 +878,7 @@ fn orbit_after_the_navigators_home_turns_the_model_in_place() {
         h.app.ui.perspective = perspective;
         h.app.preferences.navigator_fit = true;
         h.settle();
-        assert_eq!(h.app.preferences.orbit_around, crate::prefs::OrbitAround::ViewCentre);
+        assert_eq!(h.app.preferences.orbit_around, crate::prefs::OrbitAround::ModelCentre);
         let rect = h.app.viewport.rect.unwrap();
         let proj = |h: &Harness| crate::viewport::projection(&h.app, rect);
         let centre = crate::viewport::view_bounds(&h.app).center();
@@ -959,7 +959,7 @@ fn orbit_up_to_the_top_view_and_around_keeps_one_pivot() {
         h.app.preferences.look_at_anim = false;
         h.app.ui.show_browser = browser;
         h.settle();
-        assert_eq!(h.app.preferences.orbit_around, crate::prefs::OrbitAround::ViewCentre);
+        assert_eq!(h.app.preferences.orbit_around, crate::prefs::OrbitAround::ModelCentre);
         h.app.animate_view("home");
         h.settle();
         h.app.cam.zoom_at(zoom, None);

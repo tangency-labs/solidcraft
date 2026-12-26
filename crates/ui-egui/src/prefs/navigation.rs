@@ -198,13 +198,15 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
     ui_kit::settings_section(ui, "orbit_pivot", tr!(app, "ui.orbit_around"), |ui| {
         let options = [
             ui_kit::PictureChoice { key: "Origin", label: tr!(app, "ui.origin"), figure: ui_kit::paint_orbit_origin },
-            ui_kit::PictureChoice { key: "View center", label: tr!(app, "ui.view_centre"), figure: ui_kit::paint_orbit_centre },
+            ui_kit::PictureChoice { key: "View center", label: tr!(app, "ui.view_centre"), figure: ui_kit::paint_orbit_model_centre },
+            ui_kit::PictureChoice { key: "Window center", label: tr!(app, "nav.window_centre"), figure: ui_kit::paint_orbit_centre },
             ui_kit::PictureChoice { key: "Under the cursor", label: tr!(app, "prefs.under_cursor"), figure: ui_kit::paint_orbit_cursor },
         ];
         let selected = match app.preferences.orbit_around {
             OrbitAround::Origin => 0,
-            OrbitAround::ViewCentre => 1,
-            OrbitAround::Cursor => 2,
+            OrbitAround::ModelCentre => 1,
+            OrbitAround::ViewportCentre => 2,
+            OrbitAround::Cursor => 3,
         };
         if let Some(index) = ui_kit::settings_picture_choices_sized(
             ui,
@@ -213,12 +215,13 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             &options,
             selected,
             true,
-            ui_kit::PictureChoiceSize { width: t.space_24 * 8.0 + t.space_4, aspect: 120.0 / 64.0, caption: false },
+            ui_kit::PictureChoiceSize { width: t.space_24 * 6.0, aspect: 120.0 / 64.0, caption: false },
         ) {
             app.preferences.orbit_around = match index {
                 0 => OrbitAround::Origin,
-                2 => OrbitAround::Cursor,
-                _ => OrbitAround::ViewCentre,
+                2 => OrbitAround::ViewportCentre,
+                3 => OrbitAround::Cursor,
+                _ => OrbitAround::ModelCentre,
             };
         }
         for option in &options {

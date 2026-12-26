@@ -3509,7 +3509,8 @@ fn render_preview_navigates_like_the_modelling_viewport_in_every_preset() {
     use egui::{Event, Modifiers, PointerButton, pos2, vec2};
     let none = Modifiers::NONE;
     let chords = [none, Modifiers::SHIFT, Modifiers::CTRL, Modifiers::ALT, Modifiers::SHIFT | Modifiers::ALT];
-    let arounds = [crate::prefs::OrbitAround::ViewCentre, crate::prefs::OrbitAround::Cursor, crate::prefs::OrbitAround::Origin];
+    use crate::prefs::OrbitAround;
+    let arounds = [OrbitAround::ModelCentre, OrbitAround::ViewportCentre, OrbitAround::Cursor, OrbitAround::Origin];
     for preset in crate::prefs::NAV_PRESETS.iter().map(|p| p.id) {
         for around in arounds {
             let (design_ctx, render_ctx) = (crate::fonts::test_context(), crate::fonts::test_context());
@@ -3544,7 +3545,7 @@ fn render_preview_navigates_like_the_modelling_viewport_in_every_preset() {
                     for _ in 0..30 {
                         both(vec![], none, &mut design, &mut render);
                     }
-                    if around == crate::prefs::OrbitAround::ViewCentre {
+                    if around == crate::prefs::OrbitAround::ModelCentre {
                         // The modelling viewport turns about the point Home centres the model on (#14651), a
                         // little below the view's centre; the Render preview frames its own picture and turns
                         // about its target. The turn itself is the same, only the point it holds still differs.
@@ -3583,7 +3584,7 @@ fn render_preview_navigates_like_the_modelling_viewport_in_every_preset() {
                 both(vec![Event::PointerMoved(empty)], mods, &mut design, &mut render);
                 both(vec![Event::PointerMoved(empty + vec2(25.0, 15.0))], mods, &mut design, &mut render);
                 both(vec![Event::PointerMoved(empty)], none, &mut design, &mut render);
-                if around == crate::prefs::OrbitAround::ViewCentre {
+                if around == crate::prefs::OrbitAround::ModelCentre {
                     // As for the drags above: same turn, different point held still.
                     let (d, r) = (design.cam, render.cam);
                     assert!(
@@ -6427,7 +6428,7 @@ fn render_workspace_pick_filter_rejects_invalid_requests_atomically() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn render_workspace_product_pass_draws_only_requested_face_or_body_overlay() {
-    let mut app = nav_app(true, "fusion", crate::prefs::OrbitAround::ViewCentre);
+    let mut app = nav_app(true, "fusion", crate::prefs::OrbitAround::ModelCentre);
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256.0, 256.0));
     app.viewport.rect = Some(rect);
     let proj = crate::viewport::projection(&app, rect);
@@ -6468,7 +6469,7 @@ fn render_workspace_pick_projection_matches_orthographic_and_custom_perspective_
     use cad_values::Vec3;
     use egui::{Event, Modifiers, PointerButton};
     for fov in [0.0, 0.6, 1.1] {
-        let mut app = nav_app(true, "fusion", crate::prefs::OrbitAround::ViewCentre);
+        let mut app = nav_app(true, "fusion", crate::prefs::OrbitAround::ModelCentre);
         app.cam.fov = fov;
         let ctx = crate::fonts::test_context();
         let mut time = 0.0;

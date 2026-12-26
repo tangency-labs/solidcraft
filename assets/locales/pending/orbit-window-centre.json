@@ -1,0 +1,11 @@
+{
+  "ar": { "nav.window_centre": "مركز النافذة" },
+  "de": { "nav.window_centre": "Fenstermitte" },
+  "en": { "nav.window_centre": "Window center" },
+  "en-GB": { "nav.window_centre": "Window centre" },
+  "he": { "nav.window_centre": "מרכז החלון" },
+  "ja": { "nav.window_centre": "ウィンドウの中心" },
+  "ko": { "nav.window_centre": "창 중심" },
+  "vi": { "nav.window_centre": "Tâm cửa sổ" },
+  "zh": { "nav.window_centre": "窗口中心" }
+}

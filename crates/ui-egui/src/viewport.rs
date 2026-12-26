@@ -28210,7 +28210,7 @@ mod tests {
     fn fusion_shift_two_finger_scroll_orbits_without_pan_zoom_or_drift() {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.nav = "fusion".into();
-        h.app.preferences.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+        h.app.preferences.orbit_around = crate::prefs::OrbitAround::ModelCentre;
         h.call("engine.execute", json!({"command":"solid.box","params":{"length":40,"width":30,"height":20}}));
         h.call("ui.camera", json!({"fit":true}));
         h.call("ui.move", json!({"x":800,"y":500}));
@@ -28256,7 +28256,7 @@ mod tests {
         let step = |orbit_reverse: bool, modifiers: egui::Modifiers| {
             let mut h = crate::scenario::Harness::new();
             h.app.preferences.nav = "fusion".into();
-            h.app.preferences.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+            h.app.preferences.orbit_around = crate::prefs::OrbitAround::ModelCentre;
             h.app.preferences.orbit_reverse = orbit_reverse;
             h.call("ui.move", json!({"x":800,"y":500}));
             let gesture = |phase| egui::Event::MouseWheel {
@@ -28285,7 +28285,7 @@ mod tests {
     fn fusion_trackpad_uses_each_events_modifiers_and_can_switch_mid_gesture() {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.nav = "fusion".into();
-        h.app.preferences.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+        h.app.preferences.orbit_around = crate::prefs::OrbitAround::ModelCentre;
         h.call("ui.move", json!({"x":800,"y":500}));
         let gesture = |phase, modifiers| egui::Event::MouseWheel {
             source: egui::MouseWheelSource::Unknown,
@@ -28345,7 +28345,7 @@ mod tests {
         use egui::{Modifiers, TouchPhase::*};
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.nav = "fusion".into();
-        h.app.preferences.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+        h.app.preferences.orbit_around = crate::prefs::OrbitAround::ModelCentre;
         h.call("ui.move", json!({"x":800,"y":500}));
         let gesture = |phase, modifiers| egui::Event::MouseWheel {
             source: egui::MouseWheelSource::Unknown,
@@ -29314,7 +29314,7 @@ mod tests {
 
     #[test]
     fn view_axis_drag_keeps_the_camera_target_for_view_centre_and_cursor() {
-        for around in [crate::prefs::OrbitAround::ViewCentre, crate::prefs::OrbitAround::Cursor] {
+        for around in [crate::prefs::OrbitAround::ModelCentre, crate::prefs::OrbitAround::Cursor] {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.prefs", json!({"navigator_style":"axes", "look_at_anim":false}));
             h.app.run("solid.box", json!({"length":10, "width":10, "height":10})).unwrap();
@@ -29728,7 +29728,7 @@ mod tests {
         for (around, mark, want) in [
             (OrbitAround::Cursor, true, Some(under)),
             (OrbitAround::Origin, true, Some(cad_values::Vec3::ZERO)),
-            (OrbitAround::ViewCentre, true, None),
+            (OrbitAround::ModelCentre, true, None),
             (OrbitAround::Cursor, false, None),
             (OrbitAround::Origin, false, None),
         ] {

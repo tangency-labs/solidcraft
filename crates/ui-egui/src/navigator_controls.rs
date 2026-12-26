@@ -9,12 +9,15 @@ pub(super) const DESIGN_SIZE: f32 = 164.0;
 const FINE_DIVISOR: f64 = 10.0;
 const FINE_DEGREES: f64 = 90.0 / FINE_DIVISOR;
 
-/// Orbit pivot for the custom Navigator: the world origin when Orbit around is Origin,
+/// Orbit pivot for the custom Navigator: the camera target for Window center, the world origin for Origin,
 /// else the model's visible center (`view_middle`) or bounding-box center so turns don't wobble
 /// around an off-center layout framing target (#26176).
 pub(super) fn custom_pivot(app: &SolveApp) -> Option<Vec3> {
     if app.preferences.orbit_around == crate::prefs::OrbitAround::Origin {
         return Some(Vec3::ZERO);
+    }
+    if app.preferences.orbit_around == crate::prefs::OrbitAround::ViewportCentre {
+        return None;
     }
     if let Some(rect) = app.viewport.rect
         && let Some(p) = crate::navigation::view_middle(app, rect)

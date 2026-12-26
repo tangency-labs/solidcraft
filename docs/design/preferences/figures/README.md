@@ -89,7 +89,8 @@ token each literal maps to.
 | `browser-card` | 226x148 | Prefs2_Layout | Browser card "Card" |
 | `mouse-mapping` | 96x120 | Prefs2_Navigation | Navigation > Mouse: the mouse button figure |
 | `orbit-origin` | 120x64 | Prefs2_Navigation | Orbit around card "Origin" |
-| `orbit-centre` | 120x64 | Prefs2_Navigation | Orbit around card "View centre" |
+| `orbit-model-centre` | 120x64 | none, drawn after `orbit-origin` | Orbit around card "View centre" |
+| `orbit-centre` | 120x64 | Prefs2_Navigation | Orbit around card "Window centre" |
 | `orbit-cursor` | 120x64 | Prefs2_Navigation | Orbit around card "Under the cursor" |
 | `navigator-axes` | 120x64 | Prefs2_Navigation | View navigator card "Axes, signed" |
 | `sketch-guides` | 120x64 | Prefs2_Sketch | Sketch > Snapping and guides figure |
