@@ -8904,9 +8904,9 @@ fn a_dome_on_a_box_top_adds_two_thirds_of_its_base_times_its_height_and_survives
 /// off the arc's middle, so `a = 2 (r² p - x d + f² (π/2 - p))`. With the dome, two thirds of
 /// `a h`, that is `a (2 + 2h/3)`, and the cut leaves half of it by symmetry.
 ///
-/// The design opens as saved, and the rebuild that follows shows the right one. No note says so:
-/// the saved lens's edges have a tolerance of 0.058 mm, which times its area of 88 mm² allows more
-/// than the 0.19 mm³ between the two, so the open takes them for the same shape.
+/// The design opens as saved, and the rebuild that follows has the right one. The lens's edges moved
+/// by less than the 0.058 mm the saved ones state, so only its volume says it came out differently:
+/// the saved one is kept, and Undo shows the rebuilt one.
 #[test]
 fn a_dome_on_a_rounded_lens_saved_by_0_69_0_gets_its_volume_and_keeps_the_cut_after_it() {
     let (c, s, f, h) = (4.8493239593574735_f64, 1.8356183921335658_f64, 0.64_f64, 4.139_f64);
@@ -8923,7 +8923,10 @@ fn a_dome_on_a_rounded_lens_saved_by_0_69_0_gets_its_volume_and_keeps_the_cut_af
     let saved = 57.10958015106798;
     assert!(rel(volume(&mut opened), saved) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true);
-    assert!(said.is_empty(), "{said:?}");
+    let [line] = said.as_slice() else { panic!("one line: {said:?}") };
+    assert!(line.starts_with("A came out differently") && line.contains("volume 57.110 mm³ saved, 57.298 mm³ rebuilt"), "{line}");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
     let errors: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(errors.is_empty(), "the dome and the cut after it build: {errors:?}");
     let now = volume(&mut opened);

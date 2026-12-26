@@ -101,6 +101,7 @@ pub mod retained_triangle;
 pub mod ribbon;
 pub mod rigid;
 pub mod rigid_match;
+pub mod rim_pairing;
 pub mod ring;
 pub mod rolling_circle;
 pub mod round_step;
@@ -127,6 +128,8 @@ pub mod view_orientation;
 
 #[cfg(test)]
 mod plate_layout_tests;
+#[cfg(test)]
+mod rim_pairing_tests;
 #[cfg(test)]
 mod space_section_tests;
 #[cfg(test)]
