@@ -3952,3 +3952,70 @@ fn a_loose_end_that_closes_no_outline_brings_no_warning() {
         assert_eq!(reply.to_string().contains("they make no hole"), warned, "{lines:?}: {reply}");
     }
 }
+
+/// A pattern in the root whose source stands in a moved component, ending To Object on the
+/// plate's far edge: the copies are spaced from where the source is shown, as they are with the
+/// component left where it was made (#40322). Plate 80 x 40 x 10 with a boss at (15, 20); the
+/// three copies lie 15, 47.5 and 80 along the plate, so the boss count and place are those.
+#[test]
+fn a_to_object_pattern_measures_a_moved_source_where_it_is_shown() {
+    for shift in [0.0, 100.0] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [15, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "C"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "translate": [shift, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let v0 = body_volume(&s, "Plate");
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["C"], "dir1": [1, 0, 0], "count1": 3, "name": "Pat", "reference1": {"edge": [80.0 + shift, 20, 10]}}),
+        );
+        // The last copy ends at x = 80 along the plate: half of its boss stands over the edge.
+        let (_, max) = world_bbox(&s, "Plate");
+        assert!((max.x - (82.0 + shift)).abs() < 1e-2, "shift {shift}: {max:?}");
+        assert!(body_volume(&s, "Plate") > v0, "shift {shift}");
+    }
+}
+
+/// The same with a hole as the source, and with the component turned after the body was moved
+/// inside it: each is measured where it is shown (#40322).
+#[test]
+fn a_to_object_pattern_measures_a_hole_and_a_turned_source_where_they_are_shown() {
+    let part = |s: &mut Session| {
+        run(s, "component.create", json!({"name": "P", "grounded": false}));
+        run(s, "solid.box", json!({"length": 80, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    };
+    let bore = std::f64::consts::PI * 2.0 * 2.0 * 5.0;
+
+    // Holes at x = 115, 147.5 and 180: the last is half over the plate's end.
+    let mut s = Session::default();
+    part(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 4, "depth": 5, "name": "C"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "translate": [100, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let v0 = body_volume(&s, "Plate");
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["C"], "dir1": [1, 0, 0], "count1": 3, "name": "Pat", "reference1": {"edge": [180, 20, 10]}}),
+    );
+    let cut = v0 - body_volume(&s, "Plate");
+    assert!((cut - 1.5 * bore).abs() < 1e-3, "cut {cut}, want {}", 1.5 * bore);
+
+    // The boss is shown at y = 25 and the edge at y = 90, so the last copy ends at y = 92.
+    let mut s = Session::default();
+    part(&mut s);
+    run(&mut s, "solid.cylinder", json!({"base": [15, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "C"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [10, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["C"], "dir1": [0, 1, 0], "count1": 3, "name": "Pat", "reference1": {"edge": [-20, 90, 10]}}),
+    );
+    let (_, max) = world_bbox(&s, "Plate");
+    assert!((max.y - 92.0).abs() < 1e-2, "{max:?}");
+}

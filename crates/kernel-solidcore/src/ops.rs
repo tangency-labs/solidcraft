@@ -534,7 +534,8 @@ fn joined(bodies: &[Body]) -> Result<(Body, History)> {
 /// scalings). A rigid motion moves the record itself, every parameter and index as it was, and
 /// so does a scaling or shear of a body of planes, splines, lines and conics (its planes stay
 /// planes, a circle becomes an ellipse); any other matrix or body goes through SMLib's transform.
-/// Either way the result's faces and edges are the body's, in its history.
+/// Either way the result's faces and edges are the body's, in its history. A matrix that keeps
+/// lengths carries the body's rounds ([`crate::blend_corner::moved_rounds`]).
 pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     let moved = transformed_by(body, m)?;
     // A sweep that may fold back through itself says so wherever it is used (#38767).
@@ -561,7 +562,8 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     if let Some(motion) = Rigid::of_matrix(&m)
         && let Some(lazy) = body.moved_lazily(motion, m)
     {
-        return Ok(lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body));
+        let lazy = lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body);
+        return Ok(crate::blend_corner::moved_rounds(body, lazy, m));
     }
     // Another kernel's body (not solidcore's own form behind the loopback): mapped by that
     // kernel, when it gives the result, so no record of it is made.
@@ -617,7 +619,9 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
             (placed, sources, paint)
         }
     };
-    Ok(placed.with_color(body.color()).with_paint(paint).with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body))
+    let placed =
+        placed.with_color(body.color()).with_paint(paint).with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body);
+    Ok(crate::blend_corner::moved_rounds(body, placed, m))
 }
 
 /// The face of the operand that face `f` of a moved body is, by the move's history.
