@@ -647,3 +647,53 @@ fn re_exports_are_refused_at_their_line_like_imports() {
     // Type-only re-exports name nothing at run time: removed whole, not refused.
     assert_eq!(value(&r, "export type { A } from './a';\nexport type * from './b';\nexport { type C } from './c';\n1"), json!(1));
 }
+
+#[test]
+fn inspect_calls_extracts_commands_keys_and_ignores_locals() {
+    let src = r#"
+const plate = solid.box({ length: 40, width: 30, hieght: 10 });
+const area = Math.pow(2, 3);
+const items = [1, 2, 3];
+const doubled = items.map((x: number) => x * 2);
+cmd("parameters.add", { name: "span", expr: "100 mm" });
+plate.faces.filter((f: unknown) => f);
+sketch.rectangle.two_point({ p0: [0, 0], p1: [40, 30] });
+"#;
+    let calls = super::inspect_calls(src).unwrap();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+
+    assert_eq!(calls[0].command, "solid.box");
+    assert_eq!(calls[0].line, 2);
+    assert!(!calls[0].via_cmd);
+    let keys0: Vec<&str> = calls[0].arg_keys.as_ref().unwrap().iter().map(|k| k.key.as_str()).collect();
+    assert_eq!(keys0, ["length", "width", "hieght"]);
+
+    assert_eq!(calls[1].command, "parameters.add");
+    assert_eq!(calls[1].line, 6);
+    assert!(calls[1].via_cmd);
+    let keys1: Vec<&str> = calls[1].arg_keys.as_ref().unwrap().iter().map(|k| k.key.as_str()).collect();
+    assert_eq!(keys1, ["name", "expr"]);
+
+    assert_eq!(calls[2].command, "sketch.rectangle.two_point");
+    assert_eq!(calls[2].line, 8);
+    assert!(!calls[2].via_cmd);
+
+    // Non-erasable TypeScript is refused with exact line number.
+    let err = super::inspect_calls("const a = 1;\nenum E { A }\n").unwrap_err();
+    assert_eq!(err.line, 2);
+
+    // Ambient `declare` bindings are stripped and must not shadow command globals.
+    let ambient = super::inspect_calls("declare const solid: any;\nsolid.bxo({});\n").unwrap();
+    assert_eq!(ambient.len(), 1);
+    assert_eq!(ambient[0].command, "solid.bxo");
+    assert_eq!(ambient[0].line, 2);
+
+    // `var` declared in a for-loop initializer hoists to its function/program scope.
+    let var_loop = super::inspect_calls("for (var helper = { run() {} }; false;) {}\nhelper.run();\n").unwrap();
+    assert!(var_loop.is_empty(), "{var_loop:?}");
+
+    // Default expressions inside destructuring binding patterns are inspected.
+    let pat = super::inspect_calls("const { x = solid.bxo({}) } = {};\n").unwrap();
+    assert_eq!(pat.len(), 1);
+    assert_eq!(pat[0].command, "solid.bxo");
+}

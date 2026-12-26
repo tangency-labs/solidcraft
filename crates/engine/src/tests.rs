@@ -4122,6 +4122,7 @@ fn hostile_params_never_panic() {
                                 if k == "path"
                                     && (id.starts_with("parameters.")
                                         || id == "timeline.export_script"
+                                        || id == "recorder.export"
                                         || matches!(
                                             id,
                                             "file.export_3mf"

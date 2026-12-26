@@ -1,0 +1,18 @@
+[
+  {"note": "#40611: Script Recorder opens from Manage -> Design, records committed commands, checks preflight, and replays in one Undo step."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 720}},
+  {"click": {"handle": "tab:MANAGE"}},
+  {"click": {"handle": "button:recorder.start"}},
+  {"click": {"handle": "recorder:record"}},
+  {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "body_name": "Plate"}}},
+  {"call": "engine.execute", "params": {"command": "solid.cylinder", "params": {"diameter": 12, "height": 10, "base": [20, 15, 10], "operation": "join"}}},
+  {"click": {"handle": "recorder:stop"}},
+  {"click": {"handle": "recorder:check"}},
+  {"call": "engine.execute", "params": {"command": "edit.undo", "params": {}}},
+  {"call": "engine.execute", "params": {"command": "edit.undo", "params": {}}},
+  {"expect": {"features": 0, "errors": 0}},
+  {"click": {"handle": "recorder:replay"}},
+  {"expect": {"features": 2, "errors": 0}},
+  {"call": "engine.execute", "params": {"command": "edit.undo", "params": {}}},
+  {"expect": {"features": 0, "errors": 0}}
+]

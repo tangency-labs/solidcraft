@@ -400,6 +400,9 @@ mod point_cloud_deviation;
 mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
+mod recorder;
+#[cfg(test)]
+mod recorder_tests;
 pub(crate) mod scan_align;
 mod script;
 mod section;
@@ -1095,6 +1098,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(named_selection::COMMANDS.iter());
     v.extend(clipboard::COMMANDS.iter());
     v.extend(sketch_clipboard::COMMANDS.iter());
+    v.extend(recorder::COMMANDS.iter());
     v.extend(script::COMMANDS.iter());
     v.extend(parameters::COMMANDS.iter());
     v.extend(parameter_sweep::COMMANDS.iter());

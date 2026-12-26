@@ -351,8 +351,8 @@ pub const SECTIONS: &[Section] = &[
     Section {
         tab: "MANAGE",
         panel: "DESIGN",
-        promoted: 2,
-        ids: &["document.units", "timeline.compute_all", "edit.checkpoint", "edit.restore_checkpoint"],
+        promoted: 3,
+        ids: &["document.units", "timeline.compute_all", "recorder.start", "edit.checkpoint", "edit.restore_checkpoint"],
     },
     Section {
         tab: "VIEW",

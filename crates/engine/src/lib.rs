@@ -56,6 +56,7 @@ pub mod pick_pieces;
 pub mod plugin;
 pub mod point_cloud_pick;
 pub mod product_scene;
+pub mod recorder;
 pub mod recovery;
 pub mod render_jobs;
 pub mod render_lights;
@@ -1758,6 +1759,8 @@ pub(crate) struct StudyModelBaseline {
 pub struct Session {
     /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
     pub forms_prototype: Option<Box<forms_prototype::Form>>,
+    /// Live Script Recorder state (kept outside saved designs and undo snapshots, #40611).
+    pub recorder: recorder::Recorder,
     pub doc: Arc<Document>,
     pub model: Model,
     pub undo: Vec<Snapshot>,
@@ -3123,6 +3126,7 @@ impl Session {
             stop: Default::default(),
             is_copy: false,
             copied_at: StepId::next(),
+            recorder: recorder::Recorder::default(),
             parameter_edits: Default::default(),
             stamp_as: None,
             background_checks: false,
@@ -6597,6 +6601,7 @@ impl Session {
         let null = Value::Object(Default::default());
         let params = if params.is_null() { &null } else { params };
         let given = params;
+        let prev_undo_id = self.undo.last().map(|s| s.id);
         // Picks in the world go into their component's frame (once: commands run by commands
         // already have them there).
         let (_nested, outermost) = frames::Nested::enter(spec.id);
@@ -6970,6 +6975,11 @@ impl Session {
                     if !ignored.is_empty() {
                         cmd::kept_body::warn(spec.id, &mut v, &self.doc, &ignored);
                     }
+                    let undo_after_id = self.undo.last().map(|s| s.id);
+                    let undo_step_id = undo_after_id.filter(|id| Some(*id) != prev_undo_id);
+                    let undone_step_id = (spec.id == "edit.undo").then_some(prev_undo_id).flatten().filter(|id| undo_after_id != Some(*id));
+                    let redone_step_id = (spec.id == "edit.redo").then_some(undo_after_id).flatten().filter(|id| Some(*id) != prev_undo_id);
+                    self.recorder.note_command(spec, given, changed, hidden, undo_step_id, undone_step_id, redone_step_id);
                 }
                 Ok(v)
             }
@@ -7410,6 +7420,7 @@ impl Session {
             parameter_edits: self.parameter_edits.clone(),
             stamp_as: None,
             forms_prototype: self.forms_prototype.clone(),
+            recorder: recorder::Recorder::default(),
             background_checks: false,
             answers_import_checks: false,
             defer_edit_refresh: false,
@@ -7893,6 +7904,7 @@ impl Session {
             command_check: self.command_check.clone(),
             crash_journal: false,
             crash_compute: self.crash_copy_enabled().then(crash::Compute::default),
+            recorder: recorder::Recorder::default(),
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         }
@@ -8141,8 +8153,19 @@ impl Session {
                 }
             }
         }
+        let prev_undo_id = self.undo.last().map(|s| s.id);
+        let accepted_for_recorder: Vec<(String, Value, bool)> =
+            prepared.steps.iter().map(|step| (step.id.clone(), step.params.clone(), step.changed)).collect();
         let replies = prepared.steps.into_iter().map(|step| (step.id, step.reply)).collect();
         self.accept_computed(prepared.computed)?;
+        if self.recorder.state == recorder::RecorderState::Recording {
+            let undo_step_id = self.undo.last().map(|s| s.id).filter(|id| Some(*id) != prev_undo_id);
+            for (cmd_id, cmd_params, changed) in accepted_for_recorder {
+                if let Some(spec) = find_command(&cmd_id) {
+                    self.recorder.note_command(spec, &cmd_params, changed, false, undo_step_id, None, None);
+                }
+            }
+        }
         for change in observations {
             if self.doc.links.get(&change.component).is_some_and(|link| link.path == change.path) {
                 plugin::record_link_change(self, change.component, change.path, change.digest, change.read);

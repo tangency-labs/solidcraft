@@ -420,6 +420,7 @@ const FILE_COMMANDS: &[&str] = &[
     "parts.insert",
     "pointcloud.insert",
     "pointcloud.reload",
+    "recorder.export",
     "render.export",
     "sheet.export_bend_table",
     "sheet.export_dxf",

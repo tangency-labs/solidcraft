@@ -1219,6 +1219,17 @@ are kept, not deleted.
 - **For translators:** "history" is the undo history, not the timeline. French had three names
   for this marker while English did.
 
+### script recorder
+
+A session tool that captures committed commands as an editable TypeScript script that replays in one undo step or exports as TypeScript or a JSON command script.
+
+- **In SolidCraft:** `recorder.start`, `recorder.pause`, `recorder.resume`, `recorder.stop`,
+  `recorder.discard`, `recorder.inspect`, `recorder.edit_step`, `recorder.preflight`,
+  `recorder.replay`, `recorder.export`; the *Script Recorder* panel on the Manage tab.
+- **Don't use:** macro recorder, journal recorder, trail recorder.
+- **Elsewhere:** journal, macro recorder, action recorder, trail file.
+- **For translators:** records CAD commands as TypeScript code, not screen video or audio.
+
 ### section plane
 
 A plane of a Section Analysis; the view hides what lies beyond any section plane.

@@ -423,6 +423,7 @@ pub(crate) mod quick_measure;
 mod quick_measure_tests;
 pub(crate) mod quick_menu;
 mod radial_context;
+pub mod recorder_panel;
 pub mod recovery_ui;
 pub mod ref_images;
 pub(crate) mod refused_part;
@@ -1190,6 +1191,8 @@ pub struct SolveApp {
     pub design_report: Option<design_report::DesignReport>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
+    /// The Script Recorder panel, when open (#40611).
+    pub recorder_panel: Option<recorder_panel::RecorderPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
     /// Context menus, rename box and Properties window.
     pub menu: context_menu::MenuState,
@@ -1771,6 +1774,7 @@ impl SolveApp {
             sketch_report: None,
             design_report: None,
             bom: None,
+            recorder_panel: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
             gesture: mouse_gesture::State::default(),
@@ -3839,7 +3843,7 @@ impl SolveApp {
         if drawing_workspace::active(self)
             && !(self.session.active_sheet_sketch.is_some() && id.starts_with("sketch."))
             && !id.starts_with("drawing.")
-            && !matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata" | "document.metadata.set" | "view.layout")
+            && !matches!(id, "assembly.bom" | "recorder.start" | "sheet.flat_pattern" | "document.metadata" | "document.metadata.set" | "view.layout")
             && !matches!(id, "view.fit" | "view.home" | "view.tool" | "view.tool.zoom")
             // Undo and Redo take the open drawing's steps here, from a menu as from their keys.
             && !matches!(id, "edit.undo" | "edit.redo")
@@ -4394,6 +4398,14 @@ impl SolveApp {
                 bom_panel::set_focus_pending(self, true);
             } else {
                 bom_panel::open(self);
+            }
+            return;
+        }
+        if id == "recorder.start" {
+            if recorder_panel::available(self) {
+                recorder_panel::set_focus_pending(self, true);
+            } else {
+                recorder_panel::open(self);
             }
             return;
         }

@@ -315,7 +315,7 @@ fn truncate_refusal(message: &str, unknown: bool) -> String {
 
 /// The allowed key closest to `key`, when it is close enough to be a likely typo. Keys are
 /// short, so short keys may be one edit away at most (`x` is not a typo of `to`).
-fn nearest(key: &str, allowed: &BTreeSet<String>) -> Option<String> {
+pub(crate) fn nearest(key: &str, allowed: &BTreeSet<String>) -> Option<String> {
     if key.len() > MAX_KEY_LEN {
         return None;
     }
