@@ -29,7 +29,10 @@ mod gl_shader;
 mod gpu_cull;
 mod hiz;
 mod indirect;
-pub use clouds::{CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, DOT_SIZE, Dot, FILTERED_DOT_SIZE, FILTERS, GpuCloud, cloud_cell, cloud_dot};
+pub use clouds::{
+    CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, DOT_SIZE, Dot, FILTERED_DOT_SIZE, FILTERS, GpuCloud, cloud_dot, cloud_segment,
+    cloud_triangle,
+};
 pub mod ground_shadow;
 mod motions;
 use motions::MotionTable;
@@ -10079,7 +10082,7 @@ mod glass_tests {
             has: 0b10011,
             ..Default::default()
         };
-        cloud_cell(&mut segments, &bead);
+        cloud_segment(&mut segments, &bead);
         let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 20.0 };
         let empty = Arc::new(Vec::new());
         frame.clouds.push(GpuCloud {
@@ -10144,7 +10147,7 @@ mod glass_tests {
                 ..Default::default()
             };
             let mut segments = Vec::new();
-            cloud_cell(&mut segments, &bead);
+            cloud_segment(&mut segments, &bead);
             let mut filters: [CloudFilter; 4] = Default::default();
             filters[0] = CloudFilter::Values { offset: 0, mask };
             let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters, point_size: 1.0 };
@@ -10212,7 +10215,7 @@ mod glass_tests {
 
         let mut triangles = Vec::new();
         let floor = [[-1.0, -1.0, -3.0], [1.0, -1.0, -3.0], [40.0, -1.0, 3.0]];
-        cloud_cell(&mut triangles, &Cell { corners: floor, rgb: [0, 255, 0], ..Default::default() });
+        cloud_triangle(&mut triangles, &Cell { corners: floor, rgb: [0, 255, 0], ..Default::default() });
         let img = draw(1, Vec::new(), triangles);
         assert!(green(&img, ahead.0, ahead.1), "the floor ahead");
         assert!(!green(&img, below.0, below.1), "no wedge of floor below the eye");
@@ -10220,7 +10223,7 @@ mod glass_tests {
         let (start, end) = ([40.0, -1.0, 3.0], [0.0, -1.0, -3.0]);
         let mut segments = Vec::new();
         let bead = Cell { corners: [start, end, end], neighbours: [start, end], size: [0.5, 0.5], rgb: [0, 255, 0], ..Default::default() };
-        cloud_cell(&mut segments, &bead);
+        cloud_segment(&mut segments, &bead);
         let img = draw(2, segments, Vec::new());
         assert!(green(&img, ahead.0, ahead.1), "the bead ahead");
         assert!(!green(&img, below.0, below.1), "no wedge of bead below the eye");

@@ -1717,20 +1717,44 @@ struct DotIn {
     @location(7) rgb: vec4<f32>,
 };
 
-struct CIn {
+struct SegmentIn {
+    @location(0) a: vec3<f32>,
+    @location(1) b: vec3<f32>,
+    @location(8) before: vec3<f32>,
+    @location(9) after: vec3<f32>,
+    @location(3) v: vec2<f32>,
+    @location(4) f01: vec4<f32>,    // the first two filtered values, each at both ends
+    @location(5) f23: vec4<f32>,
+    @location(6) size: vec2<f32>,
+    @location(7) rgb: vec4<f32>,
+};
+
+struct TriangleIn {
     @location(0) a: vec3<f32>,
     @location(1) b: vec3<f32>,
     @location(2) c: vec3<f32>,
-    @location(8) before: vec3<f32>,
-    @location(9) after: vec3<f32>,
     @location(3) v: vec3<f32>,
     @location(4) f0: vec3<f32>,
     @location(5) f1: vec3<f32>,
     @location(10) f2: vec3<f32>,
     @location(11) f3: vec3<f32>,
-    @location(6) size: vec2<f32>,
     @location(7) rgb: vec4<f32>,
 };
+
+/// The values of a segment or a triangle at its corners; a segment repeats its second.
+struct CellValues {
+    v: vec3<f32>,
+    f: array<vec3<f32>, 4>,
+    rgb: vec4<f32>,
+};
+
+fn segment_values(i: SegmentIn) -> CellValues {
+    return CellValues(i.v.xyy, array<vec3<f32>, 4>(i.f01.xyy, i.f01.zww, i.f23.xyy, i.f23.zww), i.rgb);
+}
+
+fn triangle_values(i: TriangleIn) -> CellValues {
+    return CellValues(i.v, array<vec3<f32>, 4>(i.f0, i.f1, i.f2, i.f3), i.rgb);
+}
 
 struct COut {
     @builtin(position) pos: vec4<f32>,
@@ -1743,13 +1767,13 @@ struct COut {
     @location(6) @interpolate(flat) has: u32,
 };
 
-fn cloud_out(i: CIn, w: vec3<f32>, wp: vec3<f32>, pos: vec4<f32>, n: vec3<f32>) -> COut {
+fn cloud_out(i: CellValues, w: vec3<f32>, wp: vec3<f32>, pos: vec4<f32>, n: vec3<f32>) -> COut {
     var o: COut;
     o.pos = pos;
     o.wp = wp;
     o.n = n;
     o.v = dot(w, i.v);
-    o.f = vec4<f32>(dot(w, i.f0), dot(w, i.f1), dot(w, i.f2), dot(w, i.f3));
+    o.f = vec4<f32>(dot(w, i.f[0]), dot(w, i.f[1]), dot(w, i.f[2]), dot(w, i.f[3]));
     o.rgb = i.rgb.rgb;
     o.at = vec2<f32>(0.0);
     o.has = u32(round(i.rgb.a * 255.0));
@@ -1835,9 +1859,9 @@ fn cloud_drops(f: vec4<f32>, v: vec3<f32>) -> bool {
 }
 
 /// Whether a filter leaves out the whole element.
-fn filtered_out(i: CIn) -> bool {
+fn filtered_out(i: CellValues) -> bool {
     let has = u32(round(i.rgb.a * 255.0));
-    let values = array<vec3<f32>, 4>(i.f0, i.f1, i.f2, i.f3);
+    var values = i.f;
     for (var k = 0u; k < 4u; k++) {
         if (((has >> k) & 1u) != 0u && cloud_drops(cloud.filters[k], values[k])) { return true; }
     }
@@ -1856,14 +1880,15 @@ fn in_front(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
 }
 
 @vertex
-fn vs_cloud_segment(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
+fn vs_cloud_segment(@builtin(vertex_index) vi: u32, i: SegmentIn) -> COut {
+    let values = segment_values(i);
     // Corner `vi % 10` of the cross-section at the start (`vi < 10`) or the end; the index
     // buffer joins them into the bead's sides.
     let pa = u.vp * vec4<f32>(i.a, 1.0);
     let pb = u.vp * vec4<f32>(i.b, 1.0);
     let part = in_front(pa, pb);
-    if (filtered_out(i) || part.x > part.y) {
-        return cloud_out(i, vec3<f32>(1.0, 0.0, 0.0), i.a, vec4<f32>(0.0, 0.0, 0.0, -1.0), vec3<f32>(0.0));
+    if (filtered_out(values) || part.x > part.y) {
+        return cloud_out(values, vec3<f32>(1.0, 0.0, 0.0), i.a, vec4<f32>(0.0, 0.0, 0.0, -1.0), vec3<f32>(0.0));
     }
     // Where the near plane cuts it, the bead ends there, square; its numbers are exact at `e`.
     let at_end = vi >= 10u;
@@ -1907,18 +1932,18 @@ fn vs_cloud_segment(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
         }
     }
     let n = select(f[1] * c.z + f[2] * c.w, vec3<f32>(0.0), i.size.y <= 0.0);
-    return cloud_out(i, vec3<f32>(1.0 - e, e, 0.0), wp, pos, n);
+    return cloud_out(values, vec3<f32>(1.0 - e, e, 0.0), wp, pos, n);
 }
 
 @vertex
-fn vs_cloud_triangle(@builtin(vertex_index) vi: u32, i: CIn) -> COut {
+fn vs_cloud_triangle(@builtin(vertex_index) vi: u32, i: TriangleIn) -> COut {
     // Not `w[vi] = 1.0`: the Windows D3D12 shader compiler cannot write through a dynamic vector index.
     let w = vec3<f32>(f32(vi == 0u), f32(vi == 1u), f32(vi == 2u));
     let wp = i.a * w.x + i.b * w.y + i.c * w.z;
     var n = cross(i.b - i.a, i.c - i.a);
     if (length(n) > 0.0) { n = normalize(n); }
     // The true clip-space corner, even behind the eye: the rasteriser clips a triangle exactly.
-    return cloud_out(i, w, wp, u.vp * vec4<f32>(wp, 1.0), n);
+    return cloud_out(triangle_values(i), w, wp, u.vp * vec4<f32>(wp, 1.0), n);
 }
 
 fn cloud_ramp(t: f32) -> vec3<f32> {

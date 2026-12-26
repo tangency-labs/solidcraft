@@ -1,6 +1,7 @@
 //! Point clouds and the cells between their points: dots, segments drawn as beads (or lines when
 //! they have no size), and triangles. Every element is uploaded once: a dot as a small record
-//! ([`Dot`]), as a scan has millions, a segment or a triangle as a [`Cell`]. How they are coloured
+//! ([`Dot`]), as a scan has millions, a segment or a triangle as a [`Cell`] without
+//! what its kind leaves unused. How they are coloured
 //! and which are shown is a [`CloudStyle`] of a few numbers the shaders read, so a new colour
 //! range or filter range draws again at once without uploading anything.
 
@@ -21,7 +22,8 @@ pub struct GpuCloud {
     pub dots: Arc<Vec<u8>>,
     /// Whether the dots have their filtered values.
     pub filtered_dots: bool,
-    /// The segments and the triangles, [`CELL_SIZE`] bytes each, written by [`cloud_cell`].
+    /// The segments and the triangles, [`CELL_SIZE`] bytes each, written by [`cloud_segment`] and
+    /// [`cloud_triangle`].
     pub segments: Arc<Vec<u8>>,
     pub triangles: Arc<Vec<u8>>,
     pub style: CloudStyle,
@@ -120,12 +122,22 @@ pub struct Cell {
     pub has: u8,
 }
 
-/// Bytes per [`Cell`].
-pub const CELL_SIZE: usize = 132;
+/// Bytes per [`Cell`], a segment's as a triangle's.
+pub const CELL_SIZE: usize = 100;
 
-/// Append a cell's record.
-pub fn cloud_cell(out: &mut Vec<u8>, c: &Cell) {
-    let floats = c.corners.iter().flatten().chain(c.neighbours.iter().flatten()).chain(&c.value).chain(c.filtered.iter().flatten()).chain(&c.size);
+/// Append a segment's record: without its third corner, which repeats the second.
+pub fn cloud_segment(out: &mut Vec<u8>, c: &Cell) {
+    let ends = c.corners.iter().take(2).chain(&c.neighbours).flatten();
+    let values = [&c.value].into_iter().chain(&c.filtered).flat_map(|v| v.iter().take(2));
+    cell_record(out, c, ends.chain(values).chain(&c.size));
+}
+
+/// Append a triangle's record: without neighbours and a size, which only a segment has.
+pub fn cloud_triangle(out: &mut Vec<u8>, c: &Cell) {
+    cell_record(out, c, c.corners.iter().flatten().chain(&c.value).chain(c.filtered.iter().flatten()));
+}
+
+fn cell_record<'a>(out: &mut Vec<u8>, c: &Cell, floats: impl Iterator<Item = &'a f32>) {
     for v in floats {
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -133,11 +145,20 @@ pub fn cloud_cell(out: &mut Vec<u8>, c: &Cell) {
     out.push(c.has);
 }
 
-fn cell_layout() -> wgpu::VertexBufferLayout<'static> {
-    const A: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr_array![
-        0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 8 => Float32x3, 9 => Float32x3,
-        3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 10 => Float32x3, 11 => Float32x3,
+fn segment_layout() -> wgpu::VertexBufferLayout<'static> {
+    const A: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Float32x3, 8 => Float32x3, 9 => Float32x3,
+        3 => Float32x2, 4 => Float32x4, 5 => Float32x4,
         6 => Float32x2, 7 => Unorm8x4
+    ];
+    wgpu::VertexBufferLayout { array_stride: CELL_SIZE as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &A }
+}
+
+fn triangle_layout() -> wgpu::VertexBufferLayout<'static> {
+    const A: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Float32x3, 2 => Float32x3,
+        3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 10 => Float32x3, 11 => Float32x3,
+        7 => Unorm8x4
     ];
     wgpu::VertexBufferLayout { array_stride: CELL_SIZE as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &A }
 }
@@ -247,8 +268,8 @@ impl CloudPipes {
         CloudPipes {
             pipes: [
                 pipe("vs_cloud_dot", dot_layout(), None),
-                pipe("vs_cloud_segment", cell_layout(), Some(wgpu::Face::Back)),
-                pipe("vs_cloud_triangle", cell_layout(), None),
+                pipe("vs_cloud_segment", segment_layout(), Some(wgpu::Face::Back)),
+                pipe("vs_cloud_triangle", triangle_layout(), None),
             ],
             filtered_dots: pipe("vs_cloud_dot_filtered", filtered_dot_layout(), None),
             layout,

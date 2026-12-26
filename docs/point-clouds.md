@@ -127,7 +127,7 @@ colours).
 
 While a cloud is shown, each of its points takes 20 bytes of graphics memory (100 MB at the
 default limit, 400 MB at the largest), or 36 bytes when the cloud has filters, and each segment or
-triangle 132 bytes. A cloud with more to draw than the default limit still goes in, with a warning
+triangle 100 bytes. A cloud with more to draw than the default limit still goes in, with a warning
 that says about how much it takes.
 
 ### Thinning to a spacing

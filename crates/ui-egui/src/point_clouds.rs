@@ -11,7 +11,7 @@ use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::Keep;
 use solidcraft_engine::doc::point_cloud::{ColorBy, On, PLAIN, PointCloud, Source, byte};
 use solidcraft_engine::doc::point_cloud_distribution::color_range_by;
-use solidcraft_viewport_gpu::view::{Cell, CloudFilter, CloudStyle, ColorMode, Dot, FILTERS, GpuCloud, cloud_cell, cloud_dot};
+use solidcraft_viewport_gpu::view::{Cell, CloudFilter, CloudStyle, ColorMode, Dot, FILTERS, GpuCloud, cloud_dot, cloud_segment, cloud_triangle};
 
 use crate::SolveApp;
 use crate::browser::point_cloud_tracks::{Ask, Paint, Tracks};
@@ -157,7 +157,7 @@ fn records(c: &PointCloud) -> Records {
                 cell.size = [width.and_then(|w| w.get(e)).copied().unwrap_or(0.0), height.and_then(|h| h.get(e)).copied().unwrap_or(0.0)];
             }
             fill(&mut cell.has, &mut cell.value, &mut cell.filtered, values);
-            cloud_cell(&mut out[kind], &cell);
+            if on == On::Segment { cloud_segment(&mut out[kind], &cell) } else { cloud_triangle(&mut out[kind], &cell) }
         }
     }
     // The points drawn as dots: those no segment or triangle ends on.

@@ -32,7 +32,7 @@ pub const DOT_BYTES: usize = 20;
 /// As [`DOT_BYTES`], when the cloud has filters.
 pub const FILTERED_DOT_BYTES: usize = 36;
 /// As [`DOT_BYTES`], a segment or a triangle.
-pub const CELL_BYTES: usize = 132;
+pub const CELL_BYTES: usize = 100;
 /// Point sizes on screen (pixels).
 pub const POINT_SIZE: std::ops::RangeInclusive<f64> = 0.5..=16.0;
 /// Most filters on one cloud.
