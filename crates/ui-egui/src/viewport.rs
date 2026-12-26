@@ -14409,7 +14409,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         {
                             d.prepare_add_pick(&app.session, &sel);
                         }
+                        let before = crate::dialogs_move::before_model_pick(app);
+                        let point = before.as_ref().and_then(|_| crate::dialogs_move::snapped_point(app, &hit, &proj, p));
                         dialog_pick(app, &hit, sel);
+                        crate::dialogs_move::after_model_pick(app, point, before);
                     }
                 } else if body_row_click(app, add && allow_toggle) {
                     // A member or plate with a row in the list: the row is marked, or taken out.
@@ -14755,6 +14758,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::context_menu::open_for(app, p, crate::context_menu::Target::Joint { id });
                 } else if !pen_wheel {
                     crate::context_menu::open(app, p, held_mods);
+                    app.menu.move_point =
+                        app.viewport.hover.as_ref().and_then(|hit| crate::dialogs_move::snapped_point(app, hit, &proj, p)).map(|v| [v.x, v.y, v.z]);
                 }
             } else if crate::dialogs_frame::open_menu(app, p) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
