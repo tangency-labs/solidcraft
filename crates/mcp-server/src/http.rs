@@ -16,7 +16,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -43,6 +43,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const STOP_POLL: Duration = Duration::from_millis(50);
 const ACCEPT_POLL: Duration = Duration::from_millis(5);
+const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);
+// Give idle connections time to release their file handles, but report a permanently broken
+// listener instead of retrying it forever.
+const MAX_ACCEPT_ERRORS: usize = 600;
 
 /// Type alias for an optional cryptographically random session ID generator.
 pub type SessionIdGenerator = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -66,6 +70,10 @@ pub struct HttpConfig {
     /// system's thread limit.
     #[cfg(test)]
     refuse_threads: Arc<AtomicBool>,
+    #[cfg(test)]
+    accept_errors: Arc<AtomicUsize>,
+    #[cfg(test)]
+    accept_error_delay: Duration,
 }
 
 impl fmt::Debug for HttpConfig {
@@ -92,6 +100,10 @@ impl HttpConfig {
             session_id_generator: None,
             #[cfg(test)]
             refuse_threads: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            accept_errors: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            accept_error_delay: ACCEPT_ERROR_DELAY,
         }
     }
 
@@ -405,12 +417,11 @@ impl ActiveStreams {
         self.streams.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn insert(&self, stream: &TcpStream) -> u64 {
+    fn insert(&self, stream: &TcpStream) -> io::Result<u64> {
+        let cloned = stream.try_clone()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if let Ok(cloned) = stream.try_clone() {
-            self.lock().push((id, cloned));
-        }
-        id
+        self.lock().push((id, cloned));
+        Ok(id)
     }
 
     fn remove(&self, id: u64) {
@@ -447,6 +458,10 @@ struct HttpShared {
     active_streams: ActiveStreams,
     #[cfg(test)]
     refuse_threads: Arc<AtomicBool>,
+    #[cfg(test)]
+    accept_errors: Arc<AtomicUsize>,
+    #[cfg(test)]
+    accept_error_delay: Duration,
 }
 
 impl HttpShared {
@@ -598,6 +613,10 @@ fn serve_listener(
         active_streams: ActiveStreams::default(),
         #[cfg(test)]
         refuse_threads: config.refuse_threads,
+        #[cfg(test)]
+        accept_errors: config.accept_errors,
+        #[cfg(test)]
+        accept_error_delay: config.accept_error_delay,
     });
     let (work_tx, work_rx) = mpsc::channel::<DispatchJob>();
 
@@ -605,30 +624,81 @@ fn serve_listener(
         let accept_shared = Arc::clone(&shared);
         let accept_tx = work_tx;
         // With no thread to accept on there is nothing to serve: an error, not a panic (#26214).
-        start_thread(&shared, "mcp http accept", scope, move || {
-            accept_loop(listener, scope, &accept_shared, accept_tx);
-        })?;
+        let accept = start_thread(&shared, "mcp http accept", scope, move || accept_loop(listener, scope, &accept_shared, accept_tx))?;
 
+        // Admitted tool calls drain on this thread before reporting a listener error.
         dispatch(&shared, work_rx);
-        Ok(())
+        accept.join().map_err(|_| io::Error::other("MCP HTTP accept thread ended unexpectedly"))?
     })
 }
 
 /// Start `work` on a thread of `scope`. An error when the operating system gives no thread (its
 /// thread limit is reached), where `Scope::spawn` would panic and end the server (#26214).
-fn start_thread<'scope>(
+fn start_thread<'scope, T: Send + 'scope>(
     shared: &HttpShared,
     name: &str,
     scope: &'scope std::thread::Scope<'scope, '_>,
-    work: impl FnOnce() + Send + 'scope,
-) -> io::Result<()> {
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
     #[cfg(test)]
     if shared.refuse_threads.load(Ordering::SeqCst) {
         return Err(io::Error::new(io::ErrorKind::WouldBlock, "failed to spawn thread"));
     }
     #[cfg(not(test))]
     let _ = shared;
-    std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work).map(drop)
+    std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work)
+}
+
+/// A stalled stderr reader must never delay listener recovery. One bounded, best-effort
+/// process-wide diagnostic queue also avoids creating a thread for every error or listener.
+fn report_accept_retry(error: &io::Error) {
+    static DIAGNOSTICS: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
+    if let Some(sender) = DIAGNOSTICS.get_or_init(|| {
+        let (sender, messages) = mpsc::sync_channel::<String>(1);
+        std::thread::Builder::new()
+            .name("mcp http diagnostic".into())
+            .spawn(move || {
+                for message in messages {
+                    let _ = writeln!(io::stderr().lock(), "{message}");
+                }
+            })
+            .map(drop)
+            .ok()?;
+        Some(sender)
+    }) {
+        let _ = sender.try_send(format!("MCP HTTP accept failed; retrying: {error}"));
+    }
+}
+
+/// A full descriptor table can make a healthy listener temporarily refuse connections.
+/// Retry with a delay, and reset the error count when the listener becomes responsive again.
+fn accept_with_retry(
+    mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    shutdown: &AtomicBool,
+    mut pause: impl FnMut(Duration),
+) -> io::Result<Option<TcpStream>> {
+    let mut errors = 0;
+    while !shutdown.load(Ordering::SeqCst) {
+        match accept() {
+            Ok((stream, _)) => return Ok(Some(stream)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                errors = 0;
+                pause(ACCEPT_POLL);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if errors == 0 {
+                    report_accept_retry(&e);
+                }
+                errors += 1;
+                if errors == MAX_ACCEPT_ERRORS {
+                    return Err(io::Error::new(e.kind(), format!("MCP HTTP accept failed {errors} times in a row: {e}")));
+                }
+                pause(ACCEPT_ERROR_DELAY);
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn accept_loop<'scope>(
@@ -636,23 +706,31 @@ fn accept_loop<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     shared: &Arc<HttpShared>,
     work_tx: mpsc::Sender<DispatchJob>,
-) {
-    loop {
-        if shared.shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(ACCEPT_POLL);
-                continue;
+) -> io::Result<()> {
+    let result = loop {
+        let accept = || {
+            #[cfg(test)]
+            if shared.accept_errors.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(io::Error::other("injected accept failure"));
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            listener.accept()
+        };
+        let pause = |delay| {
+            #[cfg(test)]
+            if delay == ACCEPT_ERROR_DELAY {
+                std::thread::sleep(shared.accept_error_delay);
+                return;
+            }
+            std::thread::sleep(delay);
+        };
+        let stream = match accept_with_retry(accept, &shared.shutdown, pause) {
+            Ok(Some(stream)) => stream,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
         };
         if shared.shutdown.load(Ordering::SeqCst) {
             drop(stream);
-            break;
+            break Ok(());
         }
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
@@ -665,12 +743,30 @@ fn accept_loop<'scope>(
             continue;
         }
 
-        let stream_id = shared.active_streams.insert(&stream);
+        let stream_id = match shared.active_streams.insert(&stream) {
+            Ok(id) => id,
+            Err(_) => {
+                // Without a file handle to track it, stopping the listener could leave this
+                // connection blocked. Refuse it and give its seat back.
+                shared.open_connections.fetch_sub(1, Ordering::Relaxed);
+                let mut stream = stream;
+                let _ = write_json_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    None,
+                    &json!({"error": "no file handle to track this connection"}),
+                    false,
+                );
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+        };
         if shared.shutdown.load(Ordering::SeqCst) {
             shared.open_connections.fetch_sub(1, Ordering::Relaxed);
             shared.active_streams.remove(stream_id);
             let _ = stream.shutdown(Shutdown::Both);
-            break;
+            break Ok(());
         }
 
         let conn_shared = Arc::clone(shared);
@@ -698,10 +794,12 @@ fn accept_loop<'scope>(
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }
-    }
+    };
+    // The shutdown flag belongs to the caller and may also serve healthy listeners.
     drop(listener);
     shared.active_streams.close_all();
     drop(work_tx);
+    result
 }
 
 struct TimedStream {
@@ -2027,5 +2125,117 @@ mod tests {
         let (_, _, handle) = start_test_server_with_config(config);
         let served = handle.join().unwrap();
         assert_eq!(served.map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn a_failed_accept_keeps_the_existing_session_alive() {
+        let token = "accept-error-test-token";
+        let config = HttpConfig::new(token);
+        let errors = Arc::clone(&config.accept_errors);
+        let (addr, stop, handle) = start_test_server_with_config(config);
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let response = post_json(addr, Some(token), None, &init);
+        let sid = response.header("mcp-session-id").unwrap().to_string();
+        let add = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "add", "arguments": {"item": "unsaved"}}});
+        assert_eq!(post_json(addr, Some(token), Some(&sid), &add).status, 200);
+
+        errors.store(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while errors.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(errors.load(Ordering::SeqCst), 0);
+        let count = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "count", "arguments": {}}});
+        let response = post_json(addr, Some(token), Some(&sid), &count);
+        assert_eq!(response.status, 200);
+        let state: Value = serde_json::from_str(response.json()["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(state["items"], json!(["unsaved"]));
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn repeated_accept_failures_are_delayed_and_eventually_return_an_error() {
+        let shutdown = AtomicBool::new(false);
+        let mut attempts = 0;
+        let mut pauses = Vec::new();
+        let result = accept_with_retry(
+            || {
+                attempts += 1;
+                Err(io::Error::other("listener broken"))
+            },
+            &shutdown,
+            |delay| pauses.push(delay),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(attempts, MAX_ACCEPT_ERRORS);
+        assert_eq!(pauses, vec![ACCEPT_ERROR_DELAY; MAX_ACCEPT_ERRORS - 1]);
+        assert!(error.to_string().contains("listener broken"));
+    }
+
+    #[test]
+    fn a_permanent_accept_failure_closes_active_connections_and_returns_an_error() {
+        let token = "permanent-accept-error";
+        let mut config = HttpConfig::new(token);
+        config.accept_error_delay = Duration::ZERO;
+        let errors = Arc::clone(&config.accept_errors);
+        let shutdown = Arc::clone(&config.shutdown);
+        let peer_config = HttpConfig::new(token).with_shutdown(Arc::clone(&shutdown));
+        let (peer_addr, peer_stop, peer_handle) = start_test_server_with_config(peer_config);
+        let peer_init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let peer_response = post_json(peer_addr, Some(token), None, &peer_init);
+        let peer_sid = peer_response.header("mcp-session-id").unwrap().to_string();
+        let add = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "add", "arguments": {"item": "unsaved"}}});
+        assert_eq!(post_json(peer_addr, Some(token), Some(&peer_sid), &add).status, 200);
+        let (addr, _, handle) = start_test_server_with_config(config);
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}).to_string();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{init}",
+            init.len(),
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream);
+        let response = read_raw_response(&mut reader);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("connection"), Some("keep-alive"));
+
+        errors.store(MAX_ACCEPT_ERRORS, Ordering::SeqCst);
+        assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("injected accept failure"));
+        // A fault on this listener is not a caller request to stop its healthy peer.
+        assert!(!shutdown.load(Ordering::SeqCst));
+        let count = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "count", "arguments": {}}});
+        let peer_response = post_json(peer_addr, Some(token), Some(&peer_sid), &count);
+        assert_eq!(peer_response.status, 200);
+        let state: Value = serde_json::from_str(peer_response.json()["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(state["items"], json!(["unsaved"]));
+        peer_stop.stop();
+        peer_handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_responsive_listener_resets_the_error_count_and_stop_ends_retries() {
+        let shutdown = AtomicBool::new(false);
+        let mut attempts = 0;
+        let result = accept_with_retry(
+            || {
+                attempts += 1;
+                if attempts == MAX_ACCEPT_ERRORS {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                if attempts == 2 * MAX_ACCEPT_ERRORS - 1 {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+                Err(io::Error::other("temporary listener fault"))
+            },
+            &shutdown,
+            |_| {},
+        );
+        assert!(result.unwrap().is_none());
+        assert_eq!(attempts, 2 * MAX_ACCEPT_ERRORS - 1);
     }
 }
