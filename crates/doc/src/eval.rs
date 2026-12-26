@@ -37786,18 +37786,15 @@ fn eval_feature(
     };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     let _old = crate::old_cap_names::reading(&f.old_cap_names);
-    // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
-    // or roll past it, as the feature says, for a constant round of the radius asked (a radius
-    // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
-    let overflow_scope = match &f.kind {
-        FeatureKind::Fillet { overflow, fit, style, .. } => Some(kernel::fillet_overflow_scope(if fit.is_exact() && style.is_constant() {
-            overflow.kernel()
-        } else {
-            kernel::FilletOverflow::RollPast
-        })),
-        FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
+    // A constant round takes the feature's overflow (#30466), including the sizes Reduce
+    // searches and the constant round Taper tries before narrowing it along the edge.
+    let overflow = match &f.kind {
+        FeatureKind::Fillet { overflow, style, .. } if style.is_constant() => Some(*overflow),
+        FeatureKind::Fillet { .. } => Some(crate::FilletOverflow::RollPast),
+        FeatureKind::Chamfer { overflow, .. } => Some(*overflow),
         _ => None,
     };
+    let overflow_scope = overflow.map(|choice| kernel::fillet_overflow_scope(choice.kernel()));
     // How a Chamfer measures its sizes: exactly, or as chamfers saved before were built (a knife
     // edge by the ball, [`crate::ChamferMeasure`]); every other feature's chamfers exactly.
     let _knife_scope = match &f.kind {
@@ -37812,8 +37809,7 @@ fn eval_feature(
     };
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
-    let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant())
-        || matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. });
+    let keeping_edges = overflow == Some(crate::FilletOverflow::KeepEdges);
     let pieces_before = matches!(&f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }).then(|| pieces_of_bodies(st));
     // The snapshot is shallow: every body's geometry, mesh and caches are shared (`Arc`), so it
     // costs a reference count and a name per body, not a copy of the geometry (#30466: 50

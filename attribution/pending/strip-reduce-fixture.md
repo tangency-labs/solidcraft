@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/strip-reduce-0.72.0.sc` | SolidCraft | A stepped strip with a 7.5 mm fillet set to Reduce, made from two boxes and saved with SolidCraft CLI 0.72.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/strip-taper-0.72.0.sc` | SolidCraft | A stepped strip with a 7.5 mm fillet set to Taper, made from two boxes and saved with SolidCraft CLI 0.72.0 | MIT OR Apache-2.0 |

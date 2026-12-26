@@ -1530,8 +1530,8 @@ fn stays_as_saved_until_its_size_changes(file: &str, name: &str, radius: f64, sa
     let asked = f["radius"].as_str().unwrap().to_string();
     let same = run(&mut s, "timeline.edit", json!({"feature": name, "set": {"radius": format!("{asked} mm")}}));
     assert!(same.get("note").is_none() && as_saved(&s), "{same}");
-    let params =
-        |radius: &str| json!({"edges": f["edges"], "radius": radius, "fit": "reduce", "turn": f.get("turn").cloned().unwrap_or(json!("mitre"))});
+    let turn = f.get("turn").cloned().unwrap_or(json!("mitre"));
+    let params = |radius: &str| json!({"edges": f["edges"], "radius": radius, "fit": "reduce", "turn": turn, "overflow": f["overflow"]});
     let same = run(&mut s, "timeline.redefine", json!({"feature": name, "command": "solid.fillet", "params": params(&asked)}));
     assert!(same.get("note").is_none() && as_saved(&s), "{same}");
     assert!(near(volume(&mut s), saved + 1.0), "{}", volume(&mut s));
@@ -1965,7 +1965,8 @@ fn the_unequal_radii_of_a_reduced_fillet_saved_by_0_69_0_stay_with_their_edges()
     let mut edges = v["edges"].as_array().unwrap().clone();
     edges.rotate_left(1);
     edges.reverse();
-    let params = json!({"edges": edges, "radius": "3", "fit": "reduce", "turn": v.get("turn").cloned().unwrap_or(json!("mitre"))});
+    let turn = v.get("turn").cloned().unwrap_or(json!("mitre"));
+    let params = json!({"edges": edges, "radius": "3", "fit": "reduce", "turn": turn, "overflow": v["overflow"]});
     let out = run(&mut s, "timeline.redefine", json!({"feature": f.name, "command": "solid.fillet", "params": params}));
     assert!(out.get("note").is_none(), "{out}");
     has_volume(&mut s, want, "picked in another order");
@@ -3990,4 +3991,160 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
+}
+
+/// A round over the 5 mm top of a strip. In section its centre is r from the front
+/// and h below the top. To pass through the far edge h² = r² - (r - 5)², whereas
+/// rolling past puts h = r. Subtract the area above the arc along the high part only.
+fn rounded_strip_volume(step: bool, r: f64, keep: bool) -> f64 {
+    let d = r - 5.0;
+    let rise = (r * r - d * d).sqrt();
+    let h = if keep { rise } else { r };
+    // Integral of sqrt(r² - x²) from d to r.
+    let arc = (r * r * (d / r).det_acos() - d * rise) / 2.0;
+    // When the centre is below the stock (Roll Past at 8.02), exclude the cut
+    // below the base. Its width at height z above the centre is r - sqrt(r² - z²).
+    let below = (h - 8.0).max(0.0);
+    let outside = r * below - (below * (r * r - below * below).sqrt() + r * r * (below / r).det_asin()) / 2.0;
+    let (stock, length) = if step { (950.0, 20.0) } else { (1200.0, 30.0) };
+    stock - length * (5.0 * h - arc - outside)
+}
+
+fn strip_blank(step: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 5, "height": 8, "body_name": "P"}));
+    if step {
+        run(&mut s, "solid.box", json!({"corner": [20, -1, 3], "length": 30, "width": 7, "height": 8, "operation": "cut", "targets": ["P"]}));
+    }
+    s
+}
+
+#[test]
+fn a_fitting_strip_round_respects_overflow_for_every_fit() {
+    for (step, radius) in [(true, 7.5), (false, 7.5), (false, 6.0), (false, 5.0)] {
+        for fit in [None, Some("reduce"), Some("taper")] {
+            for overflow in [None, Some("keep_edges"), Some("roll_past")] {
+                let mut s = strip_blank(step);
+                let mut p = json!({"edges": [[3, 0, 8]], "body": "P", "radius": radius});
+                if let Some(fit) = fit {
+                    p["fit"] = json!(fit);
+                }
+                if let Some(overflow) = overflow {
+                    p["overflow"] = json!(overflow);
+                }
+                let out = run(&mut s, "solid.fillet", p.clone());
+                assert!(out["radius_applied"].is_null() && out["warning"].is_null(), "{p}: {out}");
+                let want = rounded_strip_volume(step, radius, overflow != Some("roll_past"));
+                let got = volume(&mut s);
+                assert!((got - want).abs() < 1e-6, "step {step}, {p}: {got}, want {want}");
+            }
+        }
+    }
+}
+
+/// A wall behind a plate narrowing to 2 mm prevents a 3 mm round from running
+/// through the far edge. Both overflow choices still need a smaller round here.
+#[test]
+fn a_round_limited_by_a_wall_still_reduces_or_tapers() {
+    for overflow in ["keep_edges", "roll_past"] {
+        for fit in ["reduce", "taper"] {
+            let mut s = super::tapering_plate(2.0, true);
+            let out = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 15]], "radius": 3, "fit": fit, "overflow": overflow}));
+            let removed = super::tapering_plate_volume(2.0, true) - volume(&mut s);
+            let along = 40.0 * (1.0 - PI / 4.0);
+            if fit == "reduce" {
+                let r = out["radius_applied"].as_f64().unwrap();
+                assert!(r > 0.0 && r < 3.0, "{out}");
+                assert!((removed - along * r * r).abs() < 1e-6, "{removed}, {out}");
+            } else {
+                // The taper uses 90% of the room at the tip and all 3 mm at the wide end.
+                assert!(warning(&s, "Fillet1").contains("down to 1.8 mm"), "{out}");
+                assert!(removed > along * 1.8 * 1.8 && removed < along * 9.0, "{removed}, {out}");
+            }
+        }
+    }
+}
+
+/// 0.72.0 saved the stepped strip with `keep_edges` but built it rolling past for
+/// both fits. Check the cached body and a rebuild from the design alone.
+#[test]
+fn strip_rounds_saved_with_reduce_or_taper_by_0_72_0_keep_rolling_past_until_edited() {
+    for file in ["strip-reduce-0.72.0.sc", "strip-taper-0.72.0.sc"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let out = run(&mut s, "doc.open", json!({"path": path}));
+        assert!(out["warnings"].as_array().is_none_or(Vec::is_empty), "{out}");
+        let saved = rounded_strip_volume(true, 7.5, false);
+        has_volume(&mut s, saved, "opened");
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+        has_volume(&mut s, saved, "after recheck");
+        has_volume(&mut read_again(&s), saved, "rebuilt without the saved model");
+        run(&mut s, "timeline.edit", json!({"feature": "Fillet1", "set": {"overflow": "keep_edges"}}));
+        let kept = rounded_strip_volume(true, 7.5, true);
+        has_volume(&mut s, kept, "edited");
+        has_volume(&mut read_again(&s), kept, "saved with Keep Edges");
+    }
+}
+
+/// At 10 mm neither round fits. Keeping the far edge lets the centre go
+/// farther back before the round reaches the bottom of the 8 mm strip.
+#[test]
+fn a_reduced_strip_round_uses_overflow_at_the_fitted_radius() {
+    for (overflow, radius) in [("roll_past", 8.02), ("keep_edges", 8.89)] {
+        let mut s = strip_blank(true);
+        let out = run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 8]], "radius": 10, "fit": "reduce", "overflow": overflow}));
+        assert_eq!(out["radius_applied"].as_f64(), Some(radius), "{overflow}: {out}");
+        has_volume(&mut s, rounded_strip_volume(true, radius, overflow == "keep_edges"), overflow);
+    }
+}
+
+/// The 0.70.0 strip above kept a 20.36 mm round that left only a sliver.
+/// Changing only overflow asks for a fresh fit on the 5 mm face.
+#[test]
+fn editing_overflow_refits_a_saved_reduced_round() {
+    let (mut s, _) = opened_as_saved("narrow-strip-round-reduce-0.70.0.sc");
+    let round = |s: &Session| serde_json::to_value(s.doc.find_feature("Top round").unwrap()).unwrap();
+    let before = round(&s);
+    assert_eq!(before["overflow"], "roll_past");
+    assert!(before.get("saved_radii").is_some());
+    assert_eq!(radii(&s, "Top round"), Some(vec![20.36]));
+    run(&mut s, "timeline.edit", json!({"feature": "Top round", "set": {"overflow": "keep_edges"}}));
+    assert!(round(&s).get("saved_radii").is_none());
+    assert_eq!(radii(&s, "Top round"), Some(vec![4.99]));
+    has_volume(&mut s, 1120.0 - 32.0 * (1.0 - PI / 4.0) * 4.99 * 4.99, "refitted");
+}
+
+/// Join the low end of the strip to a block whose back edge can take all
+/// 10 mm. The strip and that edge share neither a face nor a vertex.
+#[test]
+fn reducing_disjoint_edges_rolls_past_in_the_single_edge_probes() {
+    for overflow in ["roll_past", "keep_edges"] {
+        let mut s = strip_blank(true);
+        run(&mut s, "solid.box", json!({"corner": [30, -10, -10], "length": 40, "width": 30, "height": 25, "operation": "join"}));
+        // Count even probes whose result a later fallback discards.
+        let scope = solidcraft_kernel::fillet_overflow_scope(solidcraft_kernel::FilletOverflow::KeepEdges);
+        let out = run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 8], [50, 20, 15]], "radius": 10, "fit": "reduce", "overflow": overflow}));
+        assert!(!scope.kept_edges(), "{overflow}: {out}");
+        assert_eq!(radii(&s, "Fillet1"), Some(vec![8.02, 10.0]), "{overflow}: {out}");
+        let block = 40.0 * 30.0 * 25.0 - 40.0 * (1.0 - PI / 4.0) * 100.0;
+        has_volume(&mut s, block + rounded_strip_volume(true, 8.02, false), overflow);
+    }
+}
+
+/// The plate needs a taper. A 2 mm wide rib on the wall takes a constant
+/// 3 mm round rolling past its far edge, even when built on its own.
+#[test]
+fn tapering_disjoint_edges_rolls_past_on_the_constant_edge() {
+    let tapered = |overflow: &str| {
+        let mut s = super::tapering_plate(2.0, true);
+        run(&mut s, "solid.box", json!({"corner": [10, 24, 30], "length": 20, "width": 2, "height": 8, "operation": "join"}));
+        let scope = solidcraft_kernel::fillet_overflow_scope(solidcraft_kernel::FilletOverflow::KeepEdges);
+        let out = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 15], [20, 24, 38]], "radius": 3, "fit": "taper", "overflow": overflow}));
+        assert!(!scope.kept_edges(), "{overflow}: {out}");
+        assert!(warning(&s, "Fillet1").contains("1 of 2 edges, down to 1.8 mm"), "{overflow}: {out}");
+        volume(&mut s)
+    };
+    assert_eq!(tapered("keep_edges"), tapered("roll_past"));
 }

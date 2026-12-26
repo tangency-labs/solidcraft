@@ -324,6 +324,8 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
         Err(KernelError::TooLarge(why)) => why,
         other => return other.map(|b| (b, vec![None; edges.len()])),
     };
+    // Match the original multi-edge blend in both the probes and any lone constant round.
+    let _overflow = (edges.len() > 1).then(|| crate::fillet_overflow_scope(crate::FilletOverflow::RollPast));
     let mut tapers = vec![None; edges.len()];
     let mut constant = Vec::new();
     for (p, slot) in edges.iter().zip(tapers.iter_mut()) {
