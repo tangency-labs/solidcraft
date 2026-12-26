@@ -150,7 +150,6 @@ use super::p1::{
 };
 use super::p2::{LawPointOptions, TsectCurves};
 use super::tangent_curves::remove_curve;
-use super::tangent_tracer::CONTACT_GAP;
 
 const OP_FBSP: &str =
     "intersect::surface_intersector::p3::SurfaceIntersector::find_boundary_start_points";
@@ -2117,7 +2116,8 @@ impl SurfaceIntersector<'_> {
             ));
         }
         self.knot_departure = None;
-        let prev_tsp = self.point(prev)?.clone();
+        self.start_past_line = None;
+        let mut prev_tsp = self.point(prev)?.clone();
         self.point(next)?;
         let s0 = SrfIndex::First;
         let s1 = SrfIndex::Second;
@@ -2327,6 +2327,7 @@ impl SurfaceIntersector<'_> {
             eval_sides = came_sides;
             res.clipped = true;
         } else if let Some((arriving, mut departing)) = smooth_knot {
+            self.start_past_line = None;
             res.clipped = true;
             let knot_deviation = arriving.deviation;
             let mut step = self.check_next_span(k, prev, next, &prev_tsp, arriving, res)?;
@@ -2337,6 +2338,10 @@ impl SurfaceIntersector<'_> {
                 self.knot_departure = Some((next, departing));
             }
             return Ok(step);
+        }
+
+        if let Some(on_line) = self.start_past_line.take() {
+            self.start_as_past_the_line(k, prev, &mut prev_tsp, on_line, next_uvs)?;
         }
 
         // set NextTSP values given its surface UV values (a next point: with the
@@ -2369,6 +2374,41 @@ impl SurfaceIntersector<'_> {
         }
 
         self.check_next_span(k, prev, next, &prev_tsp, next_tsp, res)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40680): gives the start `prev` of a trace the
+    /// derivatives the curve has at `on_line`, just past a `C0` knot line within the tolerance of
+    /// it, which the first step to `next_uvs` runs over ([`Self::cross_knot_line`]). The surface's
+    /// speed jumps on the line, and with its own from before it the whole first span bends its UV
+    /// curve from the one to the other, which the check of the curve refuses as a cusp. The point
+    /// itself stays where it is. Only a trace's first point: one after a span ends that span too.
+    fn start_as_past_the_line(
+        &mut self,
+        k: &Kernel,
+        prev: TsectId,
+        prev_tsp: &mut TsectPnt,
+        on_line: [Point2; 2],
+        next_uvs: [Point2; 2],
+    ) -> Result<()> {
+        if self.curve_points.len() > 1 {
+            return Ok(());
+        }
+        let lines = self.trace_knot_lines(k)?;
+        // the sides of the line the step goes to
+        let sides = Self::arriving_sides(&lines, next_uvs, on_line);
+        let mut past = prev_tsp.clone();
+        past.point_type = IntersectionPointType::Unknown;
+        let placed =
+            self.compute_point_values_on(k, on_line, &mut past, Some(prev_tsp), None, sides);
+        if ignored(placed)?.is_none() || past.point_type != IntersectionPointType::Crossing {
+            return Ok(());
+        }
+        for s in [SrfIndex::First, SrfIndex::Second] {
+            *prev_tsp.uv_deriv_mut(s) = past.uv_deriv(s);
+        }
+        *prev_tsp.crv_deriv_mut() = past.crv_deriv();
+        *self.point_mut(prev)? = prev_tsp.clone();
+        Ok(())
     }
 
     /// Where a crossing step traverses a smooth C0 line, solve on the line itself. The
@@ -2670,23 +2710,6 @@ impl SurfaceIntersector<'_> {
             }
             *self.point_mut(next)? = next_tsp;
             return Ok(res);
-        }
-
-        // (not upstream, #37154) two branches cross only where the surfaces meet. Where the point
-        // has parallel normals but the surfaces are apart, by more than the gap up to which the
-        // curves are split at a branch point (`TangentTracer::solve`), the branches pass each
-        // other, and a step onto the point leads straight through onto the other one. The step
-        // is refused even where the span to it keeps within the tolerance, and the trace goes
-        // round on its own branch in shorter ones.
-        if next_tsp.point_type == IntersectionPointType::Singularity {
-            let gap = next_tsp
-                .srf_pos(s0)
-                .distance(next_tsp.srf_pos(SrfIndex::Second));
-            if gap > CONTACT_GAP * self.this_approx_tol_3d {
-                next_tsp.point_type = IntersectionPointType::Crossing;
-                *self.point_mut(next)? = next_tsp;
-                return Ok(res);
-            }
         }
 
         // let NextTSP param = TsectPnt.Param + 3DCurve ArcLength
@@ -3348,7 +3371,9 @@ impl SurfaceIntersector<'_> {
     ///
     /// Where `prev_tsp` is on no line of either surface, every line within the tolerance of it is
     /// passed over: it is where a trace starts, a touch just beside a line, and a corner there
-    /// would leave the same span too short for an edge.
+    /// would leave the same span too short for an edge. The first such crossing is kept in
+    /// `start_past_line`, for the trace to start with the speed it has past the line
+    /// ([`Self::start_as_past_the_line`]).
     fn cross_knot_line(
         &mut self,
         k: &Kernel,
@@ -3429,6 +3454,9 @@ impl SurfaceIntersector<'_> {
                                 break;
                             }
                         }
+                    }
+                    if passed_over && prev_on_none && self.start_past_line.is_none() {
+                        self.start_past_line = Some(on_uvs);
                     }
                     if !passed_over
                         && line.jumps_at(k, self.surface(srf), on_uv)?
@@ -4731,9 +4759,6 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
 
     // Check whether the point is inside of the domain of the surfaces.
     let next_tsp = v.intersector().point(next)?.clone();
-    let prev_tsp = prev1
-        .map(|p| v.intersector().point(p).cloned())
-        .transpose()?;
     let mut on_boundary = false;
     for s in [SrfIndex::First, SrfIndex::Second] {
         // let tol scale to surface domain size
@@ -4742,47 +4767,17 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         let tol = EFF_ZERO * (1.0 + size) * 100.0;
         let ang_tol = EFF_ZERO_SQRT * (1.0 + size) * 10.0;
 
-        // check NextTSP to see if it is crossing a boundary; Not upstream (#36044): when
-        // the previous point was already on the same boundary side and this step heads
-        // strictly inward (`bi_norm * d > ang_tol`), keep tracing only if `next` either
-        // moved strictly inward past rounding (`bi_norm * delta > step_eps`) or departed
-        // from a boundary-tangent previous point (`bi_norm * prev_d <= ang_tol`, where the
-        // first step may remain clamped on the boundary while turning inward). Steps
-        // arriving from the interior, across a periodic seam (`prev_bn != bi_norm`), or
-        // staying pinned at the boundary despite an already-inward previous tangent still
-        // stop as upstream.
+        // check NextTSP to see if its crossing a boundary
         let (on, bi_norm) = domain.is_point_on_boundary(next_tsp.uv_pos(s), tol);
-        if on {
-            let d = next_tsp.uv_deriv(s);
-            let step_eps = EFF_ZERO * (1.0 + size);
-            let (prev_bn, prev_d, step) = match prev_tsp.as_ref() {
-                Some(p) => {
-                    let (prev_on, pbn) = domain.is_point_on_boundary(p.uv_pos(s), tol);
-                    (
-                        if prev_on { pbn } else { Vec2::ZERO },
-                        p.uv_deriv(s),
-                        next_tsp.uv_pos(s) - p.uv_pos(s),
-                    )
-                }
-                None => (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO),
-            };
-            let crossing_side = |bn: f64, pbn: f64, pderiv: f64, delta: f64, deriv: f64| -> bool {
-                if bn == 0.0 || deriv.abs() <= ang_tol {
-                    return false;
-                }
-                let entering_from_same_side = pbn == bn
-                    && bn * deriv > ang_tol
-                    && (bn * delta > step_eps || (bn * delta >= 0.0 && bn * pderiv <= ang_tol));
-                !entering_from_same_side
-            };
-            if crossing_side(bi_norm.x, prev_bn.x, prev_d.x, step.x, d.x)
-                || crossing_side(bi_norm.y, prev_bn.y, prev_d.y, step.y, d.y)
-            {
-                on_boundary = true;
-            }
+        let d = next_tsp.uv_deriv(s);
+        if on
+            && ((bi_norm.x != 0.0 && d.x.abs() > ang_tol)
+                || (bi_norm.y != 0.0 && d.y.abs() > ang_tol))
+        {
+            on_boundary = true;
         }
 
-        // done when point is on and crossing any boundary
+        // done when point is on and heading out of any boundary
         if on_boundary {
             break;
         }
@@ -5700,64 +5695,6 @@ mod tests {
             Some(true)
         );
         assert!(si.start_points().is_empty());
-    }
-
-    /// Issue #36044: a trace step still within boundary tolerance of a domain side it is
-    /// strictly entering (`bi_norm * d > ang_tol`, such as the first step leaving a grazing
-    /// boundary start) must keep tracing rather than stopping as if leaving the domain.
-    #[test]
-    fn test_point_on_boundary_entering_domain_is_not_done() {
-        let k = &Kernel::default();
-        let (a, b) = two_planes();
-        let mut si = intersector(k, &a, &b);
-        let p0 = si.alloc_point(crossing(&si, 0.0, 0.0));
-        si.add_point_to_curve(p0).expect("curve");
-        // Still within boundary tolerance of u = 0.0 (bi_norm.x = +1), heading strictly
-        // inward (`d.x = +1 > ang_tol`) after stepping inward past `EFF_ZERO`.
-        let next = si.alloc_point(crossing(&si, 1.0e-10, 1.0e-10));
-        assert_eq!(si.test_point(k, next).expect("test"), Some(false));
-
-        // Staying pinned at `delta = 0.0` when `prev` already pointed strictly inward
-        // (`pderiv.x = +1 > ang_tol`) means refinement clamped an exterior root to the
-        // boundary and must stop.
-        let mut pinned = crossing(&si, 0.0, 1.0e-4);
-        pinned.uv_pos_mut(SrfIndex::First).x = 0.0;
-        let next_pinned = si.alloc_point(pinned);
-        assert_eq!(si.test_point(k, next_pinned).expect("test"), Some(true));
-
-        // When `prev` was tangent to the boundary (`pderiv.x = 0.0 <= ang_tol`), a first
-        // grazing step still clamped at `delta = 0.0` whose tangent turns strictly inward
-        // must keep tracing.
-        let mut si_grazing = intersector(k, &a, &b);
-        let mut p0_tan = crossing(&si_grazing, 0.0, 0.0);
-        p0_tan.uv_deriv_mut(SrfIndex::First).x = 0.0;
-        p0_tan.uv_deriv_mut(SrfIndex::Second).x = 0.0;
-        let p0_tan_id = si_grazing.alloc_point(p0_tan);
-        si_grazing.add_point_to_curve(p0_tan_id).expect("curve");
-        let mut at_boundary = crossing(&si_grazing, 0.0, 1.0e-4);
-        at_boundary.uv_pos_mut(SrfIndex::First).x = 0.0;
-        let next_zero_delta = si_grazing.alloc_point(at_boundary);
-        assert_eq!(
-            si_grazing.test_point(k, next_zero_delta).expect("test"),
-            Some(false)
-        );
-
-        // Flipping the tangent so it leaves u = 0.0 (`bi_norm.x * d.x = -1 < -ang_tol`)
-        // must still stop on the boundary.
-        let mut leaving = crossing(&si, 1.0e-10, 1.0e-10);
-        *leaving.uv_deriv_mut(SrfIndex::First) = -leaving.uv_deriv(SrfIndex::First);
-        let next_out = si.alloc_point(leaving);
-        assert_eq!(si.test_point(k, next_out).expect("test"), Some(true));
-
-        // Arriving at u = 0.0 with an inward tangent from the opposite boundary (like a
-        // periodic seam wrap from u = 1.0 to u = 0.0) or from the interior must still stop.
-        for prev_u in [1.0, 0.5] {
-            let mut si_wrap = intersector(k, &a, &b);
-            let prev = si_wrap.alloc_point(crossing(&si_wrap, prev_u, 0.0));
-            si_wrap.add_point_to_curve(prev).expect("curve");
-            let wrapped = si_wrap.alloc_point(crossing(&si_wrap, 1.0e-10, 1.0e-10));
-            assert_eq!(si_wrap.test_point(k, wrapped).expect("test"), Some(true));
-        }
     }
 
     #[test]

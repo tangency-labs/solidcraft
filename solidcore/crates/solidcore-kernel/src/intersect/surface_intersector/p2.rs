@@ -1630,15 +1630,6 @@ impl SurfaceIntersector<'_> {
             scaled_zero: EFF_ZERO * (1.0 + point.crv_pos().max_dimension()),
         };
 
-        // Not upstream (#35332): where the surfaces cross at more than the angle a boundary is
-        // read along the other surface by, a tangent end of a domain runs along the curve, and
-        // the samples are read against it ([`SurfaceIntersector::is_gap_open`]). Where they
-        // cross at less, every boundary is tangent and the curve may cross it square on (wr579,
-        // wr580); across a seam the surface goes on, and there is nothing behind it (#19692,
-        // #22813): there the samples are read against themselves, as upstream
-        let crossing = !point
-            .srf_norm(SrfIndex::First)
-            .is_parallel_to(point.srf_norm(SrfIndex::Second), deg2rad(2.0));
         let mut beside_seam = false;
         for (s, b) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(&bounds) {
             if !b.tangent_u() && !b.tangent_v() {
@@ -1682,7 +1673,6 @@ impl SurfaceIntersector<'_> {
                     k,
                     point,
                     s,
-                    (crossing && !seam).then_some(b.tangent_u()),
                     bi_norm,
                     tangent,
                     delta,
@@ -1811,17 +1801,13 @@ impl SurfaceIntersector<'_> {
     /// steps `delta, 5 delta, 25 delta, ..` until one side of the point is
     /// classified (the sampling loop of `ClassifyBoundaryStartPointIntersection`):
     /// whether that side is degenerate, and (not upstream, for a `seam`) whether the seam
-    /// passes the other surface on it ([`GapSide::passes`]). `foot_on` names the tangent
-    /// boundary the gap's openness is read against ([`SurfaceIntersector::is_gap_open`]):
-    /// `Some(true)` the u boundary (`u` constant), `Some(false)` the v boundary, `None` each
-    /// sample itself, as upstream.
+    /// passes the other surface on it ([`GapSide::passes`]).
     #[allow(clippy::too_many_arguments)]
     fn walk_gap_side(
         &self,
         k: &Kernel,
         point: &TsectPnt,
         s: SrfIndex,
-        foot_on: Option<bool>,
         bi_norm: Vec3,
         tangent: Vec3,
         delta: f64,
@@ -1937,24 +1923,9 @@ impl SurfaceIntersector<'_> {
                     zero = false;
                 }
 
-                // the point the gap's openness is read against: the boundary point beside
-                // the sample, on the boundary the point is on, or the sample
-                let foot = match foot_on {
-                    Some(u_boundary) => {
-                        let on = point.uv_pos(s);
-                        let foot_uv = if u_boundary {
-                            Point2::new(on.x, uv0.y)
-                        } else {
-                            Point2::new(uv0.x, on.y)
-                        };
-                        self.surface(s).evaluate_point(k, foot_uv)?
-                    }
-                    None => cp,
-                };
-
                 // 2nd: is the gap function open: the first order intersection of the
                 // planes (C, biNorm, tangent) and (S, Su, Sv) must be off a surface
-                let open = self.is_gap_open(o, bi_norm, tangent, cp, foot, uv_drop, o_surf_pv)?;
+                let open = self.is_gap_open(o, bi_norm, tangent, cp, uv_drop, o_surf_pv)?;
 
                 // monotonic and diverging are only tested for a nonzero gap
                 if !zero {
@@ -2001,26 +1972,12 @@ impl SurfaceIntersector<'_> {
     /// `P = S + du Su + dv Sv` nearest to `C` on the plane `(C, biNorm, tangent)` is
     /// outside the other surface's domain or behind the boundary; a singular system
     /// (parallel planes) is open.
-    ///
-    /// Not upstream (#35332): behind the boundary is read from `foot`, the boundary point
-    /// beside `C`, where the surfaces cross ([`SurfaceIntersector::walk_gap_side`]'s
-    /// `foot_on`; else `foot` is `C`, as upstream). A boundary tangent to the other surface
-    /// there runs along the curve within the angle tolerance (2e-2 degrees), and the samples,
-    /// which step along the curve, put `C` inside the boundary by the angle between the two
-    /// times the step. Upstream read `P` behind `C` as behind the boundary, so a curve that
-    /// leaves the boundary and bends back toward it, as every curve that comes back to it
-    /// does, was open at once. A drafted plane cutting 2e-5 mm into a cylinder of radius 5000
-    /// meets it in an arc 0.9 mm long and 1e-4 mm deep that leaves the cylinder's end circle
-    /// at 4.5e-4 rad: both ends were taken for touching points and the arc was lost. Where the
-    /// curve runs exactly along the boundary, `C` is on it and the two readings agree.
-    #[allow(clippy::too_many_arguments)]
     fn is_gap_open(
         &self,
         o: SrfIndex,
         bi_norm: Vec3,
         tangent: Vec3,
         cp: Point3,
-        foot: Point3,
         uv_drop: Point2,
         o_surf_pv: &[[Vec3; 2]; 2],
     ) -> Result<bool> {
@@ -2055,7 +2012,7 @@ impl SurfaceIntersector<'_> {
                 let x0 = sol.x.first().copied().unwrap_or(0.0);
                 let x1 = sol.x.get(1).copied().unwrap_or(0.0);
                 let p_uv = Point2::new(uv_drop.x + x0, uv_drop.y + x1);
-                let pc = o_surf_pv[0][0] + su * x0 + sv * x1 - foot;
+                let pc = o_surf_pv[0][0] + su * x0 + sv * x1 - cp;
                 let pc_dot_bi_norm = pc.dot(bi_norm);
                 Ok(!self.domain(o).contains_point(p_uv, EFF_ZERO) || pc_dot_bi_norm < -EFF_ZERO)
             }
