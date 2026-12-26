@@ -517,7 +517,8 @@ fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) ->
 
 /// Points a driving dimension keeps when its own parameter changes. A length keeps the first
 /// point it measures from (a line's start, #6070). A point-to-line distance is a construction
-/// offset measured from the reference line, so that line stays and the offset point moves.
+/// offset measured from the reference line, so that line stays and the offset point moves. An angle
+/// is measured from its first line, so that one stays and the second one turns (#40734).
 fn dimension_held_points(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
     match kind {
         ConstraintKind::Distance { p, .. } | ConstraintKind::DistanceX { p, .. } | ConstraintKind::DistanceY { p, .. } => vec![*p],
@@ -525,7 +526,7 @@ fn dimension_held_points(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
             Some(CurveKind::Line { a, .. }) => vec![*a],
             _ => Vec::new(),
         },
-        ConstraintKind::PointLineDistance { l, .. } => reference_line_ends(sk, *l),
+        ConstraintKind::PointLineDistance { l, .. } | ConstraintKind::Angle { a: l, .. } => reference_line_ends(sk, *l),
         _ => Vec::new(),
     }
 }

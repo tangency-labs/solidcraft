@@ -3591,6 +3591,44 @@ fn a_folder_the_agent_saved_a_design_in_stays_its_folder() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A refusal of a path outside the agent's folders names the path once. Each tool put its own
+/// `<path>: ` in front of a refusal that starts with the path, so an agent read
+/// `/work/out/a.glb: /work/out/a.glb: outside the folders this agent may use (...)`.
+#[test]
+fn a_path_outside_the_agents_folders_is_named_once_in_the_refusal() {
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-named-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let at = |f: &str| base.join(f).to_string_lossy().to_string();
+    let mut session = solidcraft_engine_app::session();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let mut s = Server::new(Box::new(Headless::new(session))).with_path_scope(Some(crate::agent_scope([])));
+    let folder = base.to_string_lossy().to_string();
+    let cases = [
+        ("export", json!({"path": at("a.glb")})),
+        ("export", json!({"path": at("a.stl")})),
+        ("screenshot", json!({"path": at("a.png"), "width": 16, "height": 16})),
+        ("batch", json!({"path": at("steps.json")})),
+        ("execute", json!({"command": "file.insert_step", "params": {"path": at("a.step")}})),
+        ("open", json!({"path": at("b.step")})),
+        ("compare_picture", json!({"reference": at("r.png")})),
+    ];
+    let mut doubled = Vec::new();
+    for (name, args) in cases {
+        let r = raw_tool(&mut s, name, args.clone());
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("outside the folders this agent may use"), "{name} {args}: {r}");
+        for named in [at("a.glb"), at("a.stl"), at("a.png"), at("steps.json"), at("a.step"), at("b.step"), at("r.png"), folder.clone()] {
+            // `script file ``<path>``: <path>: ...` is the same repeat, with the path quoted the first time.
+            if text.contains(&format!("{named}: {named}")) || text.contains(&format!("`{named}`: {named}")) {
+                doubled.push(format!("{name} {args}: {text}"));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(doubled.is_empty(), "a refusal names its path twice:\n{}", doubled.join("\n"));
+}
+
 /// Tool calls reach files only inside the server's folders (#205): the usual workflow (save,
 /// export, open, screenshots) works there; a path outside, directly, through `..` or through a
 /// symlink that leads out, is refused with a clear error and nothing is written.
@@ -8312,6 +8350,76 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     let after = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
     assert_eq!(after["undo"], before["undo"], "{after}");
     assert_eq!(after["params"], before["params"], "{after}");
+}
+
+/// Every file under `dir`, with what it holds.
+fn files_under(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+/// A dry run puts only the design back, so a command that writes a library's files, or changes the
+/// user's stars or library places, is refused before any step runs: with `report` or `expect` too,
+/// and in a `run_script`. No library file is written, changed or removed.
+#[test]
+fn a_dry_run_refuses_library_writes_and_stars_and_touches_no_library_file() {
+    use solidcraft_engine::io::library::{Libraries, Place, PlaceRow, scan};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir_in(solidcraft_engine::io::vfs::temp_dir()).unwrap();
+    let place = dir.path().to_string_lossy().into_owned();
+    let row = PlaceRow { place: Place::Folder(place.clone()), read_only: false };
+    let scans = [Arc::new(scan(&row.place))];
+    let mut session = app_session();
+    session.libraries = Arc::new(Libraries::new(Arc::new(scan(&Place::BuiltIn)), None, vec![row], &scans, &[]));
+    let mut s = Server::new(Box::new(Headless::new(session)));
+    let run = |s: &mut Server, command: &str, params: Value| tool(s, "execute", json!({"command": command, "params": params}));
+
+    let steel = |density: f64| json!({"kind": "material", "value": {"name": "Steel", "density_g_cm3": density}});
+    run(&mut s, "library.create", json!({"place": place, "name": "Shop"}));
+    let added = run(&mut s, "library.entry.add", json!({"library": "user.shop", "definition": steel(7.85)}));
+    let (entry, revision) = (&added["entry"], &added["revision"]);
+    let edit = json!({"entry": entry, "revision": revision, "definition": steel(7.9)});
+    let before = files_under(dir.path());
+    assert!(!before.is_empty());
+
+    for (command, params) in [
+        ("library.create", json!({"place": place, "name": "Second"})),
+        ("library.entry.add", json!({"library": "user.shop", "definition": steel(7.8)})),
+        ("library.entry.copy", json!({"entry": entry, "to": "user.shop"})),
+        ("library.entry.edit", edit.clone()),
+        ("library.entry.remove", json!({"entry": entry, "revision": revision})),
+        ("library.entry.favorite", json!({"entry": entry, "favorite": true})),
+        ("appearance.favorite", json!({"look": {"name": "Blue", "color": [20, 40, 200]}, "favorite": true})),
+        ("library.places.add", json!({"path": dir.path().join("other").to_string_lossy(), "kind": "library"})),
+        ("library.places.set", json!({"path": place, "read_only": true})),
+        ("library.places.remove", json!({"path": place})),
+    ] {
+        let step = json!([{"command": command, "params": params}]);
+        for (name, args) in [
+            ("batch", json!({"dry_run": true, "commands": step})),
+            ("batch", json!({"dry_run": true, "commands": step, "report": true})),
+            ("batch", json!({"dry_run": true, "commands": step, "expect": {"bodies": 0}})),
+            ("run_script", json!({"dry_run": true, "source": format!("cmd({}, {params})", json!(command))})),
+        ] {
+            let r = raw_tool(&mut s, name, args.clone());
+            assert!(files_under(dir.path()) == before, "{command} wrote a library file in a dry run: {args}: {r}");
+            let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+            assert_eq!(r["result"]["isError"], json!(true), "{command} ran in a dry run: {args}: {r}");
+            assert!(text.contains(command) && text.contains("dry"), "{command}: {args}: {text}");
+        }
+    }
+
+    // The same change outside a dry run is written.
+    run(&mut s, "library.entry.edit", edit);
+    assert!(files_under(dir.path()) != before);
 }
 
 #[test]
