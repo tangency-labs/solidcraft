@@ -6079,7 +6079,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             _ => None,
         };
         let chord = match current {
-            SolverObject::ConstantDistance(s) if s.solver.station_setbacks().is_none() => {
+            SolverObject::ConstantDistance(s) if s.solver.station_size().is_none() => {
                 Some(s.distance())
             }
             _ => None,

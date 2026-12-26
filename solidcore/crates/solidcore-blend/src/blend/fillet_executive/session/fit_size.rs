@@ -1648,8 +1648,10 @@ fn least_over(at: &[f64], mut f: impl FnMut(f64) -> Result<f64>) -> Result<Optio
     // (exact: [`STEPS`] is a power of two)
     let even = |&(t, _): &(f64, f64)| (t * STEPS as f64).fract() == 0.0;
     let mut low = low_places(seen.iter().copied().filter(even));
+    // (compared with the even steps' alone, a fixed number, as a boundary can have any number of knots)
+    let of_steps = low.len();
     for place in low_places(seen.iter().copied()) {
-        if !low.contains(&place) {
+        if !low.iter().take(of_steps).any(|p| *p == place) {
             low.push(place);
         }
     }

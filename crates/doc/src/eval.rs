@@ -1778,9 +1778,13 @@ fn with_largest_fit<T>(
     }
     let found = search();
     if let (Ok(kernel::FitSearch { found: None, .. }), Some(on_its_faces)) = (&found, kernel::builds_on_its_faces_at(&why)) {
-        match at(on_its_faces) {
+        let built = at(on_its_faces);
+        // A cancel ends the evaluation whichever way the build it cut short answered.
+        if let Err(stopped) = built_or_cancel(built.is_ok()) {
+            return built.err().unwrap_or(stopped);
+        }
+        match built {
             Ok(_) => return kernel::KernelError::TooLarge(why),
-            Err(e) if kernel::watch::cancelled() => return e,
             Err(e) => log::debug!("the {size} at which the blend stays on its faces: {e}"),
         }
     }
@@ -15805,6 +15809,13 @@ mod largest_fit_tests {
             let stopped = kernel::watch::watching(std::sync::Arc::new(Stopped), || built_or_cancel(builds));
             assert!(matches!(stopped, Err(kernel::KernelError::Stopped(_))), "{stopped:?}");
         }
+        // The same of the size at which a blend stays on its faces, tried once the search found none.
+        let why = "the chamfer runs past its faces; it builds at a distance of 0.29 mm, where it stays on its faces; a larger one may build too";
+        let search = || Ok(kernel::FitSearch { found: None, smallest_refused: None, tried: 22 });
+        let refusal = || with_largest_fit(why.into(), "distance", search, |_| Ok(()));
+        assert_eq!(refusal(), kernel::KernelError::TooLarge(why.into()));
+        let stopped = kernel::watch::watching(std::sync::Arc::new(Stopped), refusal);
+        assert!(matches!(stopped, kernel::KernelError::Stopped(_)), "{stopped:?}");
     }
 
     /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead

@@ -293,7 +293,7 @@ pub fn largest_that_fits_beside<B, E>(
         };
         let cap =
             2u64.saturating_pow(last.saturating_sub(u32::try_from(tried).unwrap_or(u32::MAX)));
-        let guided = if past.is_some() {
+        let mut guided = if past.is_some() {
             None
         } else if led < 6 && hi - lo <= cap && (best.is_some() || !failed_hint) {
             match next_hint
@@ -306,12 +306,23 @@ pub fn largest_that_fits_beside<B, E>(
         } else {
             None
         };
-        // Coming down with nothing built: a size at which the blend stays on its faces, before the
-        // probe goes below it. One that fails says nothing of the sizes between, so the probe is
-        // next all the same.
-        let mut stays = false;
+        // Coming down with nothing built: a size at which the blend stays on its faces, before a probe
+        // or an estimate goes below it. One that fails says nothing of the sizes between, so what it
+        // was tried before is next all the same.
+        let on_faces_over = |under: u64| {
+            let mut from_largest = on_faces.iter().rev().copied();
+            from_largest.find(|n| under < *n && *n < hi && !attempted.contains(n))
+        };
+        let before_estimate = guided
+            .filter(|_| best.is_none())
+            .and_then(|(estimate, _)| Some((estimate, on_faces_over(estimate)?)));
+        let mut stays = before_estimate.is_some();
         let (n, from_hint) = if let Some(past) = past {
             past
+        } else if let Some((estimate, on)) = before_estimate {
+            guided = None;
+            next_hint = Some(estimate);
+            (on, false)
         } else if let Some(g) = guided {
             led += 1;
             g
@@ -323,12 +334,9 @@ pub fn largest_that_fits_beside<B, E>(
                 // levels using exact integer arithmetic. Either outcome leaves at
                 // most `cap` grid intervals for the remaining calls to bisect.
                 let probe = (hi.saturating_mul(hi) / 2).isqrt().min(cap);
-                let on = on_faces
-                    .iter()
-                    .rev()
-                    .find(|n| probe < **n && **n < hi && !attempted.contains(*n));
+                let on = on_faces_over(probe);
                 stays = on.is_some();
-                on.copied().unwrap_or(probe)
+                on.unwrap_or(probe)
             };
             (n, false)
         };

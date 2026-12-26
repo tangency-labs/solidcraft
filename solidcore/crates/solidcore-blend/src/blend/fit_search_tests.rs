@@ -274,6 +274,27 @@ fn a_size_that_stays_on_its_faces_just_under_the_one_refused_is_tried() {
     assert_eq!(told, untold);
 }
 
+/// #36093 review: such a size is tried before a smaller estimate too. A blend asked at 10 mm that
+/// builds up to 1 mm and at 4.98 is refused at 5 mm, which tells of 4.98, and at every other size
+/// with an estimate of 1 mm. The estimate was followed first, and nothing of 4.98 was tried after it.
+#[test]
+fn a_size_that_stays_on_its_faces_is_tried_before_a_smaller_estimate() {
+    let on = |told: f64| {
+        searched(10.0, None, &[], move |n| {
+            let refused = match n {
+                500 => FitRefusal::PastItsFaces { stays_at: told },
+                _ => FitRefusal::TooLarge { named: Some(1.0) },
+            };
+            (n > 100 && n != 498).then_some(refused)
+        })
+    };
+    let (found, tried) = on(4.98);
+    assert_eq!(found, Some(498), "{tried:?}");
+    // the estimate still leads where nothing larger is told
+    let (found, tried) = on(f64::NAN);
+    assert_eq!(found, Some(100), "{tried:?}");
+}
+
 /// The largest size found under `size` by a blend that builds where `builds` says, started at
 /// `near`, and the sizes tried, in steps of the search's grid.
 fn search_near(
