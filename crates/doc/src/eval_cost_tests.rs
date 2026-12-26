@@ -3998,6 +3998,70 @@ fn a_cut_compares_a_face_it_kept_with_its_own_face_first() {
     assert!((volume(&model, "A") - (plate - holes)).abs() < 1e-3 * plate, "{}", volume(&model, "A"));
 }
 
+/// The check stops at the first face on a new surface, and looks at the tool's faces first: a
+/// hole cut into a plate with 30 holes compares each of the plate's 6 flat faces with its own
+/// face, then the new wall with each of the plate's faces, and no kept hole's wall (#35894).
+#[test]
+fn a_cut_stops_comparing_at_the_first_new_face() {
+    let n = 30;
+    let mut doc = Document::new("holes");
+    block(&mut doc, "A", Vec3::ZERO, [10.0 * n as f64 + 20.0, 10.0, 2.0]);
+    for k in 0..n {
+        doc.add_feature(cutter(Vec3::new(10.0 * k as f64 + 10.0, 5.0, 0.0), 2.0, 2.0), Some("Hole")).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let before = model.state().body("A").unwrap().body.face_count();
+    assert_eq!(before, 6 + n);
+    let last = doc.add_feature(cutter(Vec3::new(10.0 * n as f64 + 10.0, 5.0, 0.0), 2.0, 2.0), Some("Hole")).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    let result = model.result(last).unwrap();
+    assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    assert!(work.surface_compares > 0 && work.surface_compares <= 6 + before, "{} compares for {before} faces", work.surface_compares);
+}
+
+/// Slots through a plate that share their walls' planes with earlier slots leave no face on a new
+/// surface, and still say nothing when they take material; a tool that only touches the plate,
+/// or lies in a slot already cut, takes none and says so (#35894).
+#[test]
+fn slots_on_shared_planes_warn_only_when_they_take_nothing() {
+    let slot = |doc: &mut Document, x: f64, y: f64, z: f64| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, y, z)),
+            length: "3".into(),
+            width: "5".into(),
+            height: "12".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(kind, Some("Slot")).unwrap()
+    };
+    let mut doc = Document::new("slots");
+    block(&mut doc, "A", Vec3::ZERO, [40.0, 20.0, 10.0]);
+    // Two by two: the last slot's walls lie on the x planes of the second and the y planes of the
+    // third.
+    let mut cuts = Vec::new();
+    for (x, y) in [(5.0, 3.0), (20.0, 3.0), (5.0, 12.0), (20.0, 12.0)] {
+        cuts.push(slot(&mut doc, x, y, -1.0));
+    }
+    // The last slot again, through air only; and a tool standing on the top face.
+    let empty = [slot(&mut doc, 20.0, 12.0, -1.0), slot(&mut doc, 30.0, 3.0, 10.0)];
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    for id in cuts {
+        let result = model.result(id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    }
+    for id in empty {
+        let result = model.result(id).unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(result.warning.as_deref().is_some_and(|w| w.contains("the cut removes no material")), "{:?}", result.warning);
+    }
+    // 40 x 20 x 10 less four slots of 3 x 5 through the 10 mm.
+    assert!((volume(&model, "A") - (8000.0 - 4.0 * 150.0)).abs() < 1e-6, "{}", volume(&model, "A"));
+}
+
 /// `comps` parts, each with `bodies` boxes, `sketches` sketches and `taps` taps, placed `copies`
 /// times: a design and its state, made without evaluating it.
 fn placed_parts(comps: usize, bodies: usize, sketches: usize, taps: usize, copies: usize) -> (Document, ModelState) {
@@ -14514,6 +14578,41 @@ fn fingerprint_before_salts(doc: &Document, id: u64, model: &Model) -> u64 {
     )
 }
 
+/// Adding a second sheet used to clear the first sheet's flat-pattern refusal after a join.
+/// Only a model with that change needs to replay the second base under a new key.
+#[test]
+fn a_second_sheet_replays_an_old_result_only_after_an_unsupported_change() {
+    for joined in [false, true] {
+        let mut doc = Document::new("two sheets");
+        flat_sheet(&mut doc, Vec2::new(0.0, 0.0), 100.0, 60.0);
+        if joined {
+            join_rects(&mut doc, &[(10.0, 10.0, 10.0, 10.0)], 8.0);
+        }
+        flat_sheet(&mut doc, Vec2::new(150.0, 0.0), 100.0, 60.0);
+        let model = built(&doc);
+        let last = doc.features.len() - 1;
+        let old = fingerprint_before_salts(&doc, doc.features[last].id, &model);
+        assert_eq!(model.results[last].fingerprint != old, joined);
+        let mut saved = model.saved(&doc).unwrap();
+        assert_eq!(Model::adopt(&doc, &saved).unwrap().last_recomputed, 0);
+        assert_eq!(Model::adopt_from_another_build(&doc, &saved).unwrap().last_recomputed, 0);
+        saved.records["features"][last]["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        assert_eq!(Model::adopt(&doc, &saved).is_err(), joined);
+        assert_eq!(Model::adopt_from_another_build(&doc, &saved).is_err(), joined);
+        assert_eq!(Model::adopt_final_only(&doc, &saved).is_err(), joined);
+        let linked = Model::adopt_for_link_recovery(&doc, &saved).unwrap();
+        assert!(linked.is_shown_only());
+        assert!(linked.saved(&doc).is_none());
+        assert_eq!(linked.state().bodies.len(), 2);
+
+        // With the preceding sketch missing, adoption checks the old key during evaluation.
+        saved.records["features"][last - 1].as_object_mut().unwrap().remove("state");
+        let reopened = Model::adopt(&doc, &saved).unwrap();
+        assert_eq!(reopened.last_recomputed, if joined { 2 } else { 1 });
+        assert_eq!(reopened.state().surface_sheets.first().unwrap().altered_by.is_some(), joined);
+    }
+}
+
 /// An edge flange `height` high, inside, on the free edge of a sheet at `p`.
 fn edge_flange(p: Vec3, height: &str) -> FeatureKind {
     let mut kind = sheet_flange(p);
@@ -15313,6 +15412,48 @@ fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
     model.evaluate(&doc);
     // A length not evaluated before, so the box is built again, not taken from the cache.
     edit_and_undo(&mut model, &doc, "a transfer of the edited body", 2, longer("18"));
+}
+
+/// A body moved to another component without turning it stays there when a design is opened and
+/// then edited. The saved model's transfer looked like it had changed nothing (the same solid
+/// under the same key), so the first edit after opening put the body back into the component it
+/// came from, and built again what came after it.
+#[test]
+fn a_body_moved_to_a_component_stays_there_after_opening_and_an_edit() {
+    let mut doc = Document::new("transfer, opened and edited");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let make_box = |doc: &mut Document, x: f64, name: &str| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+            length: "10".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+        id
+    };
+    let edited = make_box(&mut doc, 0.0, "Edited");
+    make_box(&mut doc, 30.0, "Moved");
+    let transfer = FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Moved".into())], from: 0, to: part, transform: crate::IDENTITY };
+    let transfer = doc.add_feature(transfer, None).unwrap();
+    doc.feature_mut(transfer).unwrap().component = part;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).expect("the model is saved");
+    let mut opened = Model::adopt(&doc, &saved).expect("the saved model is adopted");
+    let owner = |model: &Model| model.state().body("Moved").map(|b| (b.component, b.transferred));
+    assert_eq!(owner(&opened), Some((part, true)), "as saved");
+
+    let FeatureKind::Box { length, .. } = &mut doc.feature_mut(edited).unwrap().kind else { panic!("box") };
+    *length = "14".into();
+    opened.evaluate(&doc);
+    assert_eq!(owner(&opened), Some((part, true)), "the moved body went back to the component it came from");
+    assert_as_fresh(&opened, &doc, "an edit after opening");
 }
 
 /// #33250 review: a Body Transfer's metadata step moves the moved bodies' own threads and sheets,
@@ -17087,6 +17228,234 @@ fn cached_feature_replay_clones_carried_bodies_once() {
     );
 }
 
+/// #39695: a cut that left a closed cavity says so only while the model as it is now still has that
+/// cavity closed. A 60 mm block has a 20 mm cube (8000 mm³) and a ball cut out of its inside; a bore
+/// from the top opens the cube, so the cube's cut warns no more and the ball's still does. The
+/// warning is back when the bore is rolled back or suppressed, in a design opened again too, and
+/// filling the ball's cavity ends the other one.
+#[test]
+fn a_closed_cavity_warning_ends_when_a_later_feature_opens_or_fills_the_cavity() {
+    let boxed = |corner: Vec3, size: &str, operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("opened cavity");
+    doc.add_feature(boxed(Vec3::ZERO, "60", Operation::NewBody), Some("Block")).unwrap();
+    let cube = doc.add_feature(boxed(Vec3::new(5.0, 20.0, 20.0), "20", Operation::Cut), Some("Cube")).unwrap();
+    let ball = FeatureKind::Sphere { center: point_expr(Vec3::new(45.0, 30.0, 30.0)), radius: "8".into(), operation: Operation::Cut };
+    let ball = doc.add_feature(ball, Some("Ball")).unwrap();
+    let warning = |m: &Model, id: u64| m.result(id).unwrap().warning.clone();
+    let closed = |m: &Model, id: u64| warning(m, id).is_some_and(|w| w.contains("leaves a closed cavity inside `"));
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let sealed = warning(&model, cube);
+    assert!(sealed.as_deref().is_some_and(|w| w.contains("closed cavity") && w.contains("taking 8000 mm³")), "{sealed:?}");
+    assert!(closed(&model, ball), "{:?}", warning(&model, ball));
+
+    let bore = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(Vec3::new(15.0, 30.0, 30.0)),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "3".into(),
+                height: "40".into(),
+                operation: Operation::Cut,
+                references: Vec::new(),
+            },
+            Some("Bore"),
+        )
+        .unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(warning(&model, cube), None, "the bore opens the cube");
+    assert!(closed(&model, ball), "the ball is still closed: {:?}", warning(&model, ball));
+    let cold = cold_model(&doc);
+    assert_eq!((warning(&cold, cube), warning(&cold, ball)), (None, warning(&model, ball)), "evaluated from nothing");
+
+    let mut reopened = Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap();
+    assert_eq!(warning(&reopened, cube), None, "opened again");
+    assert!(closed(&reopened, ball));
+    for (what, m) in [("in the session", &mut model), ("opened again", &mut reopened)] {
+        doc.marker = Some(3);
+        m.evaluate(&doc);
+        assert_eq!(warning(m, cube), sealed, "{what}: rolled back before the bore");
+        doc.marker = None;
+        m.evaluate(&doc);
+        assert_eq!(warning(m, cube), None, "{what}: rolled forward");
+        doc.feature_mut(bore).unwrap().suppressed = true;
+        m.evaluate(&doc);
+        assert_eq!(warning(m, cube), sealed, "{what}: the bore suppressed");
+        doc.feature_mut(bore).unwrap().suppressed = false;
+        m.evaluate(&doc);
+        assert_eq!(warning(m, cube), None, "{what}: the bore back");
+    }
+
+    doc.add_feature(boxed(Vec3::new(36.0, 21.0, 21.0), "18", Operation::Join), Some("Fill")).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!((warning(&model, cube), warning(&model, ball)), (None, None), "the ball's cavity is filled");
+}
+
+/// #39695: a cavity whose every face a later, larger cut made anew is still closed, so its cut still
+/// says so: the larger cut leaves as many cavities as there were and says nothing itself.
+#[test]
+fn a_closed_cavity_warning_stays_when_a_larger_cut_takes_every_face_of_the_cavity() {
+    let boxed = |corner: Vec3, size: &str, operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("grown cavity");
+    doc.add_feature(boxed(Vec3::ZERO, "60", Operation::NewBody), Some("Block")).unwrap();
+    let small = doc.add_feature(boxed(Vec3::new(20.0, 20.0, 20.0), "20", Operation::Cut), Some("Small")).unwrap();
+    doc.add_feature(boxed(Vec3::new(15.0, 15.0, 15.0), "30", Operation::Cut), Some("Large")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.state().bodies[0].body.shell_count(), 2, "the grown cavity is closed");
+    let warning = model.result(small).unwrap().warning.clone();
+    assert!(warning.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{warning:?}");
+}
+
+/// #39695: a Combine whose one tool takes every face of a cavity and whose other tool makes a second
+/// cavity warns of its own, but the first cavity is still closed inside the larger one, so its cut
+/// still says so.
+#[test]
+fn a_closed_cavity_warning_stays_when_a_later_cut_replaces_the_cavity_and_makes_another() {
+    let boxed = |corner: Vec3, size: &str, operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("grown cavity and another");
+    let block = doc.add_feature(boxed(Vec3::ZERO, "60", Operation::NewBody), Some("Block")).unwrap();
+    let small = doc.add_feature(boxed(Vec3::new(15.0, 25.0, 25.0), "10", Operation::Cut), Some("Small")).unwrap();
+    // 5 to 35 mm in x, round the small cavity, and 45 to 55 mm, apart from it.
+    let large = doc.add_feature(boxed(Vec3::new(5.0, 15.0, 15.0), "30", Operation::NewBody), Some("Large")).unwrap();
+    let other = doc.add_feature(boxed(Vec3::new(45.0, 25.0, 25.0), "10", Operation::NewBody), Some("Other")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let name = |id: u64| model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    let combine = FeatureKind::Combine {
+        target: name(block).into(),
+        tools: vec![name(large).into(), name(other).into()],
+        tool_features: Vec::new(),
+        operation: Operation::Cut,
+        keep_tools: false,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    let combine = doc.add_feature(combine, Some("Both")).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let state = model.state();
+    assert_eq!((state.bodies.len(), state.bodies[0].body.shell_count()), (1, 3), "two closed cavities");
+    for id in [small, combine] {
+        let warning = model.result(id).unwrap().warning.clone();
+        assert!(warning.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{warning:?}");
+    }
+}
+
+/// #39695: a larger cut that takes every face of one cavity and runs into a second one leaves one
+/// closed cavity with faces of the second: the first is still closed in it, so both cuts say so.
+#[test]
+fn a_closed_cavity_warning_stays_when_the_cavity_becomes_part_of_another() {
+    let boxed = |corner: Vec3, size: &str, operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("merged cavities");
+    doc.add_feature(boxed(Vec3::ZERO, "60", Operation::NewBody), Some("Block")).unwrap();
+    let first = doc.add_feature(boxed(Vec3::new(15.0, 25.0, 25.0), "10", Operation::Cut), Some("First")).unwrap();
+    let second = doc.add_feature(boxed(Vec3::new(35.0, 25.0, 25.0), "10", Operation::Cut), Some("Second")).unwrap();
+    // 10 to 38 mm in x: past the first (15 to 25), and into the second (35 to 45).
+    doc.add_feature(boxed(Vec3::new(10.0, 20.0, 20.0), "28", Operation::Cut), Some("Large")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.state().bodies[0].body.shell_count(), 2, "one closed cavity");
+    for id in [first, second] {
+        let warning = model.result(id).unwrap().warning.clone();
+        assert!(warning.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{warning:?}");
+    }
+}
+
+/// #39695: a body with a closed cavity that a later Remove takes out of the design leaves no
+/// warning, in the session and opened again, also from a file that kept only the final state.
+#[test]
+fn a_closed_cavity_warning_ends_with_its_body_also_when_only_the_final_state_was_kept() {
+    let boxed = |corner: Vec3, size: &str, operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("removed cavity");
+    let block = doc.add_feature(boxed(Vec3::ZERO, "60", Operation::NewBody), Some("Block")).unwrap();
+    let cube = doc.add_feature(boxed(Vec3::new(20.0, 20.0, 20.0), "20", Operation::Cut), Some("Cube")).unwrap();
+    doc.add_feature(boxed(Vec3::new(100.0, 0.0, 0.0), "10", Operation::NewBody), Some("Apart")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let warning = |m: &Model| m.result(cube).unwrap().warning.clone();
+    let sealed = warning(&model);
+    assert!(sealed.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{sealed:?}");
+    let name = model.state().bodies.iter().find(|b| b.feature == block).unwrap().name.clone();
+    doc.add_feature(FeatureKind::Remove { bodies: vec![name.into()], body_features: Vec::new() }, Some("Remove")).unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!((model.state().bodies.len(), warning(&model)), (1, None), "in the session");
+
+    let saved = model.saved(&doc).unwrap();
+    let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+    let (thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).unwrap();
+    assert_eq!(warning(&Model::adopt(&doc, &thinned).unwrap()), None, "opened again");
+    let mut last_only = Model::adopt_final_only(&doc, &thinned).unwrap();
+    assert!(last_only.has_unkept(), "the cut's own state is not there");
+    assert_eq!(warning(&last_only), None, "only the final state taken");
+    doc.marker = Some(3);
+    last_only.evaluate(&doc);
+    assert_eq!(warning(&last_only), sealed, "rolled back before the Remove");
+}
+
+/// Only the note on the body asked for goes; what stands before and after it stays as it was.
+#[test]
+fn a_settled_cavity_note_leaves_the_other_warnings() {
+    let note = |body: &str| {
+        format!("the cut leaves a closed cavity inside `{body}` that opens on no face, taking 5 mm³ (extend the tool through the face to open it)")
+    };
+    let (a, b) = (note("A"), note("B"));
+    assert_eq!(super::without_cavity_note(&a, "A"), None);
+    assert_eq!(super::without_cavity_note(&format!("first; {a}; {b}; last"), "A"), Some(format!("first; {b}; last")));
+    assert_eq!(super::without_cavity_note(&format!("{a}; {b}"), "A"), Some(b.clone()));
+    assert_eq!(super::cavity_note_bodies(&format!("first; {a}; {b}; last")), ["A", "B"]);
+    assert_eq!(super::without_cavity_note(&b, "A"), Some(b));
+}
+
 /// Stress benchmark for A+B measurement of multi-body cut/join evaluation and notice-helper
 /// scaling: builds a 240-body timeline + 40 cuts + 40 joins, plus a 400-body direct helper
 /// micro-benchmark, printing exact wall-clock ms and `body_searches` / `held_states_read`.
@@ -18685,6 +19054,48 @@ fn copies_of_a_round_on_one_shared_face_blended_together_give_the_one_by_one_bod
             "copy {k}'s round (of {round}) at {at:?}, not at its rim: {names:?}"
         );
     }
+}
+
+/// Copies of a chamfer that meet cannot be chamfered together. The pattern then chamfers them one
+/// by one, without first searching for the largest size that would have fitted together: that
+/// search built up to 22 more chamfers of every copy for a refusal nobody reads. A ring of radius
+/// 12, 8 round pockets of radius 2 on a circle of radius 7: neighbours are 14 sin(22.5°) = 5.358
+/// apart, more than their diameter 4 and less than 6, where 1 mm chamfers of both would only
+/// touch. The body is the one the copy-by-copy chamfers of an older pattern give.
+#[test]
+fn copies_of_a_chamfer_that_meet_are_chamfered_one_by_one_without_a_search_for_a_size_that_fits() {
+    let json = |v: serde_json::Value| -> FeatureKind { serde_json::from_value(v).unwrap() };
+    let made = |together: bool| {
+        let mut doc = Document::new("ring of pockets");
+        doc.add_feature(json(serde_json::json!({"type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": "12", "height": "6"})), None)
+            .unwrap();
+        let pocket = serde_json::json!({"type": "hole", "position": [7, 0, 6], "direction": [0, 0, -1], "diameter": "4", "depth": "4"});
+        let pocket = doc.add_feature(json(pocket), Some("Pocket")).unwrap();
+        let mouth = serde_json::json!({"type": "chamfer", "edges": [[5, 0, 6]], "distance": "1"});
+        let mouth = doc.add_feature(json(mouth), Some("Mouth")).unwrap();
+        let ring = serde_json::json!({
+            "type": "pattern", "features": [pocket, mouth],
+            "pattern": {"type": "circular", "origin": [0, 0, 0], "axis": [0, 0, 1], "count": "8", "angle": "360 deg"},
+            "blend_copies_together": together,
+        });
+        doc.add_feature(json(ring), Some("Pockets")).unwrap();
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+        super::CHAMFER_FIT_SEARCHES.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "together {together}: {:?}", m.results);
+        let b = &m.state().bodies[0];
+        let tried = (super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), super::FILLET_FIRST_COPIES_REDONE.with(Cell::get));
+        (b.body.face_count(), kernel::measure(&b.body).unwrap().volume, tried, super::CHAMFER_FIT_SEARCHES.with(Cell::get))
+    };
+    let (faces_one, volume_one, tried_one, _) = made(false);
+    let (faces, volume, tried, searches) = made(true);
+    assert_eq!(tried_one, (0, 0), "an older pattern goes one by one from the start");
+    assert_eq!(tried, (0, 1), "the copies were tried together, which failed, then made one by one");
+    assert_eq!(searches, 0, "the failed try looks for no size that fits");
+    assert_eq!(faces, faces_one);
+    assert!((volume - volume_one).abs() <= 1e-9 * volume_one, "{volume} mm³ together, {volume_one} mm³ one by one");
 }
 
 /// #27889: copies whose joint call would pass the kernel more picks than one blend call takes
