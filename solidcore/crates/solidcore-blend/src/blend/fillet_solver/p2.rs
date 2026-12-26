@@ -489,6 +489,13 @@ fn class_section(class: &ExactBlend, centre: Point3) -> Result<(Point3, Point3, 
     Ok((c, foot(face0, 0)?, foot(face1, 1)?))
 }
 
+/// Not upstream (solidcraft#39425): whether `p0` and `p1` are as far from `centre` as each other to
+/// the rounding [`BSplineCurve::create_arc_from_points`] allows the radii of its arc.
+fn arc_radii_agree(centre: Point3, p0: Point3, p1: Point3) -> bool {
+    let tol = EFF_ZERO * (1.0 + p0.max_dimension() + centre.max_dimension());
+    (p0.distance(centre) - p1.distance(centre)).abs() <= tol
+}
+
 /// Not upstream (#17263): whether a section, at `uv` on each rail's offset surface, lies past
 /// either face, on its extension: a `uv` outside its offset surface's base domain, the
 /// predicate the offset surface evaluates its extension by.
@@ -2105,6 +2112,24 @@ impl FilletSolver {
         // is the point `r` from both, on the side it was, about `e^2 / 2r` away.
         if moved && section == FilletSurfaceGeneratorType::Circular && !linear_section {
             arc_center = centre_a_radius_from(arc_center, radius, p0, p1)?;
+        }
+        // Not upstream (solidcraft#39425): on the nearly flat cone a revolve makes of an end that
+        // leans by about 1e-6 (its apex some 1e-5 below its rim) the traced feet lie at distances
+        // from the centre that differ by 4e-9, more than an arc's two radii may. The section is
+        // then the class's, whose feet are a radius from its centre to rounding, where that moves
+        // none of its points by the solver's tolerance.
+        if let Some(class) = class.filter(|_| {
+            section == FilletSurfaceGeneratorType::Circular
+                && !linear_section
+                && !moved
+                && !center_on_axis
+                && !arc_radii_agree(arc_center, p0, p1)
+        }) {
+            let (centre, foot0, foot1) = class_section(class, arc_center)?;
+            let near = |a: Point3, b: Point3| a.distance(b) <= center_tol;
+            if near(centre, arc_center) && near(foot0, p0) && near(foot1, p1) {
+                (arc_center, p0, p1) = (centre, foot0, foot1);
+            }
         }
 
         // allocate the arc from the points [centerPoint, sP0, sP1] (a linear section: the

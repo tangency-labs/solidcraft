@@ -359,7 +359,12 @@ fn check_edge_vertices_on_axis(
 
         // NonZero length lines can be parallel or perpendicular
         if line_vec.length_squared() > eps * eps {
-            out.perp = axis.is_perpendicular_to(line_vec, EFF_ZERO_DEG);
+            // Not upstream (solidcraft#40642): and no line square to within the angle that rises by
+            // more than `eps` along the axis. It sweeps a cone, as a whole turn takes it to; called
+            // square, it was refused where its plane is made (`NearlyPerpendicularLine`).
+            let level = |p: Point3| base_pt + axis * line_closest_point(base_pt, axis, p);
+            out.perp = axis.is_perpendicular_to(line_vec, EFF_ZERO_DEG)
+                && (level(start_pt) - level(end_pt)).length() <= eps;
         }
     }
 
@@ -2034,6 +2039,36 @@ mod tests {
         let s = g.edge_sweep_higher(&k, &b, e).unwrap();
         assert!(s.surface.is_none());
         assert_eq!(s.face_tol, -1.0);
+    }
+
+    /// solidcraft#40642: a line from the axis to 30 off it, all but square to it. Rising by no more
+    /// than the tolerance (1e-5) it sweeps a plane, by more a cone, up to the angle a line counts as
+    /// square within (5.2e-5 here) and past it. Between those two it was refused.
+    #[test]
+    fn a_line_rising_by_more_than_the_tolerance_sweeps_a_cone() {
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        for angle in [90.0, 359.0] {
+            let mut g = z_sweep(angle);
+            g.base.set_make_analytics(true);
+            for rise in [0.0, 0.5e-5, 1.1e-5, 1.2e-5, 2e-5, 5e-5, 6e-5, 1e-4] {
+                for (from, to) in [(0.0, rise), (rise, 0.0)] {
+                    let (b, e) = wire(Vec3::new(0.0, 0.0, from), Vec3::new(30.0, 0.0, to));
+                    let swept = g.edge_sweep_higher(&k, &b, e);
+                    let swept = swept.unwrap_or_else(|e| panic!("{angle}, {from} to {to}: {e:?}"));
+                    let surface = swept.surface.unwrap();
+                    let kind = surface.kind();
+                    assert!(
+                        if rise > 1e-5 {
+                            matches!(kind, SurfaceKind::Cone(_))
+                        } else {
+                            matches!(kind, SurfaceKind::Plane(_))
+                        },
+                        "{angle}, {from} to {to}: {kind:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// A line whose end lies within `eps` of the axis is revolved from that end moved

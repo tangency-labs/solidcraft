@@ -4082,7 +4082,8 @@ impl AnalyticSupport {
                 )?;
                 c.base_radius = base_radius;
                 c.semi_angle_deg = semi_angle_deg;
-                set_gen_line_scale(c, 1.0 / det::cos(semi_angle_deg * PI / 180.0));
+                c.step_angle_back_from_apex();
+                set_gen_line_scale(c, 1.0 / det::cos(c.semi_angle_deg * PI / 180.0));
                 if about.is_some() {
                     own_converter(k, c, &form)?;
                 } else {
@@ -8010,6 +8011,65 @@ mod tests {
             }
         }
         assert_eq!(worst, 96, "the deepest chain, at (10, 10)");
+    }
+
+    /// solidcraft#40641: a disc 30 in radius whose middle lies 1.2e-5 lower is a cone all but flat
+    /// that ends on its apex. Its angle goes to a body's record in radians and comes back in degrees
+    /// the next double, past the apex by 1.1e-8, which the cone's check refuses. Put on its form it is
+    /// stepped back; an angle that fits is kept to the last bit, and so is a cone past its apex by
+    /// more than rounding.
+    #[test]
+    fn a_flat_cones_angle_read_back_does_not_pass_its_apex() {
+        let k = Kernel::default();
+        let placement = Axis2Placement::IDENTITY;
+        let (radius, height) = (30.0, 1.199_999_999_990_097_9e-5);
+        let mut made = Cone::new_bounded(
+            placement.origin(),
+            placement.x_axis(),
+            placement.y_axis(),
+            radius,
+            0.0,
+            0.0,
+            360.0,
+            height,
+            false,
+            false,
+            false,
+        );
+        made.make_nurb(&k).unwrap();
+        assert!(made.top_radius() >= 0.0);
+        // (as a body's record holds it, in radians, and as it is read again: these two conversions;
+        // multiplied by pi and divided by 180 this angle would come back the same)
+        let read_back = made.semi_angle_deg().to_radians().to_degrees();
+        assert!(made.semi_angle_deg().to_bits() != read_back.to_bits());
+        let form = made.rev().base().copy();
+        for angle in [made.semi_angle_deg(), read_back] {
+            let support = AnalyticSupport::Cone {
+                placement,
+                base_radius: radius,
+                semi_angle_deg: angle,
+            };
+            let built = support.build(&k, form.copy()).unwrap();
+            let SurfaceKind::Cone(cone) = built.kind() else {
+                panic!("{built:?}");
+            };
+            assert!(
+                cone.top_radius() >= -EFF_ZERO,
+                "{angle}: {}",
+                cone.top_radius()
+            );
+            assert_eq!(
+                cone.semi_angle_deg().to_bits(),
+                made.semi_angle_deg().to_bits(),
+                "{angle}"
+            );
+        }
+        // past the apex by 1e-3 of its height: no rounding
+        let mut past = made.clone();
+        past.semi_angle_deg = det::atan(-radius / (height * 0.999)).to_degrees();
+        let given = past.semi_angle_deg;
+        past.step_angle_back_from_apex();
+        assert_eq!(past.semi_angle_deg.to_bits(), given.to_bits());
     }
 
     /// A drafted cylinder whose cone support starts the face at a different meridian.
