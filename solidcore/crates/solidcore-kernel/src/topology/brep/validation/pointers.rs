@@ -1656,6 +1656,33 @@ pub fn vertex_ball_reaches(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool
     Ok(r.failed)
 }
 
+/// Whether the check refuses a face, edge or vertex of `b` for a tolerance too wide for the
+/// body's: Test #5, #59 or #82, the last with its excuse for a vertex whose ball reaches no
+/// topology it does not bound ([`check_vertex_exclusion`]).
+///
+/// # Errors
+///
+/// Those of [`vertex_ball_reaches`].
+pub fn tolerance_too_wide(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let limit = wide_vertex_limit(b);
+    for &f in b.face_list() {
+        if b.face(f)?.tolerance >= limit {
+            return Ok(true);
+        }
+    }
+    for e in p1::edges(b, None)? {
+        if b.edge(e)?.tolerance >= limit {
+            return Ok(true);
+        }
+    }
+    let mut r = Reports {
+        array: None,
+        failed: false,
+    };
+    check_vertex_exclusion(k, b, &mut r)?;
+    Ok(r.failed)
+}
+
 /// How many pairs of boxes a tube clearance proof may ask for, per entity, before it gives up
 /// (and the tube counts as reaching).
 const TUBE_PAIRS: usize = 2048;
