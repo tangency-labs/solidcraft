@@ -8789,6 +8789,60 @@ fn split_body_by_sketch_curves_leaves_the_same_pieces_in_any_order() {
     }
 }
 
+/// Where curves touch a hole, a piece can touch itself along a line, and the kernel does not always
+/// cut it after that (#41061). Every pick order leaves the same pieces all the same, worked out by
+/// hand on a block of 40 × 30 × 20.
+#[test]
+fn split_body_by_sketch_curves_that_touch_a_hole_leaves_the_same_pieces_in_any_order() {
+    let pi = std::f64::consts::PI;
+    // What a line at the distance `d` from the centre of a circle cuts off it.
+    let segment = |r: f64, d: f64| r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+    // The ring touches the hole's left side and the line its underside, with a wedge between the three.
+    let below = segment(3.0, 2.5);
+    let wedge = 2.5 * 2.5 * (1.0 - pi / 4.0) + 7.5 - (2.5 * 2.75_f64.sqrt() + 9.0 * (2.5_f64 / 3.0).det_asin()) / 2.0;
+    let above = 1200.0 - 500.0 - 2.5 * 2.5 * pi - (9.0 * pi - below) - wedge;
+    let one = vec![below, wedge, 9.0 * pi - below, 500.0 - below, above];
+    // The third line runs clear above the hole and the ring, from side to side.
+    let top = 30.0 * 40.0 - 40.0 * (21.0 + (3.5 - 20.0) * 2.0 / 11.0);
+    let mut three = one.clone();
+    three[4] -= top;
+    three.push(top);
+    // Two rings, one inside the other, touch the hole in one point; the line crosses the outer one.
+    let slope = -5.25 / 24.8;
+    let away = (29.0 - (29.95 + slope * 14.8)) / slope.det_hypot(1.0);
+    let cut_off = segment(3.5, away);
+    let left = 30.0 * (29.95 + slope * 20.8) - cut_off;
+    let ring = 12.25 * pi - 4.0 * pi - cut_off;
+    let two = vec![cut_off, 4.0 * pi, ring, left, 1200.0 - 6.25 * pi - 12.25 * pi - left];
+    for (hole, curves, mut want) in
+        [(12, vec!["ring", "line"], one), (12, vec!["ring", "line", "third"], three), (29, vec!["outer", "inner", "slanted"], two)]
+    {
+        want.sort_by(f64::total_cmp);
+        for turn in 0..curves.len() * 2 {
+            let mut curves = curves.clone();
+            curves.rotate_left(turn / 2);
+            if turn % 2 == 1 {
+                curves.reverse();
+            }
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Body"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 2.5, "height": 20, "base": [hole, 15, 0], "operation": "cut"}));
+            let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+            for (id, center, radius) in [("ring", [6.5, 15.0], 3.0), ("outer", [29.0, 9.0], 3.5), ("inner", [29.0, 10.5], 2.0)] {
+                run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius, "id": id}));
+            }
+            for (id, a, b) in [("line", [4.0, 12.5], [20.0, 12.5]), ("third", [14.5, 19.0], [3.5, 21.0]), ("slanted", [29.95, -5.8], [24.7, 19.0])] {
+                run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.split_body", json!({"body": "Body", "sketch": sk, "curves": curves}));
+            let got = volumes_of(&s, "Body");
+            let same = got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| rel(*a, b * 20.0) < 1e-9);
+            assert!(same, "{curves:?}: {got:?} against {want:?} by 20");
+        }
+    }
+}
+
 /// Lines that do not join cut a U-shaped solid whose sides they leave in two parts, and a grid of
 /// more pieces than a split makes is refused (#28993).
 #[test]

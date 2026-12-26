@@ -44767,7 +44767,25 @@ enum SketchCutTool {
     Sheet(Body),
 }
 
+/// How many other orders of its cuts a split by sketch curves tries at most where a piece touches
+/// itself.
+const MAX_OTHER_ORDERS: usize = 16;
+
 impl SketchCut {
+    /// The first of the points `at` that it runs through.
+    fn first_through(&self, at: &[Vec3]) -> Option<usize> {
+        at.iter().position(|at| {
+            let away = match &self.tool {
+                SketchCutTool::Plane(plane, _) => Some(plane.height(*at).abs()),
+                SketchCutTool::Sheet(sheet) => {
+                    let faces: Vec<usize> = (0..sheet.face_count()).collect();
+                    kernel::point_closest(*at, sheet, kernel::Members::Faces(&faces)).ok().flatten().map(|closest| closest.distance)
+                }
+            };
+            away.is_some_and(|away| away <= 1e-6)
+        })
+    }
+
     /// The parts it cuts `piece` into, where it cuts it through.
     fn parts(&self, piece: &Traced, surface: bool) -> Result<Option<Vec<Traced>>> {
         match &self.tool {
@@ -44796,7 +44814,22 @@ impl SketchCut {
 /// `input`, the body `mb`, cut by all of `cuts`, each of which must cut something.
 fn split_by_sketch_cuts(mb: &ModelBody, input: &Traced, cuts: &[SketchCut]) -> Result<Vec<Traced>> {
     let mut order: Vec<&SketchCut> = cuts.iter().collect();
-    let (mut pieces, mut made) = cut_in_order(mb, input, &order)?;
+    let mut tried = cut_in_order(mb, input, &order);
+    // The kernel can also refuse to cut a piece that touches itself ([`split_at_contacts`]).
+    if !mb.is_surface() && matches!(&tried, Err(e @ DocError::Kernel(_)) if !surface::stopped(e)) {
+        for cut in cuts.iter().skip(1).take(MAX_OTHER_ORDERS) {
+            let first = put_first(cut, &order);
+            match cut_in_order(mb, input, &first) {
+                Err(e) if surface::stopped(&e) => return Err(e),
+                Err(_) => {}
+                done => {
+                    (order, tried) = (first, done);
+                    break;
+                }
+            }
+        }
+    }
+    let (mut pieces, mut made) = tried?;
     for cut in cuts {
         if order.iter().zip(&made).any(|(c, made)| *made && std::ptr::eq(*c, cut)) {
             continue;
@@ -44806,7 +44839,7 @@ fn split_by_sketch_cuts(mb: &ModelBody, input: &Traced, cuts: &[SketchCut]) -> R
         if matches!(cut.tool, SketchCutTool::Plane(..)) && cut.parts(input, mb.is_surface())?.is_some() {
             continue;
         }
-        let first: Vec<&SketchCut> = std::iter::once(cut).chain(order.iter().copied().filter(|c| !std::ptr::eq(*c, cut))).collect();
+        let first = put_first(cut, &order);
         let (others, did) = cut_in_order(mb, input, &first)?;
         if did.first() != Some(&true) {
             let all = if cuts.len() > 1 { "all " } else { "" };
@@ -44817,12 +44850,69 @@ fn split_by_sketch_cuts(mb: &ModelBody, input: &Traced, cuts: &[SketchCut]) -> R
             (order, pieces, made) = (first, others, did);
         }
     }
-    Ok(pieces)
+    if cuts.len() > 1 && !mb.is_surface() { split_at_contacts(mb, input, order, pieces) } else { Ok(pieces) }
+}
+
+/// `pieces`, which `order` left of `input`, or those of an order that leaves more. A piece that
+/// touches itself along a line, where a curve touches a hole or another curve, is not always cut by
+/// the curves after it (#41061), so each cut at the contact is tried first, then, of a few cuts, each
+/// along another of its edges.
+fn split_at_contacts(mb: &ModelBody, input: &Traced, mut order: Vec<&SketchCut>, mut pieces: Vec<Traced>) -> Result<Vec<Traced>> {
+    let mut left = MAX_OTHER_ORDERS;
+    'pieces: loop {
+        let (mut edges, others) = edges_of_touching(&pieces);
+        if order.len() <= MAX_OTHER_ORDERS {
+            edges.extend(others);
+        }
+        let mut near: Vec<(usize, &SketchCut)> = order.iter().skip(1).filter_map(|cut| Some((cut.first_through(&edges)?, *cut))).collect();
+        near.sort_by_key(|(at, _)| *at);
+        for (_, cut) in near.into_iter().take(left) {
+            left -= 1;
+            let first = put_first(cut, &order);
+            match cut_in_order(mb, input, &first) {
+                Err(e) if surface::stopped(&e) => return Err(e),
+                Ok((others, _)) if others.len() > pieces.len() => {
+                    (order, pieces) = (first, others);
+                    continue 'pieces;
+                }
+                _ => {}
+            }
+        }
+        return Ok(pieces);
+    }
+}
+
+/// The middles of the edges of those of `pieces` that touch themselves along a line: the ones where
+/// two edges lie on each other, and all.
+fn edges_of_touching(pieces: &[Traced]) -> (Vec<Vec3>, Vec<Vec3>) {
+    let (mut contacts, mut all) = (Vec::new(), Vec::new());
+    for Traced { body, .. } in pieces {
+        let topology = body.topology();
+        let mut between: std::collections::BTreeMap<[u32; 2], Vec<Vec3>> = std::collections::BTreeMap::new();
+        let before = contacts.len();
+        for k in 0..topology.edge_count() {
+            let Some(([a, b], middle)) = topology.edge_vertices(k).zip(kernel::edge_middle(body, k).ok().flatten()) else { continue };
+            let others = between.entry([a.min(b), a.max(b)]).or_default();
+            if others.iter().any(|other| other.dist(middle) <= 1e-6) {
+                contacts.push(middle);
+            }
+            others.push(middle);
+        }
+        if contacts.len() > before {
+            all.extend(between.into_values().flatten());
+        }
+    }
+    (contacts, all)
+}
+
+/// `order` with `cut` moved to the front.
+fn put_first<'a>(cut: &'a SketchCut, order: &[&'a SketchCut]) -> Vec<&'a SketchCut> {
+    std::iter::once(cut).chain(order.iter().copied().filter(|c| !std::ptr::eq(*c, cut))).collect()
 }
 
 /// The pieces `cuts` leave of `input`, and which of them cut any. The earliest that still cuts a
 /// piece always goes next, and the new pieces go after the ones there are, so a cut added last
-/// leaves every piece its name. Several cuts each take the parts of a body that do not touch one by
+/// leaves every piece its name (unless another order is taken, [`split_by_sketch_cuts`]). Several cuts each take the parts of a body that do not touch one by
 /// one, so their order changes nothing there either.
 fn cut_in_order(mb: &ModelBody, input: &Traced, cuts: &[&SketchCut]) -> Result<(Vec<Traced>, Vec<bool>)> {
     /// A piece, how many of the cuts it was tried with, and how many it or the pieces it was cut from were.

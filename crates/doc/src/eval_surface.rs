@@ -3251,7 +3251,7 @@ fn surface_loft_along_centerline(
 
 /// Whether `e` is work that was stopped (a cancel, out of fuel) rather than an answer about the
 /// input: it is passed on, never tried another way.
-fn stopped(e: &DocError) -> bool {
+pub(super) fn stopped(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()
