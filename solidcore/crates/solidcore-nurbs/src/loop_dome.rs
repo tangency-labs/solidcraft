@@ -20,7 +20,7 @@
 
 use crate::basis::basis_derivatives_array;
 use crate::fill::{check_projectable, inside_loop, loop_frame};
-use crate::fill::{LoopFill, LoopFrame, MAX_CROWN, MAX_LOOP_POINTS, MIN_CROWN};
+use crate::fill::{LoopFrame, MAX_CROWN, MAX_LOOP_POINTS, MIN_CROWN};
 use crate::ordered_solve::Band;
 use crate::spline::{invalid, HPoint, NurbsSurface, SplineError, SplineResult};
 use cad_geom::det::DetMath as _;
@@ -139,65 +139,6 @@ pub fn dome_loop(
     crown: f64,
     contact: usize,
 ) -> SplineResult<LoopDome> {
-    check(sides, tol, crown)?;
-    let seats = sample(&vec![FRAME_POINTS; sides], point)?;
-    let plan = Plan::new(&seats)?;
-    let height = crown * plan.size;
-    raise(&plan, &seats, point, tol, height, contact, None)
-}
-
-/// The height field `fill` (of the loop of `sides` curves `point`, which need not be planar) with
-/// the dome over the loop's outline on its plane added to its heights: the middle rises by `crown`
-/// times the loop's size, and along the loop the surface leaves as the fill does, to order
-/// `contact`. Both are fitted on one even biquintic grid over the loop's smallest box, the first
-/// that keeps their sum within `tol` of the loop.
-///
-/// # Errors
-/// As [`dome_loop`].
-pub fn dome_on_fill(
-    fill: &LoopFill,
-    sides: usize,
-    point: &mut dyn FnMut(usize, f64) -> Option<Vec3>,
-    tol: f64,
-    crown: f64,
-    contact: usize,
-) -> SplineResult<LoopDome> {
-    check(sides, tol, crown)?;
-    let seats = sample(&vec![FRAME_POINTS; sides], point)?;
-    let [u, v] = fill.surface.domain();
-    let [x, y] = fill.axes;
-    let frame = LoopFrame {
-        o: fill.origin,
-        x,
-        y,
-        n: fill.normal,
-        counter_clockwise: fill.counter_clockwise,
-    };
-    let plan = Plan {
-        size: (u[1] - u[0]).det_hypot(v[1] - v[0]),
-        ..Plan::on(frame, &seats)?
-    };
-    // Past the fill's own box its heights go on as at the box's side: nothing of the face is there.
-    let below = |[a, b]: [f64; 2]| {
-        let [across, along] = plan.axes;
-        let at = across * (plan.lo[0] + a * plan.unit) + along * (plan.lo[1] + b * plan.unit);
-        let (a, b) = (at.dot(x).max(u[0]), at.dot(y).max(v[0]));
-        let p = fill.surface.eval(a.min(u[1]), b.min(v[1])).ok()?;
-        Some((p - fill.origin).dot(fill.normal))
-    };
-    raise(
-        &plan,
-        &seats,
-        point,
-        tol,
-        crown * plan.size,
-        contact,
-        Some(&below),
-    )
-}
-
-/// Refuses hostile input.
-fn check(sides: usize, tol: f64, crown: f64) -> SplineResult<()> {
     if sides == 0 || sides.saturating_mul(FRAME_POINTS) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides")));
     }
@@ -207,22 +148,11 @@ fn check(sides: usize, tol: f64, crown: f64) -> SplineResult<()> {
     if !(MIN_CROWN..=MAX_CROWN).contains(&crown) {
         return invalid("the crown must be between -0.9 and 3");
     }
-    Ok(())
-}
-
-/// The dome `height` high over the plan's plane, on the first grid that keeps it within `tol` of
-/// the loop; with the heights `below` (at a place in the box's unit), standing on them.
-fn raise(
-    plan: &Plan,
-    seats: &[Vec3],
-    point: &mut dyn FnMut(usize, f64) -> Option<Vec3>,
-    tol: f64,
-    height: f64,
-    contact: usize,
-    below: Below,
-) -> SplineResult<LoopDome> {
     let contact = contact.clamp(1, MAX_CONTACT);
-    let mut fit = |level: &Level| fit(plan, seats, point, height, contact, level, below);
+    let seats = sample(&vec![FRAME_POINTS; sides], point)?;
+    let plan = Plan::new(&seats)?;
+    let height = crown * plan.size;
+    let mut fit = |level: &Level| fit(&plan, &seats, point, height, contact, level);
     let mut off = f64::INFINITY;
     // The finest dome so far that keeps the loop without folding: what is left when no grid is as
     // close as asked inside, or the finer ones cannot be solved.
@@ -268,9 +198,6 @@ fn raise(
     })
 }
 
-/// Heights a dome stands on, at a place in the box's unit.
-type Below<'a> = Option<&'a dyn Fn([f64; 2]) -> Option<f64>>;
-
 /// A dome one grid makes.
 struct Fit {
     dome: LoopDome,
@@ -289,7 +216,6 @@ fn fit(
     height: f64,
     contact: usize,
     level: &Level,
-    below: Below,
 ) -> SplineResult<Option<Fit>> {
     let grid = Grid::new(plan, level.spans);
     let counts = grid.loop_counts(plan, seats);
@@ -300,33 +226,21 @@ fn fit(
     let doubled: Vec<usize> = counts.iter().map(|c| 2 * c).collect();
     let all = sample(&doubled, point)?;
     let checked: Vec<([f64; 2], f64)> = all.iter().map(|p| plan.project(*p)).collect();
-    let seen: Vec<([f64; 2], f64)> = checked.iter().step_by(2).copied().collect();
-    let rim: Vec<[f64; 2]> = seen.iter().map(|(q, _)| *q).collect();
+    let rim: Vec<[f64; 2]> = checked.iter().step_by(2).map(|(q, _)| *q).collect();
     let Ok((net, miss)) = grid.dome(&rim, contact, level) else {
         return Ok(None);
     };
-    // What stands on other heights is one net of both, at its own size.
-    let (net, scale) = match below {
-        None => (net, height),
-        Some(below) => {
-            let Ok(base) = grid.follow(below, &seen, level) else {
-                return Ok(None);
-            };
-            let sum = net.iter().zip(&base).map(|(h, b)| h * height + b);
-            (sum.collect(), 1.0)
-        }
-    };
     let deviation = checked
         .iter()
-        .map(|(q, z)| (scale * grid.value(&net, *q) - z).abs());
+        .map(|(q, z)| (height * grid.value(&net, *q) - z).abs());
     let deviation = deviation.fold(0.0f64, f64::max);
     if !deviation.is_finite() {
         return Ok(None);
     }
     Ok(Some(Fit {
-        folds: grid.folds(&net, scale / plan.unit),
+        folds: grid.folds(&net, height / plan.unit),
         dome: LoopDome {
-            surface: grid.surface(plan, &net, scale)?,
+            surface: grid.surface(plan, &net, height)?,
             origin: plan.origin,
             axes: plan.axes,
             normal: plan.normal,
@@ -386,18 +300,13 @@ impl Plan {
     fn new(points: &[Vec3]) -> SplineResult<Plan> {
         // The frame and the box `fill_loop` measures the loop's size by.
         let every_other: Vec<Vec3> = points.iter().step_by(2).copied().collect();
-        Plan::on(loop_frame(&every_other)?, points)
-    }
-
-    /// The loop's box on the plane of `frame`.
-    fn on(frame: LoopFrame, points: &[Vec3]) -> SplineResult<Plan> {
         let LoopFrame {
             o,
             x,
             y,
             n,
             counter_clockwise,
-        } = frame;
+        } = loop_frame(&every_other)?;
         let flat: Vec<[f64; 2]> = points
             .iter()
             .map(|p| [(*p - o).dot(x), (*p - o).dot(y)])
@@ -529,15 +438,6 @@ impl Equations {
             for &(s, b) in terms.iter().skip(t) {
                 self.band.add(r, s, scaled * b);
             }
-        }
-    }
-
-    /// Add what is asked at a point past the loop that stands for the area `share`: lightly to be
-    /// `height` high, and with the weight `bend` not to curve.
-    fn add_past(&mut self, [u, v]: [&Basis; 2], height: f64, share: f64, bend: f64) {
-        self.add(&Row::new(u, v, &[[0, 0]]), height, OUTSIDE * share);
-        for order in [[2, 0], [1, 1], [0, 2]] {
-            self.add(&Row::new(u, v, &[order]), 0.0, bend * share);
         }
     }
 
@@ -781,7 +681,11 @@ impl Grid {
             dome.add(&Row::new(u, v, &[[0, 0]]), *target, share);
         }
         for (u, v) in &outside {
-            dome.add_past([u, v], 0.0, share, level.bend * area * area);
+            dome.add(&Row::new(u, v, &[[0, 0]]), 0.0, OUTSIDE * share);
+            for order in [[2, 0], [1, 1], [0, 2]] {
+                let weight = level.bend * share * area * area;
+                dome.add(&Row::new(u, v, &[order]), 0.0, weight);
+            }
         }
         for ([u, v], length) in &edge {
             for order in 0..=contact {
@@ -809,43 +713,6 @@ impl Grid {
             *h /= peak;
         }
         Ok((net, miss))
-    }
-
-    /// The control heights of the surface that follows the heights `f` inside the loop `rim` and,
-    /// with `level`'s weights, past it. Along it, it is held to the loop's own heights, given with
-    /// its places: `f` may use up the tolerance there itself.
-    fn follow(
-        &self,
-        f: &dyn Fn([f64; 2]) -> Option<f64>,
-        rim: &[([f64; 2], f64)],
-        level: &Level,
-    ) -> SplineResult<Vec<f64>> {
-        let step = (self.u.step() * self.v.step()).sqrt();
-        let share = step * step / (PER_CELL * PER_CELL) as f64;
-        let height = |q: [f64; 2]| {
-            let h = f(q).filter(|h| h.is_finite());
-            h.ok_or_else(|| SplineError::Invalid("no height below a dome".into()))
-        };
-        let loop_only: Vec<[f64; 2]> = rim.iter().map(|(q, _)| *q).collect();
-        let mut net = self.equations(JUMPS[1])?;
-        let (us, vs) = (self.u.lattice()?, self.v.lattice()?);
-        for (v, bv) in &vs {
-            for (u, bu) in &us {
-                let q = [*u, *v];
-                if inside_loop(q, &loop_only) {
-                    net.add(&Row::new(bu, bv, &[[0, 0]]), height(q)?, share);
-                } else {
-                    let bend = level.bend * crate::powi(step, 4);
-                    net.add_past([bu, bv], height(q)?, share, bend);
-                }
-            }
-        }
-        for ((q, z), (next, _)) in rim.iter().zip(rim.iter().cycle().skip(1)) {
-            let length = (next[0] - q[0]).det_hypot(next[1] - q[1]);
-            let [u, v] = self.at(*q, 0)?;
-            net.add(&Row::new(&u, &v, &[[0, 0]]), *z, level.hold * step * length);
-        }
-        net.solve()
     }
 
     /// The net's greatest height near its highest sample `(height, place)`: Newton's method on the

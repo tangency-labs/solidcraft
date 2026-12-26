@@ -195,14 +195,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "PATTERN")
         .icon("sketch_circ_pattern")
         .enabled(in_sketch)
-        .params(concat!("entities: [ids], center: [x,y] or point ref, count: a whole number 1…500 (1 keeps the original alone, no copy) or a unitless expression that works out to a whole number 2…500 (retained through edits), angle?: total deg, number or expression (default 360); alignment?: left|center|right (default right); reversed?: bool (default false). Quantity includes the original. Center balances copies around it; reversed flips the direction and extra side for even totals. Partial arcs span angle with angle/(count-1) spacing; full turns use angle/count. Adds associative pattern constraints; a coordinate center creates a constrainable point. Returns pattern and center ids. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained)", sketch_target_doc!(), created_doc!())),
+        .params(concat!("entities: [ids], center: [x,y] or point ref, count: a whole number 1…500 (1 keeps the original alone, no copy) or a unitless expression that works out to a whole number 2…500 (retained through edits), angle?: total deg, number or expression (default 360); alignment?: left|center|right (default right); reversed?: bool (default false). Quantity includes the original. Center balances copies around it; reversed flips the direction and extra side for even totals. Partial arcs span angle with angle/(count-1) spacing; full turns use angle/count. Adds associative pattern constraints; a coordinate center creates a constrainable point. Returns pattern and center ids. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained); lost_with_copies?: [{constraint, type}], the constraints and dimensions that were on copies an edit no longer makes", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.pattern.rectangular", "Rectangular Pattern", crate::checked!("sketch.pattern.rectangular", pattern_rect))
         .contract(&RECTANGULAR_PATTERN_CONTRACT)
         .output(output_schema_for::<PatternResult>)
         .at("SKETCH", "PATTERN")
         .icon("sketch_rect_pattern")
         .enabled(in_sketch)
-        .params(concat!("entities: [ids], count, spacing; count2?, spacing2?; counts: positive integer numbers or expressions, at most 500 instances total; spacings: length numbers or expressions; direction?, direction2?: sketch line ids (live references); dir?, dir2?: [x,y] vectors (defaults: sketch x, perpendicular to direction 1); alignment?, alignment2?: left|center|right (default right). Signed spacings reverse each direction. reversed?, reversed2?: bool (default false); reverses placement and the extra side of even centered totals. distance1?, distance2?: count_spacing (default) | count_extent | spacing_extent | count_list, what sets each direction, as in solid.pattern.rectangular; extent1?, extent2?: original to last copy, a length number or expression above zero (count_extent spreads the count over it, spacing_extent fits as many spacings as it holds); spacing_list1?, spacing_list2?: [lengths] the gaps of count_list, used in turn; copy_at_end1?, copy_at_end2?: bool, with spacing_extent a last copy at the extent's end. A count or spacing the type works out is not read. Quantities include the original. Adds associative pattern constraints. Returns pattern id. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained)", sketch_target_doc!(), created_doc!())),
+        .params(concat!("entities: [ids], count, spacing; count2?, spacing2?; counts: positive integer numbers or expressions, at most 500 instances total; spacings: length numbers or expressions; direction?, direction2?: sketch line ids (live references); dir?, dir2?: [x,y] vectors (defaults: sketch x, perpendicular to direction 1); alignment?, alignment2?: left|center|right (default right). Signed spacings reverse each direction. reversed?, reversed2?: bool (default false); reverses placement and the extra side of even centered totals. distance1?, distance2?: count_spacing (default) | count_extent | spacing_extent | count_list, what sets each direction, as in solid.pattern.rectangular; extent1?, extent2?: original to last copy, a length number or expression above zero (count_extent spreads the count over it, spacing_extent fits as many spacings as it holds); spacing_list1?, spacing_list2?: [lengths] the gaps of count_list, used in turn; copy_at_end1?, copy_at_end2?: bool, with spacing_extent a last copy at the extent's end. A count or spacing the type works out is not read. Quantities include the original. Adds associative pattern constraints. Returns pattern id. pattern?: existing pattern id to edit (omitted values retained; surviving instance ids retained); lost_with_copies?: [{constraint, type}], the constraints and dimensions that were on copies an edit no longer makes", sketch_target_doc!(), created_doc!())),
 ];
 
 /// A reply built from its typed value, which is what the command's output schema describes.
@@ -778,6 +778,20 @@ fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
     cuts.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
     Ok(TrimCuts { cuts, full })
 }
+
+/// Break's refusal of a pick (`at`) on a curve with no place to split it at, saying what it needs
+/// (#38073). The window shows both sentences in its language, without the part for commands.
+pub(super) fn no_break_place(cmd: &str, closed: bool) -> crate::EngineError {
+    let why = if closed { BREAK_NEEDS_TWO_PLACES } else { BREAK_NEEDS_A_PLACE };
+    bad(cmd, format!("{why}{BREAK_OR_POINTS}"))
+}
+/// An open curve that nothing crosses and no point is on.
+pub const BREAK_NEEDS_A_PLACE: &str = "nothing crosses this curve and no point is on it. Draw a curve across it or put a point on it, then break it";
+/// A closed curve with fewer than two such places.
+pub const BREAK_NEEDS_TWO_PLACES: &str =
+    "a closed curve breaks between two places where another curve crosses it or a point is on it. Add what is missing, then break it";
+/// The other way, for commands only.
+pub const BREAK_OR_POINTS: &str = " (or give `points` to split it anywhere)";
 
 /// Near-coincident ends are already split and must not leave a zero-length piece.
 fn drop_end_cuts(sh: &Shape, cuts: &mut Vec<Boundary>) {
@@ -2016,7 +2030,10 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             kept.into_iter().unzip()
         } else {
             let at = req_vec2(cmd, p, "at")?;
-            let (cuts, _) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));
+            let (cuts, full) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));
+            if cuts.is_empty() {
+                return Err(no_break_place(cmd, full));
+            }
             (cuts.iter().map(|c| c.parameter).collect(), cuts.into_iter().map(Some).collect())
         };
         let (t0, t1) = sh.range();
@@ -5976,14 +5993,20 @@ struct OffsetOptions {
     distance2: Option<f64>,
 }
 
-/// The curves a chain from `first` may walk: every eligible curve of its kind (drawn or
-/// construction) when the chain follows, else only the picks.
+/// With Chain on, follow eligible curves of the same kind (drawn or construction).
+/// A fit spline's tangent lines double back at its ends, so only include them when picked.
 fn offset_pool(sk: &Sketch, first: usize, sel: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Vec<usize> {
     if !use_chain {
         return sel.to_vec();
     }
     let construction = sk.curves.get(first).is_some_and(|f| f.construction);
-    (0..sk.curves.len()).filter(|i| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == construction)).collect()
+    sk.curves
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            (c.construction == construction && eligible.contains(&c.id) && (c.spline_handle_of.is_none() || sel.contains(&i))).then_some(i)
+        })
+        .collect()
 }
 
 /// Whether Offset would leave the curve `id` out if it were picked next, after `picks` (curve
@@ -6139,6 +6162,16 @@ fn tangent_matched_distance(
     if negate == Some(true) { -d0 } else { d0 }
 }
 
+/// Why a circle or an arc has no offset toward its centre, and the way out (#37046): with one side
+/// the other direction always has room.
+fn too_small_inward(one_side: bool) -> &'static str {
+    if one_side {
+        ": its radius is no larger than the distance. Change Flip (or `side`) to offset it outward, or use a smaller distance"
+    } else {
+        ": its radius is no larger than the distance inward. Use a smaller distance, or offset it outward only"
+    }
+}
+
 /// Build every side of one connected source group. The pool is frozen before any output
 /// is created, so later groups cannot accidentally walk a newly created offset. The stray picks
 /// a closed chain leaves alone (see [`chain`]) come back with the sides.
@@ -6207,9 +6240,10 @@ fn offset_group(
             _ if grow => vec![r + d0.abs()],
             _ => vec![r - d0.abs()],
         };
+        let one_side = radii.len() == 1;
         for nr in radii {
             if nr <= 1e-9 {
-                return Err(bad(cmd, "the offset circle would have no size"));
+                return Err(bad(cmd, format!("the offset circle would have no size{}", too_small_inward(one_side))));
             }
             let ci = sk.add_circle(cc, nr, Some(c), None)?;
             let outputs = ids_of(sk, &[ci]);
@@ -6305,6 +6339,12 @@ fn offset_group(
         })
         .collect::<Result<Vec<_>>>()?;
     let convex = closed && sk.convex_offset_supported(&sources)?;
+    if let ([(arc, forward)], [d]) = (order.as_slice(), runs.as_slice())
+        && sk.curves.get(*arc).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
+        && offset_piece(sk, *arc, *forward, *d).is_none()
+    {
+        return Err(bad(cmd, format!("the offset collapses an arc{}", too_small_inward(true))));
+    }
     for dd in runs {
         sides.push(offset_side(sk, cmd, &order, &sources, closed, convex, dd)?);
     }

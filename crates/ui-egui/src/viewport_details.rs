@@ -3,8 +3,11 @@ use crate::{
     SolveApp,
     ui_kit::{DetailEvent, DetailFinding, DetailKey, DetailSetting, DetailValue, Details},
 };
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::{
+    Sel,
+    geom::prelude::*,
     status_details::ContinuityDetail,
     status_items::{StatusItem, StatusSetting},
 };
@@ -211,6 +214,11 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
         }
         StatusSetting::Environment | StatusSetting::ControlNet { .. } => {}
     }
+    // The direction taken from the model, or turned round (#38920).
+    if direction_params(effect, Vec3::Z).is_some() {
+        details.actions.push(("direction_selection".into(), tr!("ui.details_use_selection").to_owned()));
+        details.actions.push(("direction_reverse".into(), tr!("Reverse").to_owned()));
+    }
     if effect.command != "inspect.continuity"
         && effect.command != "inspect.thickness"
         && effect.has_key
@@ -286,6 +294,45 @@ fn continuity_description(app: &SolveApp, details: &mut Details) {
         })
         .collect();
     details.actions.push(("copy".into(), tr(msg!("ui.details_copy_list"))));
+}
+
+/// The direction an analysis looks along: Draft's pull, Accessibility's tool, Overhang's build.
+fn direction_of(effect: &StatusItem) -> Option<Vec3> {
+    match effect.setting {
+        StatusSetting::Draft { pull: [x, y, z], .. }
+        | StatusSetting::Accessibility { direction: [x, y, z] }
+        | StatusSetting::Overhang { direction: [x, y, z], .. } => Some(Vec3::new(x, y, z)),
+        _ => None,
+    }
+}
+
+/// The analysis on show along `direction`, its other settings as they are. `None` for one
+/// without a direction.
+fn direction_params(effect: &StatusItem, direction: Vec3) -> Option<Value> {
+    let direction = [direction.x, direction.y, direction.z];
+    match effect.setting {
+        StatusSetting::Draft { angle_deg, .. } => Some(json!({"pull":direction,"angle":angle_deg})),
+        StatusSetting::Accessibility { .. } => Some(json!({"direction":direction})),
+        StatusSetting::Overhang { angle_deg, angle_tolerance_deg, .. } => {
+            Some(json!({"direction":direction,"angle":angle_deg,"angle_tolerance_deg":angle_tolerance_deg}))
+        }
+        _ => None,
+    }
+}
+
+/// The direction the one selected item gives: a planar face's normal (out of the material), a
+/// plane's normal, or the axis of a straight or round edge, a round face, a sketch line or an axis.
+/// All of them are unit vectors.
+fn selected_direction(app: &SolveApp) -> Option<Vec3> {
+    let [sel] = app.session.selection.as_slice() else { return None };
+    Some(match sel {
+        Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature)?.normal(),
+        Sel::Face { body, index, .. } => match crate::dialogs::planar_face(&app.session, body, *index) {
+            Some((_, normal)) => normal,
+            None => crate::dialogs::axis_of(app, sel)?.1,
+        },
+        _ => crate::dialogs::picked_axis(app, sel)?.1,
+    })
 }
 
 /// Rebuild a complete command from current Session values for every single-field edit.
@@ -480,6 +527,19 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
         DetailEvent::Action(id) if id == "section_edit" && effect.command == "inspect.section" => {
             let plane = app.session.section.first().map(|plane| plane.id);
             crate::dialogs::edit_section_plane(app, plane);
+        }
+        DetailEvent::Action(id) if id == "direction_selection" || id == "direction_reverse" => {
+            // Taken off zero, so that a zero stays 0 and does not become -0.
+            let direction = if id == "direction_reverse" { direction_of(&effect).map(|d| Vec3::ZERO - d) } else { selected_direction(app) };
+            let Some(direction) = direction else {
+                app.set_status(tr!("ui.details_use_selection_none"), true);
+                return;
+            };
+            if let Some(params) = direction_params(&effect, direction)
+                && let Err(error) = app.run(&effect.command, params)
+            {
+                app.set_status(error, true);
+            }
         }
         DetailEvent::Action(_) | DetailEvent::Target(_) => {}
     }

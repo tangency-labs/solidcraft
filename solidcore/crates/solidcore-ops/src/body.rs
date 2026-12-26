@@ -348,7 +348,7 @@ fn prove_naming(
 ///
 /// # Errors
 /// The kernel's cancellation and unported statuses.
-fn give_missing_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
+pub(crate) fn give_missing_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
     match create_missing_uv_trim_curves(k, b) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Ok(()) | Err(_) => Ok(()),
