@@ -8009,6 +8009,30 @@ fn a_top_moved_in_leaves_a_rod_that_cuts_the_side_from_end_to_end() {
     }
 }
 
+/// solidcraft#39584, review: a block read at a finer tolerance than the kernel's own (a mesh made a
+/// solid is) keeps it, where the rod cuts the side in two and where the side is one face round it.
+#[test]
+fn a_top_moved_in_past_a_rod_keeps_a_finer_blocks_tolerance() {
+    all_fixes();
+    for (x0, long) in [(0.0, 20.0), (1.0, 18.0)] {
+        let (mut r, _) = block_with_a_rod_in_its_side(x0, long).to_record().unwrap();
+        let fine = 0.1 * r.tolerance;
+        r.tolerance = fine;
+        r.edges.iter_mut().for_each(|e| e.tolerance = fine);
+        r.vertices.iter_mut().for_each(|v| v.tolerance = fine);
+        let b = Body::from_record(&r, true).unwrap().0;
+        let before = b.tolerance().unwrap();
+        let o = order(&b);
+        let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+        offset_faces(&b, &o, &[picked], -5.0).unwrap();
+        let after = b.tolerance().unwrap();
+        assert!(after <= before, "rod {x0} + {long}: {after} from {before}");
+        let want = 2000.0 + long * disc_segment(3.0, 2.5);
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+        b.check_solid().unwrap();
+    }
+}
+
 /// The same beside what else a top can have: a second rod in the other side, a chamfer the move
 /// takes away first, a boss that stays and whose walls run down as one face each, and a hole.
 #[test]

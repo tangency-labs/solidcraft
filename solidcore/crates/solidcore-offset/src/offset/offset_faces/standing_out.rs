@@ -242,6 +242,9 @@ fn is_copy_at(
 /// The prism on the plane face `f` of `b` (on `p`) over `distance` along its normal, its end
 /// carrying what `f` carries, its sides what the walls beside `f` do and its end's edges what
 /// `f`'s edges do, so the faces it leaves on the body stand for those.
+///
+/// It is made at the tolerance of `b`, or of `f`'s outline where that is wider, where that is finer
+/// than the kernel's own: a Boolean's result takes the wider tolerance of its two operands.
 fn prism(
     k: &mut Kernel,
     b: &Brep,
@@ -252,13 +255,23 @@ fn prism(
 ) -> Result<Brep> {
     let rim = face_edges(b, f)?;
     let mut curves = Vec::new();
+    let mut zone = b.tolerance();
     for &e in &rim {
         curves.push(edge_curve(k, b, e)?);
+        zone = zone.max(edge::tolerance(b, e)?);
+        let (s, t) = edge::start_end_vertices(b, e)?;
+        for v in [s, t].into_iter().flatten() {
+            zone = zone.max(vertex::tolerance(b, v)?);
+        }
     }
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
     let direction = p.normal * distance.signum();
-    let mut tool =
-        crate::sweep::api_brep::create_linear_sweep(k, &refs, direction, distance.abs(), true)?;
+    let own = k.tolerances.zone_tol_3d;
+    k.tolerances.zone_tol_3d = own.min(zone);
+    let made =
+        crate::sweep::api_brep::create_linear_sweep(k, &refs, direction, distance.abs(), true);
+    k.tolerances.zone_tol_3d = own;
+    let mut tool = made?;
 
     let mut pairs = Vec::new();
     // the two ends, by their height over `p`

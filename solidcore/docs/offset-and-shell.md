@@ -884,7 +884,7 @@ would be carried past its far edges and turned inside out, so the faces move to 
 first, the closed face is squeezed out there (§5.2, the loop gaps), and the faces move the rest of
 the way on the body without it: one event at a time, as a straight skeleton's wavefront passes its
 events [14]. Before each pass the next event is found again (`first_closing`, `offset_faces.rs`).
-A wall that goes on past the height where it closes is not such an event (solidcraft#39584): a rod
+A wall that goes on past the height where it closes is not such an event: a rod
 standing out of a block's side from end to end cuts the side in two faces on one plane, and the top
 moved in below the upper one ends on that plane, not on the rod, as it does where the rod stops
 short of the ends and the side is one face round it. Where every face beside the moved ones runs
