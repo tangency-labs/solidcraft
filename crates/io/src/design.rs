@@ -3926,6 +3926,13 @@ mod tests {
             write(&root, "crates/viewport/src/lib.rs", "pub fn camera() {}\n");
             write(&root, "crates/render/src/lib.rs", "pub fn look() {}\n");
             write(&root, "crates/io/src/design/native_cache.rs", "pub fn y() {}\n");
+            // Reproduce the evaluation inputs that live outside the document and kernel crates.
+            write(&root, "tools/solidscript/src/lib.rs", "pub fn parse() {}\n");
+            for path in build_script::EVALUATION_FILES {
+                if !root.join(path).exists() {
+                    write(&root, path, "pub fn evaluate() {}\n");
+                }
+            }
             write(&root, ".cargo/config.toml", "[build]\n");
             write(&root, "solidcore/Cargo.toml", "[workspace]\n");
             write(&root, "solidcore/Cargo.lock", "version = 4\n");
@@ -4039,6 +4046,20 @@ mod tests {
             assert_eq!(code("fn f<'a>(x: &'a str) {} // c"), "fn f<'a>(x: &'a str) {}", "a lifetime is not a character");
             assert_eq!(code("let e = '\u{e9}'; let u = \"\u{2014}\"; // c"), "let e = '\u{e9}'; let u = \"\u{2014}\";");
             assert_ne!(code("fn f() { 1 }"), code("fn f() { 2 }"));
+        }
+
+        #[test]
+        fn partdown_parser_and_native_lowering_invalidate_saved_models() {
+            let root = repo("partdown");
+            let mut prior = build_script::evaluation_source(&root).expect("a clean digest");
+            for file in ["tools/solidscript/src/lib.rs", "crates/io/src/design/part_model.rs", "crates/io/src/design/part_assembly.rs"] {
+                write(&root, file, "pub fn changed() {}\n");
+                commit(&root, file);
+                let next = build_script::evaluation_source(&root).expect("digest after a source edit");
+                assert_ne!(prior, next, "{file} affects native replay");
+                prior = next;
+            }
+            let _ = fs::remove_dir_all(&root);
         }
 
         /// A working tree with uncommitted changes has a digest of its own, and the committed one comes
