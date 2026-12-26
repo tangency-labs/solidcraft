@@ -1423,6 +1423,18 @@ fn an_intersection_side_whose_body_is_gone_ignores_the_size_of_a_far_body() {
     assert!(are_lines(&top(&state), along), "with the box: {:?}", top(&state));
 }
 
+/// A pick 2 mm above the ring, as left by a ring that got thinner, is on the top, 2 mm away, where the
+/// bore and the rim are √(2² + 5²) away. All faces are measured in one pass: a kernel call for each
+/// took 19 times as long on a plate with 1600 holes.
+#[test]
+fn an_intersection_side_off_its_body_measures_no_face_alone() {
+    let state = ring_and_sheet();
+    let along = [1., -1.].map(|side| [Vec3::new(side * 80., 60., 10.1), Vec3::new(side * rim_x(), 60., 10.1)]);
+    let (lines, work) = crate::eval::cost_tests::measure(|| meets_sheet(&state, "Ring", Vec3::new(0., 105., 12.1)).unwrap());
+    assert!(are_lines(&lines, along), "{lines:?}");
+    assert_eq!(work.faces_alone, 0, "faces measured in a call of their own");
+}
+
 /// Work that was stopped chooses no face, even for a point that lies on one: some body may not
 /// have been measured.
 #[test]

@@ -391,6 +391,8 @@ pub(crate) fn exact_face_distances(b: &ModelBody, p: Vec3) -> Result<Vec<(usize,
     for f in 0..b.body.face_count() {
         // A face solved in closed form has no check of its own.
         not_stopped()?;
+        #[cfg(test)]
+        crate::eval::cost_tests::count(|c| c.faces_alone += 1);
         let hit = match b.body.closest_to_point(&[f], &[], p.into()) {
             Ok(hit) => hit,
             Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
