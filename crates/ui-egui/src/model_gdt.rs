@@ -230,7 +230,7 @@ fn start_texture(app: &SolveApp) -> (DialogKind, Vec<SelInput>) {
     let mut tool = Tool::texture(surface_texture::Draft::new(standard(app, app.session.active_component), units));
     tool.on = mode_plane(app);
     tool.component = component(app, &tool, &[]);
-    let face = SelInput::new("Face", selection::FACES, false).tip("ui.surface_texture.face_tip");
+    let face = SelInput::new("Face", selection::FACES, false).tip("annotation.texture.face_tip");
     (DialogKind::ModelGdt(Box::new(tool)), vec![face])
 }
 
@@ -584,7 +584,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         }
     } else if k.editing.is_none() && selection::items(inputs, 0).is_empty() {
         match (k.what, k.fields.kind) {
-            (What::Texture, _) => tr!(app, "ui.surface_texture.pick_face"),
+            (What::Texture, _) => tr!(app, "annotation.texture.pick_face"),
             (_, Kind::Frame) => tr!(app, "ui.model_gdt.pick_frame"),
             (_, Kind::Datum) => tr!(app, "ui.model_gdt.pick_datum"),
         }
@@ -681,7 +681,7 @@ pub fn commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(St
     }
     let controls = controls(k, inputs);
     if k.editing.is_none() && controls.is_none() {
-        let first = if k.what == What::Texture { tr!(app, "ui.surface_texture.pick_first") } else { tr!(app, "ui.model_gdt.pick_first") };
+        let first = if k.what == What::Texture { tr!(app, "annotation.texture.pick_first") } else { tr!(app, "ui.model_gdt.pick_first") };
         return Err(first.into());
     }
     let Some(at) = k.at.filter(|_| !k.moving) else { return Err(tr!(app, "ui.model_gdt.place_first").into()) };
@@ -1239,8 +1239,8 @@ mod tests {
         h.frames(2);
         assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.is_none()) && !h.app.viewport.corner_ok, "OK waits for the rule");
         assert!(texture(&h).symbol("en").is_some(), "the symbol can be placed before it is complete");
-        choose(&mut h, "texture:rule:0", "ui.surface_texture.rule", "ui.surface_texture.rule_maximum");
-        choose(&mut h, "texture:removal", "ui.surface_texture.removal", "ui.surface_texture.removal_required");
+        choose(&mut h, "texture:rule:0", "annotation.texture.rule", "annotation.texture.rule_maximum");
+        choose(&mut h, "texture:removal", "annotation.texture.removal", "annotation.texture.removal_required");
         assert!(h.app.viewport.corner_ok, "nothing is missing: {:?}", texture(&h).indication());
         assert!(scenario::rect_of("dialog:hint:texture_missing_0").is_none());
         let steps = h.app.session.undo.len();

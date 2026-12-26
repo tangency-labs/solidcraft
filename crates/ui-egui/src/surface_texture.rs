@@ -45,27 +45,27 @@ const ISO_PARAMETERS: [IsoParameter; 8] = [
 ];
 const ASME_PARAMETERS: [AsmeParameter; 6] =
     [AsmeParameter::Ra, AsmeParameter::Rq, AsmeParameter::Rz, AsmeParameter::Rt, AsmeParameter::Rp, AsmeParameter::Rv];
-const LIMITS: [(ToleranceType, &str); 2] = [(ToleranceType::Upper, "ui.surface_texture.upper"), (ToleranceType::Lower, "ui.surface_texture.lower")];
+const LIMITS: [(ToleranceType, &str); 2] = [(ToleranceType::Upper, "annotation.texture.upper"), (ToleranceType::Lower, "annotation.texture.lower")];
 const RULES: [(AcceptanceRule, &str); 3] = [
-    (AcceptanceRule::Maximum, "ui.surface_texture.rule_maximum"),
-    (AcceptanceRule::SixteenPercent, "ui.surface_texture.rule_sixteen_percent"),
-    (AcceptanceRule::Median, "ui.surface_texture.rule_median"),
+    (AcceptanceRule::Maximum, "annotation.texture.rule_maximum"),
+    (AcceptanceRule::SixteenPercent, "annotation.texture.rule_sixteen_percent"),
+    (AcceptanceRule::Median, "annotation.texture.rule_median"),
 ];
 const UNITS: [(AmplitudeUnit, &str); 2] = [(AmplitudeUnit::Micrometre, "µm"), (AmplitudeUnit::Microinch, "µin")];
 const KINDS: [(SymbolKind, &str); 3] = [
-    (SymbolKind::AnyProcess, "ui.surface_texture.any_process"),
-    (SymbolKind::RemovalRequired, "ui.surface_texture.removal_required"),
-    (SymbolKind::RemovalProhibited, "ui.surface_texture.removal_prohibited"),
+    (SymbolKind::AnyProcess, "annotation.texture.any_process"),
+    (SymbolKind::RemovalRequired, "annotation.texture.removal_required"),
+    (SymbolKind::RemovalProhibited, "annotation.texture.removal_prohibited"),
 ];
 const LAYS: [(Option<Lay>, &str); 8] = [
     (None, "None"),
-    (Some(Lay::Parallel), "ui.surface_texture.lay_parallel"),
-    (Some(Lay::Perpendicular), "ui.surface_texture.lay_perpendicular"),
-    (Some(Lay::Crossed), "ui.surface_texture.lay_crossed"),
-    (Some(Lay::Multidirectional), "ui.surface_texture.lay_multidirectional"),
-    (Some(Lay::Circular), "ui.surface_texture.lay_circular"),
-    (Some(Lay::Radial), "ui.surface_texture.lay_radial"),
-    (Some(Lay::Particulate), "ui.surface_texture.lay_particulate"),
+    (Some(Lay::Parallel), "annotation.texture.lay_parallel"),
+    (Some(Lay::Perpendicular), "annotation.texture.lay_perpendicular"),
+    (Some(Lay::Crossed), "annotation.texture.lay_crossed"),
+    (Some(Lay::Multidirectional), "annotation.texture.lay_multidirectional"),
+    (Some(Lay::Circular), "annotation.texture.lay_circular"),
+    (Some(Lay::Radial), "annotation.texture.lay_radial"),
+    (Some(Lay::Particulate), "annotation.texture.lay_particulate"),
 ];
 
 /// Where `value` is in `table`: its first row when it isn't there.
@@ -176,8 +176,8 @@ impl Draft {
     fn specification(&self, lines: Range<usize>) -> Result<Specification, Problem> {
         let missing = |text: String| Problem { text, missing: true };
         let limit = |text: &str, parameter: &str| match text.trim() {
-            "" => Err(missing(tr!("ui.surface_texture.missing_limit", parameter = parameter))),
-            text => crate::ui_kit::parse_number(text).ok_or_else(|| Problem { text: tr!("ui.surface_texture.bad_limit").to_owned(), missing: false }),
+            "" => Err(missing(tr!("annotation.texture.missing_limit", parameter = parameter))),
+            text => crate::ui_kit::parse_number(text).ok_or_else(|| Problem { text: tr!("annotation.texture.bad_limit").to_owned(), missing: false }),
         };
         if self.asme {
             let line = |l: &AsmeLine| {
@@ -190,7 +190,7 @@ impl Draft {
         }
         let line = |l: &IsoLine| {
             let limit_um = limit(&l.limit, l.parameter.name())?;
-            let acceptance = l.acceptance.ok_or_else(|| missing(tr!("ui.surface_texture.missing_rule", parameter = l.parameter.name())))?;
+            let acceptance = l.acceptance.ok_or_else(|| missing(tr!("annotation.texture.missing_rule", parameter = l.parameter.name())))?;
             Ok(IsoParameterLine { parameter: l.parameter, tolerance: l.tolerance, limit_um, acceptance })
         };
         let lines = self.iso.get(lines).unwrap_or_default().iter().map(line).collect::<Result<_, Problem>>()?;
@@ -274,15 +274,15 @@ fn iso_limits() -> impl Iterator<Item = (IsoParameter, ToleranceType)> {
 fn reason(why: &str) -> String {
     let key = match why {
         "ISO limit must be finite, above zero and at most 1e6 micrometres" | "ASME maximum must be finite, above zero and at most 1e6" => {
-            "ui.surface_texture.bad_limit"
+            "annotation.texture.bad_limit"
         }
         "ISO lower limit exceeds upper limit" | "ASME minimum must be positive, finite and no greater than maximum" => {
-            "ui.surface_texture.limits_crossed"
+            "annotation.texture.limits_crossed"
         }
-        "duplicate ISO parameter and tolerance type" | "duplicate ASME parameter" => "ui.surface_texture.parameter_twice",
-        "paired ISO limits must use the same acceptance rule" => "ui.surface_texture.one_rule",
-        "process must contain one to 256 UTF-8 bytes" => return tr!("ui.surface_texture.process_long", bytes = &MAX_PROCESS_BYTES.to_string()),
-        "process must be plain single-line text without controls or surrounding whitespace" => "ui.surface_texture.process_plain",
+        "duplicate ISO parameter and tolerance type" | "duplicate ASME parameter" => "annotation.texture.parameter_twice",
+        "paired ISO limits must use the same acceptance rule" => "annotation.texture.one_rule",
+        "process must contain one to 256 UTF-8 bytes" => return tr!("annotation.texture.process_long", bytes = &MAX_PROCESS_BYTES.to_string()),
+        "process must be plain single-line text without controls or surrounding whitespace" => "annotation.texture.process_plain",
         _ => return crate::i18n::tr_diagnostic(why),
     };
     solidcraft_ui_text::tr_by_id(key).to_owned()
@@ -310,7 +310,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, draft: &mut Draft, language: &'st
     }
     let mut more = false;
     let takes_more = draft.takes_more();
-    enter |= host.show([Field::action("texture_more", "ui.surface_texture.add_parameter", takes_more, &mut more).target("texture:add_parameter")]);
+    enter |= host.show([Field::action("texture_more", "annotation.texture.add_parameter", takes_more, &mut more).target("texture:add_parameter")]);
     if let Some(i) = removed {
         draft.remove_line(i);
     } else if more {
@@ -319,15 +319,15 @@ pub(crate) fn fields(host: &mut impl ToolBody, draft: &mut Draft, language: &'st
 
     let (mut kind, mut lay) = (at(&KINDS, draft.kind), at(&LAYS, draft.lay));
     enter |= host.show([
-        Field::choice("texture_removal", "ui.surface_texture.removal", &mut kind, &names(&KINDS)).target("texture:removal"),
-        Field::choice("texture_lay", "ui.surface_texture.lay", &mut lay, &names(&LAYS))
-            .with_help(tr!("ui.surface_texture.lay_help"))
+        Field::choice("texture_removal", "annotation.texture.removal", &mut kind, &names(&KINDS)).target("texture:removal"),
+        Field::choice("texture_lay", "annotation.texture.lay", &mut lay, &names(&LAYS))
+            .with_help(tr!("annotation.texture.lay_help"))
             .target("texture:lay"),
-        Field::text("texture_process", "ui.surface_texture.process", &mut draft.process, "")
-            .with_help(tr!("ui.surface_texture.process_help"))
+        Field::text("texture_process", "annotation.texture.process", &mut draft.process, "")
+            .with_help(tr!("annotation.texture.process_help"))
             .target("texture:process"),
         Field::toggle("texture_all_round", "ui.weld.all_around", &mut draft.all_round)
-            .with_help(tr!("ui.surface_texture.all_round_help"))
+            .with_help(tr!("annotation.texture.all_round_help"))
             .target("texture:all_round"),
     ]);
     draft.kind = KINDS.get(kind).map_or(draft.kind, |(k, _)| *k);
@@ -353,7 +353,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, draft: &mut Draft, language: &'st
 fn line_fields(host: &mut impl ToolBody, draft: &mut Draft, i: usize, remove: Option<&mut bool>) -> bool {
     let id = |field: &str| format!("texture_{field}_{i}");
     let handle = |field: &str| format!("texture:{field}:{i}");
-    let heading = tr!("ui.surface_texture.parameter_number", number = &(i + 1).to_string());
+    let heading = tr!("annotation.texture.parameter_number", number = &(i + 1).to_string());
     let (group, delete) = (id("line"), handle("delete"));
     let (parameter_id, parameter_at) = (id("parameter"), handle("parameter"));
     let (limit_id, limit_at) = (id("limit"), handle("limit"));
@@ -362,7 +362,7 @@ fn line_fields(host: &mut impl ToolBody, draft: &mut Draft, i: usize, remove: Op
             &group,
             &heading,
             children,
-            CardDelete { tooltip: tr!("ui.surface_texture.remove_parameter"), target: &delete, clicked },
+            CardDelete { tooltip: tr!("annotation.texture.remove_parameter"), target: &delete, clicked },
         )]),
         None => host.show(children),
     };
@@ -384,7 +384,7 @@ fn line_fields(host: &mut impl ToolBody, draft: &mut Draft, i: usize, remove: Op
         rows.extend(missing);
         rows.push(
             Field::accessory(&minimum_id, number("Minimum", &mut line.minimum, unit))
-                .with_help(tr!("ui.surface_texture.minimum_help"))
+                .with_help(tr!("annotation.texture.minimum_help"))
                 .target(&minimum_at),
         );
         let enter = show(rows);
@@ -401,17 +401,17 @@ fn line_fields(host: &mut impl ToolBody, draft: &mut Draft, i: usize, remove: Op
     let mut rules = names(&RULES);
     let asks = line.acceptance.is_none();
     if asks {
-        rules.insert(0, "ui.surface_texture.rule_choose");
+        rules.insert(0, "annotation.texture.rule_choose");
     }
     let mut rule = line.acceptance.map_or(0, |r| at(&RULES, r));
     let (no_limit, no_rule) = if line.limit.trim().is_empty() { (missing, None) } else { (None, missing) };
     let mut rows = vec![
         Field::choice(&parameter_id, "Parameter", &mut parameter, &parameters).target(&parameter_at),
-        Field::choice(&sense_id, "ui.surface_texture.sense", &mut sense, &senses).target(&sense_at),
+        Field::choice(&sense_id, "annotation.texture.sense", &mut sense, &senses).target(&sense_at),
         Field::accessory(&limit_id, number("Value", &mut line.limit, unit_name(AmplitudeUnit::Micrometre))).target(&limit_at),
     ];
     rows.extend(no_limit);
-    rows.push(Field::choice(&rule_id, "ui.surface_texture.rule", &mut rule, &rules).with_help(tr!("ui.surface_texture.rule_help")).target(&rule_at));
+    rows.push(Field::choice(&rule_id, "annotation.texture.rule", &mut rule, &rules).with_help(tr!("annotation.texture.rule_help")).target(&rule_at));
     rows.extend(no_rule);
     let enter = show(rows);
     line.parameter = ISO_PARAMETERS.get(parameter).copied().unwrap_or(line.parameter);
