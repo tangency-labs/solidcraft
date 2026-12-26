@@ -2,7 +2,7 @@
 //! between two equal circles makes the solid of revolution of the rail, a stretching rail widens
 //! squares one way only, two rails carry the sections between them, a sheet loft of lines follows
 //! its rail, six rails around a cylinder make their solid of revolution, six rails carry a square
-//! into a slot; and rails the loft cannot follow are refused.
+//! into a slot, a loft along a body's curved side cuts, joins and intersects it; and rails the loft cannot follow are refused.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -10,9 +10,9 @@ use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
-use crate::{KernelError, RailFit, loft, loft_sheet_with_rails, loft_with_rails, measure};
+use crate::{KernelError, RailFit, extrude, loft, loft_sheet_with_rails, loft_with_rails, measure};
 
 fn at(z: f64) -> Plane {
     Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y }
@@ -653,6 +653,81 @@ fn a_hull_side_follows_a_stem_that_turns_tightly() {
             assert!(worst < 0.5, "{fit:?}: the {name} is {worst:.3} mm off the loft at {p:?}");
         }
     }
+}
+
+/// The sketch curve `seg` at height `z` as the rail a loft follows.
+fn along(seg: Seg2, z: f64) -> Vec<Vec3> {
+    crate::loft_rail_polyline(&[crate::PathSeg::Curve { plane: at(z), seg }]).unwrap()
+}
+
+/// A groove lofted along a board's curved side (#36616), its two rails drawn on the curve the
+/// side is made from: a spline, and an arc. The loft lies inside the board, so joining it adds
+/// nothing, cutting it takes its volume and what the two share is the loft; and every point of
+/// the rails is on the loft's wall within the kernel's zone tolerance (1e-5 mm). With the rails
+/// as chords 0.01 mm wide the wall wove about the side, some micrometres in and out, and the cut
+/// was refused.
+#[test]
+fn a_loft_along_a_curved_side_cuts_joins_and_intersects_the_body_beside_it() {
+    use crate::BoolOp;
+    let v = Vec2::new;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let upright = |origin: Vec2, x: Vec2| Plane { origin: Vec3::new(origin.x, origin.y, 0.0), x: Vec3::new(x.x, x.y, 0.0), y: Vec3::Z };
+    let spline = Seg2::Cubic { p0: v(0.0, 0.0), p1: v(40.0, 0.0), p2: v(60.0, 30.0), p3: v(100.0, 30.0) };
+    let board = vec![
+        spline,
+        line(v(100.0, 30.0), v(120.0, 30.0)),
+        line(v(120.0, 30.0), v(120.0, 100.0)),
+        line(v(120.0, 100.0), v(-20.0, 70.0)),
+        line(v(-20.0, 70.0), v(-20.0, 0.0)),
+        line(v(-20.0, 0.0), v(0.0, 0.0)),
+    ];
+    // Square to the spline at its start and at t = 0.7, where it is at (68.32, 23.52) and runs
+    // along (0.928882, 0.370377).
+    let on_spline = [upright(Vec2::ZERO, v(0.0, 1.0)), upright(v(68.32, 23.52), v(-0.370377, 0.928882))];
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 100.0, start: 0.0, sweep: PI / 2.0 };
+    let quarter = vec![line(Vec2::ZERO, v(100.0, 0.0)), arc, line(v(0.0, 100.0), Vec2::ZERO)];
+    let on_arc = [0.35f64, 1.2].map(|a| v(a.det_cos(), a.det_sin())).map(|out| upright(out * 100.0, out * -1.0));
+    let section = Loop2::polygon(&[v(0.0, 0.0), v(12.0, 8.6), v(0.0, 8.6)]);
+    // The spline's outline by the shoelace formula, its curve by the integral of the cubic.
+    for (what, side, outline, planes, area) in [("spline", spline, board, on_spline, 9800.0), ("arc", arc, quarter, on_arc, 2500.0 * PI)] {
+        let region = Region2 { outer: Loop2 { segs: outline }, holes: Vec::new() };
+        let board = extrude(&at(0.0), &[region], 0.0, 8.6).unwrap().remove(0);
+        let rails = [along(side, 0.0), along(side, 8.6)];
+        let loft = loft_with_rails(&planes.map(|p| (p, section.clone())), &rails, RailFit::Scale).unwrap();
+        let (low, high) = (planes[0].origin, planes[1].origin);
+        let between = |p: &&Vec3| (p.x - low.x) * (p.x - high.x) <= 0.0;
+        for p in rails.iter().flatten().filter(between).step_by(97) {
+            assert!(off_walls(&loft, *p) < 1e-5, "{what}: the rail is {} mm off the wall at {p:?}", off_walls(&loft, *p));
+        }
+        let (whole, part) = (volume(&board), volume(&loft));
+        assert!(close(whole, area * 8.6, 1e-6), "{what}: {whole}");
+        for (op, want) in [(BoolOp::Cut, whole - part), (BoolOp::Union, whole), (BoolOp::Intersect, part)] {
+            let got = crate::boolean(&board, &loft, op).unwrap_or_else(|e| panic!("{what}: {op:?}: {e}")).unwrap();
+            assert!(close(volume(&got), want, 1e-6), "{what}: {op:?}: {} mm³, wanted {want}", volume(&got));
+        }
+    }
+}
+
+/// A rail drawn with a corner, or one long enough to need more points than a rail may have, is
+/// still taken: its polyline keeps the corner, and a longer one is followed more loosely.
+#[test]
+fn a_rails_polyline_keeps_its_corners_and_stays_within_the_most_points() {
+    let v = Vec2::new;
+    let corner = [
+        crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) },
+        crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 10.0), b: Vec3::new(5.0, 0.0, 20.0) },
+    ];
+    let points = crate::loft_rail_polyline(&corner).unwrap();
+    assert_eq!(points, [Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), Vec3::new(5.0, 0.0, 20.0)]);
+    // Half turns of radius r: π / (2 acos(1 − tol / r)) chords. At 100 m that is 351 000 at
+    // 1e-6 mm, 111 000 at 1e-5 and 35 125 at 1e-4, the first under the most points; at 10 km
+    // even 1e-3 mm takes 111 000, so the path's own polyline is taken.
+    for (radius, points) in [(1e5, 35_000..35_250), (1e7, 100..5_000)] {
+        let long = along(Seg2::Arc { center: v(0.0, 0.0), radius, start: 0.0, sweep: PI }, 0.0);
+        assert!(points.contains(&long.len()), "{radius}: {}", long.len());
+        assert!(long.last().unwrap().dist(Vec3::new(-radius, 0.0, 0.0)) < 1e-6);
+    }
+    assert!(crate::loft_rail_polyline(&[]).is_err());
 }
 
 /// The box around the control points of every face's surface and every edge's curve of `b`'s

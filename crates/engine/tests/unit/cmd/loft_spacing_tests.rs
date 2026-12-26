@@ -20,8 +20,9 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
 /// loft: its body, its volume (mm3; a sheet's area, mm2) as 0.69.0 measured it, and what 0.69.0 made
 /// of the same design with `mid` at 33 mm. The walls between the sections have no closed form, so
 /// that release's own answers are what its designs must keep. The other spacing moves these by up to
-/// 4.4% (`Conics`), all but the last three by more than a millionth. `Circles angled` is the one that
-/// no longer rebuilds to these ([`ANGLED`]).
+/// 4.4% (`Conics`), all but the last three by more than a millionth. `Circles angled` no longer
+/// rebuilds to these ([`ANGLED`]), nor do the two along guide rails, whose entries are what their
+/// rails turn into ([`RAILED`]).
 const SAVED: [(&str, f64, f64); 15] = [
     ("Circles", 206394.97884728725, 243272.26463487797),
     ("Circles tangent", 158281.74783142027, 180177.55089240902),
@@ -35,11 +36,19 @@ const SAVED: [(&str, f64, f64); 15] = [
     ("Conics", 62341.523865980824, 62341.523865980824),
     ("Conics tangent", 54009.39406868949, 54009.39406868949),
     ("Rings", 176588.91933205526, 176588.91933205526),
-    ("One rail", 196757.06547354316, 196757.06547354316),
-    ("Two rails", 196757.06547354313, 196757.06547354313),
+    ("One rail", RAILED, RAILED),
+    ("Two rails", RAILED, RAILED),
     ("Centerline", 205931.28272932893, 205931.28272932893),
 ];
 
+/// The volume of `One rail` and `Two rails` (mm3): the solid their rails turn into about the Z axis.
+/// Their sections are circles of radius 20, 30 and 12 about it, and the rail the sketch spline
+/// through (20, 0), (30, 40) and (12, 100): a natural cubic whose parameter runs by the distances
+/// between those points, √1700 and √3924. π∫r² dz over its two cubics is this value. 0.69.0 made
+/// 196757.0655, 0.03% short, because it followed the rails as chords 0.01 mm wide (#36616).
+const RAILED: f64 = 196809.67611621768;
+/// The two bodies along guide rails.
+const RAILS: [&str; 2] = ["One rail", "Two rails"];
 /// The loft with an end angle on its circles. 0.69.0 turned the control points between the circles'
 /// quarters with a normal of the wrong length. That is put right, so the loft rebuilds to another
 /// shape.
@@ -52,11 +61,17 @@ fn fixture() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/lofts-through-curved-sections-0.69.0.sc")
 }
 
-/// The fixture opened, and what the check of its saved bodies said.
+/// The fixture opened, and what the open said of its saved bodies. The two along guide rails come
+/// out nearer their rails than 0.69.0 made them, so the open keeps them as saved:
+/// `timeline.use_rebuilt` then shows the ones their lofts make.
 fn opened() -> (Session, String) {
     let mut s = crate::session();
     // With no window the open rebuilds first, and says in its reply what came out differently.
     let said = run(&mut s, "doc.open", json!({"path": fixture()}))["warnings"].to_string();
+    for body in RAILS {
+        assert!(said.contains(&format!("{body} came out differently")), "{said}");
+    }
+    run(&mut s, "timeline.use_rebuilt", json!({"bodies": RAILS}));
     (s, said)
 }
 
@@ -81,20 +96,22 @@ fn round_ends(s: &Session, loft: &str) -> bool {
     }
 }
 
+/// `got` is what 0.69.0 made, or for a loft along rails the solid its rails turn into.
 fn close(got: f64, want: f64, what: &str) {
-    assert!((got - want).abs() < 1e-9 * want, "{what}: {got}, 0.69.0 made {want}");
+    let within = if want == RAILED { 1e-6 } else { 1e-9 };
+    assert!((got - want).abs() < within * want, "{what}: {got}, wanted {want}");
 }
 
-/// All but `Circles angled` rebuild to what 0.69.0 made, with nothing said of them and none kept as
-/// a fixed saved body: a change to `mid` moves the lofts through it to what 0.69.0 makes of that
-/// change, and so does the design saved and opened again. `Circles angled` came out differently: it
-/// is kept as saved, whatever `mid` is, until `timeline.use_rebuilt` shows the rebuilt one, which
-/// follows `mid`.
+/// All but `Circles angled` rebuild to what 0.69.0 made, or along rails to the solids their rails
+/// turn into, with nothing said of any but those three and none kept as a fixed saved body: a change
+/// to `mid` moves the lofts through it to what 0.69.0 makes of that change, and so does the design
+/// saved and opened again. `Circles angled` came out differently: it is kept as saved, whatever `mid`
+/// is, until `timeline.use_rebuilt` shows the rebuilt one, which follows `mid`.
 #[test]
 fn lofts_saved_by_0_69_0_rebuild_as_they_were_and_follow_edits() {
     let (mut s, said) = opened();
     assert!(said.contains(&format!("{ANGLED} came out differently")), "{said}");
-    assert_eq!(said.matches("came out differently").count(), 1, "no other body is named: {said}");
+    assert_eq!(said.matches("came out differently").count(), 3, "no other body is named: {said}");
     let features = s.doc.features.len();
     for (body, saved, _) in SAVED {
         assert!(!measured(&s, &format!("{body} loft")), "{body}");
@@ -151,7 +168,7 @@ fn a_loft_saved_by_0_69_0_keeps_its_shape_inserted_and_copied() {
     wanted.sort_by(f64::total_cmp);
     assert_eq!(volumes.len(), wanted.len(), "{volumes:?}");
     for (got, want) in volumes.into_iter().zip(wanted) {
-        assert!((got - want).abs() < 1e-9 * want, "a copy: {got}, not {want}");
+        close(got, want, "a copy");
     }
 }
 
@@ -172,7 +189,7 @@ fn a_loft_saved_by_0_69_0_keeps_its_spacing_through_every_edit() {
         ("Conics", "solid.loft", &["Conic0", "Conic1", "Arc2"], json!({}), 66326.65657961267),
         ("Circles sheet", "surface.loft", &["Round0", "Round1", "Round2", "High0"], json!({}), 3520154.4999438142),
         ("One rail", "solid.loft", &["Plain0", "Plain1", "Plain2"], json!({}), 206413.06375828607),
-        ("Two rails", "solid.loft", &["Plain0", "Plain1", "Plain2"], json!({"rails": [{"sketch": "Left", "curves": ["s1"]}]}), 196757.06547354313),
+        ("Two rails", "solid.loft", &["Plain0", "Plain1", "Plain2"], json!({"rails": [{"sketch": "Left", "curves": ["s1"]}]}), RAILED),
     ];
     for (body, command, sections, extra, want) in edits {
         let loft = format!("{body} loft");
