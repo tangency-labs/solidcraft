@@ -2303,6 +2303,259 @@ fn a_components_standard_decides_what_a_frame_may_be() {
     assert!(refused(&mut s, "annotation.plane.add", json!({"on": {"view": "sideways"}})).contains("a view is"));
 }
 
+/// A datum feature on the face at `at`, by id.
+fn datum_on(s: &mut Session, plane: u64, at: [f64; 3]) -> u64 {
+    run(s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}))["id"].as_u64().unwrap()
+}
+
+/// A frame on `controls` that names the datums `letters`, by id.
+fn tolerance_on(s: &mut Session, plane: u64, controls: Value, characteristic: &str, tolerance_mm: f64, letters: &[&str]) -> u64 {
+    let datums: Vec<Value> = letters.iter().map(|l| json!({"letters": l})).collect();
+    let frame = json!({"plane": plane, "controls": controls, "at": [50, 20], "characteristic": characteristic, "tolerance_mm": tolerance_mm, "datums": datums});
+    run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
+}
+
+/// `annotation.zone` with `params`, which leaves the design and its undo steps as they were.
+fn zone(s: &mut Session, params: Value) -> Value {
+    let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
+    let reply = run(s, "annotation.zone", params);
+    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len()), before, "the zone is only read");
+    reply
+}
+
+/// The zone's middle plane goes through `point` with the normal `normal`.
+fn assert_middle(zone: &Value, point: [f64; 3], normal: [f64; 3]) {
+    assert_eq!((zone["status"].as_str(), zone["shape"].as_str()), (Some("ok"), Some("between_two_planes")), "{zone}");
+    for (key, expected) in [("point", point), ("normal", normal)] {
+        for (i, want) in expected.into_iter().enumerate() {
+            let got = zone["middle"][key][i].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-9, "{key}[{i}] is {got}, not {want}: {zone}");
+        }
+    }
+}
+
+/// There is no zone: the status, and a reason with `why` in it, in place of a guess.
+fn assert_no_zone(zone: &Value, status: &str, why: &str) {
+    assert_eq!(zone["status"], status, "{zone}");
+    assert!(zone["why"].as_str().is_some_and(|w| w.contains(why)), "{zone}");
+    for key in ["shape", "width_mm", "middle", "angle_deg", "covers", "held", "free"] {
+        assert!(zone.get(key).is_none(), "{key} is a guess: {zone}");
+    }
+}
+
+/// `annotation.zone` (#36626) on the 80 × 40 × 30 box, whose faces have their middles where half
+/// its sizes put them (the hole through the front is centred on that face).
+#[test]
+fn a_flat_faces_tolerance_zone_is_centred_on_it_and_says_what_its_datums_hold() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    datum_on(&mut s, plane, [0.0, 20.0, 15.0]); // B, the left side
+    let (front, top) = (json!({"face": [5, 0, 5]}), json!({"face": [40, 20, 30]}));
+
+    // Square to A alone: the zone keeps that angle, and can still turn about A's normal.
+    let id = tolerance_on(&mut s, plane, front.clone(), "perpendicularity", 0.1, &["A"]);
+    let reply = zone(&mut s, json!({"frame": id}));
+    assert_middle(&reply, [40.0, 0.0, 15.0], [0.0, -1.0, 0.0]);
+    assert_eq!(reply["width_mm"], json!(0.1), "the whole width, exactly");
+    assert_eq!((&reply["frame"], &reply["datums"]), (&json!(id), &json!(["A"])));
+    assert_eq!((&reply["held"], &reply["free"]), (&json!(["angle"]), &json!(["turn", "position"])));
+    let face = run(&mut s, "annotation.frame.inspect", json!({"frame": id}))["references"][0]["name"].clone();
+    assert_eq!(reply["covers"], json!({"body": "Box", "face": face}));
+    assert!(reply.get("why").is_none() && reply.get("angle_deg").is_none(), "{reply}");
+
+    // B isn't parallel to A, so the two hold the turn too.
+    let id = tolerance_on(&mut s, plane, front, "perpendicularity", 0.1, &["A", "B"]);
+    let reply = zone(&mut s, json!({"frame": id}));
+    assert_eq!((&reply["held"], &reply["free"], &reply["datums"]), (&json!(["direction"]), &json!(["position"]), &json!(["A", "B"])));
+
+    // Parallel to A: a turn about A's normal changes nothing. Flatness: no datum holds anything.
+    let id = tolerance_on(&mut s, plane, top.clone(), "parallelism", 0.05, &["A"]);
+    let reply = zone(&mut s, json!({"frame": id}));
+    assert_middle(&reply, [40.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+    assert_eq!((&reply["held"], &reply["free"]), (&json!(["direction"]), &json!(["position"])));
+    let id = tolerance_on(&mut s, plane, top, "flatness", 0.02, &[]);
+    let reply = zone(&mut s, json!({"frame": id}));
+    assert_middle(&reply, [40.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+    assert_eq!((&reply["width_mm"], &reply["datums"]), (&json!(0.02), &json!([])));
+    assert_eq!((&reply["held"], &reply["free"]), (&json!([]), &json!(["direction", "position"])));
+
+    // A chamfer from (70, y, 30) to (80, y, 10): its middle is halfway, its normal (2, 0, 1)/√5, and
+    // its angle to the bottom has the tangent 20/10.
+    run(&mut s, "solid.chamfer", json!({"edges": [[80, 20, 30]], "distance": 10, "distance2": 20}));
+    let slope = json!({"face": [75, 20, 20]});
+    let id = tolerance_on(&mut s, plane, slope.clone(), "angularity", 0.1, &["A"]);
+    let reply = zone(&mut s, json!({"frame": id}));
+    let fifth = 5.0_f64.sqrt().recip();
+    assert_middle(&reply, [75.0, 20.0, 20.0], [2.0 * fifth, 0.0, fifth]);
+    assert!((reply["angle_deg"].as_f64().unwrap() - 63.434_948_822_922).abs() < 1e-9, "{reply}");
+    assert_eq!((&reply["held"], &reply["free"]), (&json!(["angle"]), &json!(["turn", "position"])));
+    let id = tolerance_on(&mut s, plane, slope, "angularity", 0.1, &["A", "B"]);
+    let reply = zone(&mut s, json!({"frame": id}));
+    assert_eq!((&reply["held"], &reply["free"]), (&json!(["direction"]), &json!(["position"])));
+}
+
+/// The 0° or 90° of a parallelism or perpendicularity is to the first datum. The box's top has the
+/// normal Z, as its bottom (A) has, and its left side (B) has X: the top is at 0° to A and 90° to B.
+#[test]
+fn a_tolerance_zones_first_datum_decides_whether_its_type_fits() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    datum_on(&mut s, plane, [0.0, 20.0, 15.0]); // B, the left side
+    let cases: [(&str, [&str; 2], Option<&str>); 4] = [
+        ("perpendicularity", ["A", "B"], Some("perpendicularity is for 90° to the first datum, and A is at 0°")),
+        ("perpendicularity", ["B", "A"], None),
+        ("parallelism", ["A", "B"], None),
+        ("parallelism", ["B", "A"], Some("parallelism is for 0° to the first datum, and B is at 90°")),
+    ];
+    for (characteristic, datums, wrong) in cases {
+        let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), characteristic, 0.1, &datums);
+        let reply = zone(&mut s, json!({"frame": id}));
+        if let Some(why) = wrong {
+            assert_no_zone(&reply, "invalid", why);
+            assert_eq!(reply["why"], why, "only the first datum's angle is named");
+            continue;
+        }
+        // With A the zone is parallel to a datum, so its direction is held whichever comes first.
+        assert_middle(&reply, [40.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+        assert_eq!((&reply["held"], &reply["free"]), (&json!(["direction"]), &json!(["position"])), "{characteristic} {datums:?}");
+    }
+}
+
+#[test]
+fn a_placed_parts_tolerance_zone_is_where_that_placement_stands() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Plate"}));
+    let (plate, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": plate, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [20.0, 10.0, 0.0]);
+    let id = tolerance_on(&mut s, plane, json!({"face": [40, 10, 5]}), "perpendicularity", 0.1, &["A"]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    // The right side's middle in the part, where the first placement leaves it.
+    assert_middle(&zone(&mut s, json!({"frame": id})), [40.0, 10.0, 5.0], [1.0, 0.0, 0.0]);
+
+    // A third of a turn about (1, 1, 1) takes X to Y, Y to Z and Z to X, so (x, y, z) goes to
+    // (z, x, y): the middle to (5, 40, 10), then on by (100, 200, 30).
+    let copy = run(&mut s, "occurrence.copy", json!({"component": plate}))["occurrence"].as_u64().unwrap();
+    let to = json!({"position": [100, 200, 30], "axis": [1, 1, 1], "angle": "120 deg"});
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "to": to, "capture": true}));
+    let reply = zone(&mut s, json!({"frame": id, "occurrence": [copy]}));
+    assert_middle(&reply, [105.0, 240.0, 40.0], [0.0, 1.0, 0.0]);
+    assert_eq!((&reply["width_mm"], &reply["covers"]["path"]), (&json!(0.1), &json!([copy])));
+    assert_eq!((&reply["held"], &reply["free"]), (&json!(["angle"]), &json!(["turn", "position"])), "a placement turns the datum too");
+    assert_middle(&zone(&mut s, json!({"frame": id, "occurrence": [first]})), [40.0, 10.0, 5.0], [1.0, 0.0, 0.0]);
+
+    // A datum picked on the turned copy, B on the left side (its middle (0, 10, 5) is at
+    // (105, 200, 40) there), is still parallel to the right side: both are read in one placement.
+    let on_copy = json!({"face": {"point": [105, 200, 40], "path": [copy]}});
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": on_copy, "at": [0, -10]}));
+    let across = tolerance_on(&mut s, plane, json!({"face": [40, 10, 5]}), "parallelism", 0.1, &["B"]);
+    let reply = zone(&mut s, json!({"frame": across}));
+    assert_middle(&reply, [40.0, 10.0, 5.0], [1.0, 0.0, 0.0]);
+    assert_eq!((&reply["held"], &reply["free"]), (&json!(["direction"]), &json!(["position"])));
+    assert_middle(&zone(&mut s, json!({"frame": across, "occurrence": [copy]})), [105.0, 240.0, 40.0], [0.0, 1.0, 0.0]);
+
+    // Inside another component, 500 up: the part's own 1000 along X counts, until that placement
+    // has a pose of its own for it (a flexible subassembly), 2000 along X.
+    let sub = run(&mut s, "component.create", json!({"name": "Sub", "activate": false}));
+    let (sub, outer) = (sub["component"].as_u64().unwrap(), sub["occurrence"].as_u64().unwrap());
+    run(&mut s, "occurrence.move", json!({"occurrence": outer, "to": {"position": [0, 0, 500]}, "capture": true}));
+    let inner = run(&mut s, "occurrence.copy", json!({"component": plate, "parent": sub}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": inner, "to": {"position": [1000, 0, 0]}, "capture": true}));
+    assert_middle(&zone(&mut s, json!({"frame": id, "occurrence": [outer, inner]})), [1040.0, 10.0, 505.0], [1.0, 0.0, 0.0]);
+    let mut transform = solidcraft_doc::IDENTITY;
+    transform[3][0] = 2000.0;
+    s.doc_mut().assembly.poses = vec![solidcraft_doc::joints::PlacedPose { occurrence: outer, through: Vec::new(), inner, transform }];
+    assert_middle(&zone(&mut s, json!({"frame": id, "occurrence": [outer, inner]})), [2040.0, 10.0, 505.0], [1.0, 0.0, 0.0]);
+
+    // A path that places nothing, or another component, is the caller's mistake.
+    assert!(refused(&mut s, "annotation.zone", json!({"frame": id, "occurrence": [99999]})).contains("not in the design"));
+    assert!(refused(&mut s, "annotation.zone", json!({"frame": id, "occurrence": [outer]})).contains("places component"));
+    assert!(refused(&mut s, "annotation.zone", json!({"frame": id, "occurrence": []})).contains("occurrence"));
+}
+
+#[test]
+fn a_tolerance_zone_whose_face_or_datum_is_lost_gives_the_reason_and_no_zone() {
+    // A notch in the top right corner, with its floor at z 20 and its wall at x 60.
+    let mut s = model_fixture();
+    run(&mut s, "solid.box", json!({"corner": [60, -1, 20], "length": 21, "width": 42, "height": 11, "operation": "cut", "name": "Notch"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, plane, [40.0, 20.0, 0.0]);
+    datum_on(&mut s, plane, [60.0, 20.0, 25.0]); // B, the notch's wall
+    let floor = tolerance_on(&mut s, plane, json!({"face": [70, 20, 20]}), "parallelism", 0.1, &["A"]);
+    let top = tolerance_on(&mut s, plane, json!({"face": [30, 20, 30]}), "perpendicularity", 0.1, &["B"]);
+    let front = tolerance_on(&mut s, plane, json!({"face": [5, 0, 5]}), "perpendicularity", 0.1, &["A"]);
+    assert_middle(&zone(&mut s, json!({"frame": floor})), [70.0, 20.0, 20.0], [0.0, 0.0, 1.0]);
+    assert_middle(&zone(&mut s, json!({"frame": top})), [30.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+
+    run(&mut s, "timeline.suppress", json!({"feature": "Notch", "suppressed": true}));
+    assert_no_zone(&zone(&mut s, json!({"frame": floor})), "suppressed", "the frame's face");
+    assert_no_zone(&zone(&mut s, json!({"frame": top})), "suppressed", "datum B");
+    run(&mut s, "timeline.suppress", json!({"feature": "Notch", "suppressed": false}));
+    assert_eq!(zone(&mut s, json!({"frame": floor}))["status"], "ok");
+
+    run(&mut s, "timeline.delete", json!({"feature": "Notch"}));
+    assert_no_zone(&zone(&mut s, json!({"frame": floor})), "lost", "the frame's face");
+    assert_no_zone(&zone(&mut s, json!({"frame": top})), "lost", "datum B");
+    assert_eq!(zone(&mut s, json!({"frame": front}))["status"], "ok", "datum A is still there");
+    run(&mut s, "annotation.datum.delete", json!({"datum": a}));
+    let reply = zone(&mut s, json!({"frame": front}));
+    assert_no_zone(&reply, "lost", "lettered A");
+    assert_eq!(reply["datums"], json!(["A"]), "the letter the frame still names");
+}
+
+#[test]
+fn a_tolerance_that_gives_no_zone_says_whether_it_is_wrong_or_not_described_yet() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    datum_on(&mut s, plane, [46.0, 20.0, 15.0]); // B, the hole's wall
+    datum_on(&mut s, plane, [0.0, 20.0, 15.0]); // C, the left side
+    let (bottom, front) = (json!({"face": [40, 20, 0]}), json!({"face": [5, 0, 5]}));
+    let (top, wall) = (json!({"face": [40, 20, 30]}), json!({"face": [46, 20, 15]}));
+    let cases: [(&Value, &str, &[&str], &str, &str); 9] = [
+        (&top, "surface_profile", &["A"], "not_yet", "of this type"),
+        (&wall, "cylindricity", &[], "not_yet", "of this type"),
+        (&wall, "parallelism", &["A"], "not_yet", "isn't flat"),
+        (&front, "perpendicularity", &["B"], "not_yet", "datum B isn't a flat face"),
+        (&wall, "flatness", &[], "invalid", "flatness is for a flat face"),
+        (&bottom, "parallelism", &["A"], "invalid", "its own datum"),
+        // The top is parallel to A, and the front square to it.
+        (&top, "perpendicularity", &["A"], "invalid", "A is at 0°"),
+        (&front, "parallelism", &["A"], "invalid", "A is at 90°"),
+        (&front, "parallelism", &["A", "C"], "invalid", "to the first datum, and A is at 90°"),
+    ];
+    for (controls, characteristic, datums, status, why) in cases {
+        let id = tolerance_on(&mut s, plane, controls.clone(), characteristic, 0.1, datums);
+        assert_no_zone(&zone(&mut s, json!({"frame": id})), status, why);
+    }
+
+    // On an edge and on a size dimension: not one flat face.
+    let edge = tolerance_on(&mut s, plane, json!({"edge": {"edge": [40, 0, 30]}}), "perpendicularity", 0.1, &["A"]);
+    assert_no_zone(&zone(&mut s, json!({"frame": edge})), "not_yet", "on an edge");
+    let height = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": height, "type": "vertical", "text_at": [-20, 15]}));
+    let size = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let middle = tolerance_on(&mut s, plane, json!({"dimension": size}), "perpendicularity", 0.1, &["C"]);
+    assert_no_zone(&zone(&mut s, json!({"frame": middle})), "not_yet", "middle plane");
+
+    // A datum the part may shift on, then a letter two datum features share.
+    let id = tolerance_on(&mut s, plane, front, "perpendicularity", 0.1, &["A"]);
+    run(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"datums": [{"letters": "A", "material": "maximum"}]}}));
+    assert_no_zone(&zone(&mut s, json!({"frame": id})), "not_yet", "material modifier");
+    s.doc_mut().annotations.planes[0].datums[2].letters = "A".into();
+    assert_no_zone(&zone(&mut s, json!({"frame": id})), "ambiguous", "two datum features");
+    // An angularity that lost its datum has nothing to be at an angle to.
+    let frame = s.doc_mut().annotations.planes[0].frames.iter_mut().find(|f| f.id == id).unwrap();
+    (frame.characteristic, frame.datums) = (solidcraft_geom::gdt::Characteristic::Angularity, Vec::new());
+    assert_no_zone(&zone(&mut s, json!({"frame": id})), "invalid", "requires a datum");
+
+    assert!(refused(&mut s, "annotation.zone", json!({"frame": 99999})).contains("no feature control frame"));
+    assert!(refused(&mut s, "annotation.zone", json!({"frame": id, "sheet": 1})).contains("sheet"));
+}
+
 #[test]
 fn a_sketch_dimension_carries_a_tolerance_typed_once() {
     let mut s = Session::default();
