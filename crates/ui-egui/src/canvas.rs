@@ -1630,7 +1630,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // An offset plane shows where it will be: at the distance, or through the picked point.
-    if let Some((at, n)) = offset_plane_shown(app, d, base, dir)
+    if !d.previews()
+        && let Some((at, n)) = offset_plane_shown(app, d, base, dir)
         && let Some(q) = offset_plane_quad(proj, at, n, half_height * 0.25)
     {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
@@ -5210,11 +5211,11 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     // A construction plane's or axis's dialog: the way each plane it makes or moves faces, or
     // each axis points, so Reverse normal or Reverse direction shows what it turns (#30164).
     if d.command().is_some_and(crate::dialogs::reversible) {
-        // Offset Plane has no preview of the model: its new plane is drawn from the window's
+        // A plain Offset Plane has no model preview. Its new plane is drawn from the window's
         // values (`draw`), and its arrow from the same.
         // Its arrow stands beside the Distance arrow, inside the outline, toward the left of the
         // screen: the Distance box sits right of the plane's point, so the two never overlap.
-        if matches!(d.kind, Kind::OffsetPlane { .. }) {
+        if matches!(d.kind, Kind::OffsetPlane { .. }) && !d.previews() {
             let shown = anchor(app, d).and_then(|(base, dir)| offset_plane_shown(app, d, base, dir));
             return shown
                 .and_then(|(at, n)| {

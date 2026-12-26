@@ -126,44 +126,44 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_midplane")
         .contract(&PLANE_MIDPLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: plane or planar face refs (halfway between; bisecting when they meet at an angle); other_bisector?: bool (planes that meet: halve the larger angle between them, not the smaller; default false); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("attachment?: as sketch.create (applied after reverse); a, b: plane or planar face refs (halfway between; bisecting when they meet at an angle); other_bisector?: bool (planes that meet: halve the larger angle between them, not the smaller; default false); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.two_edges", "Plane Through Two Edges", crate::checked!("construct.plane.two_edges", plane_edges)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_two_edges")
         .contract(&PLANE_TWO_EDGES_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: straight edge or line refs in one plane; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("attachment?: as sketch.create (applied after reverse); a, b: straight edge or line refs in one plane; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.axis_point", "Plane Through Axis And Point", crate::checked!("construct.plane.axis_point", plane_axis_point)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_axis_point")
         .contract(&PLANE_AXIS_POINT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("axis: origin axis, construction axis, straight edge or sketch line ref; point: off-axis point ref; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("attachment?: as sketch.create (applied after reverse); axis: origin axis, construction axis, straight edge or sketch line ref; point: off-axis point ref; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.three_points", "Plane Through Three Points", crate::checked!("construct.plane.three_points", plane_points)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_three_points")
         .contract(&PLANE_THREE_POINTS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b, c: point refs; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("attachment?: as sketch.create (applied after reverse); a, b, c: point refs; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.tangent", "Tangent Plane", crate::checked!("construct.plane.tangent", plane_tangent)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_tangent")
         .contract(&PLANE_TANGENT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("face: ref (any face: a cylinder, cone, sphere or torus, or another curved face such as a loft's, a sweep's or a patch's); at?: [x,y,z] where it touches (the point of the face nearest it; default: the face pick; with `point`, only kept as the face pick); reference?: plane or planar face ref (on a cylinder, cone, sphere or torus only: the plane touches where the face turns towards it: parallel to it, on the side of `at`); angle?: expr (with reference, default 0 deg: turned that far about the face's axis; not on a sphere); point?: point ref (a construction point, sketch point or vertex, found again on each change: the plane touches where it is, on the face or a face joined smoothly to it, so it follows the point round a smooth side; a point off those faces is refused; not with reference); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("attachment?: as sketch.create (applied after reverse); face: ref (any face: a cylinder, cone, sphere or torus, or another curved face such as a loft's, a sweep's or a patch's); at?: [x,y,z] where it touches (the point of the face nearest it; default: the face pick; with `point`, only kept as the face pick); reference?: plane or planar face ref (on a cylinder, cone, sphere or torus only: the plane touches where the face turns towards it: parallel to it, on the side of `at`); angle?: expr (with reference, default 0 deg: turned that far about the face's axis; not on a sphere); point?: point ref (a construction point, sketch point or vertex, found again on each change: the plane touches where it is, on the face or a face joined smoothly to it, so it follows the point round a smooth side; a point off those faces is refused; not with reference); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.along_path", "Plane Along Path", crate::checked!("construct.plane.along_path", plane_along)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_along_path")
         .contract(&PLANE_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); orientation?: \"across\" | \"along\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("attachment?: as sketch.create (applied after reverse); path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); orientation?: \"across\" | \"along\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.perpendicular", "Perpendicular Plane", crate::checked!("construct.plane.perpendicular", plane_perpendicular)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_perpendicular")
         .contract(&PLANE_PERPENDICULAR_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "plane: plane or planar face ref; line: straight edge, sketch line or axis ref; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane holds the line and is square to the plane",
+            "attachment?: as sketch.create (applied after reverse); plane: plane or planar face ref; line: straight edge, sketch line or axis ref; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane holds the line and is square to the plane",
         ),
     CommandSpec::new("construct.plane.square_to_line", "Plane Through Point, Square To Line", crate::checked!("construct.plane.square_to_line", plane_square_to_line))
         .at("SOLID", "CONSTRUCT")
@@ -171,7 +171,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_SQUARE_TO_LINE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "line: straight edge, sketch line or axis ref; point: vertex, sketch point, construction point or fixed point; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane passes through the point and is square to the line",
+            "attachment?: as sketch.create (applied after reverse); line: straight edge, sketch line or axis ref; point: vertex, sketch point, construction point or fixed point; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane passes through the point and is square to the line",
         ),
 ];
 
@@ -485,6 +485,43 @@ fn point(s: &mut Session, p: &Value, def: PointDef) -> Result<Value> {
 
 fn plane(s: &mut Session, p: &Value, plane: PlaneRef) -> Result<Value> {
     add_feature(s, p, FeatureKind::ConstructionPlane { plane })
+}
+
+/// Attach to a support already in the author's coordinates. As with other construction
+/// geometry, name the picks where they were made before moving them into that frame.
+pub(super) fn attach(s: &Session, p: &Value, cmd: &str, plane: &mut PlaneRef) -> Result<()> {
+    use crate::schema::construct::{AttachmentAxis, AttachmentParams};
+    use solidcraft_doc::construct::{AttachmentDirection, PlaneAttachment};
+    let Some(value) = p.get("attachment").filter(|v| !v.is_null()) else { return Ok(()) };
+    let input: AttachmentParams = serde_path_to_error::deserialize(value).map_err(|e| bad(cmd, format!("attachment: {e}")))?;
+    // frames maps the support of a sketch or edited plane, but never these independent picks.
+    let frame = s.active_component_frame();
+    let moved = s.active_component != 0 && !solidcraft_doc::is_identity(&frame);
+    let names = if moved { s.world_state()? } else { s.model.state() };
+    let pick = |g: &crate::schema::types::GeoRefParam, key: &str| geo_in(s, Some(&g.0), cmd, key, &names);
+    let direction = match (&input.along, &input.toward) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "choose either attachment.along or attachment.toward")),
+        (Some(g), None) => Some(AttachmentDirection::Along(pick(g, "attachment.along")?)),
+        (None, Some(g)) => Some(AttachmentDirection::Toward(pick(g, "attachment.toward")?)),
+        (None, None) if input.axis.is_some() => return Err(bad(cmd, "attachment.axis needs along or toward")),
+        (None, None) => None,
+    };
+    let mut attachment = PlaneAttachment {
+        origin: input.origin.as_ref().map(|g| pick(g, "attachment.origin")).transpose()?,
+        direction,
+        align_y: input.axis == Some(AttachmentAxis::Y),
+        offset: input.offset.map(|xyz| xyz.map(|e| s.doc.with_design_unit(&e.0, solidcraft_doc::expr::Kind::Length).into())),
+        rotation: input.rotation.map(|xyz| xyz.map(|e| e.0)),
+    };
+    if attachment.refs().next().is_none() && attachment.offset.is_none() && attachment.rotation.is_none() {
+        return Err(bad(cmd, "give an attachment origin, direction, offset or rotation"));
+    }
+    if moved {
+        let inv = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "invalid component frame"))?;
+        attachment.transform_geometry(&inv);
+    }
+    *plane = PlaneRef::Attached { base: Box::new(plane.clone()), attachment: Box::new(attachment) };
+    Ok(())
 }
 
 /// A construction command's reference, as [`geo`] reads it, with its picks named in

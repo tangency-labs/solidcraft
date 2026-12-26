@@ -389,6 +389,12 @@ fn remap_plane(
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => {
             remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?
         }
+        PlaneRef::Attached { base, attachment } => {
+            remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
+            for point in attachment.refs_mut() {
+                remap_geo(point, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
             remap_geo(point, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
@@ -476,6 +482,13 @@ fn check_plane_copied(plane: &PlaneRef, ids: &BTreeMap<u64, u64>, bodies: &BTree
         PlaneRef::Face { anchor: Some(anchor), .. } if !bodies.contains_key(&anchor.target.body) => Err(outside_copy()),
         PlaneRef::Face { anchor: None, name: Some(name), .. } => check_name_copied(name, ids, bodies),
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => check_plane_copied(base, ids, bodies, depth + 1),
+        PlaneRef::Attached { base, attachment } => {
+            check_plane_copied(base, ids, bodies, depth + 1)?;
+            for point in attachment.refs() {
+                check_geo_copied(point, ids, bodies, depth + 1)?;
+            }
+            Ok(())
+        }
         PlaneRef::ThroughPoint { base, point } => {
             check_plane_copied(base, ids, bodies, depth + 1)?;
             check_geo_copied(point, ids, bodies, depth + 1)
@@ -1169,6 +1182,12 @@ fn checked_plane(p: &PlaneRef, depth: usize) -> crate::Result<()> {
         PlaneRef::Perpendicular { plane, line } => {
             checked_geo(plane, depth + 1)?;
             checked_geo(line, depth + 1)?;
+        }
+        PlaneRef::Attached { base, attachment } => {
+            checked_plane(base, depth + 1)?;
+            for point in attachment.refs() {
+                checked_geo(point, depth + 1)?;
+            }
         }
         PlaneRef::ThroughPoint { base, point } => {
             checked_plane(base, depth + 1)?;

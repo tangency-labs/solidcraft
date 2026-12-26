@@ -683,8 +683,8 @@ pub(crate) fn folder_kind_icon(app: &SolveApp, id: ObjectId) -> Option<&'static 
 }
 
 fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
-    // A reversed plane (#30164) shows how it is made.
-    match plane.unreversed().0 {
+    // A reversed (#30164) or attached plane shows how it is made.
+    match plane.support().unreversed().0 {
         PlaneRef::AtAngle { .. } => "plane_angle",
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",

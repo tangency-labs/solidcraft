@@ -37,6 +37,27 @@ fn the_plane_window_lists_its_family_and_marks_the_method_its_picks_chose() {
 }
 
 #[test]
+fn shared_attachment_picks_stay_separate_when_the_plane_method_changes() {
+    let (mut h, hinge) = plane_window_on_one_line();
+    h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
+    let direction = Sel::Axis { name: "Y".into(), feature: None };
+    d.pick(&h.app.session, origin.clone());
+    d.pick(&h.app.session, direction.clone());
+    sync(&h.app, &mut d);
+    assert_eq!(d.command(), Some("construct.plane.along_path"));
+    let frame = apply_commands(&h.app, &d).unwrap()[0].1["attachment"].clone();
+    assert_eq!(frame, json!({"origin":{"type":"origin"},"along":{"axis":"Y"}}));
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    assert_eq!(d.command(), Some("construct.plane.at_angle"));
+    assert_eq!(d.inputs[1].items, vec![hinge]);
+    assert_eq!(d.inputs[2].items, vec![origin]);
+    assert_eq!(d.inputs[3].items, vec![direction]);
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["attachment"], frame);
+}
+
+#[test]
 fn cancelling_a_rebuilt_plane_dialog_restores_the_original_preselection() {
     let (mut h, hinge) = plane_window_on_one_line();
     let mut d = h.app.dialog.take().unwrap();

@@ -1022,6 +1022,7 @@ pub fn plane_sheet_face(plane: &crate::PlaneRef) -> Option<&str> {
     match plane {
         crate::PlaneRef::Face { name: Some(name), anchor: None, .. } if split_sheet_face_name(name).is_some() => Some(name),
         crate::PlaneRef::Offset { base, .. }
+        | crate::PlaneRef::Attached { base, .. }
         | crate::PlaneRef::ThroughPoint { base, .. }
         | crate::PlaneRef::AtAngle { base, .. }
         | crate::PlaneRef::Flipped { base, .. } => plane_sheet_face(base),

@@ -1709,8 +1709,15 @@ fn camera_required(schema: &mut Schema) {
     require(schema, &["camera"]);
 }
 
-fn sketch_and_plane_required(schema: &mut Schema) {
-    require(schema, &["sketch", "plane"]);
+fn sketch_and_support_or_attachment_required(schema: &mut Schema) {
+    require(schema, &["sketch"]);
+    schema.insert(
+        "anyOf".into(),
+        serde_json::json!([
+            {"required":["plane"]},
+            {"required":["attachment"],"not":{"anyOf":[{"required":["offset"]},{"required":["flip"]},{"required":["frame"]}]}}
+        ]),
+    );
 }
 
 /// A named view, as `view.rename` and `view.delete` read `view`: text.
@@ -2287,15 +2294,18 @@ impl JsonSchema for AuthorPath {
 /// construction plane, an explicit plane, or a planar face of the model. A face it follows is
 /// refused where the sketch's own geometry would depend on later features. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = sketch_and_plane_required)]
+#[schemars(deny_unknown_fields, transform = sketch_and_support_or_attachment_required)]
 pub struct RedefineSketchParams {
-    // Optional in the type and required in the schema (`sketch_and_plane_required`): left out,
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
+    // Optional in the type and required in the schema (`sketch_and_support_or_attachment_required`): left out,
     // the handler refuses it with its own message.
     /// The sketch to move, by feature id or name.
     #[serde(default, deserialize_with = "some_sketch", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchKey")]
     pub sketch: Option<SketchKey>,
-    /// The new plane, as `sketch.create` takes it. A picked face is read as it reads one.
+    /// The new plane, as `sketch.create` takes it. Omit to edit just the attachment on the current support.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CanvasPlane")]
     pub plane: Option<CanvasPlane>,

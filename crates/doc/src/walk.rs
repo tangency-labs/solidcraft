@@ -534,6 +534,19 @@ impl Walk for PlaneRef {
                 // A plane seen from behind keeps its base's expressions (a sketch made with
                 // `flip` on an offset plane did not follow the offset's parameter).
                 PlaneRef::Flipped { base, .. } | PlaneRef::ThroughPoint { base, .. } => p = base,
+                PlaneRef::Attached { base, attachment } => {
+                    if let Some(values) = &attachment.offset {
+                        for (label, e) in ["Offset X", "Offset Y", "Offset Z"].into_iter().zip(values) {
+                            f((label, e, Kind::Length, ExprRole::Input));
+                        }
+                    }
+                    if let Some(values) = &attachment.rotation {
+                        for (label, e) in ["Rotation X", "Rotation Y", "Rotation Z"].into_iter().zip(values) {
+                            f((label, e, Kind::Angle, ExprRole::Input));
+                        }
+                    }
+                    p = base;
+                }
                 PlaneRef::Placed { origin, .. } => {
                     for (label, e) in ["X", "Y", "Z"].into_iter().zip(origin) {
                         f((label, e, Kind::Length, ExprRole::Placement));
@@ -564,6 +577,19 @@ impl Walk for PlaneRef {
                 // A plane seen from behind keeps its base's expressions (a sketch made with
                 // `flip` on an offset plane did not follow the offset's parameter).
                 PlaneRef::Flipped { base, .. } | PlaneRef::ThroughPoint { base, .. } => p = base,
+                PlaneRef::Attached { base, attachment } => {
+                    if let Some(values) = &mut attachment.offset {
+                        for (label, e) in ["Offset X", "Offset Y", "Offset Z"].into_iter().zip(values) {
+                            f((label, e, Kind::Length, ExprRole::Input));
+                        }
+                    }
+                    if let Some(values) = &mut attachment.rotation {
+                        for (label, e) in ["Rotation X", "Rotation Y", "Rotation Z"].into_iter().zip(values) {
+                            f((label, e, Kind::Angle, ExprRole::Input));
+                        }
+                    }
+                    p = base;
+                }
                 PlaneRef::Placed { origin, .. } => {
                     for (label, e) in ["X", "Y", "Z"].into_iter().zip(origin) {
                         f((label, e, Kind::Length, ExprRole::Placement));
@@ -596,6 +622,12 @@ impl PlaneRef {
         match self {
             Self::Construction { feature, .. } => f(Ref::Feature(feature)),
             Self::Offset { base, .. } | Self::Flipped { base, .. } => base.walk_feature_refs(f, depth + 1),
+            Self::Attached { base, attachment } => {
+                base.walk_feature_refs(f, depth + 1);
+                for point in attachment.refs() {
+                    point.walk_feature_refs(f, depth + 1);
+                }
+            }
             Self::ThroughPoint { base, point } => {
                 base.walk_feature_refs(f, depth + 1);
                 point.walk_feature_refs(f, depth + 1);
@@ -641,6 +673,12 @@ impl PlaneRef {
         match self {
             Self::Construction { feature, .. } => f(Ref::Feature(feature)),
             Self::Offset { base, .. } | Self::Flipped { base, .. } => base.walk_feature_refs_mut(f, depth + 1),
+            Self::Attached { base, attachment } => {
+                base.walk_feature_refs_mut(f, depth + 1);
+                for point in attachment.refs_mut() {
+                    point.walk_feature_refs_mut(f, depth + 1);
+                }
+            }
             Self::ThroughPoint { base, point } => {
                 base.walk_feature_refs_mut(f, depth + 1);
                 point.walk_feature_refs_mut(f, depth + 1);
@@ -739,6 +777,7 @@ impl PlaneRef {
         let geo = |g: &GeoRef| g.picks_named(sketch, face, depth + 1);
         match self {
             Self::Offset { base, .. } | Self::Flipped { base, .. } => base.picks_named(sketch, face, depth + 1),
+            Self::Attached { base, attachment } => base.picks_named(sketch, face, depth + 1) || attachment.refs().any(geo),
             Self::ThroughPoint { base, point } => base.picks_named(sketch, face, depth + 1) || geo(point),
             Self::AtAngle { base, line, pivot, .. } => {
                 base.picks_named(sketch, face, depth + 1) || line.as_deref().into_iter().chain(pivot.as_deref()).any(geo)

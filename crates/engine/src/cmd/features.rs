@@ -527,7 +527,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OFFSET_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
+            "attachment?: as sketch.create (applied after reverse); base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
             "offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; ",
             "centred?: bool (a face base: false keeps the origin where the world origin falls on the face, as older Offset Planes have it); ",
             "reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); ",
@@ -539,7 +539,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_AT_ANGLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ when the sine of the angle to vertical is at most 1e-6); an adjacent flat face along a straight edge; perpendicular to the sketch for a 2D sketch line. Other picks need base; ",
+            "attachment?: as sketch.create (applied after reverse); base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ when the sine of the angle to vertical is at most 1e-6); an adjacent flat face along a straight edge; perpendicular to the sketch for a 2D sketch line. Other picks need base; ",
             "axis: X|Y|Z|construction axis name (followed: the plane moves with the axis)|{origin, dir} (origin: [x,y,z] of numbers or length expressions, followed as the parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
             "angle: expr; ",
             "direction_only?: bool (default false: turn about the axis as a line; true: project the axis direction onto base and turn about the line through pivot, or the base origin); ",
@@ -1613,6 +1613,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // Commands speak world coordinates; the feature is authored in the active component.
     if world {
         super::component::to_active_frame(s, &mut kind);
+    }
+    if let FeatureKind::ConstructionPlane { plane } = &mut kind {
+        super::construct::attach(s, p, UNKNOWN_COMMAND, plane)?;
     }
     super::component::pin_picked_placements(s, &mut kind);
     in_design_units(s, &mut kind);
@@ -8052,7 +8055,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_doc::PlaneRef::Custom { plane: cad_values::Plane::XY }
         } else if let Some(solidcraft_doc::PlaneRef::AtAngle { base, auto_base: true, .. }) =
             s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
-                FeatureKind::ConstructionPlane { plane } => Some(plane.unreversed().0),
+                FeatureKind::ConstructionPlane { plane } => Some(plane.support().unreversed().0),
                 _ => None,
             })
         {

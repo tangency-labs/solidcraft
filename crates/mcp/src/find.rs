@@ -162,11 +162,13 @@ impl<'a> Signature<'a> {
         if let Some(c) = o.get("const") {
             return c.to_string();
         }
-        // An object whose alternatives only say which of its fields it needs
-        // (`anyOf: [{required: [line]}, {required: [points]}]`): its fields, then the choice.
+        // Show the object's fields and the keys each alternative requires. A branch can
+        // also exclude combinations with `not`, as sketch.redefine does for local edits.
         if o.contains_key("properties")
             && let Some(alts) = o.get("anyOf").or_else(|| o.get("oneOf")).and_then(Value::as_array)
-            && alts.iter().all(|a| a.as_object().is_some_and(|a| a.keys().all(|k| k == "required")))
+            && alts
+                .iter()
+                .all(|a| a.as_object().is_some_and(|a| a.contains_key("required") && a.keys().all(|k| matches!(k.as_str(), "required" | "not"))))
         {
             let needs: Vec<String> = alts
                 .iter()
@@ -339,6 +341,15 @@ mod tests {
         let schema = json!({"type": "object", "anyOf": [{"required": ["line"]}, {"required": ["points"]}],
             "properties": {"line": {"type": "string"}, "points": {"type": "array", "items": {"type": "string"}}}});
         assert_eq!(Signature::new(None).of(&schema), "{line?: str, points?: str[]} (needs one of: line | points)");
+    }
+
+    #[test]
+    fn redefine_lists_its_inputs_even_when_one_choice_excludes_other_fields() {
+        let reply = find(json!({"query": "sketch.redefine", "limit": 1}));
+        let input = reply["matches"][0]["input"].as_str().unwrap();
+        assert!(input.starts_with("{sketch: "), "{input}");
+        assert!(input.contains("plane?: ") && input.contains("attachment?: AttachmentParams"), "{input}");
+        assert!(input.ends_with("(needs one of: plane | attachment)"), "{input}");
     }
 
     #[test]

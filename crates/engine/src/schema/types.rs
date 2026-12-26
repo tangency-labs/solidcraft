@@ -2586,6 +2586,9 @@ pub struct ConstructionCommon {
 /// [`ConstructionCommon`] for a construction plane, whose name may not name an origin plane.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
 pub struct PlaneCommon {
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
     #[serde(default)]
     pub name: Option<PlaneName>,
     /// The bodies taking part, which every feature records; each an existing body or `*`. A

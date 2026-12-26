@@ -149,9 +149,11 @@ impl FaceAnchor {
 pub fn plane_face_anchor(plane: &PlaneRef) -> Option<&FaceAnchor> {
     match plane {
         PlaneRef::Face { anchor, .. } => anchor.as_deref(),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            plane_face_anchor(base)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => plane_face_anchor(base),
         _ => None,
     }
 }
@@ -168,9 +170,11 @@ pub(crate) fn split_piece_of(name: &str, of: &str) -> bool {
 fn has_face_reference(plane: &PlaneRef) -> bool {
     match plane {
         PlaneRef::Face { .. } => true,
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            has_face_reference(base)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => has_face_reference(base),
         _ => false,
     }
 }
@@ -447,6 +451,12 @@ impl Document {
             match p {
                 PlaneRef::Face { anchor: Some(anchor), at, .. } => targets.push((anchor, *at)),
                 PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane(base, depth + 1, targets),
+                PlaneRef::Attached { base, attachment } => {
+                    plane(base, depth + 1, targets);
+                    for point in attachment.refs_mut() {
+                        geometry(point, depth + 1, targets);
+                    }
+                }
                 PlaneRef::ThroughPoint { base, point } => {
                     plane(base, depth + 1, targets);
                     geometry(point, depth + 1, targets);
@@ -1042,6 +1052,7 @@ impl Document {
                     Ok(note)
                 }
                 PlaneRef::Offset { base, .. }
+                | PlaneRef::Attached { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
                 | PlaneRef::Flipped { base, .. } => replace(doc, base, author, state, depth + 1),
@@ -1539,6 +1550,7 @@ impl Document {
                                 break;
                             }
                             PlaneRef::Offset { base: inner, .. }
+                            | PlaneRef::Attached { base: inner, .. }
                             | PlaneRef::ThroughPoint { base: inner, .. }
                             | PlaneRef::AtAngle { base: inner, .. }
                             | PlaneRef::Flipped { base: inner, .. } => base = inner,
@@ -1632,6 +1644,12 @@ fn collect_plane_anchors<'a>(p: &'a PlaneRef, depth: usize, out: &mut Vec<&'a Fa
     match p {
         PlaneRef::Face { anchor: Some(anchor), .. } => out.push(anchor),
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => collect_plane_anchors(base, depth + 1, out),
+        PlaneRef::Attached { base, attachment } => {
+            collect_plane_anchors(base, depth + 1, out);
+            for point in attachment.refs() {
+                collect_geo_anchors(point, depth + 1, out);
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             collect_plane_anchors(base, depth + 1, out);
             collect_geo_anchors(point, depth + 1, out);
@@ -1690,6 +1708,12 @@ fn collect_plane_anchors_mut<'a>(p: &'a mut PlaneRef, depth: usize, out: &mut Ve
     match p {
         PlaneRef::Face { name, anchor: Some(anchor), .. } => out.push((name, anchor)),
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => collect_plane_anchors_mut(base, depth + 1, out),
+        PlaneRef::Attached { base, attachment } => {
+            collect_plane_anchors_mut(base, depth + 1, out);
+            for point in attachment.refs_mut() {
+                collect_geo_anchors_mut(point, depth + 1, out);
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             collect_plane_anchors_mut(base, depth + 1, out);
             collect_geo_anchors_mut(point, depth + 1, out);

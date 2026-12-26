@@ -607,6 +607,22 @@ fn a_plane_turned_about_a_sketch_line_keeps_its_side_in_a_turned_part() {
     }
 }
 
+/// Attached, the plane keeps its side as well: made at 134 degrees as the line is drawn, and edited
+/// at 194, where a new plane would turn the other way, it is back where it was at 134.
+#[test]
+fn an_attached_plane_turned_about_a_sketch_line_keeps_its_side_when_edited() {
+    let mut s = slanted_about_a_turning_line(&json!("XY"), 134.0);
+    let made = slanted(&s).normal();
+    let (feature, sketch) = (s.doc.find_feature("Slanted").unwrap().id, s.doc.find_feature("Guide").unwrap().id);
+    let mut params = json!({"base": "XY", "axis": {"sketch": sketch, "curve": "l"}, "angle": "30 deg", "attachment": {"offset": [1, 2, 3]}});
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "construct.plane.at_angle", "params": params}));
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "194 deg"}));
+    params.as_object_mut().unwrap().remove("attachment");
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "construct.plane.at_angle", "params": params}));
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "134 deg"}));
+    assert!(slanted(&s).normal().dist(made) < 1e-9, "edited: {:?}, not {made:?}", slanted(&s));
+}
+
 /// `v` without any `along_line`, as a design saved before #38476 is, and how many it had.
 fn without_along_line(v: &mut Value) -> usize {
     match v {

@@ -2,9 +2,7 @@
 //! keeps its place on the face, and `component.move_sketches.to_parts` (#10218) moves sketches
 //! to the part whose face they are drawn on.
 use serde_json::{Value, json};
-use solidcraft_doc::{EmbossFace, FeatureKind, PlaneRef, apply_point, apply_vector, mat_inverse, mat_mul};
-use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Plane;
+use solidcraft_doc::{EmbossFace, FeatureKind, PlaneRef, map_plane_ref, mat_inverse, mat_mul};
 
 use crate::params::{bad, name_or_id_values};
 use crate::schema::component::{MoveSketchesToPartsResult, SketchKeptInPlace, SketchMovedToPart};
@@ -14,9 +12,11 @@ use crate::{Result, Session};
 fn face_mut(mut plane: &mut PlaneRef) -> Option<&mut PlaneRef> {
     for _ in 0..64 {
         match plane {
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                plane = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => plane = base,
             PlaneRef::Face { .. } => return Some(plane),
             _ => return None,
         }
@@ -26,7 +26,7 @@ fn face_mut(mut plane: &mut PlaneRef) -> Option<&mut PlaneRef> {
 
 /// Make the face-attached sketch `id`, about to belong to `to`, authored in a placement of `to`:
 /// the placement its face is in when `to` owns the face, the design for the design, else `to`'s
-/// first. The picked point, the repair plane and an angle's axis are carried into that placement,
+/// first. The support and its attachment picks are carried into that placement,
 /// so the sketch stays where it is on the face. Other sketches keep their own coordinates.
 pub(super) fn reauthor(s: &mut Session, id: u64, to: u64, cmd: &str) -> Result<()> {
     let Some(feature) = s.doc.feature(id) else { return Ok(()) };
@@ -53,18 +53,11 @@ pub(super) fn reauthor(s: &mut Session, id: u64, to: u64, cmd: &str) -> Result<(
     let relative = anchor.author_frame(&doc, from).ok().map(|old| mat_mul(&inverse, &old));
     let Some(feature) = s.doc_mut().feature_mut(id) else { return Ok(()) };
     let FeatureKind::Sketch { plane, .. } = &mut feature.kind else { return Ok(()) };
-    if let (Some(relative), PlaneRef::AtAngle { axis_origin, axis_dir, .. }) = (relative, &mut *plane) {
-        solidcraft_doc::map_point_expr(&relative, axis_origin);
-        *axis_dir = apply_vector(&relative, *axis_dir);
-    }
-    let Some(PlaneRef::Face { plane: picked, at, anchor: Some(anchor), .. }) = face_mut(plane) else { return Ok(()) };
-    anchor.author_path = path;
     if let Some(relative) = relative {
-        *at = apply_point(&relative, *at);
-        if let Some(moved) = Plane::new(apply_point(&relative, picked.origin), apply_vector(&relative, picked.x), apply_vector(&relative, picked.y)) {
-            *picked = moved;
-        }
+        map_plane_ref(&relative, plane);
     }
+    let Some(PlaneRef::Face { anchor: Some(anchor), .. }) = face_mut(plane) else { return Ok(()) };
+    anchor.author_path = path;
     Ok(())
 }
 
@@ -76,6 +69,7 @@ fn part_of(s: &Session, owner: u64, plane: &PlaneRef) -> std::result::Result<u64
             PlaneRef::Offset { base: inner, .. }
             | PlaneRef::Flipped { base: inner, .. }
             | PlaneRef::AtAngle { base: inner, .. }
+            | PlaneRef::Attached { base: inner, .. }
             | PlaneRef::ThroughPoint { base: inner, .. } => base = inner,
             _ => break,
         }

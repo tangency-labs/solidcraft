@@ -127,6 +127,7 @@ pub fn capture_missing_sketch_references(doc: &mut Document, id: u64, frame: Opt
             PlaneRef::Offset { base: inner, .. }
             | PlaneRef::Flipped { base: inner, .. }
             | PlaneRef::AtAngle { base: inner, .. }
+            | PlaneRef::Attached { base: inner, .. }
             | PlaneRef::ThroughPoint { base: inner, .. } => base = inner,
             _ => break,
         }

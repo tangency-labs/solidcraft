@@ -8,7 +8,33 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, LengthExpr, NumberExpr, PlaneCommon, Point3, feature_common, present};
+
+/// Which in-plane axis to align with a direction.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentAxis {
+    X,
+    Y,
+}
+
+/// Place the local frame on its support after any offset and flip or reversal.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentParams {
+    /// Project this point onto the support for the local origin.
+    pub origin: Option<GeoRefParam>,
+    /// Project a line or axis onto the support for the direction. Excludes toward.
+    pub along: Option<GeoRefParam>,
+    /// Aim from the local origin toward this point projected onto the support. Excludes along.
+    pub toward: Option<GeoRefParam>,
+    /// Which axis follows along or toward. Defaults to x.
+    pub axis: Option<AttachmentAxis>,
+    /// Translate along local X, Y and Z before rotating.
+    pub offset: Option<[LengthExpr; 3]>,
+    /// Rotate about successive local X, Y and Z axes at the translated origin, in that order.
+    pub rotation: Option<[AngleExpr; 3]>,
+}
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.

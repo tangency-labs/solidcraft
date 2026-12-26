@@ -167,9 +167,11 @@ fn face_body(app: &SolveApp, c: &Canvas) -> Option<String> {
     let mut plane = &c.plane;
     loop {
         match plane {
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                plane = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => plane = base,
             PlaneRef::Face { at, name: Some(name), anchor: None, .. } => {
                 let hit = solidcraft_engine::doc::naming::locate_face(&state, name, *at)?;
                 return state.bodies.get(hit.body).map(|b| b.name.clone());

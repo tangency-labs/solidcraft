@@ -3,9 +3,9 @@ use solidcraft_derive::json;
 
 use super::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams,
-    PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams, PointTwoEdgesParams,
-    PointVertexParams,
+    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
+    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
+    PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -25,13 +25,46 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PointEdgePlaneParams>(), &["edge", "name", "other_side", "participants", "plane"]);
     assert_keys(input_schema_for::<PointAlongPathParams>(), &["chain", "name", "participants", "path", "t"]);
     assert_keys(input_schema_for::<PointAverageParams>(), &["name", "participants", "points"]);
-    assert_keys(input_schema_for::<MidplaneParams>(), &["a", "b", "name", "other_bisector", "participants", "reverse"]);
-    assert_keys(input_schema_for::<PlaneAxisPointParams>(), &["axis", "name", "participants", "point", "reverse"]);
-    assert_keys(input_schema_for::<PlaneTwoEdgesParams>(), &["a", "b", "name", "participants", "reverse"]);
-    assert_keys(input_schema_for::<PlaneThreePointsParams>(), &["a", "b", "c", "name", "participants", "reverse"]);
-    assert_keys(input_schema_for::<PlaneTangentParams>(), &["angle", "at", "face", "name", "participants", "point", "reference", "reverse"]);
-    assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["chain", "name", "orientation", "participants", "path", "reverse", "t"]);
-    assert_keys(input_schema_for::<PlanePerpendicularParams>(), &["line", "name", "participants", "plane", "reverse"]);
+    assert_keys(input_schema_for::<MidplaneParams>(), &["a", "attachment", "b", "name", "other_bisector", "participants", "reverse"]);
+    assert_keys(input_schema_for::<PlaneAxisPointParams>(), &["attachment", "axis", "name", "participants", "point", "reverse"]);
+    assert_keys(input_schema_for::<PlaneTwoEdgesParams>(), &["a", "attachment", "b", "name", "participants", "reverse"]);
+    assert_keys(input_schema_for::<PlaneThreePointsParams>(), &["a", "attachment", "b", "c", "name", "participants", "reverse"]);
+    assert_keys(
+        input_schema_for::<PlaneTangentParams>(),
+        &["angle", "at", "attachment", "face", "name", "participants", "point", "reference", "reverse"],
+    );
+    assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["attachment", "chain", "name", "orientation", "participants", "path", "reverse", "t"]);
+    assert_keys(input_schema_for::<PlaneSquareToLineParams>(), &["attachment", "line", "name", "participants", "point", "reverse"]);
+    assert_keys(input_schema_for::<PlanePerpendicularParams>(), &["attachment", "line", "name", "participants", "plane", "reverse"]);
+}
+
+#[test]
+fn shared_attachment_inputs_agree_across_sketches_and_construction_planes() {
+    use solidcraft_engine::schema::{browser::RedefineSketchParams, features::OffsetPlaneParams, sketch_session::CreateParams};
+    let redefine = input_schema_for::<RedefineSketchParams>();
+    let root = redefine.as_value();
+    assert!(conforms(root, root, &json!({"sketch":1,"attachment":null})));
+    for key in ["offset", "flip", "frame"] {
+        let mut params = json!({"sketch":1,"attachment":null});
+        params[key] = Value::Null;
+        assert!(!conforms(root, root, &params), "{params}");
+    }
+    for (schema, mut params) in [
+        (input_schema_for::<CreateParams>(), json!({"plane":"XY"})),
+        (input_schema_for::<RedefineSketchParams>(), json!({"sketch":1,"plane":"XY"})),
+        (input_schema_for::<RedefineSketchParams>(), json!({"sketch":1})),
+        (input_schema_for::<OffsetPlaneParams>(), json!({"base":"XY","offset":0})),
+    ] {
+        let root = schema.as_value();
+        for (frame, accepted) in [
+            (json!({"origin":{"point":[1,2,3]},"along":{"axis":"X"},"axis":"y","rotation":[0,0,"turn"]}), true),
+            (json!({"offset":[0,1]}), false),
+            (json!({"axis":"z"}), false),
+        ] {
+            params["attachment"] = frame;
+            assert_eq!(conforms(root, root, &params), accepted, "{params}");
+        }
+    }
 }
 
 #[test]
