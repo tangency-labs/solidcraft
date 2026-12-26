@@ -3,7 +3,11 @@
 //! three-sided face of the chain whose edges all meet other chain faces tangentially is a
 //! corner where three rounds meet (a ball's patch): each round's sharp edge runs on to the
 //! third support, the plane where the three meet, and the corner's vertices close to that
-//! one point.
+//! one point. Two bands can also meet at a mitre, an edge across which they are not tangent
+//! (two rounds of one face's rim over a sharp edge between its neighbours): they share one
+//! support, and each one's sharp edge runs on to the other's second support. Where all three
+//! supports are planes, both sharp edges end at the point where the three meet, and the mitre
+//! closes to that point.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +15,7 @@ use super::chain_edit::{remove_chain, Junction, Section};
 use super::ring::install_extended_surface;
 use super::{
     bspline_part_with_nurb, defect, delete_fillet_face, edge_curve, editing_disabled, face_surface,
-    null, own, refused,
+    null, own, refused, OP,
 };
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
@@ -173,6 +177,37 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
                 return Err(refused(R::CornerNeedsFittedIntersection));
             };
             third.insert((id, c), *face);
+        }
+    }
+    // At a mitre each band's third support is the one the band across it does not share
+    // with it. Only a mitre of three planes is taken: there the sharp edges are straight, the
+    // three planes meet at one point, and the edge between the other two runs straight on to
+    // it. Any other mitre, and bands that share both supports or neither, are refused as
+    // every join that is not tangent was, and before anything is planned or a support is
+    // named, so a caller with another way for those still takes it.
+    for (&id, band) in &bands {
+        k.check_cancelled(OP)?;
+        for (next, mitred) in band.adjacent.into_iter().zip(band.mitred) {
+            let (Some(next), true) = (next, mitred) else {
+                continue;
+            };
+            let across = bands.get(&next).ok_or_else(|| {
+                defect("a corner's edges are tangent, so a mitre joins two bands")
+            })?;
+            let rest: Vec<_> = across
+                .supports
+                .into_iter()
+                .filter(|f| !band.supports.contains(f))
+                .collect();
+            let [face] = rest.as_slice() else {
+                return Err(refused(R::AdjacentEdgesTangent));
+            };
+            for f in band.supports.into_iter().chain([*face]) {
+                if !matches!(face_surface(b, f)?.kind(), SurfaceKind::Plane(_)) {
+                    return Err(refused(R::AdjacentEdgesTangent));
+                }
+            }
+            third.insert((id, next), *face);
         }
     }
     name_supports(k, b, &bands)?;
@@ -778,6 +813,9 @@ struct Band {
     ends: [EdgeId; 2],
     adjacent: [Option<FaceId>; 2],
     end_faces: [FaceId; 2],
+    /// Whether each end is a mitre: a join to the next band across which the two are not
+    /// tangent.
+    mitred: [bool; 2],
 }
 
 impl Band {
@@ -811,10 +849,15 @@ impl Band {
         let ends = [end0, end1];
         let end_faces = [next0, next1];
         let adjacent = end_faces.map(|f| selected.contains(&f).then_some(f));
-        for (&end, next) in ends.iter().zip(adjacent) {
-            if edge::is_tangent_edge(k, b, end, 2.0, false)? != next.is_some() {
+        // An end on a face the chain leaves is sharp. A join to the next band is a shared
+        // section, tangent, or a mitre.
+        let mut mitred = [false; 2];
+        for ((&end, next), mitre) in ends.iter().zip(adjacent).zip(&mut mitred) {
+            let tangent = edge::is_tangent_edge(k, b, end, 2.0, false)?;
+            if tangent && next.is_none() {
                 return Err(refused(R::AdjacentEdgesTangent));
             }
+            *mitre = !tangent && next.is_some();
         }
         Ok(Self {
             rails,
@@ -822,6 +865,7 @@ impl Band {
             ends,
             adjacent,
             end_faces,
+            mitred,
         })
     }
 
@@ -868,7 +912,12 @@ impl Band {
         let rail1 = endpoints(b, self.rails[1])?;
         let mut corners = [Point3::ZERO; 2];
         let mut orientation = OrientType::Unknown;
-        for ((eid, next), end_face) in self.ends.into_iter().zip(self.adjacent).zip(self.end_faces)
+        for (((eid, next), end_face), mitred) in self
+            .ends
+            .into_iter()
+            .zip(self.adjacent)
+            .zip(self.end_faces)
+            .zip(self.mitred)
         {
             let vertices = endpoints(b, eid)?;
             let start0 = vertices.contains(&rail0[0]);
@@ -887,7 +936,18 @@ impl Band {
             orientation = sense;
             let near = (vertex::point(b, vertices[0])? + vertex::point(b, vertices[1])?) * 0.5;
             let corner = next.filter(|n| corner_faces.contains_key(n));
-            let (origin, normal) = if let Some(c) = corner {
+            let (origin, normal) = if mitred {
+                // At a mitre the sharp edge runs on to the third support, where the three
+                // meet: a plane, the place it crosses (`delete_group` takes no other mitre).
+                let face = *next
+                    .and_then(|n| third.get(&(id, n)))
+                    .ok_or_else(|| defect("each band at a mitre has its third support"))?;
+                let plane = face_surface(b, face)?.is_planar(k, tol)?;
+                if !plane.is_planar {
+                    return Err(defect("a mitre's third support is a plane"));
+                }
+                (plane.point, plane.normal.unitize()?)
+            } else if let Some(c) = corner {
                 // At a corner the sharp edge runs on to the third support, where the three
                 // meet: a plane, the place it crosses.
                 let face = *third

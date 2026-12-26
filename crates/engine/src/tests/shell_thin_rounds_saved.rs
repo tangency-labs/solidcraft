@@ -44,3 +44,35 @@ fn a_shell_0_69_0_refused_past_thin_rounds_at_a_tangent_edge_builds() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Centre", 901.855, 50)]);
 }
+
+/// #41139: `shell-box-one-upright-rounded-refused-0.73.0.sc`, saved by SolidCraft 0.73.0, is a
+/// 60 x 40 x 25 block (Tray) with its upright edge at (0, 0) rounded 4 (Upright), its top edges
+/// rounded 2 all the way round (Rim), and a shell that opens its bottom (Hollow) with a wall of the
+/// parameter `wall`. It was shelled at 3 mm, then `wall` was changed to 6 mm and the design saved.
+/// 0.73.0 refused that shell ("a face's offset collapses onto a line or point"): over the three
+/// sharp upright edges the top rounds meet at mitres, and the kernel took a rim of rounds off the
+/// cavity only where all its joins were tangent. So Tray was saved solid.
+///
+/// The outside is `59232 + 64/3 + 184 pi - (1 - pi/4)(1144/3 + 4 pi)` by its level sections (the
+/// kernel test `shell_with_only_some_uprights_rounded_under_a_thinner_top_round` derives it), with
+/// 12 faces. Rebuilt, the cavity is the box 48 x 28 x 19 with sharp corners, and the tray has 17
+/// faces: the bottom gone, the rim under the walls and the cavity's 5 faces added.
+///
+/// The design opens as saved, the note says Tray came out differently, and Undo shows the shelled
+/// tray.
+#[test]
+fn a_shell_0_73_0_refused_on_a_box_with_one_upright_rounded_builds() {
+    use std::f64::consts::PI;
+    let outside = 59_232.0 + 64.0 / 3.0 + 184.0 * PI - (1.0 - PI / 4.0) * (1144.0 / 3.0 + 4.0 * PI);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-box-one-upright-rounded-refused-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = [("Tray", outside, 12)];
+    holds(&mut s, "shown as saved", &saved);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Tray came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("Tray", outside - 48.0 * 28.0 * 19.0, 17)]);
+}

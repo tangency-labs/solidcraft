@@ -1159,7 +1159,11 @@ When the rim is the single loop of a plane cap, its four-sided convex circular
 sections form a closed chain, and each radius is within the wall, the shell can
 remove the chain on its cavity copy. It compares the stored analytic supports
 with the current neighbours and proves the full rail contacts. The chain edit
-joins the cap and its supports along their sharp intersections. If that
+joins the cap and its supports along their sharp intersections. Over a sharp
+edge between two supports, two sections meet at a mitre and are not tangent
+there. Where the cap and those two supports are planes, both sharp edges end at
+the point where the three meet, and the sharp edge between the supports runs on
+to it. Any other mitre is not taken. If that
 replacement cannot be constructed, the cavity uses the original source.
 After a replacement, the offset mates across the collapsed support rounds as
 usual.
