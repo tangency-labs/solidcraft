@@ -1060,7 +1060,8 @@ mod tests {
         let sized = named("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE");
         let [(feature, entity)] = sized.as_slice() else { panic!("one size with datum feature\n{}", written.text) };
         let p = entity.params();
-        assert_eq!((p[0].as_str(), p[3].as_enum(), &p[4], p[5].as_str()), (Some("A"), Some("T"), &p21::Param::Derived, Some("diameter")));
+        // It applies to itself, by reference: the attribute is not derived in any AP242 edition.
+        assert_eq!((p[0].as_str(), p[3].as_enum(), p[4].as_ref_id(), p[5].as_str()), (Some("A"), Some("T"), Some(*feature), Some("diameter")));
         let side = (0..pin.face_count()).find(|f| matches!(crate::face_surface(&pin, *f), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
         let faces: Vec<u64> = named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
             .iter()

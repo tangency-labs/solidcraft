@@ -421,14 +421,20 @@ pub fn write_pmi(
                     let (aspect, rep) = aspect(&mut out, items)?;
                     (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(aspect), string(size.name()))), rep)
                 }
-                // One entity is both the datum feature and the size; its `applies_to` is derived
-                // (itself).
+                // One entity is both the datum feature and the size, so what the size applies to is
+                // the entity itself: the schema asks for that reference, `applies_to` is not derived.
                 Some(label) => {
                     if label.is_empty() || datums.contains_key(label.as_str()) {
                         return Err(invalid(format!("datum `{label}` is empty or repeated")));
                     }
-                    let feature =
-                        out.add(&format!("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},'',{},.T.,*,{})", string(label), r(pds), string(size.name())));
+                    let feature = out.next;
+                    out.add(&format!(
+                        "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},'',{},.T.,{},{})",
+                        string(label),
+                        r(pds),
+                        r(feature),
+                        string(size.name())
+                    ));
                     let rep = usages(&mut out, feature, items)?;
                     let datum = out.add(&format!("DATUM({},'',{},.F.,{})", string(label), r(pds), string(label)));
                     out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(feature), r(datum)));
