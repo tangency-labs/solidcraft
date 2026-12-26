@@ -3102,6 +3102,30 @@ fn a_stack_of_cones_0_70_0_converted_too_big_says_so_when_opened() {
     assert!((got - exact).abs() < 0.05, "after Undo: {got} against {exact}");
 }
 
+/// #38777: `reconstruct-shaft-and-round-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the STL of
+/// the shaft of `reconstruct_reads_a_shaft_and_the_round_at_its_end_as_two_faces` with its round in two rows, converted
+/// with Reconstruct. 0.73.0 read the shaft and the first row as one ring, 20730.48 mm³ in 3 faces. The design is shown
+/// so, then the recheck says it came out differently, and Undo shows the shaft and its round, 20144.72 mm³ in 4 faces.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_shaft_with_a_round_0_73_0_converted_too_big_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-shaft-and-round-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let faces = |s: &Session| s.model.state().body("shaft").unwrap().body.face_count();
+    let saved = volume(&mut s);
+    assert!((saved - 20_730.48).abs() < 0.01, "shown as saved: {saved}");
+    assert_eq!(faces(&s), 3, "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("shaft came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_no_errors(&s);
+    let exact = PI * 400.0 * 10.0 + quarter_round(13.0, 7.0);
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.5, "after Undo: {got} against {exact}");
+    assert_eq!(faces(&s), 4, "after Undo");
+}
+
 /// The facets of rows round z between `rings` (height, radius), `n` round, with a flat fan at each end; `upside_down`
 /// the same turned over.
 #[cfg(feature = "mesh-convert")]
