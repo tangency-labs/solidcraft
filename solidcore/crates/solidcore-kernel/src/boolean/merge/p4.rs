@@ -77,7 +77,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
-use crate::boolean::wall_strips::strip_witness;
+use crate::boolean::wall_strips::{is_cylinder_wall, outside_sliver, strip_witness};
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
@@ -99,7 +99,9 @@ use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::TemporaryMove;
 use crate::topology::face::p2 as face;
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
+use crate::topology::{
+    edge, vertex, Brep, BrepEdit, EdgeId, FaceId, FaceuseId, RegionId, VertexId,
+};
 use crate::EntityRef;
 
 mod arena_pair;
@@ -1800,6 +1802,109 @@ fn remate_edges_beside(
     Ok(())
 }
 
+/// Not upstream (#37662): where the source face lies just outside a cylinder wall of the other
+/// operand that crosses its own by a hair, and a face of that wall lies on it within the tolerance
+/// and has the same edges ([`outside_sliver`], each of the other), classifies the two as the
+/// coincident pair they are: at most the primary's is kept ([`coincident_keep`]). The radial sector
+/// at either of their long edges, stepped off within the tolerance of both walls, reads either
+/// side, and could keep one of the two where the other was deleted. A cut reads the pair right by
+/// its sectors, and is left to them. Returns whether it did.
+fn classify_outside_slivers(
+    kernels: &BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &mut ManifoldState,
+    operation: BooleanOperation,
+    marks: (MarkType, MarkType),
+    (edge_id, other_edge): (EdgeId, EdgeId),
+    (source_face, reverse): (FaceId, bool),
+    faces: &mut Faces,
+) -> Result<bool> {
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Intersection
+    ) || !is_cylinder_wall(if reverse { &*other } else { &*primary }, source_face)?
+    {
+        return Ok(false);
+    }
+    let candidates = if reverse {
+        edge::faces(primary, edge_id, None)?
+    } else {
+        edge::faces(other, other_edge, None)?
+    };
+    for partner in candidates {
+        let (pf, of) = if reverse {
+            (partner, source_face)
+        } else {
+            (source_face, partner)
+        };
+        if state
+            .primary_marks
+            .is_marked(kernels.primary, Entity::Face(pf), marks.0)
+            || state
+                .other_marks
+                .is_marked(kernels.other(), Entity::Face(of), marks.1)
+            || !outside_sliver(kernels.primary, primary, pf, other, of)?
+            || !outside_sliver(kernels.other(), other, of, primary, pf)?
+        {
+            continue;
+        }
+        // each edge of the one is an edge of the other
+        let own: BTreeSet<_> = traverser::face_edges(primary, pf)?.into_iter().collect();
+        let its: BTreeSet<_> = traverser::face_edges(other, of)?.into_iter().collect();
+        let (mut mated, mut other_mated) = (BTreeSet::new(), BTreeSet::new());
+        for (&e, &oe) in state.edges.iter().zip(&state.other_edges) {
+            if own.contains(&e) && its.contains(&oe) {
+                mated.insert(e);
+                other_mated.insert(oe);
+            }
+        }
+        if mated != own || other_mated != its {
+            continue;
+        }
+        let Some((a, an)) = material_side(kernels.primary, primary, pf)? else {
+            continue;
+        };
+        let Some((b, bn)) = material_side(kernels.other(), other, of)? else {
+            continue;
+        };
+        let same_side = (a == b) == (an.dot(bn) > 0.0);
+        let Some(keep) = coincident_keep(operation, same_side, false, None) else {
+            continue;
+        };
+        state
+            .primary_marks
+            .mark(kernels.primary, Entity::Face(pf), marks.0);
+        state
+            .other_marks
+            .mark(kernels.other(), Entity::Face(of), marks.1);
+        if keep {
+            faces.keep.push(pf);
+        } else {
+            faces.delete.push(pf);
+        }
+        faces.other_delete.push(of);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Whether the region on the side the first normal of [`interior_face_sides`] tells of holds the
+/// material, and that normal, for a face with material on one side of it; `None` for another
+/// face, or where a query does not answer.
+fn material_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<(bool, Vec3)>> {
+    let Some(point) = ignored(face::calculate_an_internal_point_snapshot(k, b, f))? else {
+        return Ok(None);
+    };
+    let Some(((first, second), normal)) = ignored(interior_face_sides(k, b, f, point))? else {
+        return Ok(None);
+    };
+    let (Some(first), Some(second)) = (decided_void(b, first)?, decided_void(b, second)?) else {
+        return Ok(None);
+    };
+    Ok((first != second).then_some((!first, normal)))
+}
+
 // One direction of the common-edge face classification. Coincidence is always
 // recorded primary-to-other, including when reached from an other edge use.
 fn classify_edge_faces(
@@ -1905,6 +2010,21 @@ fn classify_edge_faces(
                 (true, Some(false)) => faces.other_delete.extend(collected),
                 (_, None) => {}
             }
+            continue;
+        }
+        if !source_marked
+            && classify_outside_slivers(
+                kernels,
+                primary,
+                other,
+                state,
+                operation,
+                marks,
+                (edge_id, other_edge),
+                (source_face, reverse),
+                faces,
+            )?
+        {
             continue;
         }
         let sector = if reverse {
@@ -2411,8 +2531,8 @@ fn classify_edge_faces(
 /// The B-rep walks'; unported dependencies and cancellations of the sector reading.
 fn clear_sector_class(
     kernels: &mut BooleanKernels<'_>,
-    primary: &mut Brep,
-    other: &mut Brep,
+    mut primary: BrepEdit<'_>,
+    mut other: BrepEdit<'_>,
     operation: BooleanOperation,
     in_other: bool,
     edgeuse: crate::topology::EdgeuseId,
@@ -2421,18 +2541,18 @@ fn clear_sector_class(
     let sector = if in_other {
         ignored(edge::find_radial_sector_at_edge(
             kernels.primary,
-            primary,
+            primary.reborrow(),
             edge_id,
-            Some(&mut *other),
+            Some(other.reborrow()),
             edgeuse,
             OrientType::Same,
         ))?
     } else {
         ignored(edge::find_radial_sector_at_edge(
             kernels.other(),
-            other,
+            other.reborrow(),
             other_edge,
-            Some(&mut *primary),
+            Some(primary.reborrow()),
             edgeuse,
             OrientType::Same,
         ))?
@@ -2440,7 +2560,22 @@ fn clear_sector_class(
     let Some(radial) = sector.flatten() else {
         return Ok(None);
     };
-    let opposite: &Brep = if in_other { primary } else { other };
+    let opposite: &Brep = if in_other { &primary } else { &other };
+    sector_keep(opposite, radial, operation, in_other)
+}
+
+/// The class ([`region_keep`]) of a face that lies in the sector of `opposite`'s edge use
+/// `radial`; `None` where the region there has no decided side.
+///
+/// # Errors
+///
+/// The B-rep walks'.
+fn sector_keep(
+    opposite: &Brep,
+    radial: crate::topology::EdgeuseId,
+    operation: BooleanOperation,
+    in_other: bool,
+) -> Result<Option<bool>> {
     let Some(shell) = eu::shell(opposite, radial)? else {
         return Ok(None);
     };
@@ -2526,7 +2661,16 @@ fn clear_edges_disagree(
     if !matches!(
         operation,
         BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-    ) || clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, at)?.is_some()
+    ) || clear_sector_class(
+        kernels,
+        (&mut *primary).into(),
+        (&mut *other).into(),
+        operation,
+        in_other,
+        edgeuse,
+        at,
+    )?
+    .is_some()
     {
         return Ok(None);
     }
@@ -2554,7 +2698,15 @@ fn clear_edges_disagree(
             let Some(face) = eu::face(source, edgeuse)?.filter(|f| set.contains(f)) else {
                 continue;
             };
-            match clear_sector_class(kernels, primary, other, operation, in_other, edgeuse, pair)? {
+            match clear_sector_class(
+                kernels,
+                (&mut *primary).into(),
+                (&mut *other).into(),
+                operation,
+                in_other,
+                edgeuse,
+                pair,
+            )? {
                 Some(class) if class == keep => return Ok(None),
                 Some(_) => refuting.push((face, edgeuse, pair)),
                 None => {}
@@ -2609,10 +2761,12 @@ fn on_one_side(
 }
 
 /// Not upstream (#23570): [`sector_conflict`] run so that it can change neither operand and fail
-/// no boolean: both B-reps are snapshotted ([`Brep::snapshot`]) and put back exactly after the
-/// readings, whatever they built or adjusted (trim caches, tolerances), and any error of theirs
-/// but a cancellation or a spent work budget is no evidence. A B-rep that cannot be snapshotted
-/// gives no evidence.
+/// no boolean: a B-rep is snapshotted before the first reading that writes to it, and put back
+/// exactly after the readings ([`Brep::with_rollback_on_write`]), whatever they built or adjusted
+/// (trim caches, tolerances), and any error of theirs but a cancellation or a spent work budget
+/// is no evidence. A reading that would write to a B-rep that cannot be snapshotted gives none.
+/// Most merges only read: a Shell of a plate with 196 pockets merges once a pocket, and two
+/// copies of the whole body for each were a quarter of its time (#40977).
 ///
 /// # Errors
 ///
@@ -2627,21 +2781,38 @@ fn open_loop_evidence(
     clear: f64,
 ) -> Result<Vec<Misplaced>> {
     let mut proved = Vec::new();
-    let (Ok(saved_primary), Ok(saved_other)) = (primary.snapshot(), other.snapshot()) else {
+    let mut pairs: Vec<(EdgeId, EdgeId)> = state
+        .edges
+        .iter()
+        .copied()
+        .zip(state.other_edges.iter().copied())
+        .collect();
+    if clear > 0.0 {
+        pairs = edges_in_doubt(kernels, primary, other, pairs, operation, faces)?;
+    }
+    if pairs.is_empty() {
         return Ok(proved);
-    };
-    let found = sector_conflict(
-        kernels,
-        primary,
-        other,
-        state,
-        operation,
-        faces,
-        clear,
-        &mut proved,
+    }
+    let found = primary.with_rollback_on_write(
+        |primary| {
+            other.with_rollback_on_write(
+                |other| {
+                    sector_conflict(
+                        kernels,
+                        primary,
+                        other,
+                        &pairs,
+                        operation,
+                        faces,
+                        clear,
+                        &mut proved,
+                    )
+                },
+                |_| false,
+            )
+        },
+        |_| false,
     );
-    primary.restore(saved_primary);
-    other.restore(saved_other);
     match found {
         Err(e) if e.is_cancelled() => Err(e),
         Ok(()) | Err(_) => Ok(proved),
@@ -2733,6 +2904,128 @@ fn wrong_in_result(
     Ok(None)
 }
 
+/// Each face's recorded class, kept or deleted; a face in both lists has none.
+fn recorded_classes(keep: &[FaceId], delete: &[FaceId]) -> BTreeMap<FaceId, Option<bool>> {
+    let mut map = BTreeMap::new();
+    for (list, kept) in [(keep, true), (delete, false)] {
+        for &f in list {
+            map.entry(f)
+                .and_modify(|c: &mut Option<bool>| {
+                    if *c != Some(kept) {
+                        *c = None;
+                    }
+                })
+                .or_insert(Some(kept));
+        }
+    }
+    map
+}
+
+/// The common edges `pairs` that [`sector_conflict`] has to read: all but those where every
+/// face's sector is known by formula ([`crate::query::edge::faces_leaving_by_formula`]) and gives the class
+/// recorded for the face. Reading an edge in full builds trims, and needs a copy of both bodies
+/// to put back afterwards; a cut with a thousand flat or round edges has nothing to ask there.
+///
+/// # Errors
+///
+/// A cancellation or a spent work budget. An edge that cannot be read is one to read in full.
+fn edges_in_doubt(
+    kernels: &BooleanKernels<'_>,
+    primary: &Brep,
+    other: &Brep,
+    pairs: Vec<(EdgeId, EdgeId)>,
+    operation: BooleanOperation,
+    faces: &Faces,
+) -> Result<Vec<(EdgeId, EdgeId)>> {
+    let classes = [
+        recorded_classes(&faces.keep, &faces.delete),
+        recorded_classes(&faces.other_keep, &faces.other_delete),
+    ];
+    let mut doubt = Vec::new();
+    for pair in pairs {
+        match agrees_by_formula(kernels, primary, other, pair, operation, &classes) {
+            Ok(true) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => doubt.push(pair),
+        }
+    }
+    Ok(doubt)
+}
+
+/// Whether every classified face at the common edge `edge_id` and its mate `other_edge` lies in a
+/// sector of the other body that is known by formula at the edge's middle and gives the class
+/// recorded for the face (`classes`, of the first body and of the other).
+///
+/// # Errors
+///
+/// The B-rep walks' and those of the evaluations.
+fn agrees_by_formula(
+    kernels: &BooleanKernels<'_>,
+    primary: &Brep,
+    other: &Brep,
+    (edge_id, other_edge): (EdgeId, EdgeId),
+    operation: BooleanOperation,
+    classes: &[BTreeMap<FaceId, Option<bool>>; 2],
+) -> Result<bool> {
+    let (Some((at, first)), Some((other_at, second))) = (
+        crate::query::edge::faces_leaving_by_formula(kernels.primary, primary, edge_id)?,
+        crate::query::edge::faces_leaving_by_formula(kernels.other(), other, other_edge)?,
+    ) else {
+        return Ok(false);
+    };
+    // the two middles have to be one place for the directions to be compared
+    let tolerance = primary.edge(edge_id)?.tolerance + other.edge(other_edge)?.tolerance;
+    if !at.closer_than(tolerance, other_at) {
+        return Ok(false);
+    }
+    let [primary_classes, other_classes] = classes;
+    for (in_other, source, own, map, opposite, opposite_edge, sectors) in [
+        (
+            false,
+            primary,
+            &first,
+            primary_classes,
+            other,
+            other_edge,
+            &second,
+        ),
+        (
+            true,
+            other,
+            &second,
+            other_classes,
+            primary,
+            edge_id,
+            &first,
+        ),
+    ] {
+        for leaving in own.iter().step_by(2) {
+            if eu::is_shell_edgeuse(source, leaving.edgeuse)? {
+                continue;
+            }
+            let Some(face) = eu::face(source, leaving.edgeuse)? else {
+                continue;
+            };
+            let Some(recorded) = map.get(&face).copied().flatten() else {
+                continue;
+            };
+            let Some(radial) = crate::query::edge::radial_sector_by_formula(
+                opposite,
+                opposite_edge,
+                sectors,
+                leaving,
+            )?
+            else {
+                return Ok(false);
+            };
+            if sector_keep(opposite, radial, operation, in_other)?.is_some_and(|k| k != recorded) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream (#23570; `docs/booleans.md` §8, "an intersection loop stays open across a
 /// cut"): with the intersection loop left open, the first face whose class a radial sector at
 /// one of its common edges contradicts. `classify_edge_faces` classifies a face at the first
@@ -2756,9 +3049,9 @@ fn wrong_in_result(
 /// The B-rep walks'; unported dependencies and cancellations of the sector reading.
 fn sector_conflict(
     kernels: &mut BooleanKernels<'_>,
-    primary: &mut Brep,
-    other: &mut Brep,
-    state: &ManifoldState,
+    mut primary: BrepEdit<'_>,
+    mut other: BrepEdit<'_>,
+    pairs: &[(EdgeId, EdgeId)],
     operation: BooleanOperation,
     faces: &Faces,
     clear: f64,
@@ -2770,25 +3063,9 @@ fn sector_conflict(
     ) {
         return Ok(());
     }
-    // each face's recorded class, kept or deleted; a face in both lists or neither has none
-    let classes = |keep: &[FaceId], delete: &[FaceId]| -> BTreeMap<FaceId, Option<bool>> {
-        let mut map = BTreeMap::new();
-        for (list, kept) in [(keep, true), (delete, false)] {
-            for &f in list {
-                map.entry(f)
-                    .and_modify(|c: &mut Option<bool>| {
-                        if *c != Some(kept) {
-                            *c = None;
-                        }
-                    })
-                    .or_insert(Some(kept));
-            }
-        }
-        map
-    };
     let (primary_classes, other_classes) = (
-        classes(&faces.keep, &faces.delete),
-        classes(&faces.other_keep, &faces.other_delete),
+        recorded_classes(&faces.keep, &faces.delete),
+        recorded_classes(&faces.other_keep, &faces.other_delete),
     );
     let class_of = |in_other: bool, f: FaceId| -> Option<bool> {
         let map = if in_other {
@@ -2798,21 +3075,15 @@ fn sector_conflict(
         };
         map.get(&f).copied().flatten()
     };
-    let pairs: Vec<(EdgeId, EdgeId)> = state
-        .edges
-        .iter()
-        .copied()
-        .zip(state.other_edges.iter().copied())
-        .collect();
-    for (edge_id, other_edge) in pairs {
+    for &(edge_id, other_edge) in pairs {
         for in_other in [false, true] {
             let edgeuses = if in_other {
-                edge::edgeuses(other, other_edge, None, None)?
+                edge::edgeuses(&other, other_edge, None, None)?
             } else {
-                edge::edgeuses(primary, edge_id, None, None)?
+                edge::edgeuses(&primary, edge_id, None, None)?
             };
             for &edgeuse in edgeuses.iter().step_by(2) {
-                let source: &Brep = if in_other { other } else { primary };
+                let source: &Brep = if in_other { &other } else { &primary };
                 if eu::is_shell_edgeuse(source, edgeuse)? {
                     continue;
                 }
@@ -2824,8 +3095,8 @@ fn sector_conflict(
                 };
                 let class = clear_sector_class(
                     kernels,
-                    primary,
-                    other,
+                    primary.reborrow(),
+                    other.reborrow(),
                     operation,
                     in_other,
                     edgeuse,
@@ -2834,10 +3105,11 @@ fn sector_conflict(
                 if class.is_none_or(|k| k == recorded) {
                     continue;
                 }
+                // (the point's readings may write anywhere: both B-reps are saved first)
                 let Some(at) = witness(
                     kernels,
-                    primary,
-                    other,
+                    primary.edit()?,
+                    other.edit()?,
                     in_other,
                     face,
                     edgeuse,
@@ -2852,8 +3124,8 @@ fn sector_conflict(
                 // Beside a zero-width slit the nearest wall is two walls that face opposite ways,
                 // and the region a point is found in can be that of the wrong one (#33496).
                 if clear > 0.0
-                    && (borders_slit(&*kernels.primary, primary, edge_id)?
-                        || borders_slit(kernels.other(), other, other_edge)?)
+                    && (borders_slit(&*kernels.primary, &primary, edge_id)?
+                        || borders_slit(kernels.other(), &other, other_edge)?)
                 {
                     continue;
                 }
@@ -4558,6 +4830,11 @@ fn joined_without_data(
 /// walks the nesting from the infinite region and makes each nested region's outer
 /// shell its list head. It also sets every region's void flag from that nesting, which
 /// differs from step 7's flags where those disagree with the nesting.
+///
+/// A result that touches itself along an edge has its shells put in order too (#38620: a union
+/// that sealed a cavity in a notched block listed the cavity's shell first, and the record
+/// refused the body), but keeps step 7's flags; where its shells cannot be walked it stays as
+/// step 6 left it.
 fn put_outer_shells_first(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Brep,
@@ -4570,11 +4847,31 @@ fn put_outer_shells_first(
         return Ok(());
     }
     let regions = bp::regions(primary, None)?;
-    if regions.len() > 2
-        && regions.first() == primary.infinite_region().as_ref()
-        && crate::topology::brep::p2::is_manifold_solid(primary)?
-    {
+    if regions.len() <= 2 || regions.first() != primary.infinite_region().as_ref() {
+        return Ok(());
+    }
+    if crate::topology::brep::p2::is_manifold_solid(primary)? {
         bp::set_region_is_void_flags_for_nested_solids(kernels.primary, primary)?;
+    } else if crate::query::api_queries::brep_is_closed_touching_solids(primary)? {
+        let before: Vec<_> = regions
+            .iter()
+            .map(|&r| {
+                let region = primary.region(r)?;
+                Ok((r, region.is_void(), region.shells.clone()))
+            })
+            .collect::<Result<_>>()?;
+        let ordered = ignored(bp::set_region_is_void_flags_for_nested_solids(
+            kernels.primary,
+            primary,
+        ))?
+        .is_some();
+        for (r, flag, shells) in before {
+            let region = primary.region_mut(r)?;
+            region.set_is_void(flag);
+            if !ordered {
+                region.shells = shells;
+            }
+        }
     }
     Ok(())
 }
@@ -4736,6 +5033,11 @@ fn editing_stages(
     // Record the operand contract before selection and deletion change topology.
     let solid_operands = crate::topology::brep::p2::is_manifold_solid(primary)?
         && crate::topology::brep::p2::is_manifold_solid(other)?;
+    // Not upstream (#38620): a solid that touches itself along an edge is no sheet either, every
+    // face of it bounds material, though its merge never runs as a manifold one.
+    let touching_operands = !solid_operands
+        && crate::query::api_queries::brep_is_closed_touching_solids(primary)?
+        && crate::query::api_queries::brep_is_closed_touching_solids(other)?;
     let primary_adjacent_solids = adjacent_solid_regions(primary, false, intersector)?;
     let other_adjacent_solids = adjacent_solid_regions(other, true, intersector)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
@@ -4851,18 +5153,12 @@ fn editing_stages(
     } else {
         proofs.first().map(|p| p.conflict)
     };
-    // Not upstream (#37598): a loop also counts as open where the operands touch along a line
-    // that ends inside a face (a box side a hair inside a bore's wall, below the bore's rim),
-    // and such a line parts nothing. Where no common edge that reads clearly speaks against the
-    // faces' classes, a copied face found on the wrong side is checked as with a closed loop.
-    // A sector that the clear edges overruled (`overruled`) is such an edge: the loop stays open
-    // and a failure keeps its name (`open_loop_failure`).
-    if settled && open_loop.is_none() && state.overruled.is_none() {
-        intersector.set_intersection_loop_closed(true);
-    }
     resolve_tangent_patches(kernels, state, faces, marks);
     let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
-    if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
+    if ((solid_operands && manifold) || touching_operands)
+        && !options.cookie_cutter
+        && !options.imprint_and_classify_faces
+    {
         decide_live_faces(kernels, primary, other, operation, faces, &candidates)?;
     }
     if operation != BooleanOperation::ExtractSeparate {

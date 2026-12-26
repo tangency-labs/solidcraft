@@ -125,6 +125,7 @@
 //! | Rust | What |
 //! |------|------|
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
+//! | [`outside_sliver`] | whether a cylinder wall lies just outside a wall of the other operand, within the tolerance |
 //!
 //! Deviations: not upstream. Two parallel or skew cylinders only from outside each other (two
 //! bosses, two holes or a boss and a hole crossing by a hair, not one cylinder inside another);
@@ -132,6 +133,14 @@
 //! and tori about it, and only bands all round (not one a plane cuts through), each one face or,
 //! on a sphere or a torus, two that share a circle; two planes only where every edge of the strip
 //! is a line.
+//!
+//! **The two slivers beside such a crossing** ([`outside_sliver`], #37662). Where an edge lies
+//! just outside a crossing line of two parallel cylinders (a cylinder's seam a fiftieth of the
+//! overlap's half width past it), it lies on the other wall within the tolerance and is imprinted
+//! there. Each wall then has a sliver between the crossing and that edge, the two within the
+//! tolerance of each other and bounded by the same edges. Read apart, one was kept and the other
+//! deleted, and the result had a face with the same region on both of its sides. They are one
+//! coincident pair, and the merge classifies them together (`classify_outside_slivers`).
 //!
 //! **Two skew cylinders crossing by a hair** ([`crossed_cylinder_lens_witness`], #34616). Two
 //! cylinders with non-parallel unit axes `A₁`, `A₂` (`|A₁ × A₂| > PARALLEL`), radii `r₁`, `r₂`,
@@ -184,6 +193,14 @@ impl Cylinder {
     fn off_axis(&self, p: Point3) -> f64 {
         let v = p - self.origin;
         (v - v.dot(self.axis) * self.axis).length()
+    }
+
+    /// The point of the cylinder nearest `p`; `None` for a point on the axis.
+    fn nearest(&self, p: Point3) -> Option<Point3> {
+        let v = p - self.origin;
+        let out = v - v.dot(self.axis) * self.axis;
+        let off = out.length();
+        (off > 0.0).then(|| p + ((self.radius - off) / off) * out)
     }
 
     /// The height of `p` along the axis.
@@ -350,6 +367,81 @@ pub(crate) fn strip_witness(
         return Ok(Some((middle + (own.radius + step) * towards).into()));
     }
     Ok(crossed_cylinder_lens_witness(k, source, f, &own, opposite)?.map(Witness::from))
+}
+
+/// Whether face `f` of `source` is a cylinder's wall ([`outside_sliver`]).
+///
+/// # Errors
+///
+/// Those of the query of the face.
+pub(crate) fn is_cylinder_wall(source: &Brep, f: FaceId) -> Result<bool> {
+    Ok(cylinder(source, f)?.is_some())
+}
+
+/// Whether the cylinder wall `f` of `source` lies just outside the parallel cylinder wall `g` of
+/// `opposite` over its whole extent, within the intersection tolerance of it (#37662): the piece
+/// between a line two cylinders cross in by a hair and an edge near it (a cylinder's seam).
+///
+/// A point of `f`'s cylinder at the angle `φ` from the line between the two axes lies
+/// `ρ(φ)² = d² + r² - 2 d r cos φ` from `g`'s axis, which grows with `|φ|`. So the points within
+/// the tolerance `t` of `g`'s cylinder or inside it are one window about that line, and a face
+/// whose rulings and cross-section arcs lie in the window lies in it whole (each point of an edge
+/// is read at the point of `f`'s cylinder nearest it, at the same angle). Its arcs' middles
+/// lie outside `g`'s cylinder, as those of the strip inside it ([`strip_witness`]) lie inside.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges and curves.
+pub(crate) fn outside_sliver(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    opposite: &Brep,
+    g: FaceId,
+) -> Result<bool> {
+    let (Some(own), Some(wall)) = (cylinder(source, f)?, cylinder(opposite, g)?) else {
+        return Ok(false);
+    };
+    let contact = contact_tol_3d(k);
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let distance = wall.off_axis(own.origin);
+    let overlap = own.radius + wall.radius - distance;
+    if own.axis.cross(wall.axis).length() > PARALLEL || !(distance > 0.0 && overlap > 0.0) {
+        return Ok(false);
+    }
+    // the window is under a quarter turn, as in `strip_witness`
+    let far = wall.radius + reach;
+    let cos_window =
+        (distance * distance + own.radius * own.radius - far * far) / (2.0 * distance * own.radius);
+    if cos_window.is_nan() || cos_window < core::f64::consts::FRAC_1_SQRT_2 {
+        return Ok(false);
+    }
+    let Some(mut boundary) = boundary_within(k, source, f, &own, reach)? else {
+        return Ok(false);
+    };
+    // an edge drawn from the other operand lies on its wall, not on this one
+    for p in boundary.points.iter_mut().chain(&mut boundary.arc_middles) {
+        let Some(on_own) = own.nearest(*p) else {
+            return Ok(false);
+        };
+        *p = on_own;
+    }
+    let size = boundary
+        .points
+        .iter()
+        .fold(own.origin.max_dimension(), |m, p| m.max(p.max_dimension()))
+        .max(wall.origin.max_dimension())
+        + own.radius.max(wall.radius);
+    if within_contact_tol(overlap, contact, size) {
+        return Ok(false);
+    }
+    let on_wall =
+        |p: &Point3| within_contact_tol((wall.off_axis(*p) - wall.radius).abs(), reach, size);
+    Ok(boundary.points.iter().all(on_wall)
+        && boundary
+            .arc_middles
+            .iter()
+            .all(|p| wall.off_axis(*p) > wall.radius))
 }
 
 /// Where face `f` of `source` on cylinder `own` is the shallow lens cut into a skew cylinder
@@ -1221,6 +1313,23 @@ fn cylinder(b: &Brep, f: FaceId) -> Result<Option<Cylinder>> {
 ///
 /// Those of the queries of the face's edges and curves.
 fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Boundary>> {
+    boundary_within(k, b, f, own, 0.0)
+}
+
+/// [`boundary`], with edges that lie up to `off` from `own` too, where that is more than their
+/// own tolerance allows: an edge imprinted from another operand lies within the intersection
+/// tolerance of the face it was drawn on.
+///
+/// # Errors
+///
+/// Those of [`boundary`].
+fn boundary_within(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    own: &Cylinder,
+    off: f64,
+) -> Result<Option<Boundary>> {
     let mut out = Boundary {
         points: Vec::new(),
         rulings: Vec::new(),
@@ -1236,7 +1345,9 @@ fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Bo
         let c0 = curve.evaluate_point(k, data.interval.min())?;
         let c1 = curve.evaluate_point(k, data.interval.max())?;
         let middle = curve.evaluate_point(k, data.interval.evaluate(0.5))?;
-        let on_tol = (PARALLEL * own.radius).max(contact.min(data.tolerance));
+        let on_tol = (PARALLEL * own.radius)
+            .max(contact.min(data.tolerance))
+            .max(off);
         let on = |p: Point3| (own.off_axis(p) - own.radius).abs() <= on_tol;
         match curve.kind() {
             CurveKind::Line(_) => {
