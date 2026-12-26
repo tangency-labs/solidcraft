@@ -304,6 +304,12 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
 /// [`railed`]; `to_point` says that the last section is a point (every control point the same):
 /// the rails meet there, and the point each guides is the one it guided at the section before.
 /// With the rows, where each lies along the loft (0 to 1); none without rails.
+///
+/// The sections are spaced along the loft by how far their vertices move from one to the next,
+/// and each faces the way the plain loft through them runs. Where that loft heads against the
+/// rails at a section and a station of the same vertex-spaced walk finds no crossing on a rail,
+/// the sections are spaced by how far their middles move, each facing the way the rails cross
+/// it (#40111). Where the middles are used, stations that fold back are refused.
 fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
     if rails.is_empty() {
         return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new()));
@@ -385,24 +391,27 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
         return Err(KernelError::Invalid("two loft sections sit on top of each other".into()));
     }
     along.iter_mut().for_each(|u| *u /= total);
-    // The plain loft between the sections: each control point (and its weight) straight between
-    // two sections, the curve (quadratic, or cubic from four) through them across more.
+    // The plain loft between the sections at `along`: each control point (and its weight)
+    // straight between two sections, the curve (quadratic, or cubic from four) through them
+    // across more.
     let degree = (count - 1).min(3);
-    let across: Vec<Vec<CurveN<4>>> = if count == 2 {
-        Vec::new()
-    } else {
+    let across_at = |along: &[f64]| -> Result<Vec<Vec<CurveN<4>>>> {
+        if count == 2 {
+            return Ok(Vec::new());
+        }
         (0..n)
             .map(|k| {
                 (0..lead.get(k).map_or(0, |c| c.ctrl.len()))
                     .map(|j| {
                         let pts: Vec<[f64; 4]> = pctrl.iter().filter_map(|s| s.get(k)?.get(j).copied()).collect();
-                        CurveN::interpolate(&along, &pts, degree).map_err(|e| fail(&e.to_string()))
+                        CurveN::interpolate(along, &pts, degree).map_err(|e| fail(&e.to_string()))
                     })
                     .collect::<Result<Vec<_>>>()
             })
-            .collect::<Result<_>>()?
+            .collect()
     };
-    let plain = |v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
+    let mut across = across_at(&along)?;
+    let plain_in = |across: &[Vec<CurveN<4>>], v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
         let (Some(a), Some(b)) = (pctrl.first(), pctrl.last()) else { return Err(fail("sections")) };
         if count == 2 {
             let lerp = |p: &[f64; 4], q: &[f64; 4]| [0, 1, 2, 3].map(|i| p[i] + (q[i] - p[i]) * v);
@@ -424,8 +433,8 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
             .collect()
     };
     // The plain loft's middle and its direction there.
-    let middle_at = |v: f64| -> Result<Vec3> { centroid(&curves_of(&plain(v)?)?).ok_or_else(|| fail("the plain loft")) };
-    let middle = |v: f64| -> Result<(Vec3, Vec3)> {
+    let middle_in = |across: &[Vec<CurveN<4>>], v: f64| -> Result<(Vec3, Vec3)> {
+        let middle_at = |v: f64| -> Result<Vec3> { centroid(&curves_of(&plain_in(across, v)?)?).ok_or_else(|| fail("the plain loft")) };
         let h = 1e-4;
         let d = middle_at((v + h).min(1.0))? - middle_at((v - h).max(0.0))?;
         let d = d.normalized().ok_or_else(|| KernelError::Invalid("two loft sections sit on top of each other".into()))?;
@@ -456,9 +465,75 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
             }
         }
     }
-    let normals = section_normals(sections, |v| middle(v).ok().map(|(_, d)| d), &along);
+    // The way the rails run where they cross each section. Where the plain loft through sections
+    // spaced by their vertices heads against them (#40111), the vertices can mislead: circles
+    // touching a rail have them opposite it, so where the size changes sharply a short step
+    // along the rail counts as a long one, and the loft swings back although the rails run on.
+    // That heading alone is not enough: a loft whose stations still meet each rail further on
+    // than the one before is built as it is today. The middles are used only when that walk,
+    // the same one `guided` takes for the tracks, finds a station without a crossing.
+    let crossing: Vec<Option<Vec3>> = (0..count)
+        .map(|i| {
+            cad_geom::polyline::mean_heading(rails.iter().filter_map(|r| {
+                let (k, _) = r.anchors.get(i)?.at;
+                Some((*r.pts.get(k)?, *r.pts.get(k + 1)?))
+            }))
+        })
+        .collect();
     let spans = count - 1;
     let per = (MAX_WIRES.saturating_sub(count) / spans).clamp(1, MAX_PER_SPAN);
+    let steps = TRACK_STEPS * (per + 1);
+    let at = |s: usize| if s.is_multiple_of(TRACK_STEPS) { (s / TRACK_STEPS) as f64 / (per + 1) as f64 } else { s as f64 / steps as f64 };
+    let station_normal = |n0: Vec3, n1: Vec3, f: f64| n0.lerp(n1, f).normalized();
+    let heads_against = cad_geom::polyline::runs_against(along.iter().map(|&v| middle_in(&across, v).ok().map(|(_, d)| d)), crossing.iter().copied());
+    // The vertex-spaced walk: section normals from the plain loft, not from the rails, at the
+    // tracks' fine steps over every span. A missing crossing is the case main refuses.
+    let misses_crossing = heads_against && {
+        let walk_normals = section_normals(sections, |v| middle_in(&across, v).ok().map(|(_, d)| d), &along);
+        let mut missed = false;
+        'walk: for i in 0..spans {
+            let (Some(&v0), Some(&v1), Some(&n0), Some(&n1)) = (along.get(i), along.get(i + 1), walk_normals.get(i), walk_normals.get(i + 1)) else {
+                break;
+            };
+            let Some(ends) = rails.iter().map(|r| r.anchors.get(i).zip(r.anchors.get(i + 1))).collect::<Option<Vec<_>>>() else {
+                break;
+            };
+            let mut cursors: Vec<(usize, f64)> = ends.iter().map(|(a0, _)| a0.at).collect();
+            for s in 1..steps {
+                let f = at(s);
+                let Ok(plain_here) = plain_in(&across, v0 + f * (v1 - v0)) else { break 'walk };
+                let Ok(station) = curves_of(&plain_here) else { break 'walk };
+                let Some(normal) = station_normal(n0, n1, f) else { break 'walk };
+                for ((r, (a0, a1)), cursor) in rails.iter().zip(&ends).zip(cursors.iter_mut()) {
+                    let g = interpolate_g(a0.g, a1.g, f, n, closed);
+                    let Ok(anchor) = wire_point(&station, g) else { break 'walk };
+                    let Some((_, hit_at)) = crate::sweep_path::rail_crossing(&r.pts, anchor, normal, *cursor, tol) else {
+                        missed = true;
+                        break 'walk;
+                    };
+                    *cursor = hit_at;
+                }
+            }
+        }
+        missed
+    };
+    let by_middles = (heads_against && misses_crossing)
+        .then(|| sections.iter().map(|s| centroid(&s.curves).map(|m| vec![m])).collect::<Option<Vec<_>>>())
+        .flatten()
+        .and_then(|middles| cad_geom::polyline::row_spacing(&middles));
+    if let Some(spacing) = &by_middles {
+        along.clone_from(spacing);
+        across = across_at(&along)?;
+    }
+    let plain = |v: f64| plain_in(&across, v);
+    let middle = |v: f64| middle_in(&across, v);
+    let normals = if by_middles.is_some() {
+        // The sections numbered, so that each takes the rails' direction where they cross it.
+        let numbered: Vec<f64> = (0..count).map(|i| i as f64).collect();
+        section_normals(sections, |i| crossing.get(i as usize).copied().flatten(), &numbered)
+    } else {
+        section_normals(sections, |v| middle(v).ok().map(|(_, d)| d), &along)
+    };
     let mut out = Vec::with_capacity(count + spans * per);
     let mut out_along = Vec::with_capacity(count + spans * per);
     for i in 0..spans {
@@ -476,7 +551,7 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
         let guided = |f: f64, cursors: &mut [(usize, f64)]| -> Result<Guided> {
             let station = curves_of(&plain(v0 + f * (v1 - v0))?)?;
             // The station's plane turns from one section's to the next's.
-            let normal = n0.lerp(n1, f).normalized().ok_or_else(|| fail("section planes"))?;
+            let normal = station_normal(n0, n1, f).ok_or_else(|| fail("section planes"))?;
             let mut pairs = Vec::with_capacity(rails.len());
             let mut gs = Vec::with_capacity(rails.len());
             for ((r, (a0, a1)), cursor) in rails.iter().zip(&ends).zip(cursors.iter_mut()) {
@@ -499,8 +574,6 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
         };
         // Each rail's track: where it meets the stations at fine, even steps through the span,
         // from section to section. The steps' grid holds the even stations.
-        let steps = TRACK_STEPS * (per + 1);
-        let at = |s: usize| if s.is_multiple_of(TRACK_STEPS) { (s / TRACK_STEPS) as f64 / (per + 1) as f64 } else { s as f64 / steps as f64 };
         let mut cursors = start.clone();
         let mut tracks: Vec<Vec<Vec3>> = ends.iter().map(|(a0, _)| vec![a0.on]).collect();
         for s in 1..steps {
@@ -538,7 +611,17 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
             let ends = sections.get(i).zip(sections.get(i + 1)).ok_or_else(|| fail("sections"))?;
             // An open sheet keeps its stations as they come: turned about the planes' normal, the
             // skin through them swings past a section (#38029).
-            out.extend(if closed { unfolded(ends, (n0, n1), tol, turned)? } else { turned(None)? });
+            let made = if closed { unfolded(ends, (n0, n1), tol, turned)? } else { turned(None)? };
+            // Where the middles are used, stations that fold back over each other stay refused
+            // (#40111): a loft whose walls would cross is not built. On parallel planes that is
+            // `loft_stations_fold_back`. The same stations also fold when a middle comes onto its
+            // rail or across it, which that check does not see once the planes have turned.
+            if by_middles.is_some()
+                && (stations_fold_back(ends, &made, (n0, n1), tol)? || stations_meet_the_rail(ends, &rails, &stations, &made, (v0, v1)))
+            {
+                return Err(KernelError::Invalid(format!("the loft stations fold back between sections {} and {}", i + 1, i + 2)));
+            }
+            out.extend(made);
         }
         out_along.extend(stations.iter().map(|(v, _)| *v));
     }
@@ -581,6 +664,48 @@ fn unfolded(
         Ok(kept) if folds(&kept)? == LoftFold::Nowhere => Ok(kept),
         _ => Ok(stations),
     }
+}
+
+/// Whether a span's sections and stations (`stations` between `ends`) fold back along the span,
+/// along the planes' normal where the two planes are parallel. `loft_stations_fold_back` answers
+/// that for a span (#40111). Where the planes are not parallel the check does not apply: a point
+/// of a turned station can stand behind the same point of the station before it along the loft
+/// while the stations still run on, as they do on the loft of #40111.
+fn stations_fold_back(ends: (&Section, &Section), stations: &[Vec<CurveN<4>>], normals: (Vec3, Vec3), tol: f64) -> Result<bool> {
+    let arr = |p: Vec3| [p.x, p.y, p.z];
+    let normal = match (ends.0.plane, ends.1.plane) {
+        (Some(a), Some(b)) => solidcore_ops::sweep::railed::loft_span_normal((arr(a.origin), arr(normals.0)), (arr(b.origin), arr(normals.1)), tol),
+        _ => None,
+    };
+    let Some(normal) = normal else { return Ok(false) };
+    let rows: Vec<Vec<solidcore_ops::sweep::LoftCurve>> = std::iter::once(&ends.0.curves)
+        .chain(stations)
+        .chain(std::iter::once(&ends.1.curves))
+        .map(|row| row.iter().map(loft_curve).collect())
+        .collect();
+    let fold =
+        solidcore_ops::sweep::railed::loft_stations_fold_back(&rows, normal, tol).map_err(|e| KernelError::Failed(format!("loft rails: {e}")))?;
+    Ok(fold == LoftFold::Back)
+}
+
+/// Whether a middle-spaced station has folded onto its rail or across it: its middle stands
+/// nearer the rail than a third of the way the section middles stand off it. A station that
+/// still follows the rail keeps its middle about as far off as the sections do. The guided
+/// point stays on the rail either way, so the distance is taken to the rail itself.
+fn stations_meet_the_rail(ends: (&Section, &Section), rails: &[Rail], stations: &[(f64, Guided)], made: &[Vec<CurveN<4>>], span: (f64, f64)) -> bool {
+    let (Some(m0), Some(m1)) = (centroid(&ends.0.curves), centroid(&ends.1.curves)) else { return false };
+    let (v0, v1) = span;
+    let dv = v1 - v0;
+    rails.iter().any(|rail| {
+        let d0 = cad_geom::vec_geom::polyline_distance(m0, &rail.pts);
+        let d1 = cad_geom::vec_geom::polyline_distance(m1, &rail.pts);
+        stations.iter().zip(made).any(|((v, _), row)| {
+            let Some(mid) = centroid(row) else { return false };
+            let f = if dv != 0.0 { (v - v0) / dv } else { 0.0 };
+            let expect = d0 + f * (d1 - d0);
+            expect > 0.0 && cad_geom::vec_geom::polyline_distance(mid, &rail.pts) < expect / 3.0
+        })
+    })
 }
 
 /// A station of the plain loft before the rails move it: its curves, each guided point of it

@@ -538,6 +538,169 @@ fn arcs_of_different_turns_take_rails() {
     assert!(worst < 1e-6, "the rail is {worst} mm off the loft");
 }
 
+/// A circle of diameter `d` square to the arc of radius 40 about the y axis, at `deg` along it,
+/// touching it from the inside.
+fn on_arc(deg: f64, d: f64) -> (Plane, Loop2) {
+    let a = deg * PI / 180.0;
+    let out = Vec3::new(a.det_cos(), 0.0, a.det_sin());
+    (Plane { origin: out * 40.0, x: out * -1.0, y: Vec3::Y }, Loop2::circle(Vec2::new(0.5 * d, 0.0), 0.5 * d))
+}
+
+/// A rail that runs on steadily from section to section is taken although the sections' sizes
+/// change sharply along it (#40111): an arc of radius 40 from 0° to 120°, with circles of
+/// diameter 28, 16, 28 and 3 at 0°, 15°, 105° and 120° touching it from the inside. Spaced by
+/// their vertices (opposite the rail), the plain loft through the four swings back past the
+/// small circle at 120°; spaced by their middles and faced along the rail it runs on. The rail
+/// lies on the loft, and the loft stays between its end sections' planes (z = 0 at 0°, x = -20 at
+/// 120° on the rail) and inside the rail (x ≤ 40, z ≤ 40), given in either order.
+#[test]
+fn a_rail_along_sections_of_very_different_sizes_takes_the_loft() {
+    let arc: Vec<Vec3> = (0..=240).map(|i| f64::from(i) * PI / 360.0).map(|a| Vec3::new(40.0 * a.det_cos(), 0.0, 40.0 * a.det_sin())).collect();
+    let sections = [on_arc(0.0, 28.0), on_arc(15.0, 16.0), on_arc(105.0, 28.0), on_arc(120.0, 3.0)];
+    let mut reversed = sections.clone();
+    reversed.reverse();
+    for sections in [sections, reversed] {
+        let b = loft_with_rails(&sections, std::slice::from_ref(&arc), RailFit::Scale).unwrap();
+        let worst = arc.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+        assert!(worst < 1e-2, "the rail is {worst} mm off the loft");
+        let m = measure(&b).unwrap();
+        let (lo, hi) = (m.bbox.min, m.bbox.max);
+        assert!(lo.z > -1e-6 && lo.x > -20.0 - 1e-6 && hi.x < 40.0 + 1e-6 && hi.z < 40.0 + 1e-3, "{:?}", m.bbox);
+    }
+}
+
+/// A circle of `radius` on the sketch plane `origin` / `x`, touching the plane's origin (the
+/// rail) from the inside, as the review scripts draw it.
+fn circle_on(origin: Vec3, x: Vec3, radius: f64) -> (Plane, Loop2) {
+    (Plane { origin, x, y: Vec3::Y }, Loop2::circle(Vec2::new(radius, 0.0), radius))
+}
+
+/// The three-point arc in the XZ plane as a rail polyline (chords within 0.01 mm).
+fn xz_arc(start: [f64; 2], through: [f64; 2], end: [f64; 2]) -> Vec<Vec3> {
+    let p = |x: f64, z: f64| Vec3::new(x, 0.0, z);
+    let (a, mid, b) = (p(start[0], start[1]), p(through[0], through[1]), p(end[0], end[1]));
+    let (vb, vc) = (mid - a, b - a);
+    let n = vb.cross(vc);
+    let axis = n.normalized().unwrap();
+    let center = a + (n.cross(vb) * vc.len2() + vc.cross(n) * vb.len2()) * (0.5 / n.len2());
+    let (u, v) = (a - center, b - center);
+    let mut angle = u.cross(v).dot(axis).det_atan2(u.dot(v));
+    if angle <= 0.0 {
+        angle += 2.0 * PI;
+    }
+    crate::path_polyline(&[crate::PathSeg::Arc { a, center, axis, angle }]).unwrap()
+}
+
+/// A loft along an arc whose sections' sizes change sharply, from the review of #40168: main
+/// builds it at 2,699,491 mm³. Spacing by the middles wherever the plain loft heads against the
+/// rail made a wall that crossed itself (119,246 mm³). The stations of the vertex spacing still
+/// meet the rail in order, so the loft keeps main's volume.
+#[test]
+fn a_loft_main_builds_keeps_its_volume_when_the_plain_loft_heads_against_the_rail() {
+    let sections = [
+        circle_on(Vec3::new(107.6664308313631, 0.0, 215.09865474250483), Vec3::new(-0.4476030216652661, 0.0, -0.8942323719236087), 87.36),
+        circle_on(Vec3::new(228.38145761907901, 0.0, 75.50762488507247), Vec3::new(-0.9494531371874907, 0.0, -0.31390880886784933), 30.24),
+        circle_on(Vec3::new(238.96130893549872, 0.0, 27.513350065616216), Vec3::new(-0.993436887567551, 0.0, -0.11438160000671911), 80.76),
+        circle_on(Vec3::new(240.54, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), 6.45),
+    ];
+    let rail = xz_arc([240.54, 0.0], [204.6430732668175, 126.41480990735205], [107.6664308313631, 215.09865474250483]);
+    let b = loft_with_rails(&sections, std::slice::from_ref(&rail), RailFit::Scale).unwrap();
+    let v = measure(&b).unwrap().volume;
+    assert!(close(v, 2_699_491.0, 1e-4), "volume {v} vs 2,699,491");
+}
+
+/// Two lofts main refuses for a rail turning back, from the review of #40168: spaced by the
+/// middles they built with far too little volume (2,485,934 mm³ and 3,000,012 mm³) where a tube
+/// with the same diameters is about 11,175,000 and 9,264,000. Each is refused, or builds without
+/// the walls crossing (a volume near that tube).
+#[test]
+fn a_loft_that_would_cross_itself_when_spaced_by_the_middles_is_refused_or_sound() {
+    let cases = [
+        (
+            [
+                circle_on(Vec3::new(37.14963042352605, 0.0, 390.09507118059753), Vec3::new(-0.09480332369602931, 0.0, -0.995496021999177), 108.12),
+                circle_on(Vec3::new(373.26211735189065, 0.0, 119.28810229852535), Vec3::new(-0.952539471627343, 0.0, -0.304415103094282), 77.82),
+                circle_on(Vec3::new(385.4276975331208, 0.0, 70.7089073194965), Vec3::new(-0.983585202707908, 0.0, -0.18044431000739167), 97.23),
+                circle_on(Vec3::new(391.86, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), 22.86),
+            ],
+            xz_arc([391.86, 0.0], [289.9238811979473, 263.62549708083725], [37.14963042352605, 390.09507118059753]),
+            11_175_000.0,
+            2_485_934.0,
+        ),
+        (
+            [
+                circle_on(Vec3::new(381.72, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), 85.35),
+                circle_on(Vec3::new(161.23713285768477, 0.0, 345.9952967712615), Vec3::new(-0.4223963451160137, 0.0, -0.9064112353852601), 81.27),
+                circle_on(Vec3::new(87.0852929487036, 0.0, 371.65348128604757), Vec3::new(-0.22813919351541337, 0.0, -0.973628526894183), 89.52),
+                circle_on(Vec3::new(32.73810435475186, 0.0, 380.3135218780124), Vec3::new(-0.08576470804451394, 0.0, -0.9963154193597725), 19.56),
+            ],
+            xz_arc([381.72, 0.0], [281.2533978410714, 258.08270884127836], [32.73810435475186, 380.3135218780124]),
+            9_264_000.0,
+            3_000_012.0,
+        ),
+    ];
+    for (sections, rail, tube, crossed) in cases {
+        match loft_with_rails(&sections, std::slice::from_ref(&rail), RailFit::Scale) {
+            Err(e) => assert!(e.to_string().contains("fold back"), "{e}"),
+            Ok(b) => {
+                let v = measure(&b).unwrap().volume;
+                assert!((v - crossed).abs() > 1.0, "built at the crossed volume {v}");
+                assert!(v > 0.7 * tube && v < 1.3 * tube, "volume {v} is not near the tube {tube}");
+                assert!(!b.is_inside_out(), "the loft is inside out");
+                assert!(matches!(crate::validity::crossing(&b), Ok(None)), "an edge runs through a face");
+                let planes: Vec<Plane> = sections.iter().map(|(p, _)| *p).collect();
+                assert_eq!(crate::validity::crosses_between(&b, &planes, 24), Ok(false), "the walls cross");
+            }
+        }
+    }
+}
+
+/// A rectangle on `plane` from `p0` to `p1`, as the review scripts draw it.
+fn rect_on(origin: Vec3, x: Vec3, p0: Vec2, p1: Vec2) -> (Plane, Loop2) {
+    let plane = Plane { origin, x, y: Vec3::Y };
+    (plane, Loop2::polygon(&[p0, Vec2::new(p1.x, p0.y), p1, Vec2::new(p0.x, p1.y)]))
+}
+
+/// A loft of rectangles along two arcs that main builds at 120,067.61 mm³, from the review of
+/// #40168: this head refused it ("loft walls cross between sections"). Spacing by the middles
+/// only where the vertex walk finds no crossing keeps main's volume.
+#[test]
+fn a_loft_of_rectangles_main_builds_keeps_its_volume() {
+    let mut rail = xz_arc([67.42849949625553, 0.0], [60.70904760059434, 29.34304148763898], [41.88991892045265, 52.8378390659046]);
+    let second = xz_arc([41.88991892045265, 52.8378390659046], [29.09518035429813, 66.15252261304099], [20.314564864312388, 82.39711939331377]);
+    rail.extend(second.into_iter().skip(1));
+    let sections = [
+        rect_on(Vec3::new(67.428499496, 0.0, 0.0), Vec3::X, Vec2::new(0.0, -18.794758565), Vec2::new(37.589517129, 18.794758565)),
+        rect_on(
+            Vec3::new(63.664526737, 0.0, 22.213297362),
+            Vec3::new(0.944178311, 0.0, 0.329434846),
+            Vec2::new(0.0, -3.556963907),
+            Vec2::new(7.113927814, 3.556963907),
+        ),
+        rect_on(
+            Vec3::new(60.811414089, 0.0, 29.13030142),
+            Vec3::new(0.901865154, 0.0, 0.432017643),
+            Vec2::new(0.0, -12.288959639),
+            Vec2::new(24.577919279, 12.288959639),
+        ),
+        rect_on(
+            Vec3::new(26.621507825, 0.0, 69.779839004),
+            Vec3::new(0.843777268, 0.0, 0.536693509),
+            Vec2::new(0.0, -20.54808271),
+            Vec2::new(41.096165419, 20.54808271),
+        ),
+        rect_on(
+            Vec3::new(20.314564864, 0.0, 82.397119393),
+            Vec3::new(0.935697126, 0.0, 0.352804319),
+            Vec2::new(0.0, -7.282473243),
+            Vec2::new(14.564946485, 7.282473243),
+        ),
+    ];
+    let b = loft_with_rails(&sections, std::slice::from_ref(&rail), RailFit::Scale).unwrap();
+    let v = measure(&b).unwrap().volume;
+    assert!(close(v, 120_067.61, 1e-4), "volume {v} vs 120,067.61");
+}
+
 /// A section on the plane through the origin with axes `x` and `y` (normal x × y), with no curves:
 /// enough for the normals.
 fn facing(x: Vec3, y: Vec3) -> crate::loft_rails::Section {
