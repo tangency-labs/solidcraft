@@ -913,6 +913,8 @@ pub fn menu_edit(app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInp
         MenuEdit::Undo if widget => raw.events.extend(shortcut(egui::Key::Z, false)),
         MenuEdit::Redo if widget => raw.events.extend(shortcut(egui::Key::Z, true)),
         MenuEdit::SelectAll if widget => raw.events.extend(shortcut(egui::Key::A, false)),
+        // Behind a card asking a question, as their keys: nothing reaches the design.
+        MenuEdit::Undo | MenuEdit::Redo | MenuEdit::SelectAll if crate::ui_kit::Container::modal_input_blocked(ctx) => {}
         MenuEdit::Undo => crate::toolbar::FileAction::Undo.run(app),
         MenuEdit::Redo => crate::toolbar::FileAction::Redo.run(app),
         MenuEdit::SelectAll => app.start("select.all"),

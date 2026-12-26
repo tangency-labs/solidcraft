@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use solidcraft_ui_egui::{
     SolveApp,
     toolbar::FileAction,
-    ui_kit::Item,
+    ui_kit::{Container, Item},
     window_chrome::native_menu::{self, EditLabels, MenuBar},
 };
 
@@ -142,6 +142,33 @@ fn entry_of(id: &str, params: Option<&Value>) -> Option<Entry> {
     FIXED.iter().cloned().chain(INSERTS.map(|(_, a)| a)).chain(EXPORTS.map(|(_, a)| a)).find(|a| id_of(a) == wanted).map(Entry::File)
 }
 
+/// Whether a card asking a question ("Save changes?", "Revert?") keeps `entry` from running. No
+/// shortcut or click in the window reaches what is behind such a card, so the menu bar's don't
+/// either. Quit stays, as the window's close button does.
+fn behind_card(ctx: &egui::Context, entry: &Entry) -> bool {
+    *entry != Entry::File(FileAction::Quit) && Container::modal_input_blocked(ctx)
+}
+
+/// Run the entry chosen in the menu, or by its key.
+fn run_entry(app: &mut SolveApp, ctx: &egui::Context, entry: Entry) {
+    if behind_card(ctx, &entry) {
+        return;
+    }
+    match entry {
+        Entry::Help(item) => solidcraft_ui_egui::help::run(app, ctx, item),
+        Entry::File(action) => action.run(app),
+    }
+}
+
+/// Whether the menu shows `entry` enabled. `focus`: a widget has keyboard focus.
+fn entry_enabled(app: &SolveApp, ctx: &egui::Context, entry: &Entry, focus: bool) -> bool {
+    !behind_card(ctx, entry)
+        && match entry {
+            Entry::File(action) => action.menu_enabled(app, focus),
+            Entry::Help(item) => solidcraft_ui_egui::help::available(app, item),
+        }
+}
+
 /// The entries with a key, as menu accelerators.
 const SHORTCUTS: [(FileAction, &str); 6] = [
     (FileAction::Settings, "Cmd+,"),
@@ -252,8 +279,7 @@ impl NativeMenu {
     pub fn raw_input_hook(&mut self, app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
         for (id, params) in self.menu.events() {
             match entry_of(&id, params.as_ref()) {
-                Some(Entry::Help(item)) => solidcraft_ui_egui::help::run(app, ctx, item),
-                Some(Entry::File(action)) => action.run(app),
+                Some(entry) => run_entry(app, ctx, entry),
                 None => log::warn!("native menu: no entry `{id}`"),
             }
         }
@@ -275,21 +301,19 @@ impl NativeMenu {
 
     fn update(&self, app: &SolveApp, ctx: &egui::Context) {
         let focus = ctx.egui_wants_keyboard_input();
-        self.menu.update(|id, params| match entry_of(id, params) {
-            Some(Entry::File(action)) => action.menu_enabled(app, focus),
-            Some(Entry::Help(item)) => solidcraft_ui_egui::help::available(app, item),
-            None => false,
-        });
+        self.menu.update(|id, params| entry_of(id, params).is_some_and(|entry| entry_enabled(app, ctx, &entry, focus)));
         // The Edit menu's entries are the system's: winit's view answers them, greyed as here.
         let edit = solidcraft_ui_egui::edit_clipboard::edit_menu(app, ctx);
+        // Behind a card these act only in the card's own fields, as their keys do.
+        let reaches = focus || !Container::modal_input_blocked(ctx);
         winit::platform::macos::set_edit_actions(winit::platform::macos::EditActions {
-            undo: FileAction::Undo.menu_enabled(app, focus),
-            redo: FileAction::Redo.menu_enabled(app, focus),
+            undo: reaches && FileAction::Undo.menu_enabled(app, focus),
+            redo: reaches && FileAction::Redo.menu_enabled(app, focus),
             cut: edit.cut,
             copy: edit.copy,
             paste: edit.paste,
             paste_text: edit.paste_text,
-            select_all: edit.select_all,
+            select_all: reaches && edit.select_all,
         });
     }
 
@@ -413,6 +437,31 @@ mod tests {
         assert_eq!(bar.menus.iter().filter(|m| m.id == native_menu::EDIT).count(), 1, "one Edit menu");
         let l = &bar.edit_labels;
         assert_eq!([l.undo.as_str(), &l.redo, &l.cut, &l.copy, &l.paste, &l.select_all], ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"]);
+    }
+
+    #[test]
+    fn a_card_asking_a_question_keeps_the_menu_bar_from_what_is_behind_it() {
+        use solidcraft_ui_egui::scenario::Harness;
+        let mut h = Harness::new();
+        h.app.preferences.ai_features = true;
+        h.app.agent_chat.open = false;
+        h.app.run("parameters.add", json!({"name": "width", "expression": "12 mm"})).unwrap();
+        assert_eq!(h.call("ui.documents", json!({"action": "close"}))["ok"], true);
+        h.frames(2);
+        assert!(h.app.docs.closing.is_some(), "the Save changes? card is up");
+        let ctx = h.ctx.clone();
+        for action in [FileAction::AgentChat, FileAction::ClearRecent, FileAction::Export("json")] {
+            assert!(!entry_enabled(&h.app, &ctx, &Entry::File(action.clone()), false), "{action:?} is greyed");
+        }
+        run_entry(&mut h.app, &ctx, Entry::File(FileAction::AgentChat));
+        assert!(!h.app.agent_chat.open, "Agent Chat did not open behind the card");
+        let quit = Entry::File(FileAction::Quit);
+        assert!(entry_enabled(&h.app, &ctx, &quit, false), "Quit stays, as the close button does");
+        // Answered, the menu works again.
+        assert_eq!(h.call("ui.documents", json!({"answer": "cancel"}))["ok"], true);
+        h.frames(2);
+        run_entry(&mut h.app, &ctx, Entry::File(FileAction::AgentChat));
+        assert!(h.app.agent_chat.open);
     }
 
     /// The entries whose ids are control actions do over the control channel what they do in
