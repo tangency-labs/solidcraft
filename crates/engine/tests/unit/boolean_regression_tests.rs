@@ -7651,6 +7651,90 @@ fn a_whole_surface_trims_a_closed_revolved_surface() {
     assert!((volume - 800.0 * PI).abs() < 800.0 * PI * 1e-9, "{volume}");
 }
 
+/// The ring of radii 10 and 20 and height 10 round Y, `Ring`, as a surface body that closes on
+/// itself: made in the design, and read from the STEP file of that one.
+fn closed_ring_drawn_and_read() -> (Session, Session) {
+    let mut drawn = crate::session();
+    let mut run = |cmd: &str, p: serde_json::Value| drawn.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+    run("sketch.create", json!({"plane": "XY", "name": "P"}));
+    run("sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+    run("sketch.finish", json!({}));
+    run("surface.revolve", json!({"sketch": "P", "axis": "y", "body_name": "Ring"}));
+    let step = {
+        let state = drawn.model.state();
+        let ring = state.body("Ring").unwrap().exchange_body().unwrap();
+        solidcraft_kernel::step_export(&[ring.as_ref()], "SolidCraft").unwrap()
+    };
+    let mut read = Session::default();
+    let import = json!({"feature": {"type": "import", "name": "Ring", "file": "ring.step", "body_names": ["Ring"], "step": step}});
+    read.execute("timeline.add", &import).unwrap();
+    (drawn, read)
+}
+
+/// `Ring` is a closed surface body of `area`, with no volume and no mass.
+fn assert_ring_is_a_closed_surface(s: &mut Session, area: f64, what: &str) {
+    {
+        let state = s.model.state();
+        let ring = state.body("Ring").unwrap();
+        assert!(ring.is_surface() && ring.is_closed_sheet() && !ring.is_closed(), "{what}: a closed surface body");
+    }
+    let m = s.execute("inspect.measure", &json!({"bodies": ["Ring"]})).unwrap();
+    let got = &m["bodies"][0];
+    assert!((got["area_mm2"].as_f64().unwrap() - area).abs() < area * 1e-9, "{what}: {got}");
+    assert_eq!(got["closed"].as_bool(), Some(false), "{what}: {got}");
+    assert!(got["volume_mm3"].is_null() && got["mass_g"].is_null(), "{what}: {got}");
+}
+
+/// Offset Face leaves a surface body that closes on itself a surface body, read from a STEP file
+/// as much as made in the design (#40402: the one read became a solid). The ring of radii 10 and
+/// 20 and height 10 has 2π·(10 + 20)·10 + 2·300π = 1200π of area, and 1320π with an end moved out
+/// by 2. It has no volume, before or after, nor when the design is opened again; Stitch still
+/// makes the solid of 300π·12 = 3600π.
+#[test]
+fn offset_face_leaves_an_imported_closed_surface_a_surface() {
+    use std::f64::consts::PI;
+    let (mut drawn, mut read) = closed_ring_drawn_and_read();
+    for (s, what) in [(&mut drawn, "made in the design"), (&mut read, "read from STEP")] {
+        assert_ring_is_a_closed_surface(s, 1200.0 * PI, what);
+        s.execute("solid.offset_face", &json!({"body": "Ring", "faces": [[15, 10, 0]], "distance": 2})).unwrap();
+        assert_ring_is_a_closed_surface(s, 1320.0 * PI, what);
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_ring_is_a_closed_surface(&mut again, 1320.0 * PI, what);
+        s.execute("surface.stitch", &json!({"bodies": ["Ring"]})).unwrap();
+        assert!(s.model.state().body("Ring").unwrap().is_closed(), "{what}: stitched");
+        let volume = volume(s, "Ring");
+        assert!((volume - 3600.0 * PI).abs() < 3600.0 * PI * 1e-9, "{what}: {volume}");
+    }
+}
+
+/// Transform Face, Draft and Reverse Normal leave it a surface body too (#40402). Transform Face
+/// moves the end out by 2, to 1320π. Draft turns the outer wall by 2° about the end at y = 0, so
+/// the wall is a cone from radius 20 to r = 20 - 10·tan 2°: the bore 200π, the ends 300π and
+/// π(r² - 100), the wall π(20 + r)·10/cos 2°.
+#[test]
+fn face_edits_leave_an_imported_closed_surface_a_surface() {
+    use std::f64::consts::PI;
+    let (sin, cos) = 2f64.to_radians().sin_cos();
+    let r = 20.0 - 10.0 * sin / cos;
+    let drafted = PI * (200.0 + 300.0 + (r * r - 100.0) + (20.0 + r) * 10.0 / cos);
+    for (command, params, area) in [
+        ("solid.transform_face", json!({"body": "Ring", "face": [15, 10, 0], "translate": [0, 2, 0]}), 1320.0 * PI),
+        ("solid.draft", json!({"body": "Ring", "faces": [[20, 5, 0]], "angle": "2 deg", "neutral": "XZ"}), drafted),
+    ] {
+        let (mut drawn, mut read) = closed_ring_drawn_and_read();
+        for (s, what) in [(&mut drawn, "made in the design"), (&mut read, "read from STEP")] {
+            let what = format!("{command}, {what}");
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_ring_is_a_closed_surface(s, area, &what);
+        }
+    }
+    let (_, mut read) = closed_ring_drawn_and_read();
+    read.execute("surface.reverse_normal", &json!({"body": "Ring"})).unwrap();
+    let state = read.model.state();
+    let ring = state.body("Ring").unwrap();
+    assert!(ring.is_surface() && ring.is_closed_sheet() && !ring.is_closed(), "turned over: a closed surface body");
+}
+
 /// A mutual trim of three takes a closed surface too: the can, the flat square at z = -8 and an
 /// upright one at x = 0 that stands on it. The can keeps half its top and half of 8 of its wall,
 /// 50π + 80π = 130π, the flat square half its disc inside, 50π, and the upright one the 20 by 8
