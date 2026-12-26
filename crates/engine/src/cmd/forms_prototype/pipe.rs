@@ -542,6 +542,53 @@ mod tests {
         flat(&s, 2.0, [(Vec3::ZERO, Vec3::Y), (Vec3::new(100.0, 100.0, 0.0), Vec3::X)]);
     }
 
+    // An arc of 120° of radius 4 about the sketch's origin, from (4, 0), where it runs along the
+    // sketch's Y, to (-2, 3.464102), where it runs along (-0.866025, -0.5), sampled as one piece:
+    // the chord lies 60° off the arc at both ends, on the limit up to which a flat end turns
+    // square to the arc. There the limit's cosine read as a half or a rounding less, by the
+    // plane the sketch lies in, and a flat end turned in one plane and not in another. It turns
+    // in each: the ring of radius 2 about each flat end lies square to the arc there, and the
+    // finished body has one area in all planes (a flat start alone 93.98 mm2, both flat 90.93).
+    #[test]
+    fn form_pipe_flat_ends_on_an_arc_of_120_degrees_in_one_piece_turn_in_every_plane() {
+        let planes = [
+            ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            (
+                [-7883.707245, 3717.445933, -8247.894022],
+                [0.6682900640667584, 0.6493308282808826, -0.3629846631935171],
+                [0.1666370957109258, 0.34487897660935435, 0.9237372839860434],
+            ),
+            ([1234.5, -678.9, 4321.0], [0.6, 0.8, 0.0], [0.0, 0.0, 1.0]),
+            ([-9000.25, 7000.5, 3000.125], [0.0, 0.6, 0.8], [1.0, 0.0, 0.0]),
+        ];
+        for ends in [["flat", "soft"], ["flat", "flat"]] {
+            let mut areas = Vec::new();
+            for (origin, x, y) in planes {
+                let plane = json!({"origin":origin,"x_dir":x,"y_dir":y});
+                let [o, x, y] = [origin, x, y].map(|a| Vec3::new(a[0], a[1], a[2]));
+                let mut s = Session::default();
+                let sketch = s.execute("sketch.create", &json!({"plane":plane,"name":"Arc"})).unwrap()["sketch"].as_u64().unwrap();
+                s.execute("sketch.arc.center_point", &json!({"center":[0,0],"start":[4,0],"end":[-2.0,3.4641016151377544],"clockwise":false}))
+                    .unwrap();
+                s.execute("sketch.finish", &json!({})).unwrap();
+                s.execute("form.pipe", &json!({"sketch":sketch,"diameter":4,"section_density":3,"path_samples":1,"start":ends[0],"end":ends[1]}))
+                    .unwrap();
+                let flat = [(o + x * 4.0, y), (o + x * -2.0 + y * 3.4641016151377544, x * -0.8660254037844386 + y * -0.5)];
+                for ((centre, normal), end) in flat.into_iter().zip(ends) {
+                    if end == "flat" {
+                        let points = ring(&s, centre, 2.0);
+                        assert_eq!(points.len(), 24, "{o:?} {ends:?}");
+                        assert!(off_plane(&points, centre, normal) < 1e-7, "{o:?} {ends:?}: {points:?}");
+                    }
+                }
+                finished(&mut s).unwrap();
+                let m = measured(&mut s);
+                areas.push(m["bodies"][0]["area_mm2"].as_f64().unwrap());
+            }
+            assert!(areas.iter().all(|a| (a - areas[0]).abs() < 0.01), "{ends:?}: {areas:?}");
+        }
+    }
+
     // A control point spline on four points, its two middle ones dragged onto its start or onto
     // its end: the straight line from the origin to (100, 100, 0), along (1, 1, 0). The end they
     // lie on reads as the sketch's X, 45° off the line, and a flat end square to X was tilted by

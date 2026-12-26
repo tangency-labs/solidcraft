@@ -47,6 +47,15 @@ pub struct Sweep {
 /// stays square to its piece. A quarter arc sampled as one piece has its ends at 45.
 const END_TURN_COSINE: f64 = 0.5;
 
+/// How far below [`END_TURN_COSINE`] the cosine may read for an end still to turn. An end
+/// exactly at the limit turns: there the tube is left half its diameter wide, which is what the
+/// limit allows, and it is a case one draws, an arc of 120 degrees sampled as one piece, whose
+/// ends are both 60 degrees off it. The cosine of two unit directions is rounded by a few 1e-16
+/// from coordinates near the origin and by about 1e-12 for a piece of a few mm 12 m from it, so
+/// without slack the rounding of the plane a path lies in decided whether such an end turns.
+/// 1e-9 is far above that rounding and is 7e-8 of a degree.
+const END_TURN_SLACK: f64 = 1e-9;
+
 /// Sweep a sampled path. A closed path has no ends, and neither `ends` nor
 /// `directions` is read. An open path finishes each end as `ends` says; an open
 /// one is left for a junction to attach to it. An end with one of `directions`,
@@ -334,7 +343,8 @@ fn apart([a, b]: [Vec3; 2], [(_, _, s), (_, _, t)]: [Frame; 2], radius: f64) -> 
 
 /// An end's `frame`, square to the path's piece there, carried the shortest way to sit square to
 /// `along`, the curve's own direction there, either way round and of any length. The frame as it
-/// is where `along` has no length or its line lies more than [`END_TURN_COSINE`] off the piece.
+/// is where `along` has no length or its line lies more than [`END_TURN_COSINE`] off the piece;
+/// at that limit, within [`END_TURN_SLACK`], the end turns.
 fn squared(frame: Frame, along: Vec3) -> Result<Frame> {
     let (up, _, piece) = frame;
     let Some(along) = <Vec3 as VecExt>::normalized(along) else {
@@ -345,7 +355,7 @@ fn squared(frame: Frame, along: Vec3) -> Result<Frame> {
     } else {
         along
     };
-    if tangent.dot(piece) < END_TURN_COSINE {
+    if tangent.dot(piece) < END_TURN_COSINE - END_TURN_SLACK {
         return Ok(frame);
     }
     let up = transport(up, piece, tangent)?;
@@ -834,6 +844,34 @@ mod end_shapes {
             assert_eq!(cage.points, plain.points, "{start:?}");
             assert_eq!(cage.faces, plain.faces, "{start:?}");
         }
+    }
+
+    /// A straight path along +X and a start direction (c, √(1 - c²), 0), whose cosine to the
+    /// path is c. An end at the limit of 60°, c = 0.5, turns, and so does one whose cosine
+    /// reads a rounding short of it, 0.5 - 1e-12: its ring lies in the plane through the
+    /// start square to the direction. 0.5 - 1e-8, ten times the slack and 6.6e-7° past the
+    /// limit, does not, and the end is built as without a direction.
+    #[test]
+    fn an_end_direction_at_the_limit_of_60_degrees_turns_the_end_whatever_its_rounding() {
+        let path: Vec<_> = (0..4)
+            .map(|i| Vec3::new(10.0 * f64::from(i), 0.0, 0.0))
+            .collect();
+        let shaped = |start: Option<Vec3>| {
+            tube(&path, R, 1, false, [End::Flat, End::Soft], [start, None])
+                .unwrap()
+                .cage
+        };
+        let plain = shaped(None);
+        let towards = |c: f64| Vec3::new(c, (1.0 - c * c).sqrt(), 0.0);
+        for c in [0.5, 0.5 - 1e-12] {
+            let cage = shaped(Some(towards(c)));
+            for p in &cage.points[..8] {
+                assert!(p.dot(towards(c)).abs() < 1e-9, "{c}: {p:?}");
+                assert!((p.len() - R).abs() < 1e-12, "{c}: {p:?}");
+            }
+            assert_ne!(cage.points[..8], plain.points[..8], "{c}");
+        }
+        assert_eq!(shaped(Some(towards(0.5 - 1e-8))).points, plain.points);
     }
 
     /// An arc about (4, 0, 0) from the origin, where it runs along Y, to (4, 4, 0), where it runs
