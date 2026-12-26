@@ -172,7 +172,7 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
             if open.contains(&face) {
                 return Ok(None);
             }
-            Ok(ignored(inset_surface(k, b, face, wall))?.flatten())
+            Ok(ignored(inset_surface(k, b, face, wall, b.tolerance()))?.flatten())
         };
         let Some(moved) = inset(b, at.wall)? else {
             continue;

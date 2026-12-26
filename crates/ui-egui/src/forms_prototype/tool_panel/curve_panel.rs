@@ -131,7 +131,7 @@ fn handles(state: &State) -> Vec<Vec3> {
 /// The handles the pointer can take: as dragged, else those of the preview on screen. The
 /// handles of a curve whose inputs are no longer the panel's wait for the next one.
 fn takeable(state: &State) -> Vec<Vec3> {
-    dragged(state).or_else(|| shown(state).map(|report| places(report, "handles"))).unwrap_or_default()
+    dragged(state).or_else(|| shown_report(state).map(|report| places(report, "handles"))).unwrap_or_default()
 }
 /// The handle within reach of the pointer, the nearest of them.
 fn handle_at(state: &State, proj: &Proj, pos: Pos2) -> Option<usize> {
@@ -307,7 +307,7 @@ mod tests {
         state.curve.as_mut().unwrap().count = "4".into();
         previewed(&mut app, &mut state);
         // The fitted handles of the straight row: at its first, second, fourth and fifth point.
-        let report = shown(&state).unwrap();
+        let report = shown_report(&state).unwrap();
         assert_eq!(report["stations"], json!([0, 1, 3, 4]));
         assert_eq!(report["curve"].as_array().unwrap().len(), 37);
         let fitted = handles(&state);

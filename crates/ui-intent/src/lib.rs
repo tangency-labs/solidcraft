@@ -11,6 +11,7 @@ pub mod hint;
 pub mod host;
 pub mod id;
 pub mod intent;
+pub mod manipulation;
 pub mod module;
 pub mod node;
 pub mod queue;
