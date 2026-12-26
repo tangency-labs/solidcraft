@@ -190,7 +190,8 @@ fn nearest_straight(items: &[Item], point: Vec2, mut band: f64) -> Option<([Vec2
     best
 }
 
-/// A model stroke (including a displayed hidden edge), sketch or centre annotation.
+/// A model stroke (including a displayed hidden edge), sketch or centre annotation, but none of a view
+/// that shows its cut faces alone, which isn't cut again ([`view_near`]).
 /// Only the model picker can tell a projected edge from hatching and break marks.
 /// Look at the current sheet without drawing any missing views on the window thread.
 fn existing_line(app: &mut SolveApp, sheet: u64, parent: Option<u64>, point: Vec2, band: f64) -> Option<(u64, [Vec2; 2])> {
@@ -201,7 +202,7 @@ fn existing_line(app: &mut SolveApp, sheet: u64, parent: Option<u64>, point: Vec
     let accepts = |id| parent.is_none_or(|wanted| id == wanted) && !shown.stale.contains(&id);
     let mut best = None;
     let mut near = band;
-    if let Some(hit) = drawing_scene::line_shown_at(&mut app.session, sheet, point, band).ok()?
+    if let Some(hit) = drawing_scene::line_shown_to_cut_at(&mut app.session, sheet, point, band).ok()?
         && accepts(hit.view)
         && let Some(ends) = straight_ends(&hit.path)
     {
@@ -229,7 +230,8 @@ fn existing_line(app: &mut SolveApp, sheet: u64, parent: Option<u64>, point: Vec
             ObjectKind::CentreMark => Some(drawing.centre_marks.by_id(id).map_or(id, |mark| mark.view)),
             _ => continue,
         };
-        if let Some(owner) = owner.filter(|&owner| accepts(owner) && drawing.view(owner).is_some_and(|view| view.sheet == sheet)) {
+        let cuttable = |owner| drawing.cut_only(owner).is_none() && drawing.view(owner).is_some_and(|view| view.sheet == sheet);
+        if let Some(owner) = owner.filter(|&owner| accepts(owner) && cuttable(owner)) {
             near = distance;
             best = Some((owner, ends));
         }
@@ -526,6 +528,16 @@ mod tests {
             let objects = solidcraft_engine::drawing_scene::build(&h.app.session, &d, sheet).unwrap().objects;
             assert_eq!(objects.iter().filter(|o| o.kind == ObjectKind::View).count(), 2);
             assert_eq!(view_near(Some(&d), &objects, Vec2::new(150.0, 144.0)), Some(front), "{only:?}");
+            // Shift takes the front view's 50 mm top edge there too, though a revolved section's own
+            // 25 mm edge lies on it, and takes no line of a removed one.
+            let (on_top, middle) = (Vec2::new(152.0, 155.0), d.view_centre(sections[0].0).unwrap());
+            drawing_scene::line_at(&mut h.app.session, sheet, on_top, 0.25).unwrap();
+            let (owner, [a, b]) = existing_line(&mut h.app, sheet, None, on_top, 0.25).unwrap();
+            assert!(owner == front && (a.dist(b) - 50.0).abs() < 1e-6, "{only:?}: {a:?} {b:?}");
+            let edge = middle + Vec2::new(2.0, 5.0);
+            assert!(drawing_scene::line_shown_at(&mut h.app.session, sheet, edge, 0.25).unwrap().is_some(), "{only:?}");
+            let taken = existing_line(&mut h.app, sheet, None, edge, 0.25).map(|(owner, _)| owner);
+            assert_eq!(taken, (only == CutOnly::Revolved).then_some(front), "{only:?}");
         }
     }
 
