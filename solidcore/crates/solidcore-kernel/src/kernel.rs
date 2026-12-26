@@ -321,13 +321,28 @@ pub(crate) struct TraceEnds {
     /// Such a trace is closed onto its end point or ends there; else it is left as it is, and noted.
     pub(crate) closed: bool,
     left_short: Arc<AtomicBool>,
+    ran_across: Arc<AtomicBool>,
+}
+
+/// What traces left as they are could have done with their ends closed
+/// ([`Kernel::with_trace_ends_closed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TracesLeft {
+    /// One stopped just short of the point it was to end on, or a corner's tolerance was not grown.
+    pub short: bool,
+    /// One ran on past the place where it leaves across two sides that only touch.
+    pub across: bool,
 }
 
 impl TraceEnds {
-    /// Notes that a trace was left short of the end point it could be closed onto, or ran on past
-    /// the one it could end in.
+    /// Notes that a trace was left short of the end point it could be closed onto.
     pub(crate) fn note_left_short(&self) {
         self.left_short.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that a trace ran on past the place it could end in.
+    pub(crate) fn note_ran_across(&self) {
+        self.ran_across.store(true, Ordering::Relaxed);
     }
 }
 
@@ -3890,16 +3905,20 @@ impl Kernel {
         &mut self,
         closed: bool,
         f: impl FnOnce(&mut Kernel) -> T,
-    ) -> (T, bool) {
+    ) -> (T, TracesLeft) {
         let ends = TraceEnds {
             closed,
-            left_short: Arc::default(),
+            ..TraceEnds::default()
         };
-        let left_short = Arc::clone(&ends.left_short);
+        let noted = ends.clone();
         let held = std::mem::replace(&mut self.caches.trace_ends, ends);
         let out = f(self);
         self.caches.trace_ends = held;
-        (out, left_short.load(Ordering::Relaxed))
+        let left = TracesLeft {
+            short: noted.left_short.load(Ordering::Relaxed),
+            across: noted.ran_across.load(Ordering::Relaxed),
+        };
+        (out, left)
     }
 
     /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).

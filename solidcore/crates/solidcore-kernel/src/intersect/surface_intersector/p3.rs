@@ -582,7 +582,7 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             }
             if !runs_on {
                 if leaves {
-                    k.caches.trace_ends.note_left_short();
+                    k.caches.trace_ends.note_ran_across();
                 }
                 continue;
             }

@@ -1458,7 +1458,7 @@ fn with_joint_sides<T>(mut run: impl FnMut(JointSides) -> (Result<T>, bool)) -> 
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     match run(JointSides::Kept) {
         (Err(e), true)
-            if !in_closed_try() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+            if !in_brief_try() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
         {
             crate::session::note_back(note);
             crate::session::failure_back(failed);
@@ -1578,7 +1578,7 @@ impl ConcaveTrim {
                 let made = match f(&trim) {
                     Err(e)
                         if trim.taken.get()
-                            && !in_closed_try()
+                            && !in_brief_try()
                             && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
                     {
                         let untrimmed = Self::with(false).joining(sides);
@@ -1624,7 +1624,7 @@ fn or_without_rim_reach<T>(run: impl Fn(&RimReach) -> Result<T>) -> Result<T> {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e)
         }
-        Err(e) if first.taken.get() && !in_closed_try() => e,
+        Err(e) if first.taken.get() && !in_brief_try() => e,
         other => return other,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -4806,7 +4806,7 @@ fn or_with_swept_walls<T>(
     edges: &[usize],
     build: impl Fn() -> Result<T>,
 ) -> Result<T> {
-    if in_closed_try() {
+    if in_brief_try() {
         return build();
     }
     let refused = match build() {
@@ -5224,8 +5224,12 @@ enum TraceTry {
     First,
     /// The first, where a trace was left short.
     LeftShort,
-    /// The second: such a trace is closed onto its end point.
+    /// The first, where none was, but one ran on past the place where it could end.
+    RanAcross,
+    /// The second: such a trace is closed onto its end point, or ends there.
     Closed,
+    /// The second after [`Self::RanAcross`] alone, kept short.
+    Brief,
 }
 
 thread_local! {
@@ -5235,10 +5239,14 @@ thread_local! {
 /// `run` with the kernel's traces ending as the try this thread is in asks, and noted in it
 /// where one was left short.
 fn as_this_try_asks<T>(k: &mut Kernel, run: impl FnOnce(&mut Kernel) -> T) -> T {
-    let (made, left_short) = k.with_trace_ends_closed(trace_try() == TraceTry::Closed, run);
-    if left_short && trace_try() == TraceTry::First {
-        let _ = TRACE_TRY.try_with(|c| c.set(TraceTry::LeftShort));
-    }
+    let closed = matches!(trace_try(), TraceTry::Closed | TraceTry::Brief);
+    let (made, left) = k.with_trace_ends_closed(closed, run);
+    let noted = match trace_try() {
+        TraceTry::First | TraceTry::RanAcross if left.short => TraceTry::LeftShort,
+        TraceTry::First if left.across => TraceTry::RanAcross,
+        _ => return made,
+    };
+    let _ = TRACE_TRY.try_with(|c| c.set(noted));
     made
 }
 
@@ -5248,19 +5256,19 @@ fn trace_try() -> TraceTry {
         .unwrap_or(TraceTry::Outside)
 }
 
-/// Whether this thread is in a refused blend's second try ([`or_with_trace_ends_closed`]), in
+/// Whether this thread is in a second try that is kept short ([`or_with_trace_ends_closed`]), in
 /// which only the retries that need it start: each multiplies its work.
-fn in_closed_try() -> bool {
-    trace_try() == TraceTry::Closed
+fn in_brief_try() -> bool {
+    trace_try() == TraceTry::Brief
 }
 
-/// The most checks of the kernel the second try of [`or_with_trace_ends_closed`] runs for: a count
-/// of work, the same on every machine. The rounds beside a chamfer it built, of some 700 drafted
-/// parts, took up to 134,000.
-const CLOSED_TRY_POLLS: u64 = 200_000;
+/// The most checks of the kernel a brief second try of [`or_with_trace_ends_closed`] runs for: a
+/// count of work, the same on every machine. The rounds beside a chamfer it built, of some 700
+/// drafted parts, took up to 134,000.
+const BRIEF_TRY_POLLS: u64 = 200_000;
 
-/// Whether `e` is how a blend is refused that a trace left short leaves open: made, and then not
-/// a closed or not a valid solid. Every round the second try built was refused so before.
+/// Whether `e` is how a blend is refused that a trace run on past its end leaves open: made, and
+/// then not a closed or not a valid solid. Every round the second try built was refused so before.
 fn trace_ends_can_cure(e: &Error) -> bool {
     matches!(
         e,
@@ -5294,33 +5302,38 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 /// a foot round. The second try's result passes the checks every blend's does, and where it does
 /// not build the first refusal stands. A blend inside a blend is part of its try.
 ///
-/// The second try is kept short, as most refused blends stay refused:
+/// After a trace left short the second try is a whole one, with every retry. After one that only
+/// ran on it is kept short, as most such blends stay refused:
 /// - It comes only after a refusal it can cure ([`trace_ends_can_cure`]).
 /// - Of the retries inside a blend it runs only the two some rounds need beside it, at a looser
 ///   tolerance ([`or_at_a_looser_tolerance`]) and without stops at knot lines
-///   ([`or_without_knot_stops`]); the others find [`in_closed_try`] and leave their refusal as it
+///   ([`or_without_knot_stops`]); the others find [`in_brief_try`] and leave their refusal as it
 ///   is.
-/// - It ends after [`CLOSED_TRY_POLLS`] checks of the kernel, and at once on a cancellation.
+/// - It ends after [`BRIEF_TRY_POLLS`] checks of the kernel, and at once on a cancellation.
 fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if trace_try() != TraceTry::Outside {
         return run();
     }
-    let refused = match in_trace_try(TraceTry::First, &run) {
+    let (refused, second) = match in_trace_try(TraceTry::First, &run) {
         (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)), _) => {
             return Err(e)
         }
-        (Err(e), TraceTry::LeftShort) if trace_ends_can_cure(&e) => e,
+        (Err(e), TraceTry::LeftShort) => (e, TraceTry::Closed),
+        (Err(e), TraceTry::RanAcross) if trace_ends_can_cure(&e) => (e, TraceTry::Brief),
         (made, _) => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    let work = crate::cancel::CancelToken::with_fuel(CLOSED_TRY_POLLS);
-    let again = in_trace_try(TraceTry::Closed, || {
-        crate::cancel::within(&work, || {
-            crate::attempts::run("ops.blend.trace_ends_closed", &run)
-        })
+    let work =
+        (second == TraceTry::Brief).then(|| crate::cancel::CancelToken::with_fuel(BRIEF_TRY_POLLS));
+    let again = in_trace_try(second, || {
+        let run = || crate::attempts::run("ops.blend.trace_ends_closed", &run);
+        match &work {
+            Some(work) => crate::cancel::within(work, run),
+            None => run(),
+        }
     });
     // the try's own work spent is no stop of the caller's: that one is asked for beside it
-    let spent = work.out_of_fuel().is_some();
+    let spent = work.is_some_and(|work| work.out_of_fuel().is_some());
     match again.0 {
         Ok(made) => Ok(made),
         Err(Error::Cancelled | Error::OutOfFuel { .. })
@@ -5388,7 +5401,7 @@ fn with_wall_rolls<T>(state: WallRolls, run: impl FnOnce() -> T) -> (T, WallRoll
 /// again: one blend more for such a failure, none otherwise. A blend inside a blend is part of
 /// its try.
 fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if wall_rolls() != WallRolls::Outside || in_closed_try() {
+    if wall_rolls() != WallRolls::Outside || in_brief_try() {
         return run();
     }
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -5546,7 +5559,7 @@ fn blend_impl_in(
         )
     };
     match with_band_seams(false, || or_split_at_crossings(run)) {
-        (Err(refused), true) if !stops(&refused) && !in_closed_try() => {
+        (Err(refused), true) if !stops(&refused) && !in_brief_try() => {
             match with_band_seams(true, || or_split_at_crossings(run)).0 {
                 Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
                 made => made,
@@ -5561,7 +5574,7 @@ fn blend_impl_in(
 /// perhaps once more at a looser tolerance ([`or_at_a_looser_tolerance`]).
 fn or_split_at_crossings(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     or_at_a_looser_tolerance(|| {
-        if seam_split() != SeamSplit::Off || in_closed_try() {
+        if seam_split() != SeamSplit::Off || in_brief_try() {
             return run();
         }
         match with_seam_split(SeamSplit::Watching(false), &run) {
@@ -8821,7 +8834,7 @@ fn blend_session(
             ..
         }) = &built
         {
-            if !in_closed_try() && split_by_seams(body, order, edges, each)? {
+            if !in_brief_try() && split_by_seams(body, order, edges, each)? {
                 let mut crossed = Vec::new();
                 let trim = ConcaveTrim::on()
                     .overflowing(overflow)
@@ -8845,7 +8858,7 @@ fn blend_session(
             // named size, not a bare failure).
             Err(e)
                 if trim.taken.get()
-                    && !in_closed_try()
+                    && !in_brief_try()
                     && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
             {
                 crossing.clear();
@@ -14015,7 +14028,7 @@ fn law_corners_or_as_before<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> 
     let made = attempt();
     match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
-        Err(_) if law_only_corners_found() == before || in_closed_try() => made,
+        Err(_) if law_only_corners_found() == before || in_brief_try() => made,
         Err(_) => {
             crate::body::expecting_unchanged(body, edits, || with_law_corners_as_before(&attempt))
         }

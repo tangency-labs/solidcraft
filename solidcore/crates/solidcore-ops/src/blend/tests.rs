@@ -684,16 +684,20 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
     }
 }
 
-/// A refused blend's second try ([`or_with_trace_ends_closed`], #38700) that starts at all: the
-/// first is refused with a trace left short.
-fn left_short_then<T>(refusal: &Error, second: impl Fn() -> Result<T>) -> (Result<T>, usize) {
+/// The second try of a blend ([`or_with_trace_ends_closed`], #38700) whose first is refused so,
+/// with its traces left as `left` says.
+fn refused_then<T>(
+    left: TraceTry,
+    refusal: &Error,
+    second: impl Fn() -> Result<T>,
+) -> (Result<T>, usize) {
     let tries = std::cell::Cell::new(0);
     let made = or_with_trace_ends_closed(|| {
         tries.set(tries.get() + 1);
-        if in_closed_try() {
+        if tries.get() == 2 {
             return second();
         }
-        TRACE_TRY.with(|c| c.set(TraceTry::LeftShort));
+        TRACE_TRY.with(|c| c.set(left));
         Err(refusal.clone())
     });
     assert_eq!(trace_try(), TraceTry::Outside);
@@ -706,14 +710,31 @@ fn a_second_try_comes_only_after_a_refusal_it_can_cure() {
         Error::NotSolid,
         Error::NotSolidBecause(crate::SolidTest::Invalid),
     ] {
-        assert!(matches!(left_short_then(&refusal, || Ok(7)), (Ok(7), 2)));
+        assert!(matches!(
+            refused_then(TraceTry::RanAcross, &refusal, || Ok(7)),
+            (Ok(7), 2)
+        ));
     }
-    let (made, tries) = left_short_then(&Error::NoRoom, || Ok(7));
+    let (made, tries) = refused_then(TraceTry::RanAcross, &Error::NoRoom, || Ok(7));
     assert!(matches!(made, Err(Error::NoRoom)) && tries == 1);
 }
 
-/// It spends its work and no more, and the first refusal stands; a cancellation of the caller's
-/// ends it at once, and is the answer.
+/// After a trace left short the second try comes whatever the refusal is, with every retry and
+/// without a limit to its work.
+#[test]
+fn a_second_try_after_a_trace_left_short_is_a_whole_one() {
+    let (made, tries) = refused_then(TraceTry::LeftShort, &Error::NoRoom, || {
+        assert!(!in_brief_try());
+        for _ in 0..=BRIEF_TRY_POLLS {
+            assert!(!crate::cancel::is_cancelled());
+        }
+        Ok(7)
+    });
+    assert!(matches!(made, Ok(7)) && tries == 2);
+}
+
+/// A brief one spends its work and no more, and the first refusal stands; a cancellation of the
+/// caller's ends it at once, and is the answer.
 #[test]
 fn a_second_try_ends_with_its_work_or_a_cancellation() {
     let checks = std::cell::Cell::new(0_u64);
@@ -723,14 +744,14 @@ fn a_second_try_ends_with_its_work_or_a_cancellation() {
         }
         Err::<(), _>(Error::Cancelled)
     };
-    let (made, _) = left_short_then(&Error::NotSolid, until_stopped);
+    let (made, _) = refused_then(TraceTry::RanAcross, &Error::NotSolid, until_stopped);
     assert!(matches!(made, Err(Error::NotSolid)), "{made:?}");
-    assert_eq!(checks.get(), CLOSED_TRY_POLLS);
+    assert_eq!(checks.get(), BRIEF_TRY_POLLS);
 
     checks.set(0);
     let caller = crate::cancel::CancelToken::new();
     let (made, _) = crate::cancel::within(&caller, || {
-        left_short_then(&Error::NotSolid, || {
+        refused_then(TraceTry::RanAcross, &Error::NotSolid, || {
             caller.cancel();
             until_stopped()
         })
@@ -739,8 +760,8 @@ fn a_second_try_ends_with_its_work_or_a_cancellation() {
     assert_eq!(checks.get(), 0);
 }
 
-/// Of the retries inside a blend only the one at a looser tolerance runs in the second try of one
-/// whose traces stopped on no knot line.
+/// Of the retries inside a blend only the one at a looser tolerance runs in the brief second try
+/// of one whose traces stopped on no knot line.
 #[test]
 fn a_second_try_starts_only_the_retries_it_needs() {
     let runs = std::cell::Cell::new(0);
@@ -755,7 +776,7 @@ fn a_second_try_starts_only_the_retries_it_needs() {
             })
         })
     };
-    let (made, tries) = left_short_then(&Error::NotSolid, blend);
+    let (made, tries) = refused_then(TraceTry::RanAcross, &Error::NotSolid, blend);
     assert!(matches!(made, Err(Error::NotSolid)) && tries == 2);
     assert_eq!(runs.get(), 2, "at the tolerance and at the looser one");
 }
