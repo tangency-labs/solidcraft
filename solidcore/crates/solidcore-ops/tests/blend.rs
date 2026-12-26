@@ -2601,6 +2601,17 @@ fn rib_with_foot_rounds(back: RibBack) -> (Body, [usize; 7]) {
     (b, [middle, a0, a1, a2, b0, b1, b2])
 }
 
+/// The kinds of `b`'s surfaces, one a face, sorted.
+fn surface_kinds(b: &Body) -> Vec<String> {
+    let (_, brep) = kernel_copy(b);
+    let kind = |&f: &FaceId| {
+        surface_kind_name(brep.face(f).unwrap().surface.as_ref().unwrap()).to_string()
+    };
+    let mut kinds: Vec<String> = brep.face_list().iter().map(kind).collect();
+    kinds.sort_unstable();
+    kinds
+}
+
 /// The centres of the ball patches of `b`, each of radius `r`, beside as many tori of the radii
 /// `major` and `r`.
 fn balls_past_tori(b: &Body, major: f64, r: f64, what: &str) -> Vec<Vec3> {
@@ -2681,6 +2692,234 @@ fn rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball() {
             );
         }
     }
+}
+
+/// `rib_with_foot_rounds` with the back split along the rib's sides, x = 6 and x = -6, below the
+/// tops of the foot rounds' ends, as a part keeps it whose foot rounds were made before the
+/// back's end was: the strip of the back over each foot round is a face of its own, the plate's
+/// edge has a vertex at (6, 32, 20) and (-6, 32, 20), and the split runs from there up to where
+/// the foot round's end meets the rib's side. The plate's edge under the back in its three
+/// pieces, then on each side the plate's edge beside it, the foot round's end and the back's edge.
+fn rib_with_a_split_back(back: RibBack) -> (Body, [usize; 9]) {
+    use solidcore_ops::split::{split_faces, Tool};
+
+    let (b, _) = rib_with_foot_rounds(back);
+    let (_, order) = b.to_record().unwrap();
+    let on_back = b
+        .face_at(&order, [0.0, 22.0, back.height(22.0, 0.0)], 1e-6)
+        .unwrap()
+        .unwrap();
+    let side = |x: f64| Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [x, 32.0, 20.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-40.0, 10.0], [-10.0, 40.0]],
+    };
+    let (b, _) = split_faces(&b, &order, &[on_back], &[side(6.0), side(-6.0)])
+        .unwrap()
+        .unwrap();
+    let x = 8.0 - 3.0_f64.sqrt();
+    let at = |s: f64| {
+        [
+            edge_at(&b, [s * 7.0, 32.0, 20.0]),
+            edge_at(&b, [s * 14.0, 32.0, 20.0]),
+            nearest_edge(&b, [s * x, back.y_at(21.0), 21.0]),
+            edge_at(&b, [s * 6.0, 14.0, back.height(14.0, 0.0)]),
+        ]
+    };
+    let ([p, a0, a1, a2], [q, b0, b1, b2]) = (at(1.0), at(-1.0));
+    let middle = edge_at(&b, [0.0, 32.0, 20.0]);
+    (b, [middle, p, q, a0, a1, a2, b0, b1, b2])
+}
+
+/// The rounds of [`rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball`] on the same
+/// part with the rib's back split over each foot round, which leaves the plate's edge a piece 2
+/// long between the split and the corner. From a radius of 1.54 on (for the hollow back) the
+/// corner's ball lies past the split, so no length of the piece's round is left. The split only
+/// divides one surface: the body is the same point set, and so are its rounds. With the back's
+/// edges picked too the split stayed, and the fillet was refused as fitting at no size.
+#[test]
+fn rounds_take_a_short_edge_whole_beside_a_split_of_the_rib_s_back() {
+    all_fixes();
+    for (back, r, removed) in [
+        (RibBack::Curved, 0.5, 4.179_43),
+        (RibBack::Curved, 1.0, 16.614_24),
+        (RibBack::Curved, 1.6, 42.174_60),
+        (RibBack::Curved, 2.0, 65.514_27),
+        (RibBack::Curved, 4.5, 319.765_05),
+        (RibBack::Domed, 1.0, 13.783_32),
+        (RibBack::Domed, 1.6, 34.794_65),
+        (RibBack::Domed, 2.0, 53.797_16),
+    ] {
+        let what = format!("{back:?}, r {r}");
+        let (b, edges) = rib_with_a_split_back(back);
+        let before = volume(&b);
+        // the unsplit part's 12, 28 and 18 with two strips, their splits, and the plate's edge
+        // cut twice
+        assert_eq!(b.counts().unwrap(), [14, 32, 20], "{what}");
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        // the body the unsplit part's rounds make: seven rounds, two tori and two balls
+        assert_eq!(b.counts().unwrap(), [12 + 7 + 4, 53, 32], "{what}");
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+        assert_eq!(made.dropped, vec![false; edges.len()], "{what}");
+        assert!(made.holes.is_empty(), "{what}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let got = before - volume(&b);
+        assert!((got - removed).abs() < 1e-4, "{what}: {got} removed");
+        // face for face the surfaces of the unsplit part's rounds
+        let (whole, edges) = rib_with_foot_rounds(back);
+        blend(&whole, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        assert_eq!(surface_kinds(&b), surface_kinds(&whole), "{what}");
+
+        let z = back.height(32.0 - r, r);
+        let x = 8.0 - ((2.0 + r).powi(2) - (22.0 - z).powi(2)).sqrt();
+        let balls = balls_past_tori(&b, 2.0 + r, r, &what);
+        assert_eq!(balls.len(), 2, "{what}");
+        for s in [1.0, -1.0] {
+            let want = Vec3::new(s * x, 32.0 - r, z);
+            assert!(
+                balls.iter().any(|c| c.distance(want) < 1e-6),
+                "{what}: balls at {balls:?}, one wanted at {want:?}"
+            );
+        }
+    }
+}
+
+/// Which vertices only join two blended edges (`only_joins`), on a block 20 by 10 by 10 with one
+/// upright edge rounded and a three-sided prism on its top, one corner of it on the top's front
+/// edge. The front edge runs on smoothly into the round's arc, where the only other edge is the
+/// round's smooth seam. It runs on straight past the prism's corner too, but sharp edges end
+/// there, and at the block's sharp corner it turns.
+#[test]
+fn a_vertex_only_joins_two_edges_that_run_on_where_no_sharp_edge_ends() {
+    use solidcore::blend::blend_refusal::{chains_among, only_joins};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let block = make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let upright = edge_at(&block, [20.0, 0.0, 5.0]);
+    blend(
+        &block,
+        Blend::Round,
+        &[upright],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let p = [[8.0, 0.0, 10.0], [10.0, 4.0, 10.0], [6.0, 4.0, 10.0]];
+    let sides: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % 3],
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let prism = extrude(&sides, up, 2.0, 0.0, DraftCorner::default(), true).unwrap();
+    let b = boolean(block, prism, BooleanOp::Union).unwrap().unwrap();
+    let at = |p: [f64; 3]| edge_at(&b, p);
+    let arc = 3.0 * (1.0 - 0.5_f64.sqrt());
+    let picks = [
+        at([4.0, 0.0, 10.0]),
+        at([12.0, 0.0, 10.0]),
+        nearest_edge(&b, [20.0 - arc, arc, 10.0]),
+        at([0.0, 5.0, 10.0]),
+    ];
+    let (k, mut brep) = kernel_copy(&b);
+    let [left, right, arc, side] = picks.map(|i| brep.edge_list()[i]);
+    let shared = |brep: &solidcore::Brep, e: EdgeId, f: EdgeId| {
+        let ends = edge::vertices(brep, f, None).unwrap();
+        let mut both = edge::vertices(brep, e, None).unwrap();
+        both.retain(|v| ends.contains(v));
+        assert_eq!(both.len(), 1);
+        both[0].unwrap()
+    };
+    let tangency = 10.0_f64.to_radians();
+    for (e, f, runs_on, joins) in [
+        (right, arc, true, true),
+        (arc, right, true, true),
+        (left, right, true, false),
+        (left, side, false, false),
+    ] {
+        let v = shared(&brep, e, f);
+        let chains = chains_among(&k, &mut brep, &[e, f], tangency).unwrap();
+        assert_eq!(chains[0] == chains[1], runs_on, "{e:?} {f:?}");
+        assert_eq!(
+            only_joins(&k, &mut brep, v, [e, f], tangency).unwrap(),
+            joins,
+            "{e:?} {f:?}"
+        );
+        // one edge twice, and a vertex the two do not share
+        assert!(!only_joins(&k, &mut brep, v, [e, e], tangency).unwrap());
+        let ends = edge::vertices(&brep, e, None).unwrap();
+        let other = ends.into_iter().flatten().find(|&w| w != v).unwrap();
+        assert!(!only_joins(&k, &mut brep, other, [e, f], tangency).unwrap());
+    }
+}
+
+/// The same block without its prism and with a triangle of its front face taken away, from the
+/// corner (17, 0, 0) where the front's bottom edge runs on into the round's arc up to the top
+/// edge. Both edges still lie between two faces and run on into each other there, but two open
+/// edges end at the corner now, the front's and the round's: it does not only join the two.
+#[test]
+fn a_vertex_where_open_edges_end_does_not_only_join_two_edges() {
+    use solidcore::blend::blend_refusal::{chains_among, only_joins};
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_ops::trim::remove_faces;
+
+    all_fixes();
+    let block = make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let upright = edge_at(&block, [20.0, 0.0, 5.0]);
+    blend(
+        &block,
+        Blend::Round,
+        &[upright],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let face_at =
+        |b: &Body, order: &Order, p: [f64; 3]| b.face_at(order, p, 1e-6).unwrap().unwrap();
+    let (_, order) = block.to_record().unwrap();
+    let front = face_at(&block, &order, [5.0, 0.0, 5.0]);
+    let slope = 5.0_f64.sqrt();
+    let cut = Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [17.0, 0.0, 0.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [-1.0 / slope, 0.0, 2.0 / slope],
+        },
+        domain: [[-5.0, 5.0], [-5.0, 20.0]],
+    };
+    let (split, _) = split_faces(&block, &order, &[front], &[cut])
+        .unwrap()
+        .unwrap();
+    let (_, order) = split.to_record().unwrap();
+    let triangle = face_at(&split, &order, [16.0, 0.0, 8.0]);
+    let open = remove_faces(&split, &order, &[triangle]).unwrap();
+    let arc = 3.0 * (1.0 - 0.5_f64.sqrt());
+    let picks = [
+        edge_at(&open, [8.0, 0.0, 0.0]),
+        nearest_edge(&open, [20.0 - arc, arc, 0.0]),
+    ];
+    let (k, mut brep) = kernel_copy(&open);
+    let [e, f] = picks.map(|i| brep.edge_list()[i]);
+    let ends = edge::vertices(&brep, f, None).unwrap();
+    let v = edge::vertices(&brep, e, None)
+        .unwrap()
+        .into_iter()
+        .find(|v| ends.contains(v))
+        .unwrap()
+        .unwrap();
+    let tangency = 10.0_f64.to_radians();
+    let chains = chains_among(&k, &mut brep, &[e, f], tangency).unwrap();
+    assert_eq!(chains[0], chains[1]);
+    assert!(!only_joins(&k, &mut brep, v, [e, f], tangency).unwrap());
+    assert!(!only_joins(&k, &mut brep, v, [f, e], tangency).unwrap());
 }
 
 /// The same corner on a convex cylinder: a bar whose flat top z = 0 runs at x = 0 into a round of
