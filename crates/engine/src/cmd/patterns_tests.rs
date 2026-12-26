@@ -16303,6 +16303,96 @@ fn offset_faces_on_every_strip_of_a_copied_ring_follow_a_lower_count() {
     }
 }
 
+/// [`plate_with_a_loose_block`] with a second hollow post cut out by a Combine of its own (`C2`),
+/// so the plate has two loose blocks, and a row of `count` of them.
+fn row_of_plates_with_two_loose_blocks(s: &mut Session, count: &str) {
+    plate_with_a_loose_block(s);
+    run(
+        s,
+        "solid.box",
+        json!({"corner": [8, 6, -5], "length": 6, "width": 7, "height": 20, "operation": "new_body", "body_name": "Peg2", "name": "Peg2F"}),
+    );
+    run(
+        s,
+        "solid.box",
+        json!({"corner": [10, 9, -6], "length": 2, "width": 2, "height": 40, "operation": "cut", "targets": ["Peg2"], "name": "PegC2"}),
+    );
+    run(s, "solid.combine", json!({"target": "Plate", "tools": ["Peg2"], "operation": "cut", "keep_tools": false, "name": "C2"}));
+    run(
+        s,
+        "solid.pattern.rectangular",
+        json!({"features": ["PlateBox", "C1", "C2"], "dir1": [1, 0, 0], "count1": count, "spacing1": 100, "join": false, "name": "Row"}),
+    );
+}
+
+/// The bodies of [`row_of_plates_with_two_loose_blocks`]: each plate is 8000 less two posts of
+/// 210, so 7580 mm³. The block of the second post (20 mm³, 10 from the plate's side) is number 2,
+/// that of the first (24 from it) number 1. The first plate's blocks are `Plate (1)` and
+/// `Plate (2)`, so its copies are numbered from 3 on.
+fn plates_with_two_blocks_in_a_row(count: i64) -> Vec<(i64, String, i64)> {
+    (0..count)
+        .flat_map(|k| {
+            let plate = if k == 0 { "Plate".to_string() } else { format!("Plate ({})", k + 2) };
+            let (first, second) = (format!("{plate} (1)"), format!("{plate} (2)"));
+            [(100 * k, plate, 7580), (100 * k + 10, second, 20), (100 * k + 24, first, 20)]
+        })
+        .collect()
+}
+
+/// #38720: the model lists the block of the second Combine before that of the first, and the names
+/// stored in that order were taken for older ones, so a rebuild gave the third plate the name of the
+/// second one's block. Every piece keeps its name through Compute All and a save, a higher count
+/// names the new pieces as a new pattern does, and a renamed block keeps its new name.
+#[test]
+fn copies_of_a_plate_two_combines_split_keep_their_names_through_a_rebuild() {
+    for count in [2, 3, 4] {
+        let mut s = Session::default();
+        row_of_plates_with_two_loose_blocks(&mut s, &count.to_string());
+        let want = plates_with_two_blocks_in_a_row(count);
+        assert_eq!(bodies_by_place(&s), want, "{count} plates, made");
+        for pass in ["computed", "computed again"] {
+            run(&mut s, "timeline.compute_all", json!({}));
+            assert_eq!(bodies_by_place(&s), want, "{count} plates, {pass}");
+        }
+        assert_eq!(bodies_by_place(&reopened(&s)), want, "{count} plates, reopened");
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": "none"}));
+    row_of_plates_with_two_loose_blocks(&mut s, "n");
+    run(&mut s, "body.rename", json!({"body": "Plate (3) (1)", "name": "Chip"}));
+    let renamed = |count: i64| {
+        let mut want = plates_with_two_blocks_in_a_row(count);
+        want[5].1 = "Chip".to_string();
+        want
+    };
+    assert_eq!(bodies_by_place(&s), renamed(2), "renamed");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(bodies_by_place(&s), renamed(2), "renamed, computed");
+    for count in [3, 7] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+        assert_eq!(bodies_by_place(&s), renamed(count), "raised to {count}");
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(bodies_by_place(&s), renamed(count), "raised to {count}, computed");
+    }
+}
+
+/// `pattern-of-two-splitting-combines-0.70.0.sc`, saved by the 0.70.0 release CLI, holds
+/// [`row_of_plates_with_two_loose_blocks`] with three plates (#38720). It opened with a tenth body
+/// and said that `Plate (3) (2)` came out differently and `Plate (4)` is no longer built. It opens as
+/// saved, with nothing said.
+#[test]
+fn a_pattern_of_two_splitting_combines_saved_by_0_70_0_opens_with_its_nine_bodies() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-of-two-splitting-combines-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(bodies_by_place(&s), plates_with_two_blocks_in_a_row(3), "shown as saved");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    no_errors(&s, "rebuilt on open");
+    assert_eq!(bodies_by_place(&s), plates_with_two_blocks_in_a_row(3), "rebuilt on open");
+}
+
 /// Where each body's centre of mass is, by name.
 fn centres(s: &mut Session) -> BTreeMap<String, String> {
     let measured = run(s, "inspect.measure", json!({}));
