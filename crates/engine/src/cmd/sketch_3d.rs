@@ -1050,6 +1050,7 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
                 }
                 .map_err(said)?,
             );
+            doc.follow_joined_curve(id, [std::slice::from_ref(a), std::slice::from_ref(b)], &[], &made.arc);
             arcs.push(made.arc);
             corners.extend(made.corner);
             // A constraint that held two of the corners (the length of the line between them)
@@ -1081,7 +1082,8 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
 }
 
 /// `sketch.constraint.parallel`, `.perpendicular`, `.collinear`, `.equal` and `.tangent` on 3D
-/// refs: two drawn 3D lines (equal: or two drawn 3D arcs; tangent: a line and an arc that meet;
+/// refs: two drawn 3D lines (equal: or two drawn 3D arcs, either one also a model edge or a 2D
+/// curve; tangent: a line and an arc that meet;
 /// parallel: or a line and an origin plane, `xy`, `yz` or `xz`; parallel, perpendicular and
 /// collinear: or a line and a model edge `{edge: [x,y,z], body?}`, which is included first).
 /// `None` when neither operand is 3D, for the planar command.
@@ -1106,9 +1108,15 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     };
     // A model edge or another sketch's curve picked with the drawn curve (`{edge: [x,y,z], body?}`
     // or `{sketch, curve}`) is included first (#27810, #29799), at its true 3D position, as 3D
-    // Coincident takes it. Equal takes drawn curves only.
-    let takes_fixed_edge =
-        matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.collinear" | "sketch.constraint.tangent");
+    // Coincident takes it.
+    let takes_fixed_edge = matches!(
+        cmd,
+        "sketch.constraint.parallel"
+            | "sketch.constraint.perpendicular"
+            | "sketch.constraint.collinear"
+            | "sketch.constraint.equal"
+            | "sketch.constraint.tangent"
+    );
     let included;
     let p = if plane.is_none()
         && takes_fixed_edge
@@ -1195,7 +1203,9 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         ("sketch.constraint.parallel", None) if sk.is_line_operand(&a) && sk.is_line_operand(&b) => WireConstraintKind::Parallel { a, b },
         ("sketch.constraint.perpendicular", None) if sk.is_line_operand(&a) && sk.is_line_operand(&b) => WireConstraintKind::Perpendicular { a, b },
         ("sketch.constraint.collinear", None) if sk.is_line_operand(&a) && sk.is_line_operand(&b) => WireConstraintKind::Collinear { a, b },
-        ("sketch.constraint.equal", None) => sk.equal_kind(&a, &b).ok_or_else(|| bad(cmd, "Equal takes two drawn 3D lines or two drawn 3D arcs"))?,
+        ("sketch.constraint.equal", None) => sk.equal_kind(&a, &b).ok_or_else(|| {
+            bad(cmd, "Equal takes two lines, or two circles or arcs, at least one of them drawn in 3D (the other may be a model edge or a 2D curve)")
+        })?,
         ("sketch.constraint.tangent", None) => sk.tangent_relation(&a, &b).ok_or_else(|| {
             bad(
                 cmd,

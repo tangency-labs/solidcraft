@@ -1214,6 +1214,15 @@ impl Sketch {
         if k.model_plane().is_some() && k.wires().iter().any(|id| ids.wires.get(id).is_some_and(|w| w.space == crate::WireSpace::World)) {
             return None;
         }
+        // Equal's arcs stand by three points each, a fixed circle's among them.
+        if let WireConstraintKind::Equal { a, b, arcs: true } = k {
+            let (mut ops, second) = (self.curve_operand(ids, a)?, self.curve_operand(ids, b)?);
+            if ops.len() != 3 || second.len() != 3 {
+                return None;
+            }
+            ops.extend(second);
+            return Some(ops);
+        }
         let mut ops: Vec<Op> = k.points().iter().map(|p| self.operand(ids, p)).collect::<Option<_>>()?;
         match k {
             WireConstraintKind::PointOnCurve { curve, .. } => {
@@ -1523,13 +1532,18 @@ impl Sketch {
         None
     }
 
-    /// An Equal between two drawn 3D lines or two drawn 3D arcs.
+    /// An Equal between two lines (their lengths) or two circles or arcs (their radii), at least
+    /// one of them drawn in 3D. The other may be an included model edge or a 2D curve.
     pub fn equal_kind(&self, a: &str, b: &str) -> Option<WireConstraintKind> {
-        if self.is_drawn_line(a) && self.is_drawn_line(b) {
+        if (self.is_drawn_line(a) && self.is_line_operand(b)) || (self.is_line_operand(a) && self.is_drawn_line(b)) {
             return Some(WireConstraintKind::Equal { a: a.to_string(), b: b.to_string(), arcs: false });
         }
-        let arc = |id: &str| self.drawn_wire(id).is_some_and(|w| w.arc.is_some());
-        (arc(a) && arc(b)).then(|| WireConstraintKind::Equal { a: a.to_string(), b: b.to_string(), arcs: true })
+        let round = |id: &str| self.is_curve_operand(id) && !self.is_line_operand(id);
+        ((self.is_drawn_arc(a) && round(b)) || (round(a) && self.is_drawn_arc(b))).then(|| WireConstraintKind::Equal {
+            a: a.to_string(),
+            b: b.to_string(),
+            arcs: true,
+        })
     }
 
     /// The distance between two lines, at least one of them drawn in 3D; the other may be an
@@ -2368,6 +2382,22 @@ impl Sketch {
         if k.model_plane().is_some() && k.wires().iter().any(|id| ids.wires.get(id).is_some_and(|w| w.space == crate::WireSpace::World)) {
             return None;
         }
+        if let WireConstraintKind::Equal { a, b, arcs: true } = k {
+            let mut refs = Vec::with_capacity(6);
+            for curve in [a, b] {
+                let ops = self.curve_operand(ids, curve)?;
+                if ops.len() != 3 {
+                    return None;
+                }
+                for (index, op) in ops.iter().enumerate() {
+                    refs.push(match op {
+                        Op::Moving(_) => Ref::Slot(slot(&WirePoint { wire: curve.clone(), index })?),
+                        Op::Fixed(at) => Ref::At(*at),
+                    });
+                }
+            }
+            return Some(refs);
+        }
         let mut refs: Vec<Ref> = k
             .points()
             .iter()
@@ -2441,7 +2471,9 @@ impl Sketch {
 fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> Result<()> {
     let bad = |m: String| Err(SketchError::Invalid(m));
     let drawn = |id: &str| ids.drawn(id);
-    for p in k.points() {
+    // The curves of an Equal between arcs are checked by kind below.
+    let points = if matches!(k, WireConstraintKind::Equal { arcs: true, .. }) { Vec::new() } else { k.points() };
+    for p in points {
         let known = drawn(&p.wire).and_then(|w| w.fit.get(p.index)).is_some()
             || ids.linked(&p.wire).is_some_and(|w| p.index == 0 || (p.index == 1 && w.pts.len() > 1))
             || (p.index <= 1
@@ -2529,9 +2561,17 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
             return bad("this needs two different drawn 3D lines".into());
         }
         WireConstraintKind::Equal { a, b, arcs } => {
-            let arc = |id: &str| drawn(id).is_some_and(|w| w.arc.is_some());
+            // A 2D curve is checked by kind: its place needs the sketch's plane, resolved later.
+            let arc = |id: &str| {
+                sk.curve_operand(ids, id).is_some_and(|points| points.len() == 3)
+                    || ids
+                        .curves
+                        .get(id)
+                        .and_then(|i| sk.curves.get(*i))
+                        .is_some_and(|c| matches!(c.kind, crate::model::CurveKind::Circle { .. } | crate::model::CurveKind::Arc { .. }))
+            };
             if a == b || !if *arcs { arc(a) && arc(b) } else { line(a) && line(b) } {
-                return bad("Equal needs two different drawn 3D lines, or two different drawn 3D arcs".into());
+                return bad("Equal needs two different lines, or two different circles or arcs, at least one of them drawn in 3D".into());
             }
         }
         WireConstraintKind::Tangent { line: l, arc, line_end, arc_end }
@@ -2993,7 +3033,7 @@ fn collect_fillets<'a>(sk: &'a Sketch, cons: &[(&str, &'a WireConstraintKind, Ve
     let mut eq_adj: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
     let mut tangents: HashMap<&'a str, (Option<(&'a str, usize)>, Option<(&'a str, usize)>)> = HashMap::new();
 
-    for (_, k, _) in cons {
+    for (_, k, refs) in cons {
         match k {
             WireConstraintKind::Radius { arc, value } | WireConstraintKind::Diameter { arc, value } => {
                 if !radii.contains_key(arc.as_str()) {
@@ -3005,6 +3045,15 @@ fn collect_fillets<'a>(sk: &'a Sketch, cons: &[(&str, &'a WireConstraintKind, Ve
             WireConstraintKind::Equal { a, b, arcs: true } => {
                 eq_adj.entry(a.as_str()).or_default().push(b.as_str());
                 eq_adj.entry(b.as_str()).or_default().push(a.as_str());
+                // A fixed circle gives the radius it has.
+                for (curve, points) in [a, b].into_iter().zip(refs.as_chunks::<3>().0) {
+                    if let [Ref::At(p), Ref::At(q), Ref::At(r)] = points
+                        && !radii.contains_key(curve.as_str())
+                    {
+                        radii.insert(curve.as_str(), circumradius::<f64>(dual::of(*p), dual::of(*q), dual::of(*r)));
+                        seeds.push(curve.as_str());
+                    }
+                }
             }
             WireConstraintKind::Tangent { line, arc, line_end, arc_end } => {
                 let ends = tangents.entry(arc.as_str()).or_insert((None, None));

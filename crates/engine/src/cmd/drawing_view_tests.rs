@@ -6744,6 +6744,50 @@ fn a_section_views_letter_is_given() {
     assert_eq!(letters, ["A", "B"]);
 }
 
+/// A section view's automatic centre marks are only for what its cut keeps: a blind hole on the face
+/// the cut takes away has no mark, whichever way the arrows point, and the one on the face it keeps does.
+/// Centre lines follow the same rule, and a bore the cut runs through along its axis keeps its line.
+#[test]
+fn a_section_view_marks_no_hole_the_cut_takes_away() {
+    let mut s = block();
+    for (name, x, radius) in [("Near", 90, 4), ("Far", -1, 3)] {
+        let p = json!({"radius": radius, "height": 11, "base": [x, 25, 10], "axis": "X", "operation": "cut", "targets": ["Block"], "name": name});
+        run(&mut s, "solid.cylinder", p);
+    }
+    for (name, x) in [("Cut through", 50), ("Upright", 80)] {
+        let p = json!({"radius": 5, "height": 22, "base": [x, 25, -1], "operation": "cut", "targets": ["Block"], "name": name});
+        run(&mut s, "solid.cylinder", p);
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let base = run(&mut s, BASE, json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [100, 150]}));
+    // Seen along the arrows: left looks at -X and keeps x < 50 (Far's face); right keeps x > 50.
+    for (arrows, kept_radius, kept_lines) in [("left", 3.0, vec![50.0]), ("right", 4.0, vec![50.0, 80.0])] {
+        let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": arrows});
+        let made = run(&mut s, SECTION, json!({"parent": base["view"], "line": line, "place": {"at": [260.0, 150.0]}}));
+        let id = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true}));
+        let (marks, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+        let radii: Vec<f64> = marks.iter().map(|mark| mark.radius).collect();
+        assert!(radii.len() == 1 && (radii[0] - kept_radius).abs() < 1e-9, "{arrows}: {radii:?}");
+        let mut axes: Vec<f64> = lines.iter().map(|line| line.ends[0].x).collect();
+        axes.sort_by(f64::total_cmp);
+        let near = axes.iter().zip(&kept_lines).all(|(a, b)| (a - b).abs() < 1e-9);
+        assert!(axes.len() == kept_lines.len() && near, "{arrows}: {axes:?}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // An offset line stepping past x = 50 for z 2 to 6 only: it keeps that stretch of the bore there,
+    // neither of its ends nor its middle, and the bore still has its centre line.
+    let points = json!([[40, -10], [40, 2], [60, 2], [60, 6], [40, 6], [40, 30]]);
+    let line = json!({"kind": "offset", "points": points, "arrows": "left"});
+    let made = run(&mut s, SECTION, json!({"parent": base["view"], "line": line, "place": {"at": [260.0, 150.0]}}));
+    let id = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true}));
+    let (_, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+    assert!(lines.len() == 1 && (lines[0].ends[0].x - 50.0).abs() < 1e-9, "offset: {lines:?}");
+}
+
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.
 fn cutting(kind: &str, points: Value, arrows: &str) -> Value {
     json!({"kind": kind, "points": points, "arrows": arrows})
