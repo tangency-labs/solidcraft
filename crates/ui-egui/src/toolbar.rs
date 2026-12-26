@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, SURFACE_TYPES, StateOverlay, command_state};
 #[cfg(test)]
 use solidcraft_engine::cmd::state::{PERSISTENT_COMMANDS, persistent_command};
+use solidcraft_engine::doc::Document;
 
 use crate::ribbon::{self, BUTTON_MIN_WIDTH, ButtonSize, GROUP_HEIGHT, ICON_GROUP_HEIGHT};
 use crate::{SolveApp, app_bar};
@@ -1414,10 +1415,17 @@ fn takes_visible_only(name: &str) -> bool {
     Format::from_name(name).is_ok_and(|format| format.takes("visible_only"))
 }
 
+/// [`exported_from`] the design shown: for an export that has just run on it.
+pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
+    let design = app.session.doc.clone();
+    exported_from(app, &design, path, result, visible_only);
+}
+
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
-/// stays readable after the chip fades.
-pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
+/// stays readable after the chip fades. `design`: the one the file was written from, which may have
+/// been edited since.
+pub(crate) fn exported_from(app: &mut SolveApp, design: &Document, path: &str, result: &Value, visible_only: bool) {
     use crate::i18n::LocaleNames as _;
 
     let listed = |key: &str| -> Vec<String> {
@@ -1450,13 +1458,13 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
         say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
-    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
+    } else if solidcraft_engine::io::is_step_path(path) && design.annotations.has_pmi() {
         // Written without it: say so, so nobody sends the file on thinking it is there.
         line.push_str(" · ");
         line.push_str(tr!(language, "ui.exported_without_pmi"));
     }
     // Surface textures are never in a STEP file. With GD&T they are among what it leaves out.
-    let textures = app.session.doc.annotations.planes.iter().map(|p| p.textures.len()).sum::<usize>();
+    let textures = design.annotations.planes.iter().map(|p| p.textures.len()).sum::<usize>();
     if textures > 0 && result.get("pmi").is_none() && solidcraft_engine::io::is_step_path(path) {
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_without_textures", count = &textures.to_string()));
@@ -4729,6 +4737,23 @@ mod header_report_tests {
         assert!(line.ends_with("Surface textures not written: 2."), "{line}");
         exported(&mut h.app, "plain.stl", &json!({}), false);
         assert!(!h.app.status.as_ref().unwrap().0.contains("urface texture"), "only a STEP file is asked for them");
+
+        // The two in the file's design are counted, whatever is done while the file is written: one
+        // deleted and a datum placed since are no part of it.
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        run_file_row(&mut h.app, "file.export_step");
+        held_export(&mut h, &started);
+        let first = h.app.session.doc.annotations.planes[0].textures[0].id;
+        h.app.run("annotation.texture.delete", json!({"texture": first})).unwrap();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 15, 10]}, "at": [70, 20]})).unwrap();
+        release.send(()).unwrap();
+        h.settle();
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(line.ends_with("Surface textures not written: 2.") && !line.contains("GD&T"), "{line}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
 
         run_file_row(&mut h.app, "export_step_options");
         h.frames(3);
