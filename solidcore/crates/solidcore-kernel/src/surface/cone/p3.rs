@@ -978,6 +978,19 @@ impl Cone {
             if (t1 < 0.0 - len1 && t2 < 0.0 - len2) || (t1 > 1.0 + len1 && t2 > 1.0 + len2) {
                 return Ok((false, out));
             }
+            // Not upstream (#38564): the generators run from the wall's own circles to the
+            // plane, so each end carries the rounding of a point of the wall times how many
+            // walls away it lies. A wall so short or so slim that this could pass the
+            // tolerance does not fix its section here; the general intersector solves on the
+            // wall itself.
+            if !self.is_cylinder() {
+                let size = bottom.max_dimension().max(top.max_dimension())
+                    + bot_radius.abs().max(self.top_radius().abs());
+                let reach = ((size + len1) * t1.abs()).max((size + len2) * t2.abs());
+                if 4.0 * f64::EPSILON * reach > tol {
+                    return Ok((true, out));
+                }
+            }
             let end2 = start2 + t2 * line2;
             let x = (end2 - end1) / 2.0;
             let center = end1 + x;
@@ -995,10 +1008,17 @@ impl Cone {
             let minor = if self.is_cylinder() {
                 bot_radius
             } else {
-                let vec = center - bottom;
-                let t = vec.dot(axis);
-                let radius = (self.top_radius() - bot_radius) * t / height + bot_radius;
-                sqrt(radius * radius - (vec.length_squared() - t * t))
+                // The geometric mean of the wall's radii `r1` and `r2` at the ellipse's two
+                // ends: the centre lies `(r2 - r1) / 2` off the axis at the height where the
+                // radius is `(r1 + r2) / 2`, and the half chord across is the root of the
+                // difference of their squares, `r1 r2`. Upstream takes the centre's distance
+                // from the axis as `|vec|^2 - t^2`, `vec` from the bottom circle and `t` its
+                // part along the axis. On a wall of half-angle 4e-6 cut nearly along its
+                // axis the centre is 2.6e6 away, and that difference of two numbers near
+                // 7e12 keeps nothing below 1e-3: the ellipse stood 2e-5 off the wall, and
+                // the trim, finding it on no part of the wall, dropped it (#38564).
+                let slope = self.top_radius() - bot_radius;
+                sqrt((bot_radius + slope * t1) * (bot_radius + slope * t2))
             };
             // The upstream call deliberately uses the natural domain here.
             let intervals = ellipse_trim_intervals(
@@ -2468,6 +2488,172 @@ mod tests {
             let (more, out) = cut(at, zone);
             assert!(!more);
             assert_eq!(out.curve_types, vec![TsectCurveType::Tangent]);
+        }
+    }
+
+    /// #38564: the wall of a disc revolved from directions written to 5 decimals, radius 7.2
+    /// and half-angle 4.15e-6 rad, cut by the side planes of three teeth of a star extruded
+    /// 1.35 from a sketch whose directions are rounded too.
+    ///
+    /// The sketch has the origin o = (0.01029, 0.02665, 0.34883), X = (0.99957, 0, -0.02949)
+    /// made unit, N = X x (-0.00225, 0.9971, -0.07611) made unit and Y = N x X. A tooth has its
+    /// tip at 7.65 and its feet at 7, at the sketch points below, and its side holds N. The
+    /// corners are where the side's line from tip to foot, on the sketch plane and 1.35 above
+    /// it, is as far from the wall's axis as the wall's radius at that height: solved by
+    /// halving in 45 digits, given here to 1e-13.
+    ///
+    /// The plane leans 6.59e-6 (tooth 8, first side), 6.56e-6 (tooth 8, second) and 7.70e-6
+    /// (tooth 0) from the axis, more than the half-angle, so each section is an ellipse, with
+    /// major radii 2.76e6, 2.79e6 and 7.2e5. Tooth 0's other side leans 1.16e-6, less than the
+    /// half-angle: a hyperbola, the general intersector's.
+    #[test]
+    fn a_plane_nearly_along_a_very_slim_cone_keeps_its_section() {
+        let k = Kernel::default();
+        let axis = Vec3::new(
+            0.029400083230283452,
+            0.07615021557775796,
+            0.9966628215066085,
+        );
+        let radial = Vec3::new(1.0, 0.0, -axis.x / axis.z).unitize_or_z();
+        let frame = Axis2Placement::new(
+            Vec3::new(
+                -8.774989208577856e-7,
+                -2.272841592629944e-6,
+                -2.9747213417078926e-5,
+            ),
+            radial,
+            axis.cross(radial).unitize_or_z(),
+        );
+        let cone = Cone::create_canonical_with_semi_angle(
+            &k,
+            &frame,
+            7.199999999938137,
+            0.00023751342763474967,
+            Some(2.3),
+            false,
+            false,
+        )
+        .unwrap();
+        let wall = cone.rev().base().natural_uv_domain();
+
+        let origin = Vec3::new(0.01029, 0.02665, 0.34883);
+        let x = Vec3::new(0.99957, 0.0, -0.02949).unitize_or_z();
+        let up = x
+            .cross(Vec3::new(-0.00225, 0.9971, -0.07611))
+            .unitize_or_z();
+        let y = up.cross(x);
+        let at = |(a, b): (f64, f64)| origin + a * x + b * y;
+        let sides = [
+            // tooth 8, both sides
+            (
+                (-3.825, 6.62509),
+                (-2.67878, 6.46716),
+                [
+                    Vec3::new(-3.0592468621637, 6.5268902429306, -0.0572153492389),
+                    Vec3::new(-3.0195817183792, 6.6296875143606, 1.2882806181681),
+                ],
+            ),
+            (
+                (-3.825, 6.62509),
+                (-4.26133, 5.55347),
+                [
+                    Vec3::new(-4.1188274318516, 5.9158593778744, 0.0207266201101),
+                    Vec3::new(-4.0791201325162, 6.0186809528829, 1.3662194870719),
+                ],
+            ),
+            // tooth 0, the side whose section is an ellipse
+            (
+                (7.65, 0.0),
+                (6.94011, -0.91368),
+                [
+                    Vec3::new(7.1824211186333, -0.5843782243830, 0.1839141611476),
+                    Vec3::new(7.2221159368891, -0.4815863267872, 1.5294096636278),
+                ],
+            ),
+        ];
+        for (tip, foot, corners) in sides {
+            let (tip, foot) = (at(tip), at(foot));
+            let along = (foot - tip).unitize_or_z();
+            // the side itself, from tip to foot and from the sketch up
+            let patch = Extent2d::from_bounds(0.0, 0.0, tip.distance(foot), 1.35);
+            let mut plane = Plane::new(tip, along, up, Point2::new(1.0, 1.0), &patch);
+            plane.make_nurb().unwrap();
+            let (more, out) = cone
+                .intersect_with_plane_owned(
+                    &k,
+                    &wall,
+                    &plane,
+                    PlaneOwner::NoFace,
+                    &patch,
+                    Some(5e-6),
+                    [None, None],
+                )
+                .unwrap();
+            assert!(!more, "the closed form answers");
+            assert_eq!(out.curve_types, vec![TsectCurveType::Crossing]);
+            let curve = &out.curves_3d[0];
+            let ivl = curve.natural_interval();
+            let mut ends = [ivl.min(), ivl.max()].map(|t| curve.evaluate_point(&k, t).unwrap());
+            ends.sort_by(|a, b| a.z.total_cmp(&b.z));
+            // An end is a point of an ellipse of major radius 2.8e6, with 6e-10 of rounding
+            // in each term: 5e-8 allows some eighty, a hundredth of the tolerance.
+            for (end, corner) in ends.iter().zip(corners) {
+                assert!(end.distance(corner) < 5e-8, "{end:?} against {corner:?}");
+            }
+            // and between them it stays on both surfaces
+            let normal = along.cross(up);
+            for i in 0..=8 {
+                let p = curve
+                    .evaluate_point(&k, ivl.evaluate(f64::from(i) / 8.0))
+                    .unwrap();
+                let h = (p - frame.origin()).dot(frame.z_axis());
+                let r = (p - frame.origin() - h * frame.z_axis()).length();
+                assert!((r - cone.radius(h)).abs() < 5e-8, "off the wall at {p:?}");
+                assert!((p - tip).dot(normal).abs() < 5e-8, "off the plane at {p:?}");
+            }
+        }
+    }
+
+    /// A 45 degree cone of radius 5 at z = 0 (apex at z = -5) cut by the plane through
+    /// (0, 0, 1) that climbs 3 for 4 along x: z = 1 + 3x / 4. It meets the generators over the
+    /// x axis where x = z + 5 (x = 24, z = 19) and -x = z + 5 (x = -24 / 7, z = -11 / 7). The
+    /// radii there are 24 and 24 / 7, so the minor radius is 24 / sqrt(7), and the major one is
+    /// half the length between them, (192 / 7) (5 / 4) / 2 = 120 / 7. The general intersector
+    /// is not asked, as before (#38564 changed how the minor radius is found).
+    #[test]
+    fn a_plane_across_a_cone_keeps_its_ellipse() {
+        let k = Kernel::default();
+        let mut c = Cone::new_bounded(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            5.0,
+            30.0,
+            0.0,
+            360.0,
+            25.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(&k).unwrap();
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 1.0), Vec3::new(-0.6, 0.0, 0.8));
+        let (more, out) = c
+            .intersect_with_plane(
+                &k,
+                &c.rev().base().natural_uv_domain(),
+                &plane,
+                &Extent2d::from_bounds(-100.0, -100.0, 100.0, 100.0),
+                None,
+            )
+            .unwrap();
+        assert!(!more && !out.curves_3d.is_empty());
+        for curve in &out.curves_3d {
+            let CurveKind::Ellipse(ellipse) = curve.kind() else {
+                panic!("expected an ellipse");
+            };
+            assert!((ellipse.x_radius() - 120.0 / 7.0).abs() < 1e-12);
+            assert!((ellipse.y_radius() - 24.0 / sqrt(7.0)).abs() < 1e-12);
         }
     }
 

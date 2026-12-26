@@ -20058,6 +20058,236 @@ fn a_cone_tip_within_the_tolerance_is_a_touch() {
     }
 }
 
+/// #38564: the operands of a knurl on a tilted disc whose directions a script wrote to 5
+/// decimals, and the volume of their join.
+///
+/// The disc is revolved about A, (0.0294, 0.07615, 0.99666) made unit, from a rectangle 7.2
+/// wide and 2.3 high in the frame of X = (0.99957, 0, -0.02949) and that same direction. The
+/// two are 4.15e-6 rad off square, so the wall is a cone of that half-angle, its apex 1.7e6
+/// away. The star has 24 tips at 7.65 and 24 feet at 7.0 and stands 1.35 high on a sketch
+/// whose normal N is 8.3e-6 rad off A, so its sides lean from the axis by angles on both sides
+/// of the half-angle.
+struct Knurl {
+    /// The revolved outline's four corners.
+    outline: [[f64; 3]; 4],
+    axis: [f64; 3],
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    normal: [f64; 3],
+}
+
+const KNURL_HEIGHT: f64 = 1.35;
+
+impl Knurl {
+    fn new() -> Self {
+        let written = [0.0294, 0.07615, 0.99666];
+        let axis = unit(written);
+        let x = unit([0.99957, 0.0, -0.02949]);
+        // the disc's sketch frame, square to its x
+        let up = cross(unit(cross(x, written)), x);
+        let foot = x.map(|c| 7.2 * c);
+        let normal = unit(cross(x, [-0.00225, 0.9971, -0.07611]));
+        Self {
+            outline: [
+                [0.0; 3],
+                foot,
+                [0, 1, 2].map(|i| foot[i] + 2.3 * up[i]),
+                axis.map(|c| 2.3 * c),
+            ],
+            axis,
+            origin: [0.01029, 0.02665, 0.34883],
+            x,
+            y: cross(normal, x),
+            normal,
+        }
+    }
+
+    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    /// Corner `i` of the star in its sketch: the tips are the even ones. A quarter of them is
+    /// written, the rest are its quarter turns.
+    fn corner(i: usize) -> [f64; 2] {
+        const QUARTER: [[f64; 2]; 12] = [
+            [7.65, 0.0],
+            [6.94011, 0.91368],
+            [7.38933, 1.97997],
+            [6.46716, 2.67878],
+            [6.62509, 3.825],
+            [5.55347, 4.26133],
+            [5.40937, 5.40937],
+            [4.26133, 5.55347],
+            [3.825, 6.62509],
+            [2.67878, 6.46716],
+            [1.97997, 7.38933],
+            [0.91368, 6.94011],
+        ];
+        let [a, b] = QUARTER[i % 12];
+        match (i / 12) % 4 {
+            0 => [a, b],
+            1 => [-b, a],
+            2 => [-a, -b],
+            _ => [b, -a],
+        }
+    }
+
+    /// The feet and the tip of `tooth`, in order round the star.
+    fn tooth(tooth: usize) -> [[f64; 2]; 3] {
+        [2 * tooth + 47, 2 * tooth, 2 * tooth + 1].map(Self::corner)
+    }
+
+    fn polygon(points: &[[f64; 3]]) -> Vec<Curve> {
+        (0..points.len())
+            .map(|i| Curve::Line {
+                start: points[i],
+                end: points[(i + 1) % points.len()],
+            })
+            .collect()
+    }
+
+    fn disc(&self) -> Body {
+        revolve(
+            &Self::polygon(&self.outline),
+            [0.0; 3],
+            self.axis,
+            TAU,
+            true,
+        )
+        .unwrap()
+    }
+
+    fn prism(&self, sketch: &[[f64; 2]]) -> Body {
+        let points: Vec<_> = sketch
+            .iter()
+            .map(|p| [0, 1, 2].map(|i| self.origin[i] + p[0] * self.x[i] + p[1] * self.y[i]))
+            .collect();
+        extrude(
+            &Self::polygon(&points),
+            self.normal,
+            KNURL_HEIGHT,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    }
+
+    /// The radius and the height along the axis of a point.
+    fn about_axis(&self, p: [f64; 3]) -> [f64; 2] {
+        let h = Self::dot(p, self.axis);
+        let across = [0, 1, 2].map(|i| p[i] - h * self.axis[i]);
+        [det::sqrt(Self::dot(across, across)), h]
+    }
+
+    /// The disc's volume: the integral of pi r^2 along the axis over its outline, whose lines
+    /// each sweep pi / 3 (h2 - h1) (r1^2 + r1 r2 + r2^2).
+    fn disc_volume(&self) -> f64 {
+        let line = |a: [f64; 2], b: [f64; 2]| {
+            PI / 3.0 * (b[1] - a[1]) * (a[0] * a[0] + a[0] * b[0] + b[0] * b[0])
+        };
+        let foot = self.about_axis(self.outline[1]);
+        let head = self.about_axis(self.outline[2]);
+        line([0.0, 0.0], foot) + line(foot, head) + line(head, [0.0, 2.3])
+    }
+
+    /// What `tooth` adds: in each section across the prism, the triangle of the tip and the
+    /// two points where the sides cross the wall, less the wall's segment over the chord
+    /// between those. The section of the wall is a circle but for its lean of 8.3e-6 rad,
+    /// which stretches it by 3.5e-11 of its size. The area goes with the height as a smooth
+    /// function whose slope is under 1e-3 of it, so Simpson's rule over the height is exact to
+    /// rounding.
+    #[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+    fn tooth_volume(&self, tooth: usize) -> f64 {
+        let foot = self.about_axis(self.outline[1]);
+        let head = self.about_axis(self.outline[2]);
+        let slope = (head[0] - foot[0]) / (head[1] - foot[1]);
+        let area = |z: f64| {
+            // where the axis meets this section, and the wall's radius there
+            let base = [0, 1, 2].map(|i| self.origin[i] + z * self.normal[i]);
+            let h = Self::dot(base, self.normal) / Self::dot(self.axis, self.normal);
+            let radius = foot[0] + slope * (h - foot[1]);
+            let off = [0, 1, 2].map(|i| base[i] - h * self.axis[i]);
+            let centre = [Self::dot(off, self.x), Self::dot(off, self.y)];
+            let [one, tip, two] = Self::tooth(tooth).map(|p| [p[0] + centre[0], p[1] + centre[1]]);
+            // the first point from the tip to a foot at `radius` from the centre
+            let crossing = |foot: [f64; 2]| {
+                let d = [foot[0] - tip[0], foot[1] - tip[1]];
+                let a = d[0] * d[0] + d[1] * d[1];
+                let b = tip[0] * d[0] + tip[1] * d[1];
+                let c = tip[0] * tip[0] + tip[1] * tip[1] - radius * radius;
+                let t = (-b - (b * b - a * c).sqrt()) / a;
+                [tip[0] + t * d[0], tip[1] + t * d[1]]
+            };
+            let (p, q) = (crossing(one), crossing(two));
+            let triangle =
+                ((p[0] - tip[0]) * (q[1] - tip[1]) - (p[1] - tip[1]) * (q[0] - tip[0])).abs() / 2.0;
+            let half = det::hypot(p[0] - q[0], p[1] - q[1]) / (2.0 * radius);
+            let segment = radius * radius * (det::asin(half) - half * (1.0 - half * half).sqrt());
+            triangle - segment
+        };
+        KNURL_HEIGHT / 6.0 * (area(0.0) + 4.0 * area(KNURL_HEIGHT / 2.0) + area(KNURL_HEIGHT))
+    }
+}
+
+/// #38564: teeth of the knurl joined to the disc one at a time. Tooth 0 joined and teeth 8, 9,
+/// 10, 13 and 14 were refused: a side of each leans from the axis by a little more than the
+/// wall's half-angle, away from its apex, so it cuts the wall in an ellipse whose centre lies
+/// 1.6e6 to 7.6e6 away, and the ellipse was drawn beside the wall and then dropped as off it.
+/// By [`Knurl::disc_volume`] (374.5788712938) and [`Knurl::tooth_volume`] the join with tooth 0
+/// is 374.9439352719 and with tooth 8 374.9439182347, 1.70e-5 less: the star's centre lies
+/// 2.4e-6 off the axis and its corners are written to 5 decimals.
+#[test]
+fn a_tooth_whose_sides_run_nearly_along_a_very_slim_cone_joins_it() {
+    all_fixes();
+    let knurl = Knurl::new();
+    let disc = knurl.disc_volume();
+    assert!((disc + knurl.tooth_volume(0) - 374.943_935_271_9).abs() < 1e-9);
+    assert!((disc + knurl.tooth_volume(8) - 374.943_918_234_7).abs() < 1e-9);
+    for tooth in [0, 8, 9, 10, 13, 14] {
+        let [one, tip, two] = Knurl::tooth(tooth);
+        // closed inside the disc, 6.12 from the axis
+        let heel = tip.map(|c| 0.8 * c);
+        let joined = boolean(
+            knurl.disc(),
+            knurl.prism(&[one, tip, two, heel]),
+            BooleanOp::Union,
+        )
+        .unwrap_or_else(|e| panic!("tooth {tooth}: {e}"))
+        .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "tooth {tooth}: {}", report.text);
+        assert_eq!(joined.solid_count().unwrap(), 1, "tooth {tooth}");
+        let (v, want) = (
+            joined.volume(1e-10).unwrap(),
+            disc + knurl.tooth_volume(tooth),
+        );
+        // a trim off by the tolerance of 5e-6 along the wall moves this by far less
+        assert!((v - want).abs() < 1e-5, "tooth {tooth}: {v}, not {want}");
+    }
+}
+
+/// #38564: the whole star of the knurl joined to the disc, as reported. Its feet lie 0.2 inside
+/// the wall, so every tooth stands on it alone: the disc and what the 24 teeth add,
+/// 383.340329758.
+#[test]
+fn a_star_with_rounded_directions_joins_a_revolved_disc() {
+    all_fixes();
+    let knurl = Knurl::new();
+    let want = knurl.disc_volume() + (0..24).map(|t| knurl.tooth_volume(t)).sum::<f64>();
+    assert!((want - 383.340_329_758).abs() < 1e-8, "{want}");
+    let star: Vec<_> = (0..48).map(Knurl::corner).collect();
+    let joined = boolean(knurl.disc(), knurl.prism(&star), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let v = joined.volume(1e-10).unwrap();
+    assert!((v - want).abs() < 24.0 * 1e-5, "{v}, not {want}");
+}
+
 /// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
 /// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
 /// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:
