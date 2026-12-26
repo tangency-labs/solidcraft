@@ -194,6 +194,7 @@ impl FeatureKind {
                     visit(CurveList::Path(line.sketch, &mut line.curves));
                 }
             }
+            FeatureKind::SurfaceFillet { hold: Some(line), .. } => visit(CurveList::Path(line.sketch, &mut line.curves)),
             FeatureKind::Sweep { path_sketch, path, rails: r, .. } => {
                 visit(CurveList::Path(*path_sketch, path));
                 rails(r, visit);

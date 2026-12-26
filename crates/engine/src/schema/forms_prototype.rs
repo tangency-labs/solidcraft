@@ -936,6 +936,10 @@ pub struct Reply {
     /// normal} in mm in the editor's frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry_plane: Option<serde_json::Value>,
+    /// true when this Weld or Unweld, or its preview, turned symmetry off because the result can't
+    /// keep it; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry_off: Option<bool>,
     /// Frozen points: logical point IDs that edits leave where they are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Vec<usize>>,
@@ -1089,4 +1093,37 @@ pub struct ValidationReply {
     /// The fitted patches' seams; `None` until the fit converted.
     #[serde(default)]
     pub seams: Option<SeamContinuity>,
+}
+/// A star point of the cage check: a Form point where, in the cage the subdivision runs on, other
+/// than four edges meet, or more than three on an open rim.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CageStarPoint {
+    /// The logical point ID.
+    pub vertex: usize,
+    /// How many cage edges meet there.
+    pub valence: usize,
+    /// Whether it lies on an open rim.
+    pub rim: bool,
+}
+/// A cage face with other than four sides.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CageNGon {
+    /// The logical face ID.
+    pub face: usize,
+    pub sides: usize,
+}
+/// Where the active Form's cage is irregular, each list sorted by ID, for the whole Form (both
+/// sides of a mirror). Read-only.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CageCheckReply {
+    pub star_points: Vec<CageStarPoint>,
+    /// Cage faces with other than four sides; a refined Form has none.
+    pub n_gons: Vec<CageNGon>,
+    /// Logical points on the side of a face where an edge of a finer neighbour ends; only
+    /// refined Forms have them.
+    pub t_points: Vec<usize>,
+    /// Logical edges of one face, each as its two points, the smaller first.
+    pub free_edges: Vec<[usize; 2]>,
+    /// How many separate open rims the free edges make.
+    pub open_rims: usize,
 }

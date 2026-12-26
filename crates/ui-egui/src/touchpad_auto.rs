@@ -61,12 +61,12 @@ pub(crate) fn held(pointer: &egui::PointerState) -> bool {
 /// preset. While the Preferences dialog is open nothing switches, so it shows what it saves, and
 /// nothing switches in the middle of a drag (`held`: a button held from an earlier frame).
 pub(crate) fn follow(app: &mut SolveApp, device: Option<Device>, held: bool) {
-    if app.touchpad_borrowed.is_some() && app.preferences.nav != TOUCHPAD_NAV {
+    if app.touchpad_borrowed.is_some() && app.preferences.navigation.nav != TOUCHPAD_NAV {
         app.touchpad_borrowed = None;
     }
-    if !app.preferences.touchpad_auto_preset || app.synthetic_press {
+    if !app.preferences.navigation.touchpad_auto_preset || app.synthetic_press {
         if let Some(chosen) = app.touchpad_borrowed.take() {
-            app.preferences.nav = chosen;
+            app.preferences.navigation.nav = chosen;
         }
         return;
     }
@@ -74,12 +74,12 @@ pub(crate) fn follow(app: &mut SolveApp, device: Option<Device>, held: bool) {
         return;
     }
     match device {
-        Some(Device::Touchpad) if app.preferences.nav != TOUCHPAD_NAV => {
-            app.touchpad_borrowed = Some(std::mem::replace(&mut app.preferences.nav, TOUCHPAD_NAV.into()));
+        Some(Device::Touchpad) if app.preferences.navigation.nav != TOUCHPAD_NAV => {
+            app.touchpad_borrowed = Some(std::mem::replace(&mut app.preferences.navigation.nav, TOUCHPAD_NAV.into()));
         }
         Some(Device::Mouse) => {
             if let Some(chosen) = app.touchpad_borrowed.take() {
-                app.preferences.nav = chosen;
+                app.preferences.navigation.nav = chosen;
             }
         }
         _ => {}
@@ -88,7 +88,7 @@ pub(crate) fn follow(app: &mut SolveApp, device: Option<Device>, held: bool) {
 
 /// The preset the settings file keeps: the chosen one while the Touchpad preset is borrowed.
 pub(crate) fn saved_nav(app: &SolveApp) -> Option<&str> {
-    app.touchpad_borrowed.as_deref().filter(|_| app.preferences.nav == TOUCHPAD_NAV)
+    app.touchpad_borrowed.as_deref().filter(|_| app.preferences.navigation.nav == TOUCHPAD_NAV)
 }
 
 #[cfg(test)]
@@ -98,8 +98,8 @@ mod tests {
 
     fn app() -> SolveApp {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.preferences.nav = "fusion".into();
-        app.preferences.touchpad_auto_preset = true;
+        app.preferences.navigation.nav = "fusion".into();
+        app.preferences.navigation.touchpad_auto_preset = true;
         app
     }
 
@@ -164,11 +164,11 @@ mod tests {
         frame(&mut app, &ctx, vec![wheel(MouseWheelUnit::Point, MouseWheelSource::Unknown)]);
         frame(&mut app, &ctx, vec![Event::PointerMoved(pos2(400.0, 300.0)), press(PointerButton::Primary)]);
         frame(&mut app, &ctx, vec![press(PointerButton::Middle)]);
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "the left button is still held");
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV, "the left button is still held");
         let release = |button| Event::PointerButton { pos: pos2(400.0, 300.0), button, pressed: false, modifiers: Modifiers::NONE };
         frame(&mut app, &ctx, vec![release(PointerButton::Primary), release(PointerButton::Middle)]);
         frame(&mut app, &ctx, vec![press(PointerButton::Middle)]);
-        assert_eq!(app.preferences.nav, "fusion");
+        assert_eq!(app.preferences.navigation.nav, "fusion");
     }
 
     #[test]
@@ -193,47 +193,47 @@ mod tests {
         let mut app = app();
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![wheel(MouseWheelUnit::Point, MouseWheelSource::Unknown)]);
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV);
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV);
         assert_eq!(saved_nav_in_file(&app), "fusion", "the borrowed preset is never written");
         frame(&mut app, &ctx, vec![Event::PointerMoved(pos2(50.0, 50.0))]);
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "motion alone keeps it");
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV, "motion alone keeps it");
         frame(&mut app, &ctx, vec![wheel(MouseWheelUnit::Line, MouseWheelSource::Unknown)]);
-        assert_eq!(app.preferences.nav, "fusion");
+        assert_eq!(app.preferences.navigation.nav, "fusion");
         assert_eq!(saved_nav_in_file(&app), "fusion");
     }
 
     #[test]
     fn off_or_mid_drag_or_a_new_choice_the_preset_stays_as_chosen() {
         let mut app = app();
-        app.preferences.touchpad_auto_preset = false;
+        app.preferences.navigation.touchpad_auto_preset = false;
         follow(&mut app, Some(Device::Touchpad), false);
-        assert_eq!(app.preferences.nav, "fusion", "off by default and when off");
-        app.preferences.touchpad_auto_preset = true;
+        assert_eq!(app.preferences.navigation.nav, "fusion", "off by default and when off");
+        app.preferences.navigation.touchpad_auto_preset = true;
         follow(&mut app, Some(Device::Touchpad), true);
-        assert_eq!(app.preferences.nav, "fusion", "never in the middle of a drag");
+        assert_eq!(app.preferences.navigation.nav, "fusion", "never in the middle of a drag");
         follow(&mut app, Some(Device::Touchpad), false);
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV);
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV);
         // A preset chosen in Preferences while the touchpad's is borrowed is the new choice.
-        app.preferences.nav = "blender".into();
+        app.preferences.navigation.nav = "blender".into();
         follow(&mut app, Some(Device::Mouse), false);
-        assert_eq!(app.preferences.nav, "blender");
+        assert_eq!(app.preferences.navigation.nav, "blender");
         assert_eq!(saved_nav(&app), None);
         // Turning the setting off gives the chosen preset back at once.
         follow(&mut app, Some(Device::Touchpad), false);
-        app.preferences.touchpad_auto_preset = false;
+        app.preferences.navigation.touchpad_auto_preset = false;
         follow(&mut app, None, false);
-        assert_eq!(app.preferences.nav, "blender");
+        assert_eq!(app.preferences.navigation.nav, "blender");
         // A wheel notch in the middle of a drag waits for the drag to end.
-        app.preferences.touchpad_auto_preset = true;
+        app.preferences.navigation.touchpad_auto_preset = true;
         follow(&mut app, Some(Device::Touchpad), false);
         follow(&mut app, Some(Device::Mouse), true);
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "never in the middle of a drag, either way");
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV, "never in the middle of a drag, either way");
         follow(&mut app, Some(Device::Mouse), false);
-        assert_eq!(app.preferences.nav, "blender");
+        assert_eq!(app.preferences.navigation.nav, "blender");
         // Someone who chose the Touchpad preset keeps it whatever the mouse does.
-        app.preferences.nav = TOUCHPAD_NAV.into();
+        app.preferences.navigation.nav = TOUCHPAD_NAV.into();
         follow(&mut app, Some(Device::Mouse), false);
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV);
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV);
     }
 
     #[test]
@@ -253,7 +253,7 @@ mod tests {
         loaded["preferences"]["touchpad_auto_preset"] = false.into();
         app.load_prefs(&loaded.to_string());
         follow(&mut app, None, false);
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV);
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV);
         assert_eq!(saved_nav(&app), None);
     }
 
@@ -266,7 +266,7 @@ mod tests {
         use crate::prefs_window::Host;
         let mut app = app();
         follow(&mut app, Some(Device::Touchpad), false);
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "the touchpad has the preset borrowed");
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV, "the touchpad has the preset borrowed");
         crate::prefs::open_at(&mut app, crate::prefs::PAGE_NAVIGATION);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::prefs::show(&mut app, ui.ctx()));
@@ -276,12 +276,12 @@ mod tests {
         // A Cancel with nothing edited changes nothing the user sees: the viewport keeps navigating
         // by touchpad and the file keeps the chosen preset.
         Host::restore(&mut app, &found).expect("the settings go back");
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "the borrow outlives a Cancel that changed nothing");
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV, "the borrow outlives a Cancel that changed nothing");
         assert_eq!(saved_nav_in_file(&app), "fusion");
         // A preset picked in the dialog is a choice: the borrow ends and the dialog sees a change.
-        app.preferences.nav = "blender".into();
+        app.preferences.navigation.nav = "blender".into();
         follow(&mut app, Some(Device::Mouse), false);
-        assert_eq!(app.preferences.nav, "blender");
+        assert_eq!(app.preferences.navigation.nav, "blender");
         assert_eq!(saved_nav(&app), None, "the borrow is over");
         assert_eq!(saved_nav_in_file(&app), "fusion", "a change the dialog has not applied never reaches the file");
         assert!(crate::prefs_window::apply_pending(&app), "a preset chosen in the dialog is a change");
@@ -289,7 +289,7 @@ mod tests {
         // the borrowed one would leave the app on a preset nobody chose, with nothing to give the
         // chosen one back.
         Host::restore(&mut app, &found).expect("the settings go back");
-        assert_eq!(app.preferences.nav, "fusion", "Cancel gives back the chosen preset");
+        assert_eq!(app.preferences.navigation.nav, "fusion", "Cancel gives back the chosen preset");
         assert_eq!(saved_nav_in_file(&app), "fusion");
     }
 
@@ -300,15 +300,15 @@ mod tests {
     fn applying_a_preset_chosen_in_the_dialog_is_what_a_later_cancel_goes_back_to() {
         let mut app = app();
         follow(&mut app, Some(Device::Touchpad), false);
-        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "the touchpad has the preset borrowed");
+        assert_eq!(app.preferences.navigation.nav, TOUCHPAD_NAV, "the touchpad has the preset borrowed");
         crate::prefs::open_at(&mut app, crate::prefs::PAGE_NAVIGATION);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::prefs::show(&mut app, ui.ctx()));
         out.textures_delta.clear();
         // A preset picked in the dialog is a choice: the borrow ends, and the dialog sees a change.
-        app.preferences.nav = "blender".into();
+        app.preferences.navigation.nav = "blender".into();
         follow(&mut app, Some(Device::Mouse), false);
-        assert_eq!(app.preferences.nav, "blender");
+        assert_eq!(app.preferences.navigation.nav, "blender");
         assert_eq!(saved_nav_in_file(&app), "fusion", "a change the dialog has not applied never reaches the file");
         assert!(crate::prefs_window::apply_pending(&app), "a preset chosen in the dialog is a change");
         // Apply, the way the dialog's footer button does it: the chosen preset is written and the
@@ -320,7 +320,7 @@ mod tests {
         // Cancel after Apply goes back to the applied choice, not to the preset the touchpad had
         // borrowed before it: the choice ended that borrow, so nothing puts the borrowed one back.
         crate::prefs_window::press(&mut app, crate::prefs::WINDOW_PAGES, crate::prefs_window::Button::Cancel).expect("Cancel goes back");
-        assert_eq!(app.preferences.nav, "blender", "Cancel keeps the applied choice");
+        assert_eq!(app.preferences.navigation.nav, "blender", "Cancel keeps the applied choice");
         assert_eq!(saved_nav_in_file(&app), "blender", "the file keeps the applied choice");
         assert!(!app.prefs_window.shell.open, "Cancel closes the dialog");
     }
