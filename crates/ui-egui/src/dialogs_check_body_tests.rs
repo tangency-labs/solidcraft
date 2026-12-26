@@ -232,7 +232,7 @@ fn a_changed_design_drops_the_check_that_runs() {
     open(&mut h, &[]);
     press(&mut h, CHECK);
     let (shared, progress) = {
-        let run = Arc::new(Run { shared: Arc::default(), progress: Arc::default(), page: Mutex::new(None), started: crate::now_ms() });
+        let run = Arc::new(Run { shared: Arc::default(), progress: Arc::default(), page: Mutex::new(None) });
         let kept = (run.shared.clone(), run.progress.clone());
         // A check that is still at its first body, however fast this machine is.
         if let Some(Kind::CheckBody(CheckBody { report: Some(r), .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
