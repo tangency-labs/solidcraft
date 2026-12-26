@@ -674,7 +674,7 @@ fn a_hole_after_two_boxes_saved_by_0_72_0_opens_as_saved() {
         run(&mut old, "doc.open", json!({"path": path}));
         assert!((exact_volume(&old) - saved).abs() < 1e-3, "{part} opened as saved: {}", exact_volume(&old));
         let said = old.settle_recheck(true).join(" ");
-        assert!(said.contains("C3 built when this design was saved and no longer builds"), "{part}: {said:?}");
+        assert!(said.contains("C3 can't be rebuilt in this version"), "{part}: {said:?}");
         assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{part}: {said:?}");
         assert!((exact_volume(&old) - saved).abs() < 1e-3, "{part} kept as saved: {}", exact_volume(&old));
         run(&mut old, "timeline.compute_all", json!({}));
