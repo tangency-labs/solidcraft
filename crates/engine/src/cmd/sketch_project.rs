@@ -15,8 +15,8 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
-    IsoCurveParams, LinkMade, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink, SketchBreakLinkParams,
-    SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
+    IsoCurveParams, LinkMade, MAX_REFS, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink,
+    SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -1257,17 +1257,31 @@ pub(super) fn add_link(
     src: LinkSource,
     placement: Option<LinkPlacement>,
 ) -> Result<String> {
+    add_link_noting_cut(s, doc, id, sk, kind, src, placement).map(|(link, _)| link)
+}
+
+/// [`add_link`], and whether a projection continued past its face's edge stopped short of the
+/// curve's end (`solidcraft_doc::project::Resolved::cut_at_edge`).
+pub(super) fn add_link_noting_cut(
+    s: &Session,
+    doc: &Document,
+    id: u64,
+    sk: &mut Sketch,
+    kind: LinkKind,
+    src: LinkSource,
+    placement: Option<LinkPlacement>,
+) -> Result<(String, bool)> {
     match add_link_unless_present(s, doc, id, sk, kind, src, placement, false)? {
-        Added::Link(link) => Ok(link),
-        Added::Present(_) => Ok(String::new()),
+        Added::Link(link, cut) => Ok((link, cut)),
+        Added::Present(_) => Ok((String::new(), false)),
         Added::NoTrace(e) => Err(e),
     }
 }
 
 /// What [`add_link_unless_present`] did with one reference.
 enum Added {
-    /// A new link, by id.
-    Link(String),
+    /// A new link, by id, and whether its projection past a face's edge was cut short.
+    Link(String, bool),
     /// Nothing: everything the reference resolves to is in the sketch already, shown by these
     /// links (see [`Sketch::links_showing`]).
     Present(Vec<String>),
@@ -1326,7 +1340,7 @@ fn add_link_unless_present(
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
             l.scan_fit = r.scan_fit;
         }
-        return Ok(Added::Link(link));
+        return Ok(Added::Link(link, r.cut_at_edge));
     }
     let doc = placed_candidate(s, doc);
     let vals = if sketch_plane_needs_params(&doc, id) || link_source_needs_params(&src) {
@@ -1387,6 +1401,7 @@ fn add_link_unless_present(
         Some((author, frame)) => solidcraft_doc::project::capture_link_sketch_placements(&doc, author, &frame, &r.source)?,
         None => Vec::new(),
     };
+    let cut_at_edge = r.cut_at_edge;
     let read_planes = edge_name.as_ref().and_then(|_| solidcraft_doc::project::unturned_planes(&doc, Some(id)));
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
@@ -1403,7 +1418,7 @@ fn add_link_unless_present(
         l.scan_fit = r.scan_fit;
         l.read_planes = read_planes;
     }
-    Ok(Added::Link(link))
+    Ok(Added::Link(link, cut_at_edge))
 }
 
 /// Make the curves of `link` construction geometry: references to draw against, left out of
@@ -1446,13 +1461,16 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         Some(_) => return Err(bad(cmd, "`strict_occurrence_references` must be a boolean")),
     };
     let refs: Vec<Value> = match p.get("refs").or_else(|| p.get("ref")) {
-        Some(Value::Array(a)) => a.iter().take(1000).cloned().collect(),
+        Some(Value::Array(a)) => a.iter().take(MAX_REFS).cloned().collect(),
         Some(v) => vec![v.clone()],
         None => return Err(bad(cmd, "`refs` must list what to project")),
     };
     if refs.is_empty() {
         return Err(bad(cmd, "`refs` is empty"));
     }
+    // A longer list is read only so far: the reply says so.
+    let listed = p.get("refs").or_else(|| p.get("ref")).and_then(Value::as_array).map_or(0, Vec::len);
+    let warning = (listed > MAX_REFS).then(|| format!("only the first {MAX_REFS} of {listed} references were read (ignored: {})", listed - MAX_REFS));
     let construction = match p.get("construction") {
         None => s.project_construction,
         Some(Value::Bool(value)) => *value,
@@ -1479,7 +1497,7 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
             // As the user names it: a construction plane by its name, not its id.
             let named = src.describe_with(&|f| doc.feature_label(f));
             match add_link_unless_present(s, doc, id, sk, kind, src, placement, matches!(kind, LinkKind::Project | LinkKind::Intersect)) {
-                Ok(Added::Link(l)) => {
+                Ok(Added::Link(l, _)) => {
                     let (curves, points) = link_parts(sk, &l);
                     if construction {
                         mark_construction(sk, &l);
@@ -1512,7 +1530,7 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         }
         Ok((out, present, no_trace.into_iter().map(|(_, named, _)| named).collect::<Vec<String>>()))
     })?;
-    reply(cmd, ProjectResult { links: out, already_projected: present, projects_to_nothing, created: None, param_warnings: Vec::new() })
+    reply(cmd, ProjectResult { links: out, already_projected: present, projects_to_nothing, warning, created: None, param_warnings: Vec::new() })
 }
 
 /// `what`, a reference refused as already in `sk`, with the links that show it there, so the
@@ -1753,23 +1771,30 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
 
 /// Add one link from `src` to the active sketch and report it.
 pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
+    one_link_noting_cut(s, cmd, kind, src).map(|(made, _)| made)
+}
+
+/// [`one_link`], and whether a projection continued past its face's edge stopped short of the
+/// curve's end ([`add_link_noting_cut`]).
+pub(super) fn one_link_noting_cut(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<(LinkMade, bool)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     check_link_source(s, id, &src, cmd)?;
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let what = src.describe();
-        let l = add_link(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        let (l, cut) = add_link_noting_cut(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
         let (curves, points) = link_parts(sk, &l);
         let wires: Vec<String> = sk.link_wires(&l).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        Ok(LinkMade { link: l, curves, points, wires })
+        Ok((LinkMade { link: l, curves, points, wires }, cut))
     })
 }
 
 /// Change link `link` of the active sketch, a link that makes only 3D curves and whose source
 /// `is_kind` accepts, to read `src` instead, and report it: one undo step, the link and its 3D
 /// curves keep their ids (constraints and features naming them stay), as Edit Text keeps a text's.
-/// `check` reads `src` in the model it is resolved against first (its refusal refuses the change),
-/// and its answer comes back with the link.
+/// `check` reads `src` in the model it is resolved against first, beside the source the link has
+/// (from which it may carry over what `src` leaves out); its refusal refuses the change, and its
+/// answer comes back with the link.
 ///
 /// A source sketch the link already read is read where it was captured, as the link's refresh
 /// reads it: an edit of the distance alone must not re-pin it to where its component stands now,
@@ -1779,9 +1804,9 @@ pub(super) fn relink<T>(
     s: &mut Session,
     cmd: &str,
     link: &str,
-    src: LinkSource,
+    mut src: LinkSource,
     is_kind: impl Fn(&LinkSource) -> bool,
-    check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
+    check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource, &mut LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
 ) -> Result<(LinkMade, T)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     sketch_store::update(s, id, |s, doc, sk| {
@@ -1814,7 +1839,7 @@ pub(super) fn relink<T>(
         };
         let reading = solidcraft_sketch::Link { source: src.clone(), sketch_placements: sketch_placements.clone(), ..old.clone() };
         let st = solidcraft_doc::project::state_for_link(captured, &st, &reading, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
-        let checked = check(&st, &src).map_err(|e| bad(cmd, e.to_string()))?;
+        let checked = check(&st, &old.source, &mut src).map_err(|e| bad(cmd, e.to_string()))?;
         let r = resolve_at(&doc, &vals, &st, &plane, old.kind, &src, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
         if !r.geom.is_empty() {
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
@@ -1859,6 +1884,11 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
         Some(_) => return Err(bad(cmd, "`direction` must be sketch or curve")),
     };
+    let past_edge = match p.get("past_edge") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`past_edge` must be true or false")),
+    };
     let list = p.get("curves").and_then(Value::as_array).cloned().ok_or_else(|| bad(cmd, "`curves` must list {sketch, curve}"))?;
     if list.is_empty() || list.len() > 500 {
         return Err(bad(cmd, "`curves` must list 1…500 curves"));
@@ -1882,16 +1912,19 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     // that does land) refuses the command with its own reason: a curve is never dropped as a miss
     // when it did not miss.
     let mut out = Vec::new();
+    let mut cut_at_edge = Vec::new();
     let mut skipped = Vec::new();
     let mut first_error = None;
     for (sketch, curve) in sources {
-        match one_link(
-            s,
-            cmd,
-            LinkKind::Project,
-            LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction, whole: false },
-        ) {
-            Ok(made) => out.push(made),
+        let on_surface =
+            LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction, past_edge, whole: false, fitted_turns: false };
+        match one_link_noting_cut(s, cmd, LinkKind::Project, on_surface) {
+            Ok((made, cut)) => {
+                if cut {
+                    cut_at_edge.push(made.link.clone());
+                }
+                out.push(made);
+            }
             Err(e) if misses_the_face(&e) => {
                 skipped.push(SkippedCurve { sketch, curve, reason: e.to_string() });
                 first_error.get_or_insert(e);
@@ -1908,7 +1941,7 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         let names: Vec<&str> = skipped.iter().map(|c| c.curve.as_str()).collect();
         format!("{} of {} curves miss the face and were left out: {}", skipped.len(), skipped.len() + out.len(), names.join(", "))
     });
-    reply(cmd, ProjectToSurfaceResult { links: out, skipped, warning, created: None, param_warnings: Vec::new() })
+    reply(cmd, ProjectToSurfaceResult { links: out, skipped, warning, cut_at_edge, created: None, param_warnings: Vec::new() })
 }
 
 fn intersection_curve(s: &mut Session, p: &Value) -> Result<Value> {
