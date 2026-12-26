@@ -7261,17 +7261,20 @@ impl OffsetFacesExecutive {
                 Ok(id) if id.is_fillet => Self::recognised(k, b, f, &id, tol, &[]).ok(),
                 // (put back, a round whose surface runs on past its contact lines counts too; a
                 // face that is none keeps its surface whole)
-                Ok(_) if self.put_back => b
-                    .with_rollback(
+                Ok(_) if self.put_back => {
+                    let found = b.with_rollback(
                         |b| {
                             trimmed_round(k, b, f, &options)?
                                 .map(|id| Self::recognised(k, b, f, &id, tol, &[]))
                                 .transpose()
                         },
                         |r| matches!(r, Ok(Some(Recognised::Blend(..)))),
-                    )
-                    .ok()
-                    .flatten(),
+                    );
+                    match found {
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        found => found.ok().flatten(),
+                    }
+                }
                 Ok(_) | Err(_) => None,
             };
             let Some(Recognised::Blend(mut round, bulge)) = recognised else {
