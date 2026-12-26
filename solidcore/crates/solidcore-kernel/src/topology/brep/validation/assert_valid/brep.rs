@@ -748,6 +748,110 @@ pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     Ok(Some(upper))
 }
 
+/// Whether a face of `b` lies on a screw sweep or its normal offset. Its many turns make its gap
+/// samples worth taking beside each other. Only that hangs on it: which region is the infinite
+/// one is searched as for every body, since a shorter search can pass a body the usual one
+/// refuses ("Bad Infinite Region": a coil cut out of the rod it touches from inside).
+fn has_screw_wall(b: &Brep) -> bool {
+    use crate::surface::procedural_sweep::Motion;
+    b.face_list().iter().any(|&face| {
+        b.face(face)
+            .ok()
+            .and_then(|face| face.surface.as_ref())
+            .is_some_and(|s| {
+                s.kept_sweep()
+                    .is_some_and(|sweep| matches!(sweep.motion(), Motion::Screw(_)))
+                    || s.procedural_sweep()
+                        .is_some_and(|def| def.sweep.normal_offset_source().is_some())
+            })
+    })
+}
+
+/// The edge uses whose largest edge/face gap samples the walk of [`validate_and_update_body`]
+/// over `faces` may take: those it would measure, as far as the B-rep says before the walk
+/// writes anything, for [`eu1::prewarm_max_edge_face_gap`] to take beside each other first.
+/// Speculative: an `Err` (a lookup the B-rep fails) decides nothing, the walk meets the same
+/// entity in its order, after any earlier finding, or never.
+fn prewarm_candidates(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[crate::topology::FaceId],
+    only: Option<&BTreeSet<EdgeId>>,
+    memo: Option<crate::geom::content::ContentId>,
+    net_gaps: bool,
+) -> Result<Vec<EdgeuseId>> {
+    let mut to_warm: Vec<EdgeuseId> = Vec::new();
+    let mut scan_marked: BTreeSet<EdgeuseId> = BTreeSet::new();
+    for &f in faces {
+        if crate::geom::check_memo::face_tolerances_clean(k, f) {
+            continue;
+        }
+        let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
+            continue;
+        };
+        let surface_net_bound = if net_gaps {
+            b.face(f)
+                .ok()
+                .and_then(|rec| rec.surface.as_ref())
+                .and_then(|s| crate::heal::gap::certified_net_bound(k, s))
+        } else {
+            None
+        };
+        for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+            if scan_marked.contains(&eu) {
+                continue;
+            }
+            if let Some(only) = only {
+                if !eu1::edge(b, eu)?.is_some_and(|e| only.contains(&e)) {
+                    continue;
+                }
+            }
+            scan_marked.insert(eu);
+            if let Some(m) = eu1::mate(b, eu)? {
+                scan_marked.insert(m);
+                // (a lookup that counts nothing: the walk counts the pairs it skips)
+                if let Some(salt) = memo {
+                    if crate::geom::check_memo::update_pair_digest(b, f, eu, m, salt)
+                        .is_some_and(|d| crate::geom::check_memo::is_update_clean(k, d))
+                    {
+                        continue;
+                    }
+                }
+            }
+            if b.edgeuse(eu)?.max_edge_face_gap.is_init() || !eu1::has_edge_face_gap(b, eu)? {
+                continue;
+            }
+            if let Some(bound) = surface_net_bound {
+                if let Some(e) = eu1::edge(b, eu)? {
+                    if bound <= tedge::tolerance(b, e)? {
+                        continue;
+                    }
+                }
+            }
+            to_warm.push(eu);
+        }
+    }
+    Ok(to_warm)
+}
+
+/// [`prewarm_candidates`], with a lookup the scan fails on left to the walk of
+/// [`validate_and_update_body`], which meets it in order, after whatever it finds first, or
+/// never: then nothing is warmed. Only a cancel or an unported step stops here.
+fn prewarm_list(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[crate::topology::FaceId],
+    only: Option<&BTreeSet<EdgeId>>,
+    memo: Option<crate::geom::content::ContentId>,
+    net_gaps: bool,
+) -> Result<Vec<EdgeuseId>> {
+    match prewarm_candidates(k, b, faces, only, memo, net_gaps) {
+        Ok(list) => Ok(list),
+        Err(err) if err.is_unported_or_cancelled() => Err(err),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_and_update_body(
     k: &mut Kernel,
@@ -795,6 +899,39 @@ fn validate_and_update_body(
     let mut ball_reaches: BTreeMap<VertexId, bool> = BTreeMap::new();
     let mut tube_reaches: BTreeMap<EdgeId, bool> = BTreeMap::new();
     let need = rep.need(0);
+
+    // Read-only parallel prewarm of `fit_gap_memo` directly on `&Brep` (no body clone, no
+    // duplicated validation pass): the serial loop below consumes the exact same memoized
+    // samples in native order.
+    // A Boolean's tolerance update has a pair memo, but a newly cut screw
+    // wall has no hits. Its curve/surface samples are independent of any
+    // vertex or edge tolerance the serial update may change. Leave the
+    // update, cache-hit decisions and all report ordering on this thread.
+    // (the samples go to the fit-gap memo only while the kernel memoizes: off, none is kept
+    // and the walk would take each again)
+    if faces.len() >= 8
+        && k.memoize_curve_caches
+        && !crate::beside::declines(k)
+        && (memo.is_none() || has_screw_wall(b))
+    {
+        let to_warm = prewarm_list(k, b, &faces, only, memo, net_gaps.is_some())?;
+        if to_warm.len() >= 4 {
+            let b_ref: &Brep = b;
+            if let Some(made) = crate::beside::work_beside(k, to_warm.len(), |wk, idx| {
+                let Some(&eu) = to_warm.get(idx) else {
+                    return Ok(());
+                };
+                eu1::prewarm_max_edge_face_gap(wk, b_ref, eu)
+            }) {
+                // (a sample only fills the memo: a worker's failure, a cancel included, decides
+                // nothing; the walk measures each use again in its order, fails where it
+                // fails, and polls the token at each use)
+                for (_, counted) in made {
+                    k.work_counters.add_counted(&counted);
+                }
+            }
+        }
+    }
 
     // for every face
     for f in faces {
@@ -1285,21 +1422,134 @@ fn sub_topology(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
         k.check_cancelled(OP)?;
         rtn &= shell::shell(k, b, cx, &shell_index, s)?;
     }
+    let mut pre_faces = face::precompute_faces_readonly(k, b, &faces, cx)?;
     for f in faces {
         k.check_cancelled(OP)?;
-        rtn &= face::face(k, b, cx, f)?;
+        rtn &= face::face(k, b, cx, f, pre_faces.remove(&f))?;
     }
     for l in face_loops {
         k.check_cancelled(OP)?;
         rtn &= loops::loop_(k, b, cx, l)?;
     }
+    let mut pre_edges =
+        edge::precompute_edges_readonly(k, b, &edges, cx.rep.level, cx.rep.array.is_some())?;
     for e in edges {
         k.check_cancelled(OP)?;
-        rtn &= edge::edge(k, b, cx, e)?;
+        rtn &= edge::edge(k, b, cx, e, pre_edges.remove(&e))?;
     }
     for v in vertices {
         k.check_cancelled(OP)?;
         rtn &= vertex::vertex(k, b, cx, v)?;
     }
     Ok(rtn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Point3;
+    use crate::primitive::api_primitives::create_box;
+
+    /// Three disjoint 10 mm boxes merged into one B-rep (18 faces, 36 edges, 24 vertices):
+    /// enough of each for every prewarm of the check to share its work out.
+    fn three_boxes(k: &mut Kernel) -> Brep {
+        use crate::topology::brep::p3::merge_brep;
+        let mut b = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        for x in [20.0, 40.0] {
+            let other = create_box(k, Point3::new(x, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+            let mut state = p2::ArenaNotifyState::default();
+            let mut env = state.env(None);
+            merge_brep(
+                k,
+                &mut env,
+                &mut b,
+                &other,
+                &crate::topology::loopuse::notify_ref,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        b
+    }
+
+    /// The first edge use of the first face's upward face use, as the tolerance pass meets it.
+    fn first_walked_edgeuse(b: &Brep) -> EdgeuseId {
+        let f = p1::faces(b, None).unwrap()[0];
+        let fu = crate::topology::face::p2::upward_faceuse(b, f)
+            .unwrap()
+            .unwrap();
+        eu1::faceuse_edgeuses(b, fu, false, None).unwrap()[0]
+    }
+
+    /// The tolerance pass stops at the first edge use whose start has no vertex, as a walk on
+    /// one thread does, even where a later face holds an edge use without edge that the
+    /// prewarm's scan meets first (F11): the scan's lookup decides nothing.
+    #[test]
+    fn a_later_broken_edge_use_does_not_replace_the_first_missing_vertex() {
+        let mut k = Kernel::default();
+        let mut b = three_boxes(&mut k);
+        let first = first_walked_edgeuse(&b);
+        let vu = b.edgeuse(first).unwrap().vertexuse.unwrap();
+        b.vertexuse_mut(vu).unwrap().vertex = None;
+        let last_face = *p1::faces(&b, None).unwrap().last().unwrap();
+        let fu = crate::topology::face::p2::upward_faceuse(&b, last_face)
+            .unwrap()
+            .unwrap();
+        let late = eu1::faceuse_edgeuses(&b, fu, false, None).unwrap()[1];
+        b.edgeuse_mut(late).unwrap().edge = None;
+        let err = super::super::validate_and_update_tolerances(&mut k, &mut b, true, None, 0)
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("VertexuseWithoutVertex"),
+            "{err:?}"
+        );
+    }
+
+    /// The prewarm's scan of that body, called as the check calls it whatever the threads the
+    /// machine has: the lookup it fails on lists nothing to warm and is left to the walk (F11).
+    #[test]
+    fn the_prewarm_scan_leaves_a_failed_lookup_to_the_walk() {
+        let mut k = Kernel::default();
+        let mut b = three_boxes(&mut k);
+        let last_face = *p1::faces(&b, None).unwrap().last().unwrap();
+        let fu = crate::topology::face::p2::upward_faceuse(&b, last_face)
+            .unwrap()
+            .unwrap();
+        let late = eu1::faceuse_edgeuses(&b, fu, false, None).unwrap()[1];
+        b.edgeuse_mut(late).unwrap().edge = None;
+        let faces = p1::faces(&b, None).unwrap();
+        assert!(
+            prewarm_candidates(&k, &b, &faces, None, None, false).is_err(),
+            "the scan meets the edge use without edge"
+        );
+        assert_eq!(
+            prewarm_list(&k, &b, &faces, None, None, false).unwrap(),
+            Vec::new()
+        );
+    }
+
+    /// An edge use's gap sample warmed with the kernel's memo off would not be kept, so the
+    /// walk would take it again: the prewarm takes none. With the memo on it takes the one the
+    /// walk then reads (F10).
+    #[test]
+    fn the_prewarm_takes_no_gap_sample_the_memo_would_not_keep() {
+        for memoize in [false, true] {
+            let mut k = Kernel {
+                memoize_curve_caches: memoize,
+                ..Kernel::default()
+            };
+            let b = three_boxes(&mut k);
+            let eu = first_walked_edgeuse(&b);
+            assert!(!b.edgeuse(eu).unwrap().max_edge_face_gap.is_init());
+            k.work_counters.reset();
+            eu1::prewarm_max_edge_face_gap(&k, &b, eu).unwrap();
+            assert_eq!(
+                k.work_counters.edge_face_gap_samples(),
+                u64::from(memoize),
+                "memo {memoize}"
+            );
+        }
+    }
 }

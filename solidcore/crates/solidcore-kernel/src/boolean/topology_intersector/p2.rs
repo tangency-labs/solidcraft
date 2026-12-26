@@ -1691,6 +1691,46 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 (&faces1, paired1, &mut boxes1),
                 (&faces2, paired2, &mut boxes2),
             ] {
+                // A missing trim needs one mutable scratch copy. Keep that case on
+                // the serial path and share only fully prepared faces across workers.
+                if !crate::beside::declines(k) {
+                    let jobs: Vec<_> = faces
+                        .iter()
+                        .zip(&paired)
+                        .enumerate()
+                        .filter_map(|(i, (&f, &paired))| {
+                            if !paired {
+                                return None;
+                            }
+                            let (body, EntityRef::Face(face)) = brep.topology_entity(f)? else {
+                                return None;
+                            };
+                            Some((i, body, face))
+                        })
+                        .collect();
+                    if jobs.len() >= 2
+                        && jobs.iter().all(|&(_, body, face)| {
+                            crate::topology::trimming_tools::face_uv_curves_present(body, face)
+                                .unwrap_or(false)
+                        })
+                    {
+                        if let Some(results) = crate::beside::work_beside(k, jobs.len(), |wk, i| {
+                            let &(_, body, face) = jobs
+                                .get(i)
+                                .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "missing face box job"))?;
+                            crate::query::face::p1::proved_bounding_box(wk, body, face, &mut None)
+                        }) {
+                            for ((i, _, _), (proved, counted)) in jobs.into_iter().zip(results) {
+                                k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
+                                k.work_counters.add_counted(&counted);
+                                if let (Some(b), Some(proved)) = (boxes.get_mut(i), proved?) {
+                                    *b = b.intersect(&proved).unwrap_or(proved);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let mut scratch = None;
                 for ((&f, paired), b) in faces.iter().zip(paired).zip(boxes.iter_mut()) {
                     k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;

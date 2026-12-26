@@ -2253,7 +2253,26 @@ mod tests {
         };
         let walked = classify(None);
         let indexed = classify(Some(index));
-        (walked, indexed, k.work_counters.loop_walk_candidates())
+        let looked_at = k.work_counters.loop_walk_candidates();
+        // the query that only reads the B-rep answers and looks at as much
+        k.work_counters.reset();
+        let mut pc =
+            crate::intersect::point_class::PointClassification::<crate::EntityRef>::new(1e-6);
+        let r = crate::query::face::p2::point_classify_prepared_by_index(
+            &k,
+            b,
+            FaceId::from_index(0),
+            Point2::new(uv[0], uv[1]),
+            &mut pc,
+            crate::query::face::p2::PointClassifyOptions {
+                tgt_loops_only: outer_only,
+                ..crate::query::face::p2::PointClassifyOptions::default()
+            },
+            Some(index),
+        );
+        assert_eq!(format!("{r:?} {pc:?}"), indexed, "read only, at {uv:?}");
+        assert_eq!(k.work_counters.loop_walk_candidates(), looked_at);
+        (walked, indexed, looked_at)
     }
 
     /// An outline with `n` teeth: corners in turn at radius 5 and a tooth's width less about
@@ -2356,6 +2375,53 @@ mod tests {
                 assert_eq!(walked, indexed, "{n} teeth at {uv:?}");
                 assert!(looked_at <= 32, "{n} teeth at {uv:?}: {looked_at}");
             }
+        }
+    }
+
+    /// Points classified beside each other take the face's index: as the walk for each, and the
+    /// edge uses looked at do not grow with the outline. A face that holds none of them answers
+    /// for neither.
+    #[test]
+    fn points_beside_each_other_look_at_the_edge_uses_near_them_only() {
+        let uvs = [
+            [0.0, 0.0],
+            [1.0, -2.0],
+            [5.5, 5.5],
+            [-2.0, 0.5],
+            [-5.9, 5.0],
+        ]
+        .map(|[u, v]| Point2::new(u, v));
+        for n in [64, 512, 2048] {
+            let b = toothed(n);
+            let k = Kernel::default();
+            let face = FaceId::from_index(0);
+            let index =
+                crate::query::face::p2::FaceClassifyIndex::new(&k, &b, face, false).unwrap();
+            // Wait while another test in the same process holds the workers (as in `beside`).
+            let mut attempts_left = 100_000;
+            let sides = loop {
+                k.work_counters.reset();
+                let by = [Some(&index); 2];
+                let sides = crate::query::face::p2::points_on_faces_beside(
+                    &k, &b, [face; 2], &uvs, 1e-6, by,
+                );
+                match sides.unwrap() {
+                    Some(sides) => break sides,
+                    None if crate::beside::declines(&k) || attempts_left == 0 => {
+                        eprintln!("no worker took a share: nothing was checked");
+                        return;
+                    }
+                    None => {
+                        attempts_left -= 1;
+                        std::thread::yield_now();
+                    }
+                }
+            };
+            assert_eq!(sides, [1, 1, 0, 1, 0], "{n} teeth");
+            assert_eq!(k.work_counters.split_face_classifications(), 5);
+            // (a point in neither is asked of both)
+            let looked_at = k.work_counters.loop_walk_candidates();
+            assert!(looked_at <= 7 * 32, "{n} teeth: {looked_at}");
         }
     }
 

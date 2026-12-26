@@ -326,6 +326,19 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
     ) -> Result<PointClassType> {
         self.face_point_classify_uv(k, face, uv, source_tolerance)
     }
+    /// Optional read-only batch for ambiguous points on the two split faces, by the faces'
+    /// indices ([`ProtoBrep::face_classify_index`]) where they have one.
+    /// Return None to use serial classification with mutable trim preparation.
+    fn prepared_split_points(
+        &self,
+        _k: &Kernel,
+        _faces: [O; 2],
+        _uvs: &[Point2],
+        _tolerance: f64,
+        _indices: [Option<&FaceClassifyIndex>; 2],
+    ) -> Result<Option<Vec<i32>>> {
+        Ok(None)
+    }
     /// `SmFace::SetUVDomain`.
     fn set_face_uv_domain(&mut self, face: O, domain: Extent2d) -> Option<()>;
     /// `SmFace::GetSurface`: the handle of the face's surface (`Some(None)` for none).
@@ -1019,6 +1032,26 @@ impl ChildIndex {
             }
             Self::Made(index) => {
                 brep.face_point_classify_uv_by(k, face, uv, tolerance, index.as_deref())
+            }
+        }
+    }
+
+    /// The index for a batch of points: the one made already, else one for this batch alone,
+    /// kept in `made`. A batch that is given up is classified again point by point, which can
+    /// make a missing trim and so edit the edges the other child shares: that starts from the
+    /// indices as they were, not from one made before the edit.
+    fn for_batch<'a, O: ClassObject>(
+        &'a self,
+        made: &'a mut Option<FaceClassifyIndex>,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        face: O,
+    ) -> Option<&'a FaceClassifyIndex> {
+        match self {
+            Self::Made(index) => index.as_deref(),
+            Self::NotAsked | Self::AskedOnce => {
+                *made = brep.face_classify_index(k, face);
+                made.as_ref()
             }
         }
     }
@@ -4834,6 +4867,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
 
         // move EdgeDefinitions between split Child1 (pOldFace) and Child2 (pNewFace)
+        let mut ambiguous = Vec::new();
+        let batch = !crate::beside::declines(k);
         let mut moved_any_ed = false;
         for ed in eds {
             if Some(ed) == calling_ed {
@@ -4850,8 +4885,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 continue;
             };
 
+            if batch
+                && old_domain.contains_point(face_uv, EFF_ZERO)
+                    == new_domain.contains_point(face_uv, EFF_ZERO)
+            {
+                ambiguous.push((ed, face_uv));
+                continue;
+            }
             let zone_tol = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
-            let mut which_face = classify_param_on_faces(
+            let which_face = classify_param_on_faces(
                 k,
                 brep,
                 face_uv,
@@ -4862,24 +4904,42 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &new_domain,
                 &mut indices,
             )?;
-            // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
-            // the imprinted vertices at its ends are on (`final_vertices_child`).
-            if which_face == 0 && self.ed_ref(ed)?.proto_edge().is_some() {
-                let ends = [
-                    self.edge_def_start_proto_vertex(ed)?,
-                    self.edge_def_end_proto_vertex(ed)?,
+            moved_any_ed |=
+                self.assign_split_edge(brep, which, ed, old_face, new_face, which_face)?;
+        }
+
+        if !ambiguous.is_empty() {
+            let tolerance = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
+            let uvs: Vec<_> = ambiguous.iter().map(|&(_, uv)| uv).collect();
+            // (a single point is not worth an index: it is classified as in the walk above)
+            let sides = if uvs.len() < 2 {
+                None
+            } else {
+                let [old_index, new_index] = &indices;
+                let (mut made_old, mut made_new) = (None, None);
+                let by = [
+                    old_index.for_batch(&mut made_old, k, &*brep, old_face),
+                    new_index.for_batch(&mut made_new, k, &*brep, new_face),
                 ];
-                if let [Some(start), Some(end)] =
-                    ends.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
-                {
-                    let ends = [start.vertex_definitions(), end.vertex_definitions()];
-                    which_face =
-                        self.final_vertices_child(brep, which, &ends, old_face, new_face)?;
-                }
-            }
-            if which_face == 2 && in_face == Some(old_face) {
-                self.set_edge_def_src_topo(ed, which, PointClassType::Face, new_face, &*brep)?;
-                moved_any_ed = true;
+                brep.prepared_split_points(k, [old_face, new_face], &uvs, tolerance, by)?
+            };
+            for (i, (ed, uv)) in ambiguous.into_iter().enumerate() {
+                let side = match sides.as_ref().and_then(|v| v.get(i)) {
+                    Some(&side) => side,
+                    None => classify_param_on_faces(
+                        k,
+                        brep,
+                        uv,
+                        tolerance,
+                        old_face,
+                        &old_domain,
+                        new_face,
+                        &new_domain,
+                        &mut indices,
+                    )?,
+                };
+                moved_any_ed |=
+                    self.assign_split_edge(brep, which, ed, old_face, new_face, side)?;
             }
         }
         if moved_any_ed {
@@ -4899,6 +4959,38 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // each doubling of the strips.
         let _ = (splitting_edge, other_edge);
         Ok(())
+    }
+
+    /// A midpoint on a split boundary needs the same endpoint decision whether
+    /// classified by the prepared batch or by the serial fallback. Whether the definition
+    /// moved to `new_face`: the caller then compacts the old face's bucket of the index.
+    fn assign_split_edge(
+        &mut self,
+        brep: &impl ProtoBrep<O>,
+        which: i32,
+        ed: EdgeDefId,
+        old_face: O,
+        new_face: O,
+        mut which_face: i32,
+    ) -> Result<bool> {
+        // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
+        // the imprinted vertices at its ends are on (`final_vertices_child`).
+        if which_face == 0 && self.ed_ref(ed)?.proto_edge().is_some() {
+            let ends = [
+                self.edge_def_start_proto_vertex(ed)?,
+                self.edge_def_end_proto_vertex(ed)?,
+            ];
+            if let [Some(start), Some(end)] = ends.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
+            {
+                let ends = [start.vertex_definitions(), end.vertex_definitions()];
+                which_face = self.final_vertices_child(brep, which, &ends, old_face, new_face)?;
+            }
+        }
+        if which_face != 2 {
+            return Ok(false);
+        }
+        self.set_edge_def_src_topo(ed, which, PointClassType::Face, new_face, brep)?;
+        Ok(true)
     }
 
     /// The UV point on `face` of B-rep `which` by which [`ProtoTopologyManager::update_faces`]
@@ -5412,6 +5504,20 @@ mod tests {
         /// `(edge, normal_z)`: a face of the edge in the plane z = 0, facing `normal_z`
         /// (its handle is its place in this list)
         cap_faces: Vec<(usize, f64)>,
+        /// `(face, UV domain, inside)`: the split faces, `inside` the part of the domain the
+        /// point classification finds on the face
+        split_faces: Vec<(usize, Extent2d, Extent2d)>,
+        /// how often [`ProtoBrep::prepared_split_points`] was asked
+        batches: core::cell::Cell<usize>,
+        /// how often [`ProtoBrep::face_classify_index`] was asked
+        indices_asked: core::cell::Cell<usize>,
+    }
+
+    impl Geo {
+        fn split_face(&self, face: H) -> Option<&(usize, Extent2d, Extent2d)> {
+            (self.split_faces.iter())
+                .find(|(f, ..)| face.1 == ClassObjectKind::Face && *f == face.0)
+        }
     }
 
     impl ClassGeometry<H> for Geo {
@@ -5589,20 +5695,53 @@ mod tests {
                     .map_or(0.0, |e| e.2),
             )
         }
-        fn face_uv_domain(&self, _face: H) -> Option<Extent2d> {
+        fn face_uv_domain(&self, face: H) -> Option<Extent2d> {
+            self.split_face(face).map(|f| f.1)
+        }
+        fn face_trim_uv_domain(&mut self, _k: &Kernel, face: H) -> Result<Extent2d> {
+            self.split_face(face)
+                .map(|f| f.1)
+                .ok_or(dangling("test handle has no owning face"))
+        }
+        fn face_classify_index(&self, _k: &Kernel, _face: H) -> Option<FaceClassifyIndex> {
+            self.indices_asked.set(self.indices_asked.get() + 1);
             None
         }
-        fn face_trim_uv_domain(&mut self, _k: &Kernel, _face: H) -> Result<Extent2d> {
-            Err(dangling("test handle has no owning face"))
+        fn prepared_split_points(
+            &self,
+            _k: &Kernel,
+            faces: [H; 2],
+            uvs: &[Point2],
+            _tolerance: f64,
+            _indices: [Option<&FaceClassifyIndex>; 2],
+        ) -> Result<Option<Vec<i32>>> {
+            self.batches.set(self.batches.get() + 1);
+            let on = |face, uv: &Point2| {
+                self.split_face(face)
+                    .is_some_and(|f| f.2.contains_point(*uv, 0.0))
+            };
+            let side = |uv| match faces.map(|f| on(f, uv)) {
+                [true, _] => 1,
+                [false, true] => 2,
+                _ => 0,
+            };
+            Ok(Some(uvs.iter().map(side).collect()))
         }
         fn face_point_classify_uv(
             &mut self,
             _k: &Kernel,
-            _face: H,
-            _uv: Point2,
+            face: H,
+            uv: Point2,
             _tolerance: f64,
         ) -> Result<PointClassType> {
-            Err(dangling("test handle has no owning face"))
+            let face = self
+                .split_face(face)
+                .ok_or(dangling("test handle has no owning face"))?;
+            Ok(if face.2.contains_point(uv, 0.0) {
+                PointClassType::Face
+            } else {
+                PointClassType::Unknown
+            })
         }
         fn set_face_uv_domain(&mut self, _face: H, _domain: Extent2d) -> Option<()> {
             None
@@ -9057,6 +9196,98 @@ mod tests {
             .vertex_defs_on_src_topo(&geo, 2, e_old)
             .unwrap()
             .is_empty());
+    }
+
+    /// A face split twice, its edge definitions' middles in both children's UV domains at the
+    /// first split, so that it takes the point classification to part them: the second split
+    /// finds each definition on the child the first one gave it to. Worked out in a batch, and
+    /// one after another as where the kernel counts its polls, the definitions end alike. A
+    /// batch asks for the index of both children, whatever points came before it.
+    #[test]
+    fn a_face_split_twice_finds_the_definitions_the_first_split_moved() {
+        let face = |i| H(i, ClassObjectKind::Face);
+        let (first, second, third, across) = (face(30), face(31), face(32), face(33));
+        let part = |u0: f64, u1: f64| Extent2d::from_bounds(u0, 0.0, u1, 1.0);
+        let split = |k: &Kernel| {
+            let mut geo = Geo {
+                entity_brep: Some(Brep::new()),
+                ..Geo::default()
+            };
+            let mut m = manager();
+            // short crossings with their middles at u = 1, 3 and 5 on the face 0 <= u <= 6
+            let mids = [1.0, 3.0, 5.0];
+            let eds = mids.map(|mid| {
+                geo.curves
+                    .push(line([mid - 0.25, 0.5, 0.0], [mid + 0.25, 0.5, 0.0]));
+                let curve = H(geo.curves.len() - 1, ClassObjectKind::Curve);
+                let ivl = geo.curves[curve.0].natural_interval();
+                let [s, t] = [mid - 0.25, mid + 0.25].map(|x| {
+                    let pv = m.new_proto_vertex(Point3::new(x, 0.5, 0.0), 1e-5).unwrap();
+                    m.add_proto_vertex(pv);
+                    pv
+                });
+                let pe = m.new_proto_edge(k, Some(s), Some(t), ivl).unwrap();
+                m.add_proto_edge(pe);
+                for pv in [s, t] {
+                    m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+                }
+                let ed = EdgeDefinition::new(
+                    Some(curve),
+                    ivl,
+                    first,
+                    across,
+                    1e-5,
+                    Some(curve),
+                    None,
+                    None,
+                );
+                let ed = m.insert_edge_definition(ed).unwrap();
+                m.add_edge_definition(k, &mut geo, pe, ed).unwrap();
+                ed
+            });
+            // the definitions that lie on `face`, in the order they were made
+            let on = |m: &ProtoTopologyManager<H>, face| {
+                let mut on = eds.to_vec();
+                on.retain(|&ed| m.edge_def(ed).unwrap().src_topo(1) == Some(face));
+                on
+            };
+            assert_eq!(on(&m, first), eds);
+
+            // u < 2 stays on the first face; both children's domains hold every middle
+            geo.split_faces = vec![
+                (first.0, part(0.0, 6.0), part(0.0, 2.0)),
+                (second.0, part(0.0, 6.0), part(2.0, 6.0)),
+            ];
+            m.update_faces(k, &mut geo, 1, first, second, None, None, None)
+                .unwrap();
+            assert_eq!(on(&m, first), eds[..1]);
+            assert_eq!(on(&m, second), eds[1..]);
+
+            // of the second face, 4 < u goes to a third
+            geo.split_faces = vec![
+                (second.0, part(2.0, 6.0), part(2.0, 4.0)),
+                (third.0, part(2.0, 6.0), part(4.0, 6.0)),
+            ];
+            m.update_faces(k, &mut geo, 1, second, third, None, None, None)
+                .unwrap();
+            assert_eq!(on(&m, second), [eds[1]]);
+            assert_eq!(on(&m, third), [eds[2]]);
+            let faces = eds.map(|ed| m.edge_def(ed).unwrap().src_topo(1));
+            (faces, geo.batches.get(), geo.indices_asked.get())
+        };
+        let beside = Kernel::default();
+        let batches = if crate::beside::declines(&beside) {
+            0
+        } else {
+            2
+        };
+        let expected = [Some(first), Some(second), Some(third)];
+        // (one after another, a child's index is asked for at its second point: three times)
+        let asked = if batches == 0 { 3 } else { 2 * batches };
+        assert_eq!(split(&beside), (expected, batches, asked));
+        let mut in_turn = Kernel::default();
+        in_turn.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert_eq!(split(&in_turn), (expected, 0, 3));
     }
 
     #[test]

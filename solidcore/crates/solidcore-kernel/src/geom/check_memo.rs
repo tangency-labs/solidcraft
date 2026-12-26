@@ -1213,6 +1213,14 @@ fn use_vertex(b: &Brep, vu: crate::topology::VertexuseId, d: &mut Digest) -> Opt
 }
 
 /// Whether a tolerance update found the edge use pair with digest `d` ([`update_pair_digest`]) with no
+/// gap over its tolerance before, without incrementing `update_skips`.
+pub(crate) fn is_update_clean(k: &Kernel, d: ContentId) -> bool {
+    let memo = k.check_memo.borrow();
+    let clean = lock(&memo.clean).contains(&d);
+    clean
+}
+
+/// Whether a tolerance update found the edge use pair with digest `d` ([`update_pair_digest`]) with no
 /// gap over its tolerance before: the update then grows nothing there and reports nothing.
 pub(crate) fn update_clean(k: &Kernel, d: ContentId) -> bool {
     let mut memo = k.check_memo.borrow_mut();

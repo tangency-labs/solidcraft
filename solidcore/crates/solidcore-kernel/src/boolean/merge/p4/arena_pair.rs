@@ -960,6 +960,27 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         }
         Ok(output.point_class())
     }
+    fn prepared_split_points(
+        &self,
+        k: &Kernel,
+        faces: [H; 2],
+        uvs: &[Point2],
+        tolerance: f64,
+        indices: [Option<&FaceClassifyIndex>; 2],
+    ) -> crate::Result<Option<Vec<i32>>> {
+        let [first, second] = faces;
+        if first.b != second.b || first.kind != K_FACE || second.kind != K_FACE {
+            return Ok(None);
+        }
+        crate::query::face::p2::points_on_faces_beside(
+            k,
+            self.brep_r(first)?,
+            [fid(first), fid(second)],
+            uvs,
+            tolerance,
+            indices,
+        )
+    }
     fn set_face_uv_domain(&mut self, face: H, domain: Extent2d) -> Option<()> {
         fp2::set_uv_domain(self.brep_mut(face)?, fid(face), &domain).ok()
     }

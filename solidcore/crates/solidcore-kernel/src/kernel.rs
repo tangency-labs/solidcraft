@@ -1189,6 +1189,7 @@ pub struct WorkCounters {
     intersection_trims_carried: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
+    edge_face_gap_samples: Cell<u64>,
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
     blend_knot_line_checks: Cell<u64>,
@@ -1939,6 +1940,14 @@ impl WorkCounters {
         self.fit_gap_calcs.get()
     }
 
+    /// Largest edge/face gap samples taken anew (not read from the kernel's fit-gap memo), by
+    /// the walk of a check or tolerance update or by its prewarm beside it, so a test can check
+    /// that each is taken once.
+    #[must_use]
+    pub fn edge_face_gap_samples(&self) -> u64 {
+        self.edge_face_gap_samples.get()
+    }
+
     /// Ball sections solved square to a blended edge
     /// (`blend::fillet_executive::session::ball_regular::ball_section_at`), so a test can
     /// check how many the refusals before a blend's construction solve per edge. Not the
@@ -2150,6 +2159,7 @@ impl WorkCounters {
         self.intersection_trims_carried.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
+        self.edge_face_gap_samples.set(0);
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
         self.blend_knot_line_checks.set(0);
@@ -2227,6 +2237,12 @@ impl WorkCounters {
     pub(crate) fn add_fit_gap_calc(&self) {
         self.fit_gap_calcs
             .set(self.fit_gap_calcs.get().saturating_add(1));
+    }
+
+    /// Counts one largest edge/face gap sample taken anew.
+    pub(crate) fn add_edge_face_gap_sample(&self) {
+        self.edge_face_gap_samples
+            .set(self.edge_face_gap_samples.get().saturating_add(1));
     }
 
     /// Counts one intersection of a blend's section with a face.
@@ -2714,6 +2730,7 @@ impl WorkCounters {
             intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
@@ -2820,6 +2837,7 @@ impl WorkCounters {
             intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
