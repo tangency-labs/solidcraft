@@ -821,7 +821,8 @@ A card is checked when it is read and never changes the density used for mass. S
 *value basis*, a direction and a test method to each value, and more kinds of value. Schema 3
 adds the design values of wrought metal: grain directions across the rolling direction,
 compressive yield and bearing strength, compression and shear modulus, and the product form and thickness
-range a value holds for.
+range a value holds for. Schema 4 adds the diameter, cross-section area and temperature ranges and the
+place in a casting a value holds for, and reduction of area.
 
 - **In SolidCraft:** `solidcraft_doc::physical_material::MaterialCard`; the `physical_card` key of
   `material.create`, `material.edit` and `user_materials`; `material.properties.validate`.
