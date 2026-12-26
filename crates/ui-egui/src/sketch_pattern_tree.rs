@@ -214,7 +214,8 @@ mod tests {
         assert!(said.contains("pattern was released") && said.contains("deleted; ") && !error && h.app.status_undo, "{said}");
     }
 
-    /// Trim, a Trim drag and Break of one copy say that the pattern was released, with Undo beside it.
+    /// Trim and a Trim drag of one copy, and Break of a copied circle, say that the pattern was
+    /// released, with Undo beside it.
     #[test]
     fn cutting_a_copy_says_that_the_pattern_was_released() {
         for command in ["sketch.trim", "sketch.trim.path", "sketch.break"] {
@@ -222,8 +223,13 @@ mod tests {
             h.app.home.open = false;
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
             let sketch = h.app.session.active_sketch.unwrap();
-            h.app.run("sketch.line", json!({"points":[[0,0],[0,10]],"ids":["source"]})).unwrap();
-            h.app.run("sketch.pattern.rectangular", json!({"entities":["source"],"count":3,"spacing":20})).unwrap();
+            if command == "sketch.break" {
+                h.app.run("sketch.circle.center", json!({"center":[0,4],"radius":4})).unwrap();
+            } else {
+                h.app.run("sketch.line", json!({"points":[[0,0],[0,10]]})).unwrap();
+            }
+            let source = h.app.session.doc.sketch(sketch).unwrap().curves[0].id.clone();
+            h.app.run("sketch.pattern.rectangular", json!({"entities":[source],"count":3,"spacing":20})).unwrap();
             h.app.run("sketch.line", json!({"points":[[15,5],[25,5]],"ids":["across"]})).unwrap();
             let pattern = h.app.session.doc.sketch(sketch).unwrap().patterns[0].clone();
             let copy = pattern.instances.iter().find(|i| i.index == [1, 0]).unwrap().curves[0].clone();

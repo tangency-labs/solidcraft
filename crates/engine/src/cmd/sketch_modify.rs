@@ -152,7 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "such as a center rectangle's centre). ",
             "A circle needs two distinct boundaries or projected points. ",
             "A drawn 3D line or arc splits at the point of it over each place given, into lines or arcs of its circle; ",
-            "the new pieces are in created.wires. Cutting a curve of a sketch pattern releases the pattern (released_patterns: ids): the copies stay as ordinary geometry",
+            "the new pieces are in created.wires. Breaking a circle of a sketch pattern releases the pattern (released_patterns: ids): the copies stay as ordinary geometry",
             sketch_target_doc!(),
             created_doc!()
         )),
