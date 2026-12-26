@@ -6,10 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 use solidcraft_feature_fabrication::undercut::{FaceUndercut, Reason, Undercuts, report_body};
 use solidcraft_kernel::ops::transform;
-use solidcraft_kernel::{Body, BoolOp, KernelError, Stop, as_surface, boolean, box_solid, cylinder, join_apart, mesh_body, sphere, step_import};
+use solidcraft_kernel::query::Query;
+use solidcraft_kernel::{
+    Body, BoolOp, FaceSurface, KernelError, Stop, as_surface, boolean, box_solid, cylinder, face_surface, join_apart, mesh_body, sphere, step_import,
+};
 use solidcraft_kernel_api::watch::{Watch, watching};
 
 const Z: [f64; 3] = [0.0, 0.0, 1.0];
@@ -550,4 +554,211 @@ fn a_limit_spent_on_the_error_pass_is_told() {
     let hole = faces(&short, |f| f.undercut > 0.0);
     assert_eq!(hole.len(), 1);
     assert_eq!((short.faces[hole[0]].approximate, short.faces[hole[0]].error), (true, None));
+}
+
+/// Cells across each parameter of a face that rays are sent from.
+const CELLS: usize = 40;
+
+/// A point of a face, the normal there out of the material and the area it stands for.
+struct Sample {
+    point: Vec3,
+    normal: Vec3,
+    area: f64,
+}
+
+/// The middles of a grid over face `f`'s parameters that lie inside its trims. `None` if the
+/// kernel can't answer somewhere.
+fn samples(body: &Body, f: usize) -> Option<Vec<Sample>> {
+    let found = body.with_trimmed_face(f, |surface| {
+        let [[u0, u1], [v0, v1]] = surface.uv_bounds();
+        let [du, dv] = [u1 - u0, v1 - v0].map(|d| d / CELLS as f64);
+        let mut found = Vec::new();
+        for i in 0..CELLS {
+            let u = u0 + du * (i as f64 + 0.5);
+            let spans = surface.v_spans(u)?;
+            for j in 0..CELLS {
+                let v = v0 + dv * (j as f64 + 0.5);
+                if spans.iter().any(|&[from, to]| from <= v && v <= to) {
+                    let s = surface.sample([u, v])?;
+                    found.push(Sample { point: s.point.into(), normal: s.normal.into(), area: s.jacobian * du * dv });
+                }
+            }
+        }
+        Some(found)
+    });
+    found.unwrap().flatten()
+}
+
+/// Whether the ray may meet face `f`, a plane or a round one. `false` is a proof: nothing of the
+/// ray lies on the face's surface inside its box and, on a round face, between its two ends.
+fn may_meet(body: &Body, query: &Query<'_>, f: usize, from: Vec3, d: Vec3) -> bool {
+    let (met, axial) = match face_surface(body, f) {
+        Some(FaceSurface::Plane { normal, point }) => {
+            let n = normal.vec();
+            let across = n.dot(d);
+            if across.abs() < 1e-12 {
+                return true;
+            }
+            (vec![n.dot(point - from) / across], None)
+        }
+        Some(FaceSurface::Cylinder { origin, axis, radius }) => {
+            let axis = axis.vec();
+            let flat = |p: Vec3| p - axis * p.dot(axis);
+            let [o, e] = [flat(from - origin), flat(d)];
+            let [a, b, c] = [e.dot(e), o.dot(e), o.dot(o) - radius * radius];
+            if a < 1e-12 {
+                return true;
+            }
+            let Some(ends) = query.cylinder_axial_extent(f, 1e-6) else { return true };
+            let square = b * b - a * c;
+            let met = if square < 0.0 { Vec::new() } else { [-1.0, 1.0].map(|side| (-b + side * square.sqrt()) / a).to_vec() };
+            (met, Some((origin, axis, ends.range)))
+        }
+        _ => return true,
+    };
+    let around = body.face_boxes().unwrap()[f];
+    met.into_iter().any(|t| {
+        let p = from + d * t;
+        let [low, high, p3] = [around.min, around.max, p].map(<[f64; 3]>::from);
+        t > 0.0
+            && (0..3).all(|i| low[i] - 1e-4 <= p3[i] && p3[i] <= high[i] + 1e-4)
+            && axial.is_none_or(|(origin, axis, [lo, hi])| {
+                let h = (p - origin).dot(axis);
+                lo - 1e-4 <= h && h <= hi + 1e-4
+            })
+    })
+}
+
+/// Whether the ray from `from` along `d` meets the body again, passing through a face there and
+/// not only touching it. `None` if there is no clear answer.
+fn meets(body: &Body, query: &Query<'_>, from: Vec3, d: Vec3) -> Option<bool> {
+    let (hits, untested) = query.ray_known(from, d, 1e-6, f64::INFINITY);
+    // Only the first face the kernel couldn't answer for is named, so it and all after it are
+    // looked at. The kernel gives no answer for some rays that pass well clear of a slanted hole.
+    let mut unclear = untested.is_some_and(|first| (first..body.face_count()).any(|f| may_meet(body, query, f, from, d)));
+    for (_, face, point) in hits {
+        match query.face_uv(face, point, 1e-6).and_then(|uv| query.face_normal(face, uv)) {
+            Some(n) if n.dot(d).abs() > 1e-6 => return Some(true),
+            Some(_) => {}
+            None => unclear = true,
+        }
+    }
+    (!unclear).then_some(false)
+}
+
+/// Whether the area at a sample can't come free along the unit pull `d` or against it.
+fn blocked(body: &Body, query: &Query<'_>, s: &Sample, d: Vec3) -> Option<bool> {
+    let from = s.point + s.normal * 1e-3;
+    let across = s.normal.dot(d);
+    if across > 1e-6 {
+        meets(body, query, from, d)
+    } else if across < -1e-6 {
+        meets(body, query, from, -d)
+    } else {
+        // A wall comes free if either way is open.
+        match (meets(body, query, from, d), meets(body, query, from, -d)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// The samples' normals must point out of the material, also where the surface's own normal
+/// does not: the top of a block, and the wall of a round cavity.
+fn assert_normals_point_out() {
+    let top = block([0.0; 3], [10.0; 3]);
+    let up = (0..top.face_count()).filter(|&f| samples(&top, f).unwrap().iter().all(|s| (s.point.z - 10.0).abs() < 1e-9));
+    let up: Vec<usize> = up.collect();
+    let [up] = up[..] else { panic!("{up:?}") };
+    assert!(samples(&top, up).unwrap().iter().all(|s| s.normal.z > 0.999));
+    let cavity = hollow();
+    let mut walls = 0;
+    for f in 0..cavity.face_count() {
+        let found = samples(&cavity, f).unwrap();
+        let radius = |s: &Sample| s.point.x.det_hypot(s.point.y);
+        if found.iter().all(|s| (radius(s) - 12.0).abs() < 1e-6) {
+            assert!(found.iter().all(|s| s.normal.x * s.point.x + s.normal.y * s.point.y < -11.0));
+            walls += 1;
+        }
+    }
+    assert!(walls > 0);
+}
+
+/// A block with two slanted holes and a slanted rod standing out of its top, all apart.
+fn drilled() -> Body {
+    let first = cylinder(v(-10.0, 12.0, -20.0), v(1.0, 0.0, 1.0), 4.0, 90.0).unwrap();
+    let second = cylinder(v(20.0, 17.0, -10.0), v(0.0, 0.5, 1.0), 4.0, 70.0).unwrap();
+    let pin = cylinder(v(35.0, 30.0, 35.0), v(0.5, -0.3, 1.0), 6.0, 22.0).unwrap();
+    join(&cut(&cut(&block([0.0; 3], [60.0, 50.0, 40.0]), &first), &second), &pin)
+}
+
+/// The report against rays sent from a grid on every face, which share nothing with its method.
+#[test]
+fn undercuts_agree_with_rays() {
+    assert_normals_point_out();
+    let (mut compared, mut with_undercut, mut unchecked) = (0, 0, 0);
+    let (mut skipped, mut wrong, mut table) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, body) in [("arm", arm()), ("jar", jar()), ("drilled", drilled())] {
+        let query = Query::of(&body);
+        for pull in [Z, [0.3, 0.2, 1.0]] {
+            let report = check(&body, pull);
+            let d = Vec3::from(pull).normalized().unwrap();
+            let (mut here, mut undercut_here, mut worst) = (0, 0, 0.0f64);
+            for (f, found) in report.faces.iter().enumerate() {
+                let at = format!("{name}, pull {pull:?}, face {f}");
+                let Some(points) = samples(&body, f) else {
+                    skipped.push(format!("{at}: its points can't be read"));
+                    continue;
+                };
+                let area = body.face_area(f).unwrap().unwrap();
+                let (mut sampled, mut stuck, mut unclear) = (0.0, 0.0, 0.0);
+                for s in &points {
+                    sampled += s.area;
+                    match blocked(&body, &query, s, d) {
+                        Some(true) => stuck += s.area,
+                        Some(false) => {}
+                        None => unclear += s.area,
+                    }
+                }
+                // A grid cell is in or out by its middle, so a slanted or round trim is off by
+                // part of a cell in each of the 40 lines: well within 2%.
+                if (sampled - area).abs() > 0.02 * area {
+                    wrong.push(format!("{at}: only {sampled} of {area} mm² sampled"));
+                    continue;
+                }
+                if unclear > 0.005 * sampled {
+                    skipped.push(format!("{at}: no clear answer for {unclear} of {sampled} mm²"));
+                    continue;
+                }
+                let rays = stuck / sampled;
+                let said = (found.undercut + found.possible) / area;
+                let line = format!("{at}: rays {rays:.4}, report {said:.4}, unchecked {:.4}", found.unchecked / area);
+                // A face with an unchecked part may differ. One without, blocked for the rays by over
+                // 5%, can't pass with a report of nothing.
+                if found.unchecked > 0.0 {
+                    unchecked += 1;
+                    continue;
+                }
+                if (rays - said).abs() > 0.05 {
+                    wrong.push(line);
+                }
+                here += 1;
+                undercut_here += usize::from(rays > 0.05);
+                worst = worst.max((rays - said).abs());
+            }
+            table.push(format!("{name}, pull {pull:?}: {} faces, {here} compared, {undercut_here} undercut, worst {worst:.4}", body.face_count()));
+            compared += here;
+            with_undercut += undercut_here;
+        }
+    }
+    println!("{}\nunchecked: {unchecked}; skipped: {skipped:#?}", table.join("\n"));
+    assert!(wrong.is_empty(), "{wrong:#?}\nskipped: {skipped:#?}");
+    // By hand the parts have 10, 7 and 10 faces, 54 over both pulls, of which 2 may be skipped. Each
+    // part and pull traps at least 3 faces (the arm: under its roof, the top below it and the post's
+    // side; the jar: the cavity's wall, floor and roof; the third: both holes and the rod), 18 in all.
+    assert!(
+        compared >= 52 && with_undercut >= 18,
+        "{compared} compared, {with_undercut} undercut, {unchecked} unchecked: {table:#?}\nskipped: {skipped:#?}"
+    );
 }
