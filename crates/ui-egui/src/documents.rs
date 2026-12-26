@@ -654,6 +654,11 @@ pub(crate) fn with_render_owner<T>(
     }
 }
 
+/// The Render view state of every open design, the shown one's first.
+pub(crate) fn render_views(app: &mut SolveApp) -> impl Iterator<Item = &mut crate::render_workspace::ViewState> {
+    std::iter::once(&mut app.render_workspace.view).chain(app.docs.background_mut().map(|slot| &mut slot.view.render))
+}
+
 /// The host renamed a design file: every open tab of that path follows it, including the
 /// borrowed design name the tab title shows (#11375).
 pub fn follow_file_rename(app: &mut SolveApp, old_path: &str, new_path: &str) {
