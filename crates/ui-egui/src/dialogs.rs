@@ -227,6 +227,11 @@ pub fn two_sided(direction: usize) -> bool {
     direction == TWO_SIDES || direction == TWO_SIDES_REVERSED
 }
 
+/// Which sides an extrude or a revolve goes to, as the solid and the surface windows name them.
+pub(crate) const SIDE_MODES: [&str; 3] = ["One Side", "Two Sides", "Symmetric"];
+/// Where an extrude starts, as the solid and the surface windows name it.
+pub(crate) const EXTRUDE_STARTS: [&str; 3] = ["Profile Plane", "Offset", "From Object"];
+
 /// Whether the Extrude window offers (and sends) a taper for `direction`: every direction but a
 /// thin wall on two sides or symmetric, or a symmetric extrude with Symmetric Offset
 /// (`symmetric_offset`), which the build does not draft yet.
@@ -9749,6 +9754,11 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis, .. }),
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis: fresh, .. }),
         ) => *axis = fresh.clone(),
+        // The corner rule and the taper come back; what the edited feature was saved with does not.
+        // A start that comes back opens the section it is in.
+        (Kind::Surface(crate::dialogs_surface::Surf::Extrude { corner_saved, taper_saved, taper_kept, offset_start, show_advanced, .. }), _) => {
+            (*corner_saved, *taper_saved, *taper_kept, *show_advanced) = (false, false, false, *offset_start);
+        }
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
         }
@@ -10052,6 +10062,10 @@ pub(crate) struct ModeDrafts {
     /// Coil: the height of the measure not shown (centre line or overall).
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
+    /// Surface Extrude: the object picked takes no second side ([`crate::dialogs_surface::object_takes_one_side`]).
+    pub(crate) one_way_object: bool,
+    /// Surface Extrude: the taper is zero with the parameters as they are now ([`crate::dialogs_surface::taper_leans_now`]).
+    pub(crate) taper_is_zero: bool,
     fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
 }
 

@@ -310,6 +310,13 @@ directions, and Two Sides retains its independent distances. Symmetric extrusion
 this change keep their original per-side distances when reopened or edited. Selecting another direction
 in the feature editor uses the current total-distance convention.
 
+**Surface Extrude** and **Surface Revolve** take the same sides as their solid counterparts: Two
+Sides adds Distance 2 or Angle 2, measured the other way from the first. A surface extrude to an
+object that is a flat face or a point can have a second distance too, going away from the object.
+Its Start, under Advanced, moves the edge the walls begin at off the sketch plane. While its Taper
+Angle leans the walls, Corners chooses how a sharp corner of the profile is closed. A surface
+extrude on two sides or symmetric is not tapered yet.
+
 New symmetric revolves split the entered angle evenly around the sketch profile, regardless
 of which way the selected axis points. Two Sides measures the second angle backward and the
 first angle forward along the sketch-normal sweep direction. Profiles on opposite sides of

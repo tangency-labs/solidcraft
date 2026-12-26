@@ -2497,6 +2497,48 @@ form_case!(coil, "solid.coil", ["ui.diameter", "ui.revolutions", "ui.pitch", "ui
 form_case!(combine, "solid.combine", ["Operation"]);
 form_case!(surface_extrude, "surface.extrude", ["Distance", "Direction"]);
 form_case!(surface_revolve, "surface.revolve", ["Angle", "Direction"]);
+
+/// Surface Extrude's rows for each side, a taper and a start in use, and what each hides.
+#[test]
+fn surface_extrude_rows_follow_the_direction_the_taper_and_the_start() {
+    use crate::dialogs::{TWO_SIDES, TWO_SIDES_REVERSED};
+    use crate::dialogs_surface::Surf;
+    let with = |side: usize, lean: &'static str, starts: bool| {
+        move |d: &mut Dialog| {
+            let Kind::Surface(Surf::Extrude { direction, taper, taper_present, offset_start, show_advanced, .. }) = &mut d.kind else {
+                panic!("surface extrude")
+            };
+            (*direction, *taper, *taper_present) = (side, lean.into(), lean != "0 deg");
+            (*offset_start, *show_advanced) = (starts, starts);
+        }
+    };
+    let check = |labels: &[&str], absent: &[&str], set: &dyn Fn(&mut Dialog)| check_form_with("surface.extrude", labels, absent, set);
+    check(&["Distance", "Direction"], &["Distance 2", "Corners", "Offset"], &with(0, "0 deg", false));
+    check(&["Distance", "Direction", "Offset"], &["Distance 2", "Corners"], &with(0, "0 deg", true));
+    for side in [0, 2] {
+        check(&["Distance", "Direction", "Corners"], &["Distance 2", "Offset"], &with(side, "5 deg", false));
+    }
+    for side in [TWO_SIDES, TWO_SIDES_REVERSED] {
+        check(&["Distance", "Direction", "Distance 2"], &["Taper Angle", "Corners"], &with(side, "0 deg", false));
+    }
+    check(&["Distance", "Direction"], &["Distance 2", "Taper Angle", "Corners"], &with(1, "0 deg", false));
+}
+
+/// Surface Revolve shows Angle 2 at Two Sides only.
+#[test]
+fn surface_revolve_shows_angle_2_at_two_sides_only() {
+    let cases: [(bool, bool, &[&str], &[&str]); 3] = [
+        (true, false, &["Angle", "Direction", "Angle 2"], &[]),
+        (false, true, &["Angle", "Direction"], &["Angle 2"]),
+        (false, false, &["Angle", "Direction"], &["Angle 2"]),
+    ];
+    for (two, both, labels, absent) in cases {
+        check_form_with("surface.revolve", labels, absent, |d| {
+            let Kind::Surface(crate::dialogs_surface::Surf::Revolve { two_sides, symmetric, .. }) = &mut d.kind else { panic!("surface revolve") };
+            (*two_sides, *symmetric) = (two, both);
+        });
+    }
+}
 form_case!(surface_sweep, "surface.sweep", ["Orientation"]);
 form_case!(surface_loft, "surface.loft", ["Start continuity", "End continuity"]);
 form_case!(surface_patch, "surface.patch", ["Continuity"]);
