@@ -6066,6 +6066,57 @@ pub fn witness_net(s: &Nurb) -> Result<Nurbs> {
     })
 }
 
+/// The part of `s`'s net its polynomial piece at `(u, v)` is made of, as a net of one span in
+/// each direction: the `(p + 1)(q + 1)` control points of the spans `sides` picks and the
+/// `2 p + 2` and `2 q + 2` knots about them. Its span `(p, q)` is the piece [`witness_net`]'s net
+/// has there, value for value, so an enclosure over it is the same bit for bit; the copy does not
+/// grow with the net.
+///
+/// `None` where `(u, v)` is past the knots, the knots do not match the net, or one of these
+/// control points is planar or has a weight that is not positive. The others are not read: they
+/// are no part of the piece.
+fn local_witness_net(s: &Nurb, u: f64, v: f64, [u_side, v_side]: [Side; 2]) -> Option<Nurbs> {
+    let (p, q) = s.degrees();
+    let (nu, nv) = (s.n() + 1, s.m() + 1);
+    let (u_knots, v_knots) = (s.u_knots(), s.v_knots());
+    if u_knots.len() != nu + p + 1 || v_knots.len() != nv + q + 1 {
+        return None;
+    }
+    // the span on `side` of `x`: `knot_cuts` gives a point on an inner knot twice, the span
+    // ending there first
+    let span = |knots: &[f64], deg: usize, n: usize, x: f64, side: Side| {
+        let cuts = knot_cuts(knots, deg, n, x, x, 0).ok()?;
+        let picked = match side {
+            Side::Right => cuts.first(),
+            Side::Left => cuts.last(),
+        };
+        picked.map(|&(_, _, k)| k)
+    };
+    let ku = span(u_knots, p, nu, u, u_side)?;
+    let kv = span(v_knots, q, nv, v, v_side)?;
+    let (iu, iv) = (ku.checked_sub(p)?, kv.checked_sub(q)?);
+    let rational = s.is_rational();
+    let mut pw = Vec::new();
+    for i in iu..=ku {
+        for j in iv..=kv {
+            let (h, w) = coordinates(s.cpt(i, j).ok()?, rational).ok()?;
+            if !positive(w) {
+                return None;
+            }
+            pw.extend_from_slice(&[h.x, h.y, h.z, w]);
+        }
+    }
+    Some(Nurbs {
+        p,
+        q,
+        nu: p + 1,
+        nv: q + 1,
+        u: u_knots.get(iu..=ku + p + 1)?.to_vec(),
+        v: v_knots.get(iv..=kv + q + 1)?.to_vec(),
+        pw,
+    })
+}
+
 fn ivl_dot(a: V3<Ivl>, b: V3<Ivl>) -> Ivl {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
@@ -6141,30 +6192,18 @@ pub(crate) fn proved_normal(
     s: &Nurb,
     u: f64,
     v: f64,
-    [u_side, v_side]: [Side; 2],
+    sides: [Side; 2],
     about: Vec3,
     d: f64,
     tol: f64,
     order: usize,
 ) -> Option<(Vec3, Vec<Vec<Vec3>>)> {
-    let net = witness_net(s).ok()?;
-    // the span on `side` of `x`: `knot_cuts` gives a point on an inner knot twice, the span
-    // ending there first
-    let span = |knots: &[f64], deg: usize, n: usize, x: f64, side: Side| {
-        let cuts = knot_cuts(knots, deg, n, x, x, 0).ok()?;
-        let picked = match side {
-            Side::Right => cuts.first(),
-            Side::Left => cuts.last(),
-        };
-        picked.map(|&(_, _, k)| k)
-    };
-    let ku = span(&net.u, net.p, net.nu, u, u_side)?;
-    let kv = span(&net.v, net.q, net.nv, v, v_side)?;
+    let net = local_witness_net(s, u, v, sides)?;
     // (#28777 review) each control point moved by `about` before the basis products are summed:
     // moved after, the sums' rounding is the coordinates', and a boundary of `2^-48` beside
     // coordinates of 1 proves nothing
     let about = Shift::ControlAbout([about.x, about.y, about.z]);
-    let p = partials_over_piece(&net, ku, kv, u, u, v, v, order.max(1), None, about).ok()?;
+    let p = partials_over_piece(&net, net.p, net.q, u, u, v, v, order.max(1), None, about).ok()?;
     let n = ivl_cross(p.at(1, 0), p.at(0, 1));
     if !(n.x.mig() > 0.0 || n.y.mig() > 0.0 || n.z.mig() > 0.0) {
         return None;
@@ -10184,6 +10223,135 @@ mod tests {
         assert!(proved_normal(&s, 0.0, 0.0, sides, about, 1e3, 1e-9, 1).is_none());
         let straight = patch(1.0);
         assert!(proved_normal(&straight, 0.0, 0.0, sides, about, 1e3, 1e-9, 1).is_some());
+    }
+
+    /// A wavy net of `nu` by `nv` control points and degrees `(3, 2)`, on uneven knots with one
+    /// doubled in each direction, weighted unevenly where `rational`.
+    fn wavy(nu: usize, nv: usize, rational: bool) -> Nurb {
+        let knots = |n: usize, deg: usize| {
+            let mut k = vec![0.0; deg + 1];
+            for c in 1..n - deg {
+                let c = if c > 2 { c - 1 } else { c };
+                k.push(c as f64 + 0.25 * (c % 3) as f64);
+            }
+            let end = k[k.len() - 1] + 1.0;
+            k.extend(vec![end; deg + 1]);
+            k
+        };
+        let point = |i: usize, j: usize| {
+            let w = if rational {
+                1.0 + 0.1 * ((3 * i + 2 * j) % 5) as f64
+            } else {
+                NOW
+            };
+            let scale = if rational { w } else { 1.0 };
+            let z = 0.3 * ((i * i + 3 * j) % 7) as f64;
+            CPoint::new(i as f64 * scale, j as f64 * scale, z * scale, w)
+        };
+        let net = (0..nu)
+            .map(|i| (0..nv).map(|j| point(i, j)).collect())
+            .collect();
+        Nurb::new(net, 3, 2, knots(nu, 3), knots(nv, 2)).unwrap()
+    }
+
+    /// The distinct knots of `k` and two points inside each span between them.
+    fn knots_and_between(k: &[f64]) -> Vec<f64> {
+        let mut at = vec![k[0]];
+        for w in k.windows(2).filter(|w| w[0] < w[1]) {
+            at.extend([w[0] + 0.3 * (w[1] - w[0]), 0.5 * (w[0] + w[1]), w[1]]);
+        }
+        at
+    }
+
+    /// #33141: the enclosures a normal is proved from are, bit for bit, those of the whole net's
+    /// piece there: at every knot (a doubled one and both ends of the range with them) and
+    /// between them, on both sides, for a net with weights and one without.
+    #[test]
+    fn a_local_net_encloses_what_the_whole_net_does_bit_for_bit() {
+        let picked = |k: &[f64], deg: usize, n: usize, x: f64, side: Side| {
+            let cuts = knot_cuts(k, deg, n, x, x, 0).unwrap();
+            match side {
+                Side::Right => cuts[0].2,
+                Side::Left => cuts[cuts.len() - 1].2,
+            }
+        };
+        let bits = |e: V3<Ivl>| [e.x, e.y, e.z].map(|c| [c.lo.to_bits(), c.hi.to_bits()]);
+        let about = Shift::ControlAbout([2.0, 1.5, 0.25]);
+        for rational in [false, true] {
+            let s = wavy(8, 7, rational);
+            assert_eq!(s.is_rational(), rational);
+            let whole = witness_net(&s).unwrap();
+            for u in knots_and_between(s.u_knots()) {
+                for v in knots_and_between(s.v_knots()) {
+                    for sides in [Side::Left, Side::Right]
+                        .into_iter()
+                        .flat_map(|a| [Side::Left, Side::Right].map(|b| [a, b]))
+                    {
+                        let ku = picked(&whole.u, whole.p, whole.nu, u, sides[0]);
+                        let kv = picked(&whole.v, whole.q, whole.nv, v, sides[1]);
+                        let local = local_witness_net(&s, u, v, sides).unwrap();
+                        let a = partials_over_piece(&whole, ku, kv, u, u, v, v, 3, None, about)
+                            .unwrap();
+                        let b =
+                            partials_over_piece(&local, 3, 2, u, u, v, v, 3, None, about).unwrap();
+                        for i in 0..=3 {
+                            for j in 0..=3 - i {
+                                assert_eq!(
+                                    bits(a.at(i, j)),
+                                    bits(b.at(i, j)),
+                                    "rational {rational}, ({u}, {v}) {sides:?}, order ({i}, {j})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // past either end nothing is proved
+            let end = s.u_knots()[s.u_knots().len() - 1];
+            for u in [-0.5, end + 0.5, f64::NAN] {
+                assert!(local_witness_net(&s, u, 0.5, [Side::Left; 2]).is_none());
+            }
+        }
+    }
+
+    /// #33141: a normal's proof copies the `(p + 1)(q + 1)` control points and the `2 p + 2` and
+    /// `2 q + 2` knots of its spans, however large the net.
+    #[test]
+    fn a_normals_proof_copies_its_spans_not_the_net() {
+        for rational in [false, true] {
+            for (nu, nv) in [(8, 7), (65, 65), (257, 257)] {
+                let s = wavy(nu, nv, rational);
+                for (u, v) in [(0.0, 0.0), (2.5, 0.5), (3.2, 2.5)] {
+                    let net = local_witness_net(&s, u, v, [Side::Left; 2]).unwrap();
+                    assert_eq!(
+                        (net.pw.len(), net.u.len(), net.v.len()),
+                        (4 * 12, 8, 6),
+                        "{nu} by {nv} at ({u}, {v})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #33141: a normal's proof speaks for the piece it reads. A weight that is not positive
+    /// leaves the pieces it is no part of as they were, their normals proved the same, and
+    /// proves nothing on its own.
+    #[test]
+    fn a_bad_weight_stops_the_proofs_of_its_own_pieces_only() {
+        let sound = wavy(12, 12, true);
+        let mut broken = sound.clone();
+        broken.cpt_mut(11, 11).unwrap().w = -1.0;
+        let about = Vec3::new(0.0, 0.0, 0.0);
+        let sides = [Side::Left; 2];
+        let proved = |s: &Nurb, u: f64, v: f64| proved_normal(s, u, v, sides, about, 1.0, 1e-6, 1);
+        let bits = |n: Vec3| [n.x, n.y, n.z].map(f64::to_bits);
+        let (expected, _) = proved(&sound, 0.5, 0.5).expect("a regular point of the sound net");
+        let (kept, _) = proved(&broken, 0.5, 0.5).expect("a piece the weight is no part of");
+        assert_eq!(bits(kept), bits(expected));
+        let last = |k: &[f64]| k[k.len() - 1] - 0.5;
+        let (u, v) = (last(sound.u_knots()), last(sound.v_knots()));
+        assert!(proved(&sound, u, v).is_some());
+        assert!(proved(&broken, u, v).is_none());
     }
 
     /// #28775 (review): a turn is taken for a surface of revolution only where its circles are
