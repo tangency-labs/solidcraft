@@ -182,6 +182,7 @@ use crate::math::{max2, max3, max4, min2, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, NOW, NOZ};
+use crate::query::face::p2::FaceClassifyIndex;
 use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::brep::p5::{make_edge_in_face_in, EdgeInFace};
@@ -304,6 +305,27 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         uv: Point2,
         source_tolerance: f64,
     ) -> Result<PointClassType>;
+    /// Not upstream: an index of `face`'s loops for a run of
+    /// [`ProtoBrep::face_point_classify_uv_by`] between which the B-rep stays as it is;
+    /// `None` where none can be kept.
+    fn face_classify_index(&self, _k: &Kernel, _face: O) -> Option<FaceClassifyIndex> {
+        None
+    }
+    /// [`ProtoBrep::face_point_classify_uv`] with the face's index: the same answer.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ProtoBrep::face_point_classify_uv`].
+    fn face_point_classify_uv_by(
+        &mut self,
+        k: &Kernel,
+        face: O,
+        uv: Point2,
+        source_tolerance: f64,
+        _index: Option<&FaceClassifyIndex>,
+    ) -> Result<PointClassType> {
+        self.face_point_classify_uv(k, face, uv, source_tolerance)
+    }
     /// `SmFace::SetUVDomain`.
     fn set_face_uv_domain(&mut self, face: O, domain: Extent2d) -> Option<()>;
     /// `SmFace::GetSurface`: the handle of the face's surface (`Some(None)` for none).
@@ -962,7 +984,48 @@ pub fn make_edge_in_face_in_context<O>(
     ))
 }
 
-/// `sm_ClassifyParamOnFaces`: first matching face interior, or zero.
+/// Not upstream: the index of one child of a split face, for the classifications of
+/// [`ProtoTopologyManager::update_faces`]. It is made at the second one: a single point is
+/// not worth going over the whole face for.
+#[derive(Default)]
+enum ChildIndex {
+    #[default]
+    NotAsked,
+    AskedOnce,
+    /// `None` for a face that has no index.
+    Made(Option<Box<FaceClassifyIndex>>),
+}
+
+impl ChildIndex {
+    fn classify<O: ClassObject>(
+        &mut self,
+        k: &Kernel,
+        brep: &mut impl ProtoBrep<O>,
+        face: O,
+        uv: Point2,
+        tolerance: f64,
+    ) -> Result<PointClassType> {
+        match self {
+            Self::NotAsked => {
+                *self = Self::AskedOnce;
+                brep.face_point_classify_uv(k, face, uv, tolerance)
+            }
+            Self::AskedOnce => {
+                let index = brep.face_classify_index(k, face).map(Box::new);
+                let class =
+                    brep.face_point_classify_uv_by(k, face, uv, tolerance, index.as_deref());
+                *self = Self::Made(index);
+                class
+            }
+            Self::Made(index) => {
+                brep.face_point_classify_uv_by(k, face, uv, tolerance, index.as_deref())
+            }
+        }
+    }
+}
+
+/// `sm_ClassifyParamOnFaces`: first matching face interior, or zero. `indices` are the two
+/// faces' (not upstream): the B-rep stays as it is between the calls that share them.
 fn classify_param_on_faces<O: ClassObject>(
     k: &Kernel,
     brep: &mut impl ProtoBrep<O>,
@@ -972,6 +1035,7 @@ fn classify_param_on_faces<O: ClassObject>(
     domain1: &Extent2d,
     face2: O,
     domain2: &Extent2d,
+    indices: &mut [ChildIndex; 2],
 ) -> Result<i32> {
     let in_face1 = domain1.contains_point(uv, EFF_ZERO);
     let in_face2 = domain2.contains_point(uv, EFF_ZERO);
@@ -987,10 +1051,11 @@ fn classify_param_on_faces<O: ClassObject>(
         zone_tol_for_xsect_result(k, brep, face1, face2)?
     };
     k.work_counters.add_split_face_classification();
-    if brep.face_point_classify_uv(k, face1, uv, tolerance)? == PointClassType::Face {
+    let [index1, index2] = indices;
+    if index1.classify(k, brep, face1, uv, tolerance)? == PointClassType::Face {
         return Ok(1);
     }
-    if brep.face_point_classify_uv(k, face2, uv, tolerance)? == PointClassType::Face {
+    if index2.classify(k, brep, face2, uv, tolerance)? == PointClassType::Face {
         return Ok(2);
     }
     Ok(0)
@@ -4731,6 +4796,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             &new_domain,
         )?;
 
+        // Not upstream: the classifications below look only near their points. Every
+        // definition left on a face cut to a detailed outline is classified at each split of
+        // it, so going over the face's loops for each made the cost of one split the number
+        // of definitions times that of the face's edges. Nothing below edits the B-rep.
+        let mut indices = [ChildIndex::default(), ChildIndex::default()];
+
         // move VertexDefinitions between split Child1 (pOldFace) and Child2 (pNewFace)
         let mut moved_any_vd = false;
         for vd in vds {
@@ -4755,6 +4826,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &old_domain,
                 new_face,
                 &new_domain,
+                &mut indices,
             )?;
             // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
             // its imprinted vertex is on (`final_vertices_child`).
@@ -4806,6 +4878,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &old_domain,
                 new_face,
                 &new_domain,
+                &mut indices,
             )?;
             // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
             // the imprinted vertices at its ends are on (`final_vertices_child`).
