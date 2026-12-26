@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.face_dxf_sketch_opened": "{sketch} holds the face's edges. Adjust it and finish it, then right-click it in the Browser and choose {export} to save the file."
+  },
+  "ar": {
+    "ui.face_dxf_sketch_opened": "يحتوي {sketch} على حواف الوجه. عدّل الرسم وأنهِه، ثم انقر عليه بزر الماوس الأيمن في المستعرض واختر «{export}» لحفظ الملف."
+  },
+  "de": {
+    "ui.face_dxf_sketch_opened": "{sketch} enthält die Kanten der Fläche. Passe die Skizze an und beende sie, klicke sie dann im Browser mit der rechten Maustaste an und wähle „{export}“, um die Datei zu speichern."
+  },
+  "he": {
+    "ui.face_dxf_sketch_opened": "הסקיצה {sketch} מכילה את מקצועות הפאה. יש להתאים את הסקיצה ולסיים אותה, ואז ללחוץ עליה לחיצה ימנית בעץ התכן ולבחור ״{export}״ כדי לשמור את הקובץ."
+  },
+  "ja": {
+    "ui.face_dxf_sketch_opened": "{sketch} に面のエッジが入っています。スケッチを調整して終了し、ブラウザで右クリックして「{export}」を選ぶとファイルを保存できます。"
+  },
+  "vi": {
+    "ui.face_dxf_sketch_opened": "{sketch} chứa các cạnh của mặt. Hãy chỉnh và hoàn tất phác thảo, rồi bấm chuột phải vào nó trong Trình duyệt và chọn “{export}” để lưu tệp."
+  },
+  "zh": {
+    "ui.face_dxf_sketch_opened": "{sketch} 包含该面的边。调整并完成草图，然后在浏览器中右键单击它并选择“{export}”以保存文件。"
+  }
+}

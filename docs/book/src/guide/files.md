@@ -129,9 +129,14 @@ splines, are written as short straight `LINE` segments, and construction curves 
 A sketch with nothing else to write is not saved: the export says so instead of making an
 empty file.
 To export one flat face of a body, for laser cutting for example, right-click the face in the
-canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
-outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
-added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
+canvas and choose **Export Face as DXF…**. It makes a sketch on the face with the face's edges in
+it, linked to the face, and opens it. Adjust the sketch there and finish it, then right-click it
+in the **Browser** and choose **Export DXF…** to write the file. The sketch stays in the timeline
+like any other. A face a sketch can't stay attached to (one whose history can't tell it apart
+from other faces) has no edges to link, so there it asks for a file name and writes the face's
+outline at once. Curved faces, surface bodies and mesh bodies do not offer it. A script writes a
+face's outline and holes straight to a file with `file.export_face_dxf`, at real size in
+millimetres and seen from outside the body, without adding a sketch.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)

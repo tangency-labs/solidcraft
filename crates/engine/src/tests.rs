@@ -4038,6 +4038,7 @@ fn hostile_params_never_panic() {
         "pressure_angle",
         "profile",
         "profiles",
+        "project_construction",
         "project_edges",
         "provenance",
         "radius",

@@ -382,9 +382,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.pick_save_command(&format!("{name}.dxf"), &["dxf"], "sketch.export_dxf", json!({"sketch": id}));
             }
         }
+        // A sketch of the face, opened (#27422): the person adjusts it there and saves it later
+        // through the sketch's Export DXF. Scripts still write the face at once with
+        // `file.export_face_dxf`.
         "ui.exportFaceDxf" => {
-            let name = p["body"].as_str().unwrap_or_default();
-            app.pick_save_command(&format!("{name}.dxf"), &["dxf"], "file.export_face_dxf", json!({"body": name, "point": p["point"]}));
+            if let Some(face) = p.get("face").and_then(|f| serde_json::from_value::<solidcraft_engine::Sel>(f.clone()).ok())
+                && let Err(error) = crate::dialogs::start_face_dxf_sketch(app, &face)
+            {
+                app.set_status(error, true);
+            }
         }
         "ui.exportSvg" => {
             if let Some(id) = id_of(p, "sketch") {

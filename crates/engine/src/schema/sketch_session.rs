@@ -392,6 +392,11 @@ pub struct CreateKeys {
     /// Auto Project setting.
     #[serde(default)]
     pub project_edges: Option<bool>,
+    /// Only on a picked face: whether the edges `project_edges` brings in are construction
+    /// (true) or profile curves (false). Default: the session's Project References as
+    /// Construction setting.
+    #[serde(default)]
+    pub project_construction: Option<bool>,
     /// Only on a face of a body of another component than the active one: activate that
     /// component at the picked placement first, as `component.activate` would, and make the
     /// sketch there. It stays active afterwards and the reply's `activated` names it. Default:
@@ -420,7 +425,7 @@ pub struct CreateKeys {
 }
 
 /// `sketch.create`'s parameters: [`CreateKeys`], read in the handler's order, and `project_edges`
-/// only for a face, as the handler does.
+/// and `project_construction` only for a face, as the handler does.
 #[derive(Debug)]
 pub struct CreateParams(pub CreateKeys);
 
@@ -457,9 +462,10 @@ impl<'de> Deserialize<'de> for CreateParams {
                 }
             }
         }
-        // `project_edges` is read only for a picked face.
+        // `project_edges` and `project_construction` are read only for a picked face.
         if !face && let Some(keys) = value.as_object_mut() {
             keys.remove("project_edges");
+            keys.remove("project_construction");
         }
         serde_path_to_error::deserialize(&value).map(CreateParams).map_err(|e| D::Error::custom(located(&e)))
     }

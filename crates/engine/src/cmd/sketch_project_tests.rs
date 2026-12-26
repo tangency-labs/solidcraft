@@ -7450,6 +7450,13 @@ fn projected_references_can_start_as_construction() {
     assert!(on_face.len() == 4 && on_face.iter().all(|c| *c), "{on_face:?}");
     assert_eq!(inspect(&mut s)["profiles"].as_array().map(Vec::len), Some(0));
     run(&mut s, "sketch.finish", json!({}));
+    // Asked for in the call (Export Face as DXF, #27422): the face's edges are profile curves,
+    // and the session's preference stays.
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 20]}, "project_construction": false}));
+    let on_face = flags(&mut s);
+    assert!(on_face.len() == 4 && on_face.iter().all(|c| !*c), "{on_face:?}");
+    assert!(s.project_construction, "the preference is kept");
+    run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.project", json!({"refs": [{"edge": [20, 0, 20]}]}));
     run(&mut s, "sketch.project", json!({"refs": [{"edge": [40, 15, 20]}], "construction": false}));

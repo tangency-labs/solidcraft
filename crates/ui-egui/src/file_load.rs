@@ -2546,6 +2546,14 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
     app.rebuild_queue = rest;
     for (_, id, params) in mine {
+        if id == crate::dialogs::FACE_DXF_AFTER_REBUILD {
+            if let Ok(face) = serde_json::from_value::<solidcraft_engine::Sel>(params)
+                && let Err(e) = crate::dialogs::start_face_dxf_sketch(app, &face)
+            {
+                app.set_status(e, true);
+            }
+            continue;
+        }
         if let Err(e) = app.run(&id, params) {
             app.set_status(crate::friendly_error(&id, &e), true);
         }

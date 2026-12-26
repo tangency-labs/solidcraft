@@ -10573,8 +10573,41 @@ pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
     start_sketch_in_view(app, sel, None)
 }
 
+/// Export Face as DXF (#27422): a sketch on the face with the face's edges in it, opened, to
+/// adjust and then save through the sketch's Export DXF. The edges come in linked to the face and
+/// as profile curves, even where the design projects references as construction or starts a sketch
+/// on a face empty: a DXF leaves construction curves out, so the file would be empty. The command
+/// says so itself. A face that can't keep an attachment would give a sketch with no edges to
+/// link, so there the face is saved as a DXF at once, as before. While the design is still being
+/// rebuilt the whole entry waits, not only its sketch, so that holds then too.
+pub fn start_face_dxf_sketch(app: &mut SolveApp, face: &Sel) -> Result<(), String> {
+    if app.session.provisional && solidcraft_engine::waits_for_rebuild("sketch.create") {
+        return crate::file_load::wait_for_rebuild(app, FACE_DXF_AFTER_REBUILD, json!(face)).map(|_| ());
+    }
+    if !start_sketch_with(app, face, None, true)? {
+        if let Sel::Face { body, point, .. } = face {
+            app.pick_save_command(&format!("{body}.dxf"), &["dxf"], "file.export_face_dxf", json!({"body": body, "point": point}));
+        }
+        return Ok(());
+    }
+    if let Some(name) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id)).map(|f| f.name.clone()) {
+        let export = solidcraft_ui_text::tr_label("Export DXF…").to_string();
+        app.set_status(tr!("ui.face_dxf_sketch_opened", sketch = &name, export = &export), false);
+    }
+    Ok(())
+}
+
+/// The rebuild queue's name for Export Face as DXF, which runs whole once the design is in.
+pub(crate) const FACE_DXF_AFTER_REBUILD: &str = "ui.exportFaceDxf";
+
 /// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
 pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u64>) -> Result<(), String> {
+    start_sketch_with(app, sel, view, false).map(|_| ())
+}
+
+/// `face_dxf`: project the face's edges as profile curves whatever the design's own choice is;
+/// on a face that can't keep an attachment no sketch is made, and the answer is false.
+fn start_sketch_with(app: &mut SolveApp, sel: &Sel, view: Option<u64>, face_dxf: bool) -> Result<bool, String> {
     let mut params = match sel {
         Sel::Plane { name, feature } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))) }),
         Sel::Face { .. } => json!({
@@ -10591,8 +10624,16 @@ pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u
     if let Some(view) = view {
         params["view"] = json!(view);
     }
+    if face_dxf {
+        params["project_edges"] = json!(true);
+        params["project_construction"] = json!(false);
+    }
     let before = app.settled_cam();
-    app.run("sketch.create", params).map_err(|error| crate::friendly_error("sketch.create", &error))?;
+    let ran = app.run("sketch.create", params);
+    if face_dxf && ran.as_ref().is_err_and(|error| error.contains(FIXED_PLANE_REMEDY)) {
+        return Ok(false);
+    }
+    ran.map_err(|error| crate::friendly_error("sketch.create", &error))?;
     let turned = app.look_at_opened_sketch(before);
     // On a face: look at the picked point, not the plane's origin (a corner of the face),
     // which left the face filling the view off-centre like a big square.
@@ -10610,7 +10651,7 @@ pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u
             }
         });
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A new sketch on origin or construction plane `name` faces the viewer: when the camera is
