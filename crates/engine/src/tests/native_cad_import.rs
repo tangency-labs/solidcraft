@@ -447,6 +447,37 @@ fn two_boxes_iges() -> Vec<u8> {
     crate::kernel::iges_export_bodies(&bodies, &Default::default()).unwrap().into_bytes()
 }
 
+/// An IGES surface that uses only a part of its B-spline comes in as that part (#39396): half of
+/// a 20 × 20 mm patch is 200 mm², by inserting and by opening the file, and reopening the design
+/// keeps it.
+#[test]
+fn an_iges_surface_that_uses_half_its_spline_is_half_as_large() {
+    let text = [
+        format!("{:<72}S{:>7}", "Test", 1),
+        format!("{:<72}G{:>7}", "1H,,1H;,,,,,,,,,,,1.,2,2HMM,,,,1.E-6;", 1),
+        format!("{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}D{:>7}", 128, 1, 0, 0, 0, 0, 0, 0, "00000000", 1),
+        format!("{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}D{:>7}", 128, 0, 0, 3, 0, "", "", "", 0, 2),
+        format!("{:<64}{:>8}P{:>7}", "128,1,1,1,1,0,0,1,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,1.,1.,1.,", 1, 1),
+        format!("{:<64}{:>8}P{:>7}", "0.,0.,0.,20.,0.,0.,0.,20.,0.,20.,20.,0.,", 1, 2),
+        format!("{:<64}{:>8}P{:>7}", "0.,0.5,0.,1.;", 1, 3),
+        format!("S{:>7}G{:>7}D{:>7}P{:>7}{:>40}T{:>7}", 1, 1, 2, 3, "", 1),
+    ]
+    .join("\n");
+    let (dir, path) = file("ighf", "half.igs", text.as_bytes());
+    let area = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| crate::kernel::measure(&b.body).unwrap().area).sum() };
+    for cmd in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        run(&mut s, cmd, json!({"path": path}));
+        assert!((area(&s) - 200.0).abs() < 1e-6, "{cmd}: {} mm²", area(&s));
+        let saved = dir.join(format!("{}.sc", cmd.replace('.', "_")));
+        run(&mut s, "file.save_as", json!({"path": saved}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": saved}));
+        assert!((area(&again) - 200.0).abs() < 1e-6, "{cmd}, reopened: {} mm²", area(&again));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `reader` chooses how an IGES file is read, as for a STEP file: by default (`solidcraft`)
 /// SolidCraft's IGES reader restates it as STEP and the Import feature keeps that STEP text;
 /// `cadmpeg` decodes it with cadmpeg's IGES decoder straight into records, with no STEP text.

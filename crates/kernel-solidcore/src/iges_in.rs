@@ -8,8 +8,11 @@
 //! that cannot be read becomes a warning.
 
 use cad_geom::det::DetMath;
+use solidcore_ops::form_fill::rechart::{Tensor, restricted};
 use solidcore_record::brep::{Curve, Frame};
-use std::collections::HashMap;
+use solidcraft_geom::bspline::{HPoint, segment};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -569,6 +572,85 @@ impl Nurbs {
     }
 }
 
+/// How far a start or end value may lie from a knot, as a fraction of the spline's range, and
+/// still be that knot: files write them rounded, some to seven digits.
+const RANGE_ROUNDING: f64 = 1e-7;
+
+/// What the start and end values of a B-spline name of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Used {
+    Whole,
+    Part(f64, f64),
+    /// No part of it: a value is missing or outside the range, or they do not increase.
+    Unclear,
+}
+
+/// The part of a B-spline over `knots`, of the range `(lo, hi)`, that its start and end values
+/// `given` name. A value a rounding away from a knot is that knot, so a cut leaves no sliver.
+fn used_part(knots: &[f64], (lo, hi): (f64, f64), given: [Option<f64>; 2]) -> Used {
+    let near = RANGE_ROUNDING * (hi - lo);
+    let at = |t: f64| {
+        let knots = knots.iter().copied().filter(|k| (lo..=hi).contains(k) && (k - t).abs() <= near);
+        knots.min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs())).unwrap_or(t)
+    };
+    let [Some(a), Some(b)] = given.map(|t| t.map(at)) else { return Used::Unclear };
+    if !(lo <= a && a < b && b <= hi) {
+        Used::Unclear
+    } else if a == lo && b == hi {
+        Used::Whole
+    } else {
+        Used::Part(a, b)
+    }
+}
+
+/// The piece of a B-spline from `a` to `b` of its range: solidcore's exact [`segment`], a clamped
+/// B-spline with the same points at the same parameters.
+fn piece(nb: &Nurbs, a: f64, b: f64) -> Option<Nurbs> {
+    let pts: Vec<HPoint> = nb.pts.iter().map(|&[x, y, z, w]| HPoint { x, y, z, w }).collect();
+    let (knots, pts) = segment(nb.deg, &nb.knots, &pts, a, b).ok()?;
+    pts.iter().all(|h| h.w > 0.0).then(|| Nurbs { deg: nb.deg, knots, pts: pts.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() })
+}
+
+/// A B-spline surface (128): its degrees and knots along u and v, and its control points
+/// `pts[i][j]` with their weights, `i` along u.
+struct Net {
+    deg: [usize; 2],
+    knots: [Vec<f64>; 2],
+    pts: Vec<Vec<(V3, f64)>>,
+}
+
+impl Net {
+    /// How many control points it has along v.
+    fn width(&self) -> usize {
+        self.pts.first().map_or(0, Vec::len)
+    }
+    /// The curve of its control points at v index `j` (along u).
+    fn row(&self, j: usize) -> Option<Nurbs> {
+        let pts = self.pts.iter().map(|line| line.get(j).map(homogeneous)).collect::<Option<_>>()?;
+        Some(Nurbs { deg: self.deg[0], knots: self.knots[0].clone(), pts })
+    }
+    /// The curve of its control points at u index `i` (along v).
+    fn col(&self, i: usize) -> Option<Nurbs> {
+        let pts = self.pts.get(i)?.iter().map(homogeneous).collect();
+        Some(Nurbs { deg: self.deg[1], knots: self.knots[1].clone(), pts })
+    }
+    /// The piece over `u` by `v` of its range: solidcore's exact [`restricted`], a clamped surface
+    /// with the same points at the same parameters.
+    fn piece(&self, u: (f64, f64), v: (f64, f64)) -> Option<Net> {
+        let controls = (0..self.width()).map(|j| Some(self.row(j)?.pts)).collect::<Option<Vec<_>>>()?.concat();
+        let whole = Tensor { degree: self.deg, knots: self.knots.clone(), controls };
+        let part = restricted(&whole, [[u.0, u.1], [v.0, v.1]]).ok()?;
+        let count = part.knots[0].len().checked_sub(self.deg[0] + 1).filter(|n| *n > 0)?;
+        let at = |h: &[f64; 4]| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3]);
+        let pts = (0..count).map(|i| part.controls.iter().skip(i).step_by(count).map(at).collect()).collect();
+        Some(Net { deg: part.degree, knots: part.knots, pts })
+    }
+}
+
+fn homogeneous(&(p, w): &(V3, f64)) -> [f64; 4] {
+    [p[0] * w, p[1] * w, p[2] * w, w]
+}
+
 /// A circular arc in its definition plane (at height `c[2]`), counter-clockwise from `a0` to
 /// `a1` (radians, `a1 > a0`).
 struct Arc {
@@ -619,6 +701,10 @@ struct Tr<'a> {
     /// The B-splines of segments ([`Shape::Spline`]).
     splines: Vec<Nurbs>,
     curves: HashMap<u64, (Curve, [f64; 2])>,
+    /// Read B-spline curves whole: while an edge of a B-rep is read, which its vertices bound.
+    whole: bool,
+    /// The B-splines (126, 128) that could not be cut to their start and end values.
+    unclear: RefCell<BTreeSet<i64>>,
 }
 
 fn xf_key(x: &Xf) -> [u64; 12] {
@@ -886,6 +972,7 @@ impl<'a> Tr<'a> {
     fn nurbs_curve(&self, seq: i64, x: &Xf) -> R<Nurbs> {
         self.nurbs_curve_in(seq, x, self.f.unit)
     }
+    /// A B-spline curve (126), as the part of it between its start and end values.
     fn nurbs_curve_in(&self, seq: i64, x: &Xf, unit: f64) -> R<Nurbs> {
         /// Knot spans shorter than this are moved onto (0, 1).
         const MIN_KNOT_SPAN: f64 = 1e-4;
@@ -919,6 +1006,16 @@ impl<'a> Tr<'a> {
         if !(b > a) {
             return Err(format!("entity {seq}: empty parameter range"));
         }
+        if !self.whole {
+            let end = base_p + 3 * (k + 1);
+            let part = match used_part(&nb.knots, (a, b), [end, end + 1].map(|i| self.n(seq, i).ok())) {
+                Used::Whole => None,
+                Used::Part(a, b) => piece(&nb, a, b).or_else(|| self.note_unclear(seq)),
+                Used::Unclear => self.note_unclear(seq),
+            };
+            nb = part.unwrap_or(nb);
+        }
+        let (a, b) = nb.range();
         // Some exporters write a curve over a knot span of 1e-7 or less. The STEP side reads a
         // span that small as a single value and refused the curve, losing the faces it bounds.
         // Moving and scaling the knots onto (0, 1) leaves the curve's shape as it is; nothing
@@ -930,6 +1027,12 @@ impl<'a> Tr<'a> {
             }
         }
         Ok(nb)
+    }
+
+    /// Remember that B-spline `seq` is read whole for want of a usable part of it.
+    fn note_unclear<T>(&self, seq: i64) -> Option<T> {
+        self.unclear.borrow_mut().insert(seq);
+        None
     }
 
     fn knot_text(knots: &[f64]) -> (String, String) {
@@ -989,63 +1092,8 @@ impl<'a> Tr<'a> {
         let k = x.scale();
         match de.typ {
             128 => {
-                let (k1, k2, m1, m2) = (self.i(seq, 1)?, self.i(seq, 2)?, self.i(seq, 3)?, self.i(seq, 4)?);
-                if !(0..=4096).contains(&k1) || !(0..=4096).contains(&k2) || !(1..=32).contains(&m1) || !(1..=32).contains(&m2) {
-                    return Err(format!("entity {seq}: bad B-spline surface size"));
-                }
-                let (k1, k2, m1, m2) = (k1 as usize, k2 as usize, m1 as usize, m2 as usize);
-                if (k1 + 1) * (k2 + 1) > MAX_LIST {
-                    return Err(format!("entity {seq}: B-spline surface too large"));
-                }
-                let (n1, n2) = (k1 + m1 + 2, k2 + m2 + 2);
-                let mut s_knots = Vec::new();
-                for j in 0..n1 {
-                    s_knots.push(self.n(seq, 10 + j)?);
-                }
-                let mut t_knots = Vec::new();
-                for j in 0..n2 {
-                    t_knots.push(self.n(seq, 10 + n1 + j)?);
-                }
-                ordered_knots(seq, &s_knots)?;
-                ordered_knots(seq, &t_knots)?;
-                let base_w = 10 + n1 + n2;
-                let cnt = (k1 + 1) * (k2 + 1);
-                let base_p = base_w + cnt;
-                // IGES runs the first index fastest: entry (i, j) is at j * (k1 + 1) + i.
-                let mut rows = Vec::new();
-                let mut wrows = Vec::new();
-                let mut rational = false;
-                for i in 0..=k1 {
-                    let mut row = Vec::new();
-                    let mut wrow = Vec::new();
-                    for j in 0..=k2 {
-                        let idx = j * (k1 + 1) + i;
-                        let w = self.n(seq, base_w + idx)?;
-                        if !(w > 0.0) {
-                            return Err(format!("entity {seq}: non-positive weight"));
-                        }
-                        rational |= (w - 1.0).abs() > 1e-12;
-                        let p = x.point(self.pt(seq, base_p + 3 * idx)?);
-                        row.push(format!("#{}", self.o.point(p)));
-                        wrow.push(r(w));
-                    }
-                    rows.push(format!("({})", row.join(",")));
-                    wrows.push(format!("({})", wrow.join(",")));
-                }
-                let (ms, ks) = Self::knot_text(&s_knots);
-                let (mt_, kt) = Self::knot_text(&t_knots);
-                Ok(if rational {
-                    self.o.add(format!(
-                        "(BOUNDED_SURFACE()B_SPLINE_SURFACE({m1},{m2},({}),.UNSPECIFIED.,.U.,.U.,.U.)B_SPLINE_SURFACE_WITH_KNOTS(({ms}),({mt_}),({ks}),({kt}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
-                        rows.join(","),
-                        wrows.join(",")
-                    ))
-                } else {
-                    self.o.add(format!(
-                        "B_SPLINE_SURFACE_WITH_KNOTS('',{m1},{m2},({}),.UNSPECIFIED.,.U.,.U.,.U.,({ms}),({mt_}),({ks}),({kt}),.UNSPECIFIED.)",
-                        rows.join(",")
-                    ))
-                })
+                let net = self.net(seq, &x)?;
+                Ok(self.write_net(&net))
             }
             108 => {
                 let n = [self.n(seq, 1)?, self.n(seq, 2)?, self.n(seq, 3)?];
@@ -1141,6 +1189,83 @@ impl<'a> Tr<'a> {
         }
     }
 
+    /// A B-spline surface (128) placed by `x`, the whole of it.
+    fn net(&self, seq: i64, x: &Xf) -> R<Net> {
+        let (k1, k2, m1, m2) = (self.i(seq, 1)?, self.i(seq, 2)?, self.i(seq, 3)?, self.i(seq, 4)?);
+        if !(0..=4096).contains(&k1) || !(0..=4096).contains(&k2) || !(1..=32).contains(&m1) || !(1..=32).contains(&m2) {
+            return Err(format!("entity {seq}: bad B-spline surface size"));
+        }
+        let (k1, k2, m1, m2) = (k1 as usize, k2 as usize, m1 as usize, m2 as usize);
+        let cnt = (k1 + 1) * (k2 + 1);
+        if cnt > MAX_LIST {
+            return Err(format!("entity {seq}: B-spline surface too large"));
+        }
+        let (n1, n2) = (k1 + m1 + 2, k2 + m2 + 2);
+        let s_knots: Vec<f64> = (0..n1).map(|j| self.n(seq, 10 + j)).collect::<R<_>>()?;
+        let t_knots: Vec<f64> = (0..n2).map(|j| self.n(seq, 10 + n1 + j)).collect::<R<_>>()?;
+        ordered_knots(seq, &s_knots)?;
+        ordered_knots(seq, &t_knots)?;
+        let base_w = 10 + n1 + n2;
+        let base_p = base_w + cnt;
+        // IGES runs the first index fastest: entry (i, j) is at j * (k1 + 1) + i.
+        let mut pts = Vec::with_capacity(k1 + 1);
+        for i in 0..=k1 {
+            let mut line = Vec::with_capacity(k2 + 1);
+            for j in 0..=k2 {
+                let idx = j * (k1 + 1) + i;
+                let w = self.n(seq, base_w + idx)?;
+                if !(w > 0.0) {
+                    return Err(format!("entity {seq}: non-positive weight"));
+                }
+                line.push((x.point(self.pt(seq, base_p + 3 * idx)?), w));
+            }
+            pts.push(line);
+        }
+        Ok(Net { deg: [m1, m2], knots: [s_knots, t_knots], pts })
+    }
+
+    /// The part of the B-spline surface `net` (entity `seq`) between its start and end values;
+    /// `None` when that is the whole of it.
+    fn used_net(&self, seq: i64, net: &Net) -> Option<Net> {
+        let (rows, width) = (net.pts.len(), net.width());
+        let end = 10 + net.knots[0].len() + net.knots[1].len() + 4 * rows * width;
+        let (u_range, v_range) = (net.row(0)?.range(), net.col(0)?.range());
+        let given = |i: usize| [end + i, end + i + 1].map(|i| self.n(seq, i).ok());
+        let part = match (used_part(&net.knots[0], u_range, given(0)), used_part(&net.knots[1], v_range, given(2))) {
+            (Used::Whole, Used::Whole) => return None,
+            (Used::Unclear, _) | (_, Used::Unclear) => None,
+            (Used::Part(a, b), Used::Whole) => net.piece((a, b), v_range),
+            (Used::Whole, Used::Part(a, b)) => net.piece(u_range, (a, b)),
+            (Used::Part(a, b), Used::Part(c, d)) => net.piece((a, b), (c, d)),
+        };
+        part.or_else(|| self.note_unclear(seq))
+    }
+
+    fn write_net(&mut self, net: &Net) -> u64 {
+        let [m1, m2] = net.deg;
+        let rational = net.pts.iter().flatten().any(|(_, w)| (w - 1.0).abs() > 1e-12);
+        let mut rows = Vec::with_capacity(net.pts.len());
+        let mut wrows = Vec::with_capacity(net.pts.len());
+        for line in &net.pts {
+            rows.push(format!("({})", line.iter().map(|(p, _)| format!("#{}", self.o.point(*p))).collect::<Vec<_>>().join(",")));
+            wrows.push(format!("({})", line.iter().map(|(_, w)| r(*w)).collect::<Vec<_>>().join(",")));
+        }
+        let (ms, ks) = Self::knot_text(&net.knots[0]);
+        let (mt_, kt) = Self::knot_text(&net.knots[1]);
+        if rational {
+            self.o.add(format!(
+                "(BOUNDED_SURFACE()B_SPLINE_SURFACE({m1},{m2},({}),.UNSPECIFIED.,.U.,.U.,.U.)B_SPLINE_SURFACE_WITH_KNOTS(({ms}),({mt_}),({ks}),({kt}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+                rows.join(","),
+                wrows.join(",")
+            ))
+        } else {
+            self.o.add(format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',{m1},{m2},({}),.UNSPECIFIED.,.U.,.U.,.U.,({ms}),({mt_}),({ks}),({kt}),.UNSPECIFIED.)",
+                rows.join(",")
+            ))
+        }
+    }
+
     /// The start point of a curve in a surface's parameter space (the B curve of a curve on a
     /// surface, 142): its (u, v) are the first two coordinates. Lines, arcs, B-splines and
     /// composites of them, as the specification lists for parameter-space curves.
@@ -1169,33 +1294,14 @@ impl<'a> Tr<'a> {
             return Err(format!("entity {seq}: only B-spline surfaces are evaluated"));
         }
         let x = xf.then(&self.own_xf(seq, 0)?);
-        let (k1, k2, m1, m2) = (self.i(seq, 1)?, self.i(seq, 2)?, self.i(seq, 3)?, self.i(seq, 4)?);
-        if !(0..=4096).contains(&k1) || !(0..=4096).contains(&k2) || !(1..=32).contains(&m1) || !(1..=32).contains(&m2) {
-            return Err(format!("entity {seq}: bad B-spline surface size"));
-        }
-        let (k1, k2, m1, m2) = (k1 as usize, k2 as usize, m1 as usize, m2 as usize);
-        let (n1, n2) = (k1 + m1 + 2, k2 + m2 + 2);
-        let s_knots: Vec<f64> = (0..n1).map(|j| self.n(seq, 10 + j)).collect::<R<_>>()?;
-        let t_knots: Vec<f64> = (0..n2).map(|j| self.n(seq, 10 + n1 + j)).collect::<R<_>>()?;
-        ordered_knots(seq, &s_knots)?;
-        ordered_knots(seq, &t_knots)?;
-        let base_w = 10 + n1 + n2;
-        let base_p = base_w + (k1 + 1) * (k2 + 1);
+        let net = self.net(seq, &x)?;
         // Each row of the net at u, then the column of those points at v (homogeneous, so the
         // weights combine as the rational tensor product does).
-        let mut column = Vec::with_capacity(k2 + 1);
-        for j in 0..=k2 {
-            let mut row = Vec::with_capacity(k1 + 1);
-            for i in 0..=k1 {
-                let idx = j * (k1 + 1) + i;
-                let w = self.n(seq, base_w + idx)?;
-                let p = x.point(self.pt(seq, base_p + 3 * idx)?);
-                row.push([p[0] * w, p[1] * w, p[2] * w, w]);
-            }
-            let h = Nurbs { deg: m1, knots: s_knots.clone(), pts: row }.eval_h(u).ok_or("surface cannot be evaluated")?;
-            column.push(h);
-        }
-        Nurbs { deg: m2, knots: t_knots, pts: column }.eval(v).ok_or_else(|| "surface cannot be evaluated".into())
+        let at = || {
+            let column = (0..net.width()).map(|j| net.row(j)?.eval_h(u)).collect::<Option<_>>()?;
+            Nurbs { deg: net.deg[1], knots: net.knots[1].clone(), pts: column }.eval(v)
+        };
+        at().ok_or_else(|| "surface cannot be evaluated".into())
     }
 
     /// Segment `s` made to run from `pa` to `pb`, the vertices its piece meets the pieces before
@@ -1265,33 +1371,27 @@ impl<'a> Tr<'a> {
         out
     }
 
-    /// The natural boundary of a B-spline surface (its four edge curves), for trimmed surfaces
-    /// with no outer curve.
-    fn natural_boundary(&mut self, seq: i64, xf: &Xf) -> R<Vec<Seg>> {
+    /// A B-spline surface with no trim curves of its own, as the part of it between its start and
+    /// end values, and that part's natural boundary (its four edge curves).
+    fn untrimmed(&mut self, seq: i64, xf: &Xf) -> R<(u64, Vec<Seg>)> {
         let de = self.de(seq)?;
         if de.typ != 128 {
+            self.surface(seq, xf)?;
             return Err(format!("entity {seq}: an untrimmed {} surface has no boundary", de.typ));
         }
         let x = xf.then(&self.own_xf(seq, 0)?);
-        let (k1, k2, m1, m2) = (self.i(seq, 1)? as usize, self.i(seq, 2)? as usize, self.i(seq, 3)? as usize, self.i(seq, 4)? as usize);
-        let (n1, n2) = (k1 + m1 + 2, k2 + m2 + 2);
-        let s_knots: Vec<f64> = (0..n1).map(|j| self.n(seq, 10 + j)).collect::<R<_>>()?;
-        let t_knots: Vec<f64> = (0..n2).map(|j| self.n(seq, 10 + n1 + j)).collect::<R<_>>()?;
-        ordered_knots(seq, &s_knots)?;
-        ordered_knots(seq, &t_knots)?;
-        let base_w = 10 + n1 + n2;
-        let base_p = base_w + (k1 + 1) * (k2 + 1);
-        let h = |i: usize, j: usize| -> R<[f64; 4]> {
-            let idx = j * (k1 + 1) + i;
-            let w = self.n(seq, base_w + idx)?;
-            let p = x.point(self.pt(seq, base_p + 3 * idx)?);
-            Ok([p[0] * w, p[1] * w, p[2] * w, w])
+        let whole = self.net(seq, &x)?;
+        let (surface, net) = match self.used_net(seq, &whole) {
+            Some(part) => (self.write_net(&part), part),
+            None => (self.surface(seq, xf)?, whole),
         };
         // Clamped knot vectors: the boundary rows are the boundary curves.
-        let row = |j: usize| -> R<Nurbs> { Ok(Nurbs { deg: m1, knots: s_knots.clone(), pts: (0..=k1).map(|i| h(i, j)).collect::<R<_>>()? }) };
-        let col = |i: usize| -> R<Nurbs> { Ok(Nurbs { deg: m2, knots: t_knots.clone(), pts: (0..=k2).map(|j| h(i, j)).collect::<R<_>>()? }) };
+        let (last_row, last_col) = (net.width().saturating_sub(1), net.pts.len().saturating_sub(1));
+        let none = || format!("entity {seq}: surface without control points");
+        let row = |j: usize| net.row(j).ok_or_else(none);
+        let col = |i: usize| net.col(i).ok_or_else(none);
         // Counter-clockwise in parameter space: v = v0 forward, u = u1 forward, v = v1 back, u = u0 back.
-        let curves = [(row(0)?, false), (col(k1)?, false), (row(k2)?, true), (col(0)?, true)];
+        let curves = [(row(0)?, false), (col(last_col)?, false), (row(last_row)?, true), (col(0)?, true)];
         let mut out = Vec::new();
         for (nb, rev) in curves {
             let (t0, t1) = nb.range();
@@ -1305,7 +1405,7 @@ impl<'a> Tr<'a> {
             self.splines.push(nb.clone());
             out.push(if rev { seg.reversed() } else { seg });
         }
-        Ok(out)
+        Ok((surface, out))
     }
 }
 
@@ -1584,6 +1684,8 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
         composites: Vec::new(),
         splines: Vec::new(),
         curves: HashMap::new(),
+        whole: false,
+        unclear: RefCell::default(),
     };
     // Header: units and context.
     let mm = t.o.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
@@ -1638,6 +1740,7 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
     }
     assembly.write(&mut t, &seqs, &solids, &mut styles, ctx)?;
     note_free_wireframe(&mut t, &seqs);
+    note_unclear_parts(&mut t);
     for (item, c) in styles {
         let rgb = t.o.add(format!("COLOUR_RGB('',{},{},{})", r(c[0] as f64), r(c[1] as f64), r(c[2] as f64)));
         let fasc = t.o.add(format!("FILL_AREA_STYLE_COLOUR('',#{rgb})"));
@@ -1659,6 +1762,16 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
     }
     s.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
     Ok((s, t.warnings))
+}
+
+/// Says which B-splines were read whole because their start and end values name no part of them,
+/// or solidcore refused the cut: one line for the whole file, kept past the cap on warnings.
+fn note_unclear_parts(t: &mut Tr) {
+    let unclear = t.unclear.take();
+    let Some(first) = unclear.first().and_then(|s| usize::try_from(*s).ok()) else { return };
+    let (count, whose) = if unclear.len() == 1 { ("1 B-spline".into(), "its") } else { (format!("{} B-splines", unclear.len()), "their") };
+    let note = format!("{count} could not be cut to {whose} start and end values and came in whole (the first is {})", t.describe(first));
+    t.warnings.push(note);
 }
 
 /// Says what the file holds that this reader has no use for: curves, points and annotations that
@@ -1984,11 +2097,12 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
     match de.typ {
         144 => {
             let surf_seq = t.i(seq, 1)?;
-            let surface = t.surface(surf_seq, &xf)?;
             let n1 = t.i(seq, 2)?;
             let n2 = t.i(seq, 3)?.clamp(0, MAX_LIST as i64) as usize;
             let mut loops = Vec::new();
-            let outer = if n1 == 0 { t.natural_boundary(surf_seq, &xf)? } else { cos_curve(t, t.i(seq, 4)?, &xf, surf_seq)? };
+            // Trim curves bound the face, whatever part of the surface its own values name.
+            let (surface, outer) =
+                if n1 == 0 { t.untrimmed(surf_seq, &xf)? } else { (t.surface(surf_seq, &xf)?, cos_curve(t, t.i(seq, 4)?, &xf, surf_seq)?) };
             loops.push(loop_of(outer));
             for k in 0..n2 {
                 let segs = cos_curve(t, t.i(seq, 5 + k)?, &xf, surf_seq)?;
@@ -2017,8 +2131,7 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
             Ok(Draft { surface, loops, color, name: named(seq).or_else(|| named(surf_seq)) })
         }
         _ => {
-            let surface = t.surface(seq, &Xf::ID)?;
-            let outer = t.natural_boundary(seq, &Xf::ID)?;
+            let (surface, outer) = t.untrimmed(seq, &Xf::ID)?;
             let l = loop_of(outer);
             Ok(Draft { surface, loops: vec![l], color, name: named(seq) })
         }
@@ -2268,7 +2381,11 @@ fn brep_edge(t: &mut Tr, sw: &mut Sewer, list: i64, ndx: i64, xf: &Xf) -> R<(usi
     };
     let a = vertex(t, t.i(list, base + 1)?, t.i(list, base + 2)?)?;
     let b = vertex(t, t.i(list, base + 3)?, t.i(list, base + 4)?)?;
-    let segs = t.curve(curve, xf, 0)?;
+    // The vertices bound the edge, on a curve that may run past them: it is read whole.
+    t.whole = true;
+    let segs = t.curve(curve, xf, 0);
+    t.whole = false;
+    let segs = segs?;
     let [s] = segs.as_slice() else { return Err("composite edge curves are not read".into()) };
     // The edge runs from its start vertex to its end vertex; the curve may run the other way.
     let along = norm(sub(s.a, a)) + norm(sub(s.b, b)) <= norm(sub(s.a, b)) + norm(sub(s.b, a));
