@@ -53,8 +53,8 @@ A STEP file can give one part several shapes: the exact solid and one or more me
 A STEP file can also give one part in several states: a sheet metal part folded and flat, or a casting before and after it is machined. In the file each state is a view (`PRODUCT_DEFINITION`) of the same part number and revision, and the shape of every state but the main one has the same mark, `alternative shape representation`. The main state comes in as the part, and it counts once in the bill of materials and in the mass. `representations` lists every state, used or left out, with `state: {name?, order?}` beside the fields above: `name` is what the file calls the state (`flat pattern`), and `order` is its place among the steps of making the part, from 1, where the file gives one (`process state relationship`). The flat shape of a sheet metal part comes before the folded one, because it is cut first and bent then.
 
 - An assembly keeps every part it places: where it places both states, both come in. Where it only places another state than the main one, that one comes in, and a warning says so.
-- Where the file marks no main state, the one the assembly places comes in. Without an assembly it is the first in the file, and a warning says so.
-- Two views of a part number come in as two parts where neither the mark nor `process state relationship` says that they are states.
+- Where the file marks no main state, the one the assembly places comes in. Without an assembly it is the one with the lowest number (`#20` before `#40`), and a warning says so.
+- Two views of a part number come in as two parts where neither the mark nor `process state relationship` says that they are states. So does a further view, such as a fixture, beside the states that `process state relationship` names.
 - Where no body can be made of the main state, the next state comes in instead, and a warning says so.
 - `body_index` still counts the bodies of every state, so a state left out can be read by its number.
 - An assembly given in two views, such as assembled and exploded, still comes in as two assemblies.
