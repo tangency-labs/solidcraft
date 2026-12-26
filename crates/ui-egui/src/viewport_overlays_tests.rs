@@ -1709,6 +1709,38 @@ fn combs_shown_together_share_one_scale() {
     assert_eq!(shown_combs(&h.app)[1].len(), 12);
 }
 
+/// The tool takes a 3D sketch curve with the click that takes a flat one, in an open sketch: a comb
+/// on each, at one scale, so the teeth of a 3D arc of radius 5 are twice those of a circle of
+/// radius 10. The comb of the arc shows its new shape after a point moves.
+#[test]
+fn a_click_on_a_3d_sketch_curve_combs_it() {
+    use crate::sketch_tools::shown_combs;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    // Radius 5 about (30, 0, 8), its middle point on top.
+    let arc = json!({"start": [25, 0, 8], "through": [30, 0, 13], "end": [35, 0, 8]});
+    let arc = h.app.run("sketch.arc3d", arc).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "home"}));
+    h.settle();
+    h.step(&json!({"start": "inspect.curvature_comb"})).unwrap();
+    h.frame();
+    let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    h.step(&json!({"click": {"world": [half, half, 0]}})).unwrap();
+    h.step(&json!({"click": {"world": [30, 0, 13]}})).unwrap();
+    let combs = shown_combs(&h.app);
+    assert_eq!(combs.len(), 2, "{:?}", h.app.status);
+    let tooth = |c: &[[Vec3; 2]]| c[0][0].dist(c[0][1]);
+    // A flat curve's curvature is a difference quotient, good to about 1e-9.
+    assert!((tooth(&combs[1]) / tooth(&combs[0]) - 2.0).abs() < 1e-7, "{} and {}", tooth(&combs[0]), tooth(&combs[1]));
+    // The middle point 2 mm up on a chord of 10: (25 + 4)/4 = 7.25 mm.
+    h.app.run("sketch.move3d", json!({"wire": arc, "index": 1, "to": [30, 0, 10]})).unwrap();
+    h.settle();
+    let combs = shown_combs(&h.app);
+    assert!((tooth(&combs[1]) / tooth(&combs[0]) - 10.0 / 7.25).abs() < 1e-7, "{} and {}", tooth(&combs[0]), tooth(&combs[1]));
+}
+
 /// The view analysis buttons are one toggle group, reflecting the session's one analysis on:
 /// Curvature Comb on shows it pressed (through another dialog too); its button again turns it off
 /// and clears the combs; Zebra on turns the comb off, and Zebra again leaves none on.
