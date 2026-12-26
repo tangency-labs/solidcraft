@@ -684,13 +684,14 @@ mod tests {
         for (pointed, plain) in [
             ("F2:bore:side:1@F7.2", "F2:bore:side:0@F7.2"),
             ("F2:point:p3:bore:side:1", "F2:point:p3:bore:side:0"),
+            ("F2:point-digest:0c1d:bore:side:1", "F2:point-digest:0c1d:bore:side:0"),
             ("F5:blend(F1:+z|F2:bore:side:1)", "F5:blend(F1:+z|F2:bore:side:0)"),
             ("F1:+z#[F2:bore:side:1]", "F1:+z#[F2:bore:side:0]"),
         ] {
             assert_eq!(face(pointed).own.unwrap(), face(plain).own.unwrap(), "{pointed}");
         }
         // Other tools have one profile, so their segments are as they are.
-        for name in ["F2:cbore:side:1", "F2:csink:side:1", "F2:point:p3:csink:side:1", "F2:post:side:1"] {
+        for name in ["F2:cbore:side:1", "F2:csink:side:1", "F2:point:p3:csink:side:1", "F2:point-digest:0c1d:csink:side:1", "F2:post:side:1"] {
             assert_ne!(face(name).own.unwrap(), face(&name.replace("side:1", "side:0")).own.unwrap(), "{name}");
         }
 
@@ -901,6 +902,46 @@ mod tests {
         assert_eq!((both.len(), one.len()), (2, 1));
         assert_ne!(both[&(20, 30)].1.own.unwrap(), both[&(60, 30)].1.own.unwrap());
         assert_eq!(one[&(60, 30)], both[&(60, 30)]);
+    }
+
+    /// A bore at a sketch point keeps the id of its wall when the plate gets thicker, which leaves
+    /// it blind with a drill point. So does one at a point with a long id, whose name has a digest
+    /// of it. The face a bore that starts inside the plate begins at never has the wall's id.
+    #[test]
+    fn a_bore_at_a_sketch_point_keeps_its_id_through_and_blind() {
+        let long = format!("Bolt circle, hole {}", "x".repeat(80));
+        for (point, role) in [("centre", "point:centre:"), (long.as_str(), "point-digest:")] {
+            let drilled = |height: u32, from: f64, tip: Option<&str>| {
+                let mut sketch = solidcraft_sketch::Sketch::new();
+                let i = sketch.add_point(cad_values::Vec2::new(20.0, 30.0), None).unwrap();
+                sketch.points[i].id = point.into();
+                let plane = json!({"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": from.to_string()});
+                let points = json!({"id": 2, "name": "Points", "type": "sketch", "plane": plane, "sketch": sketch});
+                let (mut plate, mut hole) = (plate(), bore(3, 0.0, 0.0));
+                plate["height"] = json!(height.to_string());
+                hole["points"] = json!({"sketch": 2, "ids": [point]});
+                hole["depth"] = json!("8");
+                if let Some(tip) = tip {
+                    hole["hole"] = json!({"type": "drilled", "tip_angle": tip});
+                }
+                let (doc, model) = built(&[plate, points, hole]);
+                let walls = walls(&doc, &model);
+                assert_eq!(walls.len(), 1);
+                let (name, id) = walls[&(20, 30)].clone();
+                assert!(name.starts_with(&format!("F3:{role}")), "{name}");
+                (name, id.own.unwrap(), face_ids(&doc, &model, false))
+            };
+            let (through, blind) = (drilled(8, 0.0, Some("118 deg")), drilled(12, 0.0, Some("118 deg")));
+            assert!(through.0.ends_with(":bore:side:0") && blind.0.ends_with(":bore:side:1"), "{} {}", through.0, blind.0);
+            assert_eq!(through.1, blind.1, "one wall, one id");
+
+            let (plain, pointed) = (drilled(20, 10.0, None), drilled(20, 10.0, Some("118 deg")));
+            assert_eq!((plain.1, pointed.1), (blind.1, blind.1));
+            let (top, start) = (plain.0.replace(":side:0", ":top"), pointed.0.replace(":side:1", ":side:0"));
+            let start = pointed.2[&start].own.unwrap();
+            assert_ne!(start, pointed.1, "the face it starts at isn't the wall");
+            assert_eq!(start, plain.2[&top].own.unwrap());
+        }
     }
 
     /// Renaming the design, the part, the placements, the features and the body, giving the part a
