@@ -11,8 +11,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use solidcraft_engine::doc::ids;
 use solidcraft_engine::doc::progress::Progress;
+use solidcraft_engine::doc::{Document, ids};
 use solidcraft_engine::occurrences::DesignHidden;
 use solidcraft_engine::schema::standards::{StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsResult};
 
@@ -27,6 +27,9 @@ const OPEN_DRAWINGS: usize = 3;
 pub struct StandardsWindow {
     /// What the result was read from.
     read: Option<State>,
+    /// The design as the result was read from it. What the window says about the list is from here, so
+    /// that the two match while a design changed since is read.
+    design: Arc<Document>,
     /// `None` until the design's first reading ends.
     pub result: Option<Result<StandardsResult, String>>,
     reading: Option<Reading>,
@@ -36,6 +39,7 @@ pub struct StandardsWindow {
 /// changed meanwhile is read again then: one runs at a time.
 struct Reading {
     of: State,
+    design: Arc<Document>,
     /// Since when (ms).
     started: f64,
     reply: Receiver<Result<Value, String>>,
@@ -58,9 +62,10 @@ fn state(app: &SolveApp) -> State {
 }
 
 impl StandardsWindow {
-    fn ended(&mut self, of: State, reply: Result<Value, String>) {
+    fn ended(&mut self, of: State, design: Arc<Document>, reply: Result<Value, String>) {
         self.reading = None;
         self.read = Some(of);
+        self.design = design;
         self.result = Some(reply.and_then(|reply| serde_json::from_value(reply).map_err(|e| e.to_string())));
     }
 
@@ -68,20 +73,20 @@ impl StandardsWindow {
     /// window with nothing to show waits for the reply, as long as the app waits for any.
     fn start(&mut self, app: &mut SolveApp) {
         const STANDARDS: &str = "document.standards";
-        let of = state(app);
+        let (of, design) = (state(app), app.session.doc.clone());
         let progress = Arc::new(Progress::default());
         if let Some(wait) = app.apply_off_thread
             && let Some(reply) = crate::design_properties::measure_beside(app.session.scratch(), STANDARDS, &json!({}), progress.clone(), || ())
         {
             let wait = if self.result.is_none() { wait } else { Duration::ZERO };
             match crate::deferred::reply_within(&reply, wait) {
-                Some(reply) => self.ended(of, reply),
-                None => self.reading = Some(Reading { of, started: crate::now_ms(), reply, progress }),
+                Some(reply) => self.ended(of, design, reply),
+                None => self.reading = Some(Reading { of, design, started: crate::now_ms(), reply, progress }),
             }
             return;
         }
         let reply = app.session.execute(STANDARDS, &json!({})).map_err(|e| e.to_string());
-        self.ended(of, reply);
+        self.ended(of, design, reply);
     }
 
     /// Take a reading that ended, and start the next when the design is no longer as it was read.
@@ -96,8 +101,8 @@ impl StandardsWindow {
                 Err(TryRecvError::Disconnected) => Err(tr!("ui.standards.stopped").to_string()),
                 Ok(reply) => reply,
             };
-            let of = reading.of.clone();
-            self.ended(of, reply);
+            let (of, design) = (reading.of.clone(), reading.design.clone());
+            self.ended(of, design, reply);
         }
         // A drag changes the design with each frame, and none of its standards: read when it ends.
         if self.read.as_ref() != Some(&state(app)) && !app.session.live_drag_open() {
@@ -153,37 +158,36 @@ fn area(area: StandardArea) -> &'static str {
 }
 
 /// Where the standard comes from, with the welds it applies to when they are not all.
-fn source(app: &SolveApp, standard: &StandardInUse) -> String {
-    let doc = &app.session.doc;
+fn source(design: &Document, standard: &StandardInUse) -> String {
     let from: String = match standard.source {
         // A drawing's template may have set it, so it doesn't say that anyone chose it.
         StandardSource::Chosen if standard.drawing.is_some() => tr!("ui.standards.set_in_drawing").into(),
         StandardSource::Chosen => tr!("ui.standards.set_in_design").into(),
-        StandardSource::Units => tr!("ui.standards.from_units", units = &doc.units),
+        StandardSource::Units => tr!("ui.standards.from_units", units = &design.units),
         StandardSource::Paper => tr!("ui.standards.from_paper").into(),
         StandardSource::Tolerances => tr!("ui.standards.from_tolerances").into(),
         StandardSource::Numbers => tr!("ui.standards.from_numbers").into(),
         StandardSource::Symbols => tr!("ui.standards.from_symbols").into(),
         StandardSource::Preference => tr!("ui.standards.from_preference").into(),
     };
-    let welds: Vec<String> = doc.welds.iter().filter(|w| standard.welds.contains(&w.id)).map(|w| format!("W{}", w.number)).collect();
+    let welds: Vec<String> = design.welds.iter().filter(|w| standard.welds.contains(&w.id)).map(|w| format!("W{}", w.number)).collect();
     if welds.is_empty() { from } else { format!("{from} ({})", welds.join(", ")) }
 }
 
 /// The name of the drawing with the id a reply gives.
-fn drawing_name(app: &SolveApp, id: &str) -> String {
-    let drawing = ids::decode(id).and_then(|id| app.session.doc.drawing(id));
+fn drawing_name(design: &Document, id: &str) -> String {
+    let drawing = ids::decode(id).and_then(|id| design.drawing(id));
     drawing.map_or_else(|| id.to_owned(), |d| d.name.clone())
 }
 
-fn finding(app: &SolveApp, all: &[StandardInUse], f: &StandardFinding) -> String {
+fn finding(design: &Document, all: &[StandardInUse], f: &StandardFinding) -> String {
     let on = Some(f.drawing.as_str());
     let (uses, (area, of)) = match f.kind {
         StandardFindingKind::DrawingDiffersFromModel => (StandardArea::DrawingTolerances, (StandardArea::ModelTolerances, None)),
         StandardFindingKind::NumbersDifferFromTolerances => (StandardArea::DrawingNumbers, (StandardArea::DrawingTolerances, on)),
         StandardFindingKind::WeldSymbolsDifferFromModel => (StandardArea::DrawingWeldSymbols, (StandardArea::WeldSymbols, None)),
     };
-    let (drawing, value, against) = (&drawing_name(app, &f.drawing), &listed(all, uses, on, &f.value), &listed(all, area, of, &f.against));
+    let (drawing, value, against) = (&drawing_name(design, &f.drawing), &listed(all, uses, on, &f.value), &listed(all, area, of, &f.against));
     match f.kind {
         StandardFindingKind::DrawingDiffersFromModel => {
             tr!("ui.standards.drawing_differs", drawing = drawing, value = value, against = against)
@@ -198,13 +202,13 @@ fn finding(app: &SolveApp, all: &[StandardInUse], f: &StandardFinding) -> String
 }
 
 /// One standard: what it is for, its name, and under it where it comes from.
-fn row(app: &SolveApp, ui: &mut egui::Ui, standard: &StandardInUse) {
+fn row(app: &SolveApp, design: &Document, ui: &mut egui::Ui, standard: &StandardInUse) {
     let label = match standard.component {
         // The design's own bodies, which its top row in the Browser names. Without components they are the whole design.
-        Some(0) if !app.session.doc.components.is_empty() => tr!("ui.standards.tolerances_of", component = &documents::tab_name(app, &app.session)),
+        Some(0) if !design.components.is_empty() => tr!("ui.standards.tolerances_of", component = &documents::tab_name(app, &app.session)),
         Some(0) | None => area(standard.area).into(),
         Some(id) => {
-            let name = app.session.doc.components.iter().find(|c| c.id == id).map_or("", |c| c.name.as_str());
+            let name = design.components.iter().find(|c| c.id == id).map_or("", |c| c.name.as_str());
             tr!("ui.standards.tolerances_of", component = name)
         }
     };
@@ -214,34 +218,36 @@ fn row(app: &SolveApp, ui: &mut egui::Ui, standard: &StandardInUse) {
         (None, _) => tr!("ui.standards.unreadable").into(),
     };
     ui_kit::row(ui, &label, |ui| ui_kit::text(ui, &value, ui_kit::Text::Cell));
-    ui_kit::caption(ui, &label, &source(app, standard));
+    ui_kit::caption(ui, &label, &source(design, standard));
 }
 
-/// The window's rows, and the drawing whose button was clicked.
-fn body(app: &SolveApp, ui: &mut egui::Ui, r: &StandardsResult) -> Option<u64> {
+/// The window's rows for the list `r` read from `design`, and the drawing whose button was clicked.
+fn body(app: &SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResult) -> Option<u64> {
     let mut clicked = None;
     if !r.findings.is_empty() {
         ui_kit::banner(ui, ui_kit::AssistantTone::Warning, |ui| {
             for (at, f) in r.findings.iter().enumerate() {
-                ui_kit::text(ui, &finding(app, &r.standards, f), ui_kit::Text::Report(&format!("standards_finding_{at}"), false));
+                ui_kit::text(ui, &finding(design, &r.standards, f), ui_kit::Text::Report(&format!("standards_finding_{at}"), false));
             }
         });
     }
     ui_kit::section(ui, "sc_standards_model", tr!("ui.standards.design"), true, |ui| {
         for standard in r.standards.iter().filter(|s| s.drawing.is_none()) {
-            row(app, ui, standard);
+            row(app, design, ui, standard);
         }
     });
-    let few = app.session.doc.drawings.len() <= OPEN_DRAWINGS;
-    for drawing in &app.session.doc.drawings {
+    let few = design.drawings.len() <= OPEN_DRAWINGS;
+    for drawing in &design.drawings {
         let id = ids::encode(drawing.id);
         let open = few || r.findings.iter().any(|f| f.drawing == id);
         ui_kit::section(ui, ("sc_standards_drawing", drawing.id), &drawing.name, open, |ui| {
             for standard in r.standards.iter().filter(|s| s.drawing.as_ref() == Some(&id)) {
-                row(app, ui, standard);
+                row(app, design, ui, standard);
             }
             let shown = crate::drawing_workspace::active(app) && app.session.open_drawing == Some(drawing.id);
-            if !shown && ui_kit::icon_label_button(ui, tr!("cmd.drawing_open"), "open", true, false).clicked() {
+            // One deleted since stays listed until the next list is in.
+            let exists = app.session.doc.drawing(drawing.id).is_some();
+            if !shown && ui_kit::icon_label_button(ui, tr!("cmd.drawing_open"), "open", exists, false).clicked() {
                 clicked = Some(drawing.id);
             }
         });
@@ -269,7 +275,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 Some(Err(e)) => {
                     ui_kit::text(ui, e, ui_kit::Text::Error("error"));
                 }
-                Some(Ok(r)) => clicked = body(app, ui, r),
+                Some(Ok(r)) => clicked = body(app, &w.design, ui, r),
                 None => {}
             }
         });
@@ -288,7 +294,7 @@ mod tests {
 
     use serde_json::json;
     use solidcraft_engine::doc::ids;
-    use solidcraft_engine::schema::standards::{StandardFindingKind, StandardsResult};
+    use solidcraft_engine::schema::standards::{StandardArea, StandardFindingKind, StandardsResult};
 
     use crate::scenario::{Harness, handle_at, rect_of};
 
@@ -308,6 +314,24 @@ mod tests {
 
     fn listed(h: &Harness) -> &StandardsResult {
         h.app.standards_window.as_ref().expect("the window is open").result.as_ref().expect("the design is read").as_ref().unwrap()
+    }
+
+    /// Whether `text` is on screen.
+    fn says(h: &Harness, text: &str) -> bool {
+        h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == text))
+    }
+
+    /// Draw frames until the design as it is now has been read.
+    fn settle(h: &mut Harness) {
+        for _ in 0..3000 {
+            h.frames(1);
+            let w = h.app.standards_window.as_ref().unwrap();
+            if w.reading.is_none() && w.read == Some(super::state(&h.app)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the reading never came in");
     }
 
     /// The window shows the command's list with the finding on top, changes nothing in the design,
@@ -364,7 +388,7 @@ mod tests {
         h.frames(2);
         let r = listed(&h);
         let numbers = r.findings.iter().filter(|f| f.kind == StandardFindingKind::NumbersDifferFromTolerances);
-        let said: Vec<String> = numbers.map(|f| super::finding(&h.app, &r.standards, f)).collect();
+        let said: Vec<String> = numbers.map(|f| super::finding(&h.app.session.doc, &r.standards, f)).collect();
         let want = editions.map(|e| format!("{e}: its number style follows {e}, its tolerances read by ISO 1101:2017, ISO 5459:2024."));
         assert_eq!(said, want);
     }
@@ -400,17 +424,6 @@ mod tests {
         let view = h.app.run("drawing.view.base", view).unwrap()["view"].clone();
         h.app.run("drawing.close", json!({})).unwrap();
         h.app.apply_off_thread = Some(Duration::ZERO);
-        let settle = |h: &mut Harness| {
-            for _ in 0..3000 {
-                h.frames(1);
-                let w = h.app.standards_window.as_ref().unwrap();
-                if w.reading.is_none() && w.read == Some(super::state(&h.app)) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            panic!("the reading never came in");
-        };
         super::open(&mut h.app);
         let w = h.app.standards_window.as_ref().unwrap();
         assert!(w.result.is_none() && w.reading.is_some(), "the window opens at once, the design still being read");
@@ -419,8 +432,8 @@ mod tests {
 
         // A reading held until the test answers it.
         let (answer, reply) = std::sync::mpsc::channel();
-        let of = super::state(&h.app);
-        let held = super::Reading { of, started: 0.0, reply, progress: Default::default() };
+        let (of, design) = (super::state(&h.app), h.app.session.doc.clone());
+        let held = super::Reading { of, design, started: 0.0, reply, progress: Default::default() };
         h.app.standards_window.as_mut().unwrap().reading = Some(held);
         h.app.run("drawing.open", json!({"drawing": drawing})).unwrap();
         h.app.run("drawing.view.edit", json!({"view": view, "set": {"configuration": "Empty"}})).unwrap();
@@ -435,12 +448,99 @@ mod tests {
         assert!(rect_of("dialog:note:standards_reading").is_none());
         // A worker that ends without an answer says so; the design as it is stays unread by it.
         let (answer, reply) = std::sync::mpsc::channel();
-        let of = super::state(&h.app);
-        h.app.standards_window.as_mut().unwrap().reading = Some(super::Reading { of, started: 0.0, reply, progress: Default::default() });
+        let (of, design) = (super::state(&h.app), h.app.session.doc.clone());
+        h.app.standards_window.as_mut().unwrap().reading = Some(super::Reading { of, design, started: 0.0, reply, progress: Default::default() });
         drop(answer);
         h.frames(1);
         let why = h.app.standards_window.as_ref().unwrap().result.clone();
         assert_eq!(why.unwrap().unwrap_err(), "Reading the standards stopped before it finished.");
+    }
+
+    /// The last list stays while a design changed meanwhile is read, and the units under a standard
+    /// are those it was read by, until both are of the design as it is now.
+    #[test]
+    fn a_standard_is_shown_with_the_units_it_was_read_by() {
+        let mut h = design();
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        super::open(&mut h.app);
+        settle(&mut h);
+        h.frames(2);
+        // The units of the list shown, which are the ones under its standard.
+        let units = |h: &Harness| {
+            let model = listed(h).standards.iter().find(|s| s.area == StandardArea::ModelTolerances).unwrap();
+            let [units, other] = if model.value.as_deref() == Some("asme") { ["in", "mm"] } else { ["mm", "in"] };
+            let under = [units, other].map(|units| says(h, &format!("From the units ({units})")));
+            assert_eq!(under, [true, false], "{:?} comes from the units ({units})", model.edition);
+            units
+        };
+        assert_eq!(units(&h), "in");
+        h.app.run("document.units", json!({"units": "mm"})).unwrap();
+        h.frames(1);
+        assert!(h.app.standards_window.as_ref().unwrap().reading.is_some());
+        assert_eq!(units(&h), "in", "the list of the design in inches stays until the next is in");
+        settle(&mut h);
+        assert_eq!(units(&h), "mm");
+
+        // Changed back while it is read in inches: that list comes first, then the design as it is now.
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.frames(1);
+        h.app.run("document.units", json!({"units": "mm"})).unwrap();
+        let mut shown = vec![units(&h)];
+        for _ in 0..3000 {
+            h.frames(1);
+            let now = units(&h);
+            if shown.last() != Some(&now) {
+                shown.push(now);
+            }
+            if h.app.standards_window.as_ref().unwrap().reading.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shown, ["mm", "in", "mm"]);
+    }
+
+    /// A component, a weld and a drawing deleted while the next reading runs keep their names in the
+    /// list that stays until then.
+    #[test]
+    fn what_was_deleted_since_the_reading_keeps_its_name_in_the_list() {
+        let mut h = design();
+        h.app.run("document.units", json!({"units": "mm"})).unwrap();
+        let plate = h.app.run("component.create", json!({"name": "Plate", "activate": false})).unwrap()["component"].clone();
+        h.app.run("annotation.standard", json!({"component": plate, "standard": "iso"})).unwrap();
+        let base = json!({"length": 100, "width": 100, "height": 10, "corner": [0, 200, 0], "operation": "new", "body_name": "Base"});
+        h.app.run("solid.box", base).unwrap();
+        let stem = json!({"length": 100, "width": 10, "height": 60, "corner": [0, 245, 10], "operation": "new", "body_name": "Stem"});
+        h.app.run("solid.box", stem).unwrap();
+        let line = json!([{"face": [50, 230, 10], "body": "Base", "index": 0}, {"face": [50, 245, 40], "body": "Stem", "index": 3}]);
+        h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4 mm"}, "picks": {"line": line}})).unwrap();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        // As an older design may hold them: a second weld of another standard.
+        let mut second = h.app.session.doc.welds[0].clone();
+        let weld = second.id;
+        (second.id, second.number) = (weld + 1, 2);
+        second.settings.symbol_standard = "aws_a2_4_2020".into();
+        h.app.session.doc_mut().welds.push(second);
+
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        super::open(&mut h.app);
+        settle(&mut h);
+        h.frames(2);
+        let named = [
+            "Tolerances, Plate",
+            "Set in the design (W1)",
+            "Bracket: its tolerances read by ISO 1101:2017, ISO 5459:2024, those on the model by ASME Y14.5-2018.",
+        ];
+        let missing = |h: &Harness| named.into_iter().filter(|text| !says(h, text)).collect::<Vec<_>>();
+        assert_eq!(missing(&h), Vec::<&str>::new());
+        h.app.run("component.delete", json!({"component": plate})).unwrap();
+        h.app.run("weld.delete", json!({"id": weld})).unwrap();
+        h.app.run("drawing.delete", json!({"drawing": "Bracket"})).unwrap();
+        h.frames(1);
+        assert!(h.app.standards_window.as_ref().unwrap().reading.is_some());
+        assert_eq!(missing(&h), Vec::<&str>::new(), "the list stays as it was read");
+        settle(&mut h);
+        assert_eq!(missing(&h), named, "and goes with the next one");
     }
 
     /// In a small window its card stays inside the screen, its list scrolls and Close is in reach.
