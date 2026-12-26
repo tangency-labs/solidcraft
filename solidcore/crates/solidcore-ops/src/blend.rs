@@ -61,8 +61,9 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
-    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
+    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_ends, seams_back,
+    sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
+    turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
@@ -4095,11 +4096,215 @@ fn blend_impl(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
         )
     });
+    let made = match made {
+        Err(refused)
+            if setbacks.is_empty()
+                && !matches!(
+                    refused,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+        {
+            let asked = AskedPieces {
+                edges,
+                sizes,
+                edge_turns,
+            };
+            with_end_seams_turned(body, order, refused, asked, |body, asked| {
+                or_with_trace_ends_closed(|| {
+                    kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+                    blend_impl_tried(
+                        body,
+                        None,
+                        kind,
+                        asked.edges,
+                        asked.sizes,
+                        asked.edge_turns,
+                        setbacks,
+                        corners,
+                        options,
+                    )
+                })
+            })
+        }
+        made => made,
+    };
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
     op.end(&made);
     made
+}
+
+/// The edges a blend is asked for, by index, with its sizes and turns: one for all or one an edge,
+/// and none or one an edge.
+#[derive(Clone, Copy)]
+struct AskedPieces<'a> {
+    edges: &'a [usize],
+    sizes: &'a [f64],
+    edge_turns: &'a [EdgeTurn],
+}
+
+/// (solidcraft#41231) A blend refused as `refused` made by `build` on a copy of `body` whose
+/// cylinders have their seams turned as far from the ends of the edges asked for as they go
+/// ([`seam_turns_off_chain_ends`]); `body` takes the result. `refused`, `body` untouched, where
+/// no seam is to be turned or `build` refuses that too.
+///
+/// A seam is no part of the solid, but it puts a vertex on every edge it meets. Where it lies in
+/// the stretch the ball covers past an end of the edges asked for, the round's contact line or its
+/// end row meets an edge that is in two pieces there, and the refusal says anything: that the
+/// round is too large, that a face could not be made, or that a loop of the finished body is
+/// turned over. So no refusal is told from another here. The whole blend runs on the turned copy,
+/// with every route and check it has, since some of its routes take the edges one at a time. The
+/// seams stay where they were turned: put back, they would split the blend where they did not
+/// before.
+///
+/// # Errors
+/// `refused`; a cancellation, or the fuel run out; [`Error::ChangedMeanwhile`] where another call
+/// changed `body` while the copy was blended.
+fn with_end_seams_turned(
+    body: &Body,
+    order: Option<&crate::Order>,
+    refused: Error,
+    asked: AskedPieces<'_>,
+    build: impl FnOnce(&Body, AskedPieces<'_>) -> Result<Blended>,
+) -> Result<Blended> {
+    let ends = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let made = crate::attempts::run("ops.blend.end_seams_turned", || {
+        let Some(places) = native_places(body, order, asked.edges)? else {
+            return Ok(None);
+        };
+        let (copy, seen) = body.copy_counted()?;
+        let Some(pieces) = turn_end_seams(&copy, &places, asked)? else {
+            return Ok(None);
+        };
+        let made = build(
+            &copy,
+            AskedPieces {
+                edges: &pieces.edges,
+                sizes: &pieces.sizes,
+                edge_turns: &pieces.edge_turns,
+            },
+        )?;
+        if !body.take_from_unchanged(&copy, seen) {
+            return Err(Error::ChangedMeanwhile);
+        }
+        // an edge is gone where every piece of it is
+        let dropped = (0..asked.edges.len())
+            .map(|i| {
+                let mut of = made
+                    .dropped
+                    .iter()
+                    .zip(&pieces.of)
+                    .filter(|(_, of)| of.contains(&i))
+                    .map(|(&dropped, _)| dropped)
+                    .peekable();
+                of.peek().is_some() && of.all(|dropped| dropped)
+            })
+            .collect();
+        Ok(Some(Blended { dropped, ..made }))
+    });
+    match made {
+        Ok(Some(made)) => Ok(made),
+        Err(e) if ends(&e) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
+}
+
+/// The edges of a body whose seams were turned ([`turn_end_seams`]) that the edges asked for lie
+/// on now, by index, with the sizes and turns of a blend of them and which of the asked each is
+/// (a piece of).
+struct TurnedPieces {
+    edges: Vec<usize>,
+    sizes: Vec<f64>,
+    edge_turns: Vec<EdgeTurn>,
+    of: Vec<Vec<usize>>,
+}
+
+/// Turns the seams of `copy` near the ends of its edges at `places`, the edges of `asked`, out of
+/// their way ([`seam_turns_off_chain_ends`]). `None` where there are none, or where two edges asked
+/// for between the same two faces ask for different blends: after the turn their pieces are told by
+/// their faces.
+///
+/// # Errors
+/// Those of the turns.
+fn turn_end_seams(
+    copy: &Body,
+    places: &[usize],
+    asked: AskedPieces<'_>,
+) -> Result<Option<TurnedPieces>> {
+    let faces_of = |b: &Brep, e: EdgeId| {
+        let mut faces = edge::faces(b, e, None)?;
+        faces.sort();
+        Ok::<_, solidcore::SolidError>(faces)
+    };
+    let one_size = asked.sizes.len() == 1;
+    let size = |i: usize| asked.sizes.get(if one_size { 0 } else { i }).copied();
+    with_body("turn_end_seams", copy, |k, b| {
+        let before = b.edge_list().to_vec();
+        let mut chain = Vec::new();
+        let mut between = Vec::new();
+        for &place in places {
+            let Some(&e) = before.get(place) else {
+                return Ok(Ok::<_, Error>(None));
+            };
+            chain.push(e);
+            between.push(faces_of(b, e)?);
+        }
+        let turns = seam_turns_off_chain_ends(k, b, &chain)?;
+        if turns.is_empty() {
+            return Ok(Ok(None));
+        }
+        turn_seams(k, b, turns)?;
+        let mut pieces = TurnedPieces {
+            edges: Vec::new(),
+            sizes: Vec::new(),
+            edge_turns: Vec::new(),
+            of: Vec::new(),
+        };
+        for (place, &e) in b.edge_list().iter().enumerate() {
+            // an edge the turn left is itself; one it made, a piece of those between its faces
+            let of: Vec<usize> = match chain.iter().position(|&c| c == e) {
+                Some(i) => vec![i],
+                None if before.contains(&e) => continue,
+                None => {
+                    let faces = faces_of(b, e)?;
+                    (0..between.len())
+                        .filter(|&i| between.get(i) == Some(&faces))
+                        .collect()
+                }
+            };
+            let Some(&first) = of.first() else {
+                continue;
+            };
+            if of.iter().any(|&i| {
+                size(i) != size(first) || asked.edge_turns.get(i) != asked.edge_turns.get(first)
+            }) {
+                return Ok(Ok(None));
+            }
+            pieces.edges.push(place);
+            if !one_size {
+                pieces.sizes.extend(size(first));
+            }
+            pieces
+                .edge_turns
+                .extend(asked.edge_turns.get(first).copied());
+            pieces.of.push(of);
+        }
+        if one_size {
+            pieces.sizes.extend(size(0));
+        }
+        Ok(Ok(Some(pieces)))
+    })?
 }
 
 /// What `run` makes. Where it is refused and the curve of two surfaces was stopped on a `C0` knot
