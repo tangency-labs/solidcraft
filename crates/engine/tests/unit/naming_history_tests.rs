@@ -1389,6 +1389,37 @@ fn a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick() {
     assert_eq!(reselect(&elsewhere, "Round").as_deref(), Some(saved.as_str()));
 }
 
+/// #6310: builds about 0.21 numbered the two pieces of a round wall cut by two flats twice
+/// (`F2:side:l3#1#1`, `F2:side:l3#1#2`), and they have one number now. A chamfer saved so is on its
+/// edges again when the design opens: its picks lie on them.
+/// A bar of radius 5 and length 20 with flats at y -3 and 3 has the lower flat's long edges at
+/// z -4 and 4.
+#[test]
+fn a_chamfer_saved_on_pieces_numbered_twice_finds_its_edges_at_its_picks() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Half"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, 0], "p1": [10, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Half", "axis": "X", "angle": 360, "operation": "new_body", "name": "Bar"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Middle"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-12, -3], "p1": [12, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Middle", "distance": 20, "direction": "symmetric", "operation": "intersect", "name": "Flats"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, -3, -4], [0, -3, 4]], "distance": 0.5, "tangent_chain": false, "name": "Ch"}));
+    assert_eq!(error(&s, "Ch"), None);
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let chamfer = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Ch").expect("the chamfer");
+    assert_eq!(chamfer["edge_names"], json!(["F2:side:l3#1|F4:side:l1", "F2:side:l3#2|F4:side:l1"]));
+    chamfer["edge_names"] = json!(["F2:side:l3#1#1|F4:side:l1", "F2:side:l3#1#2|F4:side:l1"]);
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    assert_eq!(error(&reopened, "Ch"), None);
+    assert!(has_volume(&reopened, "Body1", volume_of(&s, "Body1")), "{} {}", volume_of(&reopened, "Body1"), volume_of(&s, "Body1"));
+    // Both edges are cut, not just the volume alike: a point of the bar next to each is gone.
+    for z in [-3.95, 3.95] {
+        assert!(!solid_at(&reopened, [0.0, -2.98, z]), "the edge at z {z} is not chamfered");
+    }
+}
+
 /// The design of `s` saved with changes `edit` makes to its chamfer "Ch" and its pattern "Copies",
 /// opened again.
 fn copies_chamfer_reopened(s: &Session, edit: impl Fn(&mut Value, &mut Value)) -> Session {

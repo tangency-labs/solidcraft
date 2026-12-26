@@ -268,7 +268,8 @@ fn named_now<'a>(faces: &'a Names, part: &'a str) -> &'a str {
 
 /// Edge name `name` without the numbers that tell its faces apart from tied pieces of the same
 /// name (`F2:side:l1|F2:top#1` is `F2:side:l1|F2:top`): `None` when none of its faces has one, or
-/// it does not read as an edge name.
+/// it does not read as an edge name. A face can have several: builds about 0.21 numbered the pieces
+/// of a piece again (`F2:side:l3#1#2`), where one number tells them apart now (#6310).
 fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
     use crate::persistent_name::{Base, EdgeName, FaceName, Suffix};
     fn untie(f: &mut FaceName) -> bool {
@@ -276,16 +277,13 @@ fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
         if let Base::Inner { offsets, .. } = &mut f.base {
             tied |= untie(offsets);
         }
-        match f.suffixes.last_mut() {
-            Some(Suffix::Numbered(_)) => {
-                f.suffixes.pop();
-                tied = true;
-            }
-            Some(Suffix::Piece(q)) if q.tie.is_some() => {
-                q.tie = None;
-                tied = true;
-            }
-            _ => {}
+        while f.suffixes.pop_if(|s| matches!(s, Suffix::Numbered(_))).is_some() {
+            tied = true;
+        }
+        if let Some(Suffix::Piece(q)) = f.suffixes.last_mut()
+            && q.tie.take().is_some()
+        {
+            tied = true;
         }
         tied
     }
@@ -5315,6 +5313,16 @@ mod tests {
         assert_eq!(without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#1"), Some(whole));
         assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:top|F5:inner:F4:side:c1#2"));
         assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#2~1"));
+    }
+
+    /// #6310: a piece numbered twice is untied like one numbered once, and only from its numbers.
+    #[test]
+    fn a_face_piece_numbered_twice_is_normalized_like_one_numbered_once() {
+        let whole = crate::persistent_name::EdgeName::parse("F2:side:l3|F4:side:l1").unwrap();
+        for saved in ["F2:side:l3#1|F4:side:l1", "F2:side:l3#1#2|F4:side:l1"] {
+            assert_eq!(without_face_ties(saved), Some(whole.clone()), "{saved}");
+        }
+        assert_ne!(without_face_ties("F2:side:l3#1#2|F4:side:l5"), Some(whole));
     }
 
     #[test]
