@@ -89,6 +89,8 @@ pub(super) fn walls_kept<T>(
 /// What `run` makes, `None` where it is refused, with nothing of the refusal noted: the chamfer
 /// stands as it was made then, whatever a boolean or an offset here is refused for, so that no
 /// chamfer that builds is refused for what it is to be given back.
+/// That holds too for an error that says a boolean's own answer was wrong, as
+/// [`Error::EmptyRefuted`]: that answer is thrown away and nothing of it is in the chamfer.
 ///
 /// # Errors
 /// The cancellation, the session running out of fuel, [`Error::ChangedMeanwhile`], and
