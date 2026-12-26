@@ -2889,9 +2889,16 @@ jobs:
       issues: write
       # To name the pull requests merged since the last nightly that finished.
       contents: read
-      pull-requests: read
       actions: read
     steps:
+      # Main's history without file contents, for that list. If it fails, the issue is still written.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.windows-fxc.result == 'failure'
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
       - name: Open, update or close the nightly issue
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2910,24 +2917,22 @@ jobs:
 
           Failed jobs: $(paste -sd , - <<<"$failed" | sed 's/,/, /g')."
             # Some of the Windows shader tests run in the nightly only, after the merge: name the pull
-            # requests that changed the graphics crates or Cargo.lock since the last nightly that finished
-            # (two days ago if that can't be read).
+            # requests merged since the last nightly that finished that changed the graphics crates, a
+            # shader or Cargo.lock. By commit, not by date: a pull request's commits can be older than
+            # the nightly it merged after. Every call that fails must reach the `||`, or the issue would say "none".
             if grep -qx windows-fxc <<<"$failed"; then
-              since=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=schedule&per_page=20" \
-                --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | first | .created_at // empty") || since=
-              since=${since:-$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)}
-              # Every call that fails must reach the last line here, or the issue would say "none".
               prs=$(
                 set -o pipefail
-                for path in crates/gpu crates/viewport-gpu crates/viewport crates/render crates/color crates/doc/src/gpu_plan.rs Cargo.lock; do
-                  gh api --paginate "repos/$GH_REPO/commits?sha=$SHA&since=$since&path=$path&per_page=100" --jq '.[].sha' || exit 1
-                done | sort -u | while read -r commit; do
-                  gh api "repos/$GH_REPO/commits/$commit/pulls" --jq '.[] | select(.merged_at != null and .base.ref == "main") | "#\(.number)"' || exit 1
-                done | sort -u | paste -sd , - | sed 's/,/, /g'
+                prev=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=schedule&per_page=20" \
+                  --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | first | .head_sha // empty") || exit 1
+                [ -n "$prev" ] || exit 1
+                merges=$(git log --first-parent -m --format=%s "$prev..$SHA" -- crates/gpu crates/viewport-gpu crates/viewport \
+                  crates/render crates/color crates/doc/src/gpu_plan.rs ':(glob)**/*.wgsl' Cargo.lock) || exit 1
+                sed -nE 's/^Merge (#[0-9]+).*/\1/p' <<<"$merges" | sort -u | paste -sd , - | sed 's/,/, /g'
               ) || prs="the list could not be read"
               body="$body
 
-          The Windows shader tests failed. Pull requests merged since $since that changed the graphics crates or Cargo.lock: ${prs:-none}."
+          The Windows shader tests failed. Pull requests merged since the last finished nightly that changed the graphics crates, a shader or Cargo.lock: ${prs:-none}."
             fi
             if [ -n "$issue" ]; then
               gh issue comment "$issue" --body "$body"
