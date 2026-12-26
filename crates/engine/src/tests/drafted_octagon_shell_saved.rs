@@ -1,8 +1,8 @@
 use super::*;
 
 /// #40680: the trace of a shell's rim leaves straight across a wall's side, and the wall has a knot line a millionth
-/// of a millimetre after it, where its speed jumps by 40 %. #37196 ran the first step over such a line, which put a
-/// kink into the edge, and the shell was refused.
+/// of a millimetre after it, where its speed jumps by 40 %. #37196 runs the first step over such a line. The edge
+/// still started with the speed from before it, which put a kink into it, and the shell was refused.
 ///
 /// `drafted-octagon-round-shell-0.71.0.sc`, saved by the SolidCraft 0.71.0 release CLI, is a regular eight-sided block
 /// `T`, 29.25 from the middle to its sides at the bottom and 11.85 high, leaning in by 1.75 degrees, its uprights

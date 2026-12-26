@@ -226,10 +226,6 @@ struct KnotCrossing {
 /// for an edge.
 const KNOT_LINE_REACH: f64 = 10.0;
 
-/// The slope against a side of a surface's domain, in parts of the domain, up to which a curve
-/// counts as only touching the side ([`SurfaceIntersector::touches_a_side`]).
-const SIDES_TOUCH_SLOPE: f64 = 1e-3;
-
 /// [`KNOT_LINE_REACH`] along a curve that runs as `along` in the domain at the speed `speed` in
 /// space, in `u` and in `v`; at most a thousandth of the domain, for a tolerance so coarse that
 /// the reach is no longer near.
@@ -2130,7 +2126,8 @@ impl SurfaceIntersector<'_> {
             ));
         }
         self.knot_departure = None;
-        let prev_tsp = self.point(prev)?.clone();
+        self.start_past_line = None;
+        let mut prev_tsp = self.point(prev)?.clone();
         self.point(next)?;
         let s0 = SrfIndex::First;
         let s1 = SrfIndex::Second;
@@ -2340,6 +2337,7 @@ impl SurfaceIntersector<'_> {
             eval_sides = came_sides;
             res.clipped = true;
         } else if let Some((arriving, mut departing)) = smooth_knot {
+            self.start_past_line = None;
             res.clipped = true;
             let knot_deviation = arriving.deviation;
             let mut step = self.check_next_span(k, prev, next, &prev_tsp, arriving, res)?;
@@ -2350,6 +2348,10 @@ impl SurfaceIntersector<'_> {
                 self.knot_departure = Some((next, departing));
             }
             return Ok(step);
+        }
+
+        if let Some(on_line) = self.start_past_line.take() {
+            self.start_as_past_the_line(k, prev, &mut prev_tsp, on_line, next_uvs)?;
         }
 
         // set NextTSP values given its surface UV values (a next point: with the
@@ -2382,6 +2384,41 @@ impl SurfaceIntersector<'_> {
         }
 
         self.check_next_span(k, prev, next, &prev_tsp, next_tsp, res)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40680): gives the start `prev` of a trace the
+    /// derivatives the curve has at `on_line`, just past a `C0` knot line within the tolerance of
+    /// it, which the first step to `next_uvs` runs over ([`Self::cross_knot_line`]). The surface's
+    /// speed jumps on the line, and with its own from before it the whole first span bends its UV
+    /// curve from the one to the other, which the check of the curve refuses as a cusp. The point
+    /// itself stays where it is. Only a trace's first point: one after a span ends that span too.
+    fn start_as_past_the_line(
+        &mut self,
+        k: &Kernel,
+        prev: TsectId,
+        prev_tsp: &mut TsectPnt,
+        on_line: [Point2; 2],
+        next_uvs: [Point2; 2],
+    ) -> Result<()> {
+        if self.curve_points.len() > 1 {
+            return Ok(());
+        }
+        let lines = self.trace_knot_lines(k)?;
+        // the sides of the line the step goes to
+        let sides = Self::arriving_sides(&lines, next_uvs, on_line);
+        let mut past = prev_tsp.clone();
+        past.point_type = IntersectionPointType::Unknown;
+        let placed =
+            self.compute_point_values_on(k, on_line, &mut past, Some(prev_tsp), None, sides);
+        if ignored(placed)?.is_none() || past.point_type != IntersectionPointType::Crossing {
+            return Ok(());
+        }
+        for s in [SrfIndex::First, SrfIndex::Second] {
+            *prev_tsp.uv_deriv_mut(s) = past.uv_deriv(s);
+        }
+        *prev_tsp.crv_deriv_mut() = past.crv_deriv();
+        *self.point_mut(prev)? = prev_tsp.clone();
+        Ok(())
     }
 
     /// Where a crossing step traverses a smooth C0 line, solve on the line itself. The
@@ -3359,13 +3396,11 @@ impl SurfaceIntersector<'_> {
     /// joined afterwards ([`Self::collapse_pole_spans`]). So are two such lines of the other
     /// surface right after `prev_tsp`, and a line near enough for that joining.
     ///
-    /// Where `prev_tsp` is on no line of either surface and the curve only touches a side of a
-    /// domain there ([`Self::touches_a_side`]), every line within the tolerance of it is passed
-    /// over: such a start is found only to the square root of the solver's accuracy along the
-    /// curve, so it is the line's point itself, and a corner there would leave the same span too
-    /// short for an edge. A trace that leaves across the side starts where it was found, and is
-    /// stopped on a line right after as anywhere else: run over it, the first span takes the
-    /// surface's jump into the curve as a kink (tangency-labs/solidcraft#40680).
+    /// Where `prev_tsp` is on no line of either surface, every line within the tolerance of it is
+    /// passed over: it is where a trace starts, a touch just beside a line, and a corner there
+    /// would leave the same span too short for an edge. The first such crossing is kept in
+    /// `start_past_line`, for the trace to start with the speed it has past the line
+    /// ([`Self::start_as_past_the_line`]).
     fn cross_knot_line(
         &mut self,
         k: &Kernel,
@@ -3389,7 +3424,7 @@ impl SurfaceIntersector<'_> {
         let prev_on_line = [0, 1].map(|i: usize| {
             matches!((lines.get(i), prev_uvs.get(i)), (Some(l), Some(&uv)) if l.within_zero(uv) != [None; 2])
         });
-        let from_touch = prev_on_line == [false; 2] && self.touches_a_side(prev_tsp);
+        let prev_on_none = prev_on_line == [false; 2];
         // corners this near are joined after the trace
         let joined_gap = ZONE_TOL_3D / 10.0;
         let mut target_uvs = next_uvs;
@@ -3429,8 +3464,9 @@ impl SurfaceIntersector<'_> {
                     };
                     let gap = on_pos.distance(prev_tsp.crv_pos());
                     let near = gap <= self.this_approx_tol_3d;
-                    let mut passed_over = near && (from_touch || (same_corner && gap > joined_gap));
-                    if passed_over && !from_touch {
+                    let mut passed_over =
+                        near && (prev_on_none || (same_corner && gap > joined_gap));
+                    if passed_over && !prev_on_none {
                         for &(other_frac, other_srf, other) in &candidates {
                             if other_srf != srf || other == line {
                                 continue;
@@ -3445,6 +3481,9 @@ impl SurfaceIntersector<'_> {
                                 break;
                             }
                         }
+                    }
+                    if passed_over && prev_on_none && self.start_past_line.is_none() {
+                        self.start_past_line = Some(on_uvs);
                     }
                     if !passed_over
                         && line.jumps_at(k, self.surface(srf), on_uv)?
@@ -3471,19 +3510,6 @@ impl SurfaceIntersector<'_> {
             pos,
             sides: came_sides,
         }))
-    }
-
-    /// Whether the curve through `point` runs along a side of either surface's domain that `point`
-    /// is on, rather than across it: at a [`SIDES_TOUCH_SLOPE`] of the domains' own sizes.
-    fn touches_a_side(&self, point: &TsectPnt) -> bool {
-        [SrfIndex::First, SrfIndex::Second].into_iter().any(|s| {
-            let (domain, along) = (at(&self.uv_domains, s), point.uv_deriv(s));
-            let u = along.x.abs() / domain.u_interval().length();
-            let v = along.y.abs() / domain.v_interval().length();
-            let on = |side: ExtentPointType| side != ExtentPointType::Inside;
-            (on(point.u_param_type(s)) && u <= v * SIDES_TOUCH_SLOPE)
-                || (on(point.v_param_type(s)) && v <= u * SIDES_TOUCH_SLOPE)
-        })
     }
 
     /// Whether the intersection curve itself turns where it crosses `line` of `cross_srf` at `uvs`,
