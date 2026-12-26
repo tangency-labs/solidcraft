@@ -3241,7 +3241,7 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>, angle: f64) ->
 
 /// The refusal of a strip leaving its edges at `angle` that folds over itself before it reaches
 /// the `target` ("face", "body") it extends up to: with the smaller angle to try where there is
-/// one, not for a strip along the surface already (a tangent extension's, or law at 0°).
+/// one, not for a strip along the surface already (a tangent extension's, or an Angle strip's at 0°).
 fn strip_folds(target: &str, angle: f64) -> KernelError {
     let hint = if angle == 0.0 { "" } else { ": use a smaller angle" };
     KernelError::Invalid(format!("the strip would fold over itself before it reaches the {target} it extends up to{hint}"))
@@ -4803,7 +4803,7 @@ mod tests {
         let at = [Vec3::new(10.0, 5.0, 0.0)];
         let wall = |points: &[[f64; 2]]| {
             let v = |p: &[f64; 2]| Vec2::new(p[0], p[1]);
-            let chain = points.windows(2).map(|w| Seg2::Line { a: v(&w[0]), b: v(&w[1]) }).collect::<Vec<_>>();
+            let chain: Vec<Seg2> = points.windows(2).map(|w| Seg2::Line { a: v(&w[0]), b: v(&w[1]) }).collect::<Vec<_>>();
             crate::extrude_sheet(&Plane::XY, &[chain], -5.0, 5.0).unwrap()
         };
         let to = |body: &Body, mode| extend_surface(&s, &at, &with(mode, ExtendLimit::UpToBody(body), true));
@@ -5098,6 +5098,70 @@ mod tests {
             assert!(rel(area(&strip), want) < 1e-4, "{faces}: {} vs {want}", area(&strip)); // (measured on meshes)
             let e = to(-4.0).unwrap_err().to_string();
             assert!(e.contains("run back through the face it extends"), "{faces}: {e}");
+        }
+    }
+
+    /// A sheet that hooks round (from (16, 3) up to y = 20, back to x = -10, down to y = 0 and on to
+    /// (0, 0): 17 + 26 + 20 + 10 = 73 long, 20 wide), its end edge at (0, 0) extended along +x up
+    /// to a body in two steps. The strip passes 3 under the sheet's other end, which is nearer the
+    /// steps than the edge the strip left. In every mode, with the first step on either half of the
+    /// strip, and with the sheet and the body turned:
+    /// - a block x 10…12 over half the width, joined beside the strip to a wall at x = 30: the
+    ///   strip goes round the block and would run on behind it, so it is refused, as 0.73.0
+    ///   refuses it (Natural and Angle), never kept (580 more);
+    /// - a stair, x = 10 over half the width and x = 14 over the rest: 10 · 10 + 10 · 14 = 240 more;
+    /// - one block x 10…12 over the whole width: 200 more.
+    ///
+    /// An Angle strip at ±5° is longer by 1 / cos 5°.
+    #[test]
+    fn a_hooked_sheet_goes_up_to_a_body_in_two_steps_and_never_behind_the_first() {
+        let v = Vec2::new;
+        let points = [v(16.0, 3.0), v(16.0, 20.0), v(-10.0, 20.0), v(-10.0, 0.0), v(0.0, 0.0)];
+        let chain: Vec<Seg2> = points.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
+        let sheet = crate::extrude_sheet(&Plane::XY, &[chain], 0.0, 20.0).unwrap();
+        let was = 20.0 * 73.0;
+        assert!(rel(area(&sheet), was) < 1e-9, "{}", area(&sheet));
+        let block = |x: (f64, f64), z: (f64, f64)| crate::box_solid(Vec3::new(x.0, -5.0, z.0), Vec3::new(x.1, 2.9, z.1)).unwrap();
+        let joined = |parts: &[Body]| {
+            let (first, rest) = parts.split_first().unwrap();
+            rest.iter().fold(first.clone(), |all, b| crate::boolean(&all, b, crate::BoolOp::Union).unwrap().unwrap())
+        };
+        let whole = (-5.0, 25.0);
+        let single = block((10.0, 12.0), whole);
+        let rounds = [((-5.0, 10.0), (-5.0, -1.0)), ((10.0, 25.0), (21.0, 25.0))]
+            .map(|(half, beside)| joined(&[block((10.0, 12.0), half), block((12.0, 30.0), beside), block((30.0, 32.0), whole)]));
+        let stairs = [(-5.0, 10.0), (10.0, 25.0)].map(|half| joined(&[block((10.0, 14.0), half), block((14.0, 20.0), whole)]));
+        let edge = Vec3::new(0.0, 0.0, 10.0);
+        let turn = solidcore_ops::affine::rotation([3.0, -7.0, 2.0], [1.0, 2.0, 3.0], 0.65).unwrap();
+        // p' = p A + t, the matrix's rows the images of x, y and z and the translation.
+        let along = |k: usize| edge.x * turn[0][k] + edge.y * turn[1][k] + edge.z * turn[2][k] + turn[3][k];
+        let turned_edge = Vec3::new(along(0), along(1), along(2));
+        for turned in [false, true] {
+            let placed = |b: &Body| if turned { crate::transform_matrix(b, turn).unwrap() } else { b.clone() };
+            let (sheet, at) = (placed(&sheet), [if turned { turned_edge } else { edge }]);
+            for (mode, angle) in
+                [(ExtendMode::Natural, 0.0), (ExtendMode::Tangent, 0.0), (ExtendMode::Law, 0.0), (ExtendMode::Law, 5.0), (ExtendMode::Law, -5.0)]
+            {
+                let to = |body: &Body| {
+                    let body = placed(body);
+                    let limit = ExtendLimit::UpToBody(&body);
+                    extend_surface(&sheet, &at, &ExtendOptions { mode, limit, neighbours: true, angle: f64::to_radians(angle) })
+                };
+                let what = format!("{mode:?} {angle} turned {turned}");
+                let longer = 1.0 / f64::to_radians(angle).det_cos();
+                let out = to(&single).unwrap();
+                let want = was + 200.0 * longer;
+                assert!(rel(area(&out), want) < 1e-6, "{what}: {} vs {want}", area(&out));
+                for stair in &stairs {
+                    let out = to(stair).unwrap();
+                    let want = was + 240.0 * longer;
+                    assert!(rel(area(&out), want) < 1e-6, "{what}: {} vs {want}", area(&out));
+                }
+                for round in &rounds {
+                    let e = to(round).unwrap_err().to_string();
+                    assert!(e.contains("runs on past the side of the body"), "{what}: {e}");
+                }
+            }
         }
     }
 
