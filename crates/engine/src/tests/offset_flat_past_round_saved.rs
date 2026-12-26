@@ -114,3 +114,38 @@ fn a_block_0_71_0_cut_the_rod_of_has_it_when_opened() {
     assert!(rel(volume(&mut s), want) < 1e-9, "the rebuild: {} against {want}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// #39584, review: holes in the top beside the rod that end above the new top are gone, or the move is
+/// refused: a round one, and a pocket whose wall is a spline. The round one left a plug standing on the
+/// new top, 2047.641. A deeper round hole stays.
+#[test]
+fn a_top_moved_in_past_a_rod_and_the_end_of_a_hole_leaves_no_plug() {
+    let round =
+        |low: f64| vec![("solid.cylinder", json!({"base": [10, 12, low], "axis": [0, 0, 1], "diameter": 4, "height": 10, "operation": "cut"}))];
+    let spline = |low: f64| {
+        vec![
+            ("sketch.create", json!({"plane": {"origin": [0, 0, low], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"})),
+            ("sketch.spline.fit_point", json!({"points": [[8, 9], [12, 10], [13, 14], [9, 15], [7, 12], [8, 9]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "cut"})),
+        ]
+    };
+    let whole = 2000.0 + rods_strip();
+    for (what, hole, want, must) in [
+        ("a round hole 3 deep", round(7.0), whole, false),
+        ("a round hole 7 deep", round(3.0), whole - 8.0 * PI, true),
+        ("a spline pocket 3 deep", spline(7.0), whole, false),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 2.5, 6], "axis": [1, 0, 0], "diameter": 6, "height": 20, "operation": "join"}));
+        for (id, params) in hole {
+            run(&mut s, id, params);
+        }
+        let before = volume(&mut s);
+        let built = s.execute("solid.offset_face", &json!({"faces": [[3, 17, 10]], "distance": -5})).is_ok();
+        assert!(built || !must, "{what}: refused");
+        let (got, want) = (volume(&mut s), if built { want } else { before });
+        assert!(rel(got, want) < 1e-9, "{what}, built {built}: {got} against {want}");
+    }
+}

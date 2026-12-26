@@ -1018,7 +1018,9 @@ short of the ends and the side is one face round it. Where every face beside the
 along their normal, the move is then the prism on the moved face's outline, taken away (moved in) or
 added (moved out, a pocket's floor past a groove in its wall) by a Boolean
 (`offset_faces/standing_out.rs`); otherwise it stays one local operation, which refuses the face
-turned inside out. Moved past the whole of what stands out, the piece would be loose: that is refused
+turned inside out. A wall that ends on the way and does not go on (a blind hole's at its floor, a boss's
+at its top) is no wall of that prism: whether a wall is there past the move is read off its edges that lie
+wholly beyond it. Moved past the whole of what stands out, the piece would be loose: that is refused
 as before.
 A face across one of its far edges that lies in the moved plane at that height (a pocket's top,
 the floor raised to it) is not such an event: there the moved face meets a face that stays, and

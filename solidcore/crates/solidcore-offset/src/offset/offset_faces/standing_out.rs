@@ -15,9 +15,9 @@
 //! outline sweeps: the prism on it, taken from the body (moved in) or added to it (moved out). With
 //! `B` the body and `W` that prism the result is `B - W` or `B + W`, and nothing outside the outline
 //! changes. Which way the faces move is decided from the body before anything is built. What the
-//! prism is not made for (a wall that leans, one that ends for good, a face moved past the whole of
-//! what stands out, so that it would be left loose) goes on as one local operation, which refuses
-//! a face turned inside out.
+//! prism is not made for (a wall that leans, one that ends for good, as a blind hole's at its floor,
+//! a face moved past the whole of what stands out, so that it would be left loose) goes on as one
+//! local operation, which refuses a face turned inside out.
 
 use super::pockets::is_wall;
 use super::{
@@ -32,7 +32,7 @@ use crate::kernel::Kernel;
 use crate::math::{det, EFF_ZERO_SQRT};
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::copy_local_sweep_attributes;
-use crate::query::api_queries::{edge_closest_point, edge_inward};
+use crate::query::api_queries::{edge_closest_point, edge_inward, face_get_boundary_loops};
 use crate::topology::brep::local_operation::apply_tools;
 use crate::topology::brep::p5::remove_topological_edges_and_vertices;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
@@ -202,6 +202,142 @@ fn next_stretch(
     Ok(next)
 }
 
+/// How far the hull of edge `e` goes from `p` the way of `distance`: its least and greatest height there,
+/// each with the errors of its points and the edge's tolerance taken off and added. `None` where no hull of
+/// its curve is certain.
+fn hull_heights(
+    b: &Brep,
+    e: EdgeId,
+    p: consumed::Plane,
+    distance: f64,
+) -> Result<Option<[f64; 2]>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let Some(hull) = curve.piece_hull_points(&edge::interval(b, e)?) else {
+        return Ok(None);
+    };
+    let ahead = p.normal * distance.signum();
+    let slack = edge::tolerance(b, e)?;
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (x, error) in hull {
+        let h = (x - p.origin).dot(ahead);
+        low = low.min(h - 2.0 * error - slack);
+        high = high.max(h + 2.0 * error + slack);
+    }
+    Ok((low <= high).then_some([low, high]))
+}
+
+/// Whether the spans `of` cover `[start, end]`, gaps up to `tol` left aside.
+fn cover(mut of: Vec<[f64; 2]>, [start, end]: [f64; 2], tol: f64) -> bool {
+    of.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    let mut reached = start;
+    for [from, to] in of {
+        if from > reached + tol {
+            break;
+        }
+        reached = reached.max(to);
+    }
+    reached >= end - tol
+}
+
+/// Whether `wall`, a wall along the normal of the moved face on `p` beside its edges `rim`, is there past the
+/// height the move goes to, whichever of `rim` it is looked along: where it is not, it ends on the way (the
+/// wall of a blind hole at the hole's floor, a boss's at its top), and the prism on the moved face's
+/// outline would leave the outline standing there. Something that stands out of the wall, or a hole in it,
+/// may lie between. A wall on the other side of `p` (a boss's on a top moved in) runs on as far as
+/// the move goes. `false` too where it is not certain.
+///
+/// - A plane wall is there where an edge of it that lies all past that height does, along the moved face.
+/// - A cylinder is where a whole circle of it lies past that height, or every edge of it but its rulings.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the curves' reads.
+fn reaches_past(
+    k: &Kernel,
+    b: &mut Brep,
+    (wall, rim): (FaceId, &[EdgeId]),
+    p: consumed::Plane,
+    distance: f64,
+    tol: f64,
+) -> Result<bool> {
+    let ahead = p.normal * distance.signum();
+    let mut asked = Vec::new();
+    for &e in rim {
+        if edge_inward(k, b, e, wall)?.dot(ahead) > 0.0 {
+            asked.push(e);
+        }
+    }
+    if asked.is_empty() {
+        return Ok(true);
+    }
+    // the wall's other edges that lie past the height, and whether one may lie nearer
+    let mut past = Vec::new();
+    let mut nearer = false;
+    for e in face_edges(b, wall)? {
+        if rim.contains(&e) {
+            continue;
+        }
+        let Some([low, high]) = hull_heights(b, e, p, distance)? else {
+            return Ok(false);
+        };
+        if low > distance.abs() + tol {
+            past.push(e);
+        } else if high > tol {
+            let ruling = match edge::curve(b, e)? {
+                Some(curve) => curve.is_linear(k, tol, false)?.linear,
+                None => false,
+            };
+            nearer |= !ruling;
+        }
+    }
+    let Some(plane) = consumed::plane(b, wall)? else {
+        if !nearer {
+            return Ok(true);
+        }
+        let Some(cylinder) = holes::cylinder_of(k, b, wall, tol)? else {
+            return Ok(false);
+        };
+        for e in past {
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            let Some(curve) = edge::curve(b, e)?.filter(|_| s == t) else {
+                continue;
+            };
+            // (a circle as wide as the cylinder goes round it)
+            let round = curve.is_arc(k, 32, tol)?;
+            if round.is_some_and(|(_, radius, ..)| (radius - cylinder.radius()).abs() <= tol) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    };
+    let Ok(along) = p.normal.cross(plane.normal).unitize() else {
+        return Ok(false);
+    };
+    let span = |b: &Brep, e: EdgeId| -> Result<Option<[f64; 2]>> {
+        let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+            return Ok(None);
+        };
+        let (x, y) = (
+            vertex::point(b, s)?.dot(along),
+            vertex::point(b, t)?.dot(along),
+        );
+        Ok(Some([x.min(y), x.max(y)]))
+    };
+    let mut spans = Vec::new();
+    for e in past {
+        spans.extend(span(b, e)?);
+    }
+    for e in asked {
+        // (the moved face and the wall are planes, so this edge is a line)
+        if !span(b, e)?.is_some_and(|along_f| cover(spans.clone(), along_f, tol)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The numbers of `b`'s material and empty regions.
 fn regions(b: &Brep) -> Result<(usize, usize)> {
     let (mut solid, mut empty) = (0_usize, 0_usize);
@@ -353,8 +489,9 @@ fn join_at(k: &mut Kernel, b: &mut Brep, planes: &[consumed::Plane]) -> Result<(
 impl OffsetFacesExecutive {
     /// The plane faces `moved` moved by `distance` as the prisms their outlines sweep
     /// ([module](self)). `false`, `b` as it was, where that is not the move: a moved face beside
-    /// another, or beside a face that does not run along its normal, a wall that ends on the way and
-    /// does not go on ([`goes_on`]), or a piece of the body, or of the space in it, cut loose.
+    /// another, or beside a face that does not run along its normal, a wall that ends on the way
+    /// ([`reaches_past`]) and does not go on ([`goes_on`]), a hole or a boss of whose walls none reaches
+    /// past by itself, or a piece of the body, or of the space in it, cut loose.
     ///
     /// # Errors
     ///
@@ -379,8 +516,19 @@ impl OffsetFacesExecutive {
                     return Ok(false);
                 }
             }
+            let rims = face_edges(b, f)?;
+            let mut interrupted = Vec::new();
             for wall in faces_beside(b, f, moved)? {
                 let Some(closing) = closes_at(b, wall, p, moved)? else {
+                    let mut rim = Vec::new();
+                    for &e in &rims {
+                        if face_across(b, e, f)? == Some(wall) {
+                            rim.push(e);
+                        }
+                    }
+                    if !reaches_past(k, b, (wall, &rim), p, distance, tol)? {
+                        return Ok(false);
+                    }
                     continue;
                 };
                 let on_the_way = closing.height * distance > 0.0
@@ -388,6 +536,23 @@ impl OffsetFacesExecutive {
                 if on_the_way
                     && (closing.meets_staying || !goes_on(k, b, wall, p, &closing, distance, tol)?)
                 {
+                    return Ok(false);
+                }
+                if on_the_way {
+                    interrupted.push(wall);
+                }
+            }
+            // A hole in the moved face, or a boss on it, whose every wall ends on the way is gone past
+            // there, though another one lies in line with it further on.
+            let loops = face_get_boundary_loops(b, f)?;
+            let mut uses = loops.edges.into_iter();
+            for (at, &count) in loops.edge_counts.iter().enumerate() {
+                let mut ends = count > 0;
+                for e in uses.by_ref().take(count) {
+                    ends &= face_across(b, e, f)?.is_some_and(|wall| interrupted.contains(&wall));
+                }
+                // (the first loop is the face's outer one)
+                if at > 0 && ends {
                     return Ok(false);
                 }
             }
