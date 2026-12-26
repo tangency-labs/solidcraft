@@ -95,6 +95,7 @@ pub mod json_layout;
 pub mod kernel_stamp;
 pub mod library_origin;
 mod lineage;
+pub mod lost_edge;
 pub mod markup_image;
 mod mesh_reconstruct;
 pub mod metadata;
@@ -127,6 +128,8 @@ mod points;
 mod profile_refs;
 pub mod progress;
 mod refused_faces;
+pub mod round_names;
+pub use round_names::RenamedFaces;
 pub mod routes;
 pub mod worker_scope;
 pub use thread_forms::ScrewThread;
@@ -442,8 +445,10 @@ pub enum DocError {
     /// A stored reference (a face or edge name, a piece of a split face) no longer finds exactly
     /// what it named: the feature using it fails, and the user picks it again. `feature` is
     /// empty until the evaluation of the feature fills it in ([`DocError::in_feature`]).
-    #[error("{}", reselect_message(feature, reference))]
-    Reselect { feature: String, reference: String },
+    /// `lost` describes what is gone by the features it came from, where the reference's own name
+    /// would tell the user nothing.
+    #[error("{}", reselect_message(feature, reference, lost.as_deref()))]
+    Reselect { feature: String, reference: String, lost: Option<String> },
     /// An id or index read from a body's record or a sheet's own lists names no entry there:
     /// `what` (say "face") number `index`, where the list holds `count`. The data naming it is
     /// stale or corrupt; the operation fails instead of reading past the list.
@@ -640,14 +645,19 @@ impl DocError {
     /// A feature's `reference` that no longer finds what it named ([`DocError::Reselect`]), for
     /// the feature being evaluated.
     pub fn reselect(reference: impl Into<String>) -> Self {
-        DocError::Reselect { feature: String::new(), reference: reference.into() }
+        DocError::Reselect { feature: String::new(), reference: reference.into(), lost: None }
+    }
+
+    /// [`DocError::reselect`], also saying what was lost ([`reselect_lost`] reads it back).
+    pub fn reselect_described(reference: impl Into<String>, lost: impl Into<String>) -> Self {
+        DocError::Reselect { feature: String::new(), reference: reference.into(), lost: Some(lost.into()) }
     }
 
     /// This error, raised while feature `feature` was evaluated: a [`DocError::Reselect`] or
     /// [`DocError::LostProjections`] names it.
     pub fn in_feature(self, feature: &str) -> Self {
         match self {
-            DocError::Reselect { feature: f, reference } if f.is_empty() => DocError::Reselect { feature: feature.into(), reference },
+            DocError::Reselect { feature: f, reference, lost } if f.is_empty() => DocError::Reselect { feature: feature.into(), reference, lost },
             DocError::LostProjections { feature: f, links } if f.is_empty() => DocError::LostProjections { feature: feature.into(), links },
             other => other,
         }
@@ -659,22 +669,43 @@ impl DocError {
 pub(crate) const LOST_CHAIN: &str = "lost-tangent-chain(";
 
 /// What a feature that lost a reference says ([`DocError::Reselect`]).
-fn reselect_message(feature: &str, reference: &str) -> String {
+fn reselect_message(feature: &str, reference: &str, lost: Option<&str>) -> String {
     let feature = if feature.is_empty() { "this feature" } else { feature };
     if let Some(patches) = reference.split_once(LOST_CHAIN).and_then(|(_, rest)| rest.strip_suffix(')')) {
         return format!(
             "{feature}: it was saved with a side of `{patches}` and with other edges it followed round their outlines, and can't keep both; edit it and select the rest of those outlines"
         );
     }
-    format!("{feature}: the reference `{reference}` no longer exists as it was picked; reselect it")
+    let lost = lost.map(|lost| format!("{RESELECT_LOST}{lost}{RESELECT_LOST_END}")).unwrap_or_default();
+    format!("{feature}: the reference `{reference}{RESELECT_END}{lost}")
+}
+
+const RESELECT_END: &str = "` no longer exists as it was picked; reselect it";
+const RESELECT_LOST: &str = " (lost: ";
+const RESELECT_LOST_END: &str = ")";
+
+/// A [`DocError::Reselect`] message read back: the feature, the reference, and the description of
+/// what is gone where it has one.
+fn read_reselect(text: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (feature, rest) = text.split_once(": the reference `")?;
+    // The reference can be a name the user typed, so it ends where the sentence goes on.
+    let (reference, rest) = rest.split_once(RESELECT_END)?;
+    if rest.is_empty() {
+        return Some((feature, reference, None));
+    }
+    let lost = rest.strip_prefix(RESELECT_LOST)?.strip_suffix(RESELECT_LOST_END)?;
+    Some((feature, reference, Some(lost)))
 }
 
 /// The feature and the reference of a [`DocError::Reselect`] message, read back from its text
 /// (a feature's error is kept as text): `None` for any other message.
 pub fn reselect_parts(text: &str) -> Option<(&str, &str)> {
-    let (feature, rest) = text.split_once(": the reference `")?;
-    let reference = rest.strip_suffix("` no longer exists as it was picked; reselect it")?;
-    Some((feature, reference))
+    read_reselect(text).map(|(feature, reference, _)| (feature, reference))
+}
+
+/// The description of what is gone in a [`DocError::Reselect`] message, where it has one.
+pub fn reselect_lost(text: &str) -> Option<&str> {
+    read_reselect(text)?.2
 }
 
 const LOST_ONE: &str = " is lost; delete the projection or project it again";
