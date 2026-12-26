@@ -263,6 +263,133 @@ fn a_band_along_an_s_is_measured() {
     }
 }
 
+/// An edge that lies on its chord a quarter, half and three quarters of the way, but not between:
+/// from (9, 0) to (19, 0) it runs over 320 t(1−t)(t−¼)(t−½)(t−¾), 1.13 mm to either side of it,
+/// after 9 mm of a straight line. A band between it and the same edge 0.01 higher is 0.01 high
+/// everywhere, so no circle on it is wider, and the straight part holds one as wide. The bulge is
+/// under the middle of the edge, where the first circle is tried, and the other edge has it too.
+#[test]
+fn a_bulge_that_no_even_sample_shows_is_not_missed() {
+    // In Bernstein form 320 t(1−t)(t−¼)(t−½)(t−¾) is 0, −6, 13, −13, 6, 0.
+    let mut low: Vec<_> = (0..5).map(|i| [1.8 * f64::from(i), 0.]).collect();
+    let bulge = [0., -6., 13., -13., 6., 0.];
+    low.extend((0..6).zip(bulge).map(|(i, y)| [9. + 2. * f64::from(i), y]));
+    let high: Vec<_> = low.iter().map(|p| [p[0], p[1] + 0.01]).collect();
+    // The two parts of a trim of degree 5 meet at `m`.
+    let knots = |m: f64| [vec![0.0; 6], vec![m; 5], vec![1.0; 6]].concat();
+    let band = vec![
+        Curve2::Spline {
+            knots: knots(0.45),
+            points: low.clone(),
+        },
+        line([19., 0.], [19., 0.01]),
+        Curve2::Spline {
+            knots: knots(0.55),
+            points: high.iter().rev().copied().collect(),
+        },
+        line([0., 0.01], [0., 0.]),
+    ];
+    assert_near(width(&face(plane(), vec![band], None), 0.05).width, 0.01);
+    // The same band as a surface between the two edges, its trims straight.
+    let points = low.iter().zip(&high);
+    let surface = Surface::Spline {
+        u_knots: knots(0.45),
+        v_knots: vec![0., 0., 1., 1.],
+        points: points
+            .map(|(a, b)| vec![[a[0], a[1], 0.], [b[0], b[1], 0.]])
+            .collect(),
+    };
+    let all = polygon(&[[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+    assert_near(width(&face(surface, vec![all], None), 0.05).width, 0.01);
+}
+
+/// A square of 0.0505 with its right corners cut off in steps of 16° and a top that sags by 0.001
+/// in its middle, all in one edge but the left side. The top is `0.0495 + 0.001 ((x − h) / w)²` up,
+/// with `h` the middle and `w` half the length of the sag. A circle off the middle by `d` has only
+/// `0.0505 − 2d` between the sides, and one of 0.0495 fits in the middle: so `d` is at most 0.0005
+/// and the largest at most `0.001 (0.0005 / w)²` = 6.6e-7 larger. The straight line between the
+/// ends of the top would leave room for 0.05: every part of an edge near a circle counts, not the
+/// one alone whose straight line is the nearest.
+#[test]
+fn an_edge_that_sags_toward_the_circle_counts() {
+    let (a, sag, step) = (0.0505, 0.001, 0.0017);
+    let h = 0.5 * a;
+    // No corner turns by the 18° at which an edge is halved, so that the edge is in one block.
+    let turns = [16.0_f64, 32., 48., 64., 80.].map(f64::to_radians);
+    let cut: f64 = turns.iter().map(|t| step * det::cos(*t)).sum();
+    let over: f64 = turns.iter().map(|t| step * det::sin(*t)).sum();
+    // The corners of the edge, and how far down the middle of the way to each is pulled.
+    let mut way = vec![([a - cut, 0.], 0.)];
+    let mut at = [a - cut, 0.];
+    for t in turns {
+        at = [at[0] + step * det::cos(t), at[1] + step * det::sin(t)];
+        way.push((at, 0.));
+    }
+    at = [a, a - cut];
+    way.push((at, 0.));
+    for t in turns {
+        at = [at[0] - step * det::sin(t), at[1] + step * det::cos(t)];
+        way.push((at, 0.));
+    }
+    way.extend([([over, a], 2. * sag), ([0., a], 0.)]);
+    let mut points = vec![[0., 0.]];
+    let mut from = [0., 0.];
+    for (to, down) in &way {
+        points.push([0.5 * (from[0] + to[0]), 0.5 * (from[1] + to[1]) - down]);
+        points.push(*to);
+        from = *to;
+    }
+    // The middle of the edge, where the first circle is tried, is 0.5 / 0.897 of the way along the
+    // bottom: at 0.02522, where the sides have room for 0.05.
+    let mut knots = vec![0.; 3];
+    for i in 0..way.len() - 1 {
+        #[allow(clippy::cast_precision_loss)]
+        let knot = 0.897 + 0.103 * i as f64 / (way.len() - 1) as f64;
+        knots.extend([knot; 2]);
+    }
+    knots.extend([1.; 3]);
+    let around = vec![Curve2::Spline { knots, points }, line([0., a], [0., 0.])];
+    let got = width(&face(plane(), vec![around], None), 0.05).width;
+    let off = 0.0005 / (h - over);
+    let most = 0.0495 + sag * off * off;
+    assert!((0.0495 - 1e-8..=most + 1e-9).contains(&got), "{got}");
+}
+
+/// A strip 0.03 wide with straight edges 40 mm long, lifted by 0.02 in the middle of one place: the
+/// circle round the top of that is √(0.015² + 0.02²) = 0.025 from either edge, where the flat strip
+/// has 0.015. The place is 3.75 mm long, and none of the halves, quarters and so on of the edges
+/// falls on it: that the surface between them is not flat is what says to look there.
+#[test]
+fn a_strip_lifted_between_its_straight_edges_is_as_wide_as_there() {
+    let (long, w, spans) = (40.0, 0.03, 32);
+    let mut u_knots = vec![0.0; 3];
+    u_knots.extend((1..spans).map(|i| f64::from(i) / f64::from(spans)));
+    u_knots.extend([1.0; 3]);
+    // On even knots a quadratic B-spline is 3/4 high in its middle, and 2v(1−v) is 1/2 there:
+    // the one over the 22nd to the 24th span, whose middle is 22.5/32 of the way.
+    let lift = 0.02 * 8. / 3.;
+    let points = (0..34_u32)
+        .map(|i| {
+            let mean = 0.5 * (u_knots[i as usize + 1] + u_knots[i as usize + 2]);
+            let z = if i == 23 { lift } else { 0. };
+            let x = long * mean;
+            vec![[x, 0., 0.], [x, 0.5 * w, z], [x, w, 0.]]
+        })
+        .collect();
+    let surface = Surface::Spline {
+        u_knots,
+        v_knots: vec![0., 0., 0., 1., 1., 1.],
+        points,
+    };
+    let all = polygon(&[[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+    let q = face(surface, vec![all], None);
+    assert_eq!(q.face_narrower_than(0, 0.04, None).unwrap(), None);
+    let got = width(&q, 0.2);
+    assert_near(got.width, 0.05);
+    let top = q.face_point(0, [22.5 / 32., 0.5]).unwrap();
+    assert!((got.at - top).length() < 1e-3, "{:?}", got.at);
+}
+
 /// A strip with a round place in it is as wide as that place: not narrow when it is wider than
 /// the limit, however little of the strip it takes.
 #[test]
@@ -478,6 +605,21 @@ fn the_search_stops_where_it_is_cancelled() {
             "poll {n} of {polls}: {stopped:?}"
         );
     }
+    // A whole ball has no boundary to look along, and is not measured either once cancelled.
+    let ball = Surface::Sphere {
+        frame: Frame {
+            origin: [0., 0., 0.],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        },
+        radius: 1.0,
+    };
+    let ball = face(ball, Vec::new(), None);
+    let stopped = ball.face_narrower_than(0, 0.05, Some(&CancelToken::after_polls(1)));
+    assert!(
+        matches!(stopped, Err(SolidError::Cancelled { .. })),
+        "{stopped:?}"
+    );
 }
 
 /// Far from the origin the width is still that of the face: rounding there is 2e-12 mm.

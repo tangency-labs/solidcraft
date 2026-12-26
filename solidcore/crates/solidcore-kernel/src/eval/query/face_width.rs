@@ -12,17 +12,23 @@
 //! At a corner that points into the face the centre walks out in every direction between the
 //! two edges' own.
 //!
-//! What is exact and what is searched: a ball's centre lies on the face's surface to rounding, and
-//! its distance to the boundary is to the face's own trims ([`Curve2`]) lifted onto that surface,
-//! to rounding too. So a circle that reaches the limit is a proof that the face is not narrow,
-//! and most faces are done after the first, tried from the middle of the longest edge. That a
-//! face is narrow is searched: the boundary is halved until each stretch runs along one and
-//! the same edge opposite, both near enough to straight that no circle between them can be larger
-//! than those at its ends by more than the margin, or is itself shorter than that. The width given
-//! is the largest circle found, sharpened round its place; one more than [`MARGIN`] larger would
-//! have been met, on all but a boundary so long that the search for it stops first
-//! ([`MAX_PLACES`]). So a face up to that much wider than the limit can still be called narrow, by
-//! a narrower place on it; one narrower than the limit is never called wide.
+//! What is proved and what is searched: a ball's centre lies on the face's surface to rounding, and
+//! its distance to the boundary is to the face's own trims ([`Curve2`]) lifted onto that surface.
+//! The boundary is cut into pieces, each with a bound on how far the edge is from the straight line
+//! between the piece's ends ([`Part::bow`]): from the trim's control points and the surface's
+//! derivatives ([`SurfaceEval::bend`]), not from points of the edge, so no bulge between two points
+//! is missed. A circle that reaches the limit counts only once every piece is proved to stay out of
+//! it ([`Region::certain`]). So that is a proof that the face is not narrow, and one narrower than
+//! the limit is never called wide. Most faces are done after the first circle, tried from the
+//! middle of the longest edge.
+//!
+//! That a face is narrow is searched: the boundary is halved until each stretch runs along one and
+//! the same edge opposite, with both edges and the surface between them near enough to straight that
+//! no circle between them can be larger than those at its ends by more than the margin, or is
+//! itself shorter than that ([`Region::settled`]). The width given is the largest circle found,
+//! sharpened round its place; one more than [`MARGIN`] larger would have been met, on all but a
+//! boundary so long that the search for it stops first ([`MAX_PLACES`]). So a face up to that much
+//! wider than the limit can still be called narrow, by a narrower place on it.
 //!
 //! The boundary is every edge the face is trimmed by but the seam where its surface meets itself
 //! and an edge that is a pole of its surface: a face goes on past both. An edge is a pole's where
@@ -49,11 +55,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 use super::super::pcurve;
 use super::super::vec::VecExt;
-use super::super::{Curve2, SurfaceEval};
-use super::{foot_on_segment, sampled, Loop, Query};
+use super::super::{Curve2, EvalSurface, SurfaceEval};
+use super::{bezier_spans, dist_to_segment, foot_on_segment, halves, split_at, Loop, Query};
 use crate::error::{Result, SolidError};
 use crate::kernel::CancelToken;
 use crate::math::{det, Vec3};
+use crate::nurbs::math::gamma;
 
 const OP: &str = "eval::query::face_narrower_than";
 
@@ -73,8 +80,13 @@ const MAX_NEAREST: usize = 60;
 /// Steps that sharpen the largest circle round its place.
 const MAX_SHARPEN: usize = 48;
 /// How far, as a fraction of its radius, a ball may overlap the boundary and still count as only
-/// touching it.
+/// touching it. A ball that reaches the limit is proved not to by more than twice that.
 const TOUCH: f64 = 1e-7;
+/// What rounding leaves of a distance (mm), and of each mm the face is from the origin: an edge is
+/// followed no closer.
+const ROUNDING: (f64, f64) = (1e-12, 1e-13);
+/// The turn (radians) of an edge's direction from which one piece of it is too much.
+const PIECE_TURN: f64 = std::f64::consts::TAU / 20.0;
 /// An edge whose derivative is no longer than this (mm) has no direction to follow its turns by: it
 /// is followed by how far it bows alone.
 const POINT: f64 = 1e-6;
@@ -254,9 +266,29 @@ enum Start<'q> {
     },
 }
 
+/// A part of an edge along which its trim is one Bézier curve.
+#[derive(Clone)]
+struct Part {
+    /// From where to where along the edge.
+    s: [f64; 2],
+    /// The trim's control points there, `[u w, v w, 0, w]` with each `w` above 0.
+    trim: Vec<[f64; 4]>,
+}
+
+/// The parameters a stretch of a side runs through: from, to, and the box round all of it.
+#[derive(Clone, Copy)]
+struct Run {
+    from: [f64; 2],
+    to: [f64; 2],
+    low: [f64; 2],
+    high: [f64; 2],
+}
+
 /// One part of the face's boundary circles are tried from.
 struct Side<'q> {
     start: Start<'q>,
+    /// An edge from knot to knot of its trim; none for a corner.
+    parts: Vec<Part>,
     /// Points along it with their `s`, for an edge; none for a corner.
     points: Vec<(f64, Vec3)>,
     /// How long it is (mm); 0 for a corner.
@@ -304,6 +336,8 @@ struct Place {
     s: f64,
     radius: f64,
     centre: Vec3,
+    /// The centre's parameters.
+    uv: [f64; 2],
     /// The side it touches again and where on it; none for a corner's end, not looked at, and a
     /// circle that reaches the reach.
     opposite: Option<(usize, f64)>,
@@ -327,10 +361,12 @@ struct Region<'q> {
     /// The boxes: first the one round each block, then the one round each [`BLOCK`] of those, and
     /// so on up to a single one.
     boxes: Vec<Vec<Corners>>,
-    /// How far the sampled sides may be from the edges between their points (mm).
+    /// How far at most the edges are from the straight lines between their points (mm).
     sag: f64,
     /// The diagonal of the boundary's box (mm).
     size: f64,
+    /// What rounding leaves of a distance on the face (mm).
+    rounding: f64,
 }
 
 impl<'q> Region<'q> {
@@ -342,6 +378,7 @@ impl<'q> Region<'q> {
         reach: f64,
         cancel: Option<&'q CancelToken>,
     ) -> Result<Option<Region<'q>>> {
+        poll(cancel)?;
         let mut read = Vec::new();
         let (mut lo, mut hi) = empty_box();
         let uses = uses_of(loops);
@@ -351,44 +388,31 @@ impl<'q> Region<'q> {
             let edges: Vec<_> = edges
                 .iter()
                 .filter(|u| uses.get(&u.edge) == Some(&1))
-                .map(|u| {
-                    let [a, b] = u.pcurve.interval()?;
-                    let ends = if u.forward { [a, b] } else { [b, a] };
-                    let edge = Start::Edge {
-                        pcurve: &u.pcurve,
-                        ends,
-                    };
-                    let points = edge.points(surface, f64::INFINITY)?;
-                    Some((edge, points))
-                })
-                .collect::<Option<_>>()
-                .ok_or_else(unread)?;
-            for (_, p) in edges.iter().flat_map(|(_, points)| points) {
+                .map(|u| Side::of_edge(surface, &u.pcurve, u.forward))
+                .collect::<Result<_>>()?;
+            for (_, p) in edges.iter().flat_map(|side| &side.points) {
                 (lo, hi) = grown(lo, hi, *p);
             }
             read.push(edges);
         }
         let size = hi.dist(lo);
-        let pole = POLE.0 * size + POLE.1 * lo.len().max(hi.len());
+        let far = lo.len().max(hi.len());
+        let pole = POLE.0 * size + POLE.1 * far;
         let mut sides = Vec::new();
         let mut corners = Vec::new();
         for edges in read {
             // A pole's edge is a single point of the surface: the face goes on past it.
             let bounding: Vec<_> = edges
                 .into_iter()
-                .filter(|(edge, points)| !edge.is_pole(surface, points, pole))
+                .filter(|side| !side.start.is_pole(surface, &side.points, pole))
                 .collect();
-            for (i, (edge, _)) in bounding.iter().enumerate() {
+            for (i, side) in bounding.iter().enumerate() {
                 let next = bounding.get(i + 1).or_else(|| bounding.first());
-                if let Some((next, _)) = next {
-                    corners.extend(corner(surface, edge, next));
+                if let Some(next) = next {
+                    corners.extend(corner(surface, &side.start, &next.start));
                 }
             }
-            sides.extend(bounding.into_iter().map(|(start, points)| Side {
-                start,
-                length: length(&points),
-                points,
-            }));
+            sides.extend(bounding);
         }
         if sides.is_empty() {
             return Ok(None);
@@ -396,6 +420,7 @@ impl<'q> Region<'q> {
         sides.sort_by(|a, b| b.length.total_cmp(&a.length));
         sides.extend(corners.into_iter().map(|start| Side {
             start,
+            parts: Vec::new(),
             points: Vec::new(),
             length: 0.0,
         }));
@@ -407,6 +432,7 @@ impl<'q> Region<'q> {
             boxes: Vec::new(),
             sag: 0.0,
             size,
+            rounding: ROUNDING.0 + ROUNDING.1 * far,
         };
         region.sample((reach.min(size) / 16.0).max(size / 16384.0))?;
         Ok(Some(region))
@@ -414,7 +440,7 @@ impl<'q> Region<'q> {
 
     /// Sample the sides again, within `sag` of the edges.
     fn sample(&mut self, sag: f64) -> Result<()> {
-        self.sag = sag;
+        self.sag = sag.max(self.rounding);
         self.blocks.clear();
         let mut round = Vec::new();
         for (i, side) in self.sides.iter_mut().enumerate() {
@@ -422,11 +448,7 @@ impl<'q> Region<'q> {
                 continue;
             }
             poll(self.cancel)?;
-            side.points = side.start.points(self.surface, sag).ok_or_else(unread)?;
-            if side.points.len() >= MAX_PIECES.1 {
-                return Err(too_many_turns());
-            }
-            side.length = length(&side.points);
+            side.follow(self.surface, self.sag)?;
             // A block's last point is the next one's first: a piece between two blocks is in one.
             let mut first = 0;
             while first + 1 < side.points.len() {
@@ -466,16 +488,25 @@ impl<'q> Region<'q> {
         reach: f64,
         best: &mut Option<Found>,
     ) -> Result<Met> {
-        let end = |side: usize, s: f64| Place {
-            side,
-            s,
-            radius: 0.0,
-            centre: Vec3::ZERO,
-            opposite: None,
+        // At a side's ends, not looked at, the circle is the boundary's own point.
+        let end = |(i, side): (usize, &Side), s: f64| {
+            let (uv, point) = side.start.from(self.surface, s)?;
+            Some(Place {
+                side: i,
+                s,
+                radius: 0.0,
+                centre: point,
+                uv,
+                opposite: None,
+            })
         };
-        let mut waiting: VecDeque<[Place; 2]> = (0..self.sides.len())
-            .map(|i| [end(i, 0.0), end(i, 1.0)])
-            .collect();
+        let mut waiting: VecDeque<[Place; 2]> = self
+            .sides
+            .iter()
+            .enumerate()
+            .map(|side| Some([end(side, 0.0)?, end(side, 1.0)?]))
+            .collect::<Option<_>>()
+            .ok_or_else(unread)?;
         let mut looked_at = 0usize;
         while let Some([a, b]) = waiting.pop_front() {
             let whole = a.s <= 0.0 && b.s >= 1.0;
@@ -516,10 +547,18 @@ impl<'q> Region<'q> {
     }
 
     /// Whether no circle of radius `goal` touches the stretch between `a` and `b`, going by the
-    /// two at its ends: it is shorter than what they lack, or it and the edge opposite both run
-    /// straight enough that the circles between them grow evenly from one to the other.
+    /// two at its ends.
+    ///
+    /// Part of the way from one to the other, take the points as far along the stretch, along the
+    /// edge opposite and between the two centres. If all three ran straight, the distance from the
+    /// third to either of the others would be no more than the larger of the two radii: the length
+    /// of a sum is at most the sum of the lengths. The edges are off those lines by how far they
+    /// bow, and the surface between them by how far it bends ([`Self::bend`]): a circle is larger
+    /// by no more than the nearer of the two edges and the surface together. Where the two ends
+    /// touch different edges again, the stretch itself is the only edge that counts, and it bows by
+    /// less than it is long.
     fn settled(&self, a: &Place, b: &Place, goal: f64) -> bool {
-        let largest = a.radius.max(b.radius);
+        let room = goal - a.radius.max(b.radius);
         let Some(side) = self.sides.get(a.side) else {
             return true;
         };
@@ -527,7 +566,7 @@ impl<'q> Region<'q> {
             Start::Corner { turn, .. } => (goal * turn.abs() * (b.s - a.s), 0.0),
             Start::Edge { .. } => stretch(&side.points, a.s, b.s),
         };
-        if largest + long < goal {
+        if long < room && long + self.bend(a, b, None) < room {
             return true;
         }
         let (Some((i, s)), Some((j, t))) = (a.opposite, b.opposite) else {
@@ -537,7 +576,48 @@ impl<'q> Region<'q> {
             return false;
         };
         let (_, bow_across) = stretch(&across.points, s.min(t), s.max(t));
-        largest + bow + bow_across + 2.0 * self.sag < goal
+        let bow = bow.max(bow_across) + 2.0 * self.sag;
+        bow < room && bow + self.bend(a, b, across.run(s, t)) < room
+    }
+
+    /// How far (mm) the face's surface is at most from straight along the way from `a` to `b`: over
+    /// the box of parameters that holds the stretch between them, their two centres and the stretch
+    /// `opposite`, for a step as long as the longest of the three. Infinite where that is not known.
+    fn bend(&self, a: &Place, b: &Place, opposite: Option<Run>) -> f64 {
+        if matches!(
+            self.surface,
+            SurfaceEval::Eval(EvalSurface::Plane { .. }, _)
+        ) {
+            return 0.0;
+        }
+        let Some(along) = self.sides.get(a.side).and_then(|side| side.run(a.s, b.s)) else {
+            return f64::INFINITY;
+        };
+        let period = self.surface.domain().period;
+        // A centre is as near its own place as it can be round the surface, and what it touches
+        // again as near to the centre.
+        let (from, to) = (
+            nearby(a.uv, along.from, period),
+            nearby(b.uv, along.to, period),
+        );
+        let mut runs = vec![along, Run::between(from, to)];
+        runs.extend(opposite.map(|run| {
+            let first = nearby(run.from, from, period);
+            run.moved([first[0] - run.from[0], first[1] - run.from[1]])
+        }));
+        let mut all = along;
+        let mut step = [0.0_f64; 2];
+        for run in runs {
+            all = all.with(run);
+            step = [0, 1].map(|d| {
+                let of = |x: &[f64; 2]| x.get(d).copied().unwrap_or(f64::NAN);
+                of(&step).max((of(&run.to) - of(&run.from)).abs())
+            });
+        }
+        let ([u0, v0], [u1, v1]) = (all.low, all.high);
+        self.surface
+            .bend([[u0, u1], [v0, v1]])
+            .map_or(f64::INFINITY, |bend| bend.bow(step))
     }
 
     /// `best`'s circle moved along its side to where it is largest in the stretch it was tried in
@@ -579,6 +659,7 @@ impl<'q> Region<'q> {
             s,
             radius: c.radius,
             centre: c.point,
+            uv: c.uv,
             opposite: opposite.map(|n| (n.side, n.s)),
         };
         // The largest centre whose ball holds no boundary, and the smallest radius known not to
@@ -603,7 +684,11 @@ impl<'q> Region<'q> {
                 }
                 continue;
             };
-            let near = self.nearest(centre.point)?;
+            let mut near = self.nearest(centre.point)?;
+            if radius >= reach && near.distance >= radius * (1.0 - TOUCH) {
+                // That the face is not narrow rests on this ball alone: it is proved.
+                near = self.certain(centre.point, radius, near)?;
+            }
             if near.distance >= radius * (1.0 - TOUCH) {
                 if radius >= reach {
                     return Some(done(centre, None));
@@ -746,34 +831,56 @@ impl<'q> Region<'q> {
                 if let Some(some) = waiting.get_mut(from..) {
                     some.sort_by(|a, b| b.0.total_cmp(&a.0));
                 }
-            } else if let Some(n) = self.nearest_in(self.blocks.get(i)?, p, within) {
-                if best.is_none_or(|b| n.distance < b.distance) {
-                    best = Some(n);
-                }
+            } else {
+                best = self.nearest_in(self.blocks.get(i)?, p, best);
             }
         }
         best
     }
 
-    /// The nearest point to `p` on the edge along the piece of `block` nearest to it, `None`
-    /// where every piece is further than `within`.
-    fn nearest_in(&self, block: &Block, p: Vec3, within: f64) -> Option<Nearest> {
-        let side = self.sides.get(block.side)?;
-        let pieces = side.points.iter().skip(block.first);
-        let ((s0, p0), (s1, p1), at, apart) = pieces
-            .clone()
-            .zip(pieces.skip(1))
-            .take(BLOCK)
-            .map(|(a, b)| {
-                let t = foot_on_segment(p, a.1, b.1);
-                (*a, *b, t, p.dist(a.1 + (b.1 - a.1) * t))
-            })
-            .min_by(|x, y| x.3.total_cmp(&y.3))?;
-        if apart > within {
-            return None;
+    /// `best`, or the nearest point to `p` on the pieces of `block` where that is nearer.
+    fn nearest_in(&self, block: &Block, p: Vec3, mut best: Option<Nearest>) -> Option<Nearest> {
+        let Some(side) = self.sides.get(block.side) else {
+            return best;
+        };
+        let mut pieces: Vec<_> = self
+            .pieces_of(block)
+            .map(|(a, b)| (dist_to_segment(p, a.1, b.1), a, b))
+            .collect();
+        pieces.sort_by(|x, y| x.0.total_cmp(&y.0));
+        for (apart, a, b) in pieces {
+            if best.is_some_and(|b| apart > b.distance + self.sag) {
+                break;
+            }
+            let n = self.nearest_on(side, block.side, [a, b], p);
+            if best.is_none_or(|b| n.distance < b.distance) {
+                best = Some(n);
+            }
         }
-        // The nearest point lies on the piece or a little past it; its neighbours' pieces have
-        // their own turn where they are nearer.
+        best
+    }
+
+    /// The pieces of `block`, each its two points.
+    fn pieces_of(&self, block: &Block) -> impl Iterator<Item = ((f64, Vec3), (f64, Vec3))> + '_ {
+        let points = self.sides.get(block.side).map(|side| &side.points);
+        let points = points.into_iter().flatten().skip(block.first);
+        points
+            .clone()
+            .copied()
+            .zip(points.skip(1).copied())
+            .take(BLOCK)
+    }
+
+    /// The point nearest to `p` on the edge along the piece from `a` to `b` of side `i`.
+    fn nearest_on(
+        &self,
+        side: &Side,
+        i: usize,
+        [(s0, p0), (s1, p1)]: [(f64, Vec3); 2],
+        p: Vec3,
+    ) -> Nearest {
+        let at = foot_on_segment(p, p0, p1);
+        // The nearest point lies on the piece or a little past it.
         let past = 0.5 * (s1 - s0);
         let (mut lo, mut hi) = ((s0 - past).max(0.0), (s1 + past).min(1.0));
         let mut s = (s0 + (s1 - s0) * at).max(lo).min(hi);
@@ -787,7 +894,7 @@ impl<'q> Region<'q> {
             if best.is_none_or(|b| distance < b.distance) {
                 best = Some(Nearest {
                     distance,
-                    side: block.side,
+                    side: i,
                     s,
                     point: q,
                 });
@@ -812,14 +919,318 @@ impl<'q> Region<'q> {
             }
             s = next;
         }
-        // Where the edge itself cannot be read just there, the piece stands for it.
-        best.or(Some(Nearest {
-            distance: apart,
-            side: block.side,
-            s,
-            point: p0 + (p1 - p0) * at,
-        }))
+        best.unwrap_or_else(|| {
+            // Where the edge itself cannot be read just there, the piece stands for it.
+            let point = p0 + (p1 - p0) * at;
+            Nearest {
+                distance: point.dist(p),
+                side: i,
+                s,
+                point,
+            }
+        })
     }
+
+    /// `near`, the nearest point of the boundary to `p` met, where no other is proved to lie in the
+    /// ball of `radius` round `p` by more than twice [`TOUCH`]; otherwise a point that does. Each
+    /// piece of the boundary is halved until its bow leaves it outside or a point of it is inside.
+    /// `None` where neither comes out.
+    fn certain(&self, p: Vec3, radius: f64, near: Nearest) -> Option<Nearest> {
+        let held = radius * (1.0 - TOUCH);
+        let clear = radius * (1.0 - 2.0 * TOUCH) - self.rounding;
+        let mut boxes = vec![(self.boxes.len().checked_sub(1)?, 0)];
+        let mut looked_at = 0usize;
+        while let Some((level, i)) = boxes.pop() {
+            let (lo, hi) = *self.boxes.get(level)?.get(i)?;
+            if to_box(p, lo, hi) > radius + self.sag {
+                continue;
+            }
+            if let Some(below) = level.checked_sub(1) {
+                let count = self.boxes.get(below)?.len();
+                boxes.extend((i * BLOCK..count.min((i + 1) * BLOCK)).map(|j| (below, j)));
+                continue;
+            }
+            let block = self.blocks.get(i)?;
+            let side = self.sides.get(block.side)?;
+            for (a, b) in self.pieces_of(block) {
+                if dist_to_segment(p, a.1, b.1) > radius + self.sag {
+                    continue;
+                }
+                let mut open = vec![(side.part([a.0, b.0])?, [a.1, b.1])];
+                while let Some((part, [a, b])) = open.pop() {
+                    let apart = dist_to_segment(p, a, b);
+                    if apart >= clear && apart - part.bow(self.surface)? >= clear {
+                        continue;
+                    }
+                    looked_at += 1;
+                    if looked_at > MAX_PIECES.1 {
+                        return None;
+                    }
+                    let [first, second] = part.halved();
+                    let s = second.s[0];
+                    let (point, _) = side.start.at(self.surface, s)?;
+                    let distance = point.dist(p);
+                    if distance < held {
+                        return Some(Nearest {
+                            distance,
+                            side: block.side,
+                            s,
+                            point,
+                        });
+                    }
+                    open.push((first, [a, point]));
+                    open.push((second, [point, b]));
+                }
+            }
+        }
+        Some(near)
+    }
+}
+
+impl Part {
+    /// How far (mm) the edge along this part is at most from the straight line between its ends on
+    /// `surface`.
+    ///
+    /// The trim lies in the hull of its control points, so each of its points is off the straight
+    /// line between its own ends, in the parameters, by no more than the control points are, and the
+    /// surface moves by no more than its first derivatives allow over that. Along the straight
+    /// line the surface bends by no more than its second derivatives allow.
+    fn bow(&self, surface: &SurfaceEval) -> Option<f64> {
+        let run = self.run()?;
+        let bend = surface.bend([[run.low[0], run.high[0]], [run.low[1], run.high[1]]])?;
+        let [a, b] = [0, 1].map(|d| {
+            let of = |x: &[f64; 2]| x.get(d).copied().unwrap_or(f64::NAN);
+            of(&run.to) - of(&run.from)
+        });
+        let [mu, mv] = bend.first;
+        let long = (mu * a) * (mu * a) + (mv * b) * (mv * b);
+        let mut off = 0.0_f64;
+        for [u, v] in self.uv() {
+            let (du, dv) = (u - run.from[0], v - run.from[1]);
+            let at = if long > 0.0 {
+                (((mu * a) * (mu * du) + (mv * b) * (mv * dv)) / long).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            off = off.max(bend.shift([du - a * at, dv - b * at]));
+        }
+        let most = |d: usize| {
+            let of = |x: &[f64; 2]| x.get(d).map_or(f64::NAN, |x| x.abs());
+            of(&run.low).max(of(&run.high))
+        };
+        let rounding = gamma(32) * bend.shift([most(0), most(1)]);
+        let bow = bend.bow([a, b]) + off + rounding;
+        bow.is_finite().then_some(bow)
+    }
+
+    /// The trim's control points in the parameters.
+    fn uv(&self) -> impl Iterator<Item = [f64; 2]> + '_ {
+        self.trim.iter().map(|[u, v, _, w]| [u / w, v / w])
+    }
+
+    /// The parameters it runs through.
+    fn run(&self) -> Option<Run> {
+        self.uv().map(|uv| Run::between(uv, uv)).reduce(Run::with)
+    }
+
+    /// Its two halves.
+    fn halved(&self) -> [Part; 2] {
+        let [a, b] = self.s;
+        let m = 0.5 * (a + b);
+        let (first, second) = halves(&self.trim);
+        [([a, m], first), ([m, b], second)].map(|(s, trim)| Part { s, trim })
+    }
+
+    /// The part of it from `a` to `b`, both on it.
+    fn cut(&self, [a, b]: [f64; 2]) -> Part {
+        let [from, to] = self.s;
+        let mut trim = self.trim.clone();
+        if b < to {
+            trim = split_at(&trim, (b - from) / (to - from)).0;
+        }
+        if a > from {
+            trim = split_at(&trim, (a - from) / (b.min(to) - from)).1;
+        }
+        Part { s: [a, b], trim }
+    }
+}
+
+impl Run {
+    /// Straight from `from` to `to`.
+    fn between(from: [f64; 2], to: [f64; 2]) -> Run {
+        Run {
+            from,
+            to,
+            low: [from[0].min(to[0]), from[1].min(to[1])],
+            high: [from[0].max(to[0]), from[1].max(to[1])],
+        }
+    }
+
+    /// From where this one starts to where `next` ends, round both.
+    fn with(self, next: Run) -> Run {
+        let ([u0, v0], [u1, v1]) = (self.low, self.high);
+        Run {
+            from: self.from,
+            to: next.to,
+            low: [u0.min(next.low[0]), v0.min(next.low[1])],
+            high: [u1.max(next.high[0]), v1.max(next.high[1])],
+        }
+    }
+
+    /// The same run the other way.
+    fn reversed(self) -> Run {
+        Run {
+            from: self.to,
+            to: self.from,
+            ..self
+        }
+    }
+
+    /// The same run `by` further on.
+    fn moved(self, by: [f64; 2]) -> Run {
+        let on = |x: [f64; 2]| [x[0] + by[0], x[1] + by[1]];
+        Run {
+            from: on(self.from),
+            to: on(self.to),
+            low: on(self.low),
+            high: on(self.high),
+        }
+    }
+}
+
+impl<'q> Side<'q> {
+    /// The edge with the trim `pcurve`, run the way its loop does, sampled where it turns.
+    fn of_edge(surface: &SurfaceEval, pcurve: &'q Curve2, forward: bool) -> Result<Side<'q>> {
+        let [a, b] = pcurve.interval().ok_or_else(unread)?;
+        let ends = if forward { [a, b] } else { [b, a] };
+        let mut side = Side {
+            start: Start::Edge { pcurve, ends },
+            parts: parts(pcurve, ends).ok_or_else(unread)?,
+            points: Vec::new(),
+            length: 0.0,
+        };
+        side.follow(surface, f64::INFINITY)?;
+        Ok(side)
+    }
+
+    /// Sample an edge: points along it, the straight lines between them proved to be within `sag`
+    /// of it, and its direction turning by less than [`PIECE_TURN`] from one to the next. An infinite
+    /// `sag` still follows its turns.
+    fn follow(&mut self, surface: &SurfaceEval, sag: f64) -> Result<()> {
+        let turn = det::cos(PIECE_TURN);
+        let at = |s: f64| self.start.at(surface, s).ok_or_else(unread);
+        let direction = |s: f64| {
+            let (_, d) = self.start.at(surface, s)?;
+            (d.len() > POINT).then_some(d)
+        };
+        let mut points = Vec::new();
+        // The parts still to look at, each with its ends; the last is looked at first, so putting
+        // the second half before the first keeps the points in order.
+        let mut open = Vec::new();
+        for part in self.parts.iter().rev() {
+            let [a, b] = part.s;
+            open.push((part.clone(), [at(a)?.0, at(b)?.0], 0u32));
+        }
+        points.extend(open.last().map(|(part, [a, _], _)| (part.s[0], *a)));
+        while let Some((part, [pa, pb], depth)) = open.pop() {
+            let [a, b] = part.s;
+            let bent = match (direction(a), direction(b)) {
+                (Some(da), Some(db)) => da
+                    .normalized()
+                    .zip(db.normalized())
+                    .is_none_or(|(x, y)| x.dot(y) < turn),
+                _ => false,
+            };
+            // A part that ends where it starts is looked at in the middle too.
+            let turns = bent || (depth == 0 && pa.dist(pb) <= sag);
+            let near = sag.is_infinite() || part.bow(surface).ok_or_else(unread)? <= sag;
+            if near && !turns {
+                points.push((b, pb));
+            } else if depth < MAX_PIECES.0 && points.len() + open.len() < MAX_PIECES.1 {
+                let [first, second] = part.halved();
+                let (pm, _) = at(second.s[0])?;
+                open.push((second, [pm, pb], depth + 1));
+                open.push((first, [pa, pm], depth + 1));
+            } else if near && points.len() < MAX_PIECES.1 {
+                // It turns back at a point, which no halving straightens.
+                points.push((b, pb));
+            } else {
+                return Err(too_many_turns());
+            }
+        }
+        self.length = length(&points);
+        self.points = points;
+        Ok(())
+    }
+
+    /// The part of the edge from `a` to `b`, between two neighbouring knots of its trim.
+    fn part(&self, [a, b]: [f64; 2]) -> Option<Part> {
+        let m = 0.5 * (a + b);
+        let after = self.parts.partition_point(|part| part.s[1] < m);
+        Some(self.parts.get(after)?.cut([a, b]))
+    }
+
+    /// The parameters from `s` to `t` of the side, either way.
+    fn run(&self, s: f64, t: f64) -> Option<Run> {
+        if let Start::Corner { uv, .. } = self.start {
+            return Some(Run::between(uv, uv));
+        }
+        let (a, b) = (s.min(t), s.max(t));
+        let after = self.parts.partition_point(|part| part.s[1] <= a);
+        // At the very end of the edge, its last part.
+        let first = after.min(self.parts.len().checked_sub(1)?);
+        let run = self
+            .parts
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(|(i, part)| *i == first || part.s[0] < b)
+            .filter_map(|(_, part)| part.cut([a.max(part.s[0]), b.min(part.s[1])]).run())
+            .reduce(Run::with)?;
+        Some(if s <= t { run } else { run.reversed() })
+    }
+}
+
+/// The trim of an edge that runs from the parameter `ends[0]` to `ends[1]`, from knot to knot, in
+/// the order the edge runs. `None` for one that is not a B-spline with weights above 0.
+fn parts(pcurve: &Curve2, [a, b]: [f64; 2]) -> Option<Vec<Part>> {
+    let (knots, trim): (_, Vec<_>) = match pcurve {
+        Curve2::Spline { knots, points } => (
+            knots,
+            points.iter().map(|[u, v]| [*u, *v, 0.0, 1.0]).collect(),
+        ),
+        Curve2::RationalSpline { knots, homogeneous } => (
+            knots,
+            homogeneous
+                .iter()
+                .map(|[u, v, w]| [*u, *v, 0.0, *w])
+                .collect(),
+        ),
+    };
+    let s = |t: f64| (t - a) / (b - a);
+    let mut parts: Vec<_> = bezier_spans(knots, &trim, [a.min(b), a.max(b)])?
+        .into_iter()
+        .map(|([t0, t1], trim)| Part {
+            s: [s(t0), s(t1)],
+            trim,
+        })
+        .collect();
+    if a > b {
+        parts.reverse();
+        for part in &mut parts {
+            part.s.reverse();
+            part.trim.reverse();
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// `uv` moved by whole periods to where it is nearest to `to`.
+fn nearby(uv: [f64; 2], to: [f64; 2], [pu, pv]: [Option<f64>; 2]) -> [f64; 2] {
+    let near = |x: f64, to: f64, period: Option<f64>| {
+        period.map_or(x, |period| x + ((to - x) / period).round() * period)
+    };
+    [near(uv[0], to[0], pu), near(uv[1], to[1], pv)]
 }
 
 impl Start<'_> {
@@ -872,35 +1283,12 @@ impl Start<'_> {
         })
     }
 
-    /// Points along the edge within `sag` of it, each with its `s`; an infinite `sag` still
-    /// follows its turns. Empty for a corner.
-    fn points(&self, surface: &SurfaceEval, sag: f64) -> Option<Vec<(f64, Vec3)>> {
-        let Start::Edge {
-            pcurve,
-            ends: [a, b],
-        } = self
-        else {
-            return Some(Vec::new());
-        };
-        // From knot to knot the trim is one polynomial: a cubic one that meets its chord in the
-        // middle too, as an S does, is off it a quarter of the way.
-        let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) = pcurve;
-        let mut stops = vec![0.0, 1.0];
-        stops.extend(knots.iter().map(|t| (t - a) / (b - a)));
-        stops.retain(|s| (0.0..=1.0).contains(s));
-        stops.sort_by(f64::total_cmp);
-        stops.dedup();
-        sampled(
-            |s| self.at(surface, s).map(|(p, _)| p),
-            |s| {
-                let (_, d) = self.at(surface, s)?;
-                (d.len() > POINT).then_some(d)
-            },
-            &stops,
-            &[0.25, 0.5, 0.75],
-            sag,
-            MAX_PIECES,
-        )
+    /// The parameters at `s` and the point there.
+    fn from(&self, surface: &SurfaceEval, s: f64) -> Option<([f64; 2], Vec3)> {
+        match self {
+            Start::Edge { .. } => self.frame(surface, s).map(|(uv, p, ..)| (uv, p)),
+            Start::Corner { uv, point, .. } => Some((*uv, *point)),
+        }
     }
 
     /// The way into the face at `s`: square to the edge, on the side its loop keeps the face
