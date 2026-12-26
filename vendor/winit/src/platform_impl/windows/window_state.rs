@@ -245,6 +245,13 @@ impl WindowState {
 }
 
 impl MouseProperties {
+    /// SolidCraft: keeps `position` and says whether to report it as a move. The place where the
+    /// pointer enters always counts: after `CursorLeft` the app has no position, also when the
+    /// pointer comes back to the very same one.
+    pub(crate) fn moved_to(&mut self, position: PhysicalPosition<f64>, entered: bool) -> bool {
+        self.last_position.replace(position) != Some(position) || entered
+    }
+
     pub fn cursor_flags(&self) -> CursorFlags {
         self.cursor_flags
     }
@@ -572,5 +579,26 @@ impl CursorFlags {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pointer_that_returns_to_the_same_place_is_reported_again() {
+        let mut mouse = MouseProperties {
+            selected_cursor: SelectedCursor::default(),
+            capture_count: 0,
+            cursor_flags: CursorFlags::empty(),
+            last_position: None,
+        };
+        let at = PhysicalPosition::new(890.0, 57.0);
+        assert!(mouse.moved_to(at, true), "it enters");
+        assert!(!mouse.moved_to(at, false), "Windows repeats the message for a still pointer");
+        assert!(mouse.moved_to(PhysicalPosition::new(891.0, 57.0), false), "it moves");
+        assert!(mouse.moved_to(at, false), "and back");
+        assert!(mouse.moved_to(at, true), "it left and comes back to the same place");
     }
 }

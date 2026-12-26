@@ -325,6 +325,11 @@ SolidCraft changes:
   to `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST)` instead of skipping the work-area
   clamp and leaving the `WS_THICKFRAME` overhang in the client area. Test:
   `maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors`.
+- `src/platform_impl/windows/event_loop.rs` (`WM_MOUSEMOVE`), `window_state.rs`
+  (`MouseProperties::moved_to`): the place where the pointer enters is always sent as `CursorMoved`.
+  winit skips a move to the place it saw last, also when the pointer had left in between: after
+  another window covered a still pointer and closed, egui had no pointer position and dropped every
+  click until the mouse moved. Test: `a_pointer_that_returns_to_the_same_place_is_reported_again`.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
