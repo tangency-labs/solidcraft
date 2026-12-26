@@ -57,7 +57,7 @@
   },
   "pl": {
     "ui.fillet_continuity_curvature_note": "Ciągłość krzywizny: przekrój bez załamania odbić w miejscu styku z sąsiednimi ścianami (G2).",
-    "ui.fillet_types_tip": "Stały promień: jeden promień na całej krawędzi.\nDługość cięciwy: szerokość zaokrąglenia pozostaje taka sama, niezależnie od kąta między ścianami.\nZmienny promień: promień na każdym końcu i dodatkowe wzdłuż krawędzi, jeśli je dodasz.\nSplajn: promień wzdłuż krawędzi przechodzi płynnie przez ustawione promienie kontrolne."
+    "ui.fillet_types_tip": "Stały promień: jeden promień na całej krawędzi.\nDługość cięciwy: szerokość zaokrąglenia pozostaje taka sama, niezależnie od kąta między ścianami.\nZmienny promień: promień na każdym końcu i dodatkowe wzdłuż krawędzi, jeśli je dodasz.\nSplajn: promień wzdłuż krawędzi przechodzi płynnie przez ustawione promienie kontrolne.\nDwie odległości: każda sąsiednia ściana ma własne cofnięcie."
   },
   "pt-BR": {
     "ui.fillet_continuity_curvature_note": "Continuidade de curvatura: uma seção sem dobra nos reflexos onde encontra as faces adjacentes (G2).",
