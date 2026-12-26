@@ -104,11 +104,15 @@ fn copy_under(doc: &Document, st: &ModelState, lost: &str, at: Vec3) -> Option<S
             if all.iter().any(|name| *name == lost) {
                 return None;
             }
-            if body.body.planar_face(face).is_none() || !matches!(body.body.point_lies_on_face(face, at, tol), Ok(Some(_))) {
+            // Asking whether `at` is on a face copies the whole body, so only the faces it can be on are asked.
+            if body.body.planar_face(face).is_none_or(|plane| plane.height(at).abs() > tol) {
                 continue;
             }
             let Some(sides) = all.iter().map(|name| side_of(name)).collect::<Option<Vec<_>>>() else { continue };
             if sides.iter().any(|(made, ..)| *made != feature) || sides.iter().all(|(.., its)| *its == copies) {
+                continue;
+            }
+            if !matches!(body.body.point_lies_on_face(face, at, tol), Ok(Some(_))) {
                 continue;
             }
             let there = |curve: &str| {
