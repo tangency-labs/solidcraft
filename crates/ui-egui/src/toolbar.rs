@@ -4967,7 +4967,7 @@ mod header_report_tests {
         assert_eq!(export(&mut h, "file.export_step", "all.step"), 2, "unticked: every body, as before");
         let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert!(!line.contains("visible bodies only"), "{line}");
-        assert!(line.ends_with("hidden in the file: 1"), "the status line says a hidden body went out: {line}");
+        assert!(line.ends_with("hidden bodies in the file: 1"), "the status line says a hidden body went out: {line}");
 
         run_file_row(&mut h.app, EXPORT_VISIBLE_ONLY);
         assert!(h.app.preferences.export_visible_only && tick(&h.app).checked == Some(true), "ticked, and kept");

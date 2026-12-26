@@ -198,6 +198,21 @@ fn a_component_body_is_exported_hidden_when_every_placement_hides_it() {
     hidden.sort_unstable();
     assert_eq!((count, hidden), (Some(json!(1)), vec![false, true, true]));
     assert!(warnings.is_empty(), "{warnings:?}");
+    // Read into a design, the pin is hidden at both places, so that design exports the same again.
+    for command in ["file.insert_step", "doc.open"] {
+        let mut read = Session::default();
+        run(&mut read, command, json!({"path": path}));
+        let world = read.world_state().unwrap();
+        let shown: Vec<&str> = world.bodies.iter().map(|b| b.name.as_str()).filter(|name| read.body_visible(name)).collect();
+        assert_eq!((world.bodies.len(), shown), (3, vec!["Plate"]), "{command}");
+        let again = run(&mut read, "file.export_step", json!({"path": dir.join("again.step").to_string_lossy()}));
+        assert_eq!(again["hidden_in_file"], json!(1), "{command}: {again}");
+    }
+
+    // A body outside the components is hidden in the file by its own eye.
+    run(&mut s, "browser.visibility", json!({"items": ["Plate"], "visible": false}));
+    let (count, _, hidden) = export(&mut s);
+    assert_eq!((count, hidden), (Some(json!(2)), vec![true; 3]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
