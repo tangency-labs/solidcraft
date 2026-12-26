@@ -2977,3 +2977,48 @@ fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
     assert_eq!(areas.len(), 2, "{areas:?}");
     assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
 }
+
+/// A wave of `n` points from (0, `y`) to (10, `y`), between two rails that hold the section's size.
+fn wave_between_rails(n: usize, waves: &[f64], reverse: bool) -> Vec<LinkGeom> {
+    let rail = |y: f64| LinkGeom::Line(Vec2::new(0.0, y), Vec2::new(10.0, y));
+    let wave = |y: f64| {
+        let mut pts: Vec<Vec2> =
+            (0..n).map(|i| i as f64 / (n - 1) as f64).map(|t| Vec2::new(10.0 * t, y + 0.3 * (t * std::f64::consts::TAU).det_sin())).collect();
+        if reverse {
+            pts.reverse();
+        }
+        LinkGeom::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None }
+    };
+    [rail(0.0), rail(10.0)].into_iter().chain(waves.iter().map(|y| wave(*y))).collect()
+}
+
+/// #41430: a section's spline read again with another number of points is the held one, by the
+/// course it takes; read from its other end, an offset of it stays on its side.
+#[test]
+fn a_sections_spline_with_other_points_keeps_its_id_and_its_offsets_side() {
+    for reverse in [false, true] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Rod".into() }, &wave_between_rails(12, &[5.0], false)).unwrap();
+        let source = sk.curve_index("s1").unwrap();
+        let made = sk.offset_freeform_chain(&[(source, true)], 0.2).unwrap();
+        sk.record_freeform_chain_offset(&[(source, true)], &made, 0.2).unwrap();
+        sk.update_link_by_course(&link, &wave_between_rails(17, &[5.1], reverse), &[], &[]).unwrap();
+        assert!(matches!(&sk.curves[sk.curve_index("s1").unwrap()].kind, CurveKind::Spline { pts, .. } if pts.len() == 17));
+        assert_eq!(sk.freeform_chain_offsets[0].sources, vec![("s1".into(), !reverse)]);
+        sk.refresh_offsets().unwrap();
+    }
+}
+
+/// Where two new splines lie as near to the held one, neither is taken for it: the offset says that
+/// its source is gone rather than follow the wrong one.
+#[test]
+fn a_sections_spline_between_two_new_ones_is_neither() {
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Rod".into() }, &wave_between_rails(12, &[5.0], false)).unwrap();
+    let source = sk.curve_index("s1").unwrap();
+    let made = sk.offset_freeform_chain(&[(source, true)], 0.2).unwrap();
+    sk.record_freeform_chain_offset(&[(source, true)], &made, 0.2).unwrap();
+    sk.update_link_by_course(&link, &wave_between_rails(17, &[4.6, 5.4], false), &[], &[]).unwrap();
+    assert!(sk.curve_index("s1").is_none());
+    assert!(sk.refresh_offsets().unwrap_err().to_string().contains("source vanished"));
+}

@@ -2169,7 +2169,7 @@ impl Sketch {
 
     /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
     pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
-        self.update_link_read_checked(id, geom, false, &[], false, None, false).map(|(update, _)| update)
+        self.update_link_read_checked(id, geom, false, &[], false, None, false, false).map(|(update, _)| update)
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -2209,18 +2209,34 @@ impl Sketch {
     /// index): the pieces a saved link holds one edge in, given back cut where it held them,
     /// share that edge's name, which alone cannot tell them apart.
     pub fn update_link_named_pieces(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)]) -> Result<LinkUpdate> {
-        self.update_link_from(id, geom, names, pieces, false)
+        self.update_link_from(id, geom, names, pieces, false, false)
+    }
+
+    /// [`Sketch::update_link_named_pieces`] that also takes a spline of an Intersect section for a
+    /// held one by the course it runs through the section, whatever number of points it is read
+    /// with (#41430): the held one's id stays, where the other gives the spline a new one. Only
+    /// for a sketch whose new ids nothing names yet.
+    pub fn update_link_by_course(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)]) -> Result<LinkUpdate> {
+        self.update_link_from(id, geom, names, pieces, false, true)
     }
 
     /// [`Sketch::update_link_named_detail`] for a source picked on purpose to replace the link's
     /// old one. A face boundary that can't be told to be the old one is no reason to refuse the
     /// pick: the link is rebuilt on it, and the constraints that found no match are reported.
     pub fn relink(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
-        self.update_link_from(id, geom, names, &[], true)
+        self.update_link_from(id, geom, names, &[], true, false)
     }
 
     /// [`Sketch::update_link_named_pieces`]; with `picked`, [`Sketch::relink`].
-    fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
+    fn update_link_from(
+        &mut self,
+        id: &str,
+        geom: &[LinkGeom],
+        names: &[String],
+        pieces: &[(usize, usize)],
+        picked: bool,
+        by_course: bool,
+    ) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -2336,7 +2352,8 @@ impl Sketch {
         if let Some(pairs) = by_face {
             identities = pairs;
         }
-        let (update, read) = self.update_link_read_checked(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
+        let (update, read) =
+            self.update_link_read_checked(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked, by_course)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -2387,7 +2404,7 @@ impl Sketch {
         if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
             return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
         }
-        self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None)?;
+        self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None, false)?;
         self.set_link_curve_edges(id, geom, names);
         self.set_link_lost(id, false);
         Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
@@ -2614,11 +2631,12 @@ impl Sketch {
         by_face: bool,
         precomputed_lay: Option<Layout>,
         picked: bool,
+        by_course: bool,
     ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
         // A closed group's replacement outline and captured frame are one edit, including
         // same-shape updates that keep their IDs and bypass rebuild_link's transaction.
         let saved = self.is_closed_group_text_link(id).then(|| self.clone());
-        let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
+        let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked, by_course);
         let result = result.and_then(|updated| {
             if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {
                 return Err(SketchError::Invalid("updated text cannot be captured by its group".into()));
@@ -2642,6 +2660,7 @@ impl Sketch {
         by_face: bool,
         precomputed_lay: Option<Layout>,
         picked: bool,
+        by_course: bool,
     ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
         let Some(kind) = self.link(id).map(|l| l.kind) else {
             return Err(SketchError::Unknown(id.into()));
@@ -3184,6 +3203,7 @@ impl Sketch {
             if one_for_one { identities } else { &[] },
             by_face && geometric.is_none(),
             depths.as_ref(),
+            by_course,
         )?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.
