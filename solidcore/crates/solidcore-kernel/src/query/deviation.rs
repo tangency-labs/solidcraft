@@ -166,6 +166,7 @@ pub fn runs_along(
         .fold(0.0, f64::max);
     let near = tol.min(0.25 * size);
     for p in points {
+        k.check_cancelled(OP)?;
         let foot =
             on.0.drop_point(k, on.1, p, None, tol, None, SolverOperation::Minimize)?;
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN distance is not near
