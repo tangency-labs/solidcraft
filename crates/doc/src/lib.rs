@@ -387,7 +387,7 @@ pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
-pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
+pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at, pattern_source_profile_is_split};
 pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
