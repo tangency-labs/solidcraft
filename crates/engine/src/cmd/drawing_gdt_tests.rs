@@ -1622,6 +1622,145 @@ fn step_export_with_pmi_writes_on_a_part_of_an_opened_assembly() {
     }
 }
 
+/// The middle of the one straight edge each tolerance is on, by its name, and of the edges each
+/// linear distance goes from and to, as the points stand in the file: a part's own, or the
+/// design's in a flat file.
+fn written_edge_middles(text: &str) -> (std::collections::BTreeMap<String, Vec3>, Vec<[Vec3; 2]>) {
+    let ex = solidcraft_kernel::api::record::step::p21::parse(text).unwrap();
+    let named = |kind: &str| ex.entities.values().filter(|e| e.name() == kind).collect::<Vec<_>>();
+    let one = |e: &solidcraft_kernel::api::record::step::p21::Entity, at: usize| e.params()[at].as_ref_id().unwrap();
+    let middle = |aspect: u64| {
+        let usages: Vec<_> = named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().filter(|u| one(u, 2) == aspect).collect();
+        let [usage] = usages.as_slice() else { panic!("one item for #{aspect}") };
+        let edge = ex.get(one(usage, 4)).unwrap();
+        assert_eq!(edge.name(), "EDGE_CURVE");
+        let end = |at: usize| {
+            let point = ex.get(one(ex.get(one(edge, at)).unwrap(), 1)).unwrap();
+            let xyz: Vec<f64> = point.params()[1].as_list().unwrap().iter().map(|p| p.as_f64().unwrap()).collect();
+            Vec3::new(xyz[0], xyz[1], xyz[2])
+        };
+        (end(1) + end(2)) * 0.5
+    };
+    let tolerances = named("STRAIGHTNESS_TOLERANCE").into_iter().map(|t| (t.params()[0].as_str().unwrap().to_string(), middle(one(t, 3)))).collect();
+    let distances = named("DIMENSIONAL_LOCATION").into_iter().map(|d| [middle(one(d, 2)), middle(one(d, 3))]).collect();
+    (tolerances, distances)
+}
+
+/// #36565 on a turned part: a plate 40 × 40 × 10 with a notch in its right top edge, which leaves two
+/// pieces of it, 10 long (y 0 to 10) and 15 long (y 25 to 40). They have one name and a number each,
+/// given along the axis they spread on, so a turn can swap the numbers. Each piece has a
+/// straightness, and a distance goes from the short piece to the left top edge. Each is written on
+/// the edge it was put on, however the part is turned, in the assembly and in the flat file. In an
+/// opened or inserted file the body is stored where it stands and its component is turned, so there
+/// the numbers swap the other way.
+#[test]
+fn step_export_with_pmi_writes_on_the_piece_of_an_edge_it_was_put_on_in_a_turned_part() {
+    // The middles of the short piece, the long piece and the left edge, in the part.
+    let edges = [("short", Vec3::new(40.0, 5.0, 10.0)), ("long", Vec3::new(40.0, 32.5, 10.0)), ("left", Vec3::new(0.0, 20.0, 10.0))];
+    let mut wrong = Vec::new();
+    let mut check = |s: &mut Session, what: &str, placed: &solidcraft_doc::Mat, exports: &[Value]| {
+        let part = s.doc.components.iter().find(|c| c.name == "Part").unwrap().id;
+        let plane = run(s, "annotation.plane.add", json!({"component": part, "on": {"view": "top"}}))["plane"].clone();
+        let at = |i: usize| {
+            let p = solidcraft_doc::apply_point(placed, edges[i].1);
+            json!([p.x, p.y, p.z])
+        };
+        let [short, long] = [0, 1].map(|i| {
+            let frame = json!({"plane": plane, "controls": {"edge": {"edge": at(i)}}, "at": [60, 20 * i], "characteristic": "straightness", "tolerance_mm": 0.02});
+            run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap().to_string()
+        });
+        let ends = json!([{"edge": at(0), "body": "Plate"}, {"edge": at(2), "body": "Plate"}]);
+        run(s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "text_at": [20, 50]}));
+        let mut judge = |text: &str, how: String, flat: bool| {
+            let (tolerances, distances) = written_edge_middles(text);
+            let on = |p: Vec3| {
+                let is_at = |q: Vec3| p.distance(if flat { solidcraft_doc::apply_point(placed, q) } else { q }) < 1e-6;
+                edges.iter().find(|(_, q)| is_at(*q)).map_or("none", |(name, _)| *name)
+            };
+            let [[from, to]] = distances.as_slice() else { panic!("one distance: {distances:?}") };
+            let found = [on(tolerances[&short]), on(tolerances[&long]), on(*from), on(*to)];
+            if found != ["short", "long", "short", "left"] {
+                wrong.push(format!("{what} {how}: {found:?}"));
+            }
+        };
+        for params in exports {
+            let (pmi, text) = export_pmi(s, params.clone());
+            assert_eq!(pmi, json!({"datums": 0, "tolerances": 2, "dimensions": 1}), "{what} {params}");
+            judge(&text, params.to_string(), params["visible_only"] == true);
+        }
+        // Projected edges without a name are found at their saved points.
+        let mut unnamed = s.doc.annotations.clone();
+        for link in unnamed.planes.iter_mut().flat_map(|p| &mut p.sketch.links) {
+            assert!(link.edge_name.take().is_some());
+        }
+        let (local, world) = (s.model.state(), s.world_state().unwrap());
+        let root = solidcraft_io::StepAssemblyRoot::Design;
+        let tree = solidcraft_io::step_assembly_with_pmi(&s.doc, &local, "Part", root, Default::default(), &unnamed).unwrap();
+        let edition = Default::default();
+        let flat = solidcraft_io::export_step_with_pmi(&world, &[], None, false, "Part", &s.doc, &local, edition, &unnamed).unwrap();
+        for ((bytes, _, report), flat) in [(tree, false), (flat, true)] {
+            assert!(report.not_written.is_empty(), "{what}: {report:?}");
+            judge(std::str::from_utf8(&bytes).unwrap(), format!("without edge names, flat: {flat}"), flat);
+        }
+    };
+    for angle in [0, 90, 180] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 15, "height": 5, "corner": [35, 10, 5], "operation": "cut", "targets": ["Plate"]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let turned = json!({"position": [100, 0, 0], "axis": [0, 0, 1], "angle": format!("{angle} deg")});
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "to": turned, "move_grounded": true}));
+        let placed = s.doc.occurrences[0].transform;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Plate.step");
+        run(&mut s, "file.export_step", json!({"path": path}));
+        check(&mut s, &format!("drawn, {angle}°"), &placed, &[json!({}), json!({"visible_only": true})]);
+        for command in ["doc.open", "file.insert_step"] {
+            let mut s = Session::default();
+            run(&mut s, command, json!({"path": path}));
+            let exports = [json!({}), json!({"structure": "component"}), json!({"visible_only": true})];
+            check(&mut s, &format!("{command}, {angle}°"), &placed, &exports);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A flat file has every placement of a part, so a distance from one placement to a further one is
+/// in it: here between the short pieces of the notched edge (see the test above) of a plate where
+/// it was drawn and of its copy, turned 180° about Z to x 200, whose short piece is at x 160.
+#[test]
+fn step_export_with_pmi_writes_a_distance_to_a_turned_further_placement_in_a_flat_file() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 15, "height": 5, "corner": [35, 10, 5], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Part"}))["occurrence"].clone();
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "to": {"position": [200, 0, 0], "axis": [0, 0, 1], "angle": "180 deg"}}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].clone();
+    let ends = json!([{"edge": [40, 5, 10], "body": "Plate"}, {"edge": [160, -5, 10], "body": "Plate (Part:2)"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "text_at": [100, 50]}));
+    let judge = |text: &str| {
+        let (_, distances) = written_edge_middles(text);
+        let [[from, to]] = distances.as_slice() else { panic!("one distance: {distances:?}") };
+        assert!(from.distance(Vec3::new(40.0, 5.0, 10.0)) < 1e-6 && to.distance(Vec3::new(160.0, -5.0, 10.0)) < 1e-6, "{from:?} {to:?}");
+    };
+    let (pmi, text) = export_pmi(&mut s, json!({"visible_only": true}));
+    assert_eq!(pmi, json!({"datums": 0, "tolerances": 0, "dimensions": 1}));
+    judge(&text);
+    // An older design names the copy's body as the design shows it and keeps no placement.
+    let mut older = s.doc.annotations.clone();
+    let link = older.planes.iter_mut().flat_map(|p| &mut p.sketch.links).find(|l| l.placement.as_ref().is_some_and(|p| json!(p.source[0]) == copy));
+    let link = link.expect("the copy's edge keeps its placement");
+    link.source = solidcraft_doc::sketch::LinkSource::Edge { body: "Plate (Part:2)".into(), at: Vec3::new(160.0, -5.0, 10.0) };
+    (link.placement, link.edge_name) = (None, None);
+    let (local, world, edition) = (s.model.state(), s.world_state().unwrap(), Default::default());
+    let (bytes, _, report) = solidcraft_io::export_step_with_pmi(&world, &[], None, false, "Part", &s.doc, &local, edition, &older).unwrap();
+    assert!(report.not_written.is_empty(), "{report:?}");
+    judge(std::str::from_utf8(&bytes).unwrap());
+}
+
 /// #36565: what reaches another component is listed with the body it is on, and is on neither part.
 /// On a plane of the design: a datum on PartA, PartB's parallelism to it and the distance between
 /// the two. On a plane of PartA: a flatness of PartB's top. A flatness of one of PartB's two copies

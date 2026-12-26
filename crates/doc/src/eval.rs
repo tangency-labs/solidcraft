@@ -42176,6 +42176,14 @@ pub fn state_in_frame_pinned_to<'a>(
     state_in_frame_pinned(doc, st, comp, doc.component_transform(comp), pins)
 }
 
+/// `body` as component `comp` sees it, moved alone: one of `st`, as [`state_in_frame`] has it, or
+/// with `in_world` one where it is placed in the world, as [`with_placed_copies`] has it.
+pub fn body_seen_from(doc: &Document, st: &ModelState, comp: u64, body: &ModelBody, in_world: bool) -> Result<ModelBody> {
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    st.body_in_frame(body, &if in_world { inv } else { body_frame_in(doc, comp, &frame, &inv, &[], body) })
+}
+
 /// Relative transform placing `body` into `comp`'s frame `frame` (with precomputed inverse `inv`
 /// and optional pinned placements `pins`), including any body offset. Shared by
 /// [`state_in_frame_pinned`] and [`crate::anchor_frame::state_for_face_anchor_bodies`].

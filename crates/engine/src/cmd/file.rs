@@ -6150,7 +6150,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         let state = s.doc.painted(&*s.world_state()?);
         let (now, gone) = annotations_now(s);
         let (bytes, warnings, report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, edition, &now, &s.doc.units)?;
+            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc, &s.model.state(), edition, &now)?;
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
         let mut reply = write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)?;
         reply["pmi"] = pmi_reply(s, report, gone.into_iter().map(|(_, line)| line))?;
