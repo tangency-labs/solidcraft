@@ -2851,6 +2851,7 @@ mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
+mod patch_knots_beside_a_cut_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;
 mod path_scope;
