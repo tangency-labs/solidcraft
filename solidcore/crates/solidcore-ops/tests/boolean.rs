@@ -7542,6 +7542,108 @@ fn rod(base: [f64; 3], radius: f64, height: f64) -> Body {
     .unwrap()
 }
 
+/// tangency-labs/solidcraft#37662: two cylinders of radius 5 (or 5 and 3) along z that overlap by
+/// a hair, turned so that the line they touch along lies near a seam of one: the seam lies
+/// `share` half widths of the overlap from its middle, just inside or just outside the lines the
+/// walls cross in. A seam just outside leaves two slivers, one of each wall, between the crossing
+/// and the seam. One was kept and the other deleted, and the join and the intersection were
+/// refused ("SMLib's result is not a closed solid"). Volumes: two circles of radii `r` and `q`,
+/// `d` apart, share `r² (α − sin α cos α) + q² (β − sin β cos β)`, with `cos α` and `cos β` the
+/// crossing's distances along the line between the axes over the radii.
+///
+/// The volume holds to a millionth of what the two share. A join may keep either wall over the
+/// sliver, so it may also be off by the sliver: at `x` half widths from the middle the walls stand
+/// apart as `x² - 1`, so between 1 and `share` that is `(share³ / 3 - share + 2/3) / (4/3)` of what
+/// they share.
+///
+/// Some results are closed and hold the right volume, but fail the body check, for edges that lie
+/// on each other in part (test 34), and SolidCraft refuses them, as before. They are counted here,
+/// so one that starts to pass shows.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own measure, not ops geometry
+fn cylinders_crossing_by_a_hair_beside_a_seam_build() {
+    all_fixes();
+    let (r, h) = (5.0_f64, 20.0);
+    let mut failed = Vec::new();
+    let mut refused = Vec::new();
+    let mut n = 0;
+    for q in [5.0_f64, 3.0] {
+        for (low, height) in [(0.0, h), (5.0, 10.0)] {
+            for overlap in [2.1e-5, 5e-5, 1e-4] {
+                let d = r + q - overlap;
+                // the crossing's distance from the first axis, and the half angle at it, from the
+                // part of `r` past it, which keeps its digits
+                let past = overlap * (2.0 * q - overlap) / (2.0 * d);
+                let half = 2.0 * (past / (2.0 * r)).sqrt().asin();
+                let other = 2.0 * ((overlap - past) / (2.0 * q)).sqrt().asin();
+                // a - sin a cos a, by its series: the angles are small
+                let part = |a: f64, r: f64| {
+                    let a2 = a * a;
+                    r * r * a * a2 * (2.0 / 3.0 - a2 * (2.0 / 15.0 - a2 * 4.0 / 315.0))
+                };
+                let lens = (part(half, r) + part(other, q)) * height;
+                for share in [0.98, 1.01, 1.02, 1.1, 1.15, -1.02] {
+                    for turn in [0.0, PI] {
+                        let near = if turn == 0.0 { half } else { other };
+                        let (s, c) = det::sin_cos(0.6131 + share * near + turn);
+                        for op in [BooleanOp::Union, BooleanOp::Intersect] {
+                            n += 1;
+                            let whole = PI * r * r * h;
+                            let second = PI * q * q * height;
+                            // what the sliver of a join may hold, of what the two share
+                            let x = f64::abs(share);
+                            let (expected, sliver) = if op == BooleanOp::Union {
+                                (
+                                    whole + second - lens,
+                                    0.75 * (x.powi(3) / 3.0 - x + 2.0 / 3.0),
+                                )
+                            } else {
+                                (lens, 0.0)
+                            };
+                            let a = rod([0.0; 3], r, h);
+                            let b = rod([d * c, d * s, low], q, height);
+                            let body = boolean(a, b, op);
+                            if let Ok(Some(b)) = &body {
+                                if !b.check(CheckLevel::All).unwrap().is_valid() {
+                                    refused.push((format!("{op:?}"), overlap, share));
+                                }
+                            }
+                            let got = body.map(|b| b.map(|b| volume(&b)));
+                            let within = (1e-6 + sliver) * lens + 1e-13 * expected;
+                            if !matches!(&got, Ok(Some(v)) if (v - expected).abs() <= within) {
+                                failed.push(format!(
+                                    "{op:?} q {q} height {height} overlap {overlap:e} share \
+                                     {share} turn {turn:.1}: {got:?}, expected {expected}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {n}\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    // How many of each operation, overlap and share fail the check, 20 in all.
+    let still = [
+        ("Union", 1e-4, 1.01, 4),
+        ("Union", 1e-4, 1.02, 4),
+        ("Union", 1e-4, -1.02, 4),
+        ("Union", 2.1e-5, 1.01, 2),
+        ("Intersect", 1e-4, 0.98, 6),
+    ];
+    for (op, overlap, share, count) in still {
+        let of = |r: &&(String, f64, f64)| r.0 == op && r.1 == overlap && r.2 == share;
+        let found = refused.iter().filter(of).count();
+        assert_eq!(found, count, "{op}, overlap {overlap:e}, share {share}");
+    }
+    assert_eq!(refused.len(), 20, "{refused:?}");
+}
+
 /// The record's vertex nearest `corner`, its distance from the seam (`off_seam` of its
 /// point) and the record's tolerance.
 #[allow(clippy::disallowed_methods)] // the test's own measure, not ops geometry
@@ -21667,6 +21769,90 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
         assert!(report.is_valid(), "{op:?}: invalid body: {}", report.text);
         let [faces, _, _] = out.counts().unwrap();
         assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
+    }
+}
+
+/// #38047: a plate whose spline side touches a bar's flat and crosses it a little further on.
+///
+/// The side is one cubic from (0, 0.2220571) to (24.7672821, -0.1738611), 7.116226 high, under
+/// a plate that reaches y = 3. The bar's flat y = 0 touches it near x = 12.786 and crosses it
+/// near x = 13.092 at about 1e-5 rad. The plate's volume is 527.331574. Past the crossing the
+/// side lies below the flat: that area, the integral of -y from the crossing to the end, over
+/// the bar's height 1.423245 is 0.734690, so a bar below the flat leaves 526.596884. A bar above
+/// the flat takes the rest of its height there, the plate's area above y = 0 times 1.423245,
+/// and leaves 422.599950. A bar below the flat that ends at x = 12.9 meets the touch alone and
+/// takes nothing. The bodies go through records, as the application's do: a record holds the
+/// spline side as its net, not as an extrusion.
+#[test]
+fn a_bar_cuts_a_plate_past_where_its_spline_side_touches_and_then_crosses_the_flat() {
+    let loop_of = |points: &[[f64; 3]]| -> Vec<Curve> {
+        let ends = points.iter().skip(1).chain(points.first());
+        let sides = points.iter().zip(ends);
+        sides
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect()
+    };
+    let through_record = |curves: &[Curve], height: f64, z: f64| {
+        let corner = DraftCorner::default();
+        let body = extrude(curves, [0.0, 0.0, 1.0], height, 0.0, corner, true).unwrap();
+        body.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, z, 1.0],
+        ])
+        .unwrap();
+        let record = body.to_record().unwrap().0;
+        Body::from_record(&record, true).unwrap().0
+    };
+    let plate = || {
+        let far = 24.767_282_132_005_487;
+        let (first, last) = (0.222_057_139_112_311_42, -0.173_861_061_390_861_08);
+        let spline = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [0.0, first, 0.0, 1.0],
+                [8.255_760_710_668_495, -0.204_720_421_558_179_3, 0.0, 1.0],
+                [16.511_521_421_336_99, 0.188_686_859_951_301_2, 0.0, 1.0],
+                [far, last, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let corners = [
+            [far, last, 0.0],
+            [far, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.0, first, 0.0],
+        ];
+        // the three lines; the spline takes the place of the one that closes the loop
+        let mut sides = vec![spline];
+        sides.extend(loop_of(&corners).into_iter().take(3));
+        through_record(&sides, 7.116_226_004_038_041, 0.0)
+    };
+    let bar = |to: f64, y0: f64, y1: f64| {
+        let corners = [
+            [-1.0, y0, 0.0],
+            [to, y0, 0.0],
+            [to, y1, 0.0],
+            [-1.0, y1, 0.0],
+        ];
+        through_record(
+            &loop_of(&corners),
+            1.423_245_200_807_608_4,
+            0.355_811_300_201_902_1,
+        )
+    };
+    let (to, low) = (25.767_282_132_005_487, -3.264_304_313_813_364_7);
+
+    all_fixes();
+    for (name, bar, want) in [
+        ("below the flat", bar(to, low, 0.0), 526.596_884),
+        ("above the flat", bar(to, 0.0, 5.0), 422.599_950),
+        ("up to the touch only", bar(12.9, low, 0.0), 527.331_574),
+    ] {
+        let cut = boolean(plate(), bar, BooleanOp::Subtract).unwrap().unwrap();
+        let got = volume(&cut);
+        assert!((got - want).abs() < 1e-4, "{name}: {got} vs {want}");
     }
 }
 

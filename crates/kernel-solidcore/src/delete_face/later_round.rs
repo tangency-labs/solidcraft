@@ -49,14 +49,15 @@ fn is_patch_candidate(rec: &Brep, f: usize) -> bool {
 }
 
 /// The later round whose corner patch is face `patch`: its faces (the patch and the faces it
-/// runs on into, end to end, across its circular sections and across mitres between its own
+/// runs on into, end to end, across its smooth circular sections and across mitres between its own
 /// cylindrical or toroidal faces of the same radius), and its radius. The patch's ends are
 /// sections of the round, arcs of its radius, where it meets the round's next face; the round
-/// runs on across every such arc into faces of that radius (a cylinder, torus or sphere of it, or
-/// another free-form face), and across non-straight mitres between two cylindrical or toroidal
-/// round faces of that radius (recognized even when stored as a `Blend` or STEP spline, and of
-/// the same timeline feature where known), and never into a selected face or a plane. `None` where
-/// the patch has no arc, or the round runs on into no face.
+/// runs on across every such smooth arc (never across a crease, [`turns`]: #38595) into faces of
+/// that radius (a cylinder, torus or sphere of it, or another free-form face), and across
+/// non-straight mitres between two cylindrical or toroidal round faces of that radius (recognized
+/// even when stored as a `Blend` or STEP spline, and of the same timeline feature where known),
+/// and never into a selected face or a plane. `None` where the patch has no arc, or the round
+/// runs on into no face.
 fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> Option<(BTreeSet<usize>, f64)> {
     let tol = crate::body::round_edge_tolerance_at(body.size());
     let carries = |g: usize| !del.contains(&g) && !matches!(surf_of(rec, g), Some(Surf::Plane { .. }));
@@ -109,7 +110,7 @@ fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> 
             if faces.contains(&g) || !carries(g) || !fits(g) {
                 continue;
             }
-            let by_section = section(e).is_some_and(|r| (r - radius).abs() <= tol);
+            let by_section = section(e).is_some_and(|r| (r - radius).abs() <= tol) && !turns(body, e, f, g);
             let by_mitre = !by_section
                 && analytic_round(f)
                 && analytic_round(g)
@@ -122,6 +123,20 @@ fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> 
         }
     }
     (faces.len() > 1).then_some((faces, radius))
+}
+
+/// Whether faces `f` and `g` meet in a crease at the middle of their edge `e`: their outward
+/// normals there are over 45° apart ([`solidcore_ops::measure::angle_between_deg`]). A round runs
+/// on smoothly across its sections, also into a fitted corner patch, which is a small part of that
+/// off at most. An edge whose normals cannot be read is not taken for a crease.
+fn turns(body: &Body, e: usize, f: usize, g: usize) -> bool {
+    let Some(form) = body.ops_body() else { return false };
+    let (ops, order) = &*form;
+    let normal = |face: usize| ops.face_normal_at_edge(order, e, face).ok().map(|n| n.value);
+    match (normal(f), normal(g)) {
+        (Some(a), Some(b)) => solidcore_ops::measure::angle_between_deg(a, b) > 45.0,
+        _ => false,
+    }
 }
 
 /// Every distinct later round whose corner patch borders a selected face, ordered newest feature
