@@ -268,6 +268,48 @@ fn reads_only(id: &str) -> bool {
         )
 }
 
+/// Commands that change the app and not the design, which no undo brings back: settings profiles,
+/// saved panel and window layouts, the defaults of new windows and the toolbar's buttons.
+/// `panel.action` presses a button of a panel's header, the Assistant's own New Chat among them.
+/// Whole families are named, so a command added to one is refused until it is listed as reading.
+/// So are the commands that set one of the user's preferences ([`sets_a_preference`]).
+/// What only changes what the window shows (the grid, an open panel) is not here: the same
+/// command puts it back, though the app starts the next time as the window was left. The test
+/// `every_command_that_changes_the_app_is_refused_or_reviewed` holds those.
+fn changes_the_app(id: &str) -> bool {
+    let family = ["app.", "prefs.", "settings.", "layout.", "tab.layout.", "window."].iter().any(|f| id.starts_with(f));
+    // An export reads the profile; one written to a file asks as any file does.
+    let reads = matches!(id, "settings.profile.list" | "settings.profile.export" | "layout.get" | "tab.layout.list");
+    (family && !reads) || matches!(id, "panel.action" | "ui.appBarReset" | "view.toolbar_reset_all") || sets_a_preference(id)
+}
+
+/// Commands named after the view, a click or a sketch that set a preference: the window writes
+/// their value to a setting on a page of Preferences, for every design from then on.
+fn sets_a_preference(id: &str) -> bool {
+    matches!(
+        id,
+        "select.dimensions_on_click"
+            | "sketch.auto_project"
+            | "view.ambient_occlusion"
+            | "view.angle_readout"
+            | "view.graphics_preset"
+            | "view.history_layout"
+            | "view.isolate_others"
+            | "view.layout"
+            | "view.navigator"
+            | "view.origin_axes_across_view"
+            | "view.quick_measure"
+            | "view.ribbon_tabs_only"
+            | "view.scale_bar"
+    )
+}
+
+/// Whether `view.ground_shadow` with `params` chooses the shadow's style, which is a preference
+/// too. Showing or hiding the shadow (`on`, or the mode `off`) is not.
+fn sets_the_shadow_style(id: &str, params: &Value) -> bool {
+    id == "view.ground_shadow" && params.get("mode").is_some_and(|mode| mode.as_str() != Some("off"))
+}
+
 /// Commands that read or write a file by their nature: any string they are given in a path
 /// parameter is a file, whatever it looks like.
 fn is_file_verb(id: &str) -> bool {
@@ -430,8 +472,10 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     if id.starts_with("diagnostics.") || id.contains("crash") {
         return Verdict::Refuse(format!("`{id}` is not available in the agent chat: crash reports stay with the user"));
     }
-    if id.starts_with("app.") || id.starts_with("prefs.") {
-        return Verdict::Refuse(format!("`{id}` is not available in the agent chat"));
+    if changes_the_app(id) || sets_the_shadow_style(id, params) {
+        return Verdict::Refuse(format!(
+            "`{id}` is not available in the agent chat: the app's settings, saved layouts and buttons stay with the user"
+        ));
     }
     // Files are found by field name: parameters sent any other way (a list, which the engine
     // reads as the fields in order, or a bare value) never run unchecked.
@@ -1155,6 +1199,301 @@ mod tests {
         }
     }
 
+    /// #39375: settings profiles, saved layouts, the toolbar and the defaults of new windows are
+    /// the user's. No agent changes them, alone or in a batch; reading them stays free.
+    #[test]
+    fn settings_and_saved_layouts_are_never_the_agents() {
+        solidcraft_engine_app::install();
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            let run = |id: &str, p: Value| request_as("engine.execute", &json!({"command": id, "params": p}), 5, reach);
+            for (id, p) in [
+                ("settings.profile.save", json!({"name": "Test"})),
+                ("settings.profile.apply", json!({"name": "Test"})),
+                ("settings.profile.rename", json!({"name": "Test", "to": "Other"})),
+                ("settings.profile.delete", json!({"name": "Test"})),
+                ("settings.profile.import", json!({"profile": {"format": "solidcraft-profile/1"}})),
+                ("settings.profile.import", json!({"path": "/tmp/p.json"})),
+                ("layout.apply", json!({"name": "Wide"})),
+                ("layout.save", json!({"name": "Wide", "replace": true})),
+                ("layout.delete", json!({"name": "Wide"})),
+                ("layout.reset", json!({})),
+                ("tab.layout.apply", json!({"name": "Review"})),
+                ("tab.layout.save", json!({"name": "Review"})),
+                ("tab.layout.rename", json!({"name": "Review", "new_name": "Other"})),
+                ("tab.layout.remove", json!({"name": "Review"})),
+                ("window.options.use_as_default", json!({})),
+                ("view.toolbar_reset_all", json!({})),
+                ("ui.appBarReset", json!({})),
+                ("panel.action", json!({"target": {"type": "instance", "id": "assistant"}, "action": "new-chat"})),
+            ] {
+                assert!(matches!(run(id, p.clone()), Verdict::Refuse(e) if e.contains(id)), "{id} {p} {reach:?}");
+                let batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": id, "params": p}]});
+                assert!(matches!(request_as("engine.batch", &batch, 5, reach), Verdict::Refuse(_)), "batch: {id} {reach:?}");
+            }
+            assert_eq!(run("settings.profile.list", json!({})), Verdict::Run { change: false }, "{reach:?}");
+            assert_eq!(run("tab.layout.list", json!({})), Verdict::Run { change: false }, "{reach:?}");
+            for (id, p) in [("settings.profile.export", json!({"name": "Test"})), ("layout.get", json!({}))] {
+                assert!(runs(&run(id, p)), "{id} {reach:?}");
+            }
+        }
+        // An export to a file asks like any other file.
+        assert!(
+            matches!(exec("settings.profile.export", json!({"name": "Test", "path": "/tmp/p.json"})), Verdict::Ask(q) if q.contains("/tmp/p.json"))
+        );
+    }
+
+    /// #39375: a command that sets one of the user's preferences is refused, whatever it is named
+    /// after. Each is run in the window here to show that it does. Isolating a part, the shadow
+    /// itself and the other ways to change the view set none, and stay the agent's.
+    #[test]
+    fn a_command_that_sets_a_preference_is_never_the_agents() {
+        solidcraft_engine_app::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, x) in [("Plate", 0), ("Post", 40)] {
+            let size = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "body_name": name});
+            h.app.run("solid.box", size).unwrap();
+        }
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
+        // The preferences as the app would save them now.
+        let saved = |h: &crate::scenario::Harness| {
+            let all: Value = serde_json::from_str(&h.app.prefs()).unwrap();
+            (all["preferences"].clone(), all["auto_project"].clone())
+        };
+        let verdicts = |id: &str, p: &Value| {
+            [Reach::AppOnly, Reach::OwnFiles].map(|reach| request_as("engine.execute", &json!({"command": id, "params": p}), 5, reach))
+        };
+        for (id, p) in [
+            ("view.grid", json!({})),
+            ("view.wireframe", json!({})),
+            ("view.perspective", json!({"enabled": true})),
+            ("view.ground_shadow", json!({"on": true})),
+            ("view.ground_shadow", json!({"mode": "off"})),
+            ("view.navigation_bar", json!({})),
+            ("browser.isolate", json!({})),
+        ] {
+            let before = saved(&h);
+            h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+            assert!(saved(&h) == before, "{id} {p} sets a preference");
+            assert!(verdicts(id, &p).iter().all(runs), "{id} {p}");
+        }
+        assert!(h.app.session.body_visible("Plate") && !h.app.session.body_visible("Post"), "isolated");
+        for (id, p) in [
+            ("select.dimensions_on_click", json!({})),
+            ("sketch.auto_project", json!({})),
+            ("view.ambient_occlusion", json!({"enabled": false})),
+            ("view.angle_readout", json!({"enabled": true})),
+            ("view.graphics_preset", json!({"preset": "quality"})),
+            ("view.ground_shadow", json!({"mode": "projected"})),
+            ("view.history_layout", json!({"dock": "browser"})),
+            ("view.isolate_others", json!({"show": "transparent"})),
+            ("view.layout", json!({"mode": "compact"})),
+            ("view.navigator", json!({"style": "custom"})),
+            ("view.origin_axes_across_view", json!({"enabled": true})),
+            ("view.quick_measure", json!({})),
+            ("view.ribbon_tabs_only", json!({})),
+            ("view.scale_bar", json!({"enabled": true})),
+        ] {
+            let before = saved(&h);
+            h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+            assert!(saved(&h) != before, "{id} {p} sets no preference");
+            assert!(verdicts(id, &p).iter().all(|v| matches!(v, Verdict::Refuse(e) if e.contains(id))), "{id} {p}");
+            let batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": id, "params": p}]});
+            assert!(matches!(request("engine.batch", &batch, 5), Verdict::Refuse(_)), "batch: {id}");
+        }
+    }
+
+    /// #39375: goes through every registered command that is no undo step and does not only read.
+    /// One outside the areas of the design must be refused, or be listed here as changing only
+    /// what the window shows, so a new command that changes the app can't be missed.
+    #[test]
+    fn every_command_that_changes_the_app_is_refused_or_reviewed() {
+        /// Areas about the design, its files, its libraries and plugins, which the gate's other
+        /// rules decide. A new area fails until it is put here or its commands are reviewed.
+        const OTHER_AREAS: &[&str] = &[
+            "annotation",
+            "appearance",
+            "assemble",
+            "assembly",
+            "bend_note",
+            "body",
+            "browser",
+            "component",
+            "config",
+            "contact",
+            "design_notes",
+            "doc",
+            "document",
+            "drawing",
+            "edit",
+            "engine",
+            "explode",
+            "expr",
+            "file",
+            "form",
+            "frame",
+            "generator",
+            "inspect",
+            "joint",
+            "library",
+            "markup",
+            "material",
+            "model",
+            "motion",
+            "named_selection",
+            "note",
+            "occurrence",
+            "parameters",
+            "parts",
+            "plastic",
+            "plugin",
+            "pointcloud",
+            "render",
+            "route",
+            "selection",
+            "sheet",
+            "sketch",
+            "solid",
+            "storage",
+            "surface",
+            "timeline",
+            "weld",
+        ];
+        /// What the window shows, or what a click selects: the same command puts it back. None sets
+        /// a preference: `a_command_that_sets_a_preference_is_never_the_agents`.
+        const WINDOW_ONLY: &[&str] = &[
+            "panel.activate",
+            "panel.close",
+            "panel.collapse",
+            "panel.dismiss",
+            "panel.float",
+            "panel.focus",
+            "panel.focus.next",
+            "panel.focus.previous",
+            "panel.move",
+            "panel.move.next_zone",
+            "panel.native_close",
+            "panel.open",
+            "panel.peek",
+            "panel.popout",
+            "panel.reset_pair",
+            "panel.resize",
+            "panel.resize_pair",
+            "panel.sash.down",
+            "panel.sash.left",
+            "panel.sash.reset",
+            "panel.sash.right",
+            "panel.sash.up",
+            "panel.toggle",
+            "select.all",
+            "select.boundary",
+            "select.clear",
+            "select.edge_loop",
+            "select.filter",
+            "select.invert",
+            "select.mode",
+            "select.parallel_edges",
+            "select.same_look",
+            "select.set",
+            "select.sharp_edges",
+            "tab.view.activate",
+            "tab.view.beside",
+            "tab.view.close",
+            "tab.view.close_others",
+            "tab.view.close_right",
+            "tab.view.collapse",
+            "tab.view.duplicate",
+            "tab.view.equal_sizes",
+            "tab.view.layout",
+            "tab.view.link",
+            "tab.view.move",
+            "tab.view.move_to_window",
+            "tab.view.open",
+            "tab.view.pop_out",
+            "tab.view.rename",
+            "tab.view.reopen",
+            "tab.view.reset_cameras",
+            "tab.window.clean",
+            "tab.window.close",
+            "tab.window.focus",
+            "tab.window.move_to_display",
+            "tab.window.options",
+            "tab.window.rename",
+            "tab.window.set_options",
+            "ui.appBarCustomize",
+            "ui.assistant",
+            "ui.dialog_ok",
+            "ui.palette",
+            "ui.toggle_visibility",
+            "view.apply",
+            "view.back",
+            "view.bottom",
+            "view.browser",
+            "view.fit",
+            "view.front",
+            "view.grid",
+            "view.ground_shadow",
+            "view.home",
+            "view.isometric",
+            "view.left",
+            "view.level",
+            "view.navigate",
+            "view.navigation_bar",
+            "view.next_tab",
+            "view.normal_to",
+            "view.orbit_mode",
+            "view.pan_mode",
+            "view.parts_library",
+            "view.perspective",
+            "view.pick",
+            "view.previous_tab",
+            "view.render_browser",
+            "view.render_dock",
+            "view.render_focus",
+            "view.render_frame",
+            "view.render_inspector",
+            "view.render_live",
+            "view.render_select",
+            "view.render_stage",
+            "view.review",
+            "view.right",
+            "view.set_compass",
+            "view.shots_strip",
+            "view.spin",
+            "view.status_details",
+            "view.status_items",
+            "view.timeline",
+            "view.tool",
+            "view.tool.zoom",
+            "view.top",
+            "view.visual_style",
+            "view.wireframe",
+            "view.zoom_mode",
+        ];
+        let mut reviewed = 0;
+        for spec in solidcraft_engine_app::command_specs() {
+            let id = spec.id;
+            let area = id.split('.').next().unwrap_or(id);
+            if spec.undoable || reads_only(id) || OTHER_AREAS.contains(&area) {
+                continue;
+            }
+            for reach in [Reach::AppOnly, Reach::OwnFiles] {
+                let verdict = request_as("engine.execute", &json!({"command": id, "params": {}}), 5, reach);
+                let expected = if WINDOW_ONLY.contains(&id) || matches!(id, "settings.profile.export" | "layout.get") {
+                    runs(&verdict)
+                } else {
+                    matches!(verdict, Verdict::Refuse(_))
+                };
+                assert!(
+                    expected,
+                    "{id} ({reach:?}): {verdict:?}. Does it change the app's settings? Then refuse it in `changes_the_app`, else list it here"
+                );
+            }
+            reviewed += 1;
+        }
+        assert!(reviewed > WINDOW_ONLY.len(), "found {reviewed}");
+    }
+
     /// #29607: the agent's tools watch the design over `control.subscribe`; it reads only, with
     /// either reach, and its params are named fields like every other request's.
     #[test]
@@ -1254,6 +1593,7 @@ mod tests {
             ("file.send_to_slicer", json!({"slicer": "prusa"})),
             ("file.send_to_app", json!({"target": "viewer"})),
             ("render.export", json!({})),
+            ("settings.profile.delete", json!({"name": "Test"})),
         ];
         let same = |a: &Verdict, b: &Verdict| std::mem::discriminant(a) == std::mem::discriminant(b);
         for (id, params) in &protected {
