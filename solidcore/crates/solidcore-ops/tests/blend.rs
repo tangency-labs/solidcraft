@@ -45247,3 +45247,129 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// #38700: a prism with a draft of up to 1 degree, its uprights rounded and its top rim
+/// chamfered, then a small round along the edge between the chamfer and the wall. The straight
+/// rounds and the corner rounds meet in end sections that run from rail to rail, and at each
+/// rail a line only touches an arc. The trace of a section leaves both surfaces across that
+/// rail and ends there; run on, it left the solid open.
+///
+/// The section between the wall and the chamfer turns by half of the wall's turn to the top,
+/// `t = (90 + draft) / 2` degrees, so the round takes off `r² (tan(t / 2) - t / 2)` along the
+/// rim, within 1 % for its sections' centroids lying inside the rim.
+#[test]
+fn a_small_round_beside_a_chamfer_on_a_slightly_drafted_prism_builds() {
+    all_fixes();
+    // the half sizes of a rectangle, or a hexagon's apothem
+    for (half, height, draft, upright, chamfer, r, faces) in [
+        ([50.0, 35.0], 8.0, -0.25_f64, 5.0, 0.8, 0.36, 26),
+        ([30.0, 35.0], 10.0, 1.0, 6.0, 1.0, 0.45, 26),
+        ([0.0, 30.0], 8.0, 0.5, 7.5, 0.8, 0.36, 38),
+        // builds in the second try, and there only without the stops at knot lines
+        ([50.0, 30.0], 15.0, 1.0, 5.0, 1.5, 0.6075, 26),
+        ([50.0, 30.0], 15.0, 1.0, 5.0, 1.5, 0.6615, 26),
+    ] {
+        let what = format!("{half:?} draft {draft} round {r}");
+        let draft = draft.to_radians();
+        let b = half[1];
+        let corners: Vec<[f64; 2]> = if half[0] > 0.0 {
+            let a = half[0];
+            vec![[a, -b], [a, b], [-a, b], [-a, -b]]
+        } else {
+            let s = b / 3.0_f64.sqrt();
+            vec![
+                [s, -b],
+                [2.0 * s, 0.0],
+                [s, b],
+                [-s, b],
+                [-2.0 * s, 0.0],
+                [-s, -b],
+            ]
+        };
+        let n = corners.len();
+        let at = |i: usize| {
+            let [x, y] = corners[i % n];
+            [x, y, 0.0]
+        };
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect();
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            height,
+            -draft,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        // the corners at height z: each moved out by z tan(draft) square to both walls
+        let corner = |i: usize, z: f64| {
+            let [x, y] = corners[i];
+            let out = z * det::tan(draft);
+            if half[0] > 0.0 {
+                [x + out * x.signum(), y + out * y.signum(), z]
+            } else {
+                [x * (1.0 + out / b), y * (1.0 + out / b), z]
+            }
+        };
+        let uprights: Vec<_> = (0..n)
+            .map(|i| edge_at(&body, corner(i, height / 2.0)))
+            .collect();
+        blend(
+            &body,
+            Blend::Round,
+            &uprights,
+            &[upright],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let rim = |y: f64, z: f64| {
+            tangent_chain(
+                &body,
+                None,
+                &[edge_at(&body, [0.0, y, z])],
+                &[],
+                2.0_f64.to_radians(),
+            )
+            .unwrap()
+            .members
+        };
+        let front = |z: f64| -(b + z * det::tan(draft));
+        let top = rim(front(height), height);
+        blend(
+            &body,
+            Blend::Chamfer,
+            &top,
+            &[chamfer],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let before = volume(&body);
+        let z = height - chamfer * det::cos(draft);
+        let edges = rim(front(z), z);
+        blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(body.solid_count().unwrap(), 1, "{what}");
+        let (record, _) = body.to_record().unwrap();
+        assert_eq!(record.faces.len(), faces, "{what}");
+        let turn = (PI / 2.0 + draft) / 2.0;
+        let sharp: f64 = (0..n)
+            .map(|i| {
+                let ([x, y, _], [u, v, _]) = (corner(i, z), corner((i + 1) % n, z));
+                det::hypot(u - x, v - y)
+            })
+            .sum();
+        let sides = f64::from(u8::try_from(n).unwrap());
+        let along = sharp - upright * (2.0 * sides * det::tan(PI / sides) - 2.0 * PI);
+        let want = r * r * (det::tan(turn / 2.0) - turn / 2.0) * along;
+        let took = before - volume(&body);
+        assert!(rel(took, want) < 0.01, "{what}: {took} against {want}");
+    }
+}

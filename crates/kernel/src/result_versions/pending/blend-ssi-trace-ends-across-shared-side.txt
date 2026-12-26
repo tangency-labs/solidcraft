@@ -1,0 +1,1 @@
+blend: a round or chamfer that is refused, where a surface intersection trace ran on past a point it left across two boundaries that only touch, is built again with such a trace ended there

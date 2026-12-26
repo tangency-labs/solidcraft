@@ -312,18 +312,20 @@ const _: () = {
 };
 
 /// Whether a trace that stops just short of the boundary point it was to end on is closed onto
-/// it (not upstream, tangency-labs/solidcraft#36057), and whether one was left short that could
-/// be. A clone notes into the same record, so what an operation's worker threads trace is known
-/// to the caller that made it.
+/// it (not upstream, tangency-labs/solidcraft#36057), and one that leaves across a side of both
+/// surfaces' domains where the two sides only touch ends there (#38700); and whether one was left
+/// that could be. A clone notes into the same record, so what an operation's worker threads trace
+/// is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TraceEnds {
-    /// Such a trace is closed onto its end point; else it is left as it is, and noted.
+    /// Such a trace is closed onto its end point or ends there; else it is left as it is, and noted.
     pub(crate) closed: bool,
     left_short: Arc<AtomicBool>,
 }
 
 impl TraceEnds {
-    /// Notes that a trace was left short of the end point it could be closed onto.
+    /// Notes that a trace was left short of the end point it could be closed onto, or ran on past
+    /// the one it could end in.
     pub(crate) fn note_left_short(&self) {
         self.left_short.store(true, Ordering::Relaxed);
     }
@@ -4029,8 +4031,10 @@ impl Kernel {
     }
 
     /// Runs `f` with every trace that stops just short of the boundary point it was to end on
-    /// closed onto it (`closed`) or left as it is, and gives with its result whether one was left
-    /// short; then restores the previous mode (tangency-labs/solidcraft#36057).
+    /// closed onto it, and every trace that leaves across a side of both surfaces' domains where
+    /// the two sides only touch ended there (`closed`), or both left as they are, and gives with
+    /// its result whether one was left; then restores the previous mode
+    /// (tangency-labs/solidcraft#36057, tangency-labs/solidcraft#38700).
     pub fn with_trace_ends_closed<T>(
         &mut self,
         closed: bool,

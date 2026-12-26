@@ -683,3 +683,79 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
         assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
     }
 }
+
+/// A refused blend's second try ([`or_with_trace_ends_closed`], #38700) that starts at all: the
+/// first is refused with a trace left short.
+fn left_short_then<T>(refusal: &Error, second: impl Fn() -> Result<T>) -> (Result<T>, usize) {
+    let tries = std::cell::Cell::new(0);
+    let made = or_with_trace_ends_closed(|| {
+        tries.set(tries.get() + 1);
+        if in_closed_try() {
+            return second();
+        }
+        TRACE_TRY.with(|c| c.set(TraceTry::LeftShort));
+        Err(refusal.clone())
+    });
+    assert_eq!(trace_try(), TraceTry::Outside);
+    (made, tries.get())
+}
+
+#[test]
+fn a_second_try_comes_only_after_a_refusal_it_can_cure() {
+    for refusal in [
+        Error::NotSolid,
+        Error::NotSolidBecause(crate::SolidTest::Invalid),
+    ] {
+        assert!(matches!(left_short_then(&refusal, || Ok(7)), (Ok(7), 2)));
+    }
+    let (made, tries) = left_short_then(&Error::NoRoom, || Ok(7));
+    assert!(matches!(made, Err(Error::NoRoom)) && tries == 1);
+}
+
+/// It spends its work and no more, and the first refusal stands; a cancellation of the caller's
+/// ends it at once, and is the answer.
+#[test]
+fn a_second_try_ends_with_its_work_or_a_cancellation() {
+    let checks = std::cell::Cell::new(0_u64);
+    let until_stopped = || {
+        while !crate::cancel::is_cancelled() {
+            checks.set(checks.get() + 1);
+        }
+        Err::<(), _>(Error::Cancelled)
+    };
+    let (made, _) = left_short_then(&Error::NotSolid, until_stopped);
+    assert!(matches!(made, Err(Error::NotSolid)), "{made:?}");
+    assert_eq!(checks.get(), CLOSED_TRY_POLLS);
+
+    checks.set(0);
+    let caller = crate::cancel::CancelToken::new();
+    let (made, _) = crate::cancel::within(&caller, || {
+        left_short_then(&Error::NotSolid, || {
+            caller.cancel();
+            until_stopped()
+        })
+    });
+    assert!(matches!(made, Err(Error::Cancelled)), "{made:?}");
+    assert_eq!(checks.get(), 0);
+}
+
+/// Of the retries inside a blend only the one at a looser tolerance runs in the second try of one
+/// whose traces stopped on no knot line.
+#[test]
+fn a_second_try_starts_only_the_retries_it_needs() {
+    let runs = std::cell::Cell::new(0);
+    let blend = || -> Result<Blended> {
+        or_without_knot_stops(|| {
+            or_split_at_crossings(|| {
+                with_joint_sides(|_| {
+                    runs.set(runs.get() + 1);
+                    note_wall_roll();
+                    (Err(Error::NotSolid), true)
+                })
+            })
+        })
+    };
+    let (made, tries) = left_short_then(&Error::NotSolid, blend);
+    assert!(matches!(made, Err(Error::NotSolid)) && tries == 2);
+    assert_eq!(runs.get(), 2, "at the tolerance and at the looser one");
+}

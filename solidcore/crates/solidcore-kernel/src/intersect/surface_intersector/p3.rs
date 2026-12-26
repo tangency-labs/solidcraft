@@ -360,9 +360,10 @@ fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
 /// touch are apart by more than the tolerance.
 const SHARED_SIDE_STEP: f64 = 1.0 / 32.0;
 
-/// The least sine of the angle at which two surfaces' sides count as crossing in a point
-/// ([`shared_boundary_end`]), 5.7 degrees: two circles that touch within the tolerance still
-/// meet at the square root of tolerance over radius (0.03 at 4e-5 on a radius of 0.1).
+/// The least sine of the angle at which two surfaces' sides, or a trace and a side, count as
+/// crossing in a point ([`shared_boundary_end`]), 5.7 degrees: two circles that touch within the
+/// tolerance still meet at the square root of tolerance over radius (0.03 at 4e-5 on a radius of
+/// 0.1).
 const SIDES_CROSS_SINE: f64 = 0.1;
 
 /// The unit tangent at `uv` of the side of `surface`'s domain that runs through it, along v
@@ -402,8 +403,15 @@ fn side_tangent(k: &Kernel, surface: &Surface, uv: Point2, along_v: bool) -> Res
 /// circles that only touch there are no shared boundary, and the trace runs on. Where the
 /// sides cross (a round's rail that ends on the edge of the wall it runs into, on a thickened
 /// loft, #36577), the trace goes through the point where they do and runs along at most one of
-/// them, so it leaves the domain of the other there: the corner is its end. The end is that
-/// point, with both surfaces' parameters and `prev`'s tangent, the branch the trace is on (at
+/// them, so it leaves the domain of the other there: the corner is its end.
+///
+/// With [`Kernel::with_trace_ends_closed`], a trace that leaves across two sides that only touch
+/// ends there too: the end section of a round along a straight edge and the round of the corner
+/// after it, whose rails, a line and an arc, touch where the edge turns, leaves both domains
+/// there (#38700). Without, it runs on and is noted; one that only grazes them always runs on.
+///
+/// The end is that point, or, in that mode, the end the trace was given where that is within ten
+/// times `tol` of it, with both surfaces' parameters and `prev`'s tangent, the branch the trace is on (at
 /// the junction the surfaces' normals are parallel and give none), as at a junction of two
 /// traced branches ([`super::p4`]'s `end_on_previous_tangent`, #26766). `None` otherwise.
 ///
@@ -509,9 +517,18 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             // (a round's contact edge on the cylinder it leaves, #15417's G2 joins) is a curve
             // the trace may run beside, not an end
             let mut on_other_side = false;
+            let own = side_tangent(k, surface, side, out.x != 0.0)?;
+            // whether the trace leaves across this side, rather than grazes it
+            let trace = if tangent_there {
+                tangent
+            } else {
+                next_tsp.crv_deriv()
+            };
+            let leaves = own
+                .zip(trace.unitize().ok())
+                .is_some_and(|(own, trace)| own.cross(trace).length() > SIDES_CROSS_SINE);
             // whether one of them crosses this side there, rather than runs along or touches it
             let mut crosses = false;
-            let own = side_tangent(k, surface, side, out.x != 0.0)?;
             for (q, across) in sides_of(&other_domain, other_uv).into_iter().zip(outward) {
                 if ignored(other.evaluate_point(k, q))?.is_none_or(|q| q.distance(on_side) > tol) {
                     continue;
@@ -527,7 +544,8 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             // and the side runs on along it: two sides that only touch at this point (a round's
             // foot circle that just reaches the foot of the boss beside it) are no boundary the
             // surfaces share, and the trace crosses there
-            let mut runs_on = crosses;
+            let ends_across = k.caches.trace_ends.closed;
+            let mut runs_on = crosses || (leaves && ends_across);
             for step in [-SHARED_SIDE_STEP, SHARED_SIDE_STEP] {
                 if runs_on {
                     break;
@@ -563,12 +581,23 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                 }
             }
             if !runs_on {
+                if leaves {
+                    k.caches.trace_ends.note_left_short();
+                }
                 continue;
             }
-            let uvs = match s {
+            // a trace with a given end ends on it: on surfaces this near tangent the step reaches
+            // the side a little beside it, and an end there leaves the edges apart
+            let given = match v.intersector().end_point {
+                Some(id) if ends_across => Some(v.intersector().point(id)?),
+                _ => None,
+            }
+            .filter(|end| end.crv_pos().distance(on_side) <= 10.0 * tol)
+            .map(|end| [end.uv_pos(SrfIndex::First), end.uv_pos(SrfIndex::Second)]);
+            let uvs = given.unwrap_or(match s {
                 SrfIndex::First => [side, other_uv],
                 SrfIndex::Second => [other_uv, side],
-            };
+            });
             let mut end_tsp = TsectPnt::zeroed();
             end_tsp.point_type = IntersectionPointType::Unknown;
             if ignored(v.compute_point_values(k, uvs, &mut end_tsp, Some(&prev_tsp), None))?
