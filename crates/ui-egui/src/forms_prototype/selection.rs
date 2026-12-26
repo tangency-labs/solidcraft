@@ -28,34 +28,24 @@ fn edge(a: usize, b: usize) -> Element {
     Element::Edge([a.min(b), a.max(b)])
 }
 fn graph(faces: &[Vec<usize>], element: Element) -> Option<Graph> {
-    let mut uses: BTreeMap<Element, Vec<usize>> = BTreeMap::new();
-    for (id, face) in faces.iter().enumerate() {
-        for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
-            uses.entry(edge(a, b)).or_default().push(id);
-        }
-    }
+    let topology = Topology::new(faces);
     let mut out = Graph::new();
     match element {
         Element::Surface => {
             out.entry(Element::Surface).or_default();
         }
         Element::Vertex(_) => {
-            for e in uses.keys() {
+            for e in topology.uses.keys() {
                 if let Element::Edge([a, b]) = *e {
                     connect(&mut out, Element::Vertex(a), Element::Vertex(b));
                 }
             }
         }
         Element::Edge(_) => {
-            let mut incident: BTreeMap<usize, Vec<Element>> = BTreeMap::new();
-            for &e in uses.keys() {
+            for &e in topology.uses.keys() {
                 out.entry(e).or_default();
-                if let Element::Edge([a, b]) = e {
-                    incident.entry(a).or_default().push(e);
-                    incident.entry(b).or_default().push(e);
-                }
             }
-            for neighbors in incident.values() {
+            for neighbors in topology.edges_at.values() {
                 if neighbors.len() > 64 {
                     return None;
                 }
@@ -70,8 +60,9 @@ fn graph(faces: &[Vec<usize>], element: Element) -> Option<Graph> {
             for (id, _) in faces.iter().enumerate().filter(|(_, f)| !f.is_empty()) {
                 out.entry(Element::Face(id)).or_default();
             }
-            for ids in uses.values().filter(|ids| ids.len() == 2) {
-                if let (Some(&a), Some(&b)) = (ids.first(), ids.get(1)) {
+            for ids in topology.uses.values().filter(|ids| ids.len() == 2) {
+                let mut ids = ids.iter();
+                if let (Some(&a), Some(&b)) = (ids.next(), ids.next()) {
                     connect(&mut out, Element::Face(a), Element::Face(b));
                 }
             }
@@ -107,18 +98,73 @@ fn range(faces: &[Vec<usize>], first: Element, last: Element) -> Option<BTreeSet
     let total = *a.get(&last)?;
     Some(a.into_iter().filter_map(|(node, d)| b.get(&node).is_some_and(|r| d + r == total).then_some(node)).collect())
 }
-fn edge_loop(faces: &[Vec<usize>], seed: Element) -> BTreeSet<Element> {
-    let mut uses: BTreeMap<Element, BTreeSet<usize>> = BTreeMap::new();
-    let mut incident: BTreeMap<usize, BTreeSet<Element>> = BTreeMap::new();
-    for (id, face) in faces.iter().enumerate() {
-        for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
-            let e = edge(a, b);
-            uses.entry(e).or_default().insert(id);
-            incident.entry(a).or_default().insert(e);
-            incident.entry(b).or_default().insert(e);
+/// The cage's adjacency, for loop, ring, grow, shrink and next: which faces use each edge, and
+/// which edges meet at each point. Combinatorial only; no coordinates.
+struct Topology<'a> {
+    faces: &'a [Vec<usize>],
+    uses: BTreeMap<Element, BTreeSet<usize>>,
+    edges_at: BTreeMap<usize, BTreeSet<Element>>,
+}
+impl<'a> Topology<'a> {
+    fn new(faces: &'a [Vec<usize>]) -> Self {
+        let mut topology = Self { faces, uses: BTreeMap::new(), edges_at: BTreeMap::new() };
+        for (id, face) in faces.iter().enumerate() {
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
+                let e = edge(a, b);
+                topology.uses.entry(e).or_default().insert(id);
+                topology.edges_at.entry(a).or_default().insert(e);
+                topology.edges_at.entry(b).or_default().insert(e);
+            }
+        }
+        topology
+    }
+    /// The edge that continues `e`'s loop through its point `v`: the one edge at `v` that shares
+    /// no face with `e`. None at a pole, a border corner or a T.
+    fn loop_step(&self, e: Element, v: usize) -> Option<Element> {
+        let faces = self.uses.get(&e)?;
+        let mut candidates =
+            self.edges_at.get(&v)?.iter().copied().filter(|other| *other != e && self.uses.get(other).is_some_and(|f| f.is_disjoint(faces)));
+        let next = candidates.next()?;
+        candidates.next().is_none().then_some(next)
+    }
+    /// The edge across four-sided `face` from `e`; none on a face of any other size.
+    fn across(&self, face: usize, e: Element) -> Option<Element> {
+        let &[p0, p1, p2, p3] = self.faces.get(face)?.as_slice() else { return None };
+        let opposite = [(p0, p1, p2, p3), (p1, p2, p3, p0), (p2, p3, p0, p1), (p3, p0, p1, p2)]
+            .into_iter()
+            .find_map(|(a, b, c, d)| (edge(a, b) == e).then(|| edge(c, d)))?;
+        (opposite != e).then_some(opposite)
+    }
+    /// The face on the other side of `e` from `face`; none at a border or a seam of three faces.
+    fn beyond(&self, e: Element, face: usize) -> Option<usize> {
+        let faces = self.uses.get(&e).filter(|faces| faces.len() == 2 && faces.contains(&face))?;
+        faces.iter().copied().find(|&other| other != face)
+    }
+    /// Neighbours of one kind: points joined by an edge, edges that meet at a point, faces that
+    /// share an edge no third face uses (as Select Connected, ring and next see them).
+    fn neighbours(&self, element: Element) -> BTreeSet<Element> {
+        match element {
+            Element::Vertex(v) => self
+                .edges_at
+                .get(&v)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| if let Element::Edge([a, b]) = *e { Some(Element::Vertex(if a == v { b } else { a })) } else { None })
+                .collect(),
+            Element::Edge(ends) => {
+                ends.iter().flat_map(|p| self.edges_at.get(p).into_iter().flatten().copied()).filter(|other| *other != element).collect()
+            }
+            Element::Face(id) => {
+                let Some(face) = self.faces.get(id) else { return BTreeSet::new() };
+                let sides = face.iter().zip(face.iter().cycle().skip(1)).take(face.len()).map(|(&a, &b)| edge(a, b));
+                sides.filter_map(|side| self.beyond(side, id)).map(Element::Face).collect()
+            }
+            Element::Surface => BTreeSet::new(),
         }
     }
-    if !uses.contains_key(&seed) {
+}
+fn edge_loop(topology: &Topology, seed: Element) -> BTreeSet<Element> {
+    if !topology.uses.contains_key(&seed) {
         return BTreeSet::new();
     }
     let mut selected = BTreeSet::new();
@@ -128,23 +174,230 @@ fn edge_loop(faces: &[Vec<usize>], seed: Element) -> BTreeSet<Element> {
             continue;
         }
         if let Element::Edge(vertices) = e {
-            for v in vertices {
-                let candidates: Vec<_> = incident
-                    .get(&v)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|other| *other != e && uses.get(&e).zip(uses.get(other)).is_some_and(|(a, b)| a.is_disjoint(b)))
-                    .collect();
-                if candidates.len() == 1
-                    && let Some(&next) = candidates.first()
-                {
-                    pending.push(next);
-                }
-            }
+            pending.extend(vertices.into_iter().filter_map(|v| topology.loop_step(e, v)));
         }
     }
     selected
+}
+/// The edges across each four-sided face from `seed`, both ways, up to a face of another size, a
+/// border, a seam of three faces, or back at `seed`.
+fn edge_ring(topology: &Topology, seed: Element) -> BTreeSet<Element> {
+    let Some(start) = topology.uses.get(&seed) else { return BTreeSet::new() };
+    let mut ring = BTreeSet::from([seed]);
+    for &first in start {
+        let (mut e, mut face) = (seed, first);
+        // Every step adds an edge, so the walk ends within the cage's edge count.
+        while let Some(next) = topology.across(face, e)
+            && ring.insert(next)
+        {
+            let Some(other) = topology.beyond(next, face) else { break };
+            (e, face) = (next, other);
+        }
+    }
+    ring
+}
+/// Grow by one layer of neighbours of each kind ([`Topology::neighbours`]), within `selectable`.
+fn grow(topology: &Topology, selected: &BTreeSet<Element>, selectable: &BTreeSet<Element>) -> BTreeSet<Element> {
+    let mut out = selected.clone();
+    let mut points = BTreeSet::new();
+    for &element in selected {
+        match element {
+            Element::Vertex(_) | Element::Face(_) => out.extend(topology.neighbours(element).into_iter().filter(|n| selectable.contains(n))),
+            Element::Edge(ends) => points.extend(ends),
+            Element::Surface => {}
+        }
+    }
+    // Through the touched points once each, so a star point is not walked once per edge.
+    let edges = points.iter().flat_map(|p| topology.edges_at.get(p).into_iter().flatten().copied());
+    out.extend(edges.filter(|n| selectable.contains(n)));
+    out
+}
+/// Shrink by one layer: drop each selected point, edge or face that has a selectable neighbour of
+/// its kind outside the selection. A neighbour nobody can select doesn't count.
+fn shrink(topology: &Topology, selected: &BTreeSet<Element>, selectable: &BTreeSet<Element>) -> BTreeSet<Element> {
+    let outside = |n: &Element| selectable.contains(n) && !selected.contains(n);
+    // Whether a point has an unselected edge at it, once per point: the edge itself is selected,
+    // so the answer is the same for every selected edge there.
+    let mut open: BTreeMap<usize, bool> = BTreeMap::new();
+    selected
+        .iter()
+        .copied()
+        .filter(|&element| match element {
+            Element::Vertex(_) | Element::Face(_) => !topology.neighbours(element).iter().any(outside),
+            Element::Edge(ends) => {
+                !ends.iter().any(|&p| *open.entry(p).or_insert_with(|| topology.edges_at.get(&p).into_iter().flatten().any(outside)))
+            }
+            Element::Surface => true,
+        })
+        .collect()
+}
+/// Why Select Next did nothing.
+#[derive(Debug, PartialEq, Eq)]
+enum NextError {
+    /// The last pick doesn't have exactly one selected neighbour in a loop or ring to come from.
+    Direction,
+    /// The loop or ring stops here, or its next element is already selected.
+    End,
+}
+/// The next element of the loop or ring that runs from the one selected neighbour of `last`
+/// through `last`: a point loop, an edge loop or ring, or a face loop.
+fn next_step(topology: &Topology, selected: &BTreeSet<Element>, last: Element) -> Result<Element, NextError> {
+    // Each neighbour paired with the element on `last`'s far side, when there is one.
+    let mut options: Vec<(Element, Option<Element>)> = Vec::new();
+    match last {
+        Element::Vertex(v) => {
+            for &e in topology.edges_at.get(&v).into_iter().flatten() {
+                let Element::Edge([a, b]) = e else { continue };
+                let from = Element::Vertex(if a == v { b } else { a });
+                let to = topology.loop_step(e, v).and_then(|next| match next {
+                    Element::Edge([c, d]) => Some(Element::Vertex(if c == v { d } else { c })),
+                    _ => None,
+                });
+                options.push((from, to));
+            }
+        }
+        Element::Edge([a, b]) => {
+            for (here, there) in [(a, b), (b, a)] {
+                if let Some(from) = topology.loop_step(last, here) {
+                    options.push((from, topology.loop_step(last, there)));
+                }
+            }
+            let faces: Vec<_> = topology.uses.get(&last).into_iter().flatten().copied().collect();
+            for &face in &faces {
+                if let Some(from) = topology.across(face, last) {
+                    let other = topology.beyond(last, face);
+                    options.push((from, other.and_then(|other| topology.across(other, last))));
+                }
+            }
+        }
+        Element::Face(id) => {
+            let face = topology.faces.get(id).ok_or(NextError::Direction)?;
+            for (&p, &q) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
+                let shared = edge(p, q);
+                if let Some(from) = topology.beyond(shared, id) {
+                    let far = topology.across(id, shared).and_then(|opposite| topology.beyond(opposite, id));
+                    options.push((Element::Face(from), far.map(Element::Face)));
+                }
+            }
+        }
+        Element::Surface => {}
+    }
+    let mut coming = options.into_iter().filter(|(from, _)| selected.contains(from));
+    let (Some((_, to)), None) = (coming.next(), coming.next()) else { return Err(NextError::Direction) };
+    to.filter(|next| !selected.contains(next)).ok_or(NextError::End)
+}
+/// Replace each kind present in `selected` by the selectable elements of that kind it lacks.
+fn invert(selected: &BTreeSet<Element>, selectable: &BTreeSet<Element>) -> BTreeSet<Element> {
+    let kinds: BTreeSet<_> = selected.iter().map(|&e| kind(e)).collect();
+    selectable.iter().copied().filter(|e| kinds.contains(&kind(*e)) && !selected.contains(e)).collect()
+}
+/// What a click could select in the open Form: the accepted CAD fit's own identities, or while
+/// that is being fitted, the cage's points, edges and faces as Select All finds them.
+fn selectable(app: &SolveApp) -> BTreeSet<Element> {
+    let Some(form) = &app.session.forms_prototype else { return BTreeSet::new() };
+    if let Some(allowed) = live_cad::selection_allowed(app)
+        && let Some(logical) = live_cad::selection_geometry(app).and_then(|exact| exact.logical.as_ref().ok())
+    {
+        return allowed.iter().copied().filter(|&element| logical.admits(element)).collect();
+    }
+    let points = form.logical.faces.iter().flatten().copied().filter(|&id| form.selectable_control(id) && live_cad::handle_available(app, id));
+    let mut out: BTreeSet<_> = points.map(Element::Vertex).collect();
+    out.extend(logical_edges(&form.logical.faces));
+    out.extend(form.surface.boundaries.iter().map(|(e, _)| edge(e[0], e[1])));
+    if form.profile.is_some() {
+        out.insert(Element::Surface);
+    } else {
+        out.extend(form.logical.faces.iter().enumerate().filter(|(_, f)| !f.is_empty()).map(|(id, _)| Element::Face(id)));
+    }
+    out
+}
+/// The steps of the panel's selection row; Loop is also an edge's double-click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    Loop,
+    Ring,
+    Next,
+    Connected,
+    Grow,
+    Shrink,
+    Invert,
+}
+/// Apply one selection step. It changes only the selection, never the Form.
+pub(super) fn apply(app: &mut SolveApp, step: Step) {
+    let Some(form) = &app.session.forms_prototype else { return };
+    let topology = Topology::new(&form.logical.faces);
+    let selected = &app.forms_prototype.elements;
+    let mut last = None;
+    let next = match step {
+        Step::Loop | Step::Ring => {
+            let mut covered = BTreeSet::new();
+            for &e in selected.iter().filter(|e| matches!(e, Element::Edge(_))) {
+                if !covered.contains(&e) {
+                    covered.extend(if step == Step::Loop { edge_loop(&topology, e) } else { edge_ring(&topology, e) });
+                }
+            }
+            // The loop keeps its old reach; a ring adds only what a click could pick.
+            let selectable = (step == Step::Ring).then(|| selectable(app));
+            selected.iter().copied().chain(covered.into_iter().filter(|e| selectable.as_ref().is_none_or(|s| s.contains(e)))).collect()
+        }
+        Step::Connected => {
+            let mut out = selected.clone();
+            for category in 0..3 {
+                let seeds: Vec<_> = selected.iter().copied().filter(|e| kind(*e) == category).collect();
+                let Some(&first) = seeds.first() else { continue };
+                let Some(graph) = graph(&form.logical.faces, first) else { continue };
+                let mut covered = BTreeSet::new();
+                for seed in seeds {
+                    if !covered.contains(&seed) {
+                        covered.extend(distances(&graph, seed).into_keys());
+                    }
+                }
+                out.extend(covered);
+            }
+            out
+        }
+        Step::Grow => grow(&topology, selected, &selectable(app)),
+        Step::Shrink => shrink(&topology, selected, &selectable(app)),
+        // As Invert Selection elsewhere: nothing selected, nothing to invert.
+        Step::Invert => {
+            let selectable = selectable(app);
+            // With no face pickable, picked faces stay and only the other kinds invert. That is a
+            // profiled Form while it is fitted (the whole surface stands in for its cells) and an
+            // accepted fit whose native faces map to no cage face; inverting would drop them.
+            let is_face = |e: &Element| matches!(e, Element::Face(_));
+            if selectable.iter().any(is_face) {
+                invert(selected, &selectable)
+            } else {
+                let (faces, rest): (BTreeSet<_>, BTreeSet<_>) = selected.iter().copied().partition(is_face);
+                faces.into_iter().chain(invert(&rest, &selectable)).collect()
+            }
+        }
+        Step::Next => {
+            let found = active(app).ok_or(NextError::Direction).and_then(|from| next_step(&topology, selected, from));
+            match found.and_then(|next| if selectable(app).contains(&next) { Ok(next) } else { Err(NextError::End) }) {
+                Ok(next) => {
+                    last = Some(next);
+                    selected.iter().copied().chain([next]).collect()
+                }
+                Err(error) => {
+                    let message = match error {
+                        NextError::Direction => tr!(app, "forms.prototype.select_next_direction"),
+                        NextError::End => tr!(app, "forms.prototype.select_next_end"),
+                    };
+                    app.set_status(message.to_owned(), false);
+                    return;
+                }
+            }
+        }
+    };
+    if next != app.forms_prototype.elements {
+        app.forms_prototype.elements = next;
+        app.forms_prototype.pivot = None;
+    }
+    sync(app);
+    if let Some(last) = last {
+        activate(app, last);
+    }
 }
 pub(super) fn pressed(app: &mut SolveApp, hit: Element, shift: bool) {
     if let Some(form) = &app.session.forms_prototype {
@@ -250,35 +503,6 @@ pub(super) fn grow_on_net(app: &mut SolveApp, growth: NetGrowth) {
         NetGrowth::Region => source.region(&picked),
     };
     app.forms_prototype.elements = grown.into_iter().map(Element::Vertex).collect();
-    app.forms_prototype.pivot = None;
-    sync(app);
-}
-pub(super) fn expand(app: &mut SolveApp, connected: bool) {
-    let Some(form) = &app.session.forms_prototype else { return };
-    let mut selected = app.forms_prototype.elements.clone();
-    if connected {
-        for category in 0..3 {
-            let seeds: Vec<_> = app.forms_prototype.elements.iter().copied().filter(|e| kind(*e) == category).collect();
-            let Some(&first) = seeds.first() else { continue };
-            let Some(graph) = graph(&form.logical.faces, first) else { continue };
-            let mut covered = BTreeSet::new();
-            for seed in seeds {
-                if !covered.contains(&seed) {
-                    covered.extend(distances(&graph, seed).into_keys());
-                }
-            }
-            selected.extend(covered);
-        }
-    } else {
-        let mut covered = BTreeSet::new();
-        for &e in &app.forms_prototype.elements {
-            if matches!(e, Element::Edge(_)) && !covered.contains(&e) {
-                covered.extend(edge_loop(&form.logical.faces, e));
-            }
-        }
-        selected.extend(covered);
-    }
-    app.forms_prototype.elements = selected;
     app.forms_prototype.pivot = None;
     sync(app);
 }
@@ -1335,9 +1559,319 @@ mod tests {
         assert_eq!(selected.len(), 16);
         let selected = range(&faces, Element::Face(0), Element::Face(8)).unwrap();
         assert_eq!(selected.len(), 9);
-        assert_eq!(edge_loop(&faces, edge(1, 5)).len(), 3);
+        assert_eq!(edge_loop(&Topology::new(&faces), edge(1, 5)).len(), 3);
         assert!(range(&faces, Element::Vertex(0), Element::Face(0)).is_none());
         let graph = graph(&faces, edge(0, 1)).unwrap();
         assert_eq!(distances(&graph, edge(0, 1)).len(), 24);
+    }
+
+    /// An n by n sheet of quads: point (i, j) is j * (n + 1) + i, face (i, j) is j * n + i.
+    fn sheet(n: usize) -> Vec<Vec<usize>> {
+        let p = |i: usize, j: usize| j * (n + 1) + i;
+        (0..n).flat_map(|j| (0..n).map(move |i| vec![p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1)])).collect()
+    }
+    /// A unit box: bottom 0 1 2 3, top 4 5 6 7 above them; bottom, top, front, right, back, left.
+    fn cube() -> Vec<Vec<usize>> {
+        vec![vec![0, 3, 2, 1], vec![4, 5, 6, 7], vec![0, 1, 5, 4], vec![1, 2, 6, 5], vec![2, 3, 7, 6], vec![3, 0, 4, 7]]
+    }
+    /// Five quads round a star point 0 of valence five: spoke ends 1..=5, rim corners 6..=10.
+    fn star() -> Vec<Vec<usize>> {
+        (0..5).map(|k| vec![0, 1 + k, 6 + k, 1 + (k + 1) % 5]).collect()
+    }
+    /// Two quads stacked on the left (0 1 4 3 under 3 4 6 5) and a pentagon 1 2 7 6 4 on their
+    /// right, as tall as both: point 4 is a T.
+    fn t_point() -> Vec<Vec<usize>> {
+        vec![vec![0, 1, 4, 3], vec![3, 4, 6, 5], vec![1, 2, 7, 6, 4]]
+    }
+    /// The 3 by 3 sheet with a fin face 9 on edge 1-5, which faces 0 and 1 also use.
+    fn fin() -> Vec<Vec<usize>> {
+        let mut faces = sheet(3);
+        faces.push(vec![1, 5, 20, 21]);
+        faces
+    }
+    fn set<const N: usize>(elements: [Element; N]) -> BTreeSet<Element> {
+        elements.into_iter().collect()
+    }
+    fn points<const N: usize>(ids: [usize; N]) -> BTreeSet<Element> {
+        ids.into_iter().map(Element::Vertex).collect()
+    }
+    fn every(faces: &[Vec<usize>]) -> BTreeSet<Element> {
+        let mut out = logical_edges(faces);
+        out.extend(faces.iter().flatten().map(|&p| Element::Vertex(p)));
+        out.extend((0..faces.len()).map(Element::Face));
+        out
+    }
+
+    #[test]
+    fn edge_rings_cross_quads_both_ways_and_stop_at_borders_other_faces_and_their_start() {
+        // 3 by 3 sheet, points 0..=15 in rows of four: the row's four upright edges, and the
+        // column's four level ones.
+        let faces = sheet(3);
+        let topology = Topology::new(&faces);
+        assert_eq!(edge_ring(&topology, edge(1, 5)), set([edge(0, 4), edge(1, 5), edge(2, 6), edge(3, 7)]));
+        assert_eq!(edge_ring(&topology, edge(5, 6)), set([edge(1, 2), edge(5, 6), edge(9, 10), edge(13, 14)]));
+        // A border edge runs one way only.
+        assert_eq!(edge_ring(&topology, edge(0, 4)), set([edge(0, 4), edge(1, 5), edge(2, 6), edge(3, 7)]));
+        // Two triangles in place of face 2 stop the ring before it.
+        let mut split = sheet(3);
+        split.splice(2..3, [vec![2, 3, 7], vec![2, 7, 6]]);
+        assert_eq!(edge_ring(&Topology::new(&split), edge(1, 5)), set([edge(0, 4), edge(1, 5), edge(2, 6)]));
+        // A third face on edge 1-5 makes it a seam the ring doesn't cross.
+        assert_eq!(edge_ring(&Topology::new(&fin()), edge(0, 4)), set([edge(0, 4), edge(1, 5)]));
+        // Round the box's four sides and back to the first edge.
+        let faces = cube();
+        assert_eq!(edge_ring(&Topology::new(&faces), edge(0, 4)), set([edge(0, 4), edge(1, 5), edge(2, 6), edge(3, 7)]));
+        // Across a star point: the ring takes no notice of the valence; the loop stops there.
+        let faces = star();
+        let topology = Topology::new(&faces);
+        assert_eq!(edge_ring(&topology, edge(0, 1)), set([edge(0, 1), edge(2, 6), edge(5, 10)]));
+        assert_eq!(edge_ring(&topology, edge(1, 6)), set([edge(1, 6), edge(0, 2), edge(3, 7)]));
+        assert_eq!(edge_loop(&topology, edge(0, 1)), set([edge(0, 1)]));
+        assert!(edge_ring(&topology, edge(0, 99)).is_empty());
+        // A pentagon beside two quads: the ring from the left border stops at the pentagon, and
+        // the T where the three meet (point 4) ends both loops through it.
+        let faces = t_point();
+        let topology = Topology::new(&faces);
+        assert_eq!(edge_ring(&topology, edge(0, 3)), set([edge(0, 3), edge(1, 4)]));
+        assert_eq!(topology.loop_step(edge(3, 4), 4), None);
+        assert_eq!(topology.loop_step(edge(1, 4), 4), None);
+        assert_eq!(edge_loop(&topology, edge(3, 4)), set([edge(3, 4)]));
+    }
+
+    #[test]
+    fn grow_adds_one_layer_of_each_kind_and_shrink_takes_it_off() {
+        let faces = sheet(3);
+        let topology = Topology::new(&faces);
+        let all = every(&faces);
+        // Points: the four joined by an edge, not the diagonals.
+        let grown = grow(&topology, &points([5]), &all);
+        assert_eq!(grown, points([1, 4, 5, 6, 9]));
+        assert_eq!(shrink(&topology, &grown, &all), points([5]));
+        // Edges: the six that meet edge 5-6 at its two ends.
+        let grown = grow(&topology, &set([edge(5, 6)]), &all);
+        assert_eq!(grown, set([edge(5, 6), edge(1, 5), edge(4, 5), edge(5, 9), edge(2, 6), edge(6, 7), edge(6, 10)]));
+        assert_eq!(shrink(&topology, &grown, &all), set([edge(5, 6)]));
+        // Faces across an edge, not at a corner: the middle face of 5 by 5 grows to a cross of five.
+        let faces = sheet(5);
+        let topology = Topology::new(&faces);
+        let all = every(&faces);
+        let cross = set([Element::Face(7), Element::Face(11), Element::Face(12), Element::Face(13), Element::Face(17)]);
+        assert_eq!(grow(&topology, &set([Element::Face(12)]), &all), cross);
+        assert_eq!(shrink(&topology, &cross, &all), set([Element::Face(12)]));
+        let block: BTreeSet<_> = (1..4).flat_map(|j| (1..4).map(move |i| Element::Face(j * 5 + i))).collect();
+        assert_eq!(shrink(&topology, &block, &all), set([Element::Face(12)]));
+        // Kinds stay apart: a point and a face grow each by their own rule.
+        let mixed = grow(&topology, &set([Element::Vertex(0), Element::Face(0)]), &all);
+        assert_eq!(mixed, set([Element::Vertex(0), Element::Vertex(1), Element::Vertex(6), Element::Face(0), Element::Face(1), Element::Face(5)]));
+        // Faces don't cross a seam of three faces, as Select connected doesn't: face 0 grows
+        // only to face 3 above it, not to face 1 or the fin 9 on its seam 1-5.
+        let faces = fin();
+        let topology = Topology::new(&faces);
+        let all = every(&faces);
+        let grown = grow(&topology, &set([Element::Face(0)]), &all);
+        assert_eq!(grown, set([Element::Face(0), Element::Face(3)]));
+        assert_eq!(shrink(&topology, &grown, &all), set([Element::Face(0)]));
+        assert_eq!(grow(&topology, &set([Element::Face(9)]), &all), set([Element::Face(9)]));
+    }
+
+    #[test]
+    fn grow_and_shrink_count_only_selectable_neighbours_and_the_sheet_border_holds() {
+        let faces = sheet(3);
+        let topology = Topology::new(&faces);
+        let middle = points([5, 6, 9, 10]);
+        let all = every(&faces);
+        assert!(shrink(&topology, &middle, &all).is_empty());
+        // With only the middle four pickable (a fixed rim), nothing outside them counts.
+        assert_eq!(shrink(&topology, &middle, &middle), middle);
+        assert_eq!(grow(&topology, &points([5]), &middle), points([5, 6, 9]));
+        // The whole sheet has nothing outside it: Shrink keeps it all.
+        let faces_only: BTreeSet<_> = (0..9).map(Element::Face).collect();
+        assert_eq!(shrink(&topology, &faces_only, &all), faces_only);
+        // A whole surface has no neighbours: both steps keep it.
+        let surface = set([Element::Surface]);
+        assert_eq!(grow(&topology, &surface, &surface), surface);
+        assert_eq!(shrink(&topology, &surface, &surface), surface);
+    }
+
+    #[test]
+    fn select_next_continues_away_from_the_one_selected_neighbour() {
+        let faces = sheet(3);
+        let topology = Topology::new(&faces);
+        // Edge loop: 4-5 then 5-6 goes on to 6-7, and stops at the border after it.
+        assert_eq!(next_step(&topology, &set([edge(4, 5), edge(5, 6)]), edge(5, 6)), Ok(edge(6, 7)));
+        assert_eq!(next_step(&topology, &set([edge(4, 5), edge(5, 6), edge(6, 7)]), edge(6, 7)), Err(NextError::End));
+        // Edge ring: 1-2 then 5-6 goes on across face 4 to 9-10; picked the other way, to 1-2.
+        assert_eq!(next_step(&topology, &set([edge(1, 2), edge(5, 6)]), edge(5, 6)), Ok(edge(9, 10)));
+        assert_eq!(next_step(&topology, &set([edge(9, 10), edge(5, 6)]), edge(5, 6)), Ok(edge(1, 2)));
+        // Points along the loop of their edge, faces across the quad.
+        assert_eq!(next_step(&topology, &points([4, 5]), Element::Vertex(5)), Ok(Element::Vertex(6)));
+        assert_eq!(next_step(&topology, &points([1, 5]), Element::Vertex(5)), Ok(Element::Vertex(9)));
+        assert_eq!(next_step(&topology, &set([Element::Face(3), Element::Face(4)]), Element::Face(4)), Ok(Element::Face(5)));
+        assert_eq!(next_step(&topology, &set([Element::Face(1), Element::Face(4)]), Element::Face(4)), Ok(Element::Face(7)));
+        // No direction: a single pick, or a selected neighbour on both sides.
+        assert_eq!(next_step(&topology, &set([edge(5, 6)]), edge(5, 6)), Err(NextError::Direction));
+        assert_eq!(next_step(&topology, &set([edge(4, 5), edge(5, 6), edge(6, 7)]), edge(5, 6)), Err(NextError::Direction));
+        assert_eq!(next_step(&topology, &set([Element::Surface]), Element::Surface), Err(NextError::Direction));
+        // Two sides of face 4 meet at point 6 but don't follow on in a loop: 6-10's loop
+        // neighbours are 2-6 and 10-14, its ring neighbours 5-9 and 7-11, so no direction.
+        assert_eq!(next_step(&topology, &set([edge(5, 6), edge(6, 10)]), edge(6, 10)), Err(NextError::Direction));
+        // Triangles 2 and 3 in place of the sheet's face 2 (later faces move up one): the face
+        // loop steps from quad 1 onto triangle 3 and ends there.
+        let mut split = sheet(3);
+        split.splice(2..3, [vec![2, 3, 7], vec![2, 7, 6]]);
+        let topology = Topology::new(&split);
+        assert_eq!(next_step(&topology, &set([Element::Face(0), Element::Face(1)]), Element::Face(1)), Ok(Element::Face(3)));
+        assert_eq!(next_step(&topology, &set([Element::Face(1), Element::Face(3)]), Element::Face(3)), Err(NextError::End));
+        // Round the box's ring: three picked, the fourth is next; then it is closed.
+        let faces = cube();
+        let topology = Topology::new(&faces);
+        assert_eq!(next_step(&topology, &set([edge(0, 4), edge(1, 5), edge(2, 6)]), edge(2, 6)), Ok(edge(3, 7)));
+        // The star point is a pole: a spoke's loop has no next edge through it.
+        let faces = star();
+        let topology = Topology::new(&faces);
+        assert_eq!(next_step(&topology, &points([1, 0]), Element::Vertex(0)), Err(NextError::End));
+        assert_eq!(next_step(&topology, &set([edge(2, 6), edge(0, 1)]), edge(0, 1)), Ok(edge(5, 10)));
+        // Two spokes that share no face still don't step: neither goes straight on through the
+        // star point. 0-3's ring neighbours are 2-7 and 4-8, and 3 is a border point.
+        assert_eq!(next_step(&topology, &set([edge(0, 1), edge(0, 3)]), edge(0, 3)), Err(NextError::Direction));
+    }
+
+    #[test]
+    fn invert_swaps_each_selected_kind_and_leaves_absent_kinds_alone() {
+        let faces = sheet(3);
+        let all = every(&faces);
+        assert_eq!(all.len(), 16 + 24 + 9);
+        let inverted = invert(&set([Element::Vertex(0), edge(0, 1)]), &all);
+        assert_eq!(inverted.iter().filter(|e| matches!(e, Element::Vertex(_))).count(), 15);
+        assert_eq!(inverted.iter().filter(|e| matches!(e, Element::Edge(_))).count(), 23);
+        assert!(!inverted.contains(&Element::Vertex(0)) && !inverted.contains(&edge(0, 1)));
+        assert!(!inverted.iter().any(|e| matches!(e, Element::Face(_))));
+        assert_eq!(invert(&inverted, &all), set([Element::Vertex(0), edge(0, 1)]));
+        assert_eq!(invert(&set([Element::Surface]), &set([Element::Surface])), BTreeSet::new());
+    }
+
+    #[test]
+    fn invert_keeps_picked_faces_of_a_profiled_form_until_its_fit_names_them() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        let body = app.session.model.state().bodies[0].clone();
+        let face = (0..body.body.face_count()).find(|&i| body.body.planar_face(i).is_some_and(|plane| plane.normal().dot(Vec3::Z) > 0.99)).unwrap();
+        app.session.execute("form.surface", &json!({"body":"Support","face":face,"segments":[2,2],"partition":true})).unwrap();
+        app.forms_prototype.pick = Pick::Face;
+        // While the fit is pending, a picked cell stays selected, but a click could pick only
+        // the whole surface: the cells have no pickable identities yet.
+        app.forms_prototype.elements = set([Element::Face(0)]);
+        sync(&mut app);
+        assert_eq!(app.forms_prototype.elements, set([Element::Face(0)]));
+        let pending = selectable(&app);
+        assert!(pending.contains(&Element::Surface) && !pending.iter().any(|e| matches!(e, Element::Face(_))));
+        // Invert leaves the picked cell alone instead of trading it for the whole surface.
+        apply(&mut app, Step::Invert);
+        assert_eq!(app.forms_prototype.elements, set([Element::Face(0)]));
+        // Other kinds still invert meanwhile: with the cell and one of the 2 by 2's twelve edges
+        // picked, the cell stays and the edge turns into the other eleven.
+        let corners = &app.session.forms_prototype.as_ref().unwrap().logical.faces[0];
+        let side = edge(corners[0], corners[1]);
+        app.forms_prototype.elements = set([Element::Face(0), side]);
+        sync(&mut app);
+        apply(&mut app, Step::Invert);
+        assert_eq!(app.forms_prototype.elements.len(), 12);
+        assert!(app.forms_prototype.elements.contains(&Element::Face(0)));
+        assert!(app.forms_prototype.elements.iter().all(|e| *e == Element::Face(0) || matches!(e, Element::Edge(_)) && *e != side));
+        app.forms_prototype.elements = set([Element::Face(0)]);
+        sync(&mut app);
+        // Once the fit is accepted, Invert swaps the cell for the other three of the 2 by 2.
+        live_cad::install_for_test(&mut app);
+        sync(&mut app);
+        assert_eq!(app.forms_prototype.elements, set([Element::Face(0)]));
+        apply(&mut app, Step::Invert);
+        assert_eq!(app.forms_prototype.elements, set([Element::Face(1), Element::Face(2), Element::Face(3)]));
+    }
+
+    #[test]
+    fn panel_steps_change_only_the_selection_and_invert_follows_its_assigned_key() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let plane = json!({"primitive":"plane","dimensions":[30,30,1],"segments":[3,3,1],"levels":1});
+        app.session.execute("form.prototype.create", &plane).unwrap();
+        live_cad::install_for_test(&mut app);
+        // Points by place, so the expectations don't lean on the cage's numbering: (i, j) is at
+        // x = -15 + 10 i, y = -15 + 10 j.
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.logical.points.len(), 16);
+        let p = |i: i32, j: i32| {
+            let (x, y) = (f64::from(-15 + 10 * i), f64::from(-15 + 10 * j));
+            form.logical.points.iter().position(|q| (q.x - x).abs() < 1e-9 && (q.y - y).abs() < 1e-9).unwrap()
+        };
+        let grid: Vec<Vec<usize>> = (0..4).map(|j| (0..4).map(|i| p(i, j)).collect()).collect();
+        let at = |i: usize, j: usize| grid[j][i];
+        let source = form.inspect();
+        let doc = app.session.doc.clone();
+        let undo = form.history_available();
+        // Ring: the four upright edges of the bottom row.
+        app.forms_prototype.pick = Pick::Edge;
+        app.forms_prototype.elements = set([edge(at(1, 0), at(1, 1))]);
+        sync(&mut app);
+        app.forms_prototype.pivot = Some(Vec3::new(3.0, 4.0, 5.0));
+        apply(&mut app, Step::Ring);
+        let ring: BTreeSet<_> = (0..4).map(|i| edge(at(i, 0), at(i, 1))).collect();
+        assert_eq!(app.forms_prototype.elements, ring);
+        // A new selection drops the pivot set for the old one, as a click does.
+        assert_eq!(app.forms_prototype.pivot, None);
+        assert_eq!(panel::selection_summary(&app), "Selected: 4 edges");
+        // Invert: the other 20 of the sheet's 24 edges.
+        apply(&mut app, Step::Invert);
+        assert_eq!(app.forms_prototype.elements.len(), 20);
+        assert!(app.forms_prototype.elements.iter().all(|e| matches!(e, Element::Edge(_)) && !ring.contains(e)));
+        // Points: grow by the four joined by an edge, shrink back.
+        app.forms_prototype.pick = Pick::Vertex;
+        app.forms_prototype.elements = points([at(1, 1)]);
+        sync(&mut app);
+        apply(&mut app, Step::Grow);
+        assert_eq!(app.forms_prototype.elements, points([at(1, 1), at(0, 1), at(2, 1), at(1, 0), at(1, 2)]));
+        assert_eq!(app.forms_prototype.selected, [at(1, 1), at(0, 1), at(2, 1), at(1, 0), at(1, 2)].into_iter().collect());
+        apply(&mut app, Step::Shrink);
+        assert_eq!(app.forms_prototype.elements, points([at(1, 1)]));
+        // Next: (1, 1) then (2, 1) goes on to (3, 1), which becomes the last pick; then the border.
+        app.forms_prototype.elements = points([at(1, 1), at(2, 1)]);
+        sync(&mut app);
+        activate(&mut app, Element::Vertex(at(2, 1)));
+        apply(&mut app, Step::Next);
+        assert_eq!(app.forms_prototype.elements, points([at(1, 1), at(2, 1), at(3, 1)]));
+        assert_eq!(active(&app), Some(Element::Vertex(at(3, 1))));
+        app.status = None;
+        apply(&mut app, Step::Next);
+        assert_eq!(app.forms_prototype.elements, points([at(1, 1), at(2, 1), at(3, 1)]));
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(tr!(app, "forms.prototype.select_next_end")));
+        app.forms_prototype.selection.active = None;
+        apply(&mut app, Step::Next);
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(tr!(app, "forms.prototype.select_next_direction")));
+        // Loop: an edge of the second row runs along the whole row.
+        app.forms_prototype.pick = Pick::Edge;
+        app.forms_prototype.elements = set([edge(at(1, 1), at(2, 1))]);
+        sync(&mut app);
+        apply(&mut app, Step::Loop);
+        assert_eq!(app.forms_prototype.elements, (0..3).map(|i| edge(at(i, 1), at(i + 1, 1))).collect());
+        // A key assigned to Invert Selection inverts the cage's selection; as Invert Selection
+        // elsewhere, with nothing selected it has nothing to invert.
+        app.forms_prototype.pick = Pick::Vertex;
+        app.forms_prototype.elements = points([at(0, 0)]);
+        sync(&mut app);
+        let ctx = egui::Context::default();
+        let (key, mods) = (egui::Key::I, egui::Modifiers::COMMAND | egui::Modifiers::ALT);
+        assert!(!crate::forms_prototype::shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements, points([at(0, 0)]));
+        app.keymap.custom.insert("select.invert".into(), vec![crate::keymap::key_name(key, mods)]);
+        assert!(crate::forms_prototype::shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements.len(), 15);
+        assert!(!app.forms_prototype.elements.contains(&Element::Vertex(at(0, 0))));
+        app.forms_prototype.elements.clear();
+        sync(&mut app);
+        assert!(crate::forms_prototype::shortcut(&mut app, &ctx, key, mods));
+        assert!(app.forms_prototype.elements.is_empty());
+        // None of it touched the Form or the design.
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.inspect(), source);
+        assert_eq!(form.history_available(), undo);
+        assert!(Arc::ptr_eq(&doc, &app.session.doc));
     }
 }

@@ -440,6 +440,21 @@ corner it bites that wall only; at a sharper corner it also bites the other wall
 - **For translators:** not a fillet or a round (those add material or round an edge off); the
   relief removes material beyond the corner.
 
+### edge ring
+
+A row of a Form cage's edges in which each edge lies across a four-sided face from the next.
+
+An edge loop runs along its edges, end to end through their points; an edge ring runs across them,
+side by side, and stops at a face with another number of sides, an open border or back at its first
+edge.
+
+- **In SolidCraft:** **Select edge ring** in the Forms panel, under **More** in **Selection**
+  (`forms.prototype.edge_ring`).
+- **Don't use:** edge loop (for this row), parallel edges (exact straight edges of a body).
+- **Elsewhere:** edge ring, ring selection.
+- **For translators:** not an edge loop and not a ring-shaped body or sketch; a different word from
+  the edge loop's.
+
 ### end cap
 
 A plate that closes the open end of a frame member, shaped like the member profile's outer outline
@@ -605,6 +620,21 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
+
+### grow selection, shrink selection
+
+Selection steps that add or take off one layer of neighbouring points, edges or faces of a Form's
+cage.
+
+Neighbours are of one kind: points joined by an edge, edges that share a point, faces that share an
+edge no third face uses. Shrink takes off what Grow added, as far as the selection's shape allows.
+
+- **In SolidCraft:** **Grow selection** and **Shrink selection** in the Forms panel, under **More** in **Selection**
+  (`forms.prototype.grow`, `forms.prototype.shrink`).
+- **Don't use:** expand selection (Select connected), soft selection (a falloff, not a selection).
+- **Elsewhere:** grow, shrink, select more, select less.
+- **For translators:** not soft selection and not a scale of the selected geometry; only which
+  elements are selected changes. A layer, not a ring: keep the edge ring's word out of it.
 
 ### identification colour
 

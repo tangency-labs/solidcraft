@@ -920,7 +920,7 @@ pub(crate) fn view_post(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::vie
         && let Some(Element::Edge(edge)) = input.hover.and_then(|p| surface::nearest(app, &proj, p))
     {
         app.forms_prototype.elements.insert(Element::Edge(edge));
-        selection::expand(app, false);
+        selection::apply(app, selection::Step::Loop);
     }
     if escape {
         selection::cancel_region_work(app);
@@ -1046,6 +1046,16 @@ pub(crate) fn take_back_pick_key(app: &mut SolveApp, key: egui::Key, mods: egui:
         && (undo_insert_point(app) || tool_panel::take_back_point(app))
 }
 
+/// Whether a tool or a drag holds the cage's selection, so a selection key must wait (and still be
+/// consumed): a cage, gizmo or Shift-drag extrusion keeps working on the targets of its press.
+fn selection_held(app: &SolveApp) -> bool {
+    tools::active(app)
+        || tool_panel::active(app)
+        || transform_job::active(app)
+        || app.forms_prototype.drag.is_some()
+        || app.forms_prototype.gizmo_drag.is_some()
+        || extrusion::active(app)
+}
 /// Context shortcuts must never delete document bodies while a cage is being edited.
 pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
     if app.session.forms_prototype.is_none() {
@@ -1057,7 +1067,17 @@ pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
         return true;
     }
     if mods.command && !mods.alt && !mods.shift && key == egui::Key::A {
-        select_all(app);
+        if !selection_held(app) {
+            select_all(app);
+        }
+        return true;
+    }
+    // Invert Selection has no key of its own; one bound to it in Preferences inverts the cage's
+    // selection here, not the bodies behind the Form.
+    if crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods)).contains(&"select.invert") {
+        if !selection_held(app) {
+            selection::apply(app, selection::Step::Invert);
+        }
         return true;
     }
     if mods.is_none() && matches!(key, egui::Key::Delete | egui::Key::Backspace) {
@@ -3211,6 +3231,59 @@ mod tests {
         let form = h.app.session.forms_prototype.as_ref().unwrap();
         assert!(form.surface.vertices[12].dist(original + Vec3::Z * distance) < 1e-5);
         assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+    }
+
+    #[test]
+    fn invert_selection_key_waits_while_a_drag_holds_the_targets_of_its_press() {
+        let (mut app, proj, start, id) = snap_plane();
+        let ctx = egui::Context::default();
+        let (key, mods) = (egui::Key::I, egui::Modifiers::COMMAND | egui::Modifiers::ALT);
+        app.keymap.custom.insert("select.invert".into(), vec![crate::keymap::key_name(key, mods)]);
+        // A cage drag moves the point taken at the press; the key is consumed, so it can't reach
+        // the bodies' Invert Selection, and the selection stays what the drag moves.
+        begin_drag(&mut app, &proj, start, egui::Modifiers::NONE);
+        assert!(app.forms_prototype.drag.is_some());
+        let held: BTreeSet<_> = [Element::Vertex(id)].into_iter().collect();
+        assert_eq!(app.forms_prototype.elements, held);
+        assert!(shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements, held);
+        // Select All waits the same way.
+        assert!(shortcut(&mut app, &ctx, egui::Key::A, egui::Modifiers::COMMAND));
+        assert_eq!(app.forms_prototype.elements, held);
+        // A gizmo drag holds its targets the same way.
+        app.forms_prototype.gizmo_drag = app.forms_prototype.drag.take();
+        assert!(!transform_job::active(&app) && !tools::active(&app) && !tool_panel::active(&app));
+        assert!(shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements, held);
+        // With no drag left, the key inverts: the other 24 points of the 5 by 5 face.
+        app.forms_prototype.gizmo_drag = None;
+        assert!(shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements.len(), 24);
+        assert!(!app.forms_prototype.elements.contains(&Element::Vertex(id)));
+        // A released Shift-drag extrusion still lands on the faces of its press; until its last
+        // update is accepted, a changed selection would no longer show what it extruded.
+        app.forms_prototype.pick = Pick::Face;
+        app.forms_prototype.axis = Axis::Z;
+        app.forms_prototype.translation_snap.enabled = false;
+        app.forms_prototype.elements.clear();
+        selection::sync(&mut app);
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let face = 5;
+        let center = form.logical.faces[face].iter().map(|&i| form.surface.vertices[i]).fold(Vec3::ZERO, |a, p| a + p) / 4.0;
+        begin_drag(&mut app, &proj, proj.to_screen(center).unwrap(), egui::Modifiers::SHIFT);
+        assert!(app.forms_prototype.drag.as_ref().unwrap().extrude);
+        pull_with_modifiers(&mut app, proj.to_screen(center + Vec3::Z * 1.3).unwrap(), egui::Modifiers::SHIFT);
+        assert!(extrusion::release(&mut app));
+        app.forms_prototype.drag = None;
+        assert!(extrusion::active(&app));
+        assert!(app.forms_prototype.gizmo_drag.is_none() && !transform_job::active(&app));
+        let held: BTreeSet<_> = [Element::Face(face)].into_iter().collect();
+        assert_eq!(app.forms_prototype.elements, held);
+        assert!(shortcut(&mut app, &ctx, key, mods));
+        assert_eq!(app.forms_prototype.elements, held);
+        extrusion::flush_for_test(&mut app, &ctx).unwrap();
+        assert!(!extrusion::active(&app), "{:?}", app.status);
+        assert_eq!(app.forms_prototype.elements, held);
     }
 
     #[test]
