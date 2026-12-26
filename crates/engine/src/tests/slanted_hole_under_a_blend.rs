@@ -241,3 +241,43 @@ fn a_chamfer_over_a_low_boss_leaves_its_blind_hole_open_into_a_leaning_wall() {
     let open = PI * 0.04 * 9.6;
     assert!((made[0] - made[1] - open).abs() < 1e-5, "{made:?} against {open}");
 }
+
+/// An oval hole that leans `lean` towards the wall for each unit up, its rim `high` inside the far
+/// side of a chamfer of 4, can't be cut along its way through the chamfer. The opening straight over
+/// its mouth stands for its own up to 0.01 aside and is refused past that. Nearest the wall the
+/// chamfer is `high` over the rim, and the hole's own way comes out of it `high / (1 - lean)` up:
+/// both come out on the chamfer, `2.sqrt() * lean * high / (1 - lean)` from each other, square to
+/// the rim there.
+#[test]
+fn an_oval_hole_at_an_angle_is_refused_only_past_a_hundredth_aside() {
+    for (high, aside, builds) in [(0.25, 0.0098, true), (0.25, 0.0102, false), (0.25, -0.0098, true), (0.25, -0.0102, false), (0.1, 0.005, true)] {
+        let per = aside / (2.0_f64.sqrt() * high);
+        let lean = per / (1.0 + per);
+        let long = (1.0 + lean * lean).sqrt();
+        let [major, minor] = [0.8, 0.5];
+        let reach = minor * long;
+        let mut s = Session::default();
+        step(&mut s);
+        let base = [10.0, -14.0 + high - reach - 30.0 * lean, -20.0];
+        run(&mut s, "sketch.create", json!({"plane": {"origin": base, "x_dir": [1, 0, 0], "y_dir": [0, 1.0 / long, -lean / long]}, "name": "Q"}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [major, 0], "minor_radius": minor}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 60, "operation": "cut"}));
+        if !builds {
+            let refused = s.execute("solid.chamfer", &json!({"edges": [[3, -10, 10]], "distance": 4}));
+            assert!(refused.is_err(), "{high} {aside}: built");
+            continue;
+        }
+        // what stands over the mouth, in 10,000 strips along the wall
+        let strip = high / 10_000.0;
+        let open: f64 = (0..10_000)
+            .map(|i| {
+                let up = (f64::from(i) + 0.5) * strip;
+                let at = (reach - high + up) / reach;
+                2.0 * major * (1.0 - at * at).sqrt() * up * strip
+            })
+            .sum();
+        let (added, want) = (chamfered(&mut s), CHAMFER - open);
+        assert!((added - want).abs() < 1e-5, "{high} {aside}: {added} against {want}");
+    }
+}

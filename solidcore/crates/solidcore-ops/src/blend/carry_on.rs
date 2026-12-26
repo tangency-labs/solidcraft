@@ -110,6 +110,16 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn volume(&self, b: &Self::Body) -> Result<f64, Self::Error>;
+    /// How far aside of the hole's own rim that of an opening straight over the mouth of `hole` lies
+    /// in `fill` ([`super::moved_aside`]); `None` where that can't be told.
+    ///
+    /// # Errors
+    /// The application's, for a cancellation.
+    fn moved_aside(
+        &self,
+        fill: &Self::Body,
+        hole: &super::LeaningRim,
+    ) -> Result<Option<f64>, Self::Error>;
     /// `b` where the blend leaves the solid closed, else the application's refusal.
     ///
     /// # Errors
@@ -269,7 +279,9 @@ fn without_plugs<O: CarryOnOps>(
 /// Where the hole's way is not known, only more than grazes it ([`super::Slanted::grazed`]) counts,
 /// and a step that fails does not: the hole stays open straight over its mouth. Where it is known, a
 /// step that fails counts: the blend only grazes the mouth there, and cutting the hole out along its
-/// way takes nothing where it does not reach it.
+/// way takes nothing where it does not reach it. Where only its rim's way is known
+/// ([`super::Slanted::rim`]), the opening straight over the mouth is measured against that
+/// ([`stands_for_own`]) before this is asked.
 fn lies_over<O: CarryOnOps>(
     ops: &O,
     fill: &O::Body,
@@ -286,6 +298,21 @@ fn lies_over<O: CarryOnOps>(
     )
 }
 
+/// Whether the opening straight over the mouth of `hole`, which can't be cut along its own way, is
+/// as good as its own in `fill`, what the blend adds: nowhere further aside than
+/// [`solidcore::blend::carried_face::STRAIGHT_ENOUGH`]. `None` where that can't be told.
+fn stands_for_own<O: CarryOnOps>(
+    ops: &O,
+    fill: &O::Body,
+    hole: &super::Slanted,
+) -> Result<Option<bool>, O::Error> {
+    let Some(rim) = &hole.rim else {
+        return Ok(None);
+    };
+    let aside = ops.moved_aside(fill, rim)?;
+    Ok(aside.map(|aside| aside <= solidcore::blend::carried_face::STRAIGHT_ENOUGH))
+}
+
 /// `keep` (what is kept of the added material: over the face of `plane`, and past the edge's line)
 /// without the holes of `raised` that run at an angle to the face, each cut along its own way. Past
 /// the edge's line too: there a hole through a leaning wall runs on over the other face. Only those
@@ -293,8 +320,8 @@ fn lies_over<O: CarryOnOps>(
 /// are. `room` as [`CarriedFace`]'s prism has it.
 ///
 /// # Errors
-/// The application's, at the step; [`StepCause::Nothing`] where the way of a hole that `fill` lies
-/// over is not known, since what the blend adds beside it can't be told from what the hole takes.
+/// The application's, at the step; [`StepCause::Nothing`] where a hole that `fill` lies over can't be
+/// cut along its way, unless the opening straight over its mouth stands for it ([`stands_for_own`]).
 fn without_slanted<O: CarryOnOps>(
     ops: &O,
     keep: O::Body,
@@ -306,6 +333,11 @@ fn without_slanted<O: CarryOnOps>(
     let what = "keeping the holes that run at an angle to the face open";
     let mut kept = keep;
     for hole in &raised.slanted {
+        match stands_for_own(ops, fill, hole).map_err(failed(what))? {
+            Some(true) => continue,
+            Some(false) => return Err(nothing(what)()),
+            None => {}
+        }
         let over = std::slice::from_ref(&hole.mouth);
         let over = ops
             .extrude(plane, over, room.below, room.room)
