@@ -9,12 +9,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use egui::Stroke;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::progress::{Progress, watch};
 use solidcraft_engine::doc::{Document, ModelBody, ModelState, display_units};
 use solidcraft_engine::geom::Aabb3;
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::schema::check_body::{
     CANCELLED, CheckedBody, DEFAULT_TINY_MM, Finding, FindingKind, MAX_LIMIT_MM, MESH_BODY, NotChecked, Severity,
 };
@@ -644,15 +645,15 @@ fn table(report: &Report) -> String {
 
 /// What a row names on its body, as it is drawn: the face's triangles, corner by corner, and the lines
 /// of the edge and of the face's edges. A loose edge's face is not marked: the row is about the edge.
-fn drawn<'a>(body: &'a ModelBody, found: &Finding) -> (Vec<Vec3>, Vec<&'a [Vec3]>) {
+fn drawn(body: &ModelBody, found: &Finding) -> (Vec<Vec3>, Vec<Vec<Vec3>>) {
     let mesh = body.mesh();
     let face = found.face.filter(|_| found.kind != FindingKind::LooseEdge).and_then(|face| u32::try_from(face).ok());
     let mut triangles = Vec::new();
     if let Some(face) = face {
-        crate::viewport::mesh_faces(mesh, |index| index == face, |corner, _| triangles.push(Vec3::from(corner.map(f64::from))));
+        crate::viewport::mesh_faces(&mesh, |index| index == face, |corner, _| triangles.push(Vec3::from(corner.map(f64::from))));
     }
     let around = face.map(|face| mesh.face_edges(face)).unwrap_or_default();
-    let lines = found.edge.into_iter().chain(around).filter_map(|edge| mesh.edges.get(edge)).map(Vec::as_slice).collect();
+    let lines = found.edge.into_iter().chain(around).filter_map(|edge| mesh.edges.get(edge).cloned()).collect();
     (triangles, lines)
 }
 
@@ -665,7 +666,7 @@ fn frame(app: &mut SolveApp, row: &Row) {
     let mut bounds = Aabb3::EMPTY;
     if let Some(found) = &row.found {
         let (face, lines) = drawn(body, found);
-        face.iter().chain(lines.into_iter().flatten()).for_each(|p| bounds.add(*p));
+        face.iter().chain(lines.iter().flatten()).for_each(|p| bounds.add(*p));
     }
     if bounds.is_empty() {
         bounds = whole;
@@ -691,9 +692,8 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, c: &CheckBo
     let mut on_screen = egui::Rect::NOTHING;
     let mut fill = egui::Mesh::default();
     let tint = t.sel_face.gamma_multiply(0.6);
-    for corners in face.chunks_exact(3) {
-        let corners: Vec<egui::Pos2> = corners.iter().filter_map(|p| proj.to_screen(*p)).collect();
-        if let [a, b, c] = corners[..] {
+    for corners in face.as_chunks::<3>().0 {
+        if let [Some(a), Some(b), Some(c)] = corners.map(|p| proj.to_screen(p)) {
             let first = fill.vertices.len() as u32;
             for p in [a, b, c] {
                 on_screen.extend_with(p);
