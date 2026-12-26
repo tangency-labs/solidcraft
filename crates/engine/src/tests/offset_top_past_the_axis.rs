@@ -162,6 +162,47 @@ fn a_wide_barrel_moved_out_and_in_ends_as_if_drawn() {
     }
 }
 
+/// A solid barrel, 20 high, its wall an arc of radius 12.5 about 7.5 from the axis: 15 wide at its
+/// ends, 20 in the middle. Its wall is moved, and then its end, which carries the wall on. With the
+/// first move fitted the wall ran on straight, without a message: out 1 and up 2 gave 37.9 mm³ too
+/// much, and in 1 and up 2 was built where the circle, 11.5 round, doesn't reach the end at 12.
+#[test]
+fn a_barrels_end_moves_along_its_circle_after_the_wall_has_moved() {
+    // pi times the integral of (7.5 + sqrt(r^2 - y^2))^2 for y from -10 to `end`
+    let solid = |r: f64, end: f64| {
+        let upto = |y: f64| (56.25 + r * r) * y - y * y * y / 3.0 + 7.5 * (y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin());
+        PI * (upto(end) - upto(-10.0))
+    };
+    for (out, up) in [(1.0, 2.0), (1.0, 1.0), (0.5, 2.0), (-1.0, 1.0), (-1.0, 2.0)] {
+        for transform in [false, true] {
+            let what = format!("wall {out}, end {up}, move face {transform}");
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Q"}));
+            run(&mut s, "sketch.line", json!({"points": [[15, 20], [0, 20], [0, 0], [15, 0]]}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [15, 0], "through": [20, 10], "end": [15, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.revolve", json!({"sketch": "Q", "axis": "Z", "angle": "360 deg", "body_name": "Barrel"}));
+            run(&mut s, "solid.offset_face", json!({"body": "Barrel", "faces": [at(20.0, 10.0)], "distance": out}));
+            built(&s, &what);
+            let want = solid(12.5 + out, 10.0);
+            assert!(rel(volume(&mut s), want) < 1e-8, "{what}, the wall: {} not {want}", volume(&mut s));
+            let moved = if transform {
+                s.execute("solid.transform_face", &json!({"body": "Barrel", "face": at(4.0, 20.0), "translate": [0, 0, -up]}))
+            } else {
+                s.execute("solid.offset_face", &json!({"body": "Barrel", "faces": [at(4.0, 20.0)], "distance": up}))
+            };
+            if 12.5 + out < 10.0 + up {
+                assert!(moved.is_err(), "{what}: {}", volume(&mut s));
+                continue;
+            }
+            assert!(moved.is_ok(), "{what}: {moved:?}");
+            built(&s, &what);
+            let want = solid(12.5 + out, 10.0 + up);
+            assert!(rel(volume(&mut s), want) < 1e-8, "{what}: {} not {want}", volume(&mut s));
+        }
+    }
+}
+
 /// Leaning walls: the arc's radius grown by 1, then the top moved straight up and down by 2. The
 /// corners are where the drawn circle meets the walls.
 #[test]
