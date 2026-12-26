@@ -104,19 +104,30 @@ pub fn coming(on: bool) {
 /// up ([`coming`]). → whether one is installed. Returns at once when none is coming, so it never
 /// waits where no renderer will be (a browser, a CLI without a GPU). Not for the window's thread.
 pub fn wait_for_renderer(within: Duration) -> bool {
-    let (lock, ready) = &COMING;
-    let Ok(mut c) = lock.lock() else { return installed().is_some() };
-    if *c && installed().is_none() {
-        let end = Instant::now() + within;
-        while *c && installed().is_none() {
-            let Some(left) = end.checked_duration_since(Instant::now()) else { break };
-            match ready.wait_timeout(c, left) {
-                Ok((next, _)) => c = next,
-                Err(_) => return installed().is_some(),
-            }
+    wait_for_renderer_unless(within, &|| false)
+}
+
+/// [`wait_for_renderer`], given up as soon as `stopped` says so: a thread whose picture is no longer
+/// wanted must not keep a closing app waiting for its graphics.
+pub fn wait_for_renderer_unless(within: Duration, stopped: &dyn Fn() -> bool) -> bool {
+    wait_until_installed(&COMING, &|| installed().is_some(), within, stopped)
+}
+
+/// How often a wait for the renderer asks whether it is still wanted.
+const ASK_STOPPED: Duration = Duration::from_millis(50);
+
+fn wait_until_installed(coming: &(Mutex<bool>, Condvar), installed: &dyn Fn() -> bool, within: Duration, stopped: &dyn Fn() -> bool) -> bool {
+    let (lock, ready) = coming;
+    let Ok(mut c) = lock.lock() else { return installed() };
+    let end = Instant::now() + within;
+    while *c && !installed() && !stopped() {
+        let Some(left) = end.checked_duration_since(Instant::now()) else { break };
+        match ready.wait_timeout(c, left.min(ASK_STOPPED)) {
+            Ok((next, _)) => c = next,
+            Err(_) => return installed(),
         }
     }
-    installed().is_some()
+    installed()
 }
 
 /// Pictures being drawn, and whether the process has stopped drawing them: a picture still on
@@ -410,6 +421,19 @@ mod tests {
         let t = Instant::now();
         let _ = wait_for_renderer(Duration::from_secs(10));
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The Start page's picture thread is told to stop when the app closes, also while the renderer is still being
+    /// set up: it leaves the wait at once, without a renderer, instead of after the whole minute (#36829 review).
+    #[test]
+    fn a_picture_thread_told_to_stop_no_longer_waits_for_the_renderer() {
+        let coming = (Mutex::new(true), Condvar::new());
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let stopped = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2;
+        let t = Instant::now();
+        assert!(!wait_until_installed(&coming, &|| false, Duration::from_secs(60), &stopped));
+        assert!(t.elapsed() < Duration::from_secs(30), "waited {:?}", t.elapsed());
+        assert_eq!(asked.into_inner(), 3, "asked before each wait, and not again once stopped");
     }
 
     #[test]
