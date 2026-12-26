@@ -615,8 +615,51 @@ struct Data {
     frame: Option<Arc<RenderFrame>>,
     preview: Option<Arc<RenderPreview>>,
 }
+// Work can drop while other host locks are held. Use an independent gate
+// around predicate testing and publication, never the job data or queue lock.
+// The atomic keeps nonblocking status checks cheap, including browser pumping.
+#[derive(Default)]
+struct ReleaseSignal {
+    released: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    gate: Mutex<()>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ready: Condvar,
+}
+
+impl ReleaseSignal {
+    fn publish(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _guard = self.lock_gate();
+        self.released.store(true, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ready.notify_all();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn lock_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        // There is no mutable payload to repair on poison.
+        match self.gate.lock() {
+            Ok(guard) => guard,
+            Err(error) => error.into_inner(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait(&self, timeout: std::time::Duration) -> bool {
+        if self.released.load(Ordering::Acquire) {
+            return true;
+        }
+        let (_guard, _) = match self.ready.wait_timeout_while(self.lock_gate(), timeout, |_| !self.released.load(Ordering::Acquire)) {
+            Ok(pair) => pair,
+            Err(error) => error.into_inner(),
+        };
+        self.released.load(Ordering::Acquire)
+    }
+}
+
 struct Record {
-    work_released: AtomicBool,
+    release: ReleaseSignal,
     preview_unavailable_reason: Option<&'static str>,
     started: web_time::Instant,
     presentation: Option<Arc<RetainedPresentation>>,
@@ -676,7 +719,14 @@ impl JobHandle {
     /// Retained final/preview images and status-input leases remain owned by their
     /// observers; callers retiring a job must drop those handles after this barrier.
     pub fn work_released(&self) -> bool {
-        self.0.work_released.load(Ordering::Acquire)
+        self.0.release.released.load(Ordering::Acquire)
+    }
+    /// Native worker helper. Wait up to `timeout` for [`Self::work_released`].
+    /// False means the lease is still outstanding. Do not block a UI thread
+    /// or the thread responsible for pumping this job.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_work_released_timeout(&self, timeout: std::time::Duration) -> bool {
+        self.0.release.wait(timeout)
     }
     /// Submission-to-publication time, captured once by the host, independent of UI polling.
     pub fn completed_duration(&self) -> Result<Option<std::time::Duration>> {
@@ -789,7 +839,7 @@ impl Drop for WorkRelease {
         // after the physical snapshot is eligible to advance as well.
         self._activity.finish();
         if let Some(record) = self.record.upgrade() {
-            record.work_released.store(true, Ordering::Release);
+            record.release.publish();
             record.notify();
         }
     }
@@ -2781,7 +2831,7 @@ impl ImageHost {
             host: _,
         } = prepared;
         let handle = JobHandle(Arc::new(Record {
-            work_released: AtomicBool::new(false),
+            release: ReleaseSignal::default(),
             preview_unavailable_reason: self.0.executor.as_ref().and_then(|executor| executor.preview_unavailable_reason(options)),
             started: web_time::Instant::now(),
             presentation: None,
@@ -2924,7 +2974,7 @@ impl ImageHost {
             ._reservation
             .settle()?;
         let mut handle = JobHandle(Arc::new(Record {
-            work_released: AtomicBool::new(false),
+            release: ReleaseSignal::default(),
             preview_unavailable_reason: None,
             started: web_time::Instant::now(),
             presentation: Some(origin),
@@ -3053,6 +3103,26 @@ mod retained_request_tests {
     use super::*;
     #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
     use solidcraft_geom::MeshGeom;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn work_release_notifies_a_parked_waiter_and_stays_visible_to_late_waiters() {
+        use std::time::Duration;
+        let signal = ReleaseSignal::default();
+        assert!(!signal.wait(Duration::ZERO));
+        std::thread::scope(|scope| {
+            // Hold the predicate gate before starting the publisher. It
+            // cannot publish in the gap between the check and parking.
+            let mut guard = signal.lock_gate();
+            scope.spawn(|| signal.publish());
+            while !signal.released.load(Ordering::Acquire) {
+                let (next, result) = signal.ready.wait_timeout(guard, Duration::from_secs(5)).unwrap();
+                assert!(!result.timed_out(), "work release did not wake the waiter");
+                guard = next;
+            }
+        });
+        assert!(signal.wait(Duration::ZERO));
+    }
 
     #[test]
     fn retained_native_options_charge_actual_single_capacity_only_for_structural_nondefaults() {
@@ -3493,9 +3563,11 @@ mod retained_request_tests {
                 }
                 assert!(stopped);
                 assert!(!job.work_released(), "terminal phase cannot release an undropped work lease");
+                assert!(!job.wait_work_released_timeout(std::time::Duration::ZERO));
                 drop(running);
             }
             assert!(job.work_released());
+            assert!(job.wait_work_released_timeout(std::time::Duration::ZERO));
             assert!(weak.upgrade().is_none());
             let status = job.status().unwrap();
             assert_eq!(status.progress.phase, if mode == "failed_decode" { Phase::Failed } else { Phase::Cancelled });
