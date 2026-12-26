@@ -139,7 +139,7 @@ fn a_foots_trace_that_repeats_itself_stops_at_the_first_repeat() {
     // the edges that run on smoothly from those through `points`, within SolidCraft's 2 degrees
     let chain = |points: &[[f64; 3]]| {
         let picks: Vec<usize> = points.iter().map(|&p| common::edge_at(&body, p)).collect();
-        tangent_chain(&body, None, &picks, &[], 2_f64.to_radians())
+        tangent_chain(&body, None, &picks, &[], std::f64::consts::PI / 90.0)
             .unwrap()
             .members
     };
