@@ -837,7 +837,7 @@ pub(crate) const HOLE_FACES: Accept = PLANAR_FACES | FACES | selection::POINTS;
 /// The Hole dialog's optional Target Bodies input (#25466): lets the user choose which bodies the
 /// hole cuts instead of leaving the choice to the command's automatic scope.
 fn hole_targets_input() -> SelInput {
-    SelInput::new(targets::TARGETS, BODIES, true).tip("ui.hole_targets_tip")
+    SelInput::new(targets::TARGETS, selection::BODY_OR_FEATURE, true).tip("ui.hole_targets_tip")
 }
 
 /// The Single hole placement's inputs: the face, up to two reference edges (#37), and the optional
@@ -2831,6 +2831,8 @@ impl Dialog {
             Kind::PathPlane { t, .. } => ("Position (0 to 1)", ValueKind::Unitless, t),
             Kind::Rib { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
             Kind::Emboss { depth, .. } => ("Depth", ValueKind::Length, depth),
+            // An evenly spaced pattern has no step to type: the path gives it.
+            Kind::PathPattern { .. } if even_path_spacing(&self.extra) => return None,
             Kind::PathPattern { spacing, .. } => {
                 (if self.extra.contains_key("distance") { "Distance" } else { "Spacing" }, ValueKind::Length, spacing)
             }
@@ -5721,7 +5723,7 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
     if matches!(d.kind, Kind::Align { .. }) {
         return;
     }
-    if matches!(d.kind, Kind::Move { .. }) {
+    if matches!(d.kind, Kind::Move { .. }) || crate::dialogs_move::moving_faces(d) {
         crate::dialogs_move::object_row(app, d, host);
         return;
     }
@@ -6703,6 +6705,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 missing: gone,
                 lit,
                 turn: Some(&turn_at),
+                rows: None,
             }),
             colour: None,
         };
@@ -6760,6 +6763,7 @@ impl PickSlot {
                 missing: 0,
                 lit: None,
                 turn: Some(&*self.list_turn),
+                rows: None,
             }),
             colour: None,
         }
@@ -6991,6 +6995,15 @@ pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
 
 pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
     [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
+
+/// The extra of a Pattern on Path whose copies are spread evenly over the path
+/// (`solid.pattern.path`'s `even_spacing`): set when such a pattern is edited.
+const EVEN_SPACING: &str = "even_spacing";
+
+/// Whether a Pattern on Path dialog's `extra` keeps the pattern evenly spaced ([`EVEN_SPACING`]).
+fn even_path_spacing(extra: &serde_json::Map<String, Value>) -> bool {
+    extra.get(EVEN_SPACING).and_then(Value::as_bool) == Some(true)
+}
 
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
@@ -12889,8 +12902,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(1, "the path")?;
             let mut p = json!({"count": count});
             put_path(app, sels(d, 1), &mut p)?;
-            // A saved extent stays first-to-last distance when the quantity changes.
-            p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
+            // A saved extent stays first-to-last distance when the quantity changes. An evenly
+            // spaced pattern sends neither: its `even_spacing` goes with the other extras.
+            if !even_path_spacing(&d.extra) {
+                p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
+            }
             if *fraction {
                 put(&mut p, &[("start_fraction", start_fraction)]);
             } else {
@@ -13360,7 +13376,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 if let Some(targets_input) = d.inputs.iter().find(|i| i.label == targets::TARGETS) {
                     if !targets_input.items.is_empty() {
-                        params["targets"] = json!(targets_input.items.body_names());
+                        put_bodies_and_features(&mut params, &targets_input.items, "targets", "target_features", None);
                     } else if d.editing.is_some() {
                         if let Some(wildcard) = d.extra.get("participants") {
                             params["participants"] = wildcard.clone();
@@ -13644,6 +13660,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
+                continue;
+            }
+            if k == crate::dialogs_move::FROM_MOVE {
                 continue;
             }
             // Edit state of a Revolve's face To Object, sent as `to` above.
@@ -14367,9 +14386,9 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
                 // Each loop with its own saved sides, which pick its region when a change made a
                 // twin bounded by the same curves (#23291).
                 let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
-                // A loop no region has exactly any more shows what the feature builds from it (#29098).
+                // A loop no region has exactly any more shows what the feature builds from it (#29098),
+                // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
                 match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
-                    Ok((found, notes)) if notes.is_empty() => found.into_iter().take(1).collect(),
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),
                 }
@@ -16230,12 +16249,18 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // Restore participating bodies into Target Bodies (#25466). A wildcard `["*"]`
             // (every body) is kept in `extra` so an unchanged edit preserves it while picking
             // explicit bodies overrides it.
-            if f.participants.iter().any(|b| b == "*") {
+            if f.participants.iter().any(|b| b == "*") && f.participant_features.is_empty() {
                 d.extra.insert("participants".into(), json!(f.participants));
-            } else if !f.participants.is_empty()
+            } else if (!f.participants.is_empty() || !f.participant_features.is_empty())
                 && let Some(input) = d.inputs.iter_mut().find(|i| i.label == targets::TARGETS)
             {
-                input.items = f.participants.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+                input.items = f
+                    .participants
+                    .iter()
+                    .filter(|b| *b != "*")
+                    .map(|name| Sel::Body { name: name.clone() })
+                    .chain(f.participant_features.iter().map(|id| Sel::Feature { id: id.0 }))
+                    .collect();
             }
             d
         }
@@ -16750,6 +16775,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     skip,
                     skip_members,
                     straight_spacing,
+                    even_spacing,
                     ..
                 } => {
                     let mut d = start("solid.pattern.path")?;
@@ -16767,7 +16793,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert("flip".into(), json!(flip));
                     d.extra.insert("orientation".into(), json!(if *orient { "path" } else { "identical" }));
                     d.extra.insert("spacing_measured".into(), json!(if *straight_spacing { "straight" } else { "along_path" }));
-                    if *extent {
+                    if *even_spacing {
+                        // Its step is worked out from the path at each rebuild: the edit keeps that.
+                        d.extra.insert(EVEN_SPACING.into(), json!(true));
+                    } else if *extent {
                         d.extra.insert("distance".into(), json!(spacing));
                     }
                     d
@@ -18514,6 +18543,43 @@ mod refused_ok_tests {
 
     fn set_depth(h: &mut Harness, depth: &str) {
         steps(h, &[json!({"click": {"handle": "dialog:Depth"}}), json!({"key": "A", "cmd": true}), json!({"text": depth})]);
+    }
+
+    /// Whether one more frame paints a text holding `part`.
+    fn paints(h: &mut Harness, part: &str) -> bool {
+        let input = egui::RawInput { screen_rect: Some(h.ctx.content_rect()), focused: true, ..Default::default() };
+        let output = h.ctx.run_ui(input, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        });
+        crate::test_support::text_shapes(&output).any(|t| t.galley.text().contains(part))
+    }
+
+    /// A blind hole deeper than its part says so in the Hole window while the depth is set, for a new hole and
+    /// one opened for editing; the finished hole carries no warning.
+    #[test]
+    fn a_depth_past_the_part_is_said_in_the_hole_window_not_on_the_hole() {
+        let note = "goes right through";
+        let mut h = hole_dialog();
+        set_depth(&mut h, "50");
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        assert!(paints(&mut h, note));
+        set_depth(&mut h, "5");
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        assert!(!paints(&mut h, note));
+        set_depth(&mut h, "50");
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        steps(&mut h, &[json!({"key": "Enter"})]);
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let id = h.app.session.doc.features.last().unwrap().id;
+        assert_eq!(h.app.session.model.result(id).and_then(|r| r.warning.clone()), None);
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        assert!(paints(&mut h, note));
     }
 
     #[test]
