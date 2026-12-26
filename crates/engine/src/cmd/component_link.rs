@@ -2908,11 +2908,6 @@ fn linked_bodies(
     // An importer's file keeps no components (Insert Design refuses `structure` for one).
     let (mut read, source, images, failing) =
         design_bodies_failing(&Source::File(file.to_path_buf()), &made.design, None, s.validation(), false, false, false)?;
-    // What `design_bodies` remembers is keyed by the bytes it read: for this link, the file's.
-    // Not for a design with a failing feature: a later update must refuse it unless it allows it.
-    if !failing {
-        remember_read(file, None, None, StepImportMode::default(), digest(bytes), &read.1, &read.2, &read.4, &read.3, &read.5, &read.6);
-    }
     read.1.warnings.extend(made.notes);
     if let Some(kept) = s.doc_mut().links.get_mut(&comp).and_then(|l| l.importer.as_mut()) {
         kept.version = Some(made.version);
@@ -5253,22 +5248,6 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         LinkedImages { images, warnings: image_warnings, .. },
     ) = taken;
     if let Some((_, notes)) = produced {
-        // What `design_bodies` remembers is keyed by the bytes it read: for this link, the file's.
-        if let Some(file) = source.file() {
-            remember_read(
-                file,
-                None,
-                None,
-                StepImportMode::default(),
-                digest(bytes.as_slice()),
-                &sf,
-                &faces,
-                &properties,
-                &metadata,
-                &meshes,
-                &repair_notes,
-            );
-        }
         sf.warnings.extend(notes);
     }
     sf.warnings.extend(repair_notes);
@@ -6582,44 +6561,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 if only_if_unchanged {
                     continue;
                 }
-                let kept_faces = s
-                    .doc
-                    .feature(link.feature)
-                    .filter(|_| {
-                        link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded))
-                    })
-                    .filter(|_| !holds_unsettled_expressions(&s.doc, comp, &link))
-                    .map(|f| digest(f.link_faces.as_slice()));
-                if let Some((known, properties, metadata, body_names)) = kept_faces.and_then(|faces| {
-                    let meshes = link_meshes(s, comp, &link);
-                    unchanged_read(
-                        &file,
-                        selected_configuration(&link),
-                        link.step_names.as_deref(),
-                        StepImportMode::default(),
-                        digest(bytes.as_slice()),
-                        import_source_digest(&old.0, old.1.as_deref()),
-                        faces,
-                        meshes,
-                    )
-                }) {
-                    if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-                        kept.file_sha256 = Some(read);
-                        if kept.source_names != body_names {
-                            kept.source_names = body_names;
-                        }
-                    }
-                    link_warnings[slot].extend(known);
-                    let (took, kept) = inherit_metadata(s, comp, &metadata);
-                    link_warnings[slot].extend(kept);
-                    let threads_changed = apply_link_threads(s, link.feature, &properties);
-                    if threads_changed {
-                        needs_first_refresh = true;
-                    }
-                    post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties, changed: took || threads_changed });
-                    read_components.push(comp);
-                    continue;
-                }
+                // The plugin reads every changed file. What an earlier read of these bytes gave is not
+                // taken for it: it depends on the plugin and on the link's options, and may depend
+                // on the plugin's settings and on files beside this one.
                 let (linked, source, images, failing) = match linked_bodies(s, comp, &file, &bytes, &link, false, false) {
                     Ok(read_linked) => read_linked,
                     Err(e) if go_on => {
