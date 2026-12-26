@@ -40251,15 +40251,15 @@ mod pinched_floor {
     /// top rim and the post's foot with their tangent chain takes the whole foot, both its halves
     /// between the two points where the rims touch it, so the foot leaves the post's seam no gap to
     /// be turned into, and the seam goes between those points. 0.70.0 refuses it at some turns (30
-    /// degrees); it is one solid at every turn, 16262.357258 mm³, as 0.70.0 gives it turned 60.
+    /// degrees); it is one solid at every turn.
     ///
     /// In the app rounding left a gap between the ends of the foot's arcs at some turns (0 among
     /// them), and the seam was put on one of the two points. It leaves none on these bodies: the
     /// engine's test `a_fillet_of_a_post_foot_on_the_middle_of_a_bar_builds_at_every_turn` holds that.
     ///
-    /// The rounds of a ball rolling on these faces (the rims' first, then the foot's on what they
-    /// left) would leave 16260.0480 mm³, by quadrature: the corner patches at the two points hold
-    /// 2.3 mm³ more, in 0.70.0 too.
+    /// The rounds are a ball's rolling on these faces, the rims' first, then the foot's on what they
+    /// left: 16260.0481 mm³, by quadrature. 0.70.0's corner patches at the two points held 2.3 mm³
+    /// more and stood out past the bar's sides (solidcraft#39005).
     #[test]
     fn issue_36264_post_on_the_middle_of_the_bar_rounds_at_every_turn() {
         use solidcore_ops::boolean::union_all;
@@ -40325,7 +40325,7 @@ mod pinched_floor {
                     let faces = b.counts().unwrap()[0];
                     let valid = b.check(CheckLevel::All).unwrap().is_valid();
                     let v = volume(&b);
-                    if !valid || (v - 16_262.357_258).abs() > 1e-4 {
+                    if !valid || (v - 16_260.048_1).abs() > 1e-3 {
                         wrong.push(format!(
                             "turn {turn}: {v} mm³, {faces} faces, valid {valid}"
                         ));

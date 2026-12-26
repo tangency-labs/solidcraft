@@ -284,8 +284,9 @@ fn a_chamfer_of_a_post_foot_and_one_rim_ignores_the_post_seam() {
 
 /// #36264: a 1 mm fillet of a top rim and the foot of a post as wide as the bar, on its middle at
 /// (10, 0), with the tangent chain: the foot is rounded all the way round, so there is no gap to
-/// turn the post's seam into. 0.70.0 builds it unturned and refuses it turned 30 degrees; turned
-/// 60 it gives 16262.35726 mm³ with 21 faces, which every turn gives now.
+/// turn the post's seam into. 0.70.0 builds it unturned and refuses it turned 30 degrees. Every turn
+/// gives the ball's own volume now, 16260.0481 mm³ worked out apart from the kernel, and nothing
+/// past the bar's side at y = 10; 0.70.0's 16262.293 stood out 0.126 there (#39005).
 #[test]
 fn a_fillet_of_a_post_foot_on_the_middle_of_a_bar_builds_at_every_turn() {
     for turn in [0.0, 30.0, 60.0, 90.0, 180.0] {
@@ -302,8 +303,8 @@ fn a_fillet_of_a_post_foot_on_the_middle_of_a_bar_builds_at_every_turn() {
         x.execute("solid.fillet", &json!({"body": "Part", "edges": [[-15, 10, 10], [0, 0, 10]], "radius": 1}))
             .unwrap_or_else(|e| panic!("turned {turn}: {e}"));
         let m = run(&mut x, "inspect.measure", json!({"bodies": ["Part"]}));
-        let (v, f) = (m["bodies"][0]["volume_mm3"].as_f64().expect("volume"), m["bodies"][0]["faces"].as_u64().expect("faces"));
-        assert!((v - 16262.357258).abs() < 1e-4 && f == 21, "turned {turn}: {v} ({f} faces)");
+        let (v, y) = (m["bodies"][0]["volume_mm3"].as_f64().expect("volume"), m["bodies"][0]["bbox"]["max"][1].as_f64().expect("bbox"));
+        assert!((v - 16260.0481).abs() < 1e-3 && (y - 10.0).abs() < 2e-5, "turned {turn}: {v}, reaches y = {y}");
     }
 }
 
