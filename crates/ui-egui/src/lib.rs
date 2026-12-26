@@ -1186,6 +1186,8 @@ pub struct SolveApp {
     pub pending_drawing_file: Option<(String, String)>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
+    /// The findings returned when Check Drawing was opened.
+    pub(crate) drawing_check_report: Option<drawing_workspace::CheckReport>,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
     /// The Bill of Materials window, when open.
@@ -1771,6 +1773,7 @@ impl SolveApp {
             existing_drawing: None,
             pending_drawing_file: None,
             sketch_report: None,
+            drawing_check_report: None,
             design_report: None,
             bom: None,
             material_card_review: None,
@@ -4782,6 +4785,10 @@ impl SolveApp {
             }
             return;
         }
+        if id == "drawing.check" {
+            drawing_check_job::start(self);
+            return;
+        }
         // Undo and redo can recompute much of the history: off the window thread when slow.
         if matches!(id, "edit.undo" | "edit.redo") {
             let _ = self.run_heavy(id, json!({}));
@@ -7357,6 +7364,7 @@ impl SolveApp {
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
+        drawing_workspace::show_check_report(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());

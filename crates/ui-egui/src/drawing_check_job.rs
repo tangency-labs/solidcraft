@@ -68,8 +68,8 @@ pub(crate) fn key(c: &Checking) -> String {
     format!("drawing_check:{}", c.serial)
 }
 
-/// The ribbon's click: check the drawing `app.run` would have checked, and say what was found on
-/// the status line.
+/// The ribbon's click, or the command search's: check the drawing `app.run` would have checked, say
+/// how much was found on the status line and list it in the report window.
 pub(crate) fn start(app: &mut SolveApp) {
     if let Err(why) = crate::workspace::command_receiver(app, CHECK, &json!({})) {
         app.set_status(why, true);
@@ -172,6 +172,7 @@ fn say(app: &mut SolveApp, reply: Result<Value, String>) {
                 n => tr!(app, "ui.drawing_ribbon.check_found", count = &n.to_string()),
             };
             app.set_status(text, false);
+            crate::drawing_workspace::keep_check_report(app, answer);
         }
     }
 }
