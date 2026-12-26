@@ -2910,6 +2910,7 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
                 Some("loop") => tr!("joint.limit_loop", side = which, value = value),
                 Some("limit") => tr!("joint.limit_limit", side = which, value = value),
                 Some("turn") => tr!("joint.limit_turn", side = which, value = value),
+                Some("budget") => tr!("joint.limit_budget", side = which, value = value),
                 Some(_) => {
                     // Down to a tenth, so it never claims more than was searched.
                     let range = (v["range"].as_f64().filter(|x| x.is_finite()).unwrap_or(0.0) / scale * 10.0).floor() / 10.0;
@@ -2922,7 +2923,9 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
             });
         }
         *note = lines.join("\n");
-        // A side with nothing to meet has no limit to fill in: the row keeps what it had.
+        // A side with no confirmed limit keeps the value already in the form.
+        let min = min.filter(|_| v["min_by"] != "budget");
+        let max = max.filter(|_| v["max_by"] != "budget");
         row.0 |= min.is_some() && max.is_some();
         if let Some((lo, _)) = min {
             row.1 = lo;

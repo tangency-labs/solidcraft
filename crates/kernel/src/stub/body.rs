@@ -2110,6 +2110,17 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
+/// Stub of the bounded gap query between placed B-rep bodies.
+pub fn solid_gap_at(
+    _a: (&Body, &[[f64; 4]; 4]),
+    _b: (&Body, &[[f64; 4]; 4]),
+    _precision: f64,
+    _cutoff: f64,
+    _remaining: &mut usize,
+) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
+    refused("the gap between solids")
+}
+
 /// [`body_distance`] once its mesh query has found `m` (`DistanceShape::mesh_closest`).
 ///
 /// # Errors
