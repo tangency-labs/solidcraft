@@ -1118,6 +1118,9 @@ thread_local! {
     /// The same by view (its window and its tile), as `DRAWN_IN` keeps the edited sketch's: a view
     /// reads its pointer before it paints, when `MODEL` holds what the view painted last drew.
     static MODEL_IN: RefCell<Vec<(egui::ViewportId, Option<u64>, Vec<ModelDim>)>> = const { RefCell::new(Vec::new()) };
+    /// The view whose values a click, a drag or a menu is about: the one being drawn, or the one drawn
+    /// last between frames. None on a sheet or a render, which show no model dimensions.
+    static MODEL_VIEW: std::cell::Cell<Option<(egui::ViewportId, Option<u64>)>> = const { std::cell::Cell::new(None) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     /// The same box when Automatic placement chose it (the Dimension tool's draft, the option
@@ -1308,9 +1311,17 @@ pub(crate) struct ModelDim {
     pub on_plane: Option<Box<(solidcraft_kernel::api::record::Plane, Vec2)>>,
 }
 
-/// Remember the finished sketches' dimensions the model view drew this frame.
+/// Remember the finished sketches' dimensions the model view drew this frame; none where a sheet or a
+/// render is shown instead of a model view.
 pub(crate) fn set_model_drawn(dims: Vec<ModelDim>) {
     MODEL.with(|m| *m.borrow_mut() = dims);
+    MODEL_VIEW.with(|v| v.set(None));
+}
+
+/// From here on the pointer is read for window `window`, painted as `tile` of it (`None` untiled):
+/// what lies under it is looked for among the values that view drew (#41118).
+pub(crate) fn read_model_view(window: egui::ViewportId, tile: Option<u64>) {
+    MODEL_VIEW.with(|v| v.set(Some((window, tile))));
 }
 
 /// Remember the finished sketches' dimensions that window `window`, painted as `tile` of it (`None`
@@ -1328,11 +1339,23 @@ pub(crate) fn set_model_drawn_in(window: egui::ViewportId, tile: Option<u64>, di
         }
     });
     set_model_drawn(dims);
+    read_model_view(window, tile);
 }
 
-/// The finished sketch's shown dimension whose value text is under a screen position.
+/// The finished sketch's shown dimension whose value text is under a screen position of the view being
+/// read ([`read_model_view`]).
 fn model_hit(pos: Pos2) -> Option<ModelDim> {
-    MODEL.with(|m| m.borrow().iter().rev().find(|x| x.text.expand(2.0).contains(pos)).cloned())
+    let (window, tile) = MODEL_VIEW.with(std::cell::Cell::get)?;
+    model_hit_in(window, tile, pos)
+}
+
+/// The one under a position of window `window`, painted as `tile` of it.
+fn model_hit_in(window: egui::ViewportId, tile: Option<u64>, pos: Pos2) -> Option<ModelDim> {
+    MODEL_IN.with(|m| {
+        let m = m.borrow();
+        let (_, _, dims) = m.iter().find(|(w, t, _)| *w == window && *t == tile)?;
+        dims.iter().rev().find(|d| d.text.expand(2.0).contains(pos)).cloned()
+    })
 }
 
 /// The annotation plane's dimension whose value text is under a screen position: (plane, id).
@@ -1343,12 +1366,7 @@ pub(crate) fn plane_dimension_at(pos: Pos2) -> Option<(u64, String)> {
 /// The annotation plane's dimension whose value text is under a position of window `window`, painted
 /// as `tile` of it: (plane, id), and where the text was drawn.
 pub(crate) fn plane_dimension_in(window: egui::ViewportId, tile: Option<u64>, pos: Pos2) -> Option<(u64, String, Rect)> {
-    MODEL_IN.with(|m| {
-        let m = m.borrow();
-        let (_, _, dims) = m.iter().find(|(w, t, _)| *w == window && *t == tile)?;
-        let d = dims.iter().rev().find(|d| d.text.expand(2.0).contains(pos)).filter(|d| d.on_plane.is_some())?;
-        Some((d.sketch, d.id.clone(), d.text))
-    })
+    model_hit_in(window, tile, pos).filter(|d| d.on_plane.is_some()).map(|d| (d.sketch, d.id, d.text))
 }
 
 /// Where each Model tile shown drew the value of dimension `id` of finished sketch or annotation

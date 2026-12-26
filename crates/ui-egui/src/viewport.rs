@@ -369,6 +369,9 @@ pub struct ViewportState {
     /// The shown view's picture runs over this rectangle, larger than its own: the view is framed
     /// in its rectangle and fills the rest behind everything ([`crate::view_tiles`]). One frame only.
     pub(crate) bleed: Option<Rect>,
+    /// What the shown view may draw over its picture on: up to the other views, which lie over the
+    /// picture but were drawn before it (#41118). One frame only.
+    pub(crate) over_picture: Option<Rect>,
     /// The view being drawn is a card of a tiled window: what belongs to the whole window (the
     /// notices, the legends) is the focused view's to draw, once.
     pub(crate) card: bool,
@@ -13289,6 +13292,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.invalidate_view_uploads();
         app.viewport.scene_target = scene_slot;
     }
+    crate::dim_view::read_model_view(ui.ctx().viewport_id(), app.viewport.tile);
     crate::joint_handles::sync(app);
     crate::selection_mode::prepare(app);
     // A weld stays selected only while nothing else is, however that came to be selected.
@@ -13788,6 +13792,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::ui_kit::present::viewport_overlay::note(&painter, rect, &node);
     }
     app.viewport.backdrop = app.viewport.tile.map(|_| backdrop_from..ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0));
+    // The picture goes under the other views. What follows lies over them, so what this view draws on
+    // its model stops at them; only the window's own notes run across.
+    let window_painter = painter;
+    let own = app.viewport.over_picture.take().unwrap_or(paint);
+    let painter = window_painter.with_clip_rect(window_painter.clip_rect().intersect(own));
     // The notices and legends belong to the window, not to a view: a card leaves them to the focused one.
     let card = app.viewport.card;
     let notice = app.viewport.window.unwrap_or(rect);
@@ -13797,9 +13806,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         paint_thickness_balls(app, &painter, &proj, &t);
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));
         if let Some(node) = crate::modules::viewport_overlay::placement_note(app) {
-            crate::ui_kit::present::viewport_overlay::note(&painter, overlay_rect, &node);
+            crate::ui_kit::present::viewport_overlay::note(&window_painter, overlay_rect, &node);
         }
-        crate::frame_rate::paint(app, ui, &painter, overlay_rect);
+        crate::frame_rate::paint(app, ui, &window_painter, overlay_rect);
     }
 
     // ---- interaction ----

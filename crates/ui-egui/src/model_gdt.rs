@@ -1344,6 +1344,88 @@ mod tests {
         }
     }
 
+    /// The Top view's annotation plane with its hole's diameter, seen from the top in two Model tiles
+    /// side by side: the plane, the dimension's id, and each tile with where its value is.
+    fn hole_in_two_tiles(h: &mut Harness) -> (u64, String, Vec<(u64, Pos2)>) {
+        let (plane, hole) = sized_hole(h);
+        h.call("ui.view", json!({"view": "top"}));
+        h.frames(4);
+        assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+        h.frames(10);
+        let tiles = crate::dim_view::model_text_in_tiles(plane, &hole);
+        assert_eq!(tiles.len(), 2, "its value is drawn in each tile");
+        (plane, hole, tiles)
+    }
+
+    /// #41118: with two Model tiles side by side, a right-click on the dimension's value opens its own
+    /// menu in either tile, not that of the face behind it.
+    #[test]
+    fn a_dimensions_menu_opens_in_each_of_two_tiles() {
+        let mut h = Harness::new();
+        let (plane, hole, tiles) = hole_in_two_tiles(&mut h);
+        for (tile, at) in tiles {
+            assert!(!crate::shell::covered(&h.app, at), "no panel lies over the value in tile {tile}: {at:?}");
+            h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+            h.frames(2);
+            let own = crate::context_menu::Target::PlaneDimension { plane, id: hole.clone() };
+            assert!(h.app.menu.target == own, "tile {tile}");
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.app.menu.target = Default::default();
+            h.frames(4);
+        }
+    }
+
+    /// #41118: the value drags in either tile, one undo step a drag.
+    #[test]
+    fn a_dimensions_value_drags_in_each_of_two_tiles() {
+        let mut h = Harness::new();
+        let (plane, hole, tiles) = hole_in_two_tiles(&mut h);
+        let text = |h: &Harness| {
+            let sketch = &h.app.session.doc.annotations.plane(plane).unwrap().sketch;
+            sketch.constraints.iter().find(|c| c.id == hole).unwrap().text.unwrap()
+        };
+        for tile in tiles.into_iter().map(|(tile, _)| tile) {
+            let at = crate::dim_view::model_text_in_tiles(plane, &hole).into_iter().find(|(of, _)| *of == tile).unwrap().1;
+            assert!(!crate::shell::covered(&h.app, at), "no panel lies over the value in tile {tile}: {at:?}");
+            let (before, undo) = (text(&h), h.app.session.undo.len());
+            h.step(&json!({"drag": [[at.x, at.y], [at.x + 30.0, at.y - 20.0]], "steps": 6})).unwrap();
+            h.frames(4);
+            let after = text(&h);
+            assert!(after.x > before.x && after.y > before.y, "tile {tile}: {before:?} -> {after:?}");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "tile {tile}: one undo step");
+        }
+    }
+
+    /// #41118: the shown tile draws nothing over the other one. A dimension whose value, seen in the
+    /// shown tile, would lie in the middle of the other is painted nowhere there.
+    #[test]
+    fn a_tiles_dimensions_are_not_drawn_over_the_other_tile() {
+        let mut h = Harness::new();
+        let (plane, hole, _) = hole_in_two_tiles(&mut h);
+        let card = h.app.viewport.cards[0].1;
+        let shown = h.app.viewport.rect.unwrap();
+        // Where the top view has x = 0 and x = 10 on screen: the x that lies in the other tile's middle.
+        let points = h.call("ui.worldToScreen", json!({"points": [[0, 20, 0], [10, 20, 0]]}))["result"].clone();
+        let x_of = |i: usize| points[i][0].as_f64().unwrap();
+        let x = (f64::from(card.center().x) - x_of(0)) / (x_of(1) - x_of(0)) * 10.0;
+        let edge = json!([{"edge": [80, 20, 30], "body": "Box"}]);
+        h.app.run(DIMENSION, json!({"sketch": plane, "entities": edge, "text_at": [x, 20]})).unwrap();
+        h.frames(4);
+        let at = h.call("ui.worldToScreen", json!({"points": [[x, 20, 0]]}))["result"][0].clone();
+        let at = Pos2::new(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+        assert!(card.shrink(40.0).contains(at), "seen in the shown tile, it lies over the other: {at:?}, {card:?}");
+        let seen = |value: &str, tile: egui::Rect| {
+            let painted = |clip: &egui::Rect, shape: &egui::Shape| {
+                matches!(shape, egui::Shape::Text(text) if text.galley.text().contains(value)
+                    && clip.intersect(tile).contains(text.pos + text.galley.size() * 0.5))
+            };
+            h.shapes.iter().filter(|s| painted(&s.clip_rect, &s.shape)).count()
+        };
+        assert_eq!(seen("40.00", egui::Rect::from_center_size(at, egui::vec2(60.0, 40.0))), 0, "nothing of it over the other tile");
+        assert_eq!(seen("8.00", shown), 1, "the hole's own value still shows");
+        assert!(crate::dim_view::model_text_in_tiles(plane, &hole).len() == 2, "in both tiles");
+    }
+
     /// A dimension on the annotation plane of a component placed away from the origin is drawn on
     /// the edges it measures, where the component is, not at the component's own coordinates
     /// (#33815).
