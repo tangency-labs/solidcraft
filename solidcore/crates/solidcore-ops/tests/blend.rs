@@ -42908,9 +42908,9 @@ fn an_equal_chamfer_round_a_slope_end_just_below_the_fold_limit_builds_or_refuse
         let got = volume(&body);
         assert!(rel(got, want) < 1e-8, "{case}: {got}, not {want}");
     }
-    // 0.00064 mm under the fold limit for R=3 (1.24264): must either build cleanly or refuse
-    // without failing as NotSolid, leaving the body unchanged.
-    for (round, d) in [(3.0, 1.242)] {
+    // Under a micrometre below the fold limit for R=3 (1.24264) and R=2 (0.82843): must either
+    // build cleanly or refuse without failing as NotSolid, leaving the body unchanged.
+    for (round, d) in [(3.0, 1.242), (2.0, 0.828)] {
         let case = format!("round {round}, chamfer {d}");
         let (body, edges) = slope_end_part(round);
         let part = volume(&body);
