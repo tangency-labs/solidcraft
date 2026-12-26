@@ -3584,11 +3584,11 @@ pub(crate) fn stitch_and_orient_one_solid(
 /// edge the stitch joined (it holds more edge uses than before, or is new with two or more)
 /// covers its UV trims after the orientation, on the trims the B-rep ends with
 /// ([`crate::topology::edgeuse::p3::cover_joined_trims`], #20373).
-struct StitchRaises(BTreeMap<EdgeId, (u64, usize)>);
+pub(super) struct StitchRaises(BTreeMap<EdgeId, (u64, usize)>);
 
 impl StitchRaises {
     /// The tolerance and the number of edge uses of every edge of `b`.
-    fn before(b: &Brep) -> Self {
+    pub(super) fn before(b: &Brep) -> Self {
         Self(
             b.edges()
                 .iter()
@@ -3602,7 +3602,7 @@ impl StitchRaises {
     /// the B-rep's edge order: an edge the join raised (`UpdateObjectTolerance`) but no face
     /// bound did covers its trims nowhere else, and one a face bound raised covered them on
     /// the trims before the orientation; covering again only raises where a trim needs it.
-    fn joined(&self, b: &Brep) -> Vec<EdgeId> {
+    pub(super) fn joined(&self, b: &Brep) -> Vec<EdgeId> {
         b.edges()
             .iter()
             .filter(|(e, rec)| match self.0.get(e) {

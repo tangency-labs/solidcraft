@@ -95,8 +95,9 @@ pub fn stitch_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
-/// ([`cover_widest_tolerance`]): the body keeps the tolerances SMLib's own stitch gives it, as
-/// Repair Part needs, which sews parts whose check already fails the tolerance-bound tests.
+/// ([`cover_widest_tolerance`]): the body keeps its own tolerance, as Repair Part needs, which
+/// sews parts whose check already fails the tolerance-bound tests. The edges sewn are raised to
+/// the faces and trims they join, as in every stitch ([`stitch_faces`]).
 ///
 /// # Errors
 /// Those of [`stitch`].

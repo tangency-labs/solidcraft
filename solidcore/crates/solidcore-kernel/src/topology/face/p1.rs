@@ -5184,6 +5184,9 @@ mod seam_completion_fault_tests {
         let surface = surface_deref(&b, face).unwrap().clone();
         let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
         let u_period = natural.u_interval().length();
+        // (made after the vertex is moved, the surface cache would raise the vertex's tolerance
+        // over the move, and no seam would be found missing)
+        crate::query::face::p2::note_face_surface_cache(&k, &mut b, face).unwrap();
         // Move the torus's single seam vertex to u = 0.5 (45° on the outer equator) and shift
         // the cached face UV domain to [0.5, 4.5] x [0, 4], reproducing an imported face with
         // an oblique meridian seam.

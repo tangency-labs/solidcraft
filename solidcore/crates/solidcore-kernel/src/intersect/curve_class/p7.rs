@@ -4126,25 +4126,42 @@ fn interval_dot(a: [Ivl; 3], b: [Ivl; 3]) -> Ivl {
         .fold(Ivl::from(0.0), |sum, (a, b)| sum + a * b)
 }
 
-/// Whether `uv_seam` is, exactly, a line of constant sweep angle on the cone or
-/// cylinder: a native line whose direction has no component in the sweep parameter
-/// (`u` normally, `v` when `swap_uv` is set). Read from the line's stored point and
-/// vector, as [`same_iso_support`] reads a constant coordinate; no station is sampled.
-fn constant_angle_uv_line(uv_seam: &Curve, swap_uv: bool) -> bool {
-    let CurveKind::Line(line) = uv_seam.kind() else {
-        return false;
+/// The sweep parameter of `uv_seam` where it is, exactly, a line of constant sweep angle on
+/// the cone or cylinder (`u` normally, `v` when `swap_uv` is set): a native line whose
+/// direction has no component in the sweep parameter, or a clamped polynomial spline whose
+/// control points all share the sweep parameter bit for bit (a face's natural seam side is
+/// kept as its line's degree-one spline; the curve lies in its control points' hull, which
+/// is that line). Read from the stored point and vector or control points, as
+/// [`same_iso_support`] reads a constant coordinate; no station is sampled. `None` for any
+/// other curve, and for one that does not run along the line.
+fn constant_sweep_parameter(uv_seam: &Curve, swap_uv: bool) -> Option<f64> {
+    let sweep = |x: f64, y: f64| if swap_uv { y } else { x };
+    let along = |x: f64, y: f64| if swap_uv { x } else { y };
+    let (at, run) = match uv_seam.kind() {
+        CurveKind::Line(line) => {
+            let (point, vector) = (line.line_point(), line.line_vector());
+            if sweep(vector.x, vector.y) != 0.0 || !along(point.x, point.y).is_finite() {
+                return None;
+            }
+            (sweep(point.x, point.y), along(vector.x, vector.y))
+        }
+        CurveKind::BSpline(spline) => {
+            let cpts = convex_native_net(spline)?.cpts();
+            let (first, last) = (cpts.first()?, cpts.last()?);
+            let at = sweep(first.x, first.y);
+            let polynomial_on_the_line = cpts.iter().all(|p| {
+                (p.w == crate::nurbs::math::NOW || p.w == 1.0)
+                    && sweep(p.x, p.y) == at
+                    && along(p.x, p.y).is_finite()
+            });
+            if !polynomial_on_the_line {
+                return None;
+            }
+            (at, along(last.x, last.y) - along(first.x, first.y))
+        }
+        _ => return None,
     };
-    let (point, vector) = (line.line_point(), line.line_vector());
-    let (const_dir, run_dir) = if swap_uv {
-        (vector.y, vector.x)
-    } else {
-        (vector.x, vector.y)
-    };
-    const_dir == 0.0
-        && run_dir != 0.0
-        && run_dir.is_finite()
-        && point.x.is_finite()
-        && point.y.is_finite()
+    (at.is_finite() && run != 0.0 && run.is_finite()).then_some(at)
 }
 
 /// The origin and across-seam direction of a cone's or cylinder's seam over `domain`,
@@ -4152,7 +4169,9 @@ fn constant_angle_uv_line(uv_seam: &Curve, swap_uv: bool) -> bool {
 /// ruling, a straight line along which the surface normal is constant, so the
 /// across-seam direction `n x t` is one vector for the whole seam. The relief is
 /// granted only on proof: the classified curve is a native line, or its UV curve is an
-/// exact constant-angle line on the analytic cone ([`constant_angle_uv_line`]).
+/// exact constant-angle line on the analytic cone ([`constant_sweep_parameter`]). The UV
+/// curve says nothing about a 3D curve stored beside it, so the seam itself is proved
+/// straight over its whole length too ([`ruling_hull`]).
 /// Agreement at a few stations proves nothing between them, so it never grants the
 /// relief; the stations only derive the frame (a point, the line's direction and a
 /// normal perpendicular to it) of a seam already proven straight. The values are
@@ -4170,32 +4189,38 @@ fn ruling_frame(
     let SurfaceKind::Cone(cone) = surface.kind() else {
         return Ok(None);
     };
-    let swap_uv = cone.rev.swap_uv();
-    let const_angle = constant_angle_uv_line(uv_seam, swap_uv);
+    let const_angle = constant_sweep_parameter(uv_seam, cone.rev.swap_uv()).is_some();
     if !(matches!(seam.kind(), CurveKind::Line(_)) || const_angle) {
         return Ok(None);
     }
-    let stations = [domain.min(), domain.mid(), domain.max()];
-    let mut points = Vec::with_capacity(3);
-    for t in stations {
-        let Some(point) = ignored(seam.evaluate_point(k, t))? else {
-            return Ok(None);
-        };
-        points.push(point);
-    }
-    let (Some(&p0), Some(&p1), Some(&p2)) = (points.first(), points.get(1), points.get(2)) else {
+    let (Some(p0), Some(p2)) = (
+        ignored(seam.evaluate_point(k, domain.min()))?,
+        ignored(seam.evaluate_point(k, domain.max()))?,
+    ) else {
         return Ok(None);
     };
-    let line = p2 - p0;
+    let Some(hull) = ruling_hull(seam, p0, p2) else {
+        return Ok(None);
+    };
+    let (Some(&first), Some(&last)) = (hull.first(), hull.last()) else {
+        return Ok(None);
+    };
+    let line = last - first;
     let length = line.length();
     if !(length > 0.0 && length.is_finite()) {
         return Ok(None);
     }
     let direction = line / length;
-    let scale = 1.0 + length.max(p0.max_dimension()).max(p2.max_dimension());
-    let straight_err = (p1 - p0).cross(direction).length();
-    if !straight_err.is_finite() || straight_err > MARGIN * scale {
-        return Ok(None);
+    let scale = 1.0 + length.max(first.max_dimension()).max(last.max_dimension());
+    // (the distance from a line is convex, so no point of the hull is farther from it than
+    // the farthest of its points)
+    let mut straight_err = 0.0_f64;
+    for &p in &hull {
+        let err = (p - first).cross(direction).length();
+        if !err.is_finite() || err > MARGIN * scale {
+            return Ok(None);
+        }
+        straight_err = straight_err.max(err);
     }
     // Derive the meridian plane directly from the cone's analytic placement when the
     // seam is a constant-angle ruling, before sampling NURB normals: on a small-radius
@@ -4204,12 +4229,12 @@ fn ruling_frame(
     // the analytic meridian plane `(P - O) · (Z × R(u)) = 0` is exact, and the fallback's
     // `MARGIN * (1 + |p0|)` bloat swamps `near_miss_dist_3d` (1e-9).
     if const_angle {
-        if let Some(frame) = analytic_cone_meridian_frame(k, cone, uv_seam, domain, p0, p2)? {
+        if let Some(frame) = analytic_cone_meridian_frame(k, cone, uv_seam, domain, &hull)? {
             return Ok(Some(frame));
         }
     }
     let mut normals = Vec::with_capacity(3);
-    for t in stations {
+    for t in [domain.min(), domain.mid(), domain.max()] {
         let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
             return Ok(None);
         };
@@ -4232,22 +4257,66 @@ fn ruling_frame(
     }
     let across = (n0 / normal_length).cross(direction);
     let widen = |v: f64| Ivl::new(v - MARGIN * (1.0 + v.abs()), v + MARGIN * (1.0 + v.abs()));
+    let bow = Ivl::new(-straight_err, straight_err);
     Ok(Some((
-        [p0.x, p0.y, p0.z].map(widen),
+        [p0.x, p0.y, p0.z].map(|v| widen(v) + bow),
         [across.x, across.y, across.z].map(widen),
     )))
 }
 
+/// Points whose convex hull holds the whole of `seam`, a cone's or cylinder's ruling between
+/// `p0` and `p2`: the two ends of a native line, and of a curve on a cone or cylinder whose
+/// own UV curve keeps its sweep parameter ([`constant_sweep_parameter`]) and runs along it one
+/// way only ([`runs_one_way`]), a segment of a ruling by its definition; every control point of
+/// a clamped B-spline with positive weights. `None` for any other curve, whose course between
+/// its ends nothing here encloses.
+fn ruling_hull(seam: &Curve, p0: Point3, p2: Point3) -> Option<Vec<Point3>> {
+    match seam.kind() {
+        CurveKind::Line(_) => Some(vec![p0, p2]),
+        CurveKind::CrvOnSurf(source) => {
+            let SurfaceKind::Cone(cone) = source.surface().kind() else {
+                return None;
+            };
+            let (uv, swap) = (source.uv_curve(), cone.rev.swap_uv());
+            constant_sweep_parameter(uv, swap)?;
+            runs_one_way(uv, swap).then(|| vec![p0, p2])
+        }
+        CurveKind::BSpline(spline) => convex_native_net(spline)?
+            .cpts()
+            .iter()
+            .map(|p| {
+                let positive = p.w == crate::nurbs::math::NOW || (p.w > 0.0 && p.w.is_finite());
+                positive.then(|| p.to_euclid())
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// Whether `uv`, a constant-angle line ([`constant_sweep_parameter`]), never turns back along
+/// the ruling: a native line, or a spline whose control points run in order along it. One that
+/// turns back can pass its ends, so they do not bound it.
+fn runs_one_way(uv: &Curve, swap_uv: bool) -> bool {
+    match uv.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(spline) => convex_native_net(spline).is_some_and(|net| {
+            let at = net.cpts().iter().map(|p| if swap_uv { p.x } else { p.y });
+            at.clone().is_sorted() || at.is_sorted_by(|a, b| a >= b)
+        }),
+        _ => false,
+    }
+}
+
 /// Exact interval enclosure of the meridian plane `(P - O) · (Z × R(u)) = 0` for a
 /// constant-angle ruling on `cone` over `domain`, where `O, X, Y, Z` come from the cone's
-/// stored analytic placement and `R(u) = cos(u) X + sin(u) Y`.
+/// stored analytic placement and `R(u) = cos(u) X + sin(u) Y`. The seam lies in the convex
+/// hull of `hull` ([`ruling_hull`]).
 fn analytic_cone_meridian_frame(
     k: &Kernel,
     cone: &crate::surface::cone::Cone,
     uv_seam: &Curve,
     domain: Extent1d,
-    p0: Point3,
-    p2: Point3,
+    hull: &[Point3],
 ) -> Result<Option<([Ivl; 3], [Ivl; 3])>> {
     const MARGIN: f64 = 1e-12;
     let pos = cone.rev.position();
@@ -4256,6 +4325,10 @@ fn analytic_cone_meridian_frame(
     if !(finite_vec(r_o) && finite_vec(r_x) && finite_vec(r_y) && finite_vec(s_z)) {
         return Ok(None);
     }
+    let swap_uv = cone.rev.swap_uv();
+    let Some(sweep) = constant_sweep_parameter(uv_seam, swap_uv) else {
+        return Ok(None);
+    };
     let mut step_angles = [0.0_f64; 3];
     for (slot, t) in step_angles
         .iter_mut()
@@ -4264,9 +4337,14 @@ fn analytic_cone_meridian_frame(
         let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
             return Ok(None);
         };
-        let Some(step_uv) =
-            ignored(cone.convert_uv_from_nurbs_to_step(k, Point2::new(uv.x, uv.y)))?
-        else {
+        // (the sweep parameter is the line's own: a spline's evaluated point can round an
+        // ulp off the value all its control points share)
+        let uv = if swap_uv {
+            Point2::new(uv.x, sweep)
+        } else {
+            Point2::new(sweep, uv.y)
+        };
+        let Some(step_uv) = ignored(cone.convert_uv_from_nurbs_to_step(k, uv))? else {
             return Ok(None);
         };
         if !step_uv.x.is_finite() {
@@ -4313,7 +4391,7 @@ fn analytic_cone_meridian_frame(
         return Ok(None);
     }
     let mut seam_off = 0.0_f64;
-    for p in [p0, p2] {
+    for &p in hull {
         let [px, py, pz] = interval_point(p);
         let [ox, oy, oz] = origin;
         let off = [px - ox, py - oy, pz - oz];
@@ -4324,8 +4402,8 @@ fn analytic_cone_meridian_frame(
         }
         seam_off = seam_off.max(dist.lo.abs().max(dist.hi.abs()));
     }
-    // The strip is the analytic plane and the seam (a line, so its ends bound it) lies up
-    // to seam_off from it: widen the origin with outward-rounded interval addition so
+    // The strip is the analytic plane and the seam (in the hull, so its points bound it) lies
+    // up to seam_off from it: widen the origin with outward-rounded interval addition so
     // small seam offsets below half an ulp of `r_o` are never lost to nearest rounding.
     let origin = if seam_off > 0.0 {
         let pad = Ivl::new(-seam_off, seam_off);
@@ -4856,6 +4934,47 @@ mod tests {
         assert!(ruling_frame(&k, &ruling, &uv_ruling, &cylinder, domain)
             .unwrap()
             .is_some());
+        // The exact constant-angle UV line says nothing about the stored 3D curve: the
+        // spline leaves the ruling by 2e-3 between the stations.
+        assert!(ruling_frame(&k, &seam, &uv_ruling, &cylinder, domain)
+            .unwrap()
+            .is_none());
+        // A spline whose control points all lie on the ruling is that ruling.
+        let straight = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                [0.0, 0.125, 0.25, 0.5, 0.75, 1.0]
+                    .iter()
+                    .map(|&z| CPoint::new(1.0, 0.0, z, NOW))
+                    .collect(),
+                1,
+                vec![0.0, 0.0, 0.125, 0.25, 0.5, 0.75, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        assert!(ruling_frame(&k, &straight, &uv_ruling, &cylinder, domain)
+            .unwrap()
+            .is_some());
+        // A curve on the cylinder whose UV curve keeps its angle is a ruling between its ends
+        // only while it runs one way: run out to 40 and back to 1, it passes them.
+        let on_cylinder = |stops: [f64; 3]| {
+            let uv = Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(
+                    stops.map(|v| CPoint::new(0.0, v, 0.0, NOW)).to_vec(),
+                    1,
+                    vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                )
+                .unwrap(),
+                2,
+                false,
+            ));
+            let seam = CrvOnSurf::new(&k, uv.clone(), cylinder.clone(), None, 0).unwrap();
+            ruling_frame(&k, &Curve::from(seam), &uv, &cylinder, domain).unwrap()
+        };
+        assert!(on_cylinder([0.0, 0.5, 1.0]).is_some());
+        assert!(on_cylinder([1.0, 0.5, 0.0]).is_some());
+        assert!(on_cylinder([0.0, 40.0, 1.0]).is_none());
     }
 
     #[test]
@@ -5568,8 +5687,7 @@ mod tests {
             &cone_copy,
             &uv,
             domain,
-            seam_start,
-            seam_end + y_axis * 2.5e-8,
+            &[seam_start, seam_end + y_axis * 2.5e-8],
         )
         .unwrap()
         .expect("shifted seam still within MARGIN * (1 + |p - O|) of analytic meridian");
@@ -5677,8 +5795,7 @@ mod tests {
                 &cone_copy,
                 &uv,
                 domain,
-                seam_start,
-                seam_end + y_axis * 2.5e-8,
+                &[seam_start, seam_end + y_axis * 2.5e-8],
             )
             .unwrap()
             .unwrap_or_else(|| {
@@ -5694,6 +5811,67 @@ mod tests {
                 ),
                 Some(true),
                 "{label}: seam shifted 2.5e-8 off meridian must not prove analytic-plane line coincident"
+            );
+        }
+    }
+
+    /// A face on a cylinder keeps its seam side as the degree-one spline of the seam's UV
+    /// line (WR-722). Its control points share the sweep angle bit for bit, so it is the same
+    /// constant-angle line: `ruling_frame` gives it the line's exact meridian frame, on the
+    /// small far-from-origin cylinder whose sampled normals prove nothing (solidcraft#31833).
+    /// A spline that leaves the line by one ulp in the sweep angle is not that line.
+    #[test]
+    fn a_seam_trim_kept_as_a_degree_one_spline_gets_its_lines_meridian_frame() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let origin = Point3::new(99_985.0, -200_000.0, 50_000.0);
+        let x_axis = Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0);
+        let y_axis = Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0);
+        for swap in [false, true] {
+            let mut cyl = Cone::new_cylinder_bounded(
+                origin, x_axis, y_axis, 5.0, 0.0, 360.0, 30.0, swap, false, false,
+            );
+            cyl.make_nurb(&k).unwrap();
+            let surface = Surface::from(cyl);
+            let along = if swap {
+                SurfParamType::V
+            } else {
+                SurfParamType::U
+            };
+            let seam = surface.create_seam_curve(&k, along, true).unwrap().unwrap();
+            let uv = seam.uv_curve().clone();
+            let domain = seam.natural_interval();
+            let seam = Curve::from(seam);
+            let CurveKind::Line(uv_line) = uv.kind() else {
+                panic!("swap {swap}: the seam's UV curve is not a line");
+            };
+            let spline = uv_line.base_with_nurb().unwrap().into_owned();
+            assert_eq!(spline.degree().unwrap(), 1, "swap {swap}");
+            let of_line = ruling_frame(&k, &seam, &uv, &surface, domain).unwrap();
+            assert!(of_line.is_some(), "swap {swap}: no frame for the line");
+            let of_spline =
+                ruling_frame(&k, &seam, &Curve::from(spline.clone()), &surface, domain).unwrap();
+            assert_eq!(of_spline, of_line, "swap {swap}");
+
+            // one control point an ulp off the shared sweep angle: no longer that line
+            let net = spline.gw_nurb().unwrap();
+            let mut cpts = net.cpts().to_vec();
+            let moved = cpts.last_mut().unwrap();
+            let sweep = if swap { &mut moved.y } else { &mut moved.x };
+            *sweep = f64::from_bits((*sweep + 1.0).to_bits() + 1) - 1.0;
+            let off_line = Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(cpts, 1, net.knots().to_vec()).unwrap(),
+                2,
+                false,
+            ));
+            assert!(
+                ruling_frame(&k, &seam, &off_line, &surface, domain)
+                    .unwrap()
+                    .is_none(),
+                "swap {swap}: a spline off the line is granted the relief"
             );
         }
     }

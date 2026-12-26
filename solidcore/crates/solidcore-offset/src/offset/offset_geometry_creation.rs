@@ -12280,8 +12280,15 @@ impl OffsetGeometryCreation {
 
     /// Projects `c3` onto the extended surface of `eu`'s owning face within `tol`
     /// (`executive.get_create_extended_surface` + `Surface::drop_curve`), requiring a
-    /// certified 3D bound `<= tol` on `||ext_s(uvc(t)) - c3(t)||` over `c3`'s full interval
-    /// ([`crate::surface::surface::exact_pieces::certified_lift`]).
+    /// certified 3D bound `<= 2 * tol` on `||ext_s(uvc(t)) - c3(t)||` over `c3`'s full
+    /// interval ([`crate::surface::surface::exact_pieces::certified_lift`]).
+    ///
+    /// The fit's samples are within `tol`, the edge's tolerance, but a bound proved over the
+    /// whole interval can pass it between them (a cut capsule's rail on its placed sphere,
+    /// sampled 1.31e-5 from the surface against an edge tolerance of 1.32e-5). Twice `tol` is
+    /// what the edge covers once the trim is on it: [`Self::replace_edge_curves`] gives the
+    /// trim's distance as `tol` and `topology::edgeuse::p1::set_uv_trim_curve` raises the edge
+    /// to twice that distance, or to the trim's proved distance where that is enclosed.
     fn drop_curve_onto_extended_face<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
@@ -12374,7 +12381,14 @@ impl OffsetGeometryCreation {
                 best.ok_or_else(unmatched)?
             }
         };
-        crate::surface::surface::exact_pieces::certified_lift(k, &ext_s, &uvc, c3, c3_ivl, tol)?;
+        crate::surface::surface::exact_pieces::certified_lift(
+            k,
+            &ext_s,
+            &uvc,
+            c3,
+            c3_ivl,
+            2.0 * tol,
+        )?;
         Ok(uvc)
     }
 

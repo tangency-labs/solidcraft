@@ -35,7 +35,6 @@ const SOLIDCRAFT_FIXES: &[&str] = &[
     "linear_sweep_arc_is_cylinder",
     "fillet_trace_reaches_rails",
     "fillet_exact_round_classes",
-    "keep_exact_pcurves",
     "closed_smooth_pole_tangent_limit",
 ];
 

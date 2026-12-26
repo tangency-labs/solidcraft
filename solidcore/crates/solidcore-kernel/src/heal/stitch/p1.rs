@@ -1299,7 +1299,9 @@ impl<'c> Stitch<'c> {
     /// final trims and faces: each live edge's tolerance is raised to cover the proved
     /// distance of its curve from each face a join gave it that holds none of its trims
     /// ([`crate::topology::edgeuse::p3::cover_joined_faces`]). A trim set or fitted after the
-    /// join raised the tolerance for its own face when it was set, so only trimless faces
+    /// join raised the tolerance for its own face when it was set, and one the edge brought
+    /// into the stitch is covered by the stitch's entry points
+    /// ([`crate::topology::edgeuse::p3::cover_joined_trims`]), so only trimless faces
     /// are covered here, against the faces and curve the operation ends with. `outcome` is
     /// the operation's; after a failure the covers still run (the joins made stand), unless
     /// it was cancelled or unported, and the failure is returned.

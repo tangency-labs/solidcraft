@@ -943,22 +943,15 @@ mod tests {
         }
     }
 
-    /// The side test of one edge use (`SmEdgeuse::IsEdgeuseSideInSurface`, 6 samples, the
-    /// case's periodic flags) with every drop replaced by the foot the B-rep's construction
-    /// defines. The face is the surface over the box `dom`, its edges the box's sides (iso
-    /// curves, no UV trim curves): the edge is the side and orientation whose iso point,
+    /// The side test of one edge use (`SmEdgeuse::IsEdgeuseSideInSurface`, 6 samples)
+    /// with every drop replaced by the foot the B-rep's construction defines.
+    /// The face is the surface over the box `dom`, its edges the box's sides (iso
+    /// curves with exact UV trims): the edge is the side and orientation whose iso point,
     /// at the edge parameter mapped linearly onto the side, is the edge's point at every
     /// sample (to the evaluation's rounding, [`crate::certify::evaluation_slack`], doubled
     /// for the edge curve's own), and exactly one side and orientation must be. Those iso
     /// points are the feet. The classification and the step rule are the function's.
-    fn side_from_construction(
-        k: &Kernel,
-        b: &Brep,
-        eu: EdgeuseId,
-        dom: [f64; 4],
-        periodic_u: bool,
-        periodic_v: bool,
-    ) -> bool {
+    fn side_from_construction(k: &Kernel, b: &Brep, eu: EdgeuseId, dom: [f64; 4]) -> bool {
         use solidcore::geom::extent2d::{SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
         use solidcore::geom::extent3d::Extent3d;
         use solidcore::geom::vector2d::{Point2, Vec2};
@@ -970,7 +963,7 @@ mod tests {
         let edge = eu1::edge(b, eu).expect("edge").expect("an edge");
         let curve = b.edge(edge).expect("edge").curve.as_ref().expect("curve");
         let interval = b.edge(edge).expect("edge").interval;
-        assert!(eu1::uv_trim_curve(b, eu).expect("trim").0.is_none(), "a UV trim curve");
+        let trim = eu1::uv_trim_curve(b, eu).expect("trim").0.expect("an iso-line trim");
         let same = eu1::orientation(b, eu).expect("orientation") == OrientType::Same;
         let domain = surface.natural_uv_domain_with_nurb(k).expect("domain");
         let slack = 2.0 * crate::certify::evaluation_slack(k, surface);
@@ -1019,6 +1012,9 @@ mod tests {
         let mut prev: Option<Point2> = None;
         for (&t, &at) in params.iter().zip(&points) {
             let uv = iso(side, rev, t);
+            let p = trim.evaluate_point(k, t).expect("trim point");
+            let lifted = surface.evaluate_point(k, Point2::new(p.x, p.y)).unwrap();
+            assert!(lifted.distance(at) <= slack);
             let tu = map_to_2d_dir(k, zone, uv, Vec2::new(1.0, 0.0), surface).expect("u tol");
             let tv = map_to_2d_dir(k, zone, uv, Vec2::new(0.0, 1.0), surface).expect("v tol");
             classify &= (domain.point_boundaries(uv, 2.0 * tu) & (SS_UMIN | SS_UMAX))
@@ -1038,16 +1034,16 @@ mod tests {
         if boxed.max_dimension() < 2.0 * zone {
             return true;
         }
-        // no UV trim curve: the function's periodic either-way branches apply
+        // A stored trim identifies the side even on a periodic surface.
         let need = SAMPLES - 2;
         if classify & SS_UMIN != 0 {
-            down_v >= need || (periodic_u && up_v >= need)
+            down_v >= need
         } else if classify & SS_UMAX != 0 {
-            up_v >= need || (periodic_u && down_v >= need)
+            up_v >= need
         } else if classify & SS_VMIN != 0 {
-            up_u >= need || (periodic_v && down_u >= need)
+            up_u >= need
         } else if classify & SS_VMAX != 0 {
-            down_u >= need || (periodic_v && up_u >= need)
+            down_u >= need
         } else {
             true
         }
@@ -1089,7 +1085,7 @@ mod tests {
                     .into_iter()
                     .enumerate()
                 {
-                    if !side_from_construction(&k, &b, eu, *dom, false, true) {
+                    if !side_from_construction(&k, &b, eu, *dom) {
                         expect = (false, ii);
                         break;
                     }

@@ -2212,6 +2212,13 @@ fn do_stitching(
 /// topology of `faces` when given; `None` entries are skipped) within
 /// `xsect_tol_3d`, with spine edges allowed when `allow_spine_edges`.
 ///
+/// Not upstream: when it ends, each edge the stitch joined is raised to the proved distance of
+/// its UV trims, where that is enclosed, within the B-rep check's limit and its tube reaches
+/// nothing the edge does not bound ([`eu3::cover_joined_trims`]; any other edge keeps its
+/// tolerance, for the check to see). The stitch itself covers only the faces without a trim
+/// ([`eu3::cover_joined_faces`]). A caller that orients the faces afterwards keeps the cover:
+/// reversing a surface mirrors its trims, which moves no point of their images.
+///
 /// # Errors
 ///
 /// Those of the face queries and the stitcher; [`SolidError::Unported`] while the
@@ -2225,7 +2232,10 @@ pub fn stitch_faces(
     faces: Option<&[Option<FaceId>]>,
     allow_spine_edges: bool,
 ) -> Result<StitchOutcome> {
-    stitch_faces_with_identity(k, b, xsect_tol_3d, faces, allow_spine_edges, None)
+    let raises = super::p5::StitchRaises::before(b);
+    let outcome = stitch_faces_with_identity(k, b, xsect_tol_3d, faces, allow_spine_edges, None)?;
+    eu3::cover_joined_trims(k, b, &raises.joined(b))?;
+    Ok(outcome)
 }
 
 pub(crate) fn stitch_faces_with_identity(
@@ -2269,7 +2279,8 @@ pub(crate) fn stitch_faces_exact_sweep_with(
 }
 
 /// Sew at an explicitly requested gap limit. Unlike construction stitching, entity
-/// tolerances do not widen the distance at which vertices and edges can be paired.
+/// tolerances do not widen the distance at which vertices and edges can be paired. Each edge
+/// it joined is raised to its UV trims as in [`stitch_faces`].
 ///
 /// # Errors
 /// Those of [`stitch_faces`].
@@ -2279,8 +2290,9 @@ pub fn stitch_faces_at_requested_tolerance(
     tolerance: f64,
     allow_spine_edges: bool,
 ) -> Result<StitchOutcome> {
+    let raises = super::p5::StitchRaises::before(b);
     let mut callback = DefaultStitchCallback::new();
-    stitch_faces_configured(
+    let outcome = stitch_faces_configured(
         k,
         b,
         tolerance,
@@ -2292,7 +2304,9 @@ pub fn stitch_faces_at_requested_tolerance(
         None,
         false,
         true,
-    )
+    )?;
+    eu3::cover_joined_trims(k, b, &raises.joined(b))?;
+    Ok(outcome)
 }
 
 /// [`stitch_faces_with_identity`] of every face of a B-rep that holds one solid's faces

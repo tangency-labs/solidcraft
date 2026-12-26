@@ -25,9 +25,14 @@
 //! - **Notifications.** The Euler operators notify through the caller's [`NotifyEnv`];
 //!   the new face's surface owner is named by the caller's `this_face`, as in
 //!   [`p7::make_face_with_curves`].
-//! - **Exact natural trims (WR-722, opt-in `keep_exact_pcurves`).** Faces made on a
-//!   surface's parameter rectangle keep its given iso-line pcurves. Reprojecting a
-//!   closed section at a collapsed horn rail can choose a different singular parameter.
+//! - **Exact natural trims (WR-722).** Faces made on a surface's parameter rectangle
+//!   keep its given iso-line pcurves as their trims where the sides' 3D curves are the
+//!   surface's own iso curves ([`natural_sides_are_exact`]) and lift onto it
+//!   ([`natural_sides_lift`]); upstream drops them and projects
+//!   each edge's curve again, a fit. Reprojecting a closed section at a collapsed horn
+//!   rail can choose a different singular parameter. The trims lie on the net their curves
+//!   are read off, so no edge is raised here, on a definition's net either; the stitch
+//!   covers the edges it joins ([`crate::topology::edgeuse::p3::cover_joined_trims`]).
 //! - **Pole partitions.** After continuity splitting, a B-spline patch is also split
 //!   at interior knot iso curves whose positive-weight control points coincide within
 //!   the B-rep tolerance. A horn sweep's collapsed rail then lies on face boundaries,
@@ -71,6 +76,7 @@
 //!   runs over input arrays, B-rep lists or the solutions of a finite intersection, whose
 //!   splits are bounded by the solutions found.
 
+use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
@@ -299,8 +305,35 @@ fn create_face_in_region_from_surface_impl(
         for (ii, mut uv) in natural.uv_curves.into_iter().enumerate() {
             let crv_domain = at(&natural.curves_3d, ii)?.natural_interval();
             uv.edit_parameterization(&crv_domain)?;
-            uv_curves.push(Curve::from(uv));
+            // Off a plane store the line's degree-one spline between the domain's own corners
+            // over the same interval, evaluated without the analytic line's rounding. The trim
+            // bounds enclose only an exactly evaluated trim (`TrimPair::of`); a UV line's
+            // rounding is carried to its surface on a plane alone (`line_trim_data`), so
+            // there the line itself stays.
+            if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                uv_curves.push(Curve::from(uv));
+                continue;
+            }
+            let mut spline = uv.base_with_nurb()?.into_owned();
+            // (a side runs from corner to corner, but the line stores its start and a vector,
+            // whose sum can round past the domain)
+            let (lo, hi) = (uv_domain.min(), uv_domain.max());
+            for cp in spline.get_or_create_gw_nurb()?.cpts_mut() {
+                cp.x = nearer(cp.x, lo.x, hi.x);
+                cp.y = nearer(cp.y, lo.y, hi.y);
+            }
+            uv_curves.push(Curve::from(spline));
         }
+
+        // Not upstream (WR-722): the natural iso-line pcurves are the edge uses' trims
+        // (`pbOptCrvOnSurf` set), where upstream drops them and projects each edge's
+        // curve again later, a fit that can choose another singular parameter. A side whose
+        // 3D curve is itself a fit has no exact trim to keep, and one that does not lift
+        // cannot be matched to its edge: such a face takes upstream's way.
+        let on_a_definition = surface.procedural_definition().is_some();
+        let keep = (natural_sides_are_exact(&surface)
+            && (!on_a_definition || natural_sides_lift(k, &surface, &uv_curves)?))
+        .then_some(true);
 
         // the old algorithm (sbUseOldAlgorithm is a constexpr TRUE)
         let n = natural.curves_3d.len();
@@ -311,7 +344,6 @@ fn create_face_in_region_from_surface_impl(
             orientations: natural.orients,
             loop_points: Vec::new(),
         };
-        let keep = k.fixes.keep_exact_pcurves.then_some(true);
         let made = if strict_vertex_tol {
             p7::make_face_with_curves_strict(
                 k,
@@ -353,6 +385,48 @@ fn create_face_in_region_from_surface_impl(
             face,
         })
     })
+}
+
+/// Whether the 3D curve of each natural side of `surface` is its iso curve itself, read off
+/// its net or its analytic form, and not a fit to it: [`Surface::create_iso_parametric_curve`]
+/// approximates the iso curves of an offset, curve-bounded, STEP or volume surface, on a
+/// parameter of the fit's own.
+fn natural_sides_are_exact(surface: &Surface) -> bool {
+    !matches!(
+        surface.kind(),
+        SurfaceKind::OffsetSurface(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+    )
+}
+
+/// Whether each of `sides`, the natural sides' UV curves on a net kept for a definition, lifts
+/// to a point and a tangent at its middle, where a trim is matched to its edge
+/// ([`face2::find_best_uv_curve`]). A definition need not have a section along a side: a round
+/// can run out there.
+fn natural_sides_lift(k: &Kernel, surface: &Surface, sides: &[Curve]) -> Result<bool> {
+    for side in sides {
+        let (uv, on) = (
+            side.clone_for_evaluation()?,
+            surface.clone_for_evaluation()?,
+        );
+        let lifted = CrvOnSurf::new(k, uv, on, None, 0)
+            .and_then(|c| c.evaluate(k, c.natural_interval().evaluate(0.5), 1, true, true));
+        if ignored(lifted)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The one of `lo` and `hi` nearer to `x`.
+fn nearer(x: f64, lo: f64, hi: f64) -> f64 {
+    if (x - lo).abs() <= (x - hi).abs() {
+        lo
+    } else {
+        hi
+    }
 }
 
 /// `CreateFaceFromSurface`: [`create_face_in_region_from_surface`] in the infinite
@@ -2018,7 +2092,6 @@ mod tests {
         use crate::surface::procedural_sweep::ProceduralSweep;
 
         with_brep(|k, b, fenv| {
-            k.fixes.keep_exact_pcurves = true;
             let circle = |frame: Axis2Placement, start, end| {
                 BSplineCurve::create_circle_segment(
                     3,
@@ -2057,6 +2130,464 @@ mod tests {
             eprintln!("horn quarter area {area}, expected {expected}");
             assert!((area - expected).abs() < 1e-3, "{area}");
         });
+    }
+
+    /// A face made on a surface's parameter rectangle keeps the rectangle's natural
+    /// iso-line pcurves as its edge uses' trims (WR-722): every side carries one, and it
+    /// runs from one corner of the rectangle to the next along that side. Upstream drops
+    /// them and leaves each trim to a later projection of the edge's curve, a fit.
+    #[test]
+    fn a_face_on_a_parameter_rectangle_keeps_its_iso_line_trims() {
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(plane()), &unit_box(), fenv)
+        });
+        let face = made.unwrap().face;
+        let k = Kernel::default();
+        let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+        assert_eq!(edges.len(), 4);
+        let corner = |p: Point3| {
+            let on = |x: f64| x.abs() <= 1e-12 || (x - 1.0).abs() <= 1e-12;
+            on(p.x) && on(p.y)
+        };
+        let mut sides = Vec::new();
+        for e in edges {
+            let mut trims = 0;
+            for eu in crate::topology::edge::edgeuses(&b, e, None, None).unwrap() {
+                let Some(trim) =
+                    crate::topology::edgeuse::p1::uv_trim_curve_pointer(&b, eu).unwrap()
+                else {
+                    continue;
+                };
+                let t = trim.natural_interval();
+                let s = trim.evaluate_point(&k, t.min()).unwrap();
+                let f = trim.evaluate_point(&k, t.max()).unwrap();
+                assert!(corner(s) && corner(f), "trim {s:?} -> {f:?}");
+                // one side of the rectangle: the ends differ in exactly one parameter
+                let du = (f.x - s.x).abs();
+                let dv = (f.y - s.y).abs();
+                assert!((du - 1.0).abs() + dv <= 1e-12 || du + (dv - 1.0).abs() <= 1e-12);
+                sides.push(((s.x + f.x) / 2.0, (s.y + f.y) / 2.0));
+                trims += 1;
+            }
+            assert!(trims >= 1, "edge {e:?} has no UV trim");
+        }
+        // the four sides, each once
+        sides.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        sides.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-12 && (a.1 - b.1).abs() <= 1e-12);
+        assert_eq!(sides.len(), 4, "{sides:?}");
+    }
+
+    /// The natural sides of a face on `surface` over `domain`: each is stored as its UV
+    /// line's degree-one spline, parameterised on its edge's interval, and lifts onto the
+    /// edge's curve within `lift`. Returns how many sides hold such a trim.
+    fn degree_one_spline_sides(surface: &Surface, domain: &Extent2d, lift: f64) -> usize {
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(surface.clone()), domain, fenv)
+        });
+        let face = made.unwrap().face;
+        let k = Kernel::default();
+        let mut sides = 0;
+        for e in crate::topology::topology_traverser::face_edges(&b, face).unwrap() {
+            let curve = crate::topology::edge::curve(&b, e).unwrap().unwrap();
+            let span = curve.natural_interval();
+            let mut trims = 0;
+            for eu in crate::topology::edge::edgeuses(&b, e, None, None).unwrap() {
+                let Some(trim) =
+                    crate::topology::edgeuse::p1::uv_trim_curve_pointer(&b, eu).unwrap()
+                else {
+                    continue;
+                };
+                assert!(
+                    matches!(trim.kind(), crate::curve::curve::CurveKind::BSpline(_)),
+                    "edge {e:?}: {:?}",
+                    trim.kind()
+                );
+                assert_eq!(trim.degree().unwrap(), 1);
+                let t = trim.natural_interval();
+                assert_eq!((t.min(), t.max()), (span.min(), span.max()));
+                for s in [0.25, 0.5, 0.75] {
+                    let at = span.min() + s * (span.max() - span.min());
+                    let uv = trim.evaluate_point(&k, at).unwrap();
+                    let on_net = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                    let on_edge = curve.evaluate_point(&k, at).unwrap();
+                    assert!(
+                        (on_net - on_edge).length() <= lift,
+                        "edge {e:?}: {on_net:?} {on_edge:?}"
+                    );
+                }
+                trims += 1;
+            }
+            assert!(trims >= 1, "edge {e:?} has no UV trim");
+            sides += trims;
+        }
+        sides
+    }
+
+    /// On a B-spline surface each natural side is stored as the line's degree-one spline,
+    /// parameterised on its edge's interval, so the trim lifts onto the edge curve
+    /// (the net's own form, which stitching and corner edits bound directly).
+    #[test]
+    fn a_spline_face_keeps_its_natural_sides_as_degree_one_splines_on_the_edge_interval() {
+        // a twisted bilinear patch: not a plane, every iso line straight
+        let net = crate::nurbs::b_spline_surface::BSplineSurface::create_bilinear_surface(
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(1.0, 1.0, 0.5),
+        )
+        .unwrap();
+        assert_eq!(
+            degree_one_spline_sides(&Surface::from(net), &unit_box(), 1e-12),
+            4
+        );
+    }
+
+    /// So is each natural side of a face on a full cylinder, an analytic surface that is
+    /// not a plane: the two circles and the seam, once on each side of the period. A UV
+    /// line there has no bound on its trim's distance (`TrimPair::of` takes only an
+    /// exactly evaluated trim), its degree-one spline has. On a plane the line stays.
+    #[test]
+    fn a_cylinder_face_keeps_its_natural_sides_as_degree_one_splines_and_a_plane_its_lines() {
+        let mut cylinder = crate::surface::cone::Cone::new_cylinder_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            2.0,
+            0.0,
+            360.0,
+            3.0,
+            false,
+            false,
+            false,
+        );
+        cylinder.make_nurb(&Kernel::default()).unwrap();
+        let surface = Surface::from(cylinder);
+        let domain = surface
+            .natural_uv_domain_with_nurb(&Kernel::default())
+            .unwrap();
+        // (the seam's edge is used twice, once on each side of the period)
+        assert_eq!(degree_one_spline_sides(&surface, &domain, 1e-12), 4);
+
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(plane()), &unit_box(), fenv)
+        });
+        let face = made.unwrap().face;
+        let mut lines = 0;
+        for e in crate::topology::topology_traverser::face_edges(&b, face).unwrap() {
+            for eu in crate::topology::edge::edgeuses(&b, e, None, None).unwrap() {
+                if let Some(trim) =
+                    crate::topology::edgeuse::p1::uv_trim_curve_pointer(&b, eu).unwrap()
+                {
+                    assert!(
+                        matches!(trim.kind(), crate::curve::curve::CurveKind::Line(_)),
+                        "edge {e:?}: {:?}",
+                        trim.kind()
+                    );
+                    lines += 1;
+                }
+            }
+        }
+        assert_eq!(lines, 4);
+    }
+
+    /// The trims of a face made on `surface` over `domain` are the rectangle's four sides
+    /// (without the two at the ends of `v` or `u` where these are `poles`: a pole's side is a
+    /// point and makes no edge), each once and none projected: a degree-one spline between two corners of `domain`, bit
+    /// for bit (a pcurve stays inside its surface's domain), proved within its edge's
+    /// tolerance of the edge's curve over the whole interval.
+    fn keeps_its_sides_proved(
+        name: &str,
+        surface: &Surface,
+        domain: &Extent2d,
+        poles: Option<SurfParamType>,
+    ) {
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(surface.clone()), domain, fenv)
+        });
+        let face = made.unwrap().face;
+        let k = Kernel::default();
+        let (lo, hi) = (domain.min(), domain.max());
+        let mut sides = Vec::new();
+        for e in crate::topology::topology_traverser::face_edges(&b, face).unwrap() {
+            let tolerance = b.edge(e).unwrap().tolerance;
+            for eu in crate::topology::edge::edgeuses(&b, e, None, None).unwrap() {
+                let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref() else {
+                    continue;
+                };
+                let crate::curve::curve::CurveKind::BSpline(spline) = trim.kind() else {
+                    panic!("{name}: {:?}", trim.kind());
+                };
+                let cpts = spline.gw_nurb().unwrap().cpts();
+                assert_eq!(cpts.len(), 2, "{name}");
+                // (each end as its corner: on the high side in u, in v)
+                let mut ends: Vec<(bool, bool)> = cpts
+                    .iter()
+                    .map(|p| {
+                        assert!(p.x == lo.x || p.x == hi.x, "{name}: u {:e}", p.x);
+                        assert!(p.y == lo.y || p.y == hi.y, "{name}: v {:e}", p.y);
+                        (p.x == hi.x, p.y == hi.y)
+                    })
+                    .collect();
+                ends.sort_unstable();
+                sides.push(ends);
+                let bound = crate::topology::edgeuse::p3::raised_trim_bound(
+                    &k, &b, eu, trim, tolerance, true,
+                )
+                .unwrap();
+                assert!(
+                    bound.is_some_and(|bound| bound <= tolerance),
+                    "{name}: {bound:?} against {tolerance:e}"
+                );
+            }
+        }
+        sides.sort_unstable();
+        let (l, h) = (false, true);
+        let mut want = Vec::new();
+        if poles != Some(SurfParamType::U) {
+            want.extend([[(l, l), (l, h)], [(h, l), (h, h)]]);
+        }
+        if poles != Some(SurfParamType::V) {
+            want.extend([[(l, l), (h, l)], [(l, h), (h, h)]]);
+        }
+        want.sort_unstable();
+        assert_eq!(sides, want, "{name}");
+    }
+
+    /// A cylinder, a cone, a sphere and a torus keep their natural sides with a proof over the
+    /// whole interval, the seam once on each side of the period.
+    #[test]
+    fn natural_sides_are_kept_and_proved_over_their_whole_edges() {
+        use crate::surface::cone::Cone;
+        use crate::surface::sphere::{Sphere, SphereOptions};
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let origin = Point3::new(3.0, -2.0, 1.0);
+        let x = Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0);
+        let y = Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0);
+        let degrees = |v0, v1| Extent2d::from_points(Point2::new(0.0, v0), Point2::new(360.0, v1));
+        let mut surfaces: Vec<(String, Surface, Option<SurfParamType>)> = Vec::new();
+        for swap in [false, true] {
+            for (name, top) in [("cylinder", 2.0), ("cone", 0.5)] {
+                let mut cone =
+                    Cone::new_bounded(origin, x, y, 2.0, top, 0.0, 360.0, 3.0, swap, false, false);
+                cone.make_nurb(&k).unwrap();
+                surfaces.push((format!("{name}, swapped {swap}"), Surface::from(cone), None));
+            }
+            let sphere = Sphere::new(
+                &k,
+                origin,
+                x,
+                y,
+                degrees(-90.0, 90.0),
+                2.0,
+                SphereOptions {
+                    swap_uv: swap,
+                    ..SphereOptions::default()
+                },
+            )
+            .unwrap();
+            let poles = if swap {
+                SurfParamType::U
+            } else {
+                SurfParamType::V
+            };
+            surfaces.push((
+                format!("sphere, swapped {swap}"),
+                Surface::from(sphere),
+                Some(poles),
+            ));
+            let torus = Torus::new(
+                &k,
+                origin,
+                x,
+                y,
+                degrees(0.0, 360.0),
+                5.0,
+                1.0,
+                TorusOptions {
+                    swap_uv: swap,
+                    ..TorusOptions::default()
+                },
+            )
+            .unwrap();
+            surfaces.push((format!("torus, swapped {swap}"), Surface::from(torus), None));
+        }
+        for (name, surface, poles) in &surfaces {
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            keeps_its_sides_proved(name, surface, &domain, *poles);
+        }
+    }
+
+    /// A side's end is the domain's own corner. The UV line stores a point and a vector, and
+    /// `-1 + (0.1 - -1)` rounds to 0.10000000000000009, past the surface.
+    #[test]
+    fn a_natural_side_ends_on_the_domain_corner() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Net;
+
+        let knots = || vec![-1.0, -1.0, 0.1, 0.1];
+        let at = |x, y, z| CPoint::new(x, y, z, NOW);
+        let twisted = vec![
+            vec![at(0.0, 0.0, 0.0), at(0.0, 1.0, 0.0)],
+            vec![at(1.0, 0.0, 0.0), at(1.0, 1.0, 0.5)],
+        ];
+        let net = Net::new(twisted, 1, 1, knots(), knots()).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let domain = Extent2d::from_points(Point2::new(-1.0, -1.0), Point2::new(0.1, 0.1));
+        keeps_its_sides_proved("a net to 0.1", &surface, &domain, None);
+    }
+
+    /// The iso curves of an offset surface are fits with a parameter of their own, so the UV
+    /// sides are not exact trims of these edges: none is kept over an edge that does not cover
+    /// it. The samples can only show that a trim is off its edge.
+    #[test]
+    fn a_side_whose_curve_is_a_fit_keeps_no_trim_its_edge_does_not_cover() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Net;
+        use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+
+        let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let row = |x: f64, lift: f64| {
+            vec![
+                CPoint::new(x, 0.0, lift, NOW),
+                CPoint::new(x, 1.0, 3.0 + lift, NOW),
+                CPoint::new(x, 4.0, lift, NOW),
+            ]
+        };
+        let net = Net::new(
+            vec![row(0.0, 0.0), row(1.0, 2.0), row(4.0, 0.0)],
+            2,
+            2,
+            knots(),
+            knots(),
+        )
+        .unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(net, false));
+        let k = Kernel::default();
+        let surface = Surface::from(OffsetSurface::new(&k, 0.25, base, true, SS_UNKNOWN).unwrap());
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(surface.clone()), &unit_box(), fenv)
+        });
+        let face = made.unwrap().face;
+        let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+        assert_eq!(edges.len(), 4);
+        for e in edges {
+            let edge = b.edge(e).unwrap();
+            let curve = edge.curve.as_ref().unwrap();
+            for &eu in &edge.edgeuses {
+                let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref() else {
+                    continue;
+                };
+                for i in 0..=16 {
+                    let t = edge.interval.evaluate(f64::from(i) / 16.0);
+                    let uv = trim.evaluate_point(&k, t).unwrap();
+                    let on_face = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                    let off = on_face.distance(curve.evaluate_point(&k, t).unwrap());
+                    assert!(
+                        off <= edge.tolerance,
+                        "edge {e:?} at {t}: {off:e} against {:e}",
+                        edge.tolerance
+                    );
+                }
+            }
+        }
+    }
+
+    /// A natural side lies on the net its curve is read off, so keeping it raises no edge,
+    /// however far the net may be from the definition it is kept for. An edge raised to that
+    /// bound before its face is stitched pairs with whatever is that near: a screw's thin
+    /// core (`screw_sweep::a_section_with_an_edge_on_the_axis_builds_its_coil`, radius 5e-4,
+    /// walls built to 8e-4) came out open.
+    #[test]
+    fn a_natural_side_on_a_definitions_net_leaves_its_edge_as_it_is() {
+        for bound in [1e-9, 1e-4] {
+            let (k, mut blend) = crate::surface::extend::test_support::round_blend(1, true);
+            blend.def.bound = bound;
+            let surface = Surface::from(blend);
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let (made, b) = with_brep(|k, b, fenv| {
+                create_face_in_region_from_surface(k, b, None, Some(surface.clone()), &domain, fenv)
+            });
+            let face = made.unwrap().face;
+            let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+            assert_eq!(edges.len(), 4);
+            for e in edges {
+                let edge = b.edge(e).unwrap();
+                assert_eq!(edge.tolerance, b.tolerance(), "{bound:e}");
+                let curve = edge.curve.as_ref().unwrap();
+                let mut trims = 0;
+                for &eu in &edge.edgeuses {
+                    let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref() else {
+                        continue;
+                    };
+                    trims += 1;
+                    for i in 0..=16 {
+                        let t = edge.interval.evaluate(f64::from(i) / 16.0);
+                        let uv = trim.evaluate_point(&k, t).unwrap();
+                        let on_net = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                        let off = on_net.distance(curve.evaluate_point(&k, t).unwrap());
+                        assert!(off <= 1e-12, "{bound:e}, edge {e:?} at {t}: {off:e}");
+                    }
+                }
+                assert_eq!(trims, 1, "{bound:e}");
+            }
+        }
+    }
+
+    /// A blend whose definition has no section where a side runs (here nowhere on its toy net)
+    /// still gives a face, on edges without trims: a side that does not lift is not kept.
+    #[test]
+    fn a_blend_whose_sides_do_not_lift_still_gives_a_face() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
+
+        let k = Kernel::default();
+        let square = |z: f64| {
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, z),
+                Point3::new(10.0, 0.0, z),
+                Point3::new(0.0, 10.0, z),
+                Point3::new(10.0, 10.0, z),
+            )
+            .unwrap()
+        };
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let (s0, s1) = (Surface::from(square(0.0)), Surface::from(square(1.0)));
+        let input = BlendDefinitionInput {
+            supports: [&s0, &s1],
+            sides: [1.0, -1.0],
+            offsets: [2.0, 2.0],
+            law: None,
+            order: 1,
+            thumbweight: 0.0,
+            leader: &line,
+            seeds: [&line, &line],
+            bound: 1e-6,
+            chamfer: None,
+        };
+        let blend = ProceduralBlend::create(&k, &square(0.0), &input, |_, w| w < 1.0).unwrap();
+        let surface = Surface::from(blend);
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let middle = domain.evaluate(0.0, 0.5);
+        assert!(surface.evaluate_point(&k, middle).is_err());
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(surface), &domain, fenv)
+        });
+        let face = made.unwrap().face;
+        let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+        assert_eq!(edges.len(), 4);
+        assert!(b
+            .edgeuses()
+            .iter()
+            .all(|(_, eu)| eu.uv_trim_curve.is_none()));
     }
 
     #[test]

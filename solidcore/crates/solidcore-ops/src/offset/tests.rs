@@ -4590,6 +4590,37 @@ fn a_capsule_cut_by_a_leaning_plane_keeps_the_dome_up_to_the_inner_wall() {
     }
 }
 
+/// Every edge on a sphere of `b` holds its trim there (one for each mated pair of edge uses),
+/// proved within the edge's tolerance of its curve over the whole interval. Returns how many.
+fn sphere_trims_proved(b: &Body) -> usize {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::edgeuse::p1::face;
+    use solidcore::topology::edgeuse::p3::raised_trim_bound;
+
+    let k = Kernel::default();
+    let record = b.lock();
+    let (mut proved, mut uses) = (0, 0);
+    for (eu, data) in record.edgeuses().iter() {
+        let on = record.face(face(&record, eu).unwrap().unwrap()).unwrap();
+        if !matches!(on.surface.as_ref().unwrap().kind(), SurfaceKind::Sphere(_)) {
+            continue;
+        }
+        uses += 1;
+        let Some(trim) = data.uv_trim_curve.as_ref() else {
+            continue;
+        };
+        let tolerance = record.edge(data.edge.unwrap()).unwrap().tolerance;
+        let bound = raised_trim_bound(&k, &record, eu, trim, tolerance, true).unwrap();
+        assert!(
+            bound.is_some_and(|bound| bound <= tolerance),
+            "{bound:?} against {tolerance:e}"
+        );
+        proved += 1;
+    }
+    assert_eq!(2 * proved, uses, "an edge on a sphere lost its trim");
+    proved
+}
+
 /// Cut capsules whose dome does not hold the inner wall's meeting with it as the cut leaves it
 /// (#34220): they keep the bridged rim, and are not refused. A plane leaning in so far that its
 /// inset cuts the whole meeting off; one that only nicks the dome's foot, whose inset cuts none of
@@ -4621,6 +4652,8 @@ fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged() {
             panic!("turned {turn}, at {d} leaning {lean}, wall {t}: {e:?}");
         }
         assert!(b.is_manifold_solid().unwrap(), "{turn} {d} {lean} {t}");
+        // the rail put on the dome's sphere is covered by its edge over the whole interval
+        assert!(sphere_trims_proved(&b) > 0, "{turn} {d} {lean} {t}");
         assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
         assert!(
             rel(volume(&b), want) < 1e-9,

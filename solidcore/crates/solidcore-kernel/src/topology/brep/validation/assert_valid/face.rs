@@ -1015,6 +1015,7 @@ mod tests {
     fn a_pole_its_vertex_left_is_not_marked() {
         let mut k = Kernel::default();
         let mut sphere = create_sphere(&mut k, Point3::ZERO, 4.0).unwrap();
+        make_surface_caches(&k, &mut sphere);
         let v = sphere.vertex_list()[0];
         let vertex = sphere.vertex_mut(v).unwrap();
         let off = 100.0 * vertex.tolerance.max(1e-4);
@@ -1027,6 +1028,14 @@ mod tests {
             "{:?}",
             left.1
         );
+    }
+
+    /// Makes the surface cache of each face of `b`. Made only after a vertex was moved, the cache
+    /// raises that vertex's tolerance over the move, and the pole is at the vertex again.
+    fn make_surface_caches(k: &Kernel, b: &mut Brep) {
+        for f in b.face_list().to_vec() {
+            crate::query::face::p2::note_face_surface_cache(k, b, f).unwrap();
+        }
     }
 
     /// A vertex whose point is not a number, or was never set, marks no pole: on a sphere with
@@ -1093,6 +1102,7 @@ mod tests {
             let mut b = create_sphere(&mut k, Point3::new(3.0, -2.0, 5.0), 4.0).unwrap();
             assert_eq!(unmarked_poles(&mut k, &mut b), 0);
             assert_eq!(b.vertex_list().len(), 2);
+            make_surface_caches(&k, &mut b);
             let v = b.vertex_list()[pole];
             let vertex = b.vertex_mut(v).unwrap();
             vertex.point += Vec3::new(100.0 * vertex.tolerance.max(1e-4), 0.0, 0.0);

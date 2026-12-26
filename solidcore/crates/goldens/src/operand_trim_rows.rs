@@ -1222,6 +1222,14 @@ mod local_operation {
 /// main 4.4536e-4), and three values of `feature0_geometry` move from main's 2.2107e-4 to
 /// 4.2002e-4. All are classed against main's values like any moved value.
 ///
+/// #18923 (`keep_exact_pcurves` retired: a face made on a surface's parameter rectangle keeps
+/// its natural sides as its trims) moves 42 more values of `fillet_group_fillet1019_rb23`,
+/// 21 in each body, all by rounding: the `x` of one vertex (-25.400000000000006 to
+/// -25.39999999999999, four ulps), the first bound of three edges' intervals, in the geometry
+/// and in the record (the largest 0.4000000000000003 to 0.40000000000000036), and one
+/// coordinate of 14 curve samples on five edges, each one to four ulps of its size (a `z` of
+/// -6.8e-16 comes to 5.4e-16). The row lists 47 values; none is classed farther.
+///
 /// `add_by_faces_extrusion` and `attributes_add_by_faces_extrusion` listed 32 values each,
 /// 16 in each body, since #30942 extends a side whose rows are straight lines as Ruled
 /// instead of mirroring it (`surface::extend`). The two forms give the same lines, so only
