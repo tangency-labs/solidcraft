@@ -1,7 +1,7 @@
 //! Steps on thickened lofts that 0.69.0 builds: a round on a rim, and Offset Surface on one face
 //! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577). A thicken that
-//! 0.69.0 refused, in a design it saved (#38064). And a thicken of stitched sheets that 0.70.0
-//! built short of a wall (#37023).
+//! 0.69.0 refused, in a design it saved (#38064). And thickens of stitched sheets that 0.70.0 built
+//! short of a wall (#37023), and that 0.72.0 built with a wall inside out (#39232).
 
 use super::*;
 
@@ -98,6 +98,21 @@ fn a_thicken_of_four_sheets_saved_by_0_70_0_opens_as_saved_and_undo_shows_every_
     let now = volume(&mut opened);
     assert!(rel(now, 5750.0) < 1e-9, "{now}");
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
+/// Two flat sheets, 10 x 10 and 15 x 10, that face different ways across a seam left open by
+/// 0.0001 mm, thickened by 1. 0.72.0 saved `150 - 100 = 50` mm³ for the 250 the two walls hold.
+/// Opened, the body is shown as saved; the rebuild says that Thicken no longer builds, and why.
+#[test]
+fn a_thicken_across_an_open_seam_saved_by_0_72_0_says_why_it_no_longer_builds() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut opened = open("thicken-across-an-open-seam-0.72.0.sc");
+    let saved = volume(&mut opened);
+    assert!(rel(saved, 50.0) < 1e-6, "{saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Thicken1 can't be rebuilt in this version (") && said.contains("still open along a seam"), "{said}");
+    let kept = volume(&mut opened);
+    assert!(rel(kept, 50.0) < 1e-6, "{kept}: {said}");
 }
 
 /// The tube of [`split_thickened_tube`] split at z = 10, and with a 0.4 mm chamfer round one end's

@@ -2222,7 +2222,7 @@ fn meetings(body: &Body) -> Result<Vec<Meeting>> {
 
 /// The sheet each face of `r` belongs to, as the least face of it: faces joined across edges that
 /// two faces share are one sheet.
-fn sheets_of(r: &Brep) -> Vec<usize> {
+pub(crate) fn sheets_of(r: &Brep) -> Vec<usize> {
     let mut parent: Vec<usize> = (0..r.faces.len()).collect();
     for edge in &r.edges {
         if let [x, y] = edge.uses.as_slice() {
@@ -2241,6 +2241,49 @@ fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
         mm(at.y),
         mm(at.z)
     ))
+}
+
+/// The refusal of [`thicken`] where the walls of the sheets `turned` of `body` (numbered as in
+/// `sheet_of`, [`sheets_of`]) come out inside out against the other sheets' (#39232). It
+/// names the seam left open between them: the point inside a free edge of one side that lies
+/// nearest a free edge of the other.
+///
+/// # Errors
+/// [`Body::closest_to_point`]'s.
+pub(crate) fn refused_at_an_open_seam(body: &Body, sheet_of: &[usize], turned: &BTreeSet<usize>) -> Result<KernelError> {
+    let r = body.record();
+    let (mut inside_out, mut others) = (Vec::new(), Vec::new());
+    for (e, edge) in r.edges.iter().enumerate() {
+        if let [u] = edge.uses.as_slice()
+            && let Some(sheet) = sheet_of.get(u.face as usize)
+        {
+            let side = if turned.contains(sheet) { &mut inside_out } else { &mut others };
+            side.push(e);
+        }
+    }
+    let mut nearest: Option<(f64, Vec3)> = None;
+    // Both ways round: where one side's edge runs on past the seam, its own points can miss it.
+    for (side, across) in [(&inside_out, &others), (&others, &inside_out)] {
+        if across.is_empty() {
+            continue;
+        }
+        for edge in side.iter().filter_map(|&e| r.edges.get(e)) {
+            let points = crate::heal::curve_points(edge.parameters(), edge.interval);
+            for &p in points.iter().skip(1).take(3) {
+                if let Some(c) = body.closest_to_point(&[], across, a3(p))?
+                    && nearest.is_none_or(|(d, _)| c.distance < d)
+                {
+                    nearest = Some((c.distance, p));
+                }
+            }
+        }
+    }
+    let mm = crate::blend::trimmed_mm;
+    let through = nearest.map_or_else(String::new, |(_, p)| format!(" through ({}, {}, {}) mm", mm(p.x), mm(p.y), mm(p.z)));
+    Ok(invalid(format!(
+        "thicken: the surface is still open along a seam{through}, and the sheets on its two sides face different ways, so their walls do not \
+         make one solid: close the seam with Stitch at a larger tolerance, or turn the sheets to one side with Reverse Normal first"
+    )))
 }
 
 /// [`thicken`] of a body with [`meetings`]: SMLib's thicken of the whole body can leave a wall out
