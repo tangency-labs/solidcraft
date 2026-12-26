@@ -2274,6 +2274,10 @@ fn fit_to_earlier(
 /// The most threads one frame's members are fitted on at once.
 const FIT_THREADS: usize = 8;
 
+/// Each line's own turn (radians) about the profile's centre, and how far its Rotate step moves it along the
+/// profile's x and y as they lie before that turn.
+pub(super) type Turns = BTreeMap<String, (f64, Vec2)>;
+
 /// A member feature's lines (in its component frame), profile regions, default name, the
 /// profile point that sits on the lines, the profile's turn about them and the frame sketch's x
 /// axis (`None`: a 3D sketch, or no sketch), each member's place in the drawing order, each
@@ -2289,7 +2293,7 @@ struct Layout {
     sketch_x: Option<Vec3>,
     drawn: Vec<usize>,
     planes: Vec<MemberPlane>,
-    turns: BTreeMap<String, f64>,
+    turns: Turns,
     centre: Vec2,
     /// In a frame of several groups, each line's profile point on it and turn about it: its
     /// group's. Empty for one group, whose `at` and `turn` every member takes.
@@ -2306,14 +2310,14 @@ fn member_placing(
     lines: &[String],
     placing: &BTreeMap<String, (Vec2, f64)>,
     (at, turn): (Vec2, f64),
-    turns: &BTreeMap<String, f64>,
+    turns: &Turns,
     centre: Vec2,
 ) -> (Vec<Vec2>, Vec<f64>, Vec<f64>) {
     let mut out = (Vec::with_capacity(lines.len()), Vec::with_capacity(lines.len()), Vec::with_capacity(lines.len()));
     for l in lines {
         let (a, t) = placing.get(l).copied().unwrap_or((at, turn));
-        let own = turns.get(l).copied().unwrap_or(0.0);
-        out.0.push(turned_at(a, centre, own));
+        let (own, shift) = turns.get(l).copied().unwrap_or((0.0, Vec2::ZERO));
+        out.0.push(turned_at(a - shift, centre, own));
         out.1.push(t);
         out.2.push(own);
     }
@@ -2337,7 +2341,7 @@ pub(super) struct Section {
     pub(super) description: String,
     pub(super) at: Vec2,
     pub(super) turn: f64,
-    pub(super) turns: BTreeMap<String, f64>,
+    pub(super) turns: Turns,
     pub(super) centre: Vec2,
 }
 
@@ -2411,13 +2415,13 @@ fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, s
     }
     // Each member's own turn (`turns`) and its Rotate steps' turn, added: both turn it about the profile's centre, so
     // its corners, crossings and fits, and every later feature that lays it out, meet it turned.
-    let mut turns: BTreeMap<String, f64> = member_turns(doc, vals, FeatureId(f.id)).into_iter().map(|(line, (_, a))| (line, a)).collect();
+    let mut turns: Turns = placed_steps(doc, vals, FeatureId(f.id)).map(|(step, angle, shift)| (step.line.to_string(), (angle, shift))).collect();
     for (line, degrees) in own_turns {
         // A design file is hostile input: the command checks the turn, a file may not.
         if !degrees.is_finite() {
             return Err(DocError::Invalid(format!("the turn of frame member `{line}` must be a finite angle")));
         }
-        *turns.entry(line.clone()).or_default() += degrees.rem_euclid(360.0).to_radians();
+        turns.entry(line.clone()).or_insert((0.0, Vec2::ZERO)).0 += degrees.rem_euclid(360.0).to_radians();
     }
     let centre = frame::anchor_point(&regions, frame::Anchor::Center);
     Ok((Section { regions, description, at, turn, turns, centre, origin }, placing))
@@ -2745,8 +2749,16 @@ fn laid_sections(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st
 /// The point member `line` of `f` turns about, halfway along it: the centre of the profile's
 /// bounding box, which a Rotate step's turn leaves where it is ([`turned_at`]).
 pub(crate) fn member_pivot(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<Vec3> {
+    member_stand(doc, vals, f, st, line).map(|stand| stand.0.origin)
+}
+
+/// How member `line` of `f` stands: the plane at the point it turns about ([`member_pivot`], its Rotate step's move
+/// included) along its profile's x and y before its own turn, its profile, and the profile's centre, which lies there.
+type Stand = (Plane, Vec<Region2>, Vec2);
+
+pub(crate) fn member_stand(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<Stand> {
     if paths::uses(st, &f.kind)? {
-        return paths::member_pivot(doc, vals, f, st, line);
+        return paths::member_stand(doc, vals, f, st, line);
     }
     if !frame::groups_joined(&f.kind)
         && let Some(groups) = frame::group_features(f)?
@@ -2758,17 +2770,18 @@ pub(crate) fn member_pivot(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             FeatureKind::FrameMember { lines, .. } if lines.is_empty() || lines.iter().any(|id| id == line))
             })
             .ok_or_else(|| DocError::Unknown(format!("line `{line}` of the member feature")))?;
-        return member_pivot(doc, vals, &group, st, line);
+        return member_stand(doc, vals, &group, st, line);
     }
     let FeatureKind::FrameMember { corner, corners, gap, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
-    let Layout { segments, at, turn, sketch_x, drawn, planes, centre, placing, up, .. } = layout(doc, vals, f, st)?;
+    let Layout { segments, regions, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, .. } = layout(doc, vals, f, st)?;
     let gap = gap_value(vals, gap.as_ref(), "`gap`")?;
     let corners = &overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, Some((vals, gap)))?;
     let (plan, crossing) = plans(*corner, &segments, &planes, corners, &drawn)?;
     let lines = member_lines_of(&segments, plan.as_ref().or(crossing.as_ref()));
-    let (ats, group_turns, _) = member_placing(&lines, &placing, (at, turn), &BTreeMap::new(), centre);
+    let unturned: Turns = turns.into_iter().map(|(line, (_, shift))| (line, (0.0, shift))).collect();
+    let (ats, group_turns, _) = member_placing(&lines, &placing, (at, turn), &unturned, centre);
     let (segments, planes, _) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
     let unknown = || DocError::Unknown(format!("line `{line}` of the member feature"));
     let m = segments.iter().position(|s| s.0 == line).ok_or_else(unknown)?;
@@ -2776,7 +2789,9 @@ pub(crate) fn member_pivot(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
     let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &vec![0.0; segments.len()], up)?;
     let (x, y) = axes.get(m).copied().ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
     let (a, b) = segments.get(m).map(|s| (s.1, s.2)).ok_or_else(unknown)?;
-    Ok(a + x * (centre.x - at.x) + y * (centre.y - at.y) + (b - a) * 0.5)
+    let pivot = a + x * (centre.x - at.x) + y * (centre.y - at.y) + (b - a) * 0.5;
+    let plane = Plane::new(pivot, x, y).ok_or_else(|| DocError::Invalid(format!("line `{line}`: no plane square to it")))?;
+    Ok((plane, regions, centre))
 }
 
 /// The body name of the member on each of `lines` (member ids): its own name from `pinned` (by
@@ -2860,17 +2875,43 @@ fn names_with(
 /// earlier one. A step whose angle doesn't evaluate with `vals` turns nothing (it reports why
 /// itself, `check_turn`): an earlier step for the line, if any, stands.
 pub fn member_turns(doc: &Document, vals: &BTreeMap<String, Value>, frame: FeatureId) -> BTreeMap<String, (Expr, f64)> {
-    turn_steps(doc, frame).filter_map(|(line, e)| Some((line.to_string(), (e.clone(), turn_angle(vals, e).ok()?)))).collect()
+    placed_steps(doc, vals, frame).map(|(step, angle, _)| (step.line.to_string(), (step.angle.clone(), angle))).collect()
+}
+
+/// How far each line of the frame member `frame` is moved by the step that turns it ([`member_turns`]), along its
+/// profile's x and y before the turn: the expressions (None: not moved that way) and their values (mm).
+pub fn member_moves(doc: &Document, vals: &BTreeMap<String, Value>, frame: FeatureId) -> BTreeMap<String, ([Option<Expr>; 2], [f64; 2])> {
+    placed_steps(doc, vals, frame)
+        .map(|(step, _, shift)| (step.line.to_string(), ([step.across.cloned(), step.up.cloned()], [shift.x, shift.y])))
+        .collect()
+}
+
+/// One active Rotate step: its line's id, its angle, and its moves along the profile's x and y.
+pub(super) struct TurnStep<'a> {
+    pub(super) line: &'a str,
+    pub(super) angle: &'a Expr,
+    pub(super) across: Option<&'a Expr>,
+    pub(super) up: Option<&'a Expr>,
+}
+
+/// The steps of [`turn_steps`] that evaluate, each with its angle (radians) and move (mm).
+fn placed_steps<'a>(doc: &'a Document, vals: &BTreeMap<String, Value>, frame: FeatureId) -> impl Iterator<Item = (TurnStep<'a>, f64, Vec2)> {
+    turn_steps(doc, frame).filter_map(move |step| {
+        let (angle, shift) = (turn_angle(vals, step.angle).ok()?, turn_move(vals, step.across, step.up).ok()?);
+        Some((step, angle, shift))
+    })
 }
 
 /// The active Rotate steps of the frame member `frame`, in timeline order: each one's line id and
-/// angle, whether it evaluates or not. Active: after the frame, before the marker, not suppressed.
-pub(super) fn turn_steps(doc: &Document, frame: FeatureId) -> impl Iterator<Item = (&str, &Expr)> {
+/// expressions, whether they evaluate or not. Active: after the frame, before the marker, not suppressed.
+pub(super) fn turn_steps(doc: &Document, frame: FeatureId) -> impl Iterator<Item = TurnStep<'_>> {
     let at = doc.feature_index(frame.0);
     let end = doc.marker.unwrap_or(doc.features.len()).min(doc.features.len());
     let after = at.map_or(end, |at| at.saturating_add(1));
     doc.features.iter().take(end).skip(after).filter_map(move |f| match &f.kind {
-        FeatureKind::FrameMemberTurn { member, angle } if !f.suppressed && member.feature == frame => Some((member.line.as_str(), angle)),
+        FeatureKind::FrameMemberTurn { member, angle, move_across, move_up } if !f.suppressed && member.feature == frame => {
+            Some(TurnStep { line: member.line.as_str(), angle, across: move_across.as_ref(), up: move_up.as_ref() })
+        }
         _ => None,
     })
 }
@@ -2884,10 +2925,20 @@ fn turn_angle(vals: &BTreeMap<String, Value>, angle: &Expr) -> Result<f64> {
     Ok(a)
 }
 
+/// A Rotate step's move (mm), refused unless both lengths evaluate within what a frame member's `offset` takes.
+fn turn_move(vals: &BTreeMap<String, Value>, across: Option<&Expr>, up: Option<&Expr>) -> Result<Vec2> {
+    let one = |e: Option<&Expr>| e.map_or(Ok(0.0), |e| val(vals, e, Kind::Length));
+    let (x, y) = (one(across)?, one(up)?);
+    if !(frame::within_offset(x) && frame::within_offset(y)) {
+        return Err(DocError::Invalid(format!("The move must be two finite lengths within {} mm", 2.0 * frame::MAX_PROFILE_SIZE)));
+    }
+    Ok(Vec2::new(x, y))
+}
+
 /// A Rotate step's checks: its frame member is there, earlier, and still has the line, and its
-/// angle evaluates.
+/// angle and move evaluate.
 pub(super) fn check_turn(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<()> {
-    let FeatureKind::FrameMemberTurn { member, angle } = &f.kind else {
+    let FeatureKind::FrameMemberTurn { member, angle, move_across, move_up } = &f.kind else {
         return Err(DocError::Invalid("not a rotate member feature".into()));
     };
     let gone = || DocError::Invalid("Its frame member is gone".into());
@@ -2900,9 +2951,10 @@ pub(super) fn check_turn(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fea
         return Err(DocError::Invalid(format!("Line `{}` of its frame member is gone", member.line)));
     }
     if paths::uses(st, &source.kind)? {
-        paths::member_pivot(doc, vals, source, st, &member.line)?;
+        paths::member_stand(doc, vals, source, st, &member.line)?;
     }
-    turn_angle(vals, angle).map(|_| ())
+    turn_angle(vals, angle)?;
+    turn_move(vals, move_across.as_ref(), move_up.as_ref()).map(|_| ())
 }
 
 /// The ids of a `FrameMember` feature's members in `st`, in the order they are made: its lines',
