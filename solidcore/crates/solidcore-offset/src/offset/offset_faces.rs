@@ -170,6 +170,7 @@ use crate::offset::offset_executive::p2::{
     local_operation_simple, local_operation_simple_swallowing,
 };
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
+use crate::offset::torus_net;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_definition::sheet_bound;
 use crate::surface::offset_surface::OffsetSurface;
@@ -1722,6 +1723,18 @@ fn ordinary_face_offset(
                 .into_error(),
         );
     };
+    // (not upstream, solidcraft#40804) a torus whose tube reaches its axis is held as a net, and
+    // a net's offset is fitted: its own offset is a net too, exact, so the next move finds the
+    // circle to carry it on along
+    if let Some(own) = crate::topology::face::p2::surface(b, f)? {
+        let signed = match b.faceuse(fu)?.orientation {
+            OrientType::Opposite => -make.offset_distance(),
+            _ => make.offset_distance(),
+        };
+        if let Some(moved) = torus_net::offset_torus_net(k, own, signed, b.tolerance())? {
+            return Ok(moved);
+        }
+    }
     let mut adapter = MoveBrep {
         b,
         surfaces: Vec::new(),
@@ -1750,7 +1763,8 @@ fn ordinary_face_offset(
 /// its NURBS form is bounded to where it was made, the extent of the face it was offset
 /// from, and a face the move grew (a cap growing along a cone, two adjacent walls each
 /// extended to meet the other) reaches past that extent, where a drop onto the bounded
-/// form stops at its edge and finds the face off a surface it lies on.
+/// form stops at its edge and finds the face off a surface it lies on. So is a torus held as a
+/// net (solidcraft#40804), one whose tube reaches its axis.
 ///
 /// (not upstream) A target that is an implicit offset surface (`S + d n` of a B-spline or an
 /// extrusion) is bounded the same way, to the extent of the face it was offset from, and the
@@ -1778,6 +1792,14 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
         if let Some(support) = AnalyticSupport::of(t) {
             let implicit = support.implicit();
             if points.iter().all(|&p| implicit.distance(p) <= tol) {
+                return Ok(true);
+            }
+            continue;
+        }
+        if let Some(torus) = torus_net::torus_of_net(k, t)? {
+            let near =
+                |&p: &crate::math::Vec3| torus_net::distance(&torus, p).is_some_and(|d| d <= tol);
+            if points.iter().all(near) {
                 return Ok(true);
             }
             continue;
