@@ -266,6 +266,13 @@ impl Writer {
         (self.open_expanded_limit)().saturating_sub(self.expanded)
     }
 
+    /// Count a written part of `stored` bytes, which holds `unpacked` bytes packed once more, as the
+    /// larger of the two: what is left for optional parts is what the reader has left
+    /// ([`Reader::has_room_unpacked`]).
+    pub fn count_unpacked(&mut self, stored: usize, unpacked: usize) {
+        self.expanded = self.expanded.saturating_add(unpacked.saturating_sub(stored));
+    }
+
     /// Add a payload as a blob, `blobs/<sha256>.<extension>`, and say its name, for the JSON that
     /// refers to it.
     pub fn blob(&mut self, bytes: &[u8], extension: &str, compressed: bool) -> Result<Value, FormatError> {
@@ -432,6 +439,8 @@ pub struct Reader<R: Read + Seek> {
     blobs: BTreeMap<String, Vec<u8>>,
     /// The bytes of payloads resolved so far, repeats counted: bounded by the expanded budget.
     pub hydrated: usize,
+    /// The bytes all parts expand to, as the directory declares them.
+    pub expanded: u64,
     document: Option<Arc<[u8]>>,
     /// Whether an entry or the total exceeds the optional opening budgets supplied at construction.
     pub exceeds_expanded_open_limit: bool,
@@ -503,7 +512,7 @@ impl<R: Read + Seek> Reader<R> {
         if total > (limits.max_expanded)() as u64 {
             return Err(FormatError::TooLarge { size: total, limit: (limits.max_expanded)() as u64 });
         }
-        Ok(Self { zip, places, blobs: BTreeMap::new(), hydrated: 0, document: None, exceeds_expanded_open_limit, limits })
+        Ok(Self { zip, places, blobs: BTreeMap::new(), hydrated: 0, expanded: total, document: None, exceeds_expanded_open_limit, limits })
     }
 
     /// The file's own part, `document.json`, read once and kept: provisional caches and the
@@ -514,6 +523,13 @@ impl<R: Read + Seek> Reader<R> {
             self.document = Some(self.limited_part("document.json", limit)?.into());
         }
         self.document.as_ref().filter(|d| d.len() <= limit).cloned().ok_or_else(|| invalid("metadata budget"))
+    }
+
+    /// Whether all parts stay within the expanded budget when one of `stored` bytes, which holds
+    /// `unpacked` bytes packed once more, counts as the larger of the two.
+    pub fn has_room_unpacked(&self, stored: usize, unpacked: usize) -> bool {
+        let more = unpacked.saturating_sub(stored) as u64;
+        self.expanded.checked_add(more).is_some_and(|total| total <= (self.limits.max_expanded)() as u64)
     }
 
     /// Whether the container has a part of this name.

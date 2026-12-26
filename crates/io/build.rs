@@ -70,7 +70,8 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "weld-curved",
 ];
 /// The other files the saved model depends on, relative to the workspace root.
-pub(crate) const EVALUATION_FILES: &[&str] = &["crates/io/build.rs", "crates/io/src/design/native_cache.rs", ".cargo/config.toml"];
+pub(crate) const EVALUATION_FILES: &[&str] =
+    &["crates/io/build.rs", "crates/io/src/design/native_cache.rs", "crates/io/src/design/repeats.rs", ".cargo/config.toml"];
 /// The committed trees whose every file computes models, hashed as one tree id each: the vendored
 /// kernel, so any change under `solidcore/` invalidates the models the old kernel computed.
 pub(crate) const EVALUATION_TREES: &[&str] = &["solidcore"];
