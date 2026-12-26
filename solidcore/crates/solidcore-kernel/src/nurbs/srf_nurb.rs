@@ -2218,6 +2218,13 @@ impl Surface {
 
     /// Applies the 4x4 matrix `rma` to every control point (`N_SrfTransform`).
     ///
+    /// Not upstream (tangency-labs/solidcraft#41119): a side that is one point stays one. Its
+    /// control points hold that point times their own weights, so taken one by one they round
+    /// apart, by the coordinates they come from: a cone a few metres across, moved so that its
+    /// apex comes to the origin, had a ring of points a few 1e-12 apart there, over the 1e-12
+    /// the pole and continuity tests allow at the origin. The point is moved once, and each
+    /// control point of the side is its image times its weight.
+    ///
     /// Errors with `InvalidInput` (changing nothing) when `rma`'s storage is smaller
     /// than 4x4.
     pub fn transform(&mut self, rma: &RealMatrix) -> Result<()> {
@@ -2227,11 +2234,35 @@ impl Surface {
                 rma.get(i, j).map_err(|_| oob(OP))?;
             }
         }
+        // (only a rational side: equal points of any other are moved to equal points)
+        let poles = if self.is_rational() {
+            self.clamped_collapsed_sides(0.0)
+        } else {
+            [None; 4]
+        };
         let (n, m, _, _) = self.array_sizes();
         for i in 0..=n {
             for j in 0..=m {
                 let pw = self.cpt_mut(i, j)?;
                 *pw = pw.transform(rma)?;
+            }
+        }
+        let side = |s: usize| match s {
+            0 => (0..=0, 0..=m),
+            1 => (0..=n, 0..=0),
+            2 => (n..=n, 0..=m),
+            _ => (0..=n, m..=m),
+        };
+        for (s, pole) in poles.into_iter().enumerate() {
+            let Some(p) = pole else { continue };
+            let moved = CPoint::new(p.x, p.y, p.z, NOW).transform(rma)?;
+            let (rows, columns) = side(s);
+            for i in rows {
+                for j in columns.clone() {
+                    let pw = self.cpt_mut(i, j)?;
+                    let w = if pw.w == NOW { 1.0 } else { pw.w };
+                    *pw = CPoint::new(moved.x * w, moved.y * w, moved.z * w, pw.w);
+                }
             }
         }
         Ok(())
