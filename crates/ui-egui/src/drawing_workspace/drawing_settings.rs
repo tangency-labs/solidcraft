@@ -113,9 +113,10 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let note = settings.note(ctx, &drawing.font);
+    let units = app.session.doc.drawing_units(&drawing);
     let mut change = None;
     let closed = ui_kit::Window::new(egui::Id::unique("sc_drawing_settings"), "settings", tr!("cmd.drawing_set")).show_body(ctx, |ui| {
-        change = rows(ui, &drawing, &mut settings.font_filter, note.as_deref());
+        change = rows(ui, &drawing, units, &mut settings.font_filter, note.as_deref());
     });
     if let Some((key, value)) = change {
         apply(app, &mut settings, key, value);
@@ -141,7 +142,7 @@ fn apply(app: &mut SolveApp, settings: &mut Settings, key: &str, value: Value) {
 }
 
 /// The window's rows, and the change one of them asks for: the key and value `drawing.set` takes.
-fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Option<&str>) -> Option<(&'static str, Value)> {
+fn rows(ui: &mut egui::Ui, drawing: &Drawing, units: &str, font_filter: &mut String, note: Option<&str>) -> Option<(&'static str, Value)> {
     let mut change = None;
     let projections = [(Projection::First, "ui.first_angle", "first"), (Projection::Third, "ui.third_angle", "third")];
     if let Some(projection) = segments(ui, tr!("ui.drawing_settings.projection"), "projection", drawing.projection, &projections) {
@@ -186,6 +187,54 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     if drawing.updates == Updates::Deferred {
         help(ui, label, "ui.drawing_settings.deferred_help");
     }
+
+    let current_profile = drawing.drafting_profile().clone();
+    ui.separator();
+    ui_kit::section_heading(ui, tr!("ui.drawing_settings.dimension_style"));
+
+    let current_preset = match current_profile.id.as_str() {
+        "iso_decimal_point" | "iso_129_1" => "iso_decimal_point",
+        "asme_y14_5" => "asme_y14_5",
+        other => other,
+    };
+    let presets = [("iso_decimal_point", "ui.drawing_settings.standard_iso", "iso"), ("asme_y14_5", "ui.drawing_settings.standard_asme", "asme")];
+    if let Some(id) = segments(ui, tr!("ui.drawing_settings.number_style"), "number_style", current_preset, &presets) {
+        change = Some(("profile", json!(id)));
+    }
+
+    use solidcraft_engine::doc::display_units::DecimalMarker;
+    let markers =
+        [(DecimalMarker::Point, "ui.drawing_settings.marker_point", "point"), (DecimalMarker::Comma, "ui.drawing_settings.marker_comma", "comma")];
+    if let Some(next_marker) = segments(ui, tr!("ui.drawing_settings.decimal_marker"), "decimal_marker", current_profile.number.marker, &markers) {
+        let mut next = current_profile.clone();
+        next.number.marker = next_marker;
+        if let Ok(value) = serde_json::to_value(next) {
+            change = Some(("profile", value));
+        }
+    }
+
+    let zeros = [(true, "ui.drawing_settings.zeros_show", "show"), (false, "ui.drawing_settings.zeros_hide", "hide")];
+    if let Some(want_leading) = segments(ui, tr!("ui.drawing_settings.leading_zeros"), "leading_zeros", current_profile.number.leading_zero, &zeros) {
+        let mut next = current_profile.clone();
+        next.number.leading_zero = want_leading;
+        if let Ok(value) = serde_json::to_value(next) {
+            change = Some(("profile", value));
+        }
+    }
+
+    let tz_label = tr!("ui.drawing_settings.trailing_zeros");
+    let showing_trailing = drawing.dimension_number_format(units).trailing_zeros;
+    if let Some(want_trailing) = segments(ui, tz_label, "trailing_zeros", showing_trailing, &zeros) {
+        let mut next = current_profile;
+        next.number.trailing_zeros = want_trailing;
+        if !want_trailing {
+            next.trailing_zeros_outside_mm = false;
+        }
+        if let Ok(value) = serde_json::to_value(next) {
+            change = Some(("profile", value));
+        }
+    }
+    help(ui, tz_label, "ui.drawing_settings.trailing_zeros_help");
 
     ui.separator();
     ui_kit::text(ui, tr!("ui.drawing_settings.drawing_immediate"), ui_kit::Text::Note("drawing_settings_immediate"));
@@ -264,4 +313,40 @@ fn help(ui: &mut egui::Ui, label: &str, id: &'static str) {
     ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
         ui_kit::text(ui, solidcraft_ui_text::tr_by_id(id), ui_kit::Text::Note(id));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_engine::doc::display_units::DecimalMarker;
+    use solidcraft_engine::doc::drafting_profile::DraftingProfile;
+
+    #[test]
+    fn dimension_style_preserves_older_asme_drawing_and_updates_profile() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.set", &json!({"profile": "asme_y14_5"})).unwrap();
+        let before = s.drawing("drawing.inspect").unwrap().drafting_profile().clone();
+        assert_eq!(before.id, "asme_y14_5");
+
+        let mut next = before.clone();
+        next.number.trailing_zeros = false;
+        next.number.marker = DecimalMarker::Comma;
+        next.number.leading_zero = false;
+        next.length_decimals = 3;
+        s.execute("drawing.set", &json!({"profile": serde_json::to_value(&next).unwrap()})).unwrap();
+
+        let after = s.drawing("drawing.inspect").unwrap().drafting_profile().clone();
+        assert_eq!(after.id, "asme_y14_5");
+        assert!(!after.number.trailing_zeros);
+        assert_eq!(after.number.marker, DecimalMarker::Comma);
+        assert!(!after.number.leading_zero);
+        assert_eq!(after.length_decimals, 3);
+
+        // Switching to a built-in preset by id works as before.
+        s.execute("drawing.set", &json!({"profile": "iso_129_1"})).unwrap();
+        let iso = s.drawing("drawing.inspect").unwrap().drafting_profile().clone();
+        assert_eq!(iso.id, DraftingProfile::library().into_iter().find(|p| p.id == "iso_129_1").unwrap().id);
+    }
 }

@@ -4346,6 +4346,39 @@ mod tests {
         assert!(open_drawing_settings(&h).is_some(), "the window stays open through an undo");
     }
 
+    /// Drawing Settings' Dimension Style rows change the drawing's number format and hide trailing
+    /// zeros even on ASME inch drawings, where ASME otherwise keeps them outside millimetres.
+    #[test]
+    fn drawing_settings_dimension_style_controls_update_the_drawing() {
+        use serde_json::json;
+        use solidcraft_engine::doc::display_units::DecimalMarker;
+
+        let mut h = drawing_open(json!({"units":"in"}));
+        crate::toolbar::run_file_row(&mut h.app, "drawing.set");
+        h.frames(3);
+        assert!(open_drawing_settings(&h).is_some());
+
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"click":{"handle":"drawing:drawing_settings:number_style:asme"}})).unwrap();
+        h.frames(2);
+        assert_eq!(the_drawing(&h).drafting_profile().id, "asme_y14_5");
+        assert!(the_drawing(&h).dimension_number_format("in").trailing_zeros, "ASME keeps trailing zeros in inches by default");
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+
+        h.step(&json!({"click":{"handle":"drawing:drawing_settings:trailing_zeros:hide"}})).unwrap();
+        h.frames(2);
+        assert!(!the_drawing(&h).drafting_profile().trailing_zeros_outside_mm);
+        assert!(!the_drawing(&h).dimension_number_format("in").trailing_zeros, "Hide turns off trailing zeros on inch drawings too");
+
+        h.step(&json!({"click":{"handle":"drawing:drawing_settings:decimal_marker:comma"}})).unwrap();
+        h.frames(2);
+        assert_eq!(the_drawing(&h).drafting_profile().number.marker, DecimalMarker::Comma);
+
+        h.step(&json!({"click":{"handle":"drawing:drawing_settings:leading_zeros:hide"}})).unwrap();
+        h.frames(2);
+        assert!(!the_drawing(&h).drafting_profile().number.leading_zero);
+    }
+
     /// The Browser's drawing row has a menu whose Drawing Settings opens the window on that drawing.
     #[test]
     fn browser_drawing_row_menu_opens_drawing_settings() {

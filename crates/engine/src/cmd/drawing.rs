@@ -769,8 +769,14 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DrawingSetParams = crate::schema::read(cmd, p)?;
     s.edit_drawing(cmd, |d| {
         if let Some(profile) = request.profile {
+            // a drawing saved before ASME's border zones keeps its border while only the way numbers
+            // are written changes; the same standard set again still gives it the new one
+            let (before, after) = (d.drafting_profile(), &profile.0);
+            let only_numbers = before != after && before.id == after.id && before.border_zones == after.border_zones;
             d.drafting_profile = Some(profile.0);
-            d.use_profile_zones();
+            if !only_numbers {
+                d.use_profile_zones();
+            }
         }
         if let Some(name) = request.name {
             d.name = name;

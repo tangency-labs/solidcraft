@@ -827,6 +827,39 @@ fn an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again() {
     near(zones(&mut s, first), wide, 6.0, "the ASME profile set");
 }
 
+/// The same drawing keeps its border when only the way its numbers are written changes, one setting at
+/// a time, and gets the new border once ASME is set again.
+#[test]
+fn an_asme_drawing_saved_by_0_69_0_keeps_its_border_when_its_number_style_changes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/asme-zone-strip-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "drawing.open", json!({"drawing": "Saved ASME"}));
+    let room = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        let room = d.sheet_drawing_space(&d.sheets[0]).unwrap();
+        [room.min.x, room.min.y, room.max.x, room.max.y]
+    };
+    let near = |got: [f64; 4], want: [f64; 4], what: &str| {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{what}: {got:?}");
+    };
+    let saved = [10.0, 10.0, 421.8, 269.4];
+    near(room(&s), saved, "opened");
+    for (setting, value) in [("trailing_zeros", None), ("leading_zero", None), ("marker", Some(json!("comma")))] {
+        let mut next = serde_json::to_value(s.drawing("test").unwrap().drafting_profile()).unwrap();
+        let old = next["number"][setting].clone();
+        next["number"][setting] = value.unwrap_or_else(|| json!(!old.as_bool().unwrap()));
+        assert_ne!(next["number"][setting], old, "{setting}");
+        run(&mut s, "drawing.set", json!({"profile": next}));
+        let now = serde_json::to_value(s.drawing("test").unwrap().drafting_profile()).unwrap();
+        assert_eq!(now, next, "{setting}");
+        near(room(&s), saved, setting);
+    }
+    let same = json!({"profile": s.drawing("test").unwrap().drafting_profile()});
+    run(&mut s, "drawing.set", same);
+    near(room(&s), [15.0, 15.0, 416.8, 264.4], "the same profile set again");
+}
+
 /// `asme-tables-0.69.0.sc` was saved by SolidCraft 0.69.0: an ANSI B sheet (431.8 x 279.4 mm) and an
 /// A3 sheet (420 x 297 mm), set to ASME, each with a parts list in the top right corner of its drawing
 /// border and a revision table in the bottom left one. 0.69.0 lays them against a border 10 mm in from
