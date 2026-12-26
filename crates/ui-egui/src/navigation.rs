@@ -934,6 +934,7 @@ pub(crate) struct ViewDrag {
     orbit_from: Option<OrbitFrom>,
     orbit_flip: Option<bool>,
     orbit_roll: Option<bool>,
+    catia_entered: bool,
     orbit_pivot: Option<Vec3>,
     orbit_pivot_at: Option<Pos2>,
     orbit_mark: Option<Vec3>,
@@ -958,6 +959,7 @@ impl ViewDrag {
         std::mem::swap(&mut self.orbit_from, &mut v.orbit_from);
         std::mem::swap(&mut self.orbit_flip, &mut v.orbit_flip);
         std::mem::swap(&mut self.orbit_roll, &mut v.orbit_roll);
+        std::mem::swap(&mut self.catia_entered, &mut v.catia_entered);
         std::mem::swap(&mut self.orbit_pivot, &mut v.orbit_pivot);
         std::mem::swap(&mut self.orbit_pivot_at, &mut v.orbit_pivot_at);
         std::mem::swap(&mut self.orbit_mark, &mut v.orbit_mark);
@@ -1596,6 +1598,18 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         })
         .filter(|m| allowed(*m));
     let mode = if touch.active { touch.mode } else { mode };
+    let catia_turn = app.preferences.navigation.catia_edge_roll
+        && app.preferences.navigation.nav == "catia"
+        && chord == Some(NavMode::Orbit)
+        && mode == Some(NavMode::Orbit)
+        && !touch.active
+        && motion.is_none();
+    let delta = if catia_turn && let Some(now) = app.viewport.nav_pointer {
+        ui.input(|i| catia_step(i, rect, now, delta, &mut app.viewport.catia_entered))
+    } else {
+        app.viewport.catia_entered = false;
+        delta
+    };
     // A pen button set to Orbit turns the view while it's held and the pen moves (`pen_buttons`):
     // only the view the hold started on, as a mouse orbit does, and once a frame. It keeps turning
     // when the pen leaves the view, as a mouse orbit's drag does.
@@ -1702,7 +1716,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             let coords = app.cam.frame_coords(about);
             app.cam.roll_by(-f64::from(delta.x) * 0.01);
             app.cam.place(about, coords);
-        } else if app.viewport.orbit_roll == Some(true) {
+        } else if app.viewport.orbit_roll == Some(true) || (catia_turn && app.viewport.nav_pointer.is_some() && !app.viewport.catia_entered) {
             // A dial: the cursor isn't wrapped, which would jump it across the centre.
             let now = ui.input(|i| i.pointer.latest_pos());
             roll_drag(app, rect, press, now, delta);
@@ -3139,6 +3153,43 @@ fn spare_orbit_key(app: &SolveApp, key: crate::prefs::FreeOrbitKey, button: Opti
             }
         }
     }
+}
+
+/// Walk back to the start of the current middle + side chord. A third
+/// button does not start a new turn. Check every segment, even when a
+/// trip through the circle ends at the starting pixel in the same frame.
+fn catia_step(input: &egui::InputState, rect: Rect, now: Pos2, delta: egui::Vec2, entered: &mut bool) -> egui::Vec2 {
+    use egui::PointerButton::{Middle, Primary, Secondary};
+    let mut left = input.pointer.button_down(Primary);
+    let mut right = input.pointer.button_down(Secondary);
+    let point = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
+    let radius = f64::from(rect.width().min(rect.height())) * 0.4;
+    let crosses = |a, b| solidcraft_viewport::dial_enters_circle(point(rect.center()), point(a), point(b), radius);
+    let mut end = now;
+    let mut inside = false;
+    for event in input.events.iter().rev() {
+        let start = match *event {
+            egui::Event::PointerMoved(pos) => pos,
+            egui::Event::PointerButton { pos, button, pressed, .. } => {
+                match button {
+                    Primary => left = !pressed,
+                    Secondary => right = !pressed,
+                    Middle if pressed => (left, right) = (false, false),
+                    _ => continue,
+                }
+                if !left && !right {
+                    *entered = inside || crosses(pos, end);
+                    return now - pos;
+                }
+                pos
+            }
+            _ => continue,
+        };
+        inside |= crosses(start, end);
+        end = start;
+    }
+    *entered |= inside || crosses(now - delta, end);
+    delta
 }
 
 /// Decides, as a mouse orbit drag starts, whether the `roll_key` held then makes it a roll
@@ -4753,6 +4804,78 @@ mod tests {
             h.app.preferences.navigation.roll_key = key.into();
             let ((start, _), (end, _)) = quarter_circle_round_the_origin(&mut h, Secondary, mods);
             assert!(!same_view(&start, &end), "{key} with {mods:?}: the drag orbits");
+        }
+    }
+
+    #[test]
+    fn catia_edge_roll_changes_to_orbit_once_per_chord() {
+        use egui::{
+            Event::*,
+            Modifiers,
+            PointerButton::{Middle, Primary, Secondary},
+            vec2,
+        };
+        for (side, arcball) in [(Primary, false), (Secondary, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.navigation.choose_preset(crate::prefs::nav_preset("catia"));
+            h.app.preferences.navigation.free_orbit = true;
+            h.app.preferences.navigation.arcball_orbit = arcball;
+            h.frames(3);
+            let rect = h.app.viewport.rect.unwrap();
+            let c = rect.center();
+            let edge = c + vec2(rect.height() * 0.46, 0.0);
+            let end = edge + vec2(0.0, 60.0);
+            let press = |pos, button, pressed| PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            h.frame_with(vec![PointerMoved(edge)]);
+            h.frame_with(vec![press(edge, Middle, true)]);
+            h.frame_with(vec![press(edge, side, true)]);
+            let before = h.app.cam;
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_ne!(h.app.cam.back(), before.back(), "off by default");
+            h.frame_with(vec![press(end, side, false)]);
+            h.frame_with(vec![press(end, Middle, false)]);
+
+            let response = h.call("ui.prefs", serde_json::json!({"catia_edge_roll":true}));
+            assert_eq!(response["ok"], true);
+            h.app.cam = before;
+            h.frame_with(vec![PointerMoved(edge)]);
+            h.frame_with(vec![press(edge, Middle, true)]);
+            h.frame_with(vec![press(edge, side, true)]);
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_eq!(h.app.cam.back(), before.back(), "outside turns only in the picture plane");
+            assert_ne!(h.app.cam.roll, before.roll);
+            assert_eq!(h.app.cam.distance, before.distance);
+
+            h.frame_with(vec![PointerMoved(c)]);
+            assert_ne!(h.app.cam.back(), before.back(), "crossing into the circle orbits");
+            h.frame_with(vec![PointerMoved(edge)]);
+            let back = h.app.cam.back();
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_ne!(h.app.cam.back(), back, "going back out keeps orbiting");
+
+            h.frame_with(vec![press(end, side, false)]);
+            let distance = h.app.cam.distance;
+            h.frame_with(vec![PointerMoved(edge)]);
+            assert!(h.app.cam.distance < distance, "side release still zooms");
+            h.frame_with(vec![press(edge, side, true)]);
+            let next = h.app.cam;
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_eq!(h.app.cam.back(), next.back(), "pressing again starts a fresh roll");
+            assert_ne!(h.app.cam.roll, next.roll);
+
+            h.frame_with(vec![press(end, side, false)]);
+            h.frame_with(vec![PointerMoved(c)]);
+            h.frame_with(vec![PointerMoved(edge), press(edge, side, true)]);
+            assert!(!h.app.viewport.catia_entered, "motion before the chord does not count");
+            h.frame_with(vec![PointerMoved(c), PointerMoved(edge)]);
+            assert!(h.app.viewport.catia_entered, "a round trip in one frame enters the circle");
+            let other = if side == Primary { Secondary } else { Primary };
+            h.frame_with(vec![press(edge, other, true)]);
+            assert!(h.app.viewport.catia_entered, "a third button keeps the same turn");
+            let back = h.app.cam.back();
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_ne!(h.app.cam.back(), back);
         }
     }
 

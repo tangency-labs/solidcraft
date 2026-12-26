@@ -1,5 +1,6 @@
 {
   "nav.catia.help": "Middle drag pans; hold middle and hold left or right to orbit; press and release that side button with middle still held to zoom; Shift+middle orbits and Ctrl+middle zooms; middle double-click fits, a middle click centres the view",
+  "nav.catia_edge_roll.help": "Start a two-button turn near the edge to roll. Move into the centre circle to orbit for the rest of the turn.",
   "nav.freecad-gesture.help": "Left drag orbits, right drag pans, and both buttons tilt. The wheel or two-finger scroll zooms. In a sketch, hold Alt while left dragging to orbit. Middle click sets the rotation centre.",
   "policy.set_by_organization": "Set by your organisation",
   "prefs.appearance.colour": "Colour",

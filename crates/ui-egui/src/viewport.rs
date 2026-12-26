@@ -519,6 +519,9 @@ pub struct ViewportState {
     /// window (`focused == false`), modifiers may arrive on the focus-gaining frame (#20352),
     /// so the mode is resolved again once the window has focus.
     pub(crate) button_nav: Option<ButtonNav>,
+    /// The current CATIA two-button turn has entered the orbit circle. Moving back
+    /// outside it keeps orbiting until a new turn starts.
+    pub(crate) catia_entered: bool,
     /// A chord's second button has been held during the middle drag under way, so letting it go
     /// switches the drag to the preset's release mode (CATIA: zoom, #14589) until it is pressed
     /// again. Cleared when the middle button is let go.

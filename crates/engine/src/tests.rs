@@ -2009,6 +2009,77 @@ fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
     }
 }
 
+/// #38620: SolidCraft 0.69.0 and 0.70.0 saved `notch-tip-parted-*.sc`: a 10 x 4 x 3 block with a V notch
+/// whose tip runs along its bottom face and ends inside it at y = 2, then shortened to y < 1,
+/// where the notch runs through. The section left is two of (5 + 3.8) / 2 x 3 = 13.2 mm² that
+/// meet only at the tip, so the block is two bodies of 13.2 mm³. They kept it as one of 26.4.
+/// The design opens as it was saved and stays so, the difference said, and Undo shows the two
+/// rebuilt. Half of the block taken off the notched one, which they refused, leaves
+/// 5 x 4 x 3 - 3.6 = 56.4 mm³.
+#[test]
+fn a_block_parted_along_its_notch_tip_is_two_bodies_in_designs_saved_by_0_69_0_and_0_70_0() {
+    for file in ["notch-tip-parted-0.69.0.sc", "notch-tip-parted-0.70.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let volumes =
+            |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect() };
+        let shown = volumes(&opened);
+        assert!(shown.len() == 1 && (shown[0] - 26.4).abs() < 1e-6, "{file}, shown as saved: {shown:?}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Block came out differently"), "{said}");
+        let kept = volumes(&opened);
+        assert!(kept.len() == 1 && (kept[0] - 26.4).abs() < 1e-6, "kept as saved: {kept:?}");
+        run(&mut opened, "edit.undo", json!({}));
+        let rebuilt = volumes(&opened);
+        assert!(rebuilt.len() == 2 && rebuilt.iter().all(|v| (v - 13.2).abs() < 1e-6), "two bodies: {rebuilt:?}");
+        run(&mut opened, "timeline.delete", json!({"features": ["Shorten", "RearF"]}));
+        run(&mut opened, "solid.box", json!({"corner": [0, -1, -1], "length": 6, "width": 6, "height": 6, "body_name": "Half"}));
+        run(&mut opened, "solid.combine", json!({"target": "Block", "tools": ["Half"], "operation": "cut"}));
+        let half = volumes(&opened);
+        assert!(half.len() == 1 && (half[0] - 56.4).abs() < 1e-6, "half off: {half:?}");
+    }
+}
+
+/// #38620: four more notched blocks SolidCraft 0.70.0 saved, in which the body the notch's tip parts
+/// now is not the only one or was worked on since. `beside-another`: a slanted notch leaves `Block`
+/// and `Block (1)`, and the tip parts `Block (1)`, whose second piece is a piece of `Block` by name.
+/// `then-joined`: a box is joined to the parted block, after which its pieces name no body they
+/// come from. `and-renumbered`: the tip parts `Block`, and the new piece takes the name of the saved
+/// `Block (1)`, which is `Block (2)` now. `then-joined-and-moved`: a Move of `Block` after the join
+/// moves the saved whole, and only one of the two bodies it is now. Each opens with the bodies it was
+/// saved with and nothing beside them; Undo shows one body more, of the same volume in all.
+#[test]
+fn a_design_saved_before_a_notch_tip_parted_its_block_opens_without_a_piece_beside_it() {
+    let volumes = |s: &Session| -> Vec<(String, f64)> {
+        let state = s.model.state();
+        let mut all: Vec<_> = state.bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let same = |a: &[(String, f64)], b: &[(String, f64)]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6);
+    for (file, bodies) in [
+        ("notch-tip-parted-beside-another-0.70.0.sc", 2),
+        ("notch-tip-parted-then-joined-0.70.0.sc", 1),
+        ("notch-tip-parted-and-renumbered-0.70.0.sc", 2),
+        ("notch-tip-parted-then-joined-and-moved-0.70.0.sc", 1),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = volumes(&s);
+        assert_eq!(saved.len(), bodies, "{file}: {saved:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{file}: {said}");
+        let kept = volumes(&s);
+        assert!(same(&kept, &saved), "{file}: saved with {saved:?}, opens with {kept:?}");
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = volumes(&s);
+        let total = |v: &[(String, f64)]| v.iter().map(|(_, v)| v).sum::<f64>();
+        assert!(rebuilt.len() == bodies + 1 && (total(&rebuilt) - total(&saved)).abs() < 1e-6, "{file}: {rebuilt:?}");
+    }
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
@@ -2495,6 +2566,35 @@ fn join_touching_along_a_line_reports_along_line_and_inspect_shows_notice() {
     assert_eq!(insp["timeline"][1]["notice"]["contact"], "at_point", "{insp}");
 }
 
+/// A join that keeps a touching piece apart leaves the name on the largest piece (#27102). The
+/// body is a box and a second box apart from it; the tool joins the second and touches the first
+/// only along an edge. The first box, left as it was, is the piece split off: `Part` is the
+/// second box with the tool, 1000 + 750 less the 150 inside it, and `Part (1)` the first box.
+#[test]
+fn join_keeping_a_touching_piece_apart_keeps_the_name_on_what_it_joined() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 10], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "join"}));
+    let r = run(&mut s, "solid.box", json!({"length": 25, "width": 6, "height": 5, "corner": [5, 2, 5], "operation": "join"}));
+    assert_eq!(r["notice"]["contact"], "along_edge", "{r}");
+    assert_eq!(s.model.state().bodies.len(), 2, "{r}");
+    let volume_of = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(volume_of(&mut s, "Part"), 1600.0) < 1e-6, "{}", volume_of(&mut s, "Part"));
+    assert!(rel(volume_of(&mut s, "Part (1)"), 1000.0) < 1e-6, "{}", volume_of(&mut s, "Part (1)"));
+    // saved by 0.71.0 and 0.72.0, the pieces keep those names, opened and computed again
+    for release in ["0.71.0", "0.72.0"] {
+        let file = format!("src/tests/fixtures/join-touching-piece-apart-{release}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut old, "doc.open", json!({"path": path}));
+        for when in ["opened", "computed"] {
+            assert!(rel(volume_of(&mut old, "Part"), 1600.0) < 1e-6, "{release}, {when}");
+            assert!(rel(volume_of(&mut old, "Part (1)"), 1000.0) < 1e-6, "{release}, {when}");
+            run(&mut old, "timeline.compute_all", json!({}));
+        }
+    }
+}
+
 /// A 1 mm floor extruded into a through hole, from the sketch the plate was extruded from: the
 /// disc's wall lies on the hole's and its foot in the plate's bottom face. A wedge extruded
 /// sideways on top keeps the plate from being a prism along Z (the 2D route would take it
@@ -2691,6 +2791,7 @@ mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_corner_intersect_saved;
 mod graze_side_saved;
+mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
 mod hollow_ball_trimmed_block_saved;
@@ -2703,6 +2804,7 @@ mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
 mod join_copies_saved;
+mod join_cylinder_sliver_saved;
 mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
@@ -2714,6 +2816,7 @@ mod leg_foot_cut_saved;
 mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
+mod loft_shell_inside_out_saved;
 mod loft_spacing;
 mod loft_spiral_shell_saved;
 mod loose_hole_rim_join_refused_saved;
@@ -2741,6 +2844,7 @@ mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
+mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
@@ -2757,11 +2861,13 @@ mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
+mod ring_lost_saved;
 mod ring_sliver_saved;
 mod robustness;
 mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;
+mod round_just_past_a_wall;
 mod round_over_two_holes_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
@@ -2775,13 +2881,17 @@ mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_both_hollow_touching_saved;
 mod shell_corner_slid_saved;
+mod shell_hollow_added_saved;
 mod shell_hollow_touching_pocket_saved;
 mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_post_with_a_side_boss;
+mod shell_round_past_corner_saved;
 mod shell_thin_rounds_saved;
+mod shell_uncut_saved;
 mod shelled_ball_saved;
+mod shelled_disc_two_pockets_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
@@ -5206,6 +5316,8 @@ fn hole_direction_rejects_malformed_vectors_without_changing_the_design() {
         assert!((volume(&mut s) - 12_000.0).abs() < 1e-6);
     }
 }
+
+mod leftover_wedge_at_hole_exit_saved;
 
 /// The default normal and the accepted numeric vector forms still make the same blind hole.
 #[test]
@@ -9040,6 +9152,44 @@ fn split_body_makes_each_piece_that_does_not_touch_a_body() {
         let total: f64 = names.iter().map(|n| volume(n)).sum();
         assert!(rel(total, whole) < 1e-5, "{plane}: {total} vs {whole}");
     }
+}
+
+/// A variable round on a cylinder's top rim whose radius has a slight low point, over a hole beside
+/// the rim (#41070): 0.72.0 built these, and 0.73.0 refused them. The low points are 0.1 %, 0.01 %
+/// and 0.1 % under the ends, so the piece of the ball between the round's two sides is a sliver.
+///
+/// What each round takes off is worked out apart from the kernel: at each place in the ring it
+/// covers, the depth taken is the least any of its balls leaves above it, summed over the ring less
+/// the hole's disc by Gauss-Legendre sums of two sizes that agree to 1e-5 mm3.
+#[test]
+fn a_variable_round_of_a_rim_with_a_slight_low_point_runs_over_a_hole() {
+    // the cylinder's radius and height; the hole's radius, depth and centre; the radius at the
+    // rim's start, at its low point, and where that lies; what the round takes off
+    type Case = ([f64; 2], [f64; 4], [f64; 3], f64);
+    let cases: [Case; 3] = [
+        ([26.72, 24.53], [2.49, 9.2, -14.872777612861016, -16.65768631258195], [3.066, 3.06214, 0.634], 329.3999),
+        ([39.03, 33.3], [2.678, 13.32, -19.324810346234997, -23.83587070597789], [6.681, 6.680332, 0.127], 2258.9695),
+        ([20.0, 20.0], [2.0, 8.0, 8.89, 12.697], [3.0, 2.997, 0.6], 234.3372),
+    ];
+    let vol = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Part").unwrap().body).unwrap().volume;
+    let check = |([radius, height], [hole, depth, x, y], [ends, low, at], want): Case| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.cylinder", json!({"radius": hole, "height": depth, "base": [x, y, height - depth], "operation": "cut"}));
+        let before = vol(&s);
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, -radius, height]], "radius": ends, "type": "variable", "radius2": ends, "start": [radius, 0, height], "mid": [[at, low]]}),
+        );
+        let taken = before - vol(&s);
+        assert!((taken - want).abs() < 1e-5 * want, "radius {radius}: {taken}, want {want}");
+        // the wall, the top, the bottom, the hole's wall and floor, and the round's two sides with
+        // the ball's piece between them
+        assert_eq!(s.world_state().unwrap().body("Part").unwrap().body.face_count(), 8, "radius {radius}");
+    };
+    // as the app runs a new design, "Certify geometry" off: with it on, these were not refused
+    solidcraft_kernel::rigor::following_designs(|| cases.into_iter().for_each(check));
 }
 
 /// A variable round of a cone's top rim (r 3 to 0.5), 0.07 at the rim's start, 0.14 halfway
@@ -16551,6 +16701,27 @@ fn spline_fillet_follows_a_rounded_corner_chain() {
         }),
     );
     assert!(rel(volume(&mut spline), volume(&mut constant)) < 1e-9);
+}
+
+#[test]
+fn a_fillet_radius_that_cannot_be_read_is_refused_and_not_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30}));
+    let whole = volume(&mut s);
+    let fillet = |s: &mut Session, extra: Value| {
+        let mut p = json!({"edges": [[50, 0, 30]], "radius": 2, "start": [0, 0, 30]});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k.as_str()] = v.clone();
+        }
+        s.execute("solid.fillet", &p).map_err(|e| e.to_string())
+    };
+    // A `mid` that is not a list was ignored: a plain R2 round was built without the R6.
+    let e = fillet(&mut s, json!({"type": "variable", "radius2": 2, "mid": {"0.5": 6}})).unwrap_err();
+    assert!(e.contains("`mid` is a list"), "{e}");
+    // A knot given as text was skipped, so this cubic was built as a quadratic.
+    let e = fillet(&mut s, json!({"type": "spline", "radii": [8, 1, 6], "knots": ["0", 0, 0, 0, 1, 1, 1, 1]})).unwrap_err();
+    assert!(e.contains("`knots` are numbers"), "{e}");
+    assert_eq!(volume(&mut s), whole);
 }
 
 #[test]

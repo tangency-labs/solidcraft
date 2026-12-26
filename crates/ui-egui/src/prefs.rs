@@ -18180,7 +18180,8 @@ mod navigation_file_tests {
         "navigator_texture": "modeled", "navigator_arrows": false, "navigator_home": false,
         "radial_context_menu": true, "quick_menu_after_selection": true,
         "mouse_gestures": {"enabled": true, "wheels": {"part": ["undo"]}},
-        "zoom_reverse": true, "maya_horizontal_zoom": false, "orbit_around": "origin", "orbit_cursor": false,
+        "zoom_reverse": true, "catia_edge_roll": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
+        "orbit_cursor": false,
         "browser_arrow_keys": false, "zoom_to_cursor": false, "wheel_zoom_speed": 2.5, "zoom_stop_at_model": true,
         "smooth_wheel_zoom": false, "keep_hover_while_navigating": false, "trackpad_pan": false,
         "trackpad_zoom_modifier": "cmd", "pan_reverse_x": true, "pan_reverse_y": true, "orbit_reverse": true,
@@ -18208,7 +18209,7 @@ mod navigation_file_tests {
         assert_eq!((n.navigator_style, n.navigator_texture), (NavigatorStyle::Custom, NavigatorTexture::Modeled));
         assert!(!n.navigator_arrows && !n.navigator_home && n.radial_context_menu && n.quick_menu_after_selection);
         assert_eq!(n.mouse_gestures, MouseGestureSettings { enabled: true, wheels: [("part".to_string(), vec!["undo".to_string()])].into() });
-        assert!(n.zoom_reverse && !n.maya_horizontal_zoom);
+        assert!(n.zoom_reverse && n.catia_edge_roll && !n.maya_horizontal_zoom);
         assert_eq!(n.orbit_around, OrbitAround::Origin);
         assert!(!n.orbit_cursor && !n.browser_arrow_keys && !n.zoom_to_cursor);
         assert_eq!(n.wheel_zoom_speed, 2.5);

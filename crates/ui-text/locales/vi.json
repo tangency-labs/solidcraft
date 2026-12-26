@@ -10,6 +10,8 @@
   "nav.buttons.numbered": "Kéo nút {number}",
   "nav.buttons.reset": "Đặt lại về mẫu có sẵn",
   "nav.catia.help": "Kéo nút giữa để pan; giữ nút giữa rồi giữ nút trái hoặc phải để xoay; nhấn và thả nút bên đó trong khi vẫn giữ nút giữa để thu phóng; Shift+nút giữa xoay và Ctrl+nút giữa thu phóng; nhấp đúp nút giữa để vừa khung, nhấp một lần đưa điểm đã chọn về giữa khung nhìn",
+  "nav.catia_edge_roll.help": "Bắt đầu kéo bằng hai nút gần mép để xoay quanh trục nhìn. Đưa con trỏ vào vòng tròn giữa để xoay quỹ đạo cho đến khi thả.",
+  "nav.catia_edge_roll.label": "Xoay quanh trục nhìn ở mép khung nhìn",
   "nav.chord.side": "Trái/Phải",
   "nav.chord.tap": "nhấp",
   "nav.creo.help": "Kéo nút giữa để xoay, Shift+nút giữa để di chuyển, Ctrl+kéo nút giữa theo chiều dọc để thu phóng (kéo xuống để phóng to); lăn con lăn để thu phóng",

@@ -11,6 +11,8 @@
   "nav.buttons.numbered": "Button {number} drag",
   "nav.buttons.reset": "Reset to the preset",
   "nav.catia.help": "Middle drag pans; hold middle and hold left or right to orbit; press and release that side button with middle still held to zoom; Shift+middle orbits and Ctrl+middle zooms; middle double-click fits, a middle click centers the view",
+  "nav.catia_edge_roll.help": "Start a two-button turn near the edge to roll. Move into the center circle to orbit for the rest of the turn.",
+  "nav.catia_edge_roll.label": "Roll at the edge of the view",
   "nav.chord.side": "Left/Right",
   "nav.chord.tap": "tap",
   "nav.creo.help": "Middle drag orbits, Shift+middle pans, Ctrl+middle drag vertically zooms (down to zoom in); scroll the wheel to zoom",

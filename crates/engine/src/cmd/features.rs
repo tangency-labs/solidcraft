@@ -236,7 +236,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
             "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
-            "between_faces?: [point or face name, point or face name] (two adjacent faces on one solid, without faces, edges, edge_radii or tangent_chain: true. Only their shared edges are rounded and saved); ",
+            "between_faces?: [point or face name, point or face name] (pick two faces of one solid without faces, edges, edge_radii or tangent_chain: true. Saves shared edges, or replaces one straight chamfer between flat faces with a constant exact round and saves the supports and chamfer); ",
             "radius: expr (required except with type: two_distance or full_round); ",
             "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
             "tangent_chain?: bool (omit for full_round, default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
@@ -1646,6 +1646,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             Vec::new(),
             solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(edges)),
         ),
+        FeatureKind::SheetPath { edge, body, .. } => (
+            Vec::new(),
+            solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, std::slice::from_ref(&edge.0)),
+        ),
         // A hole's reference edges (#37) are edges of the body it is drilled into.
         FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
             let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
@@ -1669,6 +1673,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
         }
         _ => (Vec::new(), Vec::new()),
+    };
+    // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
+    // the edit window never moves it by sending its saved points back (#31498).
+    let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+        Some(old) => super::edit::sheet_pick_names(old, &kind, names),
+        None => names,
     };
     let face_names = {
         let pts = kind.face_points();
@@ -4514,9 +4524,9 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-/// Resolve two adjacent faces to ordinary named edge picks. A face pick kept
-/// in the feature would round its entire boundary on every rebuild.
-fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
+/// Adjacent faces save their common edges. Across a chamfer, the restored
+/// edge does not yet exist, so save its supports and the bevel to heal.
+fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<(EdgePicks, Vec<Vec3>)> {
     let Some([first, second]) = p.get("between_faces").and_then(Value::as_array).map(Vec::as_slice) else {
         return Err(bad(cmd, "`between_faces` needs two faces on one solid"));
     };
@@ -4524,7 +4534,7 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         return Err(bad(cmd, "give `between_faces` without `faces`, `edges` or `edge_radii`"));
     }
     if bool_(p, "tangent_chain") == Some(true) {
-        return Err(bad(cmd, "`between_faces` rounds only shared edges, so turn off `tangent_chain`"));
+        return Err(bad(cmd, "turn off `tangent_chain` for `between_faces`"));
     }
     let st = s.model.state();
     let body = str_(p, "body");
@@ -4557,18 +4567,30 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     if a == c {
         return Err(bad(cmd, "pick two different faces"));
     }
-    let mut points = Vec::new();
+    let mut picks = EdgePicks { points: Vec::new(), body: Some(b.name.clone()), moved: Vec::new() };
     for edge in b.shared_edges(a, c) {
-        if points.len() >= 1000 {
+        if picks.points.len() >= 1000 {
             return Err(bad(cmd, "the faces share more than 1000 edges"));
         }
         let mid = solidcraft_kernel::edge_middle(&b.body, edge)?.ok_or_else(|| bad(cmd, "cannot locate the middle of a shared edge"))?;
-        points.push(mid);
+        picks.points.push(mid);
     }
-    if points.is_empty() {
-        return Err(bad(cmd, "the two faces must share an edge"));
+    if !picks.points.is_empty() {
+        return Ok((picks, Vec::new()));
     }
-    Ok(EdgePicks { points, body: Some(b.name.clone()), moved: Vec::new() })
+    let strip =
+        b.chamfer_between(&s.doc, a, c).ok_or_else(|| bad(cmd, "the two faces must share an edge or bound one straight chamfer on planar faces"))?;
+    let names = solidcraft_doc::naming::face_names(b);
+    let mut faces = Vec::new();
+    for index in [a, c, strip] {
+        let name = names.get(index).ok_or_else(|| bad(cmd, "missing face name on the chamfer"))?;
+        let point = solidcraft_doc::naming::named_face_point(&st, Some(&b.name), name).map_err(|why| bad(cmd, why))?;
+        if solidcraft_doc::appearance::faces_within(b, point, b.body.tolerance()) != [index] {
+            return Err(bad(cmd, "could not identify the chamfer and both support faces uniquely"));
+        }
+        faces.push(point);
+    }
+    Ok((picks, faces))
 }
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4586,10 +4608,12 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // Keep these picks out of `faces`: older engines that ignore an unknown
     // option must see no selection, or they could round both perimeters.
     let between = p.get("between_faces").is_some();
-    let faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let mut faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
     let picks = if between {
-        between_face_edges(s, p, cmd)?
+        let (picks, supports) = between_face_picks(s, p, cmd)?;
+        faces = supports;
+        picks
     } else if let Some(picked) = &face_picked {
         EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() }
     } else {
@@ -4644,7 +4668,13 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             let start =
                 p.get("start").and_then(vec3).ok_or_else(|| bad(cmd, "a variable fillet needs `start`: [x,y,z] near the end that takes `radius`"))?;
             let mut mid = Vec::new();
-            for m in p.get("mid").and_then(Value::as_array).into_iter().flatten().take(100) {
+            // A `mid` or a knot that cannot be read would build another shape if skipped.
+            let entries = match p.get("mid") {
+                None | Some(Value::Null) => &[][..],
+                Some(Value::Array(a)) => a,
+                Some(_) => return Err(bad(cmd, "`mid` is a list of [position, radius] entries")),
+            };
+            for m in entries.iter().take(100) {
                 let (Some(t), Some(r)) = (m.get(0).and_then(Value::as_f64), m.get(1)) else {
                     return Err(bad(cmd, "`mid` entries are [position, radius]"));
                 };
@@ -4667,7 +4697,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 .get("start")
                 .and_then(vec3)
                 .ok_or_else(|| bad(cmd, "a spline fillet needs `start`: [x,y,z] near the end its positions start from"))?;
-            let knots: Vec<f64> = p.get("knots").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64).collect();
+            let knots: Vec<f64> = p
+                .get("knots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(Value::as_f64)
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad(cmd, "a spline fillet's `knots` are numbers"))?;
             let mut radii = Vec::new();
             for r in p.get("radii").and_then(Value::as_array).into_iter().flatten().take(100) {
                 let r = match r {
@@ -4747,6 +4784,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
     let picked_edges = picks.points.len();
+    let style = if between && !faces.is_empty() {
+        if !style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() {
+            return Err(bad(cmd, "replacing a chamfer requires a constant radius, exact fit and no corner options"));
+        }
+        solidcraft_doc::FilletStyle::AcrossChamfer
+    } else {
+        style
+    };
     let kind = FeatureKind::Fillet {
         faces: faces.into_iter().map(FacePick).collect(),
         edges: picks.points.into_iter().map(Position).collect(),
@@ -7321,7 +7366,7 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
 /// inherited dynamically via [`solidcraft_doc::Document::resolved_body_material`]. The copies are
 /// the bodies feature `reply` made, in the order of `sources`, as
 /// [`super::print_face::copies_keep_print_faces`] takes them.
-fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[String]) -> Result<()> {
+pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[String]) -> Result<()> {
     let Some(id) = reply.get("feature").and_then(Value::as_u64) else { return Ok(()) };
     let state = s.model.state();
     let copies: Vec<_> = state.bodies.iter().filter(|b| b.feature == id).collect();
@@ -10284,8 +10329,9 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// loft `command` (`solid.loft` or `surface.loft`) would make with `params`, worked out on a
 /// scratch copy of the session, so a dialog's preview and an existing feature's parameters both
 /// give it. With `edited`, the loft those parameters redefine, it is spaced as that one stays
-/// ([`super::edit::keep_loft_spacing`]), and the connectors they leave as they were are taken as
-/// the edit takes them. Nothing in `s` changes.
+/// ([`super::edit::keep_loft_spacing`]), the connectors they leave as they were are taken as the
+/// edit takes them, and a surface loft keeps whether it builds construction curves when the
+/// parameters leave that out ([`super::edit::keep_edited_omit_construction`]). Nothing in `s` changes.
 pub(crate) fn loft_handles(
     s: &Session,
     command: &str,
@@ -10302,6 +10348,7 @@ pub(crate) fn loft_handles(
     if let Some(old) = edited.and_then(|name| s.doc.find_feature(name)) {
         super::edit::keep_loft_spacing(&old.kind, &mut kind);
         super::edit::keep_connectors_nearest_for_the_same_points(&old.kind, &mut kind);
+        super::edit::keep_edited_omit_construction(&old.kind, params, &mut kind);
     }
     // A section given as a body face is a sketch the copy made: evaluate it.
     scratch.refresh();

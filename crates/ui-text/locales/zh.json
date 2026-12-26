@@ -10,6 +10,8 @@
   "nav.buttons.numbered": "按键 {number} 拖动",
   "nav.buttons.reset": "恢复为预设",
   "nav.catia.help": "中键拖动平移；按住中键再按住左键或右键旋转；中键不放、单击并松开该侧键后拖动缩放；Shift+中键旋转、Ctrl+中键缩放；双击中键全景，单击中键把所指处移到视图中心",
+  "nav.catia_edge_roll.help": "在边缘附近按住两个按钮拖动可滚转视图。指针进入中央圆后，将保持环绕旋转直到拖动结束。",
+  "nav.catia_edge_roll.label": "在视图边缘滚转",
   "nav.chord.side": "左/右键",
   "nav.chord.tap": "单击",
   "nav.creo.help": "中键拖动旋转，Shift+中键平移，Ctrl+中键上下拖动缩放（向下放大）；滚动滚轮也可缩放",

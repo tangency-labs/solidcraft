@@ -10,6 +10,8 @@
   "nav.buttons.numbered": "Ziehen mit Taste {number}",
   "nav.buttons.reset": "Auf die Voreinstellung zurücksetzen",
   "nav.catia.help": "Ziehen mit der mittleren Taste verschiebt; die mittlere Taste und dazu die linke oder rechte gedrückt halten dreht; diese linke oder rechte Taste bei gehaltener mittlerer Taste drücken und loslassen zoomt; Umschalt+Mitte dreht und Strg+Mitte zoomt; ein Doppelklick mit der mittleren Taste zeigt alles, ein Mittelklick zentriert die Ansicht",
+  "nav.catia_edge_roll.help": "Beginne die Drehung mit zwei Tasten nahe am Rand, um die Ansicht zu rollen. Bewege den Zeiger in den mittleren Kreis, um bis zum Loslassen zu umkreisen.",
+  "nav.catia_edge_roll.label": "Am Ansichtsrand rollen",
   "nav.chord.side": "Links/Rechts",
   "nav.chord.tap": "antippen",
   "nav.creo.help": "Ziehen mit der mittleren Maustaste dreht, Umschalt+Mitte verschiebt, Strg+Mitte zoomt beim vertikalen Ziehen (nach unten zum Vergrößern); das Mausrad zoomt",

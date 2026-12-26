@@ -312,7 +312,7 @@ impl eframe::App for App {
         // Before the starting page returns, so a signal during the setup closes the app too.
         #[cfg(unix)]
         if system_quit::requested() {
-            self.solve.quit_requested = true;
+            self.solve.force_close();
             // Nor about the background programs still at work (update::at_quit).
             solidcraft_ui_egui::update::at_quit::system_quit(&mut self.solve);
         }
@@ -891,7 +891,7 @@ impl App {
         solidcraft_engine::crash::phase(&format!("graphics device lost: {reason}"));
         gpu.lost_at = Some(device_lost::now_secs());
         gpu.reason = reason;
-        self.solve.quit_requested = true;
+        self.solve.force_close();
         // A full-graphics launch that lost its device to a driver reset failed, even after it
         // proved itself. An out-of-memory loss is not a driver failure: clear the trial flag
         // instead of forcing the next launch onto software rendering (#23651).
