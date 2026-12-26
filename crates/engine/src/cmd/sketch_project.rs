@@ -1040,6 +1040,15 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
     }
 }
 
+fn has_pierces(sk: &Sketch) -> bool {
+    sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Pierce { .. }))
+}
+
+/// Whether [`refresh`] reads the model for `sk`: it has links, 3D curves or Pierce constraints.
+pub(super) fn refresh_reads_model(sk: &Sketch) -> bool {
+    !sk.links.is_empty() || !sk.wires.is_empty() || has_pierces(sk)
+}
+
 /// Re-resolve the links of a sketch being edited (`sk`, a copy of the stored sketch `id`)
 /// against the model before it, so edits see current reference geometry. Returns warnings.
 ///
@@ -1072,8 +1081,8 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     // A 3D sketch's curves may be held to its 2D geometry and to model planes (#10616): their
     // places are refreshed with the links.
     // So are the curves its Pierce constraints read.
-    let pierces = sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Pierce { .. }));
-    if sk.links.is_empty() && sk.wires.is_empty() && !pierces {
+    let pierces = has_pierces(sk);
+    if !refresh_reads_model(sk) {
         return Vec::new();
     }
     #[cfg(test)]
