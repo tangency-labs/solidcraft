@@ -68,8 +68,8 @@ impl Modelling for Solidcore {
         crate::blend::fillet_removing(body, edges, radius, turn)
     }
 
-    fn fillet_each(&self, body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
-        crate::blend::fillet_each(body, edges, radii, turn)
+    fn fillet_each(&self, body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+        crate::blend::fillet_each_removing(body, edges, radii, turn)
     }
 
     fn fillet_setback(&self, body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {

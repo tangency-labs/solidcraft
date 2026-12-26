@@ -222,6 +222,15 @@ pub fn fillet_each(_body: &Body, _edges: &[Vec3], _radii: &[f64], _turn: FilletT
     refused("fillet each")
 }
 
+/// `fillet_each`, with the picks whose edges a larger, overflowing round removed whole: they are
+/// gone, so they are not rounded.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_each_removing(_body: &Body, _edges: &[Vec3], _radii: &[f64], _turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    refused("fillet each removing")
+}
+
 /// `fillet`, its rounds turning at side edges as `turn` says, with the picks whose edges are
 /// gone: where some rounds overflow their faces those are built first, and a picked edge one of
 /// them removes whole is not rounded; a single concave round running off the flat face it rolls

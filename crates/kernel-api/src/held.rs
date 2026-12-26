@@ -1019,14 +1019,15 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Each edge of `body` nearest `edges` rounded at its own radius (`radii` in `edges`'
-    /// order), in one blend, held by this kernel. `None`: the router runs solidcore's.
+    /// order), in one blend, held by this kernel, with the picks whose edges are gone, as
+    /// [`HeldKernel::fillet_removing`] gives them. `None`: the router runs solidcore's.
     fn fillet_each(
         &self,
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _radii: &[f64],
         _turn: crate::FilletTurn,
-    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<crate::Vec3>), BackendError>> {
         None
     }
 

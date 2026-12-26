@@ -440,11 +440,20 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 /// # Errors
 /// As [`fillet`].
 pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet_each(h, edges, radii, turn)) {
+    fillet_each_removing(body, edges, radii, turn).map(|(b, _)| b)
+}
+
+/// [`fillet_each`], with the picks whose edges a larger, overflowing round removed whole: they are
+/// gone, so they are not rounded.
+///
+/// # Errors
+/// As [`fillet`].
+pub fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_each(h, edges, radii, turn)) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
-    if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::fillet_each(body, edges, radii, turn)) {
+    if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::fillet_each_removing(body, edges, radii, turn)) {
         return made;
     }
     match which(OpKind::Fillet) {
@@ -1600,7 +1609,7 @@ mod tests {
         let radii = [2.0, 3.0, 4.0];
         assert_eq!(
             fillet_each(&b, &edges, &radii, FilletTurn::Mitre).unwrap().record(),
-            sc.fillet_each(&b, &edges, &radii, FilletTurn::Mitre).unwrap().record()
+            sc.fillet_each(&b, &edges, &radii, FilletTurn::Mitre).unwrap().0.record()
         );
         let corner = [(Vec3::new(60.0, 40.0, 20.0), 8.0)];
         assert_eq!(fillet_setback(&b, &edges, 5.0, &corner).unwrap().record(), sc.fillet_setback(&b, &edges, 5.0, &corner).unwrap().record());

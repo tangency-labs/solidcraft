@@ -264,8 +264,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edges: &[solidcore_record::Vec3],
         radii: &[f64],
         turn: solidcraft_kernel_api::FilletTurn,
-    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_each(Self::own(body)?, edges, radii, turn))
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
+        Self::held_removing(crate::fillet_each_removing(Self::own(body)?, edges, radii, turn))
     }
 
     fn chamfer_sides(
