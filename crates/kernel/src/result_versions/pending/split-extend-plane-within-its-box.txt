@@ -1,0 +1,1 @@
+split: Surface Trim with extend: a flat face trimmed a hair within its plane's box, as a STEP import leaves it, keeps its other sides where they are when it is extended, where they moved out onto the box and up to a plane was refused (#38597)

@@ -18,7 +18,8 @@
 //!
 //! A face on a surface that goes on past its trims (a plane: [`Surface::reaches_past_trims`])
 //! that is its surface's whole box grows its surface as any face does: the plane widened. Any
-//! other such face (one with holes, or trimmed within its plane), or one whose widening is
+//! other such face (one with holes, or trimmed within its plane, by however little: a STEP
+//! reader's box is a hair wider than the face), or one whose widening is
 //! refused (but for a distance below the side's resolution, which no route extends), is
 //! extended by growing its trim within the surface instead, as the kernel's
 //! [`extend_trim`] makes it: the edge moved outward by the distance, its neighbours carried
@@ -255,6 +256,25 @@ fn refused(e: SolidError) -> Error {
 )]
 fn near(b: &Brep) -> f64 {
     10.0 * b.tolerance().max(1e-9)
+}
+
+/// How near an edge of a face on `surf` must be to a side of the face's box to be all of that
+/// side, for the surface to grow past it ([`surface_grown`]). The grown sheet ends on the box's
+/// sides, so the face's edges move onto them. A plane's box is only where its trims were read
+/// or built, a little wider than the face where a STEP reader made it, and growing the trim
+/// ([`trim_grown`]) moves no other edge: a plane's edges must lie on the sides as nearly as that
+/// route makes the moved edge, a tenth of the body's tolerance. On a curved surface, which may
+/// end at its box, [`near`].
+#[allow(
+    clippy::float_arithmetic,
+    reason = "a tolerance ops chooses: a tenth of the body's"
+)]
+fn on_side(b: &Brep, surf: &Surface) -> f64 {
+    if surf.reaches_past_trims() {
+        0.1 * b.tolerance().max(1e-9)
+    } else {
+        near(b)
+    }
 }
 
 /// The side of `surf`'s face box `dom` that `picked` runs along all of, each side not collapsed
@@ -770,7 +790,7 @@ fn whole_box_side(
     if !surf.is_whole_box(k, dom)? {
         return Ok(Err(Error::Unsupported(NOT_WHOLE_BOX)));
     }
-    grown_side(k, b, surf, dom, &edges, picked, near(b))
+    grown_side(k, b, surf, dom, &edges, picked, on_side(b, surf))
 }
 
 /// [`one_face`] by its surface `surf` (the face's box `dom`) extended past side `grow`
@@ -1204,7 +1224,8 @@ fn grows_its_trim(
         // [`one_face`]: the plane widened past the side its edge is all of, its trim grown where
         // that is refused (the edge no whole side, or the widening itself), not where the
         // distance is below the side's resolution
-        let Ok(grow) = grown_side(k, b, &surf, &dom, &edges, picked, near(b))? else {
+        let on = on_side(b, &surf);
+        let Ok(grow) = grown_side(k, b, &surf, &dom, &edges, picked, on)? else {
             return Ok(true);
         };
         return Ok(matches!(

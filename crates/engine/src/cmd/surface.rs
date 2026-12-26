@@ -2095,6 +2095,76 @@ mod tests {
         }
     }
 
+    /// #38597: a 4 x 25 bar swept along 60, a 10° arc of radius 40 and 60 more, written to STEP and
+    /// read back, its flat side (three faces in one plane, boxed a hair wider than they are) offset
+    /// and its lower edges extended. By 3 the sheet is 28 high: 2 · 60 · 28 and the bend from radius
+    /// 10 to 38, π/18 · (38² - 10²) / 2, together 3477.286125734. Each face grew out to its box, 0.0098
+    /// too much. Up to z = -5, 45 below the bend's centre: 60 · 35; the bend, (45² tan 10° -
+    /// 10² π/18) / 2; and the sloping part, 60 long and (45 + 30 sin 10°) / cos 10° - 10 high at its
+    /// middle, together 4728.844839074. The faces no longer met and the cut was refused.
+    #[test]
+    fn extend_keeps_the_other_sides_of_an_imported_flat_sheet() {
+        let path = std::env::temp_dir().join(format!("solidcraft-extend-flat-sheet-{}.step", std::process::id()));
+        let bar = || {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Sec"}));
+            run(&mut s, "sketch.line", json!({"points": [[-2, 5], [2, 5], [2, 30], [-2, 30]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+            let (from, to) = ([60.0, 0.0], [66.945_927_106_677_22, -0.607_689_879_511_678_3]);
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], from]}));
+            let through = [63.486_229_709_906_33, -0.152_212_076_330_179_97];
+            run(&mut s, "sketch.arc.three_point", json!({"start": from, "through": through, "end": to}));
+            run(&mut s, "sketch.line", json!({"points": [to, [126.034_392_287_409_7, -11.026_580_539_527_497]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.sweep", json!({"sketch": "Sec", "path_sketch": "Path", "path": ["l1", "a1", "l2"], "body_name": "Part"}));
+            run(&mut s, "file.export_step", json!({"path": path.to_string_lossy()}));
+            run(&mut s, "solid.remove", json!({"bodies": ["Part"]}));
+            run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+            let _ = std::fs::remove_file(&path);
+            let faces =
+                json!([[74.189_281_971_795_34, -2, 17.116_287_951_364_093], [64.377_876_934_038_16, -2, 6.778_987_328_304_358], [10, -2, 20]]);
+            run(&mut s, "surface.offset", json!({"faces": faces, "body": "Part", "distance": -2, "body_name": "Web"}));
+            s
+        };
+        let edges = json!([[63.050_450_991_331_005, 0, 5.133_185_576_266_496], [30, 0, 5], [95.621_918_808_708_8, 0, 10.741_173_974_580_612]]);
+        for (up_to, want) in [(Value::Null, 3_477.286_125_734), (json!({"origin": [0, 0, -5], "normal": [0, 0, 1]}), 4_728.844_839_074)] {
+            let mut s = bar();
+            let mut extend = json!({"body": "Web", "edges": edges, "distance": 3, "mode": "natural"});
+            if !up_to.is_null() {
+                extend["up_to"] = up_to.clone();
+            }
+            run(&mut s, "surface.extend", extend);
+            let got = area(&s, "Web");
+            assert!((got / want - 1.0).abs() < 1e-8, "up to {up_to}: {got} != {want}");
+        }
+    }
+
+    /// #38597: `extend-imported-flat-sheet-refused-0.72.0.sc`, saved by 0.72.0: the sheet of
+    /// `extend_keeps_the_other_sides_of_an_imported_flat_sheet`, its end at x = 0 extended up to
+    /// x = -5. That was built while the sheet was one face, and refused once the offset took all three.
+    /// It opens with the sheet as saved, 2 · 60 · 25 + π/18 · (35² - 10²) / 2 = 3098.17477. The rebuild
+    /// extends it, says so and keeps it as saved; Undo shows it 5 · 25 = 125 larger.
+    #[test]
+    fn an_imported_flat_sheets_extension_0_72_0_refused_is_built_when_opened() {
+        let mut s = opened_0_62_0("extend-imported-flat-sheet-refused-0.72.0.sc");
+        let grow = s.doc.find_feature("Longer").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        let is = |s: &Session, want: f64, when: &str| {
+            let got = area(s, "Web");
+            assert!((got / want - 1.0).abs() < 1e-8, "{when}: {got}, not {want}");
+        };
+        let saved = 3_098.174_770_425;
+        assert!(error(&s).is_some_and(|e| e.contains("Bad Gap")), "{:?}", error(&s));
+        is(&s, saved, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert_eq!(error(&s), None, "extended by this build");
+        assert!(said.contains("Web came out differently"), "{said}");
+        is(&s, saved, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        is(&s, saved + 125.0, "rebuilt");
+    }
+
     /// #37398: `extend-seam-instead-of-rim-0.70.0.sc`, a closed spline's tube 58.9626 high extended by
     /// 7.13725 where its seam meets the top rim, was saved by 0.70.0 with the seam carried on sideways
     /// (7.13725 × 58.9626 more). It opens as it was saved, says that it came out differently, and Undo
