@@ -2965,6 +2965,64 @@ fn a_long_wound_face_whose_helices_are_cut_unevenly_is_read() {
     assert!((mass.area - area).abs() < 1e-3 * area, "area {} for {area}", mass.area);
 }
 
+/// A helix of rational quadratic arcs on a cylinder, each turning by its angle over its own span
+/// of knots, rising by the angle turned: the curve's id and its two ends.
+fn uneven_helix(w: &mut W, r: f64, z: f64, angles: &[f64], knots: &[f64]) -> (u64, [V; 2]) {
+    let at = |angle: f64, radius: f64| [radius * det::cos(angle), radius * det::sin(angle), z + 0.25 * angle];
+    let mut points = vec![at(0.0, r)];
+    let mut weights = vec![1.0];
+    let mut turned = 0.0;
+    for a in angles {
+        let weight = det::cos(0.5 * a);
+        points.extend([at(turned + 0.5 * a, r / weight), at(turned + a, r)]);
+        weights.extend([weight, 1.0]);
+        turned += a;
+    }
+    let ends = [points[0], points[points.len() - 1]];
+    let points: Vec<u64> = points.into_iter().map(|p| w.pt(p)).collect();
+    let weights: Vec<String> = weights.into_iter().map(real).collect();
+    let multiplicities: Vec<&str> = (0..knots.len()).map(|i| if i == 0 || i + 1 == knots.len() { "3" } else { "2" }).collect();
+    let knots: Vec<String> = knots.iter().map(|&k| real(k)).collect();
+    let curve = w.add(format!(
+        "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(({}),({}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+        list(&points),
+        multiplicities.join(","),
+        knots.join(","),
+        weights.join(",")
+    ));
+    (curve, ends)
+}
+
+/// Three quarter turns in a twentieth of the knots, between even samples of the whole edge:
+/// the step over them was taken the shorter way round, and the loop counted as winding once.
+#[test]
+fn a_wound_face_whose_helix_has_bunched_knots_is_read() {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_8};
+    let mut w = W::default();
+    let radius = 5.0;
+    let mut angles = [FRAC_PI_8; 9];
+    angles[1..4].fill(FRAC_PI_2);
+    let bunched = [0.0, 0.057, 0.07, 0.083, 0.096, 0.25, 0.4375, 0.625, 0.8125, 1.0];
+    let even: [f64; 10] = std::array::from_fn(|i| i as f64 / 9.0);
+    let (low_curve, [low_start, low_end]) = uneven_helix(&mut w, radius, 0.0, &angles, &bunched);
+    let (high_curve, [high_start, high_end]) = uneven_helix(&mut w, radius, 0.5, &angles, &even);
+    let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+    let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+    let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+    let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+    let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+    let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+    let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+    let bound = w.bound(&uses, true, true);
+    let face = w.face(&[bound], cylinder, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+    // one_solid asserts that import has no refusals and validates the complete record.
+    let s = one_solid(&w.file(&[model]));
+    assert_eq!(s.brep.faces.len(), 1);
+}
+
 /// A rational quadratic arc that runs a hair past the joint of its quarters, as an edge trimmed
 /// there leaves it: the last span is 1e-10 long, and its control points as close together. It runs
 /// no faster than its quarters do, so its knots stay as the file has them. Bounded by the box of
