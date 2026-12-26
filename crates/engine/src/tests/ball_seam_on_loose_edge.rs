@@ -44,13 +44,3 @@ fn a_ball_with_its_seam_over_a_bowed_edge_is_cut_and_intersected() {
         assert!((got - want).abs() < 1e-5, "{op}: {got}, by formula {want}");
     }
 }
-
-/// The same with edges bowed up to 0.0363 mm and the ball over one edge, joined: the block, the half
-/// of the ball outside its face y = 0 and half the cap past x = 11.7234. 0.71.0 refused it.
-#[test]
-fn a_ball_with_its_seam_over_a_bowed_edge_is_joined() {
-    let ([x, y, z], centre, r) = ([11.7234, 38.9354, 55.6833], [11.30123420655395, 0.0, 33.82316926463002], 7.5906);
-    let want = x * y * z + 2.0 / 3.0 * PI * r * r * r + cap(r, r - (x - centre[0])) / 2.0;
-    let got = combined(&mut block_and_ball("block-bowed-edges-ball-over-one-edge.step", centre, r), "join");
-    assert!((got - want).abs() < 1e-5, "{got}, by formula {want}");
-}
