@@ -6298,7 +6298,7 @@ fn radius_runs_out(base: &Surface, made: &Surface) -> Result<bool> {
         let SurfaceKind::ProceduralBlend(pb) = at.kind() else {
             return Ok(None);
         };
-        let Some(law) = pb.def.law() else {
+        let Some(law) = &pb.def.law else {
             return Ok(None);
         };
         // (the radius is the law's x: never below its least control point)

@@ -2059,7 +2059,7 @@ fn short_ends(
 /// where it was, leaves that polynomial. `None` for a rational trim or one whose end knots are not
 /// clamped.
 fn without_short_ends(trim: &BSplineCurve, short: [usize; 2]) -> Result<Option<BSplineCurve>> {
-    let degree = usize::try_from(trim.degree()?).unwrap_or(0);
+    let degree = trim.degree()?;
     let (points, weights) = trim.control_polygon()?;
     let (values, mults) = trim.knots(None)?;
     if !weights.is_empty() || degree == 0 {
