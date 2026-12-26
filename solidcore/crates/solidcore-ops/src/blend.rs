@@ -479,8 +479,8 @@ pub enum WallBoss {
     /// Its sides run on to the round, where they can; elsewhere it is left loose, a piece of its own.
     #[default]
     JoinedOrLoose,
-    /// Its sides run on to the round, or the round is refused: a turn of a blend made in turns, whose
-    /// later turn may not build beside it.
+    /// Its sides run on to the round, or the blend is refused: a round beside it may not build with
+    /// the boss there.
     Joined,
     /// It is left loose.
     Loose,
@@ -4108,15 +4108,56 @@ fn blend_impl(
     let kept_at = std::cell::Cell::new(0);
     let made = or_with_trace_ends_closed(|| {
         kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-        blend_impl_tried(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-        )
+        joining_wall_bosses(body, order, (kind, edges, sizes), options, |options| {
+            blend_impl_tried(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+            )
+        })
     });
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
     op.end(&made);
     made
+}
+
+/// What `run` makes with `options`, where [`WallBoss::JoinedOrLoose`] is asked and a boss stands on a
+/// wall that a round of the blend takes whole ([`solidcore::blend::run_out::boss_on_a_taken_wall`]):
+/// the boss joined to the round, and where that is refused, or a round beside it is, left loose.
+fn joining_wall_bosses(
+    body: &Body,
+    order: Option<&crate::Order>,
+    (kind, edges, sizes): (Blend, &[usize], &[f64]),
+    options: BlendOptions,
+    run: impl Fn(BlendOptions) -> Result<Blended>,
+) -> Result<Blended> {
+    let with = |wall_boss| {
+        run(BlendOptions {
+            wall_boss,
+            ..options
+        })
+    };
+    if kind != Blend::Round || options.wall_boss != WallBoss::JoinedOrLoose {
+        return run(options);
+    }
+    let stands = measure_body("joining_wall_bosses", body, |k, b| {
+        let Some(picked) = asked_edges_on(b, order, edges) else {
+            return Ok(Ok(false));
+        };
+        let stands = solidcore::blend::run_out::boss_on_a_taken_wall(k, b, &picked, sizes)?;
+        Ok(Ok::<_, Error>(stands))
+    });
+    match stands.and_then(|known| known) {
+        Ok(true) => {}
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        // (one that cannot be read is left as the round leaves it)
+        Ok(false) | Err(_) => return run(options),
+    }
+    match with(WallBoss::Joined) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => with(WallBoss::Loose),
+        made => made,
+    }
 }
 
 /// What `run` makes. Where it is refused and the curve of two surfaces was stopped on a `C0` knot
@@ -6462,7 +6503,7 @@ fn blend_routes(
                 let keep_edges = edges.len() == 1 && options.edge_overflow.keeps_edges();
                 let note = crate::session::note();
                 let code = crate::session::code_now();
-                let past = |joins: bool| {
+                match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
                     blend_running_out(
                         body,
                         order,
@@ -6474,25 +6515,9 @@ fn blend_routes(
                         RunOutPlan::PastNarrowSide {
                             keep_edges,
                             rims: true,
-                            joins,
+                            joins: options.wall_boss == WallBoss::Joined,
                         },
                     )
-                };
-                match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
-                    match past(options.wall_boss != WallBoss::Loose) {
-                        Err(
-                            e @ (Error::Cancelled
-                            | Error::OutOfFuel { .. }
-                            | Error::ChangedMeanwhile),
-                        ) => Err(e),
-                        Ok(None) | Err(_)
-                            if options.wall_boss == WallBoss::JoinedOrLoose
-                                && band_features::faces_hold_more(body, order, edges) =>
-                        {
-                            past(false)
-                        }
-                        made => made,
-                    }
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -6915,24 +6940,8 @@ fn blend_routes(
                     [Side::Concave, Side::Convex],
                 )]
             };
-            // with a boss on the wall between them, joined to the outside round, the inside one may
-            // not build beside it: then once more with the boss left loose
-            let bosses: &[WallBoss] = if options.wall_boss == WallBoss::JoinedOrLoose
-                && band_features::faces_hold_more(body, order, edges)
-            {
-                &[WallBoss::Joined, WallBoss::Loose]
-            } else {
-                &[options.wall_boss]
-            };
-            let tries = bosses
-                .iter()
-                .flat_map(|&boss| orders.iter().map(move |&(name, sides)| (boss, name, sides)));
             let mut built = Ok(None);
-            for (wall_boss, name, sides) in tries {
-                let turn_options = BlendOptions {
-                    wall_boss,
-                    ..turn_options
-                };
+            for &(name, sides) in orders {
                 match crate::attempts::run_opt(name, || {
                     sides_in_turns(body, asked, turn_options, sides, alone)
                 }) {

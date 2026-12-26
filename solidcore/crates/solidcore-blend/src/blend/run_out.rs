@@ -2749,6 +2749,58 @@ pub fn plan_past_narrow_side(
     Ok(Some(plans))
 }
 
+/// Whether one of the convex `edges`, rounded by its radius of `radii` (one for all, or one each),
+/// takes whole a narrow wall beside it that holds more than a plain face's boundary: a boss stands
+/// on it, or a hole goes in. The wall is that of [`plan_past_narrow_side`].
+///
+/// # Errors
+/// The kernel's errors from the measures.
+pub fn boss_on_a_taken_wall(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+) -> Result<bool> {
+    let mut size = None;
+    for (i, &e) in edges.iter().enumerate() {
+        let Some(&r) = radii.get(if radii.len() == 1 { 0 } else { i }) else {
+            return Ok(false);
+        };
+        // (most parts have no such face: nothing is measured for them)
+        let mut holds = false;
+        for f in edge::faces(b, e, None)? {
+            holds |= crate::topology::face::p2::loops(b, f, false, None)?.len() > 1;
+        }
+        if !holds {
+            continue;
+        }
+        let size = match size {
+            Some(size) => size,
+            None => *size.insert(
+                calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+                    .size()
+                    .length(),
+            ),
+        };
+        let tolerance = (size * 1e-9).max(1e-9);
+        let Some(w) = straight_wedge(k, b, e, tolerance)?.filter(|w| !w.concave) else {
+            continue;
+        };
+        let Some(round) = one(&w, RunOutKind::Round, r, size, tolerance) else {
+            continue;
+        };
+        let Some(ns) = straight_narrow_side(k, b, &w, round.reach, tolerance)? else {
+            continue;
+        };
+        let [first, second] = w.faces;
+        let wall = if ns.n == 0 { first } else { second };
+        if crate::topology::face::p2::loops(b, wall, false, None)?.len() > 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The far side of the flat face `f` of `w` (into it along `into`): its one edge other than
 /// `w`'s that is straight, parallel to `w`'s, at the greatest distance `width` in along `into`,
 /// spanning `w`'s edge along its line, and its wedge ([`straight_wedge`]). `None` where there

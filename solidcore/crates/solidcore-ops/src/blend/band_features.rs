@@ -308,27 +308,6 @@ fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
     Ok(None)
 }
 
-/// Whether a face beside one of `edges` (indices in `order.edges`, or in `body`'s own list with no
-/// order) holds more than a plain face's boundary ([`holds_more`]): a hole in it, a boss on it.
-pub(super) fn faces_hold_more(body: &Body, order: Option<&Order>, edges: &[usize]) -> bool {
-    let own = order.map_or_else(
-        || super::each_once(&body.own_order().edges, edges),
-        |order| super::each_once(&order.edges, edges),
-    );
-    let Ok(own) = own else {
-        return false;
-    };
-    crate::session::read_locked(body, |b| {
-        own.iter().any(|&e| {
-            edge::faces(b, e, None).is_ok_and(|faces| {
-                faces
-                    .iter()
-                    .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
-            })
-        })
-    })
-}
-
 /// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
 /// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
 /// when no island reaches into a band, for the caller to blend as before.
@@ -359,7 +338,19 @@ pub(super) fn round_over(
     let order = order.cloned().unwrap_or_else(|| body.own_order());
     // first, without a copy: a face the round rolls on that holds more than a plain face's
     // boundary ([`holds_more`]); none, and the blend is made as before
-    if !faces_hold_more(body, Some(&order), edges) {
+    let Ok(own) = super::each_once(&order.edges, edges) else {
+        return Ok(None);
+    };
+    let inner = crate::session::read_locked(body, |b| {
+        own.iter().any(|&e| {
+            edge::faces(b, e, None).is_ok_and(|faces| {
+                faces
+                    .iter()
+                    .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
+            })
+        })
+    });
+    if !inner {
         return Ok(None);
     }
     // the search may fail where the blend would not: then the blend is made as before

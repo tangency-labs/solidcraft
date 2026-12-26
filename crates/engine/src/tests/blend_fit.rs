@@ -3095,6 +3095,28 @@ fn rounds_wider_than_a_low_step_keep_the_boss_on_its_wall() {
     }
 }
 
+/// `fillet-boss-on-low-step-0.73.0.sc` was saved by SolidCraft 0.73.0 (#40639): the part of
+/// [`boss_on_a_low_step`] with its top edge alone rounded, the boss loose beside the round. Opened
+/// now, P is said to have come out differently and is kept as saved, in two pieces; Undo shows the
+/// rebuilt one, in one piece, with the volume of the boss joined to the rounded step.
+#[test]
+fn a_boss_left_loose_by_a_round_saved_by_0_73_0_is_said_and_rebuilds_joined() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-boss-on-low-step-0.73.0.sc");
+    let pieces = |s: &Session| s.model.state().body("P").unwrap().body.material_region_count();
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(pieces(&opened), 2, "shown as 0.73.0 saved it");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(pieces(&opened), 2, "kept as 0.73.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(pieces(&opened), 1, "the boss is joined to the round");
+    let (mut joined, _) = boss_on_a_low_step(0.0, None, true, &[[0.31, 8.445, 13.647]]);
+    let (got, want) = (volume(&mut opened), volume(&mut joined));
+    assert!((got - want).abs() < 1e-4, "{got}, not {want}");
+}
+
 /// #40639: a boss leaning 5 degrees on that wall is not run on along its own lean yet: straight on
 /// it would have a kink. It is left loose, as before, and the reply says so. The round takes what it
 /// takes off the bare step: the arc is `r - sqrt(r^2 - u^2)` under the top at `u` from where it
