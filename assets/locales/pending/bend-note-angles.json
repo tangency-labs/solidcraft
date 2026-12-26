@@ -1,0 +1,23 @@
+{
+  "en": {
+    "cmd.sheet.bend_notes.angles": "Bend Note Angles"
+  },
+  "ar": {
+    "cmd.sheet.bend_notes.angles": "زوايا ملاحظات الثني"
+  },
+  "de": {
+    "cmd.sheet.bend_notes.angles": "Winkel der Biegehinweise"
+  },
+  "he": {
+    "cmd.sheet.bend_notes.angles": "זוויות הערות הכיפוף"
+  },
+  "ja": {
+    "cmd.sheet.bend_notes.angles": "曲げ注記の角度"
+  },
+  "vi": {
+    "cmd.sheet.bend_notes.angles": "Góc trong ghi chú uốn"
+  },
+  "zh": {
+    "cmd.sheet.bend_notes.angles": "折弯注释角度"
+  }
+}

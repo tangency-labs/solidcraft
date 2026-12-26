@@ -9,7 +9,7 @@ use solidcraft_engine::doc::{DocError, Document, expr};
 use std::collections::BTreeMap;
 
 use crate::dialogs::{Dialog, Kind};
-use crate::dialogs_sheet::{ANGLE_DISPLAYS, BEND_RELIEF_SHAPES, RELIEF_SHAPES, RULE_FIELDS, Sm, UNFOLD_METHODS, design_rules, unfold_index};
+use crate::dialogs_sheet::{BEND_RELIEF_SHAPES, RELIEF_SHAPES, RULE_FIELDS, Sm, UNFOLD_METHODS, design_rules, unfold_index};
 use crate::ui_kit::{self, Text};
 use solidcraft_ui_text::tr_by_id;
 
@@ -41,7 +41,9 @@ struct Rule {
     bend_relief_shape: String,
     hem_gap: String,
     gap: String,
-    angle_display: String,
+    /// Read by older versions only.
+    #[serde(default)]
+    angle_display: OldAngleDisplay,
     /// The material the rule is for (#18304); empty when none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     material: String,
@@ -57,6 +59,24 @@ struct Rule {
     /// that has them can't be recalled or overwritten here.
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// How a rule's bend notes read their angles, which is the design's setting now. Every version on
+/// a computer shares the personal rules, and the ones that kept it in the rule skip a rule without
+/// it: it is saved as bend angles, their default, and whatever a saved rule says is ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+struct OldAngleDisplay;
+
+impl Serialize for OldAngleDisplay {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(AngleDisplay::Bend.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for OldAngleDisplay {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        de::IgnoredAny::deserialize(deserializer).map(|_| Self)
+    }
 }
 
 fn k_factor_unfold() -> String {
@@ -147,7 +167,6 @@ impl Rule {
             bend_relief_shape: self.bend_relief_shape.clone(),
             hem_gap: self.hem_gap.clone(),
             gap: self.gap.clone(),
-            angle_display: self.angle_display.clone(),
             material: self.material.clone(),
             unfold_method: self.unfold_method.clone(),
             unfold_value: self.unfold_value.clone(),
@@ -171,7 +190,7 @@ impl Rule {
             bend_relief_shape: rule.bend_relief_shape.clone(),
             hem_gap: rule.hem_gap.clone(),
             gap: rule.gap.clone(),
-            angle_display: rule.angle_display.clone(),
+            angle_display: OldAngleDisplay,
             material: rule.material.clone(),
             unfold_method: rule.unfold_method.clone(),
             unfold_value: rule.unfold_value.clone(),
@@ -193,7 +212,6 @@ impl Rule {
         if self.expressions().into_iter().any(|text| text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
             || ReliefShape::parse(&self.corner_relief_shape).is_none()
             || BendReliefShape::parse(&self.bend_relief_shape).is_none()
-            || AngleDisplay::parse(&self.angle_display).is_none()
             || UnfoldMethod::parse(&self.unfold_method).is_none()
             || !valid_text(&self.unfold_value, MAX_EXPRESSION)
             || self.unknown.len() > 8
@@ -215,7 +233,7 @@ impl Rule {
     /// The rule the manager shows, under `name`. The design must accept it as the manager's OK
     /// would: a positive thickness and a K factor from 0 to 1.
     fn capture(sm: &Sm, name: &str, doc: &Document) -> Result<Self, &'static str> {
-        let Sm::Rules { pick, values, relief, bend_relief, angles, unfold, material, .. } = sm else {
+        let Sm::Rules { pick, values, relief, bend_relief, unfold, material, .. } = sm else {
             return Err(INVALID_VALUES);
         };
         let unfold_method = UNFOLD_METHODS.get(*unfold).copied().unwrap_or("k_factor");
@@ -251,7 +269,7 @@ impl Rule {
             bend_relief_shape: BEND_RELIEF_SHAPES.get(*bend_relief).copied().unwrap_or("rectangular").into(),
             hem_gap: length("hem_gap")?,
             gap: length("gap")?,
-            angle_display: ANGLE_DISPLAYS.get(*angles).copied().unwrap_or("bend").into(),
+            angle_display: OldAngleDisplay,
             material: material.trim().into(),
             unfold_method: unfold_method.into(),
             // Only a deduction or allowance rule keeps its 90° value, with its unit.
@@ -280,7 +298,7 @@ impl Rule {
         if !self.unknown.is_empty() {
             return Err("sheet.personal_rules.unsupported");
         }
-        let Sm::Rules { pick, name, values, relief, bend_relief, angles, unfold, active, loaded, material } = sm else {
+        let Sm::Rules { pick, name, values, relief, bend_relief, unfold, active, loaded, material } = sm else {
             return Err(INVALID_VALUES);
         };
         let rules = design_rules(doc);
@@ -289,7 +307,6 @@ impl Rule {
         *values = RULE_FIELDS.iter().map(|(key, _)| self.value(key).cloned().unwrap_or_default()).collect();
         *relief = RELIEF_SHAPES.iter().position(|s| s.eq_ignore_ascii_case(self.corner_relief_shape.trim())).unwrap_or(0);
         *bend_relief = BEND_RELIEF_SHAPES.iter().position(|b| b.eq_ignore_ascii_case(self.bend_relief_shape.trim())).unwrap_or(0);
-        *angles = ANGLE_DISPLAYS.iter().position(|d| d.eq_ignore_ascii_case(self.angle_display.trim())).unwrap_or(0);
         material.clone_from(&self.material);
         *unfold = unfold_index(&self.unfold_method);
         *active = doc.sheet_rule(None).name == self.name || *pick >= rules.len();
