@@ -666,7 +666,8 @@ impl eframe::App for App {
         solidcraft_3dx_client::stop();
         solidcraft_engine::crash::end_session();
         // The next start (after a lost device, or into an update) begins once the window is gone
-        // (`App::start_next`), when the settings are on disk.
+        // (`App::start_next`), when the settings are on disk. The Windows installer's command has
+        // started already (`App::closing`) and waits for this process to end.
     }
 }
 
@@ -708,27 +709,47 @@ impl App {
         // the saved designs collected by the normal quit flow.
         let graphics_restart = solidcraft_ui_egui::update::take_graphics_restart(&mut self.solve);
         if let Some((program, args)) = solidcraft_ui_egui::update::take_launch(&mut self.solve) {
-            let mut command = if graphics_restart {
+            let command = if graphics_restart {
                 graphics_restart_command(&program, &args, &self.solve.preferences.open_designs)
             } else {
                 let mut command = std::process::Command::new(&program);
                 command.args(&args);
                 command
             };
-            // This launch's notices aren't the next one's.
-            command.env_remove(startup::UNKEPT_ENV);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                // Not tied to this process: its own process group, and no console (the PowerShell
-                // that waits for an installer is hidden; the app itself is detached).
-                let hidden_shell = program.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("powershell"));
-                command.creation_flags(0x0000_0200 | if hidden_shell { 0x0800_0000 } else { 0x0000_0008 });
-            }
-            if let Err(e) = command.spawn() {
-                log::error!("update: starting {}: {e}", program.display());
-            }
+            spawn_next(command, &program);
         }
+    }
+
+    /// SolidCraft is closing and its window still shows: start the command that runs a downloaded
+    /// installer, so Windows opens the installer's permission prompt in front. Started from
+    /// `start_next`, with no window left, the prompt opened behind other programs. After a lost
+    /// device nothing is installed: `start_next` starts this version again.
+    #[cfg(windows)]
+    fn closing(&mut self) {
+        if self.gpu.as_ref().is_none_or(|gpu| gpu.lost_at.is_none())
+            && let Some((program, args)) = solidcraft_ui_egui::update::take_installer(&mut self.solve)
+        {
+            let mut command = std::process::Command::new(&program);
+            command.args(&args);
+            spawn_next(command, &program);
+        }
+    }
+}
+
+/// Start what follows this run (`program`, as `command`), not tied to this process.
+fn spawn_next(mut command: std::process::Command, program: &std::path::Path) {
+    // This launch's notices aren't the next one's.
+    command.env_remove(startup::UNKEPT_ENV);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Its own process group, and no console (the PowerShell that waits for an installer is
+        // hidden; the app itself is detached).
+        let hidden_shell = program.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("powershell"));
+        command.creation_flags(0x0000_0200 | if hidden_shell { 0x0800_0000 } else { 0x0000_0008 });
+    }
+    if let Err(e) = command.spawn() {
+        log::error!("update: starting {}: {e}", program.display());
     }
 }
 

@@ -132,6 +132,10 @@ impl runner::App for OnRunner<'_> {
     fn auto_save_interval(&self) -> std::time::Duration {
         self.app.auto_save_interval()
     }
+    fn closing(&mut self) {
+        #[cfg(windows)]
+        self.app.closing();
+    }
     fn on_exit(&mut self) {
         self.app.on_exit();
     }
