@@ -6529,11 +6529,11 @@ impl OffsetFacesExecutive {
         );
         let first = match first {
             Ok(true) => None,
+            // (a boss's foot over a corner is no lug's tip, however narrow the corner)
             Err(e)
-                if self.met_corner
-                    && (self.hung_over
-                        || self.foot_at_end
-                        || self.refusal == OffsetFacesRefusal::NotExact) =>
+                if self.hung_over
+                    || self.foot_at_end
+                    || (self.met_corner && self.refusal == OffsetFacesRefusal::NotExact) =>
             {
                 return Err(e)
             }

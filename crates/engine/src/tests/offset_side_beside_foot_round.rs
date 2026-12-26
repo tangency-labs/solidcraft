@@ -17,6 +17,20 @@ struct Boss {
     chamfer: bool,
 }
 
+impl Boss {
+    /// The boss joined to the plate P, `t` thick, and its foot rounded or chamfered.
+    fn on_plate(&self, s: &mut Session, t: f64) {
+        let boss = json!({"base": [self.x, self.y, t - 1.0], "radius": self.b, "height": self.h + 1.0, "operation": "join", "targets": ["P"]});
+        run(s, "solid.cylinder", boss);
+        let foot = json!([[self.x - self.b, self.y, t]]);
+        if self.chamfer {
+            run(s, "solid.chamfer", json!({"body": "P", "distance": self.f, "edges": foot}));
+        } else {
+            run(s, "solid.fillet", json!({"body": "P", "radius": self.f, "edges": foot}));
+        }
+    }
+}
+
 /// The plate from `-l / 2` in x, `w` wide about y 0 and `t` thick, its corners rounded `c`, with
 /// `bosses` near its +x corners.
 struct Plate<'b> {
@@ -34,14 +48,7 @@ impl Plate<'_> {
         run(&mut s, "solid.box", json!({"corner": [-x, -y, 0], "length": self.l, "width": self.w, "height": self.t, "body_name": "P"}));
         run(&mut s, "solid.fillet", json!({"body": "P", "radius": self.c, "edges": [[x, y, z], [x, -y, z], [-x, y, z], [-x, -y, z]]}));
         for o in self.bosses {
-            let boss = json!({"base": [o.x, o.y, self.t - 1.0], "radius": o.b, "height": o.h + 1.0, "operation": "join", "targets": ["P"]});
-            run(&mut s, "solid.cylinder", boss);
-            let foot = json!([[o.x - o.b, o.y, self.t]]);
-            if o.chamfer {
-                run(&mut s, "solid.chamfer", json!({"body": "P", "distance": o.f, "edges": foot}));
-            } else {
-                run(&mut s, "solid.fillet", json!({"body": "P", "radius": o.f, "edges": foot}));
-            }
+            o.on_plate(&mut s, self.t);
         }
         s
     }
@@ -150,6 +157,36 @@ fn a_side_that_would_leave_its_corner_behind_is_refused() {
         let mut s = plate.made();
         let before = volume(&mut s);
         let moved = s.execute("solid.offset_face", &json!({"body": "P", "faces": [[l / 2.0, 0, t / 2.0]], "distance": d}));
+        assert!(moved.is_err(), "{moved:?}: {}", volume(&mut s));
+        assert!(rel(volume(&mut s), before) < 1e-9);
+    }
+}
+
+/// #41009: a side that leans, its corners of 84.9 and 62.7 degrees narrower than a right angle. A
+/// second try left them where they were: 20364.689 for 20315.565 in the first, 8831.388 for
+/// 8820.409 in the second. Refused, the part as it was.
+#[test]
+fn a_leaning_side_that_would_leave_its_corner_behind_is_refused() {
+    let chamfer = Boss { b: 2.108, h: 10.863, f: 0.699, x: 39.383, y: 3.985, chamfer: true };
+    let round = Boss { b: 2.907, h: 6.217, f: 0.303, x: 26.244, y: 6.927, chamfer: false };
+    for (from, to, t, c, o, side, d) in [
+        ([44.29, 0.0], [40.447, 43.015], 11.409, 7.77, chamfer, [42.306_727_441_739_89, 22.198_925_082_893_28], -0.671),
+        ([35.188, 0.0], [17.625, 34.009], 10.278, 8.826, round, [24.315_095_104_466_55, 21.054_297_249_456_077], -0.078),
+    ] {
+        let mut s = Session::default();
+        let corners = [[0.0, 0.0], from, to, [0.0, to[1]]];
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "O"}));
+        for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            run(&mut s, "sketch.line", json!({"points": [a, b]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "O", "distance": t, "operation": "new", "body_name": "P"}));
+        let edges = [from, to].map(|[x, y]| [x, y, t / 2.0]);
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": c, "edges": edges}));
+        o.on_plate(&mut s, t);
+        let before = volume(&mut s);
+        let face = [side[0], side[1], t / 2.0];
+        let moved = s.execute("solid.offset_face", &json!({"body": "P", "faces": [face], "distance": d}));
         assert!(moved.is_err(), "{moved:?}: {}", volume(&mut s));
         assert!(rel(volume(&mut s), before) < 1e-9);
     }
