@@ -3651,7 +3651,9 @@ pub struct Kernel {
 /// curves over curved coincident strips, each run in `runs` is made first on a copy of the
 /// operation's real intersection list, and the number of intervals it drops appended to
 /// `dropped`. `active` is the run being made; its perturbations are read by the drop's
-/// checks.
+/// checks. `touching_nets` keeps a fitted net's intersection that has a touching point
+/// (`intersect::surface_intersector::p5::on_nets_within_tolerance`), so that a drop can be
+/// tested on the curves such a net gives.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct StripProbe {
@@ -3661,6 +3663,8 @@ pub(crate) struct StripProbe {
     pub(crate) dropped: Vec<usize>,
     /// The run being made.
     pub(crate) active: Option<StripProbeRun>,
+    /// Keep a net's result with a touching point.
+    pub(crate) touching_nets: bool,
 }
 
 /// One run of [`StripProbe`]: the drop at tolerance `tol`, with `extra` added to the

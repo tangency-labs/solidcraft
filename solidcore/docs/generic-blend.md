@@ -933,7 +933,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (`blend/touching_faces.rs`); ops cuts and rounds. Where the cut does
   not leave the cylinder (the difference fails at an end of the cylinder, where it touches a
   plane on an edge of the body), the corner is refused, naming the vertex; the rounds are
-  not built together there. A second such vertex is built: the side wall of a rounded edge
+  not built together there. The same holds where the two faces are not both planes (a bore's rim
+  and a ball groove's edge that only touch): P is then what lies within both faces' whole
+  surfaces, and the sliver P \ P∘ is made from those surfaces near the vertex and cut off
+  before the chain is rounded (`plan_curved`, ops' `touching_curved_first`). A second such vertex is built: the side wall of a rounded edge
   has no height there, because a ridge joined in front of the wall just reaches the edge's
   other face (a ring whose lip touches the face it stands on). The wall is left as plane
   faces in one plane that only touch at the vertex, the edge is in two pieces that run on

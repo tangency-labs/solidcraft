@@ -95,7 +95,10 @@ use solidcore::blend::seam_pieces::{
     band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
     with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
 };
-use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
+use solidcore::blend::touching_faces::{
+    curved_round_ends, plan as touching_plan, plan_curved as curved_touch_plan, round_face,
+    CurvedTouch, CurvedWall, Piece, TouchingRound, WallSolid,
+};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::intersect::surface_intersector::p3::{noting_knot_stops, without_knot_stops};
@@ -104,14 +107,13 @@ use solidcore::query::api_queries::point_distance;
 use solidcore::query::edge::edge_faces;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::surface::procedural_blend::convert::{definition_surface_afresh, face_definition};
-use solidcore::surface::surface::SurfaceKind;
+use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped, delete_face, DeleteFaceOptions};
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::brep::seam_turn::{join_across_seam, swept_ruling_split};
 use solidcore::topology::edgeuse::p1 as eu1;
-use solidcore::topology::face::p2::interior_line_samples;
-use solidcore::topology::face::p2::outer_faceuse;
+use solidcore::topology::face::p2::{self as face2, interior_line_samples, outer_faceuse};
 use solidcore::topology::face::p4 as face4;
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::Snapshot;
@@ -5704,6 +5706,17 @@ fn blend_routes(
         })? {
             return Ok(made);
         }
+        // where the rounds on the cut body are refused, the later routes still run on `body`,
+        // which is untouched: this step's refusal does not show that none of them builds it
+        match crate::attempts::run_opt("ops.blend.touching_curved_first", || {
+            touching_curved_first(body, asked, options)
+        }) {
+            Ok(Some(made)) => return Ok(made),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => {}
+        }
         // (not upstream, #29160) a constant round whose edges run tangentially into the foot of
         // a taller wall, the contact line still under the wall past the edge that touches it,
         // an event of the geometry ([`wall_carried_down::round_ending_under_a_wall`]: the
@@ -7608,6 +7621,414 @@ fn touching_faces_first(
     })??;
     body.take_from(&out);
     // an asked edge is dropped where a larger round took all that the cut left of it
+    let dropped = (0..edges.len())
+        .map(|i| {
+            of.iter()
+                .zip(&rounded.dropped)
+                .filter(|&(&o, _)| o == i)
+                .all(|(_, &d)| d)
+        })
+        .collect();
+    Ok(Some(Blended {
+        dropped,
+        holes: Vec::new(),
+        made,
+    }))
+}
+
+/// The attribute id of [`WallOf`], below the other marks of ops.
+const WALL_ID: u64 = ids::USER_1 - 12;
+
+/// The attribute id of [`ThirdOf`].
+const THIRD_ID: u64 = ids::USER_1 - 13;
+
+/// The attribute id of [`RoundOf`].
+const ROUND_OF_ID: u64 = ids::USER_1 - 14;
+
+/// Which touch's sliver a face was cut with: its radius is that of the end edges it bounds.
+#[derive(Debug, Clone, PartialEq)]
+struct RoundOf(usize);
+
+impl AttributeHandlers for RoundOf {}
+
+fn round_of(b: &Brep, f: FaceId) -> Option<usize> {
+    b.entity_attributes(EntityRef::Face(f))
+        .iter()
+        .find(|(_, a)| a.attribute_id() == ROUND_OF_ID)
+        .and_then(|(_, a)| a.application_value::<RoundOf>().map(|r| r.0))
+}
+
+/// Which of a touch's two walls a face of the sliver's block came from.
+#[derive(Debug, Clone, PartialEq)]
+struct WallOf(usize);
+
+impl AttributeHandlers for WallOf {}
+
+/// Which touch's third face a face is, kept through the cuts.
+#[derive(Debug, Clone, PartialEq)]
+struct ThirdOf(usize);
+
+impl AttributeHandlers for ThirdOf {}
+
+fn third_of(b: &Brep, f: FaceId) -> Option<usize> {
+    b.entity_attributes(EntityRef::Face(f))
+        .iter()
+        .find(|(_, a)| a.attribute_id() == THIRD_ID)
+        .and_then(|(_, a)| a.application_value::<ThirdOf>().map(|t| t.0))
+}
+
+fn wall_of(b: &Brep, f: FaceId) -> Option<usize> {
+    b.entity_attributes(EntityRef::Face(f))
+        .iter()
+        .find(|(_, a)| a.attribute_id() == WALL_ID)
+        .and_then(|(_, a)| a.application_value::<WallOf>().map(|w| w.0))
+}
+
+fn mark_faces<T: AttributeHandlers + Clone + 'static>(
+    body: &Body,
+    id: u64,
+    value: &T,
+) -> Result<()> {
+    with_body("blend_touching_curved", body, |_, b| {
+        for f in b.face_list().to_vec() {
+            b.add_attribute(
+                EntityRef::Face(f),
+                Attribute::application(id, Behavior::Copy, value.clone()),
+            )?;
+        }
+        Ok(Ok::<_, Error>(()))
+    })?
+}
+
+/// The body of the kernel's `solid`.
+fn solid_body(solid: &WallSolid) -> Result<Body> {
+    let curves = |profile: &[Piece]| -> Vec<crate::sweep::Curve> {
+        profile
+            .iter()
+            .map(|piece| match *piece {
+                Piece::Line { start, end } => crate::sweep::Curve::Line { start, end },
+                Piece::Arc {
+                    center,
+                    axis,
+                    reference,
+                    radius,
+                    start,
+                    end,
+                } => crate::sweep::Curve::Arc {
+                    center,
+                    axis,
+                    reference,
+                    radius,
+                    start,
+                    end,
+                },
+            })
+            .collect()
+    };
+    match solid {
+        WallSolid::Prism {
+            profile,
+            direction,
+            length,
+        } => crate::sweep::extrude(
+            &curves(profile),
+            *direction,
+            *length,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        ),
+        WallSolid::Revolved {
+            profile,
+            origin,
+            axis,
+        } => crate::sweep::revolve(
+            &curves(profile),
+            *origin,
+            *axis,
+            std::f64::consts::TAU,
+            true,
+        ),
+    }
+}
+
+/// What `make`, a construction of the kernel's on no body, gives, its error as any call's.
+fn kernel_made<T>(make: impl FnOnce() -> solidcore::Result<T>) -> Result<T> {
+    crate::session::run_on("blend_touching_curved", &[], |_| make().map(Some))?
+        .ok_or(Error::Exception)
+}
+
+/// `block` (about the vertex of `touch`) less what lies beyond `wall`'s whole surface.
+fn within_wall(
+    block: Body,
+    touch: &CurvedTouch,
+    wall: &CurvedWall,
+    nth: usize,
+    options: BlendOptions,
+) -> Result<Option<Body>> {
+    let (solid, inside) = kernel_made(|| touch.wall_solid(wall))?;
+    let tool = solid_body(&solid)?;
+    mark_faces(&tool, WALL_ID, &WallOf(nth))?;
+    let op = if inside {
+        crate::boolean::BooleanOp::Intersect
+    } else {
+        crate::boolean::BooleanOp::Subtract
+    };
+    crate::boolean::boolean_with(block, tool, op, options.contract)
+}
+
+/// The sliver between the two walls of `touch` that the ball rolling on them alone leaves out,
+/// near the vertex: a block about it within both walls, less that block with the walls' edge
+/// rounded. `None` where the walls' surfaces do not make such an edge.
+fn curved_sliver(touch: &CurvedTouch, options: BlendOptions) -> Result<Option<Body>> {
+    let mut block = solid_body(&kernel_made(|| touch.block())?)?;
+    for (nth, wall) in touch.walls.iter().enumerate() {
+        let Some(cut) = within_wall(block, touch, wall, nth, options)? else {
+            return Ok(None);
+        };
+        block = cut;
+    }
+    // the walls' edge at the vertex: the pieces of it through or ending at the vertex
+    let edge = with_body("blend_touching_curved", &block, |k, b| {
+        let mut nearest: Option<(f64, usize)> = None;
+        for (place, &e) in b.edge_list().iter().enumerate() {
+            let faces = edge::faces(b, e, None)?;
+            let [f, g] = faces[..] else { continue };
+            if !matches!(
+                (wall_of(b, f), wall_of(b, g)),
+                (Some(0), Some(1)) | (Some(1), Some(0))
+            ) {
+                continue;
+            }
+            let off = solidcore::query::api_queries::edge_closest_point(k, b, e, touch.at)?
+                .closest
+                .distance;
+            if nearest.is_none_or(|(best, _)| off < best) {
+                nearest = Some((off, place));
+            }
+        }
+        Ok(Ok::<_, Error>(nearest.map(|(_, place)| place)))
+    })??;
+    let Some(edge) = edge else {
+        return Ok(None);
+    };
+    let order = block.own_order();
+    let Some(index) = (0..order.edges.len())
+        .find(|&i| matches!(native_places(&block, Some(&order), &[i]), Ok(Some(p)) if p == [edge]))
+    else {
+        return Ok(None);
+    };
+    let chain = tangent_chain(&block, None, &[index], &[], TURN_OVER_ANGLE)?.members;
+    let rounded = block.copy()?;
+    blend(
+        &rounded,
+        Blend::Round,
+        &chain,
+        &[touch.radius],
+        &[],
+        Corners::Filled,
+    )?;
+    crate::boolean::boolean_with(
+        block,
+        rounded,
+        crate::boolean::BooleanOp::Subtract,
+        options.contract,
+    )
+}
+
+/// [`touching_faces_first`] where the two faces that touch are not both planes (the kernel's
+/// `blend::touching_faces::plan_curved`): the sliver is made of the two faces' surfaces
+/// ([`curved_sliver`]) and cut off first, then the two end edges of the face it leaves, which
+/// lie on the third face, are rounded with the asked edges.
+///
+/// `None`, `body` untouched, where no vertex is planned, and where a planned vertex's sliver
+/// is not made or does not come off as one round between the two faces: the edges are then
+/// blended, or refused, as if nothing were planned.
+///
+/// # Errors
+/// The refusal of the rounds on the cut body; a cancellation, and the session running out of
+/// fuel.
+fn touching_curved_first(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    if !edge_turns.is_empty() {
+        return Ok(None);
+    }
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    // two edges and a closed one have four ends: fewer have no such vertex
+    if places.len() < 3 {
+        return Ok(None);
+    }
+    let mut out = body.copy()?;
+    // the copy keeps the order; the marks go on it
+    let (touches, walls) = with_body("blend_touching_curved", &out, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>((Vec::new(), Vec::new())));
+        };
+        let touches: Vec<CurvedTouch> = curved_touch_plan(k, b, &picked, each, TURN_OVER_ANGLE)?;
+        let mut walls: Vec<Vec<Surface>> = Vec::new();
+        for touch in &touches {
+            let mut pair = Vec::new();
+            for wall in &touch.walls {
+                pair.extend(face2::surface(b, wall.face)?.cloned());
+            }
+            walls.push(pair);
+        }
+        if !touches.is_empty() {
+            for (i, &e) in picked.iter().enumerate() {
+                b.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+                )?;
+            }
+            for (nth, touch) in touches.iter().enumerate() {
+                if third_of(b, touch.third).is_none() {
+                    b.add_attribute(
+                        EntityRef::Face(touch.third),
+                        Attribute::application(THIRD_ID, Behavior::Copy, ThirdOf(nth)),
+                    )?;
+                }
+            }
+        }
+        Ok(Ok((touches, walls)))
+    })??;
+    if touches.is_empty() {
+        return Ok(None);
+    }
+    for (nth, touch) in touches.iter().enumerate() {
+        let cut = curved_sliver(touch, options).and_then(|sliver| {
+            let Some(sliver) = sliver else {
+                return Ok(None);
+            };
+            mark_faces(&sliver, TURN_MADE_ID, &TurnMade)?;
+            mark_faces(&sliver, ROUND_OF_ID, &RoundOf(nth))?;
+            crate::boolean::boolean_with(
+                out,
+                sliver,
+                crate::boolean::BooleanOp::Subtract,
+                options.contract,
+            )
+        });
+        out = match cut {
+            Ok(Some(cut)) => cut,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        // one face left of each sliver: its round
+        let left = with_body("blend_touching_curved", &out, |_, b| {
+            Ok(Ok::<_, Error>(
+                b.face_list()
+                    .iter()
+                    .filter(|&&f| round_of(b, f) == Some(nth))
+                    .count(),
+            ))
+        })??;
+        if left != 1 {
+            return Ok(None);
+        }
+    }
+    // the chain on the cut body: what is left of each asked edge, then the new faces' end edges
+    // on the third face. Those last: each is a ball standing in the new face, which the rounds
+    // beside it are trimmed by only once they are built
+    let found = with_body("blend_touching_curved", &out, |_, b| {
+        let native = b.edge_list().to_vec();
+        let (mut at, mut sizes, mut of) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..places.len() {
+            let before = at.len();
+            for (place, &e) in native.iter().enumerate() {
+                if picked_on(b, e).is_some_and(|(_, p)| p == i) {
+                    at.push(place);
+                    of.push(i);
+                    sizes.push(each.get(i).copied().unwrap_or(0.0));
+                }
+            }
+            if at.len() == before {
+                return Ok(Ok::<_, Error>(None));
+            }
+        }
+        for &f in b.face_list() {
+            let Some(nth) = round_of(b, f) else {
+                continue;
+            };
+            let (Some(touch), Some(walls)) = (touches.get(nth), walls.get(nth)) else {
+                continue;
+            };
+            let third = |b: &Brep, g: FaceId| third_of(b, g).is_some();
+            let Some(ends) = curved_round_ends(b, f, touch, walls, third)? else {
+                return Ok(Ok(None));
+            };
+            for e in ends {
+                let place = native.iter().position(|&n| n == e);
+                let Some(place) = place.filter(|p| !at.contains(p)) else {
+                    return Ok(Ok(None));
+                };
+                at.push(place);
+                sizes.push(touch.radius);
+            }
+        }
+        untagged(b)?;
+        for f in b.face_list().to_vec() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| [THIRD_ID, ROUND_OF_ID].contains(&a.attribute_id()))
+                .map(|&(h, _)| h)
+                .collect();
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        Ok(Ok(Some((at, sizes, of))))
+    })??;
+    let Some((at, sizes, of)) = found else {
+        return Ok(None);
+    };
+    let rounded = blend_impl_in(
+        &out,
+        None,
+        Blend::Round,
+        &at,
+        &sizes,
+        &[],
+        &[],
+        Corners::Filled,
+        options,
+        InTurn::Yes,
+        split,
+    )?;
+    let made = with_body("blend_touching_curved", &out, |_, b| {
+        let mut made = rounded.made.clone();
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() && !made.contains(&i) {
+                made.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        made.sort_unstable();
+        Ok(Ok::<_, Error>(made))
+    })??;
+    body.take_from(&out);
     let dropped = (0..edges.len())
         .map(|i| {
             of.iter()

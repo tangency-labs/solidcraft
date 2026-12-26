@@ -1,0 +1,1 @@
+boolean: a round against a face on one of its own supports is imprinted once along its rail, and its curve with a face it starts tangent to starts at the corner, where thin slivers were left

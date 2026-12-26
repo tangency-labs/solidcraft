@@ -601,8 +601,11 @@ fn blend_bound(surface: &Surface) -> Option<f64> {
 /// again with the definitions, as without the net. So the net never keeps a curve the
 /// definition would not hold, nor a refusal the definition would not give, and an empty
 /// result, where the net might miss a contact the definition holds, is always the
-/// definition's. Cancellation passes through. Inside a caller's own scope (any net) the
-/// caller's scope stands (the callers test it).
+/// definition's. Nor is a result with a touching point kept: that is a contact none of the
+/// curves reaches, and within the net's bound of the surface a corner where a curve starts
+/// (the round's rail crossing the rim that the round is tangent to) reads as one, the curve
+/// then starting short of it. Cancellation passes through. Inside a caller's own scope (any
+/// net) the caller's scope stands (the callers test it).
 ///
 /// # Errors
 ///
@@ -628,6 +631,7 @@ fn on_nets_within_tolerance(
         Err(e) if e.is_cancelled() => Err(e),
         Ok(found)
             if !found.curves_3d.is_empty()
+                && (!found.curve_types.contains(&TsectCurveType::Touching) || touching_nets(k))
                 && found.deviations.iter().all(|d| {
                     matches!(d.partial_cmp(&tol), Some(Ordering::Less | Ordering::Equal))
                 })
@@ -637,6 +641,17 @@ fn on_nets_within_tolerance(
         }
         _ => run(),
     }
+}
+
+/// Whether a unit test keeps a net's result with a touching point
+/// ([`crate::kernel::StripProbe`]). Never outside the crate's unit tests.
+#[cfg(test)]
+fn touching_nets(k: &Kernel) -> bool {
+    k.strip_probe.lock().is_ok_and(|p| p.touching_nets)
+}
+#[cfg(not(test))]
+fn touching_nets(_k: &Kernel) -> bool {
+    false
 }
 
 /// The points [`curves_on_surfaces`] takes in each span of a UV curve, past the span's ends.

@@ -334,6 +334,12 @@ tangencies (`taylor`).
 
 ### 4.2 Start points
 
+A blend surface is first intersected on its fitted net where the net's bound is within the
+tolerance, and again on its definition unless every curve found lies on both surfaces
+(`on_nets_within_tolerance`, `p5.rs`). A result with a touching point is not kept from the net
+either: a corner where a curve starts tangent to a boundary reads as a loose touching point there,
+and the curve starts short of it.
+
 In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs`):
 1. **Boxes.** If the root boxes of the two surface caches' Bézier decomposition trees are apart by
    more than the tolerance, there is no intersection. Otherwise a global solve

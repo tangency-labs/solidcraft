@@ -512,6 +512,16 @@ an edge or vertex of T is also an end the coincident pair places there
 (`topology_intersector/coincident_copy_run.rs`, `drop_runs_along_coincident_copies`; test
 `boolean_api.rs` `a_bore_recut_coaxially_at_its_own_radius_keeps_the_block`).
 
+**A round against its own support.** A rolling-ball round touches a support along its rail and
+nowhere else. Where a face of the other body lies on that support, the coincident pair of the two
+walls copies the rail, and the pair of the round and that face has the same rail as its whole
+contact: touching points, short tangent runs and short crossings a little off it. A piece of that
+contact is dropped where, on the definitions, the face coincides with the support across a rail of
+the round, no other edge of the round is nearer to the piece, and halfway between piece and rail
+the two surfaces are within the intersection tolerance of each other. This is read at nine points
+of the piece, not proved over it. A crossing further from the rail stays
+(`topology/face/round_rail.rs`, `is_copy_of_coincident_rail`).
+
 **One point per proto vertex.** Each body classifies a curve end within its own band, so a point
 1.4e-5 from a vertex of each body classifies onto both even when the two vertices are 2.8e-5 apart,
 beyond the 2e-5 they may differ by. `find_or_create_proto_vertex_pcs` (`proto_topology/p3.rs`)

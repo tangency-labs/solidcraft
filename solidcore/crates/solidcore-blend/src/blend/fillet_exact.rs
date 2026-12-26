@@ -569,8 +569,9 @@ pub enum CollapsedBallZone {
     Unclassified,
     /// The collapsed offset's zone is open at an end of the edge, or partial along it.
     Open(CollapsedOffset),
-    /// An open edge whose collapsed offset crosses the other surface quadric in one fixed
-    /// point and whose zone closes at both ends (`#2403` corner ball).
+    /// An open edge whose collapsed offset (the axis, centre or circle of a quadric, or the
+    /// focal curve of a fitted face as wide as the ball) crosses the other surface quadric in
+    /// one fixed point and whose zone closes at both ends (`#2403` corner ball).
     ClosedPointBall,
 }
 
@@ -924,8 +925,11 @@ pub fn ball_zone_state(
     // (solidcore #3650) or both collapsed onto curves that cross: lines (#17379), or a line
     // or circle and a circle
     let curve = |q: &BlendQuadric| matches!(q.kind, QuadricKind::Line | QuadricKind::Circle);
-    if focal.is_none()
-        && (touches_at_one_point(&other) || (curve(&axis) && curve(&other)))
+    // or a face as wide as the ball along the whole edge (a fitted round) and the other's offset
+    // (SolidCraft #26813): `axis` is then the focal curve's tangent at the edge's middle. The
+    // ball's centre lies on the focal curve and on the other's offset at every station, so where
+    // the two cross it stands still, as on a cylinder's axis
+    if (touches_at_one_point(&other) || (curve(&axis) && curve(&other)))
         && fixed_centre(&axis, &other, mid, approx).is_some()
     {
         return Ok(CollapsedBallZone::ClosedPointBall);

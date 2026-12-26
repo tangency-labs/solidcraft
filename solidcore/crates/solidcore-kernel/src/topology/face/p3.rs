@@ -93,6 +93,9 @@
 //!   surfaces' separation between them within `zone_tol` by the quadratic bound of the
 //!   cap rule, is the other edge of the same contact and is dropped
 //!   (`crossing_beside_tangent_contact`).
+//! - **A round on its own support** (not upstream). The contact of a round with a face on
+//!   one of its supports is the round's rail, and is dropped where the coincident pair
+//!   beside it copies that rail (`round_rail.rs`).
 //! - **`Notify`** takes the face surface's trimmed surface cache (if any) for
 //!   `SM_NO_PRE_EDIT` (`SmCacheMgr::GetObjectCache(SM_OC_TRIMSRF, ..)` has no counterpart:
 //!   B-rep surfaces carry no object cache) and the notification state of
@@ -109,6 +112,7 @@
 //!   (upstream's own bound) within a budget of 65536 samples; every other loop is over
 //!   B-rep arrays or a fixed sample count.
 
+use super::round_rail;
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CRV_ON_SURF_TYPE;
@@ -3906,6 +3910,44 @@ pub fn face_intersect_breps_cached(
             }
         }
         step?;
+
+        // (not upstream) a round's contact with a face on its own support is its rail, which
+        // goes where the coincident pair beside it copies that rail
+        if !curves_3d.is_empty() && (other_side || f != other) {
+            let b: &Brep = this_brep;
+            let ob: &Brep = other_brep.as_deref().unwrap_or(b);
+            for (fb, face, (gb, against)) in [(b, f, (ob, other)), (ob, other, (b, f))] {
+                let domain = face2::uv_domain(gb, against)?;
+                let against = surface_of(gb, against)?;
+                let Some(rails) =
+                    round_rail::coincident_rails(k, fb, face, against, approx_tol_3d)?
+                else {
+                    continue;
+                };
+                let mut ii = 0;
+                while let Some(curve) = curves_3d.get(ii) {
+                    if round_rail::is_copy_of_coincident_rail(
+                        k,
+                        fb,
+                        face,
+                        &rails,
+                        (against, &domain),
+                        curve,
+                        approx_tol_3d,
+                    )? {
+                        remove_intersection_entry(
+                            &mut curves_3d,
+                            &mut uv_curves1,
+                            &mut uv_curves2,
+                            &mut curve_types,
+                            ii,
+                        );
+                    } else {
+                        ii += 1;
+                    }
+                }
+            }
+        }
     }
     for (ii, curve) in curves_3d.iter().enumerate() {
         let curve_type = curve_types

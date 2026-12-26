@@ -45644,3 +45644,300 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A plate 40 by 40 by 20 with a 45 degree cone pocket in its bottom, 5 in radius at its mouth,
+/// whose rim touches the side on `(dx, dy)` at one point of the side's bottom edge; with the picks of the rim and
+/// that edge's two pieces.
+fn plate_with_a_cone_pocket_touching(dx: f64, dy: f64) -> (Body, Vec<usize>) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+    let pocket = make_cone([15.0 * dx, 15.0 * dy, 0.0], 5.0, 0.0, 5.0).unwrap();
+    let body = boolean(plate, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let picks = [
+        [10.0 * dx, 10.0 * dy, 0.0],
+        [20.0 * dx + 10.0 * dy, 20.0 * dy + 10.0 * dx, 0.0],
+        [20.0 * dx - 10.0 * dy, 20.0 * dy - 10.0 * dx, 0.0],
+    ];
+    let mut chain: Vec<usize> = picks.iter().map(|&p| edge_at(&body, p)).collect();
+    // the rim is one closed edge or two, as its seam lies
+    for i in tangent_chain(&body, None, &chain[..1], &[], HALF_DEGREE)
+        .unwrap()
+        .members
+    {
+        if !chain.contains(&i) {
+            chain.push(i);
+        }
+    }
+    (body, chain)
+}
+
+/// A rim that touches a side's bottom edge, its wall a cone: rounding the edge and the rim, one
+/// chain, leaves what one rolling ball leaves, on every side. The side and the cone are the two
+/// faces that touch, so there is a third round between them where the flat face is too narrow, with a
+/// ball patch at each end. The volume is by hand.
+#[test]
+fn a_cone_pocket_s_rim_touching_the_side_edge_rounds_with_it() {
+    all_fixes();
+    for (r, expected) in [
+        (0.2, 31_868.626_481),
+        (0.5, 31_865.823_430),
+        (1.0, 31_854.938_727),
+    ] {
+        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let case = format!("r {r}, side ({dx}, {dy})");
+            let (body, chain) = plate_with_a_cone_pocket_touching(dx, dy);
+            blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let v = volume(&body);
+            assert!(
+                (v - expected).abs() < 2e-3,
+                "{case}: {v} against {expected}"
+            );
+        }
+    }
+}
+
+/// Two such pockets on opposite sides of one bottom face, each rounded at its own radius: each
+/// touch's end edges take its radius. The rounds lie far apart, so the volume is the plate's less
+/// both pockets and what each round takes off a plate with one pocket, by the volumes above.
+#[test]
+fn two_touching_cone_pockets_on_one_face_keep_their_radii() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let (small, large) = (31_868.626_481, 31_854.938_727);
+    for radii in [[0.2, 1.0], [1.0, 0.2]] {
+        let mut body = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+        for dx in [1.0, -1.0] {
+            let pocket = make_cone([15.0 * dx, 0.0, 0.0], 5.0, 0.0, 5.0).unwrap();
+            body = boolean(body, pocket, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let (mut chain, mut each) = (Vec::new(), Vec::new());
+        for (dx, r) in [1.0, -1.0].into_iter().zip(radii) {
+            let rim = edge_at(&body, [10.0 * dx, 0.0, 0.0]);
+            let mut picks = vec![
+                edge_at(&body, [20.0 * dx, 10.0, 0.0]),
+                edge_at(&body, [20.0 * dx, -10.0, 0.0]),
+            ];
+            // the rim is one closed edge or two, and its chain runs on into the side's edge
+            for i in tangent_chain(&body, None, &[rim], &[], HALF_DEGREE)
+                .unwrap()
+                .members
+            {
+                if !picks.contains(&i) {
+                    picks.push(i);
+                }
+            }
+            each.extend(picks.iter().map(|_| r));
+            chain.extend(picks);
+        }
+        blend(&body, Blend::Round, &chain, &each, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{radii:?}: {e}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{radii:?}: {report}");
+        let (v, expected) = (volume(&body), small + large - 32_000.0);
+        assert!(
+            (v - expected).abs() < 4e-3,
+            "{radii:?}: {v} against {expected}"
+        );
+    }
+}
+
+/// A stepped bore with a 45 degree flare and an off-axis ball-end groove whose ball touches the
+/// bore's bottom circle at one point, with the picks of the circle and the ball's edge on the
+/// flare. The ball's surface is cut along a seam at the ball's side, or (`through`) in the plane
+/// through the axes, where the seam ends exactly at the touch and splits the circle and the
+/// ball's edge there.
+fn bore_and_ball_groove_touching(through: bool) -> (Body, Vec<usize>) {
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let c = 3.0 + (36.0_f64 - 2.25).sqrt();
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let profile = [
+        [3.0, 0.0, 0.0],
+        [3.0, 0.0, -3.0],
+        [8.0, 0.0, -8.0],
+        [11.0, 0.0, -8.0],
+        [11.0, 0.0, 0.0],
+    ];
+    let sides: Vec<Curve> = (0..profile.len())
+        .map(|i| line(profile[i], profile[(i + 1) % profile.len()]))
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let ring = revolve(&sides, [0.0; 3], up, 2.0 * PI, true).unwrap();
+    let (axis, x, y) = if through {
+        ([1.0, 0.0, 0.0], 0.0, -7.5)
+    } else {
+        ([0.0, 1.0, 0.0], 6.0, -1.5)
+    };
+    let groove = revolve(
+        &[
+            Curve::Arc {
+                center: [0.0, -1.5, -c],
+                axis,
+                reference: up,
+                radius: 6.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            line([x, y, -c], [x, y, -10.0]),
+            line([x, y, -10.0], [0.0, -1.5, -10.0]),
+            line([0.0, -1.5, -10.0], [0.0, -1.5, 6.0 - c]),
+        ],
+        [0.0, -1.5, 0.0],
+        up,
+        2.0 * PI,
+        true,
+    )
+    .unwrap();
+    let body = boolean(ring, groove, BooleanOp::Subtract).unwrap().unwrap();
+    let h = 3.0 * 0.5_f64.sqrt();
+    // where the ball meets the flare 6 from the axis: x^2 + y^2 = 36 at the depth 6
+    let y = -(36.0 - 33.75 + (c - 6.0).powi(2)) / 3.0;
+    let x = (36.0 - y * y).sqrt();
+    let mut picks = Vec::new();
+    for p in [
+        [h, -h, -3.0],
+        [-h, -h, -3.0],
+        [0.0, 3.0, -3.0],
+        [x, y, -6.0],
+        [-x, y, -6.0],
+    ] {
+        // the ball's edge on the flare is a fitted curve, a little off the exact point
+        let i = nearest_edge(&body, p);
+        if !picks.contains(&i) {
+            picks.push(i);
+        }
+    }
+    (body, picks)
+}
+
+/// A bore and a ball groove that only touch: their flare narrows to a point between them, and
+/// the rounds of the two edges along it run on into one between the bore and the ball, with a
+/// ball patch at each end, wherever the ball's seam lies. The volume is the one the same body has
+/// with the bore and the ball rounded first, before the flare that meets both is cut.
+fn a_bore_and_a_ball_groove_touching_are_rounded(through: bool) {
+    all_fixes();
+    let mut failures = Vec::new();
+    for (r, expected) in [
+        (0.1, 2_424.311_220_9),
+        (0.2, 2_424.290_542_8),
+        (0.3, 2_424.254_257_3),
+        (0.5, 2_424.132_857_9),
+        (0.7, 2_423.945_540_0),
+    ] {
+        let case = format!("r {r}, seam through the touch {through}");
+        let (body, picks) = bore_and_ball_groove_touching(through);
+        if let Err(e) = blend(&body, Blend::Round, &picks, &[r], &[], Corners::Filled) {
+            failures.push(format!("{case}: {e}"));
+            continue;
+        }
+        let report = body.check(CheckLevel::All).unwrap();
+        let v = volume(&body);
+        if !report.is_valid() || (v - expected).abs() > 1e-6 {
+            failures.push(format!("{case}: {report}, {v} against {expected}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_bore_and_a_ball_groove_that_only_touch_are_rounded() {
+    a_bore_and_a_ball_groove_touching_are_rounded(false);
+}
+
+/// The same where the ball's seam ends at the touch.
+#[test]
+fn a_bore_and_a_ball_groove_touching_at_the_seam_are_rounded() {
+    a_bore_and_a_ball_groove_touching_are_rounded(true);
+}
+
+/// The same rounds made by hand, in the order a user would try: a straight bore and the ball
+/// groove, their one edge rounded, the flare cut, and then the flare's chain rounded, the two
+/// ends of the first round last. A ball there stands still in the first round, a fitted face just
+/// as wide, and meets the flare at one point: a corner ball. The volume is the one
+/// [`a_bore_and_a_ball_groove_touching_are_rounded`] finds for the same body cut first and rounded
+/// in one call.
+#[test]
+fn a_flare_cut_through_a_round_between_a_bore_and_a_ball_groove_is_rounded() {
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let r = 0.3;
+    let expected = 2_424.254_257_3;
+    let c = 3.0 + (36.0_f64 - 2.25).sqrt();
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let turned = |sides: &[Curve], y: f64| {
+        revolve(sides, [0.0, y, 0.0], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+    };
+    let polygon = |p: &[[f64; 3]]| {
+        let sides: Vec<Curve> = (0..p.len())
+            .map(|i| line(p[i], p[(i + 1) % p.len()]))
+            .collect();
+        turned(&sides, 0.0)
+    };
+    let cut = |body: Body, tool: Body| boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let ring = polygon(&[
+        [3.0, 0.0, 0.0],
+        [3.0, 0.0, -8.0],
+        [11.0, 0.0, -8.0],
+        [11.0, 0.0, 0.0],
+    ]);
+    // the ball's seam in the plane through the axes
+    let groove = turned(
+        &[
+            Curve::Arc {
+                center: [0.0, -1.5, -c],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 0.0, 1.0],
+                radius: 6.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            line([0.0, -7.5, -c], [0.0, -7.5, -10.0]),
+            line([0.0, -7.5, -10.0], [0.0, -1.5, -10.0]),
+            line([0.0, -1.5, -10.0], [0.0, -1.5, 6.0 - c]),
+        ],
+        -1.5,
+    );
+    let body = cut(ring, groove);
+    // the ball meets the bore at 200 degrees where x^2 + (y + 1.5)^2 + (z + c)^2 = 36
+    let (s, k) = 200.0_f64.to_radians().sin_cos();
+    let on_ball = [3.0 * k, 3.0 * s, (24.75 - 9.0 * s).sqrt() - c];
+    let edge = nearest_edge(&body, on_ball);
+    let chain = tangent_chain(&body, None, &[edge], &[], HALF_DEGREE)
+        .unwrap()
+        .members;
+    blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled).unwrap();
+    let body = cut(
+        body,
+        polygon(&[[0.0; 3], [9.0, 0.0, -9.0], [0.0, 0.0, -9.0]]),
+    );
+
+    let edge = nearest_edge(&body, [0.0, 3.0, -3.0]);
+    let mut chain = tangent_chain(&body, None, &[edge], &[], HALF_DEGREE)
+        .unwrap()
+        .members;
+    // the first round's two ends last: of the chain, the edges nearest the touch
+    let (session, brep) = kernel_copy(&body);
+    let touch = Vec3::new(0.0, -3.0, -3.0);
+    let gap = |i: usize| {
+        edge_closest_point(&session, &brep, brep.edge_list()[i], touch)
+            .unwrap()
+            .closest
+            .distance
+    };
+    let least = chain.iter().map(|&i| gap(i)).fold(f64::MAX, f64::min);
+    chain.sort_by_key(|&i| gap(i) < least + 1e-3);
+    let ends = chain.iter().filter(|&&i| gap(i) < least + 1e-3).count();
+    assert_eq!((chain.len(), ends), (6, 2));
+
+    blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let v = volume(&body);
+    assert!((v - expected).abs() < 1e-6, "{v} against {expected}");
+}

@@ -2801,11 +2801,15 @@ mod tests {
     ///   strip alone (the first has no candidate, the second's piece of N0 holds the first's
     ///   ends); as one run, joined on N0 inside the piece the event check reads, they are
     ///   certified beside the contact edge and both dropped. With 1 added, none.
+    ///   That curve is the round's fitted net's, 5.7e-7 off the two faces, beside a touching
+    ///   point no curve reaches (MEASURED); the join takes the curve of the round's definition
+    ///   there, 3.4e-13 off them and without that point, whose one interval in A bounds a
+    ///   strip alone. Both are tested: the net's curve is kept by the probe's `touching_nets`.
     #[test]
     fn a_strip_beside_a_chain_of_edges_or_a_2d_trim_is_dropped() {
         use crate::boolean::api_brep::boolean_union;
         use crate::kernel::{StripProbeRun, UpstreamFixes};
-        let joins: [(&[u8], &[u8], usize); 3] = [
+        let joins: [(&[u8], &[u8], bool, usize); 4] = [
             (
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -2815,6 +2819,7 @@ mod tests {
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/data/g2_band_join_kept_6.smb"
                 )),
+                false,
                 1,
             ),
             (
@@ -2826,6 +2831,7 @@ mod tests {
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/data/g2_band_join_kept_7_5.smb"
                 )),
+                false,
                 2,
             ),
             (
@@ -2837,10 +2843,23 @@ mod tests {
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/data/g2_band_join_kept_6_built_radius.smb"
                 )),
+                true,
                 2,
             ),
+            (
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_body_6_built_radius.smb"
+                )),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_kept_6_built_radius.smb"
+                )),
+                false,
+                1,
+            ),
         ];
-        for (body, kept, want) in joins {
+        for (body, kept, touching_nets, want) in joins {
             let mut k = Kernel {
                 fixes: UpstreamFixes::all(),
                 ..Kernel::default()
@@ -2852,7 +2871,11 @@ mod tests {
                 extra,
                 event_on_n: false,
             };
-            k.strip_probe.lock().unwrap().runs = vec![run([0.0; 3]), run([1.0, 0.0, 0.0])];
+            {
+                let mut probe = k.strip_probe.lock().unwrap();
+                probe.runs = vec![run([0.0; 3]), run([1.0, 0.0, 0.0])];
+                probe.touching_nets = touching_nets;
+            }
             boolean_union(&mut k, body, kept).unwrap();
             let dropped = core::mem::take(&mut k.strip_probe.lock().unwrap().dropped);
             assert_eq!(dropped, [want, 0]);
