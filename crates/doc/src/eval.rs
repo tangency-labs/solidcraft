@@ -31227,12 +31227,12 @@ const MAX_NESTING: usize = 8;
 /// The feature a pattern or mirror names as a source. Seeds are keyed by id (#1134): a
 /// reference that names no feature dangles, as a missing name did before.
 fn source_feature(doc: &Document, id: FeatureId) -> Result<&Feature> {
-    doc.feature(id.0).ok_or_else(|| DocError::Unknown(format!("feature `{id}`")))
+    doc.feature(id.0).ok_or_else(|| DocError::Unknown(format!("feature `{}`", doc.feature_label(id.0))))
 }
 
-/// How a source feature shows in a warning: its name, or its id when it names no feature.
+/// How a source feature shows in a warning: its name, the name it had when deleted, or `#<id>`.
 fn source_label(doc: &Document, id: FeatureId) -> String {
-    doc.feature(id.0).map(|f| f.name.clone()).unwrap_or_else(|| id.to_string())
+    doc.feature_label(id.0)
 }
 
 fn skipped_instances(pattern: &crate::PatternKind) -> &[PatternAddress] {
@@ -47317,5 +47317,100 @@ mod blend_failing_edge_diagnostic_tests {
         );
         let split_g0 = loft_on(&split_doc, [sk_s3, sk_s2], [kernel::Continuity::G0, kernel::Continuity::G0]);
         assert!(split_g0.is_empty(), "{split_g0:?}");
+    }
+}
+
+#[cfg(test)]
+mod source_feature_label_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_error_names_deleted_source_feature_and_falls_back_to_hash_id() {
+        use solidcraft_sketch::Sketch;
+
+        let mut sk = Sketch::new();
+        let pts: Vec<_> =
+            [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)].iter().map(|(x, y)| sk.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
+        for i in 0..4 {
+            sk.add_line_pts(pts[i], pts[(i + 1) % 4], None).unwrap();
+        }
+
+        let mut doc = Document::new("pattern source label");
+        let sk1 = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("ProfileSketch")).unwrap();
+        let extent = serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap();
+        let ext = doc
+            .add_feature(
+                FeatureKind::Extrude {
+                    thin: None,
+                    sketch: crate::SketchId(sk1),
+                    profiles: ProfileSel::All,
+                    extent,
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                    target_features: Vec::new(),
+                },
+                Some("BossExtrude"),
+            )
+            .unwrap();
+        let pat = doc
+            .add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(ext)],
+                    faces: Vec::new(),
+                    faces_body: None,
+                    pattern: PatternKind::Rectangular {
+                        dir1: crate::Dir(Vec3::X),
+                        count1: "2".into(),
+                        spacing1: "20".into(),
+                        dir2: None,
+                        count2: None,
+                        spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
+                        alignment: solidcraft_sketch::PatternAlignment::Right,
+                        alignment2: Default::default(),
+                        reversed: false,
+                        reversed2: false,
+                        distance1: Default::default(),
+                        distance2: Default::default(),
+                        extent1: None,
+                        extent2: None,
+                        copy_at_end1: false,
+                        copy_at_end2: false,
+                        spacing_list1: Vec::new(),
+                        spacing_list2: Vec::new(),
+                    },
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    seeds: Vec::new(),
+                    join: false,
+                    blend_copies_together: false,
+                },
+                Some("BossPattern"),
+            )
+            .unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(pat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", model.result(pat).and_then(|r| r.error.clone()));
+
+        let gone = doc.delete_feature(sk1).unwrap();
+        assert!(gone.contains(&ext), "deleting the sketch should also delete its extrude: {gone:?}");
+        assert_eq!(source_label(&doc, FeatureId(ext)), "BossExtrude");
+
+        model.evaluate(&doc);
+        let err = model.result(pat).and_then(|r| r.error.as_deref()).expect("pattern should fail after its source extrude is deleted");
+        assert!(err.contains("unknown feature") && err.contains("BossExtrude") && !err.contains(&format!("feature `{ext}`")), "{err}");
+
+        let missing = FeatureId(999_999);
+        assert_eq!(source_label(&doc, missing), "#999999");
+        let missing_err = source_feature(&doc, missing).unwrap_err().to_string();
+        assert_eq!(missing_err, "unknown feature `#999999`");
     }
 }
