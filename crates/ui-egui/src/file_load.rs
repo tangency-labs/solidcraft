@@ -1656,11 +1656,11 @@ fn start(app: &mut SolveApp) {
     if insert {
         scratch.selection = app.session.selection.clone();
     }
-    // An agent's insert answers with the parts SMLib's check finds need repair, as its other
+    // An agent's insert or open answers with SMLib's check of the parts ended, as its other
     // requests answer with every feature checked (`control::agent_background_checks`); the
-    // window's own insert shows at the speed of the read.
-    if insert && request.reply.is_some() && !crate::control::agent_background_checks() {
-        scratch.set_answers_import_checks(true);
+    // window's own shows at the speed of the read.
+    if insert || request.kind == Kind::Open {
+        scratch.set_answers_import_checks(request.reply.is_some() && !crate::control::agent_background_checks());
     }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
@@ -4807,6 +4807,28 @@ M30
         assert_eq!(asked.get(), 0);
         h.app.start("sketch.insert_svg");
         assert_eq!(asked.get(), 1, "a later Insert SVG asks for its file");
+    }
+
+    /// The Canvas tool holds one picture, so a drop of several names the ones it does not place
+    /// instead of leaving them out without a word.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_drop_of_several_pictures_names_the_ones_not_placed() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let file = |name: &str| h.dir.join(name).to_string_lossy().into_owned();
+        let paths = [file("front.png"), file("side.jpg"), file("top.jpeg")];
+        h.app.drop_paths(&paths);
+        h.settle();
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("canvas.insert"));
+        let (said, error) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).expect("a message");
+        assert!(error && said.contains("front.png, side.jpg") && said.contains("top.jpeg"), "{said}");
+
+        // One picture says nothing of the kind.
+        h.app.status = None;
+        h.app.drop_path(&paths[0]);
+        h.settle();
+        assert!(h.app.status.as_ref().is_none_or(|s| !s.2), "{:?}", h.app.status);
     }
 
     /// A file dropped while an earlier dropped SVG is read for its placement window, or placed in

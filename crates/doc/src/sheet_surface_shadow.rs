@@ -26,7 +26,7 @@
 //! whose shapes in the flat overlap.
 
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain};
+use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain, unhook_ends};
 use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
@@ -527,6 +527,11 @@ impl Reader<'_> {
         Some((w.surface.point(uv)?, n * w.sign))
     }
 
+    /// Points this near are one in the outline: within the edges' tolerance.
+    fn join(&self) -> f64 {
+        self.tol.max(self.q.tolerance()) * 10.0
+    }
+
     /// Whether `p`, a step `step` on from a point of wall `f`, is still on it: on it as the
     /// record tells, or else too far from all its edges to have crossed one (a seam, which the
     /// wall has on both sides, it crosses staying on it).
@@ -584,22 +589,36 @@ impl Reader<'_> {
                     found.push(self.corner(&edge.curve, f, (*ta, *a), *tb)?);
                 }
             }
-            // Two corners nearer than the tolerance are a fold touching the edge there, not
-            // crossing it: the wall's leaning dips past edge-on and back within the tolerance.
-            let at = |t: f64| edge.curve.point(t);
-            let mut kept: Vec<f64> = Vec::new();
-            for t in found {
-                match kept.last() {
-                    Some(&last) if matches!((at(last), at(t)), (Some(p), Some(q)) if p.dist(q) <= self.tol * 10.0) => {
-                        kept.pop();
+            edge.corners.extend(found.into_iter().map(|t| (t, f)));
+        }
+        Ok(())
+    }
+
+    /// Takes out, in pairs, the corners of one wall that the outline would join into one point:
+    /// there a fold only touches the wall's edge, its leaning dipping past edge-on and back. The
+    /// two may lie on one edge, at the two ends of a closed edge, or on the two edges that meet at
+    /// a vertex where the fold touches.
+    fn touches(&self, edges: &mut [Edge]) {
+        let mut kept: Vec<(usize, Vec3, usize, f64)> = Vec::new();
+        for (i, edge) in edges.iter_mut().enumerate() {
+            for (t, f) in std::mem::take(&mut edge.corners) {
+                let Some(p) = edge.curve.point(t) else { continue };
+                match kept.iter().rposition(|k| k.0 == f && k.1.dist(p) <= self.join()) {
+                    Some(k) => {
+                        kept.remove(k);
                     }
-                    _ => kept.push(t),
+                    None => kept.push((f, p, i, t)),
                 }
             }
-            edge.corners.extend(kept.into_iter().map(|t| (t, f)));
         }
-        edge.corners.sort_by(|x, y| x.0.total_cmp(&y.0));
-        Ok(())
+        for (f, _, i, t) in kept {
+            if let Some(edge) = edges.get_mut(i) {
+                edge.corners.push((t, f));
+            }
+        }
+        for edge in edges {
+            edge.corners.sort_by(|x, y| x.0.total_cmp(&y.0));
+        }
     }
 
     /// Wall `f`'s surface at `p`: its normal into the hole, and the way along the surface the
@@ -686,10 +705,18 @@ impl Reader<'_> {
         while path.len() < MAX_FOLD_POINTS {
             // A corner it was looking for, close ahead (not the one it started at, at the start).
             let away = path.len() > 3;
-            let close = |e: &Vec3| e.dist(p) <= step * 1.5 && (*e - p).dot(dir) > 0.0 && (away || e.dist(from) > self.tol);
-            if let Some((i, e)) = ends.iter().enumerate().filter(|(_, e)| close(e)).min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p))) {
+            let on = |e: &Vec3| (*e - p).dot(dir);
+            let close = |e: &Vec3| e.dist(p) <= step * 1.5 && on(e) > 0.0 && (away || e.dist(from) > self.tol);
+            // Across a small hole the wall's other fold starts as near, square to the side, and
+            // rounding would tell whether it lies ahead: a shorter step passes it by.
+            let ahead = |e: &Vec3| on(e) > 0.5 * e.dist(p) || step <= self.tol * 10.0;
+            if let Some((i, e)) = ends.iter().enumerate().filter(|(_, e)| close(e) && ahead(e)).min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p))) {
                 path.push(*e);
                 return Ok((path, End::Known(i)));
+            }
+            if ends.iter().any(close) {
+                step *= 0.5;
+                continue;
             }
             let next = self.onto(f, p + dir * step, step * 4.0).and_then(|(g, _)| self.settle(f, g));
             let turned = next.and_then(|x| way(x, Some(dir)).map(|w| (x, w)));
@@ -875,6 +902,7 @@ pub(crate) fn shadow(
     for edge in &mut edges {
         r.corners(edge)?;
     }
+    r.touches(&mut edges);
     // Each wall's folds, from the corners where its leaning changes, to the next such corner.
     let mut folds: Vec<Piece> = Vec::new();
     for &f in walls {
@@ -934,13 +962,27 @@ pub(crate) fn shadow(
         for pair in cuts.windows(2) {
             let &[a, b] = pair else { continue };
             let mid = edge.curve.point(0.5 * (a + b)).ok_or_else(unread)?;
-            let wide: Vec<bool> = edge.kind.walls().iter().map(|f| r.widens(*f, mid)).collect::<Result<_, _>>()?;
+            // How a wall leans on the piece is read where it leans most clearly: its middle may
+            // be where a fold only touches it, edge-on. A piece edge-on all along does not widen.
+            let inner: Vec<Vec3> = std::iter::once(mid).chain(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p)).collect();
+            let wide: Vec<bool> = edge
+                .kind
+                .walls()
+                .iter()
+                .map(|f| {
+                    let leans = inner.iter().map(|p| r.lean(*f, *p).ok_or_else(unread)).collect::<Result<Vec<_>, _>>()?;
+                    Ok(leans.into_iter().max_by(|x, y| x.abs().total_cmp(&y.abs())).is_some_and(|h| h > 0.0))
+                })
+                .collect::<Result<_, String>>()?;
             if !edge.kind.outline(&wide) {
                 continue;
             }
-            let mut pts = vec![edge.curve.point(a).ok_or_else(unread)?];
-            pts.extend(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p));
-            pts.push(edge.curve.point(b).ok_or_else(unread)?);
+            let on = |t: f64| Some((t, edge.curve.point(t)?));
+            let mut along = vec![on(a).ok_or_else(unread)?];
+            along.extend(samples.iter().filter(|(t, _)| *t > a && *t < b));
+            along.push(on(b).ok_or_else(unread)?);
+            spread_ends(&mut along, r.join(), on).ok_or_else(unread)?;
+            let pts: Vec<Vec3> = along.into_iter().map(|(_, p)| p).collect();
             // On flat material the chart takes rigidly, a line or a circle is one exactly: within
             // one piece of it, or across pieces the chart takes alike (laid out flat, a hole across
             // a tangent line).
@@ -1035,7 +1077,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
     let broken = || format!("the cut's outline on {name} can't be followed round");
     // The pieces' ends, as points one within the edges' tolerance; a piece all within it is a
     // point (an edge's bit between a vertex and a touch beside it).
-    let join = r.tol.max(r.q.tolerance()) * 10.0;
+    let join = r.join();
     let pieces: Vec<Piece> = pieces.into_iter().filter(|Piece(p, ..)| p.first().is_some_and(|p0| p.iter().any(|x| x.dist(*p0) > join))).collect();
     let mut nodes: Vec<Vec3> = Vec::new();
     let mut ends: Vec<[usize; 2]> = Vec::new();
@@ -1142,6 +1184,25 @@ fn walk_chain(
         return Err(broken());
     }
     Ok((cycle, at))
+}
+
+/// Moves the point next to either end of a piece halfway, along the edge, to the point after it,
+/// where it is within `join` of that end: a corner the piece is cut at fell on one of the edge's
+/// samples, and the two are one point of the outline. A point further on stays, for the outline
+/// has to pass through it: a curve that misses it can leave the rim outside the cut. What the
+/// curve does between the end and such a point is [`unhook_ends`]'s. `on` gives the edge's point
+/// at a parameter.
+fn spread_ends(along: &mut [(f64, Vec3)], join: f64, on: impl Fn(f64) -> Option<(f64, Vec3)>) -> Option<()> {
+    for _ in 0..2 {
+        if let [a, b, c, ..] = along
+            && a.1.dist(b.1) <= join
+        {
+            *b = on(0.5 * (a.0 + c.0))?;
+        }
+        // The other end next, and then the points are the way round they came.
+        along.reverse();
+    }
+    Some(())
 }
 
 /// Convert an ordered chain of pieces into 2D segments and junction points.
@@ -1256,7 +1317,11 @@ fn cycle_to_segs(
     let segs: Vec<Seg2> = runs
         .iter()
         .flat_map(|run| match run {
-            Run::Points(v) => curve_through(v),
+            Run::Points(v) => {
+                let mut segs = curve_through(v);
+                unhook_ends(&mut segs);
+                segs
+            }
             Run::Exact(segs) => segs.clone(),
         })
         .collect();

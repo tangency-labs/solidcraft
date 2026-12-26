@@ -140,6 +140,25 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     });
 }
+/// Edit Face's points lie on a net: the picked ones grow to their whole rows or columns, or to the
+/// block of the net between them.
+pub(super) fn net_lines(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let picked = app.forms_prototype.selected.len();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr!(app, "forms.edit_face.grow"));
+        for (name, label, help, least, grow) in [
+            ("forms_select_row", msg!("forms.edit_face.row"), msg!("forms.edit_face.row_help"), 1, selection::NetGrowth::Rows),
+            ("forms_select_column", msg!("forms.edit_face.column"), msg!("forms.edit_face.column_help"), 1, selection::NetGrowth::Columns),
+            ("forms_select_region", msg!("forms.edit_face.region"), msg!("forms.edit_face.region_help"), 2, selection::NetGrowth::Region),
+        ] {
+            let r = crate::ui_kit::button(ui, app.tr(label), crate::ui_kit::Button::Enabled(picked >= least));
+            crate::scenario::publish_handle(name, r.rect.center());
+            if r.backing_on_hover_text(app.tr(help)).clicked() {
+                selection::grow_on_net(app, grow);
+            }
+        }
+    });
+}
 /// Everything that isn't the selection or the active tool: under More, as on Sketch's card.
 fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool, imported: bool) {
     if !profile {
@@ -162,10 +181,14 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
             selection::expand(app, true);
         }
     });
+    if combine_preview::edit_face(app) {
+        net_lines(app, ui);
+    }
     freeze(app, ui);
     soft_selection::show(app, ui);
     controls::transform_frame(app, ui);
     translation_snap::show(app, ui);
+    translation_snap::show_scale(app, ui);
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.fit"), crate::ui_kit::Button::Normal).clicked() {
             fit(app);

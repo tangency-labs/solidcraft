@@ -74,7 +74,10 @@
 //!   the tolerance beside the edge and cross again, the stepped reading is the side beyond that
 //!   crossing (`query::edge::radial_sector_classify_stepped`). It is the answer unless another of
 //!   the ten points shows the faces more than the tolerance apart on the side they leave the edge
-//!   on, which faces that only touch never are. Where a
+//!   on, which faces that only touch never are, and no such point gives the first answer. Faces
+//!   that cross in a hairpin leave the edge on one side all along it. A blend face follows its
+//!   edge only within the tolerance and weaves across the face beside it, so its points part on
+//!   either side in turn and tell nothing (solidcraft#39766). Where a
 //!   cylinder of radius 4.5 leaves a plane at 0.0061 degrees along its axis, the middle of their
 //!   crossing line can lie 0.013 mm from its other branch, the two within 2e-5 between them: read
 //!   there, the cylinder's outside wall was taken for the inside one, and an Intersect kept the
@@ -885,9 +888,11 @@ pub fn find_radial_sector_between(
     }
 
     // for 10 points along the edge until one classifies uniquely; (not upstream) an answer read
-    // past a crossing back is kept in `beyond`, and gives way only to one read where the faces
-    // have parted on the side they leave the edge on
-    let mut beyond = None;
+    // past a crossing back is kept in `beyond`, and gives way only to `parted`, one read where
+    // the faces have parted on the side they leave the edge on, and only if no such point gives
+    // the answer of `beyond`
+    let mut beyond: Option<RadialSector> = None;
+    let mut parted = None;
     for ii in 0u32..10 {
         let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
 
@@ -917,17 +922,25 @@ pub fn find_radial_sector_between(
             let Some(sector) = sector_of_class(b, e, eu, class)? else {
                 continue;
             };
-            if beyond.is_none() && side == SideRead::CrossedBack {
-                beyond = Some(sector);
-            } else if beyond.is_none() || side == SideRead::Parted {
-                return Ok(sector);
+            match beyond {
+                None if side == SideRead::CrossedBack => beyond = Some(sector),
+                None => return Ok(sector),
+                Some(kept) if side == SideRead::Parted => {
+                    if sector == kept {
+                        return Ok(kept);
+                    }
+                    parted = parted.or(Some(sector));
+                }
+                Some(_) => {}
             }
             break;
         }
     }
 
     // No valid answers found is a valid case.
-    beyond.ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoRadialSectorBetween))
+    parted
+        .or(beyond)
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoRadialSectorBetween))
 }
 
 /// The answer of [`find_radial_sector_between`] where the candidate `eu` of the edge `e`

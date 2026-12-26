@@ -273,13 +273,51 @@ pub(crate) enum GeoFormError {
 /// What [`geo`] says when a sketch reference has neither `point` nor `curve`.
 pub(crate) const SKETCH_PART: &str = "a sketch reference needs `point` or `curve`";
 
+/// Refuse a saved reference whose point (or any other real number) a design file cannot hold: more
+/// than [`solidcraft_doc::format::MAX_REAL`] either way. A reference finds its face or edge by its
+/// name wherever the point is, so such a reference was taken, saved into the feature, and the
+/// design then did not open again. Whole numbers (ids, paths) are not real numbers and are left.
+fn refuse_point_beyond_the_file(g: &GeoRef) -> std::result::Result<(), String> {
+    fn walk(v: &Value, at: &mut String) -> std::result::Result<(), String> {
+        match v {
+            Value::Number(n) => match n.as_f64().filter(|x| n.is_f64() && !(x.is_finite() && x.abs() <= solidcraft_doc::format::MAX_REAL)) {
+                Some(x) => Err(format!(
+                    "`{}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                    at.trim_start_matches('.'),
+                    solidcraft_doc::format::MAX_REAL
+                )),
+                None => Ok(()),
+            },
+            Value::Array(a) => a.iter().enumerate().try_for_each(|(i, x)| {
+                let n = at.len();
+                at.push_str(&format!("[{i}]"));
+                let r = walk(x, at);
+                at.truncate(n);
+                r
+            }),
+            Value::Object(o) => o.iter().try_for_each(|(k, x)| {
+                let n = at.len();
+                at.push('.');
+                at.push_str(k);
+                let r = walk(x, at);
+                at.truncate(n);
+                r
+            }),
+            _ => Ok(()),
+        }
+    }
+    walk(&serde_json::to_value(g).map_err(|e| e.to_string())?, &mut String::new())
+}
+
 /// The form [`geo`] reads `v` as. The first that fits wins, in this order: `type` (read whole), a
 /// point at `face`, `edge` or `vertex`, `sketch` (whatever else it has), a point at `point`,
 /// `plane` (whatever it holds), `axis` and `construct_point` as text, and a bare string.
 pub(crate) fn geo_form(v: &Value) -> std::result::Result<GeoForm<'_>, GeoFormError> {
     let p3 = |k: &str| v.get(k).and_then(vec3);
     Ok(if v.get("type").is_some() {
-        GeoForm::Saved(serde_json::from_value::<GeoRef>(v.clone()).map_err(|e| GeoFormError::Saved(e.to_string()))?)
+        let saved = serde_json::from_value::<GeoRef>(v.clone()).map_err(|e| GeoFormError::Saved(e.to_string()))?;
+        refuse_point_beyond_the_file(&saved).map_err(GeoFormError::Saved)?;
+        GeoForm::Saved(saved)
     } else if let Some(at) = p3("face") {
         GeoForm::Face(at)
     } else if let Some(at) = p3("edge") {

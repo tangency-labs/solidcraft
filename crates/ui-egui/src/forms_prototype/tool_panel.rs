@@ -4,6 +4,7 @@ use super::*;
 mod bridge_panel;
 mod circular_panel;
 mod face_points_panel;
+mod interpolate_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
@@ -23,6 +24,7 @@ pub(super) enum Mode {
     Extrude,
     Fill,
     Flatten,
+    Interpolate,
     Loft,
     MakeCircular,
     MakeSymmetric,
@@ -48,6 +50,7 @@ impl Mode {
             Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
             Self::Flatten => "forms.prototype.flatten",
+            Self::Interpolate => "forms.interpolate.interpolate",
             Self::Loft => "cmd.form.loft",
             Self::MakeCircular => "forms.circular.make_circular",
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
@@ -193,6 +196,9 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull)) {
         return Some("forms.prototype.surface_fixed_grid");
     }
+    if form.matching.is_some() && mode == Some(Mode::Interpolate) {
+        return Some("forms.symmetry.detach_match");
+    }
     if form.hierarchy.as_ref().is_some_and(|h| h.has_quad_cap()) && matches!(mode, Some(Mode::Bridge | Mode::Match)) {
         return Some("forms.fill.cap_topology_unavailable");
     }
@@ -280,7 +286,7 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
+    if matches!(mode, Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
         return Some("forms.fill.cap_rim_editing");
     }
     if mode == Mode::Fill
@@ -595,6 +601,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     if state.mode == Mode::Smooth {
         return smooth_panel::params(app, state);
     }
+    if state.mode == Mode::Interpolate {
+        return Ok(interpolate_panel::params(state));
+    }
     if state.mode == Mode::AddFace {
         return face_points_panel::params(state);
     }
@@ -784,6 +793,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::Smooth {
         smooth_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::Interpolate {
+        interpolate_panel::show(app, ui, state);
     }
     if state.mode == Mode::AddFace {
         face_points_panel::show(app, ui, state);
@@ -1225,6 +1237,24 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
         }
     }
 }
+/// What a preview's reply tells about the tool's result, for the tools that show it: Pull and
+/// Interpolate.
+fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
+    ["pull", "interpolate"].into_iter().find_map(|key| reply.get(key).cloned())
+}
+/// The report of the preview on screen; none while its inputs are not the panel's.
+fn shown_report(state: &State) -> Option<&serde_json::Value> {
+    state.report.as_ref().filter(|_| state.desired.is_some() && state.desired == state.applied && state.error.is_none())
+}
+/// A tool's result in words, each line in the text colour or, where it is no good news, as a
+/// warning.
+fn show_lines(ui: &mut egui::Ui, lines: Vec<(String, bool)>) {
+    let tokens = Tokens::get();
+    for (line, good) in lines {
+        let color = if good { tokens.text } else { tokens.warning };
+        ui.add(egui::Label::new(egui::RichText::new(line).color(color)).wrap());
+    }
+}
 fn can_apply(state: &State) -> bool {
     state.pending.is_none() && state.desired.is_some() && state.desired == state.applied && state.error.is_none()
 }
@@ -1297,7 +1327,7 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
 fn compute_sync(app: &mut SolveApp, state: &mut State, given: serde_json::Value) {
     match app.session.execute("form.prototype.tool.preview", &given) {
         Ok(reply) => {
-            state.report = reply.get("pull").cloned();
+            state.report = told(&reply);
             state.applied = Some(given);
             state.failed = None;
             state.error = None;
@@ -1329,7 +1359,7 @@ pub(super) fn tick(app: &mut SolveApp) {
     if current {
         match result.and_then(|prepared| app.session.accept_commands(prepared).map_err(|e| e.to_string())) {
             Ok(replies) => {
-                state.report = replies.iter().find_map(|(_, reply)| reply.get("pull").cloned());
+                state.report = replies.iter().find_map(|(_, reply)| told(reply));
                 state.applied = Some(given);
                 state.failed = None;
                 state.error = None;
@@ -2865,7 +2895,7 @@ mod tests {
             update_request(state, Ok(given.clone()), 0.0);
             compute_sync(&mut app, state, given);
             assert!(state.error.is_none(), "{:?}", state.error);
-            let report = pull_panel::shown(state).unwrap().clone();
+            let report = shown_report(state).unwrap().clone();
             (pull_panel::lines(&app, &report), pull_panel::marks(&report).len())
         };
         let (lines, marks) = told(&mut state, false, "");
@@ -2873,7 +2903,7 @@ mod tests {
         assert_eq!((lines.len(), marks), (1, 1), "{lines:?}");
         let (lines, marks) = told(&mut state, true, "");
         assert!(lines[0].0.starts_with("Offset kept") && lines[0].0.contains("0.005") && lines[0].1, "{lines:?}");
-        let raised = &pull_panel::shown(&state).unwrap()["clearance"]["raised"];
+        let raised = &shown_report(&state).unwrap()["clearance"]["raised"];
         assert!(lines[1].0.starts_with(&format!("Points raised: {raised}, ")), "{raised}: {lines:?}");
         assert_eq!(marks, 0);
         // The six points over the middles of the box's faces are 6.5 mm off it, the others nearer.
@@ -2881,7 +2911,7 @@ mod tests {
         assert!(lines.last().unwrap().0.ends_with("6 (out of reach)."), "{lines:?}");
         // With other inputs in the panel the result is not shown.
         update_request(&mut state, Ok(json!({"pull":{}})), 1.0);
-        assert!(pull_panel::shown(&state).is_none());
+        assert!(shown_report(&state).is_none());
         // What the rest of the Form does is a line of its own, and every verdict has words.
         for (verdict, reason, says) in
             [("unproven", "work_limit", "not proved"), ("not_measured", "sheet", "surface body"), ("not_measured", "form_kind", "refinement")]

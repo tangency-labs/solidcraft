@@ -303,6 +303,14 @@ pub(crate) async fn write_handle(h: &FileSystemFileHandle, bytes: &[u8]) -> Resu
     result
 }
 
+async fn read_file(name: &str) -> Result<Vec<u8>, String> {
+    if local_only() {
+        let text = local()?.get_item(&crate::channel::key(&format!("{LOCAL_PREFIX}{name}"))).map_err(err)?;
+        return text.map(|text| decode(&text)).ok_or_else(|| "no such file".to_string());
+    }
+    read_handle(&file_handle(&root().await?, name, false).await?).await
+}
+
 async fn remove_file(name: &str) -> Result<(), String> {
     if local_only() {
         let st = local()?;
@@ -772,7 +780,19 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
             });
         }
         None => {
+            // A backup this page began may have been replaced since by another tab's: that one is
+            // not this page's to take away. One it recovered or the user gave up goes, whoever
+            // wrote it.
+            let page = files.autosave_owned.get().then(|| files.keep_page.borrow().clone());
             spawn_local(async move {
+                if let Some(page) = page
+                    && read_file(RECOVERY_META).await.is_ok_and(|meta| crate::autosave_of_another_page(&meta, &page))
+                {
+                    files.autosave_owned.set(false);
+                    let _ = finished.send(true);
+                    files.wake();
+                    return;
+                }
                 let mut deleted = true;
                 for name in [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY) {
                     if let Err(error) = remove_file(name).await {

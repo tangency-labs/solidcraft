@@ -896,3 +896,46 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
     }
 }
+
+/// #37596: two blocks cut by turned slots, from its review. Both shells are right, and both were
+/// refused once a hollow lost inside a shell was looked for: a slot's grown side reaches several
+/// walls past the edge where it meets the next wall at a small angle, and the solid there was
+/// taken for a lost hollow.
+///
+/// Each volume is worked out without the kernel: the block less its cuts, less the hollow. The
+/// hollow is the block moved in by the wall, up to the opened face, less each cut grown by it.
+/// The first part's corners are rounded at 5.827 and one round is open, so there it is an outline
+/// times a height; the second is all convex pieces, added and taken away by inclusion-exclusion.
+#[test]
+fn right_shells_beside_slots_at_small_angles_are_not_refused() {
+    let slot = |[l, w, h]: [f64; 3], axis: [f64; 3], angle: f64, translate: [f64; 3]| {
+        vec![
+            ("solid.box", json!({"corner": [-l / 2.0, -w / 2.0, 0.0], "length": l, "width": w, "height": h, "operation": "new", "body_name": "T"})),
+            ("solid.move", json!({"bodies": ["T"], "origin": [0, 0, 0], "axis": axis, "angle": angle, "translate": translate})),
+            ("solid.combine", json!({"target": "A", "tools": ["T"], "operation": "cut"})),
+        ]
+    };
+    let block = |[l, w, h]: [f64; 3]| {
+        ("solid.box", json!({"corner": [-l / 2.0, -w / 2.0, 0.0], "length": l, "width": w, "height": h, "operation": "new", "body_name": "A"}))
+    };
+    let up = [0.0, 0.0, 1.0];
+    let mut rounded = vec![block([36.134, 35.105, 17.267])];
+    let edges: Vec<_> = [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].map(|(x, y)| [x * 18.067, y * 17.5525, 8.6335]).to_vec();
+    rounded.push(("solid.fillet", json!({"edges": edges, "radius": 5.827})));
+    rounded.extend(slot([22.476, 5.854, 20.267], up, 158.482, [6.251182, -8.35499, -1.0]));
+    rounded.push(("solid.shell", json!({"body": "A", "faces": [[16.360311213974015, -15.845811213974011, 8.6335]], "thickness": 1.0})));
+    let mut crossed = vec![block([29.578, 24.367, 18.145])];
+    crossed.extend(slot([22.025, 3.247, 21.145], [-0.831, -0.053, 0.238], 76.065, [0.325358, -9.040157, -1.0]));
+    crossed.extend(slot([24.815, 4.123, 21.145], up, 127.969, [8.991712, 0.316771, 11.259]));
+    crossed.push(("solid.shell", json!({"body": "A", "faces": [[-0.3718239272130167, 10.73047271490835, 0.0]], "thickness": 2.0})));
+    for (part, commands, want) in [("one round open", rounded, 4963.0678), ("open below", crossed, 6377.1940)] {
+        let mut s = crate::session();
+        for (command, params) in commands {
+            run(&mut s, command, params);
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{part}: {errors:?}");
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-3, "{part}: {got}, not {want}");
+    }
+}

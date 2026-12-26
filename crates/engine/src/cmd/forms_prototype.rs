@@ -12,6 +12,8 @@ mod blend;
 mod extrude;
 #[cfg(test)]
 mod freeze_tests;
+#[cfg(test)]
+mod interpolate_tests;
 mod loft;
 mod pipe;
 mod pull;
@@ -25,6 +27,7 @@ const PARAMETERS: TypedContract<params::Parameters> = TypedContract::new();
 const PROJECT: TypedContract<params::Project> = TypedContract::new();
 const PULL: TypedContract<params::Pull> = TypedContract::new();
 const SMOOTH: TypedContract<params::Smooth> = TypedContract::new();
+const INTERPOLATE: TypedContract<params::Interpolate> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
 const ISOLATE: TypedContract<params::Isolate> = TypedContract::new();
@@ -117,7 +120,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("Start an isolated tool preview. Apply keeps one action; Cancel restores source, undo and redo exactly."),
     CommandSpec::new("form.prototype.tool.preview","Update Form Tool Preview",crate::checked!("form.prototype.tool.preview",tool_preview)).icon("edit")
         .noundo().doc_only().contract(&TOOL_PREVIEW).output(output_schema_for::<params::Reply>)
-        .params("Exactly one of topology, project, pull or smooth: typed parameters of that Form command. Every update starts from the original tool source."),
+        .params("Exactly one of topology, project, pull, smooth or interpolate: typed parameters of that Form command. Every update starts from the original tool source."),
     CommandSpec::new("form.prototype.tool.apply","Apply Form Tool",crate::checked!("form.prototype.tool.apply",tool_apply)).icon("finish")
         .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
         .params(concat!(
@@ -156,6 +159,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.smooth", "Smooth Form", crate::checked!("form.prototype.smooth", smooth)).icon("edit")
         .noundo().doc_only().contract(&SMOOTH).output(output_schema_for::<params::Reply>)
         .params("vertices?: distinct indices, all points when empty; weights?: one 0..1 per vertex, scales strength; mode?: smooth|even_out (even_out takes only the part of each step along the cage); strength?: above 0, at most 1 (0.5); iterations?: 1..100 (1); points?: control|surface. Rim and crease points slide along the rim or crease as it is; their corners and sharp points stay. One undoable edit; refused when nothing moves."),
+    CommandSpec::new("form.prototype.interpolate", "Interpolate Form", crate::checked!("form.prototype.interpolate", interpolate)).icon("edit")
+        .noundo().doc_only().contract(&INTERPOLATE).output(output_schema_for::<params::Reply>)
+        .params("vertices?: distinct indices, all points when empty. Moves these control points, and their symmetry partners, until the surface passes through where they are now, within 1e-6 mm; the other control points stay. Frozen points stay and are not solved for; a trim wall's rim is left out. The reply's interpolate gives points (solved for), held (frozen), moved, largest_move, before and deviation (mm). Any number of points on an unrefined Form, at most 256 on a refined one. Refused with Match, on a Form Surface (its guide points are on the surface), in Edit Face (its points are the control net of a CAD face), when the surface passes through the points already and when no points bring it through. One undoable edit."),
     CommandSpec::new("form.prototype.symmetry", "Form Symmetry", crate::checked!("form.prototype.symmetry", symmetry)).icon("mirror")
         .noundo().doc_only().contract(&SYMMETRY).output(output_schema_for::<params::Reply>)
         .params("axis?: 0 (YZ), 1 (XZ), 2 (XY), or null to disable. Stable mirrored point partners are saved with the Form."),
@@ -308,6 +314,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("project", args.project.is_some(), project),
         ("pull", args.pull.is_some(), pull::pull),
         ("smooth", args.smooth.is_some(), smooth),
+        ("interpolate", args.interpolate.is_some(), interpolate),
         ("make_symmetric", args.make_symmetric.is_some(), make_symmetric),
         ("make_circular", args.make_circular.is_some(), make_circular),
         ("unweld", args.unweld.is_some(), unweld),
@@ -330,9 +337,12 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     next.tool_original = Some(source);
     next.revision = revision.wrapping_add(1);
     let mut reply = next.inspect();
-    // What Pull found (points that stay, the offset kept or not) is part of its preview too.
-    if let Some(pull) = told.get("pull") {
-        reply["pull"] = pull.clone();
+    // What Pull found (points that stay, the offset kept or not) is part of its preview too, and
+    // so is what Interpolate did.
+    for key in ["pull", "interpolate"] {
+        if let Some(report) = told.get(key) {
+            reply[key] = report.clone();
+        }
     }
     s.forms_prototype = Some(next);
     Ok(reply)
@@ -781,21 +791,15 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let surface = matches!(args.points, params::ProjectionPoints::Surface);
     // The Form's own points come first in both.
     let points = if surface { form.surface.vertices.clone() } else { form.control_positions() };
-    let editable = |id: usize| id < form.logical.points.len() && form.selectable_control(id);
     let weights = args.weights.unwrap_or_else(|| vec![1.0; args.vertices.len()]);
     // Checked here, before the mirror sides share the larger weight.
     if weights.len() != args.vertices.len() || weights.iter().any(|weight| !(0.0..=1.0).contains(weight)) {
         return Err(EngineError::Other("give one weight from 0 to 1 per point".into()));
     }
-    let mut moving = std::collections::BTreeMap::new();
-    if args.vertices.is_empty() {
-        moving.extend(form.logical.faces.iter().flatten().filter(|&&id| editable(id)).map(|&id| (id, 1.0)));
-    }
-    for (&id, weight) in args.vertices.iter().zip(weights) {
-        if !editable(id) || moving.insert(id, weight).is_some() {
-            return Err(EngineError::Other(format!("point {id} is not a point of this Form, or is listed twice")));
-        }
-    }
+    let asked = form.editable_points(&args.vertices)?;
+    // Every point at full weight when none is given, else each given point at its own.
+    let mut moving: std::collections::BTreeMap<usize, f64> =
+        if args.vertices.is_empty() { asked.into_iter().map(|id| (id, 1.0)).collect() } else { args.vertices.iter().copied().zip(weights).collect() };
     // The mirror image of a point moves as the point does, so that every step is mirrored.
     if let Some(symmetry) = &form.symmetry {
         for (id, weight) in moving.clone() {
@@ -821,6 +825,19 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     edit_with_derived_fit(form, tolerance, |form| if surface { form.set_surface(&ids, &positions, true) } else { form.set(&ids, &positions, true) })
         .map_err(|e| if solved { EngineError::Other(format!("{e}; {} points would move", ids.len())) } else { e })?;
     Ok(form.inspect())
+}
+fn interpolate(s: &mut Session, p: &Value) -> Result<Value> {
+    let args: params::Interpolate = parse(p)?;
+    let tolerance = crate::forms_prototype::derived_edit_tolerance(s)?;
+    let form = form(s)?;
+    let mut report = None;
+    edit_with_derived_fit(form, tolerance, |form| {
+        report = Some(form.interpolate(&args.vertices)?);
+        Ok(())
+    })?;
+    let mut reply = form.inspect();
+    reply["interpolate"] = json!(report);
+    Ok(reply)
 }
 fn validate(s: &mut Session, p: &Value) -> Result<Value> {
     let args: params::Validate = parse(p)?;
@@ -987,7 +1004,10 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .or(form.finish_options.operation.as_deref())
         .map(crate::doc::Operation::parse)
         .unwrap_or(Some(previous.as_ref().map_or(crate::doc::Operation::NewBody, |p| p.1)))
-        .ok_or_else(|| EngineError::Other("unknown Form operation".into()))?;
+        .ok_or_else(|| {
+            let asked: String = args.operation.as_deref().unwrap_or_default().chars().take(40).collect();
+            crate::params::bad("form.prototype.commit", format!("`operation` `{asked}` is not new, join, cut, intersect or new_component"))
+        })?;
     if definition.profile.is_some() {
         if args.operation.is_some() && operation != crate::doc::Operation::NewBody {
             return Err(EngineError::Other("Form Surface replaces its source face; choose New Body instead of a boolean operation".into()));
@@ -1330,7 +1350,13 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         "subdivide" => c.refined(1).map(unchanged),
         "crease" => c.with_creases(&args.edges, &args.vertices, args.distance).map(unchanged),
         "uncrease" => c.with_creases(&args.edges, &args.vertices, 0.0).map(unchanged),
-        _ => return Err(EngineError::Other("unknown Form topology tool".into())),
+        _ => {
+            let asked: String = args.tool.chars().take(40).collect();
+            return Err(crate::params::bad(
+                "form.prototype.topology",
+                format!("`tool` `{asked}` is not one of extrude_faces, extrude_edges, delete_faces, delete_edges, add_face, dissolve, erase_and_fill, fill_hole, bridge, weld, unweld, thicken, subdivide, crease or uncrease"),
+            ));
+        }
     }
     .map_err(|e| EngineError::Other(e.to_string()))?;
     form.replace_cage(cage, map.as_ref())?;
@@ -1408,6 +1434,13 @@ fn make_circular(s: &mut Session, p: &Value) -> Result<Value> {
     keeps_net(s)?;
     use solidcraft_feature_forms::make_symmetric::CircularKeep;
     let args: params::MakeCircular = parse(p)?;
+    let max = solidcraft_feature_forms::MAX_SECTORS;
+    if !(2..=max).contains(&args.sectors) {
+        return Err(crate::params::bad(
+            "form.prototype.make_circular",
+            format!("`sectors` must be a whole number from 2 to {max}, not {}", args.sectors),
+        ));
+    }
     let (origin, direction) = match (args.axis, &args.line) {
         (Some(axis), None) => form(s)?.own_axis(axis)?,
         (None, Some(line)) => {
@@ -5664,6 +5697,37 @@ mod tests {
         assert_eq!(f.hierarchy.as_ref().unwrap().leaves.iter().filter(|leaf| leaf.active).count(), leaves + 4);
     }
 
+    /// A refusal names the command, the parameter and the value it did not take, and what it takes.
+    /// A sector count of 1 or 65 said the "axis" needs "2 to 64 sectors" (an axis problem, with no
+    /// value), an unknown topology tool or Finish operation did not say which one it was.
+    #[test]
+    fn make_circular_topology_and_finish_refusals_name_the_parameter_and_the_value() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[2,2,2],"levels":0})).unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        let mut wrong = Vec::new();
+        for sectors in [0, 1, 65, 1_000_000_000] {
+            let error = s.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":sectors})).unwrap_err().to_string();
+            let want = format!("invalid parameters for `form.prototype.make_circular`: `sectors` must be a whole number from 2 to 64, not {sectors}");
+            if error != want {
+                wrong.push(format!("sectors {sectors}: {error}"));
+            }
+        }
+        let error = s.execute("form.prototype.topology", &json!({"tool":"Extrude_Faces","faces":[0]})).unwrap_err().to_string();
+        if !error.starts_with("invalid parameters for `form.prototype.topology`: `tool` `Extrude_Faces` is not one of extrude_faces, ")
+            || !error.contains(", add_face, ")
+        {
+            wrong.push(format!("tool: {error}"));
+        }
+        let error = s.execute("form.prototype.commit", &json!({"operation":"nope"})).unwrap_err().to_string();
+        if error != "invalid parameters for `form.prototype.commit`: `operation` `nope` is not new, join, cut, intersect or new_component" {
+            wrong.push(format!("operation: {error}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+        assert!(s.doc.features.is_empty());
+    }
+
     #[test]
     fn circular_poles_slide_along_the_axis_and_misfitting_counts_are_refused() {
         use solidcraft_kernel::api::record::Vec3;
@@ -6767,6 +6831,21 @@ mod tests {
     }
 
     #[test]
+    fn insert_point_on_a_symmetric_form_says_where_symmetry_is_turned_off() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        let points = json!({"points":[{"edge":[0,1],"fraction":0.5},{"edge":[2,3],"fraction":0.5}]});
+        let refusal = s.execute("form.prototype.insert_points", &points).unwrap_err().to_string();
+        assert!(refusal.contains("Symmetry and pivot") && refusal.contains("axis null"), "{refusal}");
+        assert!(!refusal.contains("2..32"), "the number of points is fine: {refusal}");
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+        s.execute("form.prototype.symmetry", &json!({"axis":null})).unwrap();
+        s.execute("form.prototype.insert_points", &points).unwrap();
+    }
+
+    #[test]
     fn hierarchical_loop_target_budget_and_insert_point_public_record_limit_are_atomic() {
         use solidcraft_feature_forms::{Cage, hierarchy::Hierarchy};
         use solidcraft_kernel::api::Vec3;
@@ -6788,7 +6867,8 @@ mod tests {
         assert!(refusal.to_string().contains("256 unique"), "{refusal}");
         let too_many = vec![json!({"edge":[0,1],"fraction":0.5}); 33];
         let refusal = s.execute("form.prototype.insert_points", &json!({"points":too_many})).unwrap_err();
-        assert!(refusal.to_string().contains("2..32"), "{refusal}");
+        assert!(refusal.to_string().contains("2..32 edge positions, not 33"), "{refusal}");
+        assert!(!refusal.to_string().contains("symmetry"), "{refusal}");
         assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
         assert_eq!(crate::recovery::capture_bytes(&s).unwrap(), recovery);
     }

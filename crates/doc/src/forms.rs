@@ -2630,6 +2630,7 @@ mod tests {
                 copy_frames: vec![],
                 carry: vec![],
                 leave: vec![],
+                follows_bodies: None,
             },
             None,
         )
@@ -2826,6 +2827,7 @@ mod tests {
                 copy_frames: vec![],
                 carry: vec![],
                 leave: vec![],
+                follows_bodies: None,
             },
             None,
         )

@@ -3160,8 +3160,16 @@ fn reversed(section: RunOutSection) -> RunOutSection {
 /// prism trims the further face along the plane, the chamfer the faces' planes and its distance
 /// define, which the executives refuse where the rail leaves its face and the blend ends on more
 /// than one face. A plan is made only where each edge's band lies on its own two faces along
-/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and no two edges' sections
-/// come near each other (as [`plan`]).
+/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and two edges' sections
+/// come near each other (as [`plan`]) only where the edges meet at a vertex and `meeting` allows
+/// it.
+///
+/// Chamfers that meet at a vertex are cut together ([`RunOut::cut_together`]): each one's piece is
+/// found in the part as it was, and the part is left with what is within every chamfer's plane.
+/// That is what the executives make of them at a smaller distance, the planes meeting in the
+/// corner's mitres. They refuse it where a rail between two of the chamfers has no length: three
+/// edges at a corner of a plate chamfered by the plate's thickness, whose side faces the chamfers
+/// of its top edges take whole.
 ///
 /// The prism runs the part's whole length, so the part must be convex along all of it, not only at
 /// the edge's ends: no concave edge and no curved face touches it ([`convex_within`]). Then the
@@ -3181,6 +3189,7 @@ pub fn plan_chamfer_cut(
     b: &mut Brep,
     edges: &[EdgeId],
     each: &[f64],
+    meeting: bool,
 ) -> Result<Option<Vec<RunOut>>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
@@ -3219,8 +3228,24 @@ pub fn plan_chamfer_cut(
         wedges.push(w);
         plans.push(p);
     }
-    if !clear_of_each_other(&wedges, &plans, each, tolerance) {
-        return Ok(None);
+    let mut together = Vec::new();
+    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
+        for (j, ((c, pc), &dc)) in wedges.iter().zip(&plans).zip(each).enumerate().skip(i + 1) {
+            let apart = line_distance(a.start, a.along, c.start, c.along);
+            if apart <= pa.reach + pc.reach + tolerance
+                && !one_prism([a, c], [da, dc], apart, tolerance)
+            {
+                if !meeting || !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+                    return Ok(None);
+                }
+                together.extend([i, j]);
+            }
+        }
+    }
+    for i in together {
+        if let Some(p) = plans.get_mut(i) {
+            p.cut_together = true;
+        }
     }
     Ok(Some(plans))
 }

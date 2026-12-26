@@ -402,7 +402,7 @@ impl Sketch {
     }
 
     /// The rigid frame and current length of group axis `axis`.
-    fn axis_frame(&self, axis: &str) -> Option<(Rigid2, f64)> {
+    pub(crate) fn axis_frame(&self, axis: &str) -> Option<(Rigid2, f64)> {
         let (o, x) = self.curve_index(axis).and_then(|a| self.curves.get(a)).and_then(|c| c.kind.ends())?;
         let (o, x) = (self.point(o)?, self.point(x)?);
         let len = o.dist(x);
@@ -410,6 +410,21 @@ impl Sketch {
             return None;
         }
         Some((Rigid2::onto(Vec2::ZERO, Vec2::X, o, x - o)?, len))
+    }
+
+    /// The origin and angle (radians) of group axis `axis`, if it resolves to a non-degenerate
+    /// line.
+    pub fn group_axis_pose(&self, axis: &str) -> Option<(Vec2, f64)> {
+        let (frame, _) = self.axis_frame(axis)?;
+        Some((frame.point(Vec2::ZERO), frame.angle()))
+    }
+
+    /// The rigid frame of the group carrying text link `link_id`, if any. Closed-path text in a
+    /// group anchors to the highest point in this frame so turning the group turns the text with
+    /// it; Ungroup removes the group so the text returns to the top of the sketch.
+    pub(crate) fn text_group_frame(&self, link_id: &str) -> Option<Rigid2> {
+        let group = self.groups.iter().find(|b| b.texts.iter().any(|t| t.link == link_id))?;
+        self.axis_frame(&group.axis).map(|(frame, _)| frame)
     }
 
     /// Update each closed group's member text sources from its current axis pose so `LinkSource::Text`

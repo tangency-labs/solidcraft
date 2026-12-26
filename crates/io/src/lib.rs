@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod airfoil;
+pub mod at_work;
 pub mod blend;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(dead_code)]
@@ -165,6 +166,7 @@ pub use point_cloud::MAX_POINT_CLOUD_BYTES;
 pub use point_cloud::is_ply_path;
 pub use point_cloud::is_point_cloud_path;
 pub use point_cloud::read_point_cloud;
+mod polygon;
 pub mod processes;
 pub mod safe_write;
 pub mod safe_zip;
@@ -192,6 +194,7 @@ pub use airfoil::read_airfoil;
 pub use dxf::DxfReadProfile;
 pub use dxf::DxfWriteOptions;
 pub use dxf::dxf_text_from_bytes;
+pub use dxf::dxf_unit_note;
 pub use dxf::read_dxf;
 pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
@@ -241,6 +244,7 @@ pub use excellon::Drills;
 pub use excellon::read_excellon;
 pub use gerber::GerberLayer;
 pub use gerber::GerberOutline;
+pub use gerber::read_gerber_drills;
 pub use gerber::read_gerber_layer;
 pub use gerber::read_gerber_outline;
 pub use gerber_set::BOARD_EXTENSIONS;
@@ -251,6 +255,7 @@ pub use gerber_set::SetFile;
 pub use gerber_set::SetRole;
 pub use gerber_set::classify_set;
 pub use gerber_set::is_zip_path;
+pub use gerber_set::read_drill_file;
 pub use gerber_set::read_gerber_set;
 pub use gerber_set::zip_entries;
 pub use legacy_dir::APP_ID;
@@ -609,6 +614,33 @@ pub struct StepFeature {
     /// The file as read. Hold it until the feature has been evaluated: the timeline then reuses
     /// it instead of reading the file again (it is freed with the last holder).
     pub import: std::sync::Arc<solidcraft_kernel::StepImport>,
+}
+
+/// Whether a text file's lines end in a carriage return alone, as classic Mac OS wrote them. The
+/// file's first line end decides, so a file with line feeds reads as it always has.
+pub(crate) fn carriage_return_ends_lines(bytes: &[u8]) -> bool {
+    let first = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
+    first.is_some_and(|at| bytes.get(at) == Some(&b'\r') && bytes.get(at + 1) != Some(&b'\n'))
+}
+
+/// The lines of `bytes` without their line ends, as [`str::lines`] splits them; in a classic Mac
+/// file a carriage return alone ends a line too. A carriage return and line feed is one line end.
+pub(crate) fn byte_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mac = carriage_return_ends_lines(bytes);
+    bytes.split_inclusive(|b| *b == b'\n').flat_map(move |piece| {
+        let line = match piece.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            // The file's last line, which may end in a carriage return and no line feed.
+            None if mac => piece.strip_suffix(b"\r").unwrap_or(piece),
+            None => piece,
+        };
+        line.split(move |b| mac && *b == b'\r')
+    })
+}
+
+/// [`byte_lines`] of a text. The cuts are at ASCII bytes, so every line is text too.
+pub(crate) fn text_lines(text: &str) -> impl Iterator<Item = &str> {
+    byte_lines(text.as_bytes()).map(|line| std::str::from_utf8(line).unwrap_or_default())
 }
 
 /// Bytes the encoding detector sees at most: the lines with 8-bit bytes in the strings that are
@@ -1127,6 +1159,8 @@ pub(crate) fn mesh_objects_read(
         [only] if !only.name.trim().is_empty() => only.name.clone(),
         _ => mesh_stem(file),
     };
+    // A mesh body keeps a colour but no opacity: a see-through one takes it as its appearance.
+    let looks = if objects.iter().any(|o| o.transparency > 0.0) { objects.iter().map(see_through_look).collect() } else { Vec::new() };
     // Drop the decoded arrays before building a body from the packed arrays.
     let mut meshes: Vec<_> = objects
         .into_iter()
@@ -1152,8 +1186,19 @@ pub(crate) fn mesh_objects_read(
         kind: solidcraft_doc::FeatureKind::MeshImport { file: file_name, meshes },
         warnings,
     };
-    let import = GltfImport { feature, plan: MeshPlan::default(), looks: Vec::new() };
+    let import = GltfImport { feature, plan: MeshPlan::default(), looks };
     Ok(formats::Imported::Mesh(Box::new(formats::MeshRead { import, y_up: None, prepared: Some(prepared) })))
+}
+
+/// The appearance of a see-through object, or `None` for an opaque one.
+fn see_through_look(o: &MeshObject) -> Option<solidcraft_doc::appearance::Look> {
+    if o.transparency <= 0.0 {
+        return None;
+    }
+    let color = o.color?.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let opacity = f64::from(1.0 - o.transparency).clamp(0.0, 1.0);
+    let name = solidcraft_doc::appearance::unnamed_colour(color, opacity);
+    Some(solidcraft_doc::appearance::Look { name, ..solidcraft_doc::appearance::Look::custom(color, opacity) })
 }
 
 /// How closely an exported mesh follows curved faces: its chord tolerance as a share of each
@@ -1782,7 +1827,9 @@ pub fn obj(meshes: &[(String, Mesh)]) -> String {
 /// name.
 ///
 /// Only the colour of the body travels: the colours of single faces and the transparency of a
-/// body are left out, as a face colour needs material groups inside one object.
+/// body are left out, as a face colour needs material groups inside one object. A body without a
+/// colour beside ones that have one is written in the default grey: OBJ keeps the last material
+/// until another is named, so without its own it would show in the colour of the body before it.
 ///
 /// Positions and normals are each written once per distinct value, so a face's vertices are
 /// shared while the normals keep edges between faces sharp. Names are written as they are (OBJ
@@ -1792,14 +1839,22 @@ pub fn obj_files(bodies: &[ObjBody<'_>], mtl_name: &str) -> ObjFiles {
     obj_files_checked(bodies, &[], mtl_name)
 }
 
+/// The material of the bodies without a colour. No body's own has this name: [`safe_name`] writes
+/// no hyphen.
+const OBJ_NO_COLOR: &str = "no-colour";
+
 /// [`obj_files`], using each body's optional topology check when known from its B-rep.
 fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: &str) -> ObjFiles {
     let materials = material_names(bodies);
     let mut obj = String::from("# SolidCraft OBJ export (mm)\n");
     let mut mtl = String::new();
-    if materials.iter().any(|m| m.is_some()) {
+    let colored = materials.iter().any(|m| m.is_some());
+    if colored {
         obj += &format!("mtllib {mtl_name}\n");
         mtl = String::from("# SolidCraft material library\n");
+        if materials.iter().any(|m| m.is_none()) {
+            mtl += &format!("newmtl {OBJ_NO_COLOR}\nKd {}\n", kd(GLB_DEFAULT_COLOR.map(|c| f32::from(c) / 255.0)));
+        }
     }
     let mut warnings = Vec::new();
     let (mut vbase, mut nbase) = (1usize, 1usize);
@@ -1809,6 +1864,8 @@ fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: 
         if let (Some(material), Some(color)) = (materials.get(i).and_then(|m| m.as_deref()), b.color) {
             obj += &format!("usemtl {material}\n");
             mtl += &format!("newmtl {material}\nKd {}\n", kd(color));
+        } else if colored {
+            obj += &format!("usemtl {OBJ_NO_COLOR}\n");
         }
         let (text, vb, nb, note) = mesh_text(b.mesh, checks.get(i).copied(), vbase, nbase);
         if let Some(note) = note {
@@ -1997,10 +2054,19 @@ const NAMED_MESHES: usize = 3;
 /// to write: the error names them, the first [`NAMED_MESHES`] and a count of the rest, and says
 /// how to make them solids.
 fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
-    let (meshes, exact): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) = sel.iter().copied().partition(|b| b.body.is_mesh());
+    let named: Vec<(&solidcraft_doc::ModelBody, &str)> = sel.iter().map(|b| (*b, b.name.as_str())).collect();
+    exact_bodies_named(&named, format)
+}
+
+/// [`exact_bodies`] of bodies each named as the export names it: a body chosen where a component
+/// is placed is named by its world name, once for each placement (#31156).
+fn exact_bodies_named<'a>(sel: &[(&'a solidcraft_doc::ModelBody, &str)], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
+    let (meshes, exact): (Vec<(&solidcraft_doc::ModelBody, &str)>, Vec<(&solidcraft_doc::ModelBody, &str)>) =
+        sel.iter().copied().partition(|(b, _)| b.body.is_mesh());
+    let exact: Vec<&solidcraft_doc::ModelBody> = exact.into_iter().map(|(b, _)| b).collect();
     if exact.is_empty() && !meshes.is_empty() {
         let n = meshes.len();
-        let mut names: Vec<String> = meshes.iter().take(NAMED_MESHES).map(|b| format!("`{}`", b.name)).collect();
+        let mut names: Vec<String> = meshes.iter().take(NAMED_MESHES).map(|(_, name)| format!("`{name}`")).collect();
         let what = if n == 1 {
             format!("{} is a mesh: convert it to a solid with Convert Mesh first, or export it as STL, OBJ or 3MF", names.concat())
         } else {
@@ -2016,7 +2082,7 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
     }
     let notes = meshes
         .iter()
-        .map(|b| format!("{}: skipped: a mesh body is not written to {format}; convert it with Convert Mesh to include it", b.name))
+        .map(|(_, name)| format!("{name}: skipped: a mesh body is not written to {format}; convert it with Convert Mesh to include it"))
         .collect();
     Ok((exact, notes))
 }
@@ -2538,27 +2604,44 @@ enum MeshFailures {
 }
 
 /// `f` for each body of an export and the body it is meshed as ([`shared_placements`]), on
-/// threads (a body at a time each), the results in the order of the bodies. The bodies are
-/// Mesh each placed body on threads. If a body fails to mesh (e.g. an untessellatable sliver face),
-/// but other bodies in the export succeed, best-effort callers skip it with a warning so the
-/// rest of the assembly can still be exported (#18780). If all bodies fail (or only one body was
-/// selected and failed), the first error is returned.
+/// threads (a body at a time each), the results in the order of the bodies. If a body fails to
+/// mesh (e.g. an untessellatable sliver face), but other bodies in the export succeed,
+/// best-effort callers skip it with a warning so the rest of the assembly can still be exported
+/// (#18780). If all bodies fail (or only one body was selected and failed), the first error is
+/// returned.
 fn per_placed_body<'a, R: Send>(
     sel: &[&'a solidcraft_doc::ModelBody],
     failures: MeshFailures,
     f: impl Fn(&solidcraft_doc::ModelBody, &Placed) -> Result<(R, Vec<String>)> + Sync,
 ) -> Result<(Vec<(&'a solidcraft_doc::ModelBody, R)>, Vec<String>)> {
     let meshed = shared_placements(sel);
-    let pairs: Vec<(&solidcraft_doc::ModelBody, &Placed)> = sel.iter().copied().zip(&meshed).collect();
+    let pairs: Vec<(&'a solidcraft_doc::ModelBody, &Placed)> = sel.iter().copied().zip(&meshed).collect();
+    let (successful, notes, first_err) = mesh_bodies(&pairs, failures, f)?;
+    if successful.is_empty() {
+        return Err(first_err.unwrap_or(IoError::Empty));
+    }
+    Ok((successful.into_iter().filter_map(|(k, r)| Some((*sel.get(k)?, r))).collect(), notes))
+}
+
+/// The results of [`mesh_bodies`] by index, their notes, and the first failure.
+type MeshedBodies<R> = (Vec<(usize, R)>, Vec<String>, Option<IoError>);
+
+/// [`per_placed_body`] for bodies whose placements are known: `f` for each of `pairs`, the
+/// results that succeeded each with its index in `pairs`.
+fn mesh_bodies<R: Send>(
+    pairs: &[(&solidcraft_doc::ModelBody, &Placed)],
+    failures: MeshFailures,
+    f: impl Fn(&solidcraft_doc::ModelBody, &Placed) -> Result<(R, Vec<String>)> + Sync,
+) -> Result<MeshedBodies<R>> {
     let watch = solidcraft_kernel::watch::current();
     let cancelled = || watch.as_ref().is_some_and(|watch| watch.cancelled());
     let completed = std::sync::Mutex::new(0);
     if let Some(watch) = &watch {
-        watch.progress("mesh_export", 0, sel.len());
+        watch.progress("mesh_export", 0, pairs.len());
     }
     #[cfg(test)]
     let counter_scope = export_mesh_counter::current();
-    let thread_results = solidcraft_kernel::map_on_threads(&pairs, EXPORT_THREADS, |(b, body)| {
+    let thread_results = solidcraft_kernel::map_on_threads(pairs, EXPORT_THREADS, |(b, body)| {
         #[cfg(test)]
         let _counter_guard = export_mesh_counter::enter(counter_scope.clone());
         if cancelled() {
@@ -2570,7 +2653,7 @@ fn per_placed_body<'a, R: Send>(
             && let Ok(mut done) = completed.lock()
         {
             *done += 1;
-            watch.progress("mesh_export", *done, sel.len());
+            watch.progress("mesh_export", *done, pairs.len());
         }
         Some(result)
     });
@@ -2582,10 +2665,10 @@ fn per_placed_body<'a, R: Send>(
     let mut notes = Vec::new();
     let mut first_err = None;
 
-    for (r, b) in thread_results.into_iter().zip(sel) {
+    for (k, (r, (b, _))) in thread_results.into_iter().zip(pairs).enumerate() {
         match r.flatten() {
             Some(Ok((val, item_notes))) => {
-                successful.push((*b, val));
+                successful.push((k, val));
                 notes.extend(item_notes);
             }
             Some(Err(e)) => {
@@ -2610,11 +2693,112 @@ fn per_placed_body<'a, R: Send>(
         }
     }
 
-    if successful.is_empty() {
-        return Err(first_err.unwrap_or(IoError::Empty));
-    }
+    Ok((successful, notes, first_err))
+}
 
-    Ok((successful, notes))
+/// The bodies of a 3MF export whose mesh another body of it writes, by index in `sel`: the other
+/// placements of its part ([`shared_placements`]) that look the same, each with the motion that
+/// brings that mesh to it (#34441). A part's mesh is written where it is placed nearest the
+/// origin: a coordinate is rounded to the `f32` the file holds there, so no placement is moved
+/// by more than the rounding of its own coordinates was.
+fn mesh_copies(sel: &[&solidcraft_doc::ModelBody], meshed: &[Placed]) -> std::collections::BTreeMap<usize, threemf::MeshCopy> {
+    use solidcraft_doc::{IDENTITY, Mat, mat_inverse, mat_mul};
+    // Everything `mesh_object` reads of a body's look.
+    let look = |b: &solidcraft_doc::ModelBody| -> Vec<u32> {
+        let mut key = b.body.color().map_or(vec![0], |c| [1].into_iter().chain(c.map(f32::to_bits)).collect());
+        if let Some(paint) = b.body.paint() {
+            key.push(paint.opacity.to_bits());
+            for f in &paint.faces {
+                key.push(u32::try_from(f.face).unwrap_or(u32::MAX));
+                key.extend(f.color.map(f32::to_bits));
+                key.push(f.opacity.to_bits());
+            }
+        } else {
+            key.push(1.0f32.to_bits());
+        }
+        key
+    };
+    type Placement<'a> = (usize, &'a PartMesh, Mat);
+    let mut groups: std::collections::BTreeMap<(*const PartMesh, Vec<u32>), Vec<Placement<'_>>> = std::collections::BTreeMap::new();
+    for (i, (b, (_, _, part))) in sel.iter().zip(meshed).enumerate() {
+        if let Some((part, rel)) = part {
+            groups.entry((std::sync::Arc::as_ptr(part), look(b))).or_default().push((i, part.as_ref(), rel.unwrap_or(IDENTITY)));
+        }
+    }
+    let mut copies = std::collections::BTreeMap::new();
+    for placements in groups.values().filter(|p| p.len() > 1) {
+        let Some(bounds) = placements.first().and_then(|(_, part, _)| part.original.exact_bounds().ok()) else { continue };
+        let (centre, half) = ((bounds.min + bounds.max) * 0.5, (bounds.max - bounds.min) * 0.5);
+        // The largest coordinate of the part's box moved by `m`.
+        let reach = |m: &Mat| {
+            let c = solidcraft_doc::apply_point(m, centre);
+            let h = |r: usize| m.iter().zip([half.x, half.y, half.z]).map(|(col, h)| col.get(r).map_or(0.0, |v| v.abs() * h)).sum::<f64>();
+            (c.x.abs() + h(0)).max(c.y.abs() + h(1)).max(c.z.abs() + h(2))
+        };
+        // (the first of several as near)
+        let Some((of, _, at)) = placements.iter().min_by(|a, b| reach(&a.2).total_cmp(&reach(&b.2))) else { continue };
+        let Some(back) = mat_inverse(at) else { continue };
+        for (i, _, m) in placements.iter().filter(|(i, _, _)| i != of) {
+            if let Some(copy) = threemf::MeshCopy::new(*of, &mat_mul(m, &back)) {
+                copies.insert(*i, copy);
+            }
+        }
+    }
+    copies
+}
+
+/// The objects of a 3MF, those that are another object's mesh moved, and the export's notes.
+type ThreeMfObjects = (Vec<MeshObject>, std::collections::BTreeMap<usize, threemf::MeshCopy>, Vec<String>);
+
+/// The 3MF objects of `sel`, in its order. With `share`, a part placed several times is meshed and
+/// written once ([`mesh_copies`]). A copy of a mesh that failed or is not clean is meshed where it
+/// is placed, as without `share`: rounded there it can come out clean, and a note names its own place.
+fn threemf_objects(
+    sel: &[&solidcraft_doc::ModelBody],
+    failures: MeshFailures,
+    tagged: bool,
+    share: bool,
+    quality: MeshOptions,
+) -> Result<ThreeMfObjects> {
+    use std::collections::{BTreeMap, HashMap};
+    let meshed = shared_placements(sel);
+    let mut copies = if share { mesh_copies(sel, &meshed) } else { BTreeMap::new() };
+    // The bodies with a mesh of their own: each object with its notes, and whether it is clean.
+    let mesh = |which: &[usize]| -> Result<MeshedBodies<(MeshObject, bool, Vec<String>)>> {
+        let pairs: Vec<_> = which.iter().filter_map(|i| Some((*sel.get(*i)?, meshed.get(*i)?))).collect();
+        let (done, notes, err) = mesh_bodies(&pairs, failures, |b, body| {
+            let (object, clean, notes) = mesh_object(b, body, tagged, quality)?;
+            Ok(((object, clean, notes.clone()), notes))
+        })?;
+        Ok((done.into_iter().filter_map(|(k, r)| Some((*which.get(k)?, r))).collect(), notes, err))
+    };
+    let own: Vec<usize> = (0..sel.len()).filter(|i| !copies.contains_key(i)).collect();
+    let (mut made, mut notes, mut err) = mesh(&own)?;
+    let clean: HashMap<usize, (String, Vec<String>)> =
+        made.iter().filter(|(_, (_, clean, _))| *clean).map(|(i, (o, _, notes))| (*i, (format!("{}: ", o.name), notes.clone()))).collect();
+    let alone: Vec<usize> = copies.iter().filter(|(_, c)| !clean.contains_key(&c.of)).map(|(i, _)| *i).collect();
+    if !alone.is_empty() {
+        copies.retain(|_, c| clean.contains_key(&c.of));
+        let (more, more_notes, more_err) = mesh(&alone)?;
+        made.extend(more);
+        notes.extend(more_notes);
+        err = err.or(more_err);
+    }
+    for (i, copy) in &copies {
+        let (Some(b), Some((name, of_notes))) = (sel.get(*i), clean.get(&copy.of)) else { continue };
+        // What meshing the part reported is true of each placement of it.
+        notes.extend(of_notes.iter().filter_map(|n| Some(format!("{}: {}", b.name, n.strip_prefix(name.as_str())?))));
+        made.push((*i, (MeshObject { name: b.name.clone(), ..MeshObject::default() }, true, Vec::new())));
+    }
+    if made.is_empty() {
+        return Err(err.unwrap_or(IoError::Empty));
+    }
+    made.sort_by_key(|(i, _)| *i);
+    // A body that failed is left out, so the objects are numbered again.
+    let at: HashMap<usize, usize> = made.iter().enumerate().map(|(k, (i, _))| (*i, k)).collect();
+    let copies =
+        copies.into_iter().filter_map(|(i, c)| Some((*at.get(&i)?, threemf::MeshCopy { of: *at.get(&c.of)?, transform: c.transform }))).collect();
+    Ok((made.into_iter().map(|(_, (object, _, _))| object).collect(), copies, notes))
 }
 
 #[allow(dead_code)]
@@ -2808,8 +2992,9 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
 }
 
 /// A body as a 3MF mesh: welded watertight (T-junctions split), coloured, and with `tagged`
-/// each triangle keeps the B-rep face it came from.
-fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quality: MeshOptions) -> Result<(MeshObject, Vec<String>)> {
+/// each triangle keeps the B-rep face it came from. Also whether welding left no defect to report,
+/// and the notes.
+fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quality: MeshOptions) -> Result<(MeshObject, bool, Vec<String>)> {
     let (m, mut notes) = body_mesh(b, body, quality)?;
     // Faces with colours of their own tag their triangles.
     let paint = b.body.paint();
@@ -2819,7 +3004,9 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         looks.push((f.color, 1.0 - f.opacity));
         by_face.insert(f.face, looks.len() as u32);
     }
+    let meshing = notes.len();
     let (positions, triangles, origin) = weld_for_3mf(b, &m, tagged, &mut notes)?;
+    let clean = notes.len() == meshing;
     let face_of = |t: &u32| m.tri_face.get(*t as usize).copied().unwrap_or(0);
     let tri_looks =
         if looks.is_empty() { Vec::new() } else { origin.iter().map(|t| by_face.get(&(face_of(t) as usize)).copied().unwrap_or(0)).collect() };
@@ -2846,7 +3033,7 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         // Export writes triangles; a fan diagonal is a reader's mark on a polygon's split.
         fan_diagonals: Vec::new(),
     };
-    Ok((object, notes))
+    Ok((object, clean, notes))
 }
 
 /// Which product heads the STEP assembly.
@@ -2943,23 +3130,7 @@ pub fn step_assembly_from(
             children: Vec::new(),
         });
     }
-    let framed: Vec<Option<solidcraft_kernel::Body>> = local
-        .bodies
-        .iter()
-        .map(|b| {
-            if b.body.is_mesh() {
-                return Ok(None);
-            }
-            let base = b.exchange_body()?;
-            match doc.model_body_offset(b) {
-                Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&base, *offset).map(Some),
-                _ => match base {
-                    std::borrow::Cow::Owned(body) => Ok(Some(body)),
-                    std::borrow::Cow::Borrowed(_) => Ok(None),
-                },
-            }
-        })
-        .collect::<std::result::Result<_, _>>()?;
+    let framed = framed_bodies(doc, local)?;
     let owners = doc.model_body_components(local);
     // Check ownership before skipping meshes.
     if root == StepAssemblyRoot::Component && owners.contains(&0) {
@@ -3000,6 +3171,204 @@ pub fn step_assembly_from(
     };
     let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
     Ok((solidcraft_kernel::step_export_products(&products, start, &header)?.into_bytes(), notes))
+}
+
+/// Each body of the model before placing occurrences as a STEP assembly writes it, where that is
+/// not the body itself: a closed surface body as a surface ([`solidcraft_doc::ModelBody::exchange_body`]),
+/// and a body in its component's frame. Mesh bodies are none: the export leaves them out.
+fn framed_bodies(doc: &Document, local: &ModelState) -> Result<Vec<Option<solidcraft_kernel::Body>>> {
+    let framed = local
+        .bodies
+        .iter()
+        .map(|b| {
+            if b.body.is_mesh() {
+                return Ok(None);
+            }
+            let base = b.exchange_body()?;
+            match doc.model_body_offset(b) {
+                Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&base, *offset).map(Some),
+                _ => match base {
+                    std::borrow::Cow::Owned(body) => Ok(Some(body)),
+                    std::borrow::Cow::Borrowed(_) => Ok(None),
+                },
+            }
+        })
+        .collect::<std::result::Result<Vec<_>, solidcraft_kernel::KernelError>>()?;
+    Ok(framed)
+}
+
+/// A body chosen for a STEP export where it is placed: the occurrence ids from the design down
+/// to the placement (empty for the design's own bodies), and the body's index in the model
+/// before placing occurrences.
+pub type ChosenBody = (Vec<u64>, usize);
+
+/// STEP assembly of the bodies `chosen` in a design with components (#31156): as
+/// [`step_assembly`], with only the chosen bodies, and only the occurrences that hold one at
+/// some depth, each with the name `options` gives it ([`StepAssemblyOptions`]). Placements that keep the same bodies
+/// and children share one product, as every placement of a component shares one in
+/// [`step_assembly`]; a placement that keeps other bodies of its component than another one
+/// does gets a product of its own, with the component's name. Each occurrence is placed where
+/// the world shows it ([`Document::posed_local`]).
+///
+/// `chosen` gives each chosen body's name in the design (its world name). Mesh bodies are left
+/// out with a note each, by that name, one for each placement chosen, as in [`step_assembly`].
+/// Nothing chosen is [`IoError::Empty`], as for a STEP of bodies.
+pub fn step_assembly_of(
+    doc: &Document,
+    local: &ModelState,
+    name: &str,
+    chosen: &std::collections::HashMap<ChosenBody, String>,
+    options: StepAssemblyOptions,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let _span = solidcraft_profile::span("io", "step_assembly_of");
+    use solidcraft_kernel::{ExportBody, ExportProduct};
+    // (by world name, so the notes come in one order whatever the map's)
+    let mut picked: Vec<(&solidcraft_doc::ModelBody, &str)> =
+        chosen.iter().filter_map(|((_, i), world)| Some((local.bodies.get(*i)?, world.as_str()))).collect();
+    picked.sort_by(|a, b| a.1.cmp(b.1));
+    if picked.is_empty() {
+        return Err(IoError::Empty);
+    }
+    let (_, notes) = exact_bodies_named(&picked, "STEP")?;
+    let framed = framed_bodies(doc, local)?;
+    let owners = doc.model_body_components(local);
+    let mut children: std::collections::HashMap<u64, Vec<&solidcraft_doc::Occurrence>> = std::collections::HashMap::new();
+    for o in doc.active_occurrences() {
+        children.entry(o.parent).or_default().push(o);
+    }
+    let names: std::collections::HashMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
+    let mut chosen_tree = ChosenTree {
+        doc,
+        local,
+        framed: &framed,
+        owners: &owners,
+        chosen,
+        children: &children,
+        names: &names,
+        products: vec![ExportProduct {
+            name: doc.name.clone(),
+            part_number: doc.metadata.part_number().unwrap_or_default().into(),
+            revision: doc.metadata.revision().unwrap_or_default().into(),
+            bodies: Vec::new(),
+            children: Vec::new(),
+        }],
+        made: std::collections::HashMap::new(),
+        placements: 0,
+        instance_suffix: options.instance_suffix,
+    };
+    let (bodies, inner) = chosen_tree.content(0, &mut Vec::new(), 0)?;
+    let mut products = chosen_tree.products;
+    if let Some(root) = products.first_mut() {
+        root.bodies = bodies.iter().filter_map(|i| chosen_tree_body(local, &framed, *i)).collect::<Vec<ExportBody<'_>>>();
+        root.children = inner;
+    }
+    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
+}
+
+/// A body of the model before placing occurrences as the STEP writer takes it: in its
+/// component's frame ([`step_assembly`]). Mesh bodies are none: the export leaves them out.
+fn chosen_tree_body<'a>(local: &'a ModelState, framed: &'a [Option<solidcraft_kernel::Body>], i: usize) -> Option<solidcraft_kernel::ExportBody<'a>> {
+    let b = local.bodies.get(i)?;
+    if b.body.is_mesh() {
+        return None;
+    }
+    let body = framed.get(i).and_then(Option::as_ref).unwrap_or(&b.body);
+    Some(solidcraft_kernel::ExportBody { name: b.name.clone(), body, color: b.body.color() })
+}
+
+/// A product's chosen bodies (indices in the model before placing) and its children, as
+/// [`solidcraft_kernel::ExportProduct::children`] lists them.
+type ChosenContent = (Vec<usize>, Vec<(usize, solidcraft_doc::Mat, String)>);
+
+/// The walk [`step_assembly_of`] makes of a design's placements, keeping what was chosen.
+struct ChosenTree<'d, 'a> {
+    doc: &'d Document,
+    local: &'a ModelState,
+    framed: &'a [Option<solidcraft_kernel::Body>],
+    owners: &'d [u64],
+    chosen: &'d std::collections::HashMap<ChosenBody, String>,
+    /// The active occurrences placed in each component.
+    children: &'d std::collections::HashMap<u64, Vec<&'d solidcraft_doc::Occurrence>>,
+    names: &'d std::collections::HashMap<u64, &'d str>,
+    products: Vec<solidcraft_kernel::ExportProduct<'a>>,
+    /// The product made for each component with the same content, so placements that keep the
+    /// same bodies and children share it. A child's placement is keyed by its bits.
+    made: std::collections::HashMap<(u64, Vec<usize>, Vec<(usize, [u64; 16], String)>), usize>,
+    /// The placements walked so far, against [`solidcraft_doc::MAX_PLACEMENTS`].
+    placements: usize,
+    /// Whether exported occurrence names keep their `:n` instance suffix.
+    instance_suffix: bool,
+}
+
+impl<'a> ChosenTree<'_, 'a> {
+    /// What the placement `path` of `component` keeps: its chosen bodies, and each occurrence in
+    /// it that keeps something, with the product made for that occurrence's component there.
+    fn content(&mut self, component: u64, path: &mut Vec<u64>, depth: usize) -> Result<ChosenContent> {
+        let bodies: Vec<usize> = self
+            .owners
+            .iter()
+            .enumerate()
+            .filter(|(i, owner)| **owner == component && self.chosen.contains_key(&(path.clone(), *i)))
+            .map(|(i, _)| i)
+            .collect();
+        let mut inner = Vec::new();
+        // (a leaf at the deepest placement the design allows is written: only deeper is refused)
+        if depth > solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            return Err(IoError::Invalid("the design's components are placed too deep to write as a STEP assembly".into()));
+        }
+        let occurrences: Vec<&solidcraft_doc::Occurrence> = self.children.get(&component).cloned().unwrap_or_default();
+        for o in occurrences {
+            // An occurrence that leads back to itself places nothing more.
+            if path.contains(&o.id) {
+                continue;
+            }
+            self.placements += 1;
+            if self.placements > solidcraft_doc::MAX_PLACEMENTS {
+                return Err(IoError::Invalid("the design has more placements than a STEP assembly can hold".into()));
+            }
+            path.push(o.id);
+            let placement = step_placement(&self.doc.posed_local(path, o));
+            let kept = self.content(o.component, path, depth + 1)?;
+            path.pop();
+            if kept.0.is_empty() && kept.1.is_empty() {
+                continue;
+            }
+            let child = self.product(o.component, kept);
+            inner.push((child, placement, step_occurrence_name(self.doc, o, self.instance_suffix)));
+        }
+        Ok((bodies, inner))
+    }
+
+    /// The product for `component` keeping `content`: one already made with the same content,
+    /// else a new one with the component's name.
+    fn product(&mut self, component: u64, (bodies, children): ChosenContent) -> usize {
+        let key_children = children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect();
+        let key = (component, bodies.clone(), key_children);
+        if let Some(made) = self.made.get(&key) {
+            return *made;
+        }
+        let at = self.products.len();
+        let name = self.names.get(&component).map(|n| n.to_string()).unwrap_or_default();
+        // The component's part number and revision, as the whole design's export writes them.
+        let meta = self.doc.components.iter().find(|c| c.id == component).map(|c| &c.metadata);
+        let part_number = meta.and_then(|m| m.part_number()).unwrap_or_default().into();
+        let revision = meta.and_then(|m| m.revision()).unwrap_or_default().into();
+        let bodies = bodies.iter().filter_map(|i| chosen_tree_body(self.local, self.framed, *i)).collect();
+        self.products.push(solidcraft_kernel::ExportProduct { name, part_number, revision, bodies, children });
+        self.made.insert(key, at);
+        at
+    }
+}
+
+/// A placement's numbers as bits, so two placements that are the same number for number are
+/// one key.
+fn mat_bits(m: &solidcraft_doc::Mat) -> [u64; 16] {
+    let mut bits = [0; 16];
+    for (slot, x) in bits.iter_mut().zip(m.iter().flatten()) {
+        *slot = x.to_bits();
+    }
+    bits
 }
 
 /// An occurrence's placement as the STEP writer takes it: its rotation made exact
@@ -3926,6 +4295,17 @@ mod tests {
         assert!(files.obj.contains("\nusemtl Body1\n"), "{}", files.obj);
         assert!(files.mtl.contains("\nnewmtl Body1\n"), "{}", files.mtl);
         assert!(files.mtl.contains("Kd 0.816 0.188 0.188"), "{}", files.mtl);
+        assert!(!files.mtl.contains("no-colour"), "every body has a colour of its own: {}", files.mtl);
+        // A material holds until the next `usemtl`: a body without a colour names one too, or it
+        // would show in the red of the body before it. Without any colour there is no library.
+        let mesh = m.state().bodies[0].mesh();
+        let body = |name, color| ObjBody { name, mesh: &mesh, color };
+        let files = obj_files(&[body("Red", Some([1.0, 0.0, 0.0])), body("Bare", None), body("Plain", None)], "part.mtl");
+        let used: Vec<&str> = files.obj.lines().filter(|l| l.starts_with("o ") || l.starts_with("usemtl ")).collect();
+        assert_eq!(used, ["o Red", "usemtl Red", "o Bare", "usemtl no-colour", "o Plain", "usemtl no-colour"]);
+        assert_eq!(files.mtl, "# SolidCraft material library\nnewmtl no-colour\nKd 0.690 0.729 0.776\nnewmtl Red\nKd 1.000 0.000 0.000\n");
+        let files = obj_files(&[body("Bare", None)], "part.mtl");
+        assert!(files.mtl.is_empty() && !files.obj.contains("usemtl") && !files.obj.contains("mtllib"), "{}", files.obj);
         // The export that writes one file names no material library it cannot write.
         let o = String::from_utf8(export(&st, &[], Format::OBJ, "part").unwrap()).unwrap();
         assert!(!o.contains("mtllib"), "{o}");
@@ -4090,7 +4470,18 @@ mod tests {
         let (stl, _) =
             export_with_parts_noted(&state, &[], &[], Format::STL_BINARY, "t", &Metadata::default(), MeshQuality::default(), None).unwrap();
         assert_eq!(read_stl(&stl).unwrap().len(), read_stl(&alone).unwrap().len(), "only the body that meshed is in the file");
+
+        // The placement whose mesh the part's others would place (#34441): it alone is left out,
+        // and the others are written with a mesh each.
+        let places = [0.0, 50.0, 100.0].map(|x| solidcraft_doc::rigid(Vec3::new(x, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        let mut world = placed_part(pattern_plate_doc(1, 1, false), &places);
+        world.bodies[0].name = "BrokenSliver".into();
+        let (bytes, notes) =
+            export_with_parts_noted(&world, &[], &[], Format::THREE_MF, "t", &Metadata::default(), MeshQuality::default(), None).unwrap();
         test_unmeshable::set(None);
+        assert!(notes.len() == 1 && notes[0].starts_with("BrokenSliver: skipped: meshing failed"), "{notes:?}");
+        let names: Vec<String> = read_3mf(&bytes).unwrap().0.into_iter().map(|o| o.name).collect();
+        assert_eq!(names, [world.bodies[1].name.clone(), world.bodies[2].name.clone()]);
     }
 
     /// #29115 review: a direct caller of the IO exports gets `PlanarFaces::Compact` refused for
@@ -4218,6 +4609,66 @@ mod tests {
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
         assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).is_err());
+    }
+
+    /// An IGES string holds ASCII only (#39408): the export says which body names it changed, and
+    /// bodies whose names differ keep names that differ, a plain name before a changed one.
+    #[test]
+    fn iges_names_the_bodies_it_renames_and_keeps_different_names_different() {
+        let (_, m) = model();
+        let written = |names: &[&str]| {
+            let mut st = (*m.state()).clone();
+            let body = st.bodies[0].clone();
+            st.bodies = names
+                .iter()
+                .map(|name| {
+                    let mut b = body.clone();
+                    b.name = (*name).to_string();
+                    b
+                })
+                .collect();
+            let (bytes, notes) =
+                export_with_parts_noted(&st, &[], &[], Format::IGES, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+            assert!(bytes.is_ascii(), "{names:?}");
+            // Each name property (406 form 15) in the file, its string as written.
+            let data: String = String::from_utf8(bytes).unwrap().lines().filter(|l| l.as_bytes()[72] == b'P').map(|l| l[..64].trim_end()).collect();
+            let in_file: Vec<String> =
+                data.split(';').filter_map(|e| e.strip_prefix("406,1,")).map(|n| n.split_once('H').unwrap().1.to_string()).collect();
+            (in_file, notes)
+        };
+
+        let (names, notes) = written(&["Gehäuse", "底板", "盖板"]);
+        assert_eq!(names, ["Geh_use", "__", "__ (2)"]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        for part in ["3 body names", "`Gehäuse` as `Geh_use`", "`底板` as `__`", "`盖板` as `__ (2)`"] {
+            assert!(notes[0].contains(part), "{part}: {notes:?}");
+        }
+
+        // A body that has the plain name keeps it, wherever it stands, and so does one that has
+        // the numbered name.
+        let (names, notes) = written(&["底板", "__ (2)", "__", "Lid"]);
+        assert_eq!(names, ["__ (3)", "__ (2)", "__", "Lid"]);
+        assert!(matches!(notes.as_slice(), [note] if note.contains("1 body name ") && note.contains("`底板` as `__ (3)`")), "{notes:?}");
+
+        // Bodies that share a name still share it, and plain names are written without a note.
+        assert_eq!(written(&["底板", "盖板", "底板"]).0, ["__", "__ (2)", "__"]);
+        assert_eq!(written(&["Plate", "Plate", "Lid"]), (["Plate", "Plate", "Lid"].map(String::from).to_vec(), Vec::new()));
+
+        // The engine lists a body as left out of the file by the `: skipped: ` in its note, so a
+        // renamed body whose own name holds those words must not read as one, in any note.
+        let (names, notes) = written(&["ä: skipped: a", "ö: skipped: skipped: b", "ü", "é", "底: skipped: c"]);
+        assert_eq!(names[0], "_: skipped: a");
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes.iter().all(|n| !n.contains(": skipped: ")), "{notes:?}");
+
+        // The first note stays short, and every renamed body is named once.
+        let many = ["一", "二", "三", "四", "五"];
+        let (names, notes) = written(&many);
+        assert_eq!(names, ["_", "_ (2)", "_ (3)", "_ (4)", "_ (5)"]);
+        assert!(notes[0].contains("5 body names") && notes[0].contains("and 2 more"), "{notes:?}");
+        for name in many {
+            assert_eq!(notes.iter().filter(|n| n.contains(&format!("`{name}`"))).count(), 1, "{name}: {notes:?}");
+        }
     }
 
     /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the
@@ -4783,6 +5234,149 @@ mod tests {
         assert!(mesh_import_feature(b"PK", "x.3mf").is_err());
         assert!(mesh_import_feature(&[0u8; 84], "x.stl").is_err());
         assert!(is_mesh_path("a.3MF") && is_mesh_path("b.stl") && !is_mesh_path("c.step"));
+    }
+
+    /// The design `doc` with every feature in one component `Part`, placed at each of `places`.
+    fn placed_part(mut doc: Document, places: &[solidcraft_doc::Mat]) -> ModelState {
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        for f in &mut doc.features {
+            f.component = part;
+        }
+        doc.occurrences.iter_mut().find(|o| o.component == part).unwrap().transform = places[0];
+        for m in &places[1..] {
+            doc.add_occurrence(part, 0, *m).unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
+        assert_eq!(world.bodies.len(), places.len());
+        world
+    }
+
+    fn model_part(package: &[u8]) -> String {
+        use std::io::Read as _;
+        let mut xml = String::new();
+        zip::ZipArchive::new(std::io::Cursor::new(package)).unwrap().by_name("3D/3dmodel.model").unwrap().read_to_string(&mut xml).unwrap();
+        xml
+    }
+
+    /// #34441: a filleted, drilled plate placed four times is one mesh, and each placement reads
+    /// back under its own name, closed, with the plate's volume, where its body is. The first
+    /// placement is 9 m away, where an `f32` step is 1/1024 mm: the mesh is written where the
+    /// plate is nearest the origin, so the others are as exact as with a mesh each. A placement in
+    /// another colour, face tags and a file for a slicer keep a mesh per body.
+    #[test]
+    fn a_3mf_writes_a_part_once_and_places_it() {
+        let at = |x: f64, y: f64, z: f64, axis: Vec3, angle: f64| solidcraft_doc::rigid(Vec3::new(x, y, z), Vec3::ZERO, axis, angle);
+        let places = [
+            at(9000.3, -20.0, 5.0, Vec3::Z, 0.7),
+            at(0.0, 0.0, 0.0, Vec3::Z, 0.0),
+            at(120.1, -30.0, 5.0, Vec3::new(0.2, 0.4, 1.0), 1.4),
+            at(-90.0, 60.7, 0.0, Vec3::X, std::f64::consts::PI),
+        ];
+        let mut world = placed_part(pattern_plate_doc(1, 1, false), &places);
+        let write = |world: &ModelState, format, parts_as| {
+            let (bytes, notes) =
+                export_with_parts_as_noted(world, &[], &[], parts_as, format, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+            assert_no_defect_notes(&notes, "placed plate");
+            bytes
+        };
+        // The body of each object is where the design has it, to the rounding of an `f32` at its
+        // own largest coordinate (one rounding per axis turned into another: at most three).
+        let check = |world: &ModelState, bytes: &[u8]| {
+            let (read, warnings) = read_3mf(bytes).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(read.iter().map(|o| &o.name).collect::<Vec<_>>(), world.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+            for (o, b) in read.iter().zip(&world.bodies) {
+                assert_mesh_closed(&o.positions, &o.triangles, false, &o.name);
+                let exact = b.body.exact_bounds().unwrap();
+                let reach = [exact.min, exact.max].into_iter().flat_map(|p| [p.x, p.y, p.z]).fold(0.0, |a: f64, v| a.max(v.abs()));
+                let step = 3.0 * reach * f64::from(f32::EPSILON) / 2.0 + 1e-9;
+                let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+                o.positions.iter().for_each(|p| bounds.add(*p));
+                // A turned plate can reach its box at the rounded edge, so the chord is allowed there.
+                let chord = MeshQuality::Standard.chord(b.body.size());
+                assert!(bounds.min.dist(exact.min) <= step + chord && bounds.max.dist(exact.max) <= step + chord, "{}: {bounds:?} {exact:?}", o.name);
+                // The corners of the solid are vertices of the mesh.
+                for v in &b.body.try_record().unwrap().vertices {
+                    let v = Vec3::new(v.point[0], v.point[1], v.point[2]);
+                    let off = o.positions.iter().map(|p| p.dist(v)).fold(f64::INFINITY, f64::min);
+                    assert!(off <= step, "{}: a corner is {off} mm off, more than {step}", o.name);
+                }
+            }
+            read
+        };
+        let bytes = write(&world, Format::THREE_MF, PartsAs::Components);
+        let xml = model_part(&bytes);
+        assert_eq!((xml.matches("<mesh>").count(), xml.matches("<component ").count(), xml.matches("<item ").count()), (1, 3, 4), "{}", &xml[..600]);
+        let read = check(&world, &bytes);
+        let volume = |o: &MeshObject| -> f64 {
+            let p = |i: u32| o.positions[i as usize] - o.positions[0];
+            o.triangles.iter().map(|t| p(t[0]).dot(p(t[1]).cross(p(t[2]))) / 6.0).sum()
+        };
+        for o in &read {
+            // 30 x 20 x 10, less a hole of radius 3 and the corner a 2 mm fillet takes off 10 mm.
+            let exact = 6000.0 - std::f64::consts::PI * 90.0 - (4.0 - std::f64::consts::PI) * 10.0;
+            assert!((volume(o) - exact).abs() < 0.5, "{}: {}", o.name, volume(o));
+        }
+
+        // Imported, the four are four closed bodies.
+        let f = mesh_import_feature(&bytes, "t.3mf").unwrap();
+        let mut back = Document::new("back");
+        back.add_feature(f.kind, Some(&f.name)).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&back);
+        assert!(model.state().bodies.len() == 4 && model.state().bodies.iter().all(|b| b.body.is_closed_mesh()));
+
+        // A mesh per body: face tags, and what a slicer is sent.
+        for (format, parts_as) in [(Format::THREE_MF_TAGGED, PartsAs::Components), (Format::THREE_MF, PartsAs::OneMesh)] {
+            let bytes = write(&world, format, parts_as);
+            let xml = model_part(&bytes);
+            assert_eq!((xml.matches("<mesh>").count(), xml.matches("<component").count()), (4, 0), "{format:?}");
+            check(&world, &bytes);
+        }
+
+        // Another colour is another mesh; two of the same colour share one.
+        for (k, color) in [(0, [1.0, 0.0, 0.0]), (1, [0.0, 0.0, 1.0]), (3, [1.0, 0.0, 0.0])] {
+            world.bodies[k].body = world.bodies[k].body.clone().with_color(Some(color));
+        }
+        let bytes = write(&world, Format::THREE_MF, PartsAs::Components);
+        assert_eq!(model_part(&bytes).matches("<mesh>").count(), 3);
+        let colors: Vec<_> = check(&world, &bytes).iter().map(|o| o.color).collect();
+        assert_eq!(colors, [Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0]), None, Some([1.0, 0.0, 0.0])]);
+    }
+
+    /// #34441, the reported design: 1,000 placements of a 50 x 40 x 10 box are one mesh and
+    /// 999 objects that place it, not 1,000 meshes, and read back as 1,000 boxes where they are
+    /// placed.
+    #[test]
+    fn a_thousand_placements_of_a_box_are_one_mesh() {
+        let mut doc = Document::new("boxes");
+        let bx = serde_json::json!({
+            "type": "box", "corner": [0.0, 0.0, 0.0], "length": "50", "width": "40", "height": "10", "operation": "new_body",
+        });
+        doc.add_feature(serde_json::from_value(bx).unwrap(), Some("Box")).unwrap();
+        let corner = |k: usize| Vec3::new(60.0 * (k % 25) as f64, 50.0 * (k / 25) as f64, 0.0);
+        let places: Vec<_> = (0..1000).map(|k| solidcraft_doc::rigid(corner(k), Vec3::ZERO, Vec3::Z, 0.0)).collect();
+        let world = placed_part(doc, &places);
+        let write = |parts_as| {
+            let made =
+                export_with_parts_as_noted(&world, &[], &[], parts_as, Format::THREE_MF, "t", &Metadata::default(), MeshQuality::Standard, None);
+            made.unwrap().0
+        };
+        let (bytes, each) = (write(PartsAs::Components), write(PartsAs::OneMesh));
+        let (xml, each_xml) = (model_part(&bytes), model_part(&each));
+        println!("model XML {} bytes (a mesh each: {}), package {} (a mesh each: {})", xml.len(), each_xml.len(), bytes.len(), each.len());
+        assert_eq!((xml.matches("<mesh>").count(), each_xml.matches("<mesh>").count()), (1, 1000));
+        assert_eq!((xml.matches("<triangle ").count() * 1000, xml.matches("<item ").count()), (each_xml.matches("<triangle ").count(), 1000));
+        let (read, warnings) = read_3mf(&bytes).unwrap();
+        assert!(warnings.is_empty() && read.len() == 1000, "{} {warnings:?}", read.len());
+        for (k, (o, b)) in read.iter().zip(&world.bodies).enumerate() {
+            let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+            o.positions.iter().for_each(|p| bounds.add(*p));
+            assert_eq!((&o.name, bounds.min, bounds.max), (&b.name, corner(k), corner(k) + Vec3::new(50.0, 40.0, 10.0)));
+        }
     }
 
     /// Face-tagged 3MF: every triangle carries its B-rep face, every coordinate is the
@@ -5774,3 +6368,44 @@ mod tests {
 pub const BRACKET_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket.FCStd");
 /// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket.FCStd`.
 pub const BRACKET_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket.FCStd");
+
+/// The bracket's file with two drawing views of its Body added to Document.xml, one placed by a
+/// projection group's item.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn bracket_with_drawing_views() -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(BRACKET_FCSTD)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
+        let declared: String = views.iter().zip(3573..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
+        let data: String = views
+            .iter()
+            .map(|(_, n)| {
+                format!(
+                    r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="Bracket"/></LinkList></Property></Properties></Object>"#
+                )
+            })
+            .collect();
+        let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="Bracket"/></ObjectDeps>"#)).collect();
+        let xml = xml
+            .replace(r#"<Objects Count="14" Dependencies="1">"#, r#"<Objects Count="16" Dependencies="1">"#)
+            // The dependencies are listed in the objects' order, before the first of them.
+            .replacen("<Object type=", &format!("{depends}<Object type="), 1)
+            .replace("</Objects>", &format!("{declared}</Objects>"))
+            .replace(r#"<ObjectData Count="14">"#, r#"<ObjectData Count="16">"#)
+            .replace("</ObjectData>", &format!("{data}</ObjectData>"));
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
