@@ -949,8 +949,9 @@ enum Reading {
 /// three circles can stand far out from both. Not when a round goes on past one of them (Rows::goes_on): then the
 /// sphere or torus is the wrong one, two cones are too, and round_beside_bands could not read the round, so the
 /// facets are left as they are. Nor where the mesh shows they are one round after all (made_round): it stands, with
-/// nothing to say. Groups in a supergroup keep its surface. Returns how many groups were parted. Where the sphere or torus holds the corners too, the two are typed ALSO_ROUND, and a torus left whole that
-/// may as well be two bands ALSO_BANDS. `owner` follows.
+/// nothing to say. Groups in a supergroup keep its surface. Returns how many groups were parted. Where the sphere or
+/// torus holds the corners too, the two are typed ALSO_ROUND, and a torus left whole that may as well be two bands
+/// ALSO_BANDS. `owner` follows.
 pub fn part_uneven_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
     let found = par_map(groups.len(), |i| {
         let g = &groups[i];
