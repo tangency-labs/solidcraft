@@ -135,6 +135,14 @@ impl LoopbackKernel {
         Some(made.map(Self::hold_made).map_err(BackendError::from))
     }
 
+    /// [`LoopbackKernel::held`] for a blend and the picks whose edges it removed.
+    #[allow(clippy::type_complexity)]
+    fn held_removing(
+        made: crate::Result<(Body, Vec<solidcore_record::Vec3>)>,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
+        Some(made.map(|(body, gone)| (Self::hold_made(body), gone)).map_err(BackendError::from))
+    }
+
     /// [`LoopbackKernel::held`] for several bodies.
     fn held_each(made: crate::Result<Vec<Body>>) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
         Some(made.map(|bodies| bodies.into_iter().map(Self::hold_made).collect()).map_err(BackendError::from))
@@ -247,11 +255,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         radius: f64,
         turn: solidcraft_kernel_api::FilletTurn,
     ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
-        let (made, gone) = match crate::fillet_removing(Self::own(body)?, edges, radius, turn) {
-            Ok((made, gone)) => (Ok(made), gone),
-            Err(e) => (Err(e), Vec::new()),
-        };
-        Some(Self::held(made)?.map(|b| (b, gone)))
+        Self::held_removing(crate::fillet_removing(Self::own(body)?, edges, radius, turn))
     }
 
     fn fillet_each(
@@ -339,8 +343,13 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map_err(BackendError::from))
     }
 
-    fn fillet_chord(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], chord: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_chord(Self::own(body)?, edges, chord))
+    fn fillet_chord(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        chord: f64,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
+        Self::held_removing(crate::fillet_chord_removing(Self::own(body)?, edges, chord))
     }
 
     fn fillet_g2(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], radius: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -354,12 +363,12 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         radius: f64,
         setbacks: &[(solidcore_record::Vec3, f64)],
         curvature: bool,
-    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
         let own = Self::own(body)?;
-        Self::held(if curvature {
-            crate::fillet_g2_with_g2_corners(own, edges, radius, setbacks)
+        Self::held_removing(if curvature {
+            crate::fillet_g2_with_g2_corners_removing(own, edges, radius, setbacks)
         } else {
-            crate::fillet_g2_corners(own, edges, radius, setbacks)
+            crate::fillet_g2_corners_removing(own, edges, radius, setbacks)
         })
     }
 
@@ -2110,6 +2119,37 @@ mod tests {
             }
         }
         assert!(found > 0, "some faces found");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Many points measured together on a held body (#28832 review) give the faces and
+    /// distances [`Body::face_distances_near`] gives each point alone, and the face a point lies
+    /// on or lies within reach of, as on solidcore's own body, with no record made: points on,
+    /// near and away from the faces of a drilled box, more than one pass's worth.
+    #[test]
+    fn a_held_bodys_faces_at_many_points_are_each_points_own() {
+        use cad_geom::det::DetMath;
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let mut pts: Vec<Vec3> = (0..80)
+            .map(|k: i32| {
+                let (t, d) = (f64::from(k) / 80.0 * std::f64::consts::TAU, [0.0, 1e-9, 1e-4, 0.03, 0.5][k as usize % 5]);
+                Vec3::new(5.0 + (3.0 + d) * t.det_cos(), 5.0 + (3.0 + d) * t.det_sin(), 30.0 * f64::from(k % 7) / 6.0)
+            })
+            .collect();
+        pts.extend([Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0), Vec3::new(0.0, 15.0, 15.0), Vec3::new(5.0, 15.0, 30.01), Vec3::new(50.0, 50.0, 50.0)]);
+        let tol = 0.05;
+        let one: Vec<Vec<(usize, f64)>> = pts.iter().map(|p| held.face_distances_near(*p, tol).unwrap()).collect();
+        assert_eq!(held.face_distances_near_each(&pts, tol, |near| near).unwrap(), one);
+        let at: Vec<Option<usize>> = pts.iter().map(|p| held.face_at_point(*p).unwrap()).collect();
+        let near: Vec<Option<(f64, usize)>> = pts.iter().map(|p| held.face_and_dist_at(*p, tol)).collect();
+        assert_eq!(held.faces_at_points(&pts).unwrap(), at);
+        assert_eq!(held.faces_and_dists_at(&pts, tol).unwrap(), near);
+        assert_eq!(at, drilled.faces_at_points(&pts).unwrap());
+        assert_eq!(near, drilled.faces_and_dists_at(&pts, tol).unwrap());
+        let (on, within) = (at.iter().flatten().count(), near.iter().flatten().count());
+        assert!(on > 20 && within > on && within < pts.len(), "{on} on a face, {within} within reach");
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
