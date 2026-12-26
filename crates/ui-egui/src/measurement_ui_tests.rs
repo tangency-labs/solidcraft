@@ -564,7 +564,12 @@ fn measure_folds_a_flat_faces_second_moments_of_area() {
     assert!(!painted_text(&mut h).iter().any(|s| s.contains("mm⁴")), "folded at first");
     h.step(&json!({"click": {"handle": HEADER}})).unwrap();
     h.frames(3);
-    let text = painted_text(&mut h);
+    let mut text = painted_text(&mut h);
+    // Below the Snap points rows the opened section is longer than the window: its end scrolls in.
+    let body = crate::scenario::rect_of("dialog:body:viewport").unwrap().center();
+    h.call("ui.scroll", json!({"x":body.x,"y":body.y,"delta":-1000}));
+    h.frames(12);
+    text.extend(painted_text(&mut h));
     for want in ["1654.10 mm⁴", "6654.10 mm⁴", "Centroid  10.00 mm, 5.00 mm, 5.00 mm", "X axis  1.0000, 0.0000, 0.0000"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
