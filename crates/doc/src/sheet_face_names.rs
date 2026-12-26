@@ -646,30 +646,44 @@ impl SurfaceSheet {
     /// by its position's setback), as the sheet reports it ([`SheetPart::Rim`]): the nearest
     /// straight edge of the panel's outline parallel to the line, by what made it as
     /// [`rim_edges`] tells it, read from the panel itself (no lay-out). None where no such edge
-    /// is, or nothing says what made it.
+    /// is, or nothing says what made it. Where only the body the sheet was converted from does (the
+    /// rim is on one edge of it and nothing cut it since), by that edge ([`RimEdge::Converted`]).
     pub(crate) fn rim_part_along(&self, panel: usize, origin: Vec2, dir: Vec2, band: f64) -> Option<SheetPart> {
         let r = root(&self.sheet, &self.recipes, panel);
         let key = self.sheet.panels.get(r)?.name.clone();
         let small = (self.thickness * 1e-3).max(1e-6);
         let region = &self.sheet.panels.get(panel)?.region;
-        let outline: Vec<(Vec2, Vec2)> = region
+        // Each with its place in the whole outline, arcs counted too.
+        let outline: Vec<(usize, (Vec2, Vec2))> = region
             .outer
             .segs
             .iter()
-            .filter_map(|s| match *s {
-                Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((a, b)),
+            .enumerate()
+            .filter_map(|(k, s)| match *s {
+                Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((k, (a, b))),
                 _ => None,
             })
             .collect();
         let off = |p: Vec2| (p - origin).cross(dir);
-        let &(a, b) = outline
+        let &(at, (a, b)) = outline
             .iter()
-            .filter(|(a, b)| (off(*a) - off(*b)).abs() <= small && off(*a).abs() <= band + small)
-            .min_by(|x, y| off(x.0).abs().total_cmp(&off(y.0).abs()))?;
-        let edge = match bend_making(&self.sheet, r).or_else(|| contour_bend(&self.sheet, &self.recipes, r)) {
+            .filter(|(_, (a, b))| (off(*a) - off(*b)).abs() <= small && off(*a).abs() <= band + small)
+            .min_by(|(_, x), (_, y)| off(x.0).abs().total_cmp(&off(y.0).abs()))?;
+        let made = match bend_making(&self.sheet, r).or_else(|| contour_bend(&self.sheet, &self.recipes, r)) {
             None => sketch_line(&self.sheet, &self.sketch_curves, r, a, b),
-            Some((an, span)) => edge_of_bend(&self.sheet, &outline, an, span, a, b),
-        }?;
+            Some((an, span)) => {
+                let outline: Vec<(Vec2, Vec2)> = outline.iter().map(|(_, line)| *line).collect();
+                edge_of_bend(&self.sheet, &outline, an, span, a, b)
+            }
+        };
+        let edge = match made {
+            Some(edge) => edge,
+            None => {
+                let origins = self.panel_origins(panel);
+                let [source] = origins.outer.get(at)?.as_deref()? else { return None };
+                RimEdge::Converted { edge: source.edge, faces: source.faces }
+            }
+        };
         Some(SheetPart::Rim { panel: key, edge })
     }
 

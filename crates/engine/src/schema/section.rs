@@ -1,5 +1,5 @@
 //! Section clipping contract. Explicit planes use numerical millimetre coordinates.
-use super::{AxisDir, LengthExpr, Point3, present};
+use super::{AxisDir, LengthExpr, Point3, StringList, present};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -182,4 +182,70 @@ pub struct SectionListResult {
     pub shown: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Measure where a plane cuts the bodies (`inspect.section.measure`), without showing a section.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SectionMeasureParams {
+    /// XY/XZ/YZ, construction name/id, or {origin?,normal}.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Plane")]
+    pub plane: Option<Plane>,
+    /// Signed distance against the plane's normal, in design units or an expression.
+    pub offset: Option<LengthExpr>,
+    /// World coordinate on a named plane's normal axis; mutually exclusive with offset.
+    pub at: Option<LengthExpr>,
+    /// The world bodies to measure, hidden or not (default: the visible bodies the plane cuts).
+    pub bodies: Option<StringList>,
+}
+
+/// What `inspect.section.measure` returns.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionMeasured {
+    /// A point on the plane.
+    pub origin: [f64; 3],
+    /// The plane's unit normal.
+    pub normal: [f64; 3],
+    /// The area of the cut over every body measured.
+    pub area_mm2: f64,
+    /// The bodies measured.
+    pub bodies: Vec<SectionBody>,
+    /// The bodies left out of `area_mm2`, with why.
+    pub unmeasured: Vec<SectionUnmeasured>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One body's section.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionBody {
+    pub body: String,
+    /// The area of its regions, their holes taken away.
+    pub area_mm2: f64,
+    /// The length of every loop of its regions, outer loops and holes.
+    pub perimeter_mm: f64,
+    /// How many separate regions the section has.
+    pub region_count: usize,
+    pub regions: Vec<SectionRegion>,
+}
+
+/// One separate region of a body's section.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionRegion {
+    /// Its area, its holes taken away.
+    pub area_mm2: f64,
+    /// The length of its outer loop and its holes.
+    pub perimeter_mm: f64,
+    /// Its centre of area, in the world (mm).
+    pub centroid: [f64; 3],
+    /// How many holes it has.
+    pub holes: usize,
+}
+
+/// A body `inspect.section.measure` could not measure.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionUnmeasured {
+    pub body: String,
+    pub reason: String,
 }

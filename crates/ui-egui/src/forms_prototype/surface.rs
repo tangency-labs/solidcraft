@@ -27,6 +27,11 @@ pub(super) fn visible_hit(app: &SolveApp, mesh: &Mesh, index: &solidcraft_engine
 
 pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(form) = &app.session.forms_prototype else { return false };
+    let (mesh, index) = live_cad::occlusion(app).unwrap_or((&form.surface.mesh, &form.surface.index));
+    visible_on(app, proj, point, mesh, index)
+}
+/// [`visible`] in front of `mesh`, the Form as drawn.
+pub(super) fn visible_on(app: &SolveApp, proj: &Proj, point: Vec3, mesh: &Mesh, index: &solidcraft_engine::geom::MeshIndex) -> bool {
     if !crate::view_pick::section_keeps(&app.forms_prototype.section, point) {
         return false;
     }
@@ -39,11 +44,7 @@ pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(visibility) = solidcraft_kernel::form_maths::visibility(point, o, d, near, fit, proj.cam.fov > 0.0) else {
         return false;
     };
-    let hit = if let Some((mesh, index)) = live_cad::occlusion(app) {
-        visible_hit(app, mesh, index, o, d)
-    } else {
-        visible_hit(app, &form.surface.mesh, &form.surface.index, o, d)
-    };
+    let hit = visible_hit(app, mesh, index, o, d);
     // Test the exact world point rather than a ray quantized through f32 screen
     // coordinates: a touching support rim must not become a false nearer wall.
     let (context_origin, context_direction, context_depth) = visibility.context_ray();

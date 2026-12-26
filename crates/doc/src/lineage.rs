@@ -63,13 +63,16 @@ pub(crate) enum Operand {
 /// makes the face (`None`: the feature being named); `ordinal` its place, from 1, in the order the
 /// faces made for one part start along its definition (a hole's wall's pieces along its sketch
 /// curve), which numbers the faces of one name nothing around them tells apart (#7990, change 4):
-/// a rank, never a measure.
-#[derive(Clone, Debug, PartialEq)]
+/// a rank, never a measure. `edge`: the faces of the body whose edge the panel the face is on was
+/// bent up from, where the name does not say so (a flange on a converted sheet): they tell the
+/// panels of one feature apart where nothing else does (#38345).
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GrownFace {
     pub role: String,
     pub feature: Option<u64>,
     pub on: Vec<usize>,
     pub across: Vec<usize>,
+    pub edge: Vec<usize>,
     pub ordinal: Option<usize>,
 }
 
@@ -1254,6 +1257,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     };
     for (i, slot) in grown.iter_mut().enumerate() {
         let Some(g) = slot else { continue };
+        g.edge = found(g.edge.as_slice());
         let (on, across) = (found(g.on.as_slice()), found(g.across.as_slice()));
         // After an edge only where both its sides are found. A converted rim with missing
         // source faces must not become an unqualified, apparently exact generated role.
@@ -1336,7 +1340,7 @@ fn sheet_role(
         let cap = SheetPart::Cap { panel: key.to_string(), surface: true };
         if !on(&cap).is_empty() {
             let faces = from.map(|f| on(&f)).filter(|f| !f.is_empty()).unwrap_or_else(|| on(&cap));
-            return Some(GrownFace { role, feature: None, on: faces, across: Vec::new(), ordinal: place });
+            return Some(GrownFace { role, feature: None, on: faces, ordinal: place, ..GrownFace::default() });
         }
         let m = recipe(key)?;
         let (role, faces) = match m {
@@ -1347,7 +1351,11 @@ fn sheet_role(
             PanelMade::Converted { face, .. } if converting => (role, vec![*face]),
             PanelMade::Converted { .. } => (role, on(&SheetPart::Cap { panel: key.to_string(), surface: true })),
         };
-        Some(GrownFace { role, feature: Some(m.feature()), on: faces, across: Vec::new(), ordinal: place })
+        let edge = match m {
+            PanelMade::Bend { edge: Some(rim), .. } => on(rim),
+            _ => Vec::new(),
+        };
+        Some(GrownFace { role, feature: Some(m.feature()), on: faces, edge, ordinal: place, ..GrownFace::default() })
     };
     let side = |surface: bool| if surface { "top" } else { "bottom" };
     match part {
@@ -1358,7 +1366,14 @@ fn sheet_role(
                 // Later builds find the exact prior SheetFace before asking for a new role.
                 if converting {
                     let made = recipe(panel)?;
-                    return Some(GrownFace { role: edge.role(), feature: Some(made.feature()), on: vec![*x], across: vec![*y], ordinal: place });
+                    return Some(GrownFace {
+                        role: edge.role(),
+                        feature: Some(made.feature()),
+                        on: vec![*x],
+                        across: vec![*y],
+                        ordinal: place,
+                        ..GrownFace::default()
+                    });
                 }
                 return None;
             }
@@ -1433,19 +1448,17 @@ fn sheet_role(
                 (true, true) => (Vec::new(), Vec::new()),
             };
             let (a, b) = if a.is_empty() || b.is_empty() { (Vec::new(), Vec::new()) } else { (a, b) };
-            Some(GrownFace { role: "relief".into(), feature: None, on: a, across: b, ordinal: place })
+            Some(GrownFace { role: "relief".into(), feature: None, on: a, across: b, ordinal: place, ..GrownFace::default() })
         }
         SheetPart::Hole { feature, curve } => {
-            Some(GrownFace { role: format!("side:{curve}"), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
+            Some(GrownFace { role: format!("side:{curve}"), feature: Some(*feature), ordinal: place, ..GrownFace::default() })
         }
-        SheetPart::Drill { feature, role } => {
-            Some(GrownFace { role: role.clone(), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
-        }
+        SheetPart::Drill { feature, role } => Some(GrownFace { role: role.clone(), feature: Some(*feature), ordinal: place, ..GrownFace::default() }),
         SheetPart::Bead { feature, curve, face } => {
-            Some(GrownFace { role: format!("{face}:{curve}"), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
+            Some(GrownFace { role: format!("{face}:{curve}"), feature: Some(*feature), ordinal: place, ..GrownFace::default() })
         }
         SheetPart::Perforation { feature } => {
-            Some(GrownFace { role: "perforation".into(), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
+            Some(GrownFace { role: "perforation".into(), feature: Some(*feature), ordinal: place, ..GrownFace::default() })
         }
     }
 }

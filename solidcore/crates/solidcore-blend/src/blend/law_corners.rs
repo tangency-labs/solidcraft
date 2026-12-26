@@ -35,7 +35,8 @@
 //! `SmBrep::SubdivideFaceAtDiscontinuities` and `ReplaceCurve`) and, where a corner dips or
 //! peaks, builds the round there as the union of its balls (`BuildLawCorners`, 7babe17
 //! with 62fcc82 and 58d03ef): each side its piece, the zone at a dip, the crossing at a
-//! peak (the live session's `law_corners`).
+//! peak (the live session's `law_corners`). A round past its faces is built there before it is
+//! trimmed at its creases (not the fork's, tangency-labs/solidcraft#29652).
 //!
 //! Not the fork's (#430): where each piece passes a variable round's definition gate, the
 //! pieces are rounds by their definitions, the law trimmed to each piece
@@ -271,12 +272,30 @@ pub fn find_law_corner_pieces(
     kept: &mut [LawCornerPieces],
     surface: &Surface,
 ) -> Result<Option<usize>> {
+    let found = law_corner_pieces_joined_in(k, kept, surface)?;
+    if let Some(pieces) = found.and_then(|i| kept.get_mut(i)) {
+        pieces.taken = true;
+    }
+    Ok(found)
+}
+
+/// The match of [`find_law_corner_pieces`], the pieces left unmarked (not the fork's,
+/// tangency-labs/solidcraft#29652): which of `kept`, not matched yet, `surface` is joined from.
+///
+/// # Errors
+///
+/// Those of `GetKnots` and `GetDegree`.
+pub fn law_corner_pieces_joined_in(
+    k: &Kernel,
+    kept: &[LawCornerPieces],
+    surface: &Surface,
+) -> Result<Option<usize>> {
     let u_knots = net_joints(k, surface)?;
     // the fork's virtual `GetNaturalUVDomain()`: for a fillet's B-spline surface, its own
     // domain
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let tol = 1.0e-9 * (1.0 + domain.min().x.abs() + domain.max().x.abs());
-    for (i, pieces) in kept.iter_mut().enumerate() {
+    for (i, pieces) in kept.iter().enumerate() {
         if pieces.taken || pieces.joined_ends.len() < 2 {
             continue;
         }
@@ -288,7 +307,6 @@ pub fn find_law_corner_pieces(
             .take(corners)
             .all(|&end| u_knots.iter().any(|&knot| (knot - end).abs() <= tol));
         if same {
-            pieces.taken = true;
             return Ok(Some(i));
         }
     }
@@ -468,6 +486,54 @@ pub fn curve_between(
         copy.reverse_parameterization(k, &natural)?;
     }
     Ok(Some(copy))
+}
+
+// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These two cross a retry that
+// solidcore-ops makes as a second call, which may run on another kernel, so they are kept per
+// thread, as `fillet_standard_solver::touch_circle` keeps its own for the same kind of retry. Only
+// `with_corners_after_the_trim` sets the switch, and it puts it back on return and on a panic; the
+// count only grows and is read as a difference.
+std::thread_local! {
+    /// [`with_corners_after_the_trim`] is running on this thread.
+    static AFTER_THE_TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many times this thread built rounds at their corners before a trim
+    /// ([`rounds_built_before_the_trim`]).
+    static BEFORE_THE_TRIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has built rounds past their faces exactly at their law's corners
+/// before the trim at the creases: a count that only grows. A caller whose blend failed with the
+/// count moved may try it again with the corners built after the trim
+/// ([`with_corners_after_the_trim`]).
+#[must_use]
+pub fn rounds_built_before_the_trim() -> u64 {
+    BEFORE_THE_TRIM.with(std::cell::Cell::get)
+}
+
+/// Count one such build ([`rounds_built_before_the_trim`]).
+pub(crate) fn note_built_before_the_trim() {
+    BEFORE_THE_TRIM.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// `f`, with the rounds past their faces it makes on this thread trimmed at their creases first
+/// and built at their law's corners after, as the rounds on their faces are, and as all were
+/// before tangency-labs/solidcraft#38014.
+pub fn with_corners_after_the_trim<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting before back when dropped: on return and on a panic out of `f` alike.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            AFTER_THE_TRIM.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(AFTER_THE_TRIM.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_corners_after_the_trim`] is running on this thread.
+pub(crate) fn corners_after_the_trim() -> bool {
+    AFTER_THE_TRIM.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
