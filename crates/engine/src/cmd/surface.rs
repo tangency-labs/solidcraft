@@ -8613,6 +8613,31 @@ mod tests {
         assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1);
     }
 
+    /// A plane that crosses another part of the same sheet, clear of the picked edge (#38413). The
+    /// flat U is 8 · 14 + 4 · 10 + 8 · 20 = 312: its short leg ends at z = 16, its long leg at
+    /// z = 10. The short leg extended to z = 13 adds 8 · 3 = 24, and the long leg, which the plane
+    /// crosses, keeps its tip: 336. Turned over (z negated) it is the same.
+    #[test]
+    fn extend_up_to_a_plane_crossing_another_leg_of_the_sheet_keeps_that_leg() {
+        for up in [1.0, -1.0] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+            let points = [[-10.0, 16.0], [-2.0, 16.0], [-2.0, 20.0], [2.0, 20.0], [2.0, 10.0], [10.0, 10.0], [10.0, 30.0], [-10.0, 30.0]]
+                .map(|[x, z]| [x, z * up]);
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "U"}));
+            assert!((area(&s, "U") - 312.0).abs() < 1e-6, "{}", area(&s, "U"));
+            let up_to = json!({"origin": [0.0, 0.0, 13.0 * up], "normal": [0, 0, 1]});
+            run(&mut s, "surface.extend", json!({"body": "U", "edges": [[-6.0, 0.0, 16.0 * up]], "up_to": up_to}));
+            assert!((area(&s, "U") - 336.0).abs() < 1e-6, "{up}: {}", area(&s, "U"));
+            assert_eq!(s.world_state().unwrap().body("U").unwrap().body.face_count(), 1);
+            let bounds = bbox(&s, "U");
+            let (low, high) = if up > 0.0 { (10.0, 30.0) } else { (-30.0, -10.0) };
+            assert!((bounds.min.z - low).abs() < 1e-6 && (bounds.max.z - high).abs() < 1e-6, "{up}: {bounds:?}");
+        }
+    }
+
     /// A plane that crosses the picked edge itself (#38413): the sheet ends on it, longer on one side
     /// and trimmed on the other.
     ///
