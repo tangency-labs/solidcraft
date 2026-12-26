@@ -1369,6 +1369,27 @@ pub(crate) fn matches(names: &Names, index: usize, name: &str) -> Option<Match> 
 /// [`matches`], with the wanted name already read: a name of many faces is compared with each of
 /// them, and reading it once keeps that cheap.
 pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>) -> Option<Match> {
+    matches_as(names, index, name, wanted, false)
+}
+
+/// [`matches_read`] for a colour: a numbered piece (`#2`) is that piece alone, and never one of its
+/// siblings (#34786). A feature's pick has its saved point to choose among the pieces its name can
+/// mean; a colour is drawn on every one of them.
+pub(crate) fn matches_look(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>) -> Option<Match> {
+    matches_as(names, index, name, wanted, true)
+}
+
+/// Whether the numbered piece `name` (`stem`, told apart by `around`) says nothing of the piece
+/// `current`: it has only a number, or `current` is told apart alike and has another number.
+/// `stands_for`: whether a face's stem is the one the stored name has, or another name of it.
+fn another_number(name: &str, stem: &str, around: &[&str], current: &str, stands_for: impl Fn(&str, &str) -> bool) -> bool {
+    use crate::piece_names::{piece_parts, tie_number_str};
+    around.is_empty()
+        || tie_number_str(name).zip(tie_number_str(current)).is_some_and(|(want, has)| want != has)
+            && piece_parts(current).is_some_and(|(s, a)| stands_for(s, stem) && a == around)
+}
+
+fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>, own_number: bool) -> Option<Match> {
     #[cfg(test)]
     COMPARED.with(|n| n.set(n.get() + 1));
     let face = names.faces.get(index)?;
@@ -1439,6 +1460,7 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     if let Some((stem, around)) = crate::piece_names::piece_parts(name)
         && (crate::naming::parent_piece(current).is_some_and(|parent| stands_for(parent, stem))
             || (stands_for(current, stem) && !around.is_empty() && name.ends_with(']')))
+        && !(own_number && another_number(name, stem, &around, current, stands_for))
         && info.is_some_and(|i| {
             around.iter().all(|f| i.bounds.contains(*f) || own.contains(f) || i.bounds.iter().any(|bound| rounds_the_edge(bound, current, f)))
         })
