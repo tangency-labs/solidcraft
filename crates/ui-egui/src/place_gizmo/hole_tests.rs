@@ -1158,3 +1158,43 @@ fn a_recess_leaves_room_for_what_is_below_it_in_the_plate() {
     assert_eq!(size(&mut h, "diameter"), "6.5 mm", "a step above the 5.5 mm where they meet");
     ok(&mut h);
 }
+
+/// The Hole window opened again, with a hole through the middle of the plate that `set` gives its
+/// sizes.
+fn again(h: &mut Harness, set: impl FnOnce(&mut Kind)) {
+    h.app.dialog = None;
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let at = screen(h, MIDDLE);
+    h.step(&json!({"click": at})).unwrap();
+    set(&mut h.app.dialog.as_mut().expect("the Hole window").kind);
+    h.settle();
+}
+
+/// A depth that is worked out from the parameter the pull changes goes with it: the Depth arrow
+/// stands where a typed depth of the new value puts it.
+#[test]
+fn the_depth_arrow_follows_a_pulled_parameter() {
+    let mut h = holed(|_| ());
+    h.app.dialog = None;
+    for (name, value) in [("bore", "6 mm"), ("deep", "bore * 2")] {
+        h.app.run("parameters.add", json!({"name": name, "expression": value})).unwrap();
+    }
+    let deep = |h: &mut Harness, text: &str| {
+        let Some(Kind::Hole { depth, opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a hole's window") };
+        (*depth, opts.all) = (text.into(), false);
+        h.settle();
+        handle_at("arrow2").expect("the Depth arrow")
+    };
+    again(&mut h, |k| {
+        let Kind::Hole { diameter, .. } = k else { return };
+        *diameter = "bore".into();
+    });
+    let was = deep(&mut h, "deep");
+    let out = right(&h);
+    pull(&mut h, "diameter", out);
+    assert_eq!(size(&mut h, "diameter"), "bore = 8 mm");
+    let now = handle_at("arrow2").expect("the Depth arrow");
+    let (typed, before) = (deep(&mut h, "16 mm"), deep(&mut h, "12 mm"));
+    assert!(was.distance(before) < 0.5, "12 mm at first: {was:?} {before:?}");
+    assert!(now.distance(typed) < 0.5 && now.distance(before) > 10.0, "16 mm now: {now:?} {typed:?} {before:?}");
+}

@@ -1768,12 +1768,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         focus |= sizes.held;
         (depth_shown, bore_tip) = (!sizes.no_depth, sizes.bore_tip);
     }
+    let hole_depth = crate::hole_params::depth(&app.session.doc, &d.kind).unwrap_or(0.0);
     if let (Kind::Hole { depth, opts, .. }, Some(n)) = (&mut d.kind, dir) {
-        let l = if opts.all {
-            0.0
-        } else {
-            crate::length_input::eval(&app.session.doc, depth, ValueKind::Length).ok().filter(|v| v.is_finite()).unwrap_or(0.0)
-        };
         let before = depth.clone();
         if depth_shown
             && let Some(tip) = drag_arrow(
@@ -1784,7 +1780,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 base,
                 bs,
                 -n,
-                l,
+                hole_depth,
                 false,
                 egui::Id::unique("sc_manipulator_depth"),
                 half_height,

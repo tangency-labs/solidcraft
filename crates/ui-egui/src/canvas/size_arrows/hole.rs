@@ -201,8 +201,7 @@ fn stand(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, size: &Si
 /// The Depth arrow the window has beside these (`canvas::draw`): its tail and its tip, unless it
 /// points at the viewer.
 fn depth_line(app: &SolveApp, proj: &Proj, d: &Dialog, centre: Vec3, out: Vec3) -> Option<(Pos2, Pos2)> {
-    let Kind::Hole { depth, opts, .. } = &d.kind else { return None };
-    let l = if opts.all { 0.0 } else { crate::length_input::eval(&app.session.doc, depth, ValueKind::Length).ok().filter(|v| v.is_finite())? };
+    let l = crate::hole_params::depth(&app.session.doc, &d.kind)?;
     let (tail, tip) = arrow_ends(centre, -out, l, px_length(proj, app.cam.half_height(), ARROW_STUB), false);
     let (tail, tip) = (proj.to_screen(tail)?, proj.to_screen(tip)?);
     ((tip - tail).length() >= SHORTEST).then_some((tail, tip))

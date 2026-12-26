@@ -152,11 +152,9 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, centre: Vec3, out: Vec3, seen: S
     let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &d.kind else { return Sizes::default() };
     let doc = &app.session.doc;
     let plain = |text: &str, kind: ValueKind| crate::hole_params::plain(doc, &d.kind, text, kind);
-    // The other fields as the parameters pulled so far leave them; one that reads what only the
-    // design itself knows is as it is there.
+    // The other fields as the parameters pulled so far leave them.
     let changed = crate::hole_params::values(doc, &d.kind);
-    let read = |doc: &Document, text: &str, kind: ValueKind| crate::length_input::eval(doc, text, kind).ok().filter(|v| v.is_finite());
-    let eval = |text: &str, kind: ValueKind| changed.as_ref().and_then(|now| read(now, text, kind)).or_else(|| read(doc, text, kind));
+    let eval = |text: &str, kind: ValueKind| crate::hole_params::read(doc, changed.as_ref(), text, kind);
     let length = |text: &str| eval(text, ValueKind::Length).filter(|v| *v > 0.0);
     let mut sizes = Sizes::default();
     let mut add = |key: &'static str, text: &str, mm: Option<f64>, wall: SizeWall, range: Range| {

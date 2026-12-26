@@ -14,9 +14,10 @@
 
 use cad_values::Vec3;
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 
-use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick, len, vec3_of};
+use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick, vec3_of};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
@@ -106,12 +107,15 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], key: usize) -> bool {
 /// tapped hole's tap drill).
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let Kind::Hole { diameter, kind, cb_diameter, cs_diameter, opts, .. } = &d.kind else { return Vec::new() };
+    let doc = &app.session.doc;
+    let changed = crate::hole_params::values(doc, &d.kind);
+    let read = |text: &str, kind: ValueKind| crate::hole_params::read(doc, changed.as_ref(), text, kind);
     let mouth = match kind {
-        1 => len(app, cb_diameter),
-        2 => len(app, cs_diameter),
-        _ => crate::dialogs_hole::bore_diameter(&app.session.doc, diameter, opts, &|e, k| app.session.doc.eval(e, k).ok()).unwrap_or(0.0),
+        1 => read(cb_diameter, ValueKind::Length),
+        2 => read(cs_diameter, ValueKind::Length),
+        _ => crate::dialogs_hole::bore_diameter(doc, diameter, opts, &read),
     };
-    circle(base, n, mouth * 0.5)
+    circle(base, n, mouth.unwrap_or(0.0).abs() * 0.5)
 }
 
 #[cfg(test)]

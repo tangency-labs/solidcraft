@@ -92,6 +92,19 @@ pub(crate) fn values(doc: &Document, k: &Kind) -> Option<Document> {
     Some(now)
 }
 
+/// The field `text`, a value of the kind `kind`, with the parameters as `changed` ([`values`]) has
+/// them; one that reads what only the design itself knows is as it is there.
+pub(crate) fn read(doc: &Document, changed: Option<&Document>, text: &str, kind: ValueKind) -> Option<f64> {
+    let eval = |doc: &Document| crate::length_input::eval(doc, text, kind).ok().filter(|v| v.is_finite());
+    changed.and_then(eval).or_else(|| eval(doc))
+}
+
+/// How deep the window's Depth arrow stands (mm): at the face for a hole through all.
+pub(crate) fn depth(doc: &Document, k: &Kind) -> Option<f64> {
+    let Kind::Hole { depth, opts, .. } = k else { return None };
+    if opts.all { Some(0.0) } else { read(doc, values(doc, k).as_ref(), depth, ValueKind::Length) }
+}
+
 /// The commands that change the parameters, and the window as it is once they have: its fields
 /// name them again. None when no parameter is changed.
 pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Vec<(String, Value)>, Dialog)> {
