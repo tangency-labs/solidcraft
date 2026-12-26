@@ -125,3 +125,101 @@ fn a_round_boss_grown_over_a_feature_keeps_it() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// How deep the plates below are.
+const DEEP: f64 = 10.0;
+
+/// A plate 40 x 40 with its corner at (40, 0) rounded 10, its side at x 40 moved `d`.
+fn plate(d: f64) -> Body {
+    let b = make_box([0.0; 3], [40.0 + d, 40.0, DEEP]).unwrap();
+    corner_rounded(b, [40.0 + d, 0.0, DEEP / 2.0], 10.0)
+}
+
+/// An angle plate with arms 20 wide and 40 long, its inside corner rounded 6, its side at y 20
+/// moved `d`.
+fn angle_plate(d: f64) -> Body {
+    let arm = make_box([0.0; 3], [40.0, 20.0 + d, DEEP]).unwrap();
+    let other = make_box([0.0; 3], [20.0, 40.0, DEEP]).unwrap();
+    let b = joined(arm, other, BooleanOp::Union);
+    corner_rounded(b, [20.0, 20.0 + d, DEEP / 2.0], 6.0)
+}
+
+fn corner_rounded(b: Body, at: [f64; 3], r: f64) -> Body {
+    let edge = solidcore_ops::pick::edges(&b, &[at], 1e-6)
+        .unwrap()
+        .unwrap()[0];
+    blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// `b` with holes drilled through it, each at `(x, y)` with its radius.
+fn drilled(b: Body, holes: &[[f64; 3]]) -> Body {
+    holes.iter().fold(b, |b, &[x, y, r]| {
+        let drill = make_cylinder([x, y, -1.0], r, DEEP + 2.0).unwrap();
+        joined(b, drill, BooleanOp::Subtract)
+    })
+}
+
+/// A side moved with the round on its corner cut in two, or cut off the side, by a hole: the round
+/// goes with the side, and the hole stays (tangency-labs/solidcraft#41611).
+#[test]
+fn a_corner_round_that_a_hole_opens_follows_its_side() {
+    let cases: [(&[[f64; 3]], &[f64]); 5] = [
+        // open to both sides of the round
+        (&[[36.0, 4.0, 3.0]], &[2.0, -1.0]),
+        // moved until the hole is closed again
+        (&[[36.0, 4.0, 3.0]], &[5.0]),
+        // the line where the round meets the moved side is gone
+        (&[[38.0, 8.0, 4.0]], &[2.0, -0.5]),
+        // the line where it meets the other side is gone
+        (&[[32.0, 2.0, 4.0]], &[2.0, -1.0]),
+        // the corner opened by two holes
+        (&[[33.5, 2.0, 1.2], [38.0, 6.5, 1.2]], &[1.0]),
+    ];
+    for (holes, moves) in cases {
+        for &d in moves {
+            let b = moved(drilled(plate(0.0), holes), [40.0, 34.0, 5.0], d).unwrap();
+            let want = drilled(plate(d), holes);
+            same_volume(&format!("{holes:?} moved {d}"), &b, &want);
+        }
+    }
+}
+
+/// The same in an inside corner.
+#[test]
+fn an_inside_corner_round_that_a_hole_opens_follows_its_side() {
+    for hole in [
+        [23.0, 23.0, 2.0],
+        [22.0, 24.0, 3.0],
+        [20.5, 20.5, 4.0],
+        [25.0, 18.5, 2.0],
+    ] {
+        for d in [2.0, -2.0] {
+            let b = moved(drilled(angle_plate(0.0), &[hole]), [36.0, 20.0, 5.0], d).unwrap();
+            let want = drilled(angle_plate(d), &[hole]);
+            same_volume(&format!("{hole:?} moved {d}"), &b, &want);
+        }
+    }
+}
+
+/// Where such a hole cannot be filled and drilled again, the move is refused and the part stays as
+/// it was: the round is never left behind.
+#[test]
+fn a_round_that_cannot_follow_past_its_hole_refuses_the_move() {
+    let rounded_top = || {
+        let b = plate(0.0);
+        let at = [40.0, 34.0, DEEP];
+        corner_rounded(b, at, 2.0)
+    };
+    let hole = [36.0, 4.0, 3.0];
+    let b = drilled(rounded_top(), &[hole]);
+    let order = b.to_record().unwrap().1;
+    let f = b.face_at(&order, [40.0, 34.0, 5.0], 1e-3).unwrap().unwrap();
+    let before = b.volume(1e-10).unwrap();
+    let refused = offset_faces(&b, &order, &[f], 2.0).unwrap_err().to_string();
+    assert!(
+        refused.contains("a hole cuts through the round"),
+        "{refused}"
+    );
+    assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9);
+}

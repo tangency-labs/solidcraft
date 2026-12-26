@@ -1028,6 +1028,20 @@ past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cyl
 an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
 that failing too, the first refusal stands.
 
+**A round that a hole cuts through** (tangency-labs/solidcraft#41611). A hole near a rounded corner
+can open the round from side to side, or take the whole line where it touches the moved face. No
+piece of the round then rolls on two faces, so none is found as a blend that follows, and the move
+left the round behind. `offset_faces/cut_rounds.rs` looks for such a round: a face beside the wall of
+a hole, on a cylinder that touches the moved plane and another plane near it, on the side where the
+two meet. The move is then made on the part with the hole filled, and the hole drilled again where it
+was (`offset_faces/through_holes.rs`). To fill it, an edge the hole cut in two is joined by the line
+or the arc it lies on. A contact line the hole took is laid again as a ruling of the cylinder, from
+one end face to the other. The filled part drilled again must be the part as it was. Where the hole
+cannot be filled so (its rim runs into another round, or a leaning hole through a slanted face), the
+move is refused and the part stays as it was. Two cases still leave the round where it was: a cut
+that is no round hole, and a hole that leaves a strip of the moved side beside the round, which is
+then a face of its own.
+
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane not square to the pull turns about its
 line on the neutral plane until its angle with the pull is its own lean plus the draft angle (a
 side parallel to the pull ends at the draft angle); a cone or cylinder about the
