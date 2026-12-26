@@ -547,10 +547,10 @@ fn commit(k: &mut EndPlate, params: Value, face: bool) {
 /// Undo (`back`) or Redo of the last sketch edit while the editor is open: false when there is
 /// none to take back or again (or a drag is under way), and the key then works as before.
 pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
-    let c = &mut k.canvas;
-    if c.big.drag.is_some() || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
+    if !can_step(k, back) {
         return false;
     }
+    let c = &mut k.canvas;
     let Some((params, face)) = (if back { c.undo.pop() } else { c.redo.pop() }) else { return false };
     let now = (std::mem::replace(&mut k.params, params), std::mem::replace(&mut k.face, face));
     if back { &mut c.redo } else { &mut c.undo }.push(now);
@@ -558,6 +558,13 @@ pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
     c.big.edit = None;
     c.sel = None;
     true
+}
+
+/// Whether [`step`] would take a sketch edit back (`back`) or redo one now.
+pub(crate) fn can_step(k: &EndPlate, back: bool) -> bool {
+    let c = &k.canvas;
+    let current = c.last.as_ref().is_some_and(|(p, f)| *p == k.params && *f == k.face);
+    c.big.drag.is_none() && current && !(if back { &c.undo } else { &c.redo }).is_empty()
 }
 
 /// Close the Edit Plate window, dropping its drag and typed value.
@@ -1291,30 +1298,33 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
 
 /// The Edit Plate window, while it is open: a large sketch of the same plate between the browser
 /// and the editor's dialog, with the prototype's tools, a caption saying what it shows, the plate's
-/// summary and its edge profile. Drawn after the dialog, whose place it takes its own from.
-pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate, can_apply: bool) {
-    let dialog = app.viewport.dialog_rect.filter(|_| k.canvas.window && k.params.get("plate").is_some());
-    let Some(dialog) = dialog else {
+/// summary and its edge profile. Drawn after the dialog, whose place it takes its own from: with
+/// the dialog in its own window (`own_window`, #12266) no card stands in the view, and the window
+/// takes the view's right edge instead.
+pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate, can_apply: bool, own_window: bool) {
+    let dialog = app.viewport.dialog_rect.filter(|_| !own_window);
+    if !k.canvas.window || k.params.get("plate").is_none() || (dialog.is_none() && !own_window) {
         k.canvas.window_rect = None;
         return;
-    };
+    }
     let t = Tokens::get();
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     // Above History, like the dialog (`dialogs::show`).
     let mut bounds = crate::shell::bottom_readout_rect(app, crate::shell::tool_drag_rect(app, vp));
     let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
-    if let Some(browser) = app.shell.browser.filter(|b| app.ui.show_browser && b.right() < dialog.left()) {
+    let right = dialog.map_or(bounds.right(), |dialog| dialog.left());
+    if let Some(browser) = app.shell.browser.filter(|b| app.ui.show_browser && b.right() < right) {
         bounds.min.x = bounds.left().max(browser.right() + gap);
     }
     const MIN: f32 = 240.0;
-    bounds.max.x = (dialog.left() - gap).max(bounds.left());
+    bounds.max.x = (right - gap).max(bounds.left());
     // Room on the window's left for the axis view, which goes there (`Layout::axis_left_of`),
     // unless the window would no longer fit: then the axis view takes its general place.
     let reserve = crate::viewport::axis_view_size(crate::view_gizmo::style(app)) + 2.0 * t.space_4;
     if crate::navigation_bar_view::canvas_caps(app).orbit && bounds.width() - reserve >= MIN {
         bounds.min.x += reserve;
     }
-    // No wider than it is high, against the dialog.
+    // No wider than it is high, against the dialog or the view's edge.
     bounds.min.x = bounds.left().max(bounds.right() - (bounds.height() - gap));
     if !bounds.is_finite() || bounds.width() < MIN || bounds.height() < MIN {
         k.canvas.window_rect = None;

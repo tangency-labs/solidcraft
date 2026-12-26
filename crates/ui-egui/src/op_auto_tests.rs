@@ -497,6 +497,28 @@ fn primitives_and_revolves_join_cut_or_stand_apart() {
     }
 }
 
+/// (#34244) A Box window over a body has chosen Cut; the Undo of that body, with the window still
+/// open, leaves nothing to cut, so the window goes back to New Body and OK makes the box. Fails
+/// without the check for an empty design: the window stayed in Cut, and OK was refused with
+/// "there is no body to cut or intersect".
+#[test]
+fn an_undo_of_the_last_body_sets_the_window_back_to_new_body() {
+    let mut h = cube();
+    h.step(&json!({"start": "solid.sphere"})).unwrap();
+    if let Some(Kind::Primitive { fields, at, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        fields.iter_mut().for_each(|(_, v)| *v = "4 mm".into());
+        *at = Some((Vec3::new(5.0, 5.0, 5.0), Some(Vec3::Z)));
+    }
+    checked(&mut h);
+    assert_eq!(op(&mut h), CUT, "inside the cube");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(bodies(&h).is_empty(), "{:?}", bodies(&h));
+    checked(&mut h);
+    assert_eq!(op(&mut h), NEW, "no body is left to cut");
+    ok(&mut h);
+    assert_eq!(bodies(&h).len(), 1, "{:?}", bodies(&h));
+}
+
 #[test]
 fn a_hand_picked_operation_stays_even_while_the_check_runs() {
     // Picked before the first check is in: that check doesn't undo it.

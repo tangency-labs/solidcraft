@@ -10,6 +10,9 @@ struct NumericEdit {
     text: String,
     edited_at: f64,
     pass: u64,
+    /// The window (viewport) the field is in: its passes count the pause, and its focus map
+    /// holds the field (a dialog in its own window, #34244 review).
+    viewport: egui::ViewportId,
 }
 
 fn numeric_edit_id() -> egui::Id {
@@ -138,15 +141,24 @@ pub fn note_numeric_edit(ui: &egui::Ui, response: &egui::Response, text: Option<
     let ctx = ui.ctx();
     let previous = ctx.data(|data| data.get_temp::<NumericEdit>(numeric_edit_id()));
     if committed || !response.has_focus() || response.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        if previous.as_ref().is_some_and(|edit| edit.id == response.id) {
+        // A field of the same id in another window leaves this window's record alone.
+        if previous.as_ref().is_some_and(|edit| edit.id == response.id && edit.viewport == ctx.viewport_id()) {
             ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
         }
         return;
     }
-    let previous = previous.filter(|edit| edit.id == response.id);
+    // A complete value here ends this window's record, not the unfinished one of a field in another
+    // window, whose focus is its own (#34244 review).
+    let elsewhere = previous.as_ref().is_some_and(|edit| edit.viewport != ctx.viewport_id());
+    let forget = || {
+        if !elsewhere {
+            ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
+        }
+    };
+    let previous = previous.filter(|edit| edit.id == response.id && edit.viewport == ctx.viewport_id());
     let Some(text) = text.or_else(|| previous.as_ref().map(|edit| edit.text.as_str())) else { return };
     if !crate::expressions(ctx).is_some_and(|host| pending_unit(host.as_ref(), text)) {
-        ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
+        forget();
         return;
     }
     let edited_at = if edited {
@@ -156,10 +168,10 @@ pub fn note_numeric_edit(ui: &egui::Ui, response: &egui::Response, text: Option<
     } else {
         // Focusing an existing complete value, or changing it outside text editing, keeps
         // the existing immediate preview behaviour.
-        ctx.data_mut(|data| data.remove::<NumericEdit>(numeric_edit_id()));
+        forget();
         return;
     };
-    let edit = NumericEdit { id: response.id, text: text.to_owned(), edited_at, pass: ctx.cumulative_pass_nr() };
+    let edit = NumericEdit { id: response.id, text: text.to_owned(), edited_at, pass: ctx.cumulative_pass_nr(), viewport: ctx.viewport_id() };
     ctx.data_mut(|data| data.insert_temp(numeric_edit_id(), edit));
 }
 
@@ -169,7 +181,11 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
     let Some(edit) = ctx.data(|data| data.get_temp::<NumericEdit>(numeric_edit_id())) else { return true };
     // The viewport schedules its preview before the dialog draws this pass, so it consumes
     // the previous pass's fields. Also allow a host that schedules after drawing its fields.
-    if ctx.cumulative_pass_nr().saturating_sub(edit.pass) > 1 || !ctx.memory(|m| m.has_focus(edit.id)) {
+    // A field in another window (a dialog in its own window) is read by that window's passes; its
+    // focus is not in this window's map, and the field drops the record itself when it loses it.
+    let here = edit.viewport == ctx.viewport_id();
+    let passes = ctx.cumulative_pass_nr_for(edit.viewport).saturating_sub(edit.pass);
+    if passes > 1 || (here && !ctx.memory(|m| m.has_focus(edit.id))) {
         return true;
     }
     // A queued edit must reach the field before an expired timer, or an Enter in the same
@@ -189,10 +205,26 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
         ctx.request_repaint();
         return false;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+    // A field in another window may still hold a key queued for its next pass: there the timer
+    // path below waits for that pass (#34244 review).
+    if here && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
         return true;
     }
-    let remaining = edit.edited_at + UNIT_PREFIX_PAUSE.as_secs_f64() - ctx.input(|i| i.time);
+    let deadline = edit.edited_at + UNIT_PREFIX_PAUSE.as_secs_f64();
+    // A field in another window: its typing is queued for that window's next pass, which this
+    // window cannot read, so the old text is released only once that window has had a pass at
+    // or after the end of the pause: a key typed before then has reached the field (#34244
+    // review).
+    // A window closed or docked before it read its input runs no more passes, and its host no
+    // longer lists it: only that ends the wait. However late this window's own pass comes, an
+    // open window has still to read what was typed in it (#34244 review).
+    let open = ctx.input(|i| i.raw.viewports.contains_key(&edit.viewport));
+    if !here && open && ctx.input_for(edit.viewport, |i| i.time) < deadline {
+        ctx.request_repaint_of(edit.viewport);
+        ctx.request_repaint_after(UNIT_PREFIX_PAUSE / 10);
+        return false;
+    }
+    let remaining = deadline - ctx.input(|i| i.time);
     if remaining > 0.0
         && let Ok(delay) = std::time::Duration::try_from_secs_f64(remaining)
     {

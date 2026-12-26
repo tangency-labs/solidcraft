@@ -832,6 +832,36 @@ fn end_plate_edit_plate_window_edits_the_same_plate() {
     assert!(!crate::shell::covered(&h.app, over));
 }
 
+/// With the dialog in its own window (#12266) no card stands in the view (#34244 review): Edit
+/// Plate… still opens the large sketch, against the view's right edge; docking the dialog moves it
+/// beside the card, and moving the dialog out again leaves it open. Before, the window took its
+/// place from the card alone, so without one the button showed nothing.
+#[test]
+fn end_plate_edit_plate_window_opens_with_the_dialog_in_its_own_window() {
+    let mut h = editor();
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    let out = |h: &crate::scenario::Harness| h.app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&h.app.dialog_window, d));
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    assert!(out(&h), "the dialog is in its own window");
+    assert_eq!(h.app.viewport.dialog_rect, None, "no card in the view");
+    open_window(&mut h);
+    let (_, open, _) = canvas(&h, "moved out");
+    let alone = open.window_rect.expect("the window is drawn");
+    assert!(open.big.rect.is_some_and(|sketch| alone.contains_rect(sketch)), "with its sketch: {alone:?} {:?}", open.big.rect);
+    assert!(h.app.viewport.rect.is_some_and(|view| view.contains_rect(alone)), "inside the view: {alone:?}");
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    let (beside, card) = (canvas(&h, "docked").1.window_rect.expect("still open"), h.app.viewport.dialog_rect.expect("the card is back"));
+    assert!(!out(&h) && beside.right() <= card.left(), "left of the card: {beside:?} {card:?}");
+    assert!(alone.right() > beside.right() + 0.5 * card.width(), "without the card it takes the view's edge: {alone:?} {beside:?}");
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    assert!(out(&h));
+    assert_eq!(canvas(&h, "moved out again").1.window_rect, Some(alone), "an open window stays open as the dialog moves out");
+}
+
 /// The Edit Plate sketch and the model view each move only for their own input: a pan in the
 /// model leaves the sketch where it is, and a pan in the sketch leaves the model.
 #[test]

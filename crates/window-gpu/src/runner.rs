@@ -42,6 +42,8 @@ use egui_wgpu::{RenderState, WgpuConfiguration};
 /// the same interval for invisible windows: long enough not to busy-loop, short enough that a
 /// viewport command such as `Visible(true)` is applied promptly.
 const HIDDEN_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a window whose surface was refused waits before it is painted, and so configured, again.
+const SURFACE_RETRY: Duration = Duration::from_millis(30);
 
 /// What runs in the main window.
 pub trait App {
@@ -262,6 +264,56 @@ struct Viewport {
     show_after_paint: bool,
     /// The pointer its last UI pass asked for, kept through logic passes.
     pointer: Pointer,
+    /// A child window's pointer button that came after typing in one input batch, with the events
+    /// after it, held for the next pass ([`hold_click_after_typing`]).
+    held: Vec<egui::Event>,
+    /// Its surface has been configured once. Until then the window can show no frame, and its info
+    /// gives no scale ([`Self::note_surface`]).
+    drawable: bool,
+    /// What a child window's last paint showed; a pass that draws the same is not painted
+    /// ([`same_as_painted`]). `None` until it paints, and again when its picture must be redone.
+    painted: Option<Painted>,
+}
+
+/// What a child window's last paint showed ([`Viewport::painted`]).
+struct Painted {
+    shapes: Vec<egui::epaint::ClippedShape>,
+    pixels_per_point: f32,
+    size: winit::dpi::PhysicalSize<u32>,
+}
+
+/// Textures are shared by every window: after a paint that uploaded some, a child window that
+/// draws the same shapes may show a texture that changed, so the other windows' pictures are
+/// forgotten and their next pass paints (#34244 review).
+fn forget_pictures_beside(viewports: &mut ViewportIdMap<Viewport>, id: ViewportId) {
+    for (other, viewport) in viewports.iter_mut() {
+        if *other != id {
+            viewport.painted = None;
+        }
+    }
+}
+
+/// Whether a child window's pass draws what its window already shows: the same shapes at the
+/// same scale and size (#34244). An immediate window (a dialog in its own window) runs in every
+/// pass of its parent, and each paint of it waits for the system's compositor to take a frame,
+/// about 12 ms on Windows, so the main window, orbited beside an unchanged dialog, took 15 ms a
+/// frame instead of 2. A paint callback draws what its shape does not show (the frosted
+/// backdrop), so a pass with one is always painted.
+fn same_as_painted(
+    painted: Option<&Painted>,
+    shapes: &[egui::epaint::ClippedShape],
+    pixels_per_point: f32,
+    size: winit::dpi::PhysicalSize<u32>,
+) -> bool {
+    fn calls_back(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Callback(_) => true,
+            egui::Shape::Vec(shapes) => shapes.iter().any(calls_back),
+            _ => false,
+        }
+    }
+    painted.is_some_and(|p| p.pixels_per_point.to_bits() == pixels_per_point.to_bits() && p.size == size && p.shapes == shapes)
+        && !shapes.iter().any(|s| calls_back(&s.shape))
 }
 
 impl Drop for Viewport {
@@ -322,7 +374,19 @@ impl Viewport {
             repaint_at: Some(Instant::now()),
             show_after_paint: false,
             pointer: Pointer::default(),
+            held: Vec::new(),
+            drawable: false,
+            painted: None,
         }
+    }
+
+    /// Notes whether the window has a surface that takes frames (`ready`), and gives its info the
+    /// window's `scale` once it had one. A window without a scale is not taken for open: a card or
+    /// panel waiting to move into it stays where it is drawn, and its own time limit ends the wait
+    /// (#34244 review). One refusal later on does not close a window that has shown frames.
+    fn note_surface(&mut self, ready: bool, scale: f32) {
+        self.drawable |= ready;
+        self.info.native_pixels_per_point = self.drawable.then_some(scale);
     }
 
     fn ask_repaint(&mut self, when: Instant) {
@@ -385,6 +449,16 @@ impl Shared {
                 settings.clamp_position_to_monitors(zoom, event_loop);
                 viewport.builder = settings.initialize_viewport_builder(zoom, viewport.builder.clone());
                 self.restore = Some(settings);
+            } else if id != ViewportId::ROOT
+                && let Some(position) = viewport.builder.position
+                && !on_a_monitor(position, viewport.builder.inner_size, self.ctx.zoom_factor(), event_loop)
+            {
+                // A place remembered on a monitor since disconnected: the system places the
+                // window instead, so it does not open where nothing shows it. A move to that
+                // place queued before the window existed goes too; other commands stay.
+                let (size, zoom) = (viewport.builder.inner_size, self.ctx.zoom_factor());
+                viewport.builder.position = None;
+                viewport.deferred_commands.retain(|c| !matches!(c, ViewportCommand::OuterPosition(p) if !on_a_monitor(*p, size, zoom, event_loop)));
             } else if id == ViewportId::ROOT
                 && viewport.builder.clamp_size_to_monitor_size.unwrap_or(true)
                 && let Some(size) = viewport.builder.inner_size
@@ -425,6 +499,8 @@ impl Shared {
             // Screen readers: AccessKit attaches to the window while it is still hidden.
             state.init_accesskit(event_loop, &window, self.proxy.clone());
             egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, true);
+            viewport.drawable = false;
+            viewport.note_surface(id == ViewportId::ROOT || self.painter.surface_ready(id), window.scale_factor() as f32);
             let commands = std::mem::take(&mut viewport.deferred_commands);
             // A show or hide asked for before the window existed decides whether it shows after
             // its first frame; the last one counts.
@@ -528,6 +604,11 @@ impl Shared {
                 self.by_window.remove(&window.id());
             }
             viewport.state = None;
+            // Input held for the old window's next pass is not the new window's.
+            viewport.held.clear();
+            viewport.painted = None;
+            // Until the window is made again it has no scale, so no caller takes it for open.
+            viewport.info.native_pixels_per_point = None;
         }
         let kept: ViewportIdSet = self.viewports.keys().copied().filter(|id| !ids.contains(id)).collect();
         self.painter.gc_viewports(&kept);
@@ -539,8 +620,13 @@ impl Shared {
         let viewport = self.viewports.get_mut(&id)?;
         let window = viewport.window.clone()?;
         egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, false);
+        viewport.note_surface(id == ViewportId::ROOT || self.painter.surface_ready(id), window.scale_factor() as f32);
         let state = viewport.state.as_mut()?;
         let mut input = on_clock(state.take_egui_input(&window), self.began);
+        // The main window holds such a click in the app's own input hook, which runs for it alone.
+        if id != ViewportId::ROOT && hold_click_after_typing(&mut viewport.held, &mut input.events) {
+            self.ctx.request_repaint_of(id);
+        }
         input.viewports = infos;
         if let Some(info) = input.viewports.get_mut(&id) {
             *info = viewport.info.clone();
@@ -551,6 +637,7 @@ impl Shared {
     /// Paints `id`'s pass output and applies what it asked of the windows.
     fn finish(&mut self, id: ViewportId, output: egui::FullOutput, clear: [f32; 4], event_loop: Option<&ActiveEventLoop>) {
         let egui::FullOutput { platform_output, textures_delta, shapes, pixels_per_point, viewport_output } = output;
+        let mut uploaded = false;
         if let Some(viewport) = self.viewports.get_mut(&id) {
             viewport.info.events.clear();
             viewport.pending_delta.append(textures_delta);
@@ -560,7 +647,6 @@ impl Shared {
                     Some(event_loop) => state.handle_platform_output_with_event_loop(&window, event_loop, platform_output),
                     None => state.handle_platform_output(&window, platform_output),
                 }
-                let clipped = self.ctx.tessellate(shapes, pixels_per_point);
                 let mut screenshots = Vec::new();
                 viewport.actions.retain(|action| match action {
                     egui_winit::ActionRequested::Screenshot(callback) => {
@@ -569,7 +655,24 @@ impl Shared {
                     }
                     _ => true,
                 });
-                self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut viewport.pending_delta, screenshots, &window);
+                let size = window.inner_size();
+                let child = id != ViewportId::ROOT;
+                let unchanged = child
+                    && screenshots.is_empty()
+                    && viewport.pending_delta.is_empty()
+                    && !viewport.show_after_paint
+                    && same_as_painted(viewport.painted.as_ref(), &shapes, pixels_per_point, size);
+                if !unchanged {
+                    uploaded = !viewport.pending_delta.is_empty();
+                    viewport.painted = child.then(|| Painted { shapes: shapes.clone(), pixels_per_point, size });
+                    let clipped = self.ctx.tessellate(shapes, pixels_per_point);
+                    self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut viewport.pending_delta, screenshots, &window);
+                    // a frame that did not reach the screen leaves the window on its old picture,
+                    // so none is kept and the next pass paints again (#34244 review)
+                    if !self.painter.presented() {
+                        viewport.painted = None;
+                    }
+                }
                 if std::mem::take(&mut viewport.show_after_paint) {
                     let settings = if id == ViewportId::ROOT { self.shown_settings.take() } else { None };
                     if let Some(settings) = &settings {
@@ -590,6 +693,18 @@ impl Shared {
                     state.egui_input_mut().events.extend(event);
                 }
             }
+            // Each paint configures a refused surface again: painted until one is taken.
+            if !viewport.drawable
+                && let Some(window) = viewport.window.clone()
+            {
+                viewport.note_surface(self.painter.surface_ready(id), window.scale_factor() as f32);
+                if !viewport.drawable {
+                    viewport.repaint_at = Some(Instant::now() + SURFACE_RETRY);
+                }
+            }
+        }
+        if uploaded {
+            forget_pictures_beside(&mut self.viewports, id);
         }
         self.apply_viewport_output(viewport_output);
     }
@@ -651,6 +766,10 @@ impl Shared {
                         self.by_window.remove(&window.id());
                     }
                     viewport.state = None;
+                    // Input held for the old window's next pass is not the new window's.
+                    viewport.held.clear();
+                    // No window, no scale: a stale one would read as an open window (#34244 review).
+                    viewport.info.native_pixels_per_point = None;
                     if let Err(error) = pollster::block_on(self.painter.set_window(ids.this, None)) {
                         log::warn!("The window of viewport {:?} could not be let go: {error}", ids.this);
                     }
@@ -665,6 +784,69 @@ impl Shared {
     }
 }
 
+/// Whether a window placed at `position` (its outer corner, in points) and `size` big shows enough
+/// on a connected monitor to be found and moved ([`usable`]).
+fn on_a_monitor(position: egui::Pos2, size: Option<egui::Vec2>, zoom: f32, event_loop: &ActiveEventLoop) -> bool {
+    let monitors: Vec<(egui::Rect, f32)> = event_loop
+        .available_monitors()
+        .map(|monitor| {
+            let (min, size) = (monitor.position(), monitor.size());
+            let rect = egui::Rect::from_min_size(egui::pos2(min.x as f32, min.y as f32), egui::vec2(size.width as f32, size.height as f32));
+            (rect, zoom * monitor.scale_factor() as f32)
+        })
+        .collect();
+    let window = egui::Rect::from_min_size(position, size.unwrap_or(egui::vec2(GRAB, TITLE_BAR)));
+    place_usable(window, &monitors, cfg!(target_os = "macos"))
+}
+
+/// Whether `window` (in points) is [`usable`] on `monitors` (in pixels, each with its scale).
+/// `in_points`: the system places windows in points that run across every screen, as macOS does.
+/// winit makes a monitor's rectangle there from those points times that monitor's own scale, so
+/// each is divided by its own scale and no other. Elsewhere see [`usable_at_every_scale`].
+fn place_usable(window: egui::Rect, monitors: &[(egui::Rect, f32)], in_points: bool) -> bool {
+    if in_points {
+        let own_scale: Vec<egui::Rect> = monitors.iter().map(|&(rect, scale)| rect / scale).collect();
+        usable(window, &own_scale)
+    } else {
+        usable_at_every_scale(window, monitors)
+    }
+}
+
+/// Whether `window` (in points) is [`usable`] on `monitors` (in pixels, each with its scale) at
+/// every scale among them: the system converts the place to pixels with one monitor's scale (the
+/// one under the pointer, or the main one), which may not be the scale of the monitor it lands on,
+/// so a place shown at one scale can lie off every monitor at another (a 2x laptop screen beside
+/// a 1x monitor).
+fn usable_at_every_scale(window: egui::Rect, monitors: &[(egui::Rect, f32)]) -> bool {
+    monitors.iter().all(|&(_, scale)| {
+        let at_scale: Vec<egui::Rect> = monitors
+            .iter()
+            .map(|&(rect, _)| egui::Rect::from_min_max((rect.min.to_vec2() / scale).to_pos2(), (rect.max.to_vec2() / scale).to_pos2()))
+            .collect();
+        usable(window, &at_scale)
+    })
+}
+
+/// The part of a window's top strip that must lie on a monitor, in points: enough to grab it.
+const GRAB: f32 = 48.0;
+/// The height of that strip: the title bar.
+const TITLE_BAR: f32 = 32.0;
+
+/// Whether `window` keeps a grabbable piece of its title bar on one of `monitors`: a window a
+/// little off an edge (an Assistant window at x = -10) keeps its place, one whose title bar lies
+/// on no monitor (a monitor since disconnected) does not. With no monitor reported every place
+/// counts, so a system that lists none keeps the place asked for.
+fn usable(window: egui::Rect, monitors: &[egui::Rect]) -> bool {
+    if monitors.is_empty() {
+        return true;
+    }
+    let bar = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), TITLE_BAR.min(window.height())));
+    monitors.iter().any(|monitor| {
+        let shown = monitor.intersect(bar);
+        shown.width() >= GRAB.min(bar.width()) && shown.height() > 0.0
+    })
+}
+
 /// The largest monitor's size in points (16000 a side if there is none), as eframe clamps a
 /// restored window to.
 fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2 {
@@ -673,6 +855,35 @@ fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2
         largest.max(egui::vec2(size.width, size.height))
     });
     if largest == egui::Vec2::ZERO { egui::Vec2::splat(16000.0) } else { largest }
+}
+
+/// A child window's pointer button after typing in the same input batch (a slow frame) waits for
+/// the next pass, with the events after it, as the app holds one for the main window: egui 0.37
+/// drops a field's focus on a click elsewhere before the field reads the frame's typing, which
+/// lost what was typed (#34244 review). `held` is put back in front first. Returns whether a
+/// button is held now.
+fn hold_click_after_typing(held: &mut Vec<egui::Event>, events: &mut Vec<egui::Event>) -> bool {
+    if !held.is_empty() {
+        let mut queued = std::mem::take(held);
+        queued.append(events);
+        *events = queued;
+    }
+    let typing = |e: &egui::Event| {
+        matches!(
+            e,
+            egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_)
+        )
+    };
+    // The first button after the first typing: a release before the typing does not hide a press
+    // after it (#34244 review).
+    let Some(typed) = events.iter().position(typing) else {
+        return false;
+    };
+    let Some(button) = events.iter().skip(typed).position(|e| matches!(e, egui::Event::PointerButton { .. })) else {
+        return false;
+    };
+    *held = events.split_off(typed.saturating_add(button));
+    true
 }
 
 /// An immediate viewport's pass, run inside its parent's: with its window, painted there;
@@ -809,6 +1020,9 @@ impl Runner<'_> {
     fn recover_device(&mut self) {
         let Some(request) = self.reset.take() else { return };
         let render_state = self.shared.borrow_mut().remake_device(request);
+        for viewport in self.shared.borrow_mut().viewports.values_mut() {
+            viewport.painted = None;
+        }
         let ctx = self.shared.borrow().ctx.clone();
         if let Some(app) = self.app.as_mut() {
             app.device_recreated(&ctx, render_state.as_ref());
@@ -979,6 +1193,11 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         let Some(id) = self.shared.borrow().by_window.get(&window_id).copied() else { return };
         if matches!(event, WindowEvent::RedrawRequested) {
+            // The system may want the picture again (a window uncovered or restored): it is
+            // painted even when its pass draws the same.
+            if let Some(viewport) = self.shared.borrow_mut().viewports.get_mut(&id) {
+                viewport.painted = None;
+            }
             self.paint(event_loop, id);
             return;
         }
@@ -1218,11 +1437,67 @@ fn commands_now(has_window: bool, commands: Vec<ViewportCommand>, deferred: &mut
 
 #[cfg(test)]
 mod tests {
+    /// A child window's click after typing in one batch waits a pass with what follows it, and is
+    /// put back in front next pass; a click with no typing before it, or typing after it, passes
+    /// (#34244 review). Fails without the hold: the click stays in the first pass.
+    #[test]
+    fn a_child_click_after_typing_waits_one_pass() {
+        let text = |t: &str| egui::Event::Text(t.to_owned());
+        let click = egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut held = Vec::new();
+        let mut events = vec![text("7"), click.clone(), text("8")];
+        assert!(super::hold_click_after_typing(&mut held, &mut events));
+        assert_eq!(events, vec![text("7")]);
+        assert_eq!(held, vec![click.clone(), text("8")]);
+        let mut next = vec![text("9")];
+        assert!(!super::hold_click_after_typing(&mut held, &mut next));
+        assert_eq!(next, vec![click.clone(), text("8"), text("9")]);
+        assert!(held.is_empty());
+        let mut plain = vec![click.clone(), text("1")];
+        assert!(!super::hold_click_after_typing(&mut held, &mut plain));
+        assert_eq!(plain.len(), 2);
+        // A release before the typing does not hide the press after it.
+        let release = egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut mixed = vec![release.clone(), text("7"), click.clone()];
+        assert!(super::hold_click_after_typing(&mut held, &mut mixed));
+        assert_eq!(mixed, vec![release, text("7")]);
+        assert_eq!(held, vec![click]);
+    }
+
     use std::time::Duration;
 
     use web_time::Instant;
 
-    use super::{DueRepaint, NewSurface, due_repaint, new_surface, next_to_open, paints_without_redraw_request, throttled_repaint_at};
+    use super::{
+        DueRepaint, NewSurface, Painted, Viewport, ViewportBuilder, ViewportClass, ViewportId, ViewportIdMap, ViewportIdPair, due_repaint,
+        forget_pictures_beside, new_surface, next_to_open, paints_without_redraw_request, same_as_painted, throttled_repaint_at,
+    };
+
+    /// (#34244 review) A window whose surface was refused can show nothing, so it has no scale and
+    /// nobody takes it for open: the dialog's card stays docked until a surface is configured. A
+    /// refusal later on does not close a window that has shown frames. Fails when the scale is
+    /// given with the window, as before: the card moved into a window that stayed blank.
+    #[test]
+    fn a_window_without_a_surface_is_not_open_yet() {
+        let ids = ViewportIdPair::from_self_and_parent(ViewportId::from_hash_of("dialog"), ViewportId::ROOT);
+        let mut viewport = Viewport::new(ids, ViewportClass::Deferred, ViewportBuilder::default(), None);
+        viewport.note_surface(false, 1.5);
+        assert_eq!(viewport.info.native_pixels_per_point, None, "refused: not open");
+        viewport.note_surface(true, 1.5);
+        assert_eq!(viewport.info.native_pixels_per_point, Some(1.5), "configured: open");
+        viewport.note_surface(false, 1.25);
+        assert_eq!(viewport.info.native_pixels_per_point, Some(1.25), "refused once later: still open");
+    }
 
     /// #20963: a pop-out is made with its owner's live window, so the owner's opens first, whatever
     /// order the viewports are listed in. An owner that isn't waiting for a window holds nothing up.
@@ -1239,6 +1514,109 @@ mod tests {
         assert_eq!(next_to_open(&[panel, view], owner_of), 1, "then the view it owns");
         assert_eq!(next_to_open(&[panel], owner_of), 0);
         assert_eq!(next_to_open(&[panel, view], |id| Some(if id == panel { view } else { panel })), 0, "a loop still opens");
+    }
+
+    /// #34244: a child window's pass that draws what it already shows is not painted again; a
+    /// change of a shape, of the scale or of the size is, and so is any pass with a paint
+    /// callback (the frosted backdrop draws what its shape does not show), and the first pass.
+    #[test]
+    fn a_child_window_is_painted_again_only_when_its_picture_changes() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(40.0, 30.0));
+        let dot = |x: f32| egui::epaint::ClippedShape {
+            clip_rect: rect,
+            shape: egui::Shape::circle_filled(egui::pos2(x, 5.0), 2.0, egui::Color32::RED),
+            transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
+        };
+        let size = winit::dpi::PhysicalSize::new(100, 80);
+        let painted = Painted { shapes: vec![dot(5.0)], pixels_per_point: 1.5, size };
+        assert!(same_as_painted(Some(&painted), &[dot(5.0)], 1.5, size));
+        assert!(!same_as_painted(None, &[dot(5.0)], 1.5, size));
+        assert!(!same_as_painted(Some(&painted), &[dot(6.0)], 1.5, size));
+        assert!(!same_as_painted(Some(&painted), &[dot(5.0), dot(6.0)], 1.5, size));
+        assert!(!same_as_painted(Some(&painted), &[dot(5.0)], 2.0, size));
+        assert!(!same_as_painted(Some(&painted), &[dot(5.0)], 1.5, winit::dpi::PhysicalSize::new(101, 80)));
+        let callback = egui::epaint::ClippedShape {
+            clip_rect: rect,
+            shape: egui::Shape::Vec(vec![egui::Shape::Callback(egui::epaint::PaintCallback { rect, callback: std::sync::Arc::new(0_u8) })]),
+            transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
+        };
+        let with_callback = Painted { shapes: vec![callback.clone()], pixels_per_point: 1.5, size };
+        assert!(!same_as_painted(Some(&with_callback), &[callback], 1.5, size));
+    }
+
+    /// A paint that uploads textures forgets every other window's picture, so a child window that
+    /// draws the same shapes over a changed texture is painted again, while the painting window
+    /// keeps its own (#34244 review).
+    #[test]
+    fn an_upload_makes_the_other_windows_paint_again() {
+        let picture = || Some(Painted { shapes: Vec::new(), pixels_per_point: 1.0, size: winit::dpi::PhysicalSize::new(10, 10) });
+        let child = ViewportId::from_hash_of("dialog");
+        let other = ViewportId::from_hash_of("assistant");
+        let mut viewports = ViewportIdMap::default();
+        for id in [ViewportId::ROOT, child, other] {
+            let mut viewport =
+                Viewport::new(ViewportIdPair::from_self_and_parent(id, ViewportId::ROOT), ViewportClass::Immediate, ViewportBuilder::default(), None);
+            viewport.painted = picture();
+            viewports.insert(id, viewport);
+        }
+        forget_pictures_beside(&mut viewports, child);
+        assert!(viewports[&child].painted.is_some(), "the painting window keeps its picture");
+        assert!(viewports[&ViewportId::ROOT].painted.is_none());
+        assert!(viewports[&other].painted.is_none(), "another child window paints its next pass");
+    }
+
+    /// A remembered window place keeps when a grabbable piece of its title bar lies on a monitor,
+    /// even with its corner off the screen (an Assistant window saved at x = -10), and is dropped
+    /// only when the title bar lies on none (a monitor since disconnected) (#34244 review).
+    #[test]
+    fn a_window_place_keeps_while_its_title_bar_can_be_grabbed() {
+        let monitor = [egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))];
+        let at = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(400.0, 600.0));
+        assert!(super::usable(at(-10.0, 100.0), &monitor), "a corner a little off the left edge");
+        assert!(super::usable(at(1880.0 - 400.0 + 360.0, 500.0), &monitor), "80 points of title bar left on the right");
+        assert!(!super::usable(at(2500.0, 100.0), &monitor), "on a second monitor since disconnected");
+        assert!(!super::usable(at(1900.0, 100.0), &monitor), "20 points of title bar cannot be grabbed");
+        assert!(!super::usable(at(100.0, -200.0), &monitor), "title bar above the screen");
+        assert!(super::usable(at(2500.0, 100.0), &[]), "no monitor reported: the place keeps");
+    }
+
+    /// A 2x laptop screen (2880 x 1800 pixels) beside a 1x monitor (1920 x 1080 pixels at
+    /// x = 2880): the place (3000, 100) lies on the monitor when each screen is read at its own
+    /// scale, as the check did before, but the system may open the window at the laptop's scale,
+    /// at pixel x = 6000, on no screen. Only a place shown at every scale keeps (#34244 review).
+    #[test]
+    fn a_remembered_place_keeps_only_when_every_monitor_scale_shows_it() {
+        let at = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(400.0, 300.0));
+        let laptop = (egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2880.0, 1800.0)), 2.0);
+        let monitor = (egui::Rect::from_min_size(egui::pos2(2880.0, 0.0), egui::vec2(1920.0, 1080.0)), 1.0);
+        let own_scale: Vec<egui::Rect> = [laptop, monitor]
+            .iter()
+            .map(|&(r, s)| egui::Rect::from_min_max((r.min.to_vec2() / s).to_pos2(), (r.max.to_vec2() / s).to_pos2()))
+            .collect();
+        assert!(super::usable(at(3000.0, 100.0), &own_scale), "each screen at its own scale: the old check kept it");
+        assert!(!super::usable_at_every_scale(at(3000.0, 100.0), &[laptop, monitor]), "at the laptop's scale it is on no screen");
+        assert!(super::usable_at_every_scale(at(1000.0, 100.0), &[laptop, monitor]), "on the laptop at both scales");
+        assert!(super::usable_at_every_scale(at(2000.0, 100.0), &[laptop, monitor]), "on the monitor at 2x, the laptop at 1x");
+        assert!(super::usable_at_every_scale(at(3000.0, 100.0), &[]), "no monitor reported: the place keeps");
+    }
+
+    /// macOS places windows in points that run across every screen, and winit gives a monitor's
+    /// rectangle as those points times that monitor's own scale (#34244 review). A 1512 x 982 point
+    /// laptop at 2x with a 1920 x 1080 monitor at 1x to its right: a place on the monitor keeps,
+    /// though no screen shows it at the laptop's scale, and one past both screens does not.
+    #[test]
+    fn a_place_on_a_macs_second_screen_is_kept() {
+        let at = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(400.0, 300.0));
+        let laptop = (egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(3024.0, 1964.0)), 2.0);
+        let monitor = (egui::Rect::from_min_size(egui::pos2(1512.0, 0.0), egui::vec2(1920.0, 1080.0)), 1.0);
+        let screens = [laptop, monitor];
+        assert!(super::place_usable(at(2000.0, 100.0), &screens, true), "on the monitor");
+        assert!(!super::place_usable(at(2000.0, 100.0), &screens, false), "elsewhere it must show at the laptop's scale too");
+        assert!(super::place_usable(at(3300.0, 1000.0), &screens, true), "the monitor's far corner still shows enough to grab");
+        assert!(super::place_usable(at(1000.0, 800.0), &screens, true), "on the laptop");
+        assert!(!super::place_usable(at(3500.0, 100.0), &screens, true), "past the monitor");
+        assert!(!super::place_usable(at(1000.0, 1100.0), &screens, true), "below the laptop: its pixels are no points");
+        assert!(super::place_usable(at(3500.0, 100.0), &[], true), "no monitor reported: the place keeps");
     }
 
     /// #24651: a pop-out view window is shown deferred until its window exists, then immediate;

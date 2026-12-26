@@ -69,6 +69,15 @@ pub struct DialogOkParams {}
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DialogOkResult {}
 
+/// `ui.dialog_pop_out` takes nothing: it moves the app's open dialog into its own window, or back.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DialogPopOutParams {}
+
+/// Never produced: headless calls are refused, and the app moves its own dialog.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DialogPopOutResult {}
+
 /// `edit.repeat` takes no parameters: it starts the last tool with its defaults.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

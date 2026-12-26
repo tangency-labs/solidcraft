@@ -454,7 +454,9 @@ impl NativeHostAdapter for DesktopNativeAdapter {
 }
 
 /// Egui knows the viewport's OS window: an immediate viewport can draw in it.
-fn has_os_window(ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
+/// Whether the system has opened `viewport`'s window: it reports a scale for it. Until then an
+/// immediate viewport must not be shown, as eframe cannot call into a window it failed to make.
+pub fn has_os_window(ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
     ctx.input(|input| {
         input.raw.viewports.get(&viewport).and_then(|info| info.native_pixels_per_point).is_some_and(|scale| scale.is_finite() && scale > 0.0)
     })
