@@ -224,34 +224,6 @@ pub fn on_smooth_piece(
     })
 }
 
-/// A record spline `label` kept to the piece of it between the knots nearest a face on either
-/// side across which it is not tangent continuous, as [`on_smooth_piece`] keeps a face's
-/// surface, as the record's spline again ([`spline_record`]): `None` where it is kept as it is
-/// (no crease beside the face, a crease inside it, not a spline). `domain` is the face's box,
-/// within the spline's knots; `within` the box the face's loops lie in (the hull of its pcurves'
-/// control points). For a reader writing a face's record, so that every consumer of the record
-/// reads the piece.
-///
-/// # Errors
-///
-/// Those of [`from_parameters`] and [`on_smooth_piece`].
-pub fn spline_on_smooth_piece(
-    k: &Kernel,
-    label: &Record,
-    domain: [[f64; 2]; 2],
-    within: [[f64; 2]; 2],
-) -> Result<Option<Record>> {
-    if !matches!(label, Record::Spline { .. } | Record::RationalSpline { .. }) {
-        return Ok(None);
-    }
-    let (net, _) = spline(k, label, domain)?;
-    let whole = Surface::from(net.copy());
-    let Some(piece) = smooth_piece(k, &whole, within)? else {
-        return Ok(None);
-    };
-    spline_record(&net.copy_sub_patch(&piece)?).map(Some)
-}
-
 /// The box of the piece of B-spline `surface` between the knots nearest the box `within` on
 /// either side across which the surface is below tangent continuity
 /// ([`Surface::calculate_continuities`]), a crease within `100 SM_EFF_ZERO (1 + |t|)` of

@@ -4589,7 +4589,8 @@ fn control_points(c: &Curve2) -> Vec<[f64; 2]> {
 }
 
 /// Keeps each spline face of `brep` on the piece of its surface between the creases on either
-/// side of it, its box cut to the piece, and returns how many it kept so. A face on one span of a
+/// side of it (the kernel's, and each knot of the degree's multiplicity, [`with_full_knots`]), its
+/// box cut to the piece, and returns how many it kept so. A face on one span of a
 /// spline that turns where the face ends (a corner written with the sides it continues into)
 /// otherwise holds the turn, which is no part of it: the kernel's check refuses a surface creased
 /// in its own domain, and an offset of the face takes its normal at that edge from the span past
@@ -4631,7 +4632,8 @@ pub(crate) fn keep_smooth_pieces(brep: &mut Brep, stated: f64) -> R<usize> {
             continue;
         };
         let Some(hull) = pcurve_hull(&pcurves) else { continue };
-        let Some(creases) = crate::kernel::spline_creases(&face.surface, face.domain)? else { continue };
+        let Some(mut creases) = crate::kernel::spline_creases(&face.surface, face.domain)? else { continue };
+        with_full_knots(&mut creases, &face.surface);
         let Some(piece) = piece_at_edges(&creases, hull) else { continue };
         if creases.iter().zip(piece).all(|((range, _), p)| *range == p) {
             continue;
@@ -4699,6 +4701,34 @@ fn pcurves_count(loops: &[Loop]) -> usize {
             Loop::Vertex { .. } => 0,
         })
         .sum()
+}
+
+/// `creases` with each inner knot of spline `surface` of its degree's multiplicity or more added, in
+/// u and in v: across such a knot the surface is only continuous whatever its points, so a face of
+/// a file beside it is kept to its own piece however little the surface turns there. The kernel's
+/// creases (`calculate_continuities`) read a turn of up to half a degree there as tangent, the
+/// check's tolerance, and an offset across a turn `a` at distance `d` opens a gap of
+/// `2 |d| sin(a / 2)`. A surface tangent there to its numbers' rounding is cut too, so the cut does
+/// not depend on where the body lies. The knots and degrees are the record's (a full knot vector:
+/// `points + degree + 1` knots); a surface whose counts do not agree adds none.
+pub(crate) fn with_full_knots(creases: &mut solidcore::surface::face_surface::Creases, surface: &BSurface) {
+    let (u_knots, v_knots, [nu, nv]) = match surface {
+        BSurface::Spline { u_knots, v_knots, points } => (u_knots, v_knots, [points.len(), points.first().map_or(0, Vec::len)]),
+        BSurface::RationalSpline { u_knots, v_knots, homogeneous } => {
+            (u_knots, v_knots, [homogeneous.len(), homogeneous.first().map_or(0, Vec::len)])
+        }
+        _ => return,
+    };
+    for (([first, last], at), (knots, count)) in creases.iter_mut().zip([(u_knots, nu), (v_knots, nv)]) {
+        let Some(degree) = knots.len().checked_sub(count + 1).filter(|&p| p > 0) else { continue };
+        for run in knots.chunk_by(|a, b| a == b) {
+            let Some(&t) = run.first() else { continue };
+            if run.len() >= degree && t > *first && t < *last && !at.contains(&t) {
+                at.push(t);
+            }
+        }
+        at.sort_by(f64::total_cmp);
+    }
 }
 
 /// The piece `[[u0, u1], [v0, v1]]` of a spline between the creases nearest a face (`creases`,
