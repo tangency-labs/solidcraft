@@ -4404,6 +4404,48 @@ fn first_closing(
     Ok(first.filter(|x| stays.is_none_or(|s| x.abs() < s)))
 }
 
+/// Whether one of the `moved` faces has a corner where five or more flat faces meet by edges of both
+/// kinds. As the face moves, such a corner comes apart into several
+/// (`offset_geometry_creation::flat_corner`).
+fn comes_apart(k: &Kernel, b: &mut Brep, moved: &[FaceId]) -> Result<bool> {
+    let mut seen = BTreeSet::new();
+    for &f in moved {
+        for e in face_edges(b, f)? {
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            for v in [s, t].into_iter().flatten() {
+                let edges = vertex::edges(b, v, None)?;
+                if edges.len() < 5 || !seen.insert(v) {
+                    continue;
+                }
+                let (mut flat, mut convex, mut concave) = (true, false, false);
+                for x in edges {
+                    for g in edge::faces(b, x, None)? {
+                        flat &= consumed::plane(b, g)?.is_some();
+                    }
+                    for u in edge::edgeuses(b, x, None, None)? {
+                        let outer = match crate::topology::edgeuse::p1::face(b, u)? {
+                            Some(g) => crate::topology::face::p2::outer_faceuse(b, g)?,
+                            None => None,
+                        };
+                        if outer.is_some() && crate::topology::edgeuse::p1::faceuse(b, u)? == outer
+                        {
+                            if convex_on_moved(k, b, u)? {
+                                convex = true;
+                            } else {
+                                concave = true;
+                            }
+                        }
+                    }
+                }
+                if flat && convex && concave {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The surface of a moved face as a family of levels, each the surface moved by a distance
 /// along the face's outward normal: a plane ([`consumed::Plane`]), or (#26099) a cylinder,
 /// its axis through `origin` along the unit `axis`, of radius `radius`, whose outward
@@ -4792,9 +4834,19 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         let passes = crate::topology::brep::p1::faces(b, None)?.len();
         let mut left = distance;
-        for _ in 0..passes {
+        let mut corner_apart = false;
+        for _ in 0..=passes {
             k.check_cancelled(OP)?;
-            let Some(step) = first_closing(k, b, &marked_moved(b)?, left, tol)? else {
+            let moved = marked_moved(b)?;
+            // a corner of the moved face that comes apart does so before anything closes: the
+            // faces beside it have one corner each then, and close as any other
+            let step = if !corner_apart && comes_apart(k, b, &moved)? {
+                corner_apart = true;
+                first_closing(k, b, &moved, 2.0 * left, tol)?.map(|closing| 0.5 * closing)
+            } else {
+                first_closing(k, b, &moved, left, tol)?
+            };
+            let Some(step) = step else {
                 break;
             };
             self.move_by(k, b, step, tol)?;

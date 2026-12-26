@@ -4,6 +4,7 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::disallowed_methods // the closed form's oracle, not ops geometry
 )]
 
@@ -121,4 +122,171 @@ fn a_wall_of_a_pocket_with_a_folded_floor_moves() {
     let wall = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
     offset_faces(&b, &order, &[wall.expect("a wall")], -1.5).unwrap();
     is_right(&b, left(1.5));
+}
+
+/// A block whose top and bottom each change slope along one line across its plan.
+struct Folded {
+    /// The plan, counterclockwise, a wall over each edge.
+    plan: Vec<[f64; 2]>,
+    /// The line: the turn of its normal from x, in degrees, and its distance from the origin.
+    line: (f64, f64),
+    /// The top's height on the line and its slopes before and after it; the bottom's.
+    top: [f64; 3],
+    bottom: [f64; 3],
+}
+
+impl Folded {
+    /// How far `p` is past the line.
+    fn past(&self, p: [f64; 2]) -> f64 {
+        let (sine, cosine) = self.line.0.to_radians().sin_cos();
+        p[0] * cosine + p[1] * sine - self.line.1
+    }
+
+    fn body(&self) -> Body {
+        let (sine, cosine) = self.line.0.to_radians().sin_cos();
+        let across = Vec3::new(cosine, sine, 0.0);
+        let upright = Plane {
+            origin: across * self.line.1,
+            x: across,
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let ([top, up, on], [bottom, below, after]) = (self.top, self.bottom);
+        let side = [
+            [-90.0, bottom - 90.0 * below],
+            [0.0, bottom],
+            [90.0, bottom + 90.0 * after],
+            [90.0, top + 90.0 * on],
+            [0.0, top],
+            [-90.0, top - 90.0 * up],
+        ];
+        combine(
+            prism(&Plane::XY, &self.plan, -600.0, 600.0),
+            prism(&upright, &side, -450.0, 450.0),
+            BooleanOp::Intersect,
+        )
+    }
+
+    /// The volume over the plan `plan`: on each side of the line the height is linear, so each
+    /// triangle of that side counts its area times the mean height of its corners.
+    fn volume(&self, plan: &[[f64; 2]]) -> f64 {
+        let mut volume = 0.0;
+        for (sign, slope) in [(-1.0, 1), (1.0, 2)] {
+            let mut piece = Vec::new();
+            for (i, &a) in plan.iter().enumerate() {
+                let b = plan[(i + 1) % plan.len()];
+                let (from, to) = (sign * self.past(a), sign * self.past(b));
+                if from >= 0.0 {
+                    piece.push(a);
+                }
+                if (from >= 0.0) != (to >= 0.0) {
+                    let t = from / (from - to);
+                    piece.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+                }
+            }
+            let height = |p: [f64; 2]| {
+                let slopes = self.top[slope] - self.bottom[slope];
+                self.top[0] - self.bottom[0] + self.past(p) * slopes
+            };
+            let Some(&o) = piece.first() else { continue };
+            for w in piece.windows(2) {
+                let (p, q) = (w[0], w[1]);
+                let twice = (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+                volume += twice / 6.0 * (height(o) + height(p) + height(q));
+            }
+        }
+        volume
+    }
+
+    /// The plan with wall `wall` moved out by `out`.
+    fn moved(&self, wall: usize, out: f64) -> Vec<[f64; 2]> {
+        let n = self.plan.len();
+        let at = |i: usize| self.plan[i % n];
+        let (a, b) = (at(wall), at(wall + 1));
+        let along = [b[0] - a[0], b[1] - a[1]];
+        let long = along[0].hypot(along[1]);
+        // where the wall's new line crosses the line from `p` to `q`
+        let meets = |p: [f64; 2], q: [f64; 2]| {
+            let height =
+                |r: [f64; 2]| ((r[0] - a[0]) * along[1] - (r[1] - a[1]) * along[0]) / long - out;
+            let t = height(p) / (height(p) - height(q));
+            [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]
+        };
+        let mut plan = self.plan.clone();
+        plan[wall] = meets(at(wall + n - 1), a);
+        plan[(wall + 1) % n] = meets(b, at(wall + 2));
+        plan
+    }
+
+    /// Moves wall `wall` out by `out` with Offset Face and checks the volume.
+    fn moves(&self, wall: usize, out: f64) {
+        let b = self.body();
+        is_right(&b, self.volume(&self.plan));
+        let order = b.to_record().unwrap().1;
+        let (p, q) = (self.plan[wall], self.plan[(wall + 1) % self.plan.len()]);
+        let middle = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+        let past = self.past(middle);
+        let height = |z: [f64; 3]| z[0] + past * if past < 0.0 { z[1] } else { z[2] };
+        let z = (height(self.top) + height(self.bottom)) / 2.0;
+        let face = b
+            .face_at(&order, [middle[0], middle[1], z], 1e-3)
+            .unwrap()
+            .expect("a wall");
+        let moved = offset_faces(&b, &order, &[face], out);
+        assert!(moved.is_ok(), "wall {wall} by {out}: {moved:?}");
+        is_right(&b, self.volume(&self.moved(wall, out)));
+    }
+}
+
+/// The top's fold starts in the inside corner of two walls and runs 0.28 degrees off the second,
+/// so five faces meet in the corner, and beside that wall the slope is a strip that is 0.24 wide
+/// at its far end. Moved in, the wall's upright edge rises past the strip's plane to the flat
+/// behind the fold, and past 0.2364 the strip is gone. Before, the edge ended at the strip's plane
+/// and the flat was left hanging over it (109644.970 at 1.5).
+#[test]
+fn a_wall_beside_a_fold_that_starts_in_the_corner_moves_past_the_strip() {
+    let plan = [
+        [0.0, 0.0],
+        [21.073, 0.0],
+        [44.525, -42.486],
+        [44.525, 40.0],
+        [0.0, 40.0],
+    ];
+    let part = Folded {
+        plan: plan.to_vec(),
+        line: (29.18, 18.398_674_443),
+        top: [37.186_137_528, -1.0, 0.0],
+        bottom: [0.0, 0.0, -1.0],
+    };
+    let by_hand = part.volume(&part.moved(1, -1.5));
+    assert!((by_hand - 109_556.592_7).abs() < 1e-3, "{by_hand}");
+    // where the strip's far end closes
+    let gone = 0.236_395_516_111_027_6;
+    for out in [
+        -0.05, -0.23, -gone, -0.3, -0.5, -1.5, -1.641, 0.05, 0.5, 1.5,
+    ] {
+        part.moves(1, out);
+    }
+}
+
+/// The same corner with a ridge in the top and a valley in the bottom, and each of its two walls
+/// moved both ways.
+#[test]
+fn both_walls_beside_a_ridge_that_starts_in_the_corner_move() {
+    let part = Folded {
+        plan: vec![
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [30.0, -25.0],
+            [30.0, 45.0],
+            [0.0, 45.0],
+        ],
+        line: (30.0, 20.0 * 30.0_f64.to_radians().cos()),
+        top: [60.0, 0.4, -0.2],
+        bottom: [0.0, -0.3, 0.5],
+    };
+    for wall in [0, 1] {
+        for out in [-1.5, -0.4, 0.4, 1.5] {
+            part.moves(wall, out);
+        }
+    }
 }

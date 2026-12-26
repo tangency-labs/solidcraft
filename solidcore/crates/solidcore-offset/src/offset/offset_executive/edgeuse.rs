@@ -1637,6 +1637,12 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn note_flat_corner(&mut self, vertex: Handle, sides: Vec<[Point3; 2]>) {
+        if let Object::Topology(Arena::Original, EntityRef::Vertex(v)) = vertex.object {
+            self.inner.flat_corners.insert(v, sides);
+        }
+    }
+
     fn is_kept_pinch(&self, vertex: Handle) -> bool {
         match vertex.object {
             Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {

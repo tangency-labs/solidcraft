@@ -432,6 +432,9 @@ pub struct OffsetExecutive {
     /// a local operation keeps whole, the walls of both sides meeting the face's new surface at
     /// one point (`split_moved_face_pinches`); each offset edge ends there at the vertex's drop.
     pub(super) kept_pinches: BTreeSet<VertexId>,
+    /// Not upstream: the edges, by their ends, that an original vertex comes apart into, a corner of
+    /// five or more flat faces one of which moves (`offset_geometry_creation::flat_corner`).
+    pub(super) flat_corners: BTreeMap<VertexId, Vec<[crate::math::Point3; 2]>>,
     /// The faces of a local operation and the surfaces replacing theirs, in step (the
     /// part of `SmLocalOperationGeometryCreation` the executive reads: `m_vFaces`,
     /// `m_vSurfaces`).
@@ -654,6 +657,7 @@ impl OffsetExecutive {
             open_lens_rings: Vec::new(),
             open_lens_steps: Vec::new(),
             kept_pinches: BTreeSet::new(),
+            flat_corners: BTreeMap::new(),
             local_faces: Vec::new(),
             local_surfaces: Vec::new(),
             crossing_witness_steps: super::p2::CROSSING_WITNESS_STEPS,
@@ -1266,6 +1270,7 @@ impl OffsetExecutive {
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
         self.closed_edgeuses.clear();
+        self.flat_corners.clear();
         self.unreached_edgeuses.clear();
         self.wall_extensions.clear();
         self.walls_cut_through.clear();

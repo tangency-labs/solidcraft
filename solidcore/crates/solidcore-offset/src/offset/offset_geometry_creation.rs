@@ -264,6 +264,7 @@
 //!
 
 mod contact_branches;
+mod flat_corner;
 mod net_cells;
 mod thread_cap_rail;
 mod thread_corner;
@@ -1000,6 +1001,12 @@ pub trait OffsetExecutive<O> {
     fn is_kept_pinch(&self, vertex: O) -> bool {
         let _ = vertex;
         false
+    }
+    /// Not upstream: notes the edges `sides`, by their ends, that original vertex `vertex` comes
+    /// apart into, a corner of flat faces one of which moves ([`flat_corner`]); nothing unless the
+    /// adapter keeps them.
+    fn note_flat_corner(&mut self, vertex: O, sides: Vec<[Point3; 2]>) {
+        let _ = (vertex, sides);
     }
     /// Not upstream (WR-346): whether any inset face's offset collapsed (a convex round
     /// thinner than the wall).
@@ -7015,6 +7022,37 @@ impl OffsetGeometryCreation {
                         periodic_ends.extend(events);
                         continue;
                     }
+                }
+            }
+
+            // Not upstream: where one of five or more flat faces at a corner moves, the corner's
+            // planes tell each edge's end, which can be on a face neither of its own two meets
+            // there ([`flat_corner`]).
+            if executive.is_local_operation() {
+                if let Some(param) = self.end_at_flat_corner(
+                    k,
+                    brep,
+                    executive,
+                    [base_edgeuse, base_edge, base_vertex, curve_3d],
+                )? {
+                    let first = trim_ivl.min();
+                    if i == 1
+                        && (are_same(param, first)
+                            || is_first_trim_point(k, curve_of(brep, curve_3d)?, first, param)?)
+                    {
+                        // closed to that point, as below (#26099)
+                        let point = curve_of(brep, curve_3d)?.evaluate_point(k, first)?;
+                        executive.note_closed_edgeuse(base_edgeuse, point);
+                        return Ok(None);
+                    }
+                    trim_ivl.add_value(param);
+                    if let Some(end) = ends.get_mut(i) {
+                        *end = param;
+                    }
+                    if let Some(cut) = cuts.get_mut(i) {
+                        *cut = true;
+                    }
+                    continue;
                 }
             }
 

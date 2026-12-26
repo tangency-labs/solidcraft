@@ -769,6 +769,10 @@ impl OffsetExecutive {
                             Some(v0) => pinches_an_outline(original, v0)?,
                             None => false,
                         };
+                        // at a corner that comes apart into several, the way from one end of the
+                        // gap to the other can be by one of these
+                        let by_way = self.flat_corner_way(kernel, b, f, [end, start], sv, tol)?;
+                        let to = by_way.unwrap_or(sv);
                         let segment = if end.distance(sv) <= tol && start.distance(sv) > tol {
                             self.close_loop_gap(
                                 kernel,
@@ -780,7 +784,7 @@ impl OffsetExecutive {
                                     at_start: true,
                                     other: this,
                                     v,
-                                    vertex_point: sv,
+                                    vertex_point: to,
                                     tol,
                                     original_vertex: vertex,
                                     pinched,
@@ -799,7 +803,7 @@ impl OffsetExecutive {
                                     at_start: false,
                                     other: next,
                                     v,
-                                    vertex_point: sv,
+                                    vertex_point: to,
                                     tol,
                                     original_vertex: vertex,
                                     pinched,
@@ -864,6 +868,81 @@ impl OffsetExecutive {
             }
         }
         Ok(())
+    }
+
+    /// Not upstream: the first point after the end `at` of a gap in the loop of offset face `f`,
+    /// between `ends`, on the way to its other end along the edges a corner of flat faces came
+    /// apart into (`flat_corners`), all on the face's plane; `None` where no such way runs by
+    /// another point, or the ends are the two of one of these edges.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and of the surface's reads.
+    fn flat_corner_way(
+        &self,
+        kernel: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        ends: [Point3; 2],
+        at: Point3,
+        tol: f64,
+    ) -> Result<Option<Point3>> {
+        if self.flat_corners.is_empty() {
+            return Ok(None);
+        }
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let plane = surface.is_planar(kernel, tol)?;
+        if !plane.is_planar {
+            return Ok(None);
+        }
+        let on_plane = |p: Point3| (p - plane.point).dot(plane.normal).abs() <= tol;
+        let same = |p: Point3, q: Point3| p.distance(q) <= tol;
+        let [a, z] = ends;
+        let (from, goal) = if same(a, at) { (a, z) } else { (z, a) };
+        // the edge the gap opens at is the one that is run on: from the far end to this one
+        for sides in self.flat_corners.values() {
+            let sides: Vec<[Point3; 2]> = sides
+                .iter()
+                .filter(|s| s.iter().all(|&p| on_plane(p)))
+                .copied()
+                .collect();
+            let beside = |p: Point3, not: Point3| -> Vec<Point3> {
+                sides
+                    .iter()
+                    .filter_map(|&[s, t]| {
+                        if same(s, p) {
+                            Some(t)
+                        } else if same(t, p) {
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|&q| !same(q, not))
+                    .collect()
+            };
+            if sides
+                .iter()
+                .any(|&[s, t]| (same(s, from) && same(t, goal)) || (same(t, from) && same(s, goal)))
+            {
+                return Ok(None);
+            }
+            for first in beside(goal, goal) {
+                let (mut before, mut p) = (goal, first);
+                for _ in 0..sides.len() {
+                    if same(p, from) {
+                        return Ok(Some(first));
+                    }
+                    let &[next] = beside(p, before).as_slice() else {
+                        break;
+                    };
+                    (before, p) = (p, next);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// The check of [`OffsetExecutive::remove_closed_faces`]: the offset faces that closed

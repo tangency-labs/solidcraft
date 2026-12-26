@@ -685,6 +685,18 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   (`a_block_lofted_to_a_circle_shells_where_its_walls_turn_out_beside_a_corner`,
   `solidcore-ops/src/offset/tests.rs`). "Inside" is the body's side of the face, not the one its
   surface's normal gives: a loft's walls can stand reversed on their surfaces.
+- **A corner of five or more flat faces** with edges of both kinds comes apart into several when
+  one of its faces moves in a local operation (`offset_geometry_creation/flat_corner.rs`). The body
+  gains or loses the space between the face's two planes, which the planes of the faces beside it
+  that grow bound. So the corner's cone and those planes tell where each edge ends. An edge of the
+  moved face ends at the first of the corner's faces it meets in the plane beside it. Any other
+  edge keeps its end, unless it starts into that space: the new plane cuts it. An edge can so end
+  on a face that neither of its own two meets at the corner. A face whose loop opens there closes
+  along the edges the corner comes apart into (`flat_corner_way`, `step_gaps.rs`). The corner comes
+  apart as soon as the face moves, so where a face at it closes later the move first stops half way
+  there (`comes_apart`, `offset_faces.rs`)
+  (`a_wall_beside_a_fold_that_starts_in_the_corner_moves_past_the_strip`,
+  `solidcore-ops/tests/offset_stepped_corner.rs`).
 - **A wall whose loop crosses itself** (`offset_executive/crossing_loops.rs`,
   `resolve_crossing_loops`) is rebuilt before the merge, which does not cut a loop against
   itself. Where a blind hole breaks into a through hole, the inset of the blind floor can lie
