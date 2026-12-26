@@ -2472,14 +2472,16 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
-            Error::BandFeatureLost { kind, at: [x, y, z] } => {
+            Error::BandFeatureLost { kind, at } => {
+                // rounding only (3.7e-16) reads as 0, not as a coordinate or -0.000
+                let [x, y, z] = at.map(|c| if c.abs() < 1e-9 { 0.0 } else { c });
                 let what = match kind {
                     crate::blend::BandFeatureKind::Hole => "hole",
                     crate::blend::BandFeatureKind::Boss => "boss",
                 };
                 write!(
                     f,
-                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                    "the round would remove the {what} inside its band at ({x:.3}, {y:.3}, {z:.3}), which it cannot keep yet: round it smaller, or make the {what} after the round"
                 )
             }
             Error::Cancelled => write!(f, "cancelled"),

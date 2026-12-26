@@ -80,6 +80,8 @@ pub enum Target {
     InsertDesign,
     /// Model › Edit Sketch: choose an existing sketch when none is uniquely selected.
     EditSketch,
+    /// Assemble › Joint Limits: choose the joint when none, or more than one, is picked (#39151).
+    JointLimits,
     /// Replace Sketch from a design file (#11125): the file's sketches, one of which takes the
     /// place of sketch `sketch`'s contents.
     ReplaceSketchFile {
@@ -979,6 +981,10 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .collect();
             if items.is_empty() { vec![act("ui.editSketch", tr!(app, "ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
         }
+        Target::JointLimits => crate::dialogs_assembly::limit_choices(app)
+            .into_iter()
+            .map(|(id, name)| act(&format!("ui.editJointLimits:{id}"), &name, "joint"))
+            .collect(),
         Target::RestoreView => crate::browser::STANDARD_VIEWS
             .iter()
             .map(|(label, _)| act("ui.restoreView", label, "home").with(json!({"view": label})))
@@ -4223,6 +4229,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::Units
         | Target::InsertDesign
         | Target::EditSketch
+        | Target::JointLimits
         | Target::VisualStyle
         | Target::DragScope
         | Target::RestoreView

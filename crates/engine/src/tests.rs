@@ -2500,6 +2500,7 @@ mod rings_ends_apart_saved;
 mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod ball_post_rim_round_saved;
+mod ball_seam_on_loose_edge;
 mod balls_off_their_seam_saved;
 mod barrel_join;
 mod bent_rod_saved;
@@ -2541,6 +2542,7 @@ mod fillet_ends_on_round_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
+mod fillet_of_a_taken_edge_saved;
 mod fillet_reduce_failed;
 mod fillet_thin_round_end_saved;
 mod flush_join_loft;
@@ -2637,6 +2639,7 @@ mod shell_blind_beside_through_hole_saved;
 mod shell_both_hollow_touching_saved;
 mod shell_corner_slid_saved;
 mod shell_hollow_touching_pocket_saved;
+mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_post_with_a_side_boss;
@@ -15881,33 +15884,42 @@ fn a_design_saved_before_format_14_with_fewer_body_names_opens_and_names_every_b
 /// R21 on the bottom front edge of a 50 x 50 x 20 block overflows the 20 mm front face (its circle
 /// about (y, z) = (21, 21) reaches the top only at y = 21 - sqrt(440)) and goes first; the front
 /// left upright, picked with it, lies wholly in what it removes (every (0, 0, z) is outside that
-/// circle), so it is gone: not rounded, and the feature says so. The block is R21's alone: the
-/// section loses 20 (21 - sqrt(440)) + int_0^sqrt(440) (21 - sqrt(441 - u^2)) du, along 50.
+/// circle). The upright's own round still takes off material the first leaves ((1, 1, 17) is inside
+/// the first's circle and outside the upright's), so it is built too and the feature has nothing to say
+/// (#33887). At y = 21 (1 - sin t) both rounds are c = 21 (1 - cos t) deep, the first along z, the
+/// upright's along x: the block keeps the integral over y of (20 - c) (50 - c) where c < 20, and
+/// 50 * 20 for the 29 beyond.
 #[test]
-fn fillet_edge_removed_by_a_larger_overflowing_round_is_noted() {
+fn a_fillet_keeps_the_round_of_an_edge_its_larger_overflowing_round_removes() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
     let out = run(&mut s, "solid.fillet", json!({"edges": [[25, 0, 0], [0, 0, 10]], "radius": 21, "tangent_chain": false, "name": "Round"}));
-    let w = 440f64.sqrt();
-    let f = 0.5 * (w * (441.0 - w * w).sqrt() + 441.0 * (w / 21.0).det_asin());
-    let lost = 20.0 * (21.0 - w) + 21.0 * w - f;
-    let want = 50.0 * 50.0 * 20.0 - 50.0 * lost;
-    assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
+    let last = (1.0f64 / 21.0).det_acos();
+    let h = last / 4000.0;
+    let kept = |t: f64| {
+        let c = 21.0 * (1.0 - t.det_cos());
+        (20.0 - c) * (50.0 - c) * 21.0 * t.det_cos()
+    };
+    let inner: f64 = (1..4000).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * kept(f64::from(i) * h)).sum();
+    let want = (kept(0.0) + inner + kept(last)) * h / 3.0 + 29.0 * 50.0 * 20.0;
+    assert!((want - 44_263.330_729).abs() < 1e-5, "{want}");
+    assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
     let id = out["feature"].as_u64().unwrap();
-    let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
-    assert_eq!(warning, "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded");
+    assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None);
 }
 
 /// The same block and picks with the other sections (#37674). Each still meets the 20 mm front
 /// face above its top (a curvature-continuous or a corner-G2 round of 21 has the circular round's
 /// contact lines, 21 from the edge; a chord of 21 sqrt(2) across a right angle is 21 from the edge
-/// too), so the upright is gone in all of them, and the feature says so.
+/// too), so the bottom round removes the upright in all of them. A chord's and a corner-G2 round are
+/// this block's circular ones, so the part is the same as with those. A curvature-continuous
+/// upright is not built with the bottom edge's, and the feature says so.
 #[test]
-fn fillet_edge_removed_by_a_larger_overflowing_round_is_noted_for_every_section() {
-    for options in [
-        json!({"type": "chord", "radius": 21.0 * std::f64::consts::SQRT_2}),
-        json!({"type": "curvature", "radius": 21}),
-        json!({"corner": "g2", "radius": 21}),
+fn a_fillet_of_another_section_keeps_the_round_of_an_edge_it_removes() {
+    for (options, both) in [
+        (json!({"type": "chord", "radius": 21.0 * std::f64::consts::SQRT_2}), true),
+        (json!({"type": "curvature", "radius": 21}), false),
+        (json!({"corner": "g2", "radius": 21}), true),
     ] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
@@ -15917,7 +15929,13 @@ fn fillet_edge_removed_by_a_larger_overflowing_round_is_noted_for_every_section(
         let out = run(&mut s, "solid.fillet", params);
         let id = out["feature"].as_u64().unwrap();
         let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
-        assert_eq!(warning, "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded", "{options}");
+        let v = volume(&mut s);
+        if both {
+            assert_eq!(warning, "", "{options}");
+            assert!(rel(v, 44_263.330_729) < 1e-7, "{options}: {v}");
+        } else {
+            assert_eq!(warning, "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded", "{options}");
+        }
     }
 }
 

@@ -2686,6 +2686,8 @@ pub struct CombReading {
     /// Each comb's teeth as (foot, tip), in world coordinates.
     pub teeth: Vec<Vec<[Vec3; 2]>>,
     curves: Vec<(String, f64)>,
+    /// Where two of the curves meet end to end.
+    joins: Vec<schema::sketch_inspect::CurveJoin>,
     pub issues: Vec<CombIssue>,
     notice: std::sync::atomic::AtomicBool,
 }

@@ -524,7 +524,7 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
         }
     }
     const LIMIT_ON_DISK: &str = " MB, over the ";
-    const LIMIT_SUFFIX: &str = " MB \"Largest file to open\" limit:";
+    const LIMIT_SUFFIX: &str = " MB design file limit.";
     if let Some(rest) = text.strip_prefix("Saved, but the design is ")
         && let Some((size, rest)) = rest.split_once(LIMIT_ON_DISK)
         && let Some((limit, after)) = rest.split_once(LIMIT_SUFFIX)
@@ -549,7 +549,8 @@ fn save_limit_guidance(locale: Locale, after: &str) -> String {
     if after.is_empty() {
         return String::new();
     }
-    const DESKTOP: &str = " Raise the limit in Preferences > General > Largest file to open, or start SolidCraft with --max-file-size (for example --max-file-size 2GB).";
+    const DESKTOP: &str =
+        " Raise the limit in Preferences > General > File size limits, or start SolidCraft with --max-file-size (for example --max-file-size 2GB).";
     const WEB_TAB: &str = " the web app can't open larger files: a browser tab can't hold them";
     const WEB_DESKTOP: &str = " The web app can't open larger files; the desktop app can raise the limit.";
     if let Some(rest) = after.strip_prefix(DESKTOP) {
@@ -1415,7 +1416,7 @@ mod tests {
             "Model cache not saved: feature Fillet {1} has an error; opening this design will rebuild its model.",
             "Model cache saved partially: feature Fillet {1} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
             "Model cache saved partially: 3 features with errors (including Fillet {1}) were left out of the cache; opening this design will re-evaluate only those features.",
-            "Saved, but the design is 12 MB, over the 10 MB \"Largest file to open\" limit: Raise the limit in Preferences > General > Largest file to open, or start SolidCraft with --max-file-size (for example --max-file-size 2GB).",
+            "Saved, but the design is 12 MB, over the 10 MB design file limit. Raise the limit in Preferences > General > File size limits, or start SolidCraft with --max-file-size (for example --max-file-size 2GB).",
             "Design saved. Reopening it requires a higher file-size limit for its unpacked contents. The web app can't open larger files; the desktop app can raise the limit.",
         ];
         for message in messages {

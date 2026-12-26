@@ -5249,6 +5249,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
         "rib-end-fill-31260".hash(&mut h);
+        // So do those with an end drawn on a round wall, which touched it along one line
+        // (#29931).
+        "rib-end-on-wall-29931".hash(&mut h);
         if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
@@ -20997,15 +21000,23 @@ pub(super) fn axis_state<'a>(doc: &Document, st: &'a ModelState, comp: u64, axis
 }
 
 /// A world line through `origin` along `dir` in the sketch's plane coordinates, or an error when it
-/// does not lie in the sketch plane.
+/// does not lie in the sketch plane. An axis within [`REVOLVE_AXIS_TILT`] of the plane, or an
+/// origin within [`REVOLVE_AXIS_TILT`] mm of it, counts as lying in it and is projected into it:
+/// geometry converted from a mesh or carried through a design carries that much noise (#37140).
 fn line_in_sketch_plane(ss: &SolvedSketch, origin: Vec3, dir: Vec3) -> Result<(Vec2, Vec2)> {
     let pl = &ss.plane;
     let d = dir.normalized().ok_or_else(|| DocError::Invalid("revolve axis has no direction".into()))?;
-    if d.dot(pl.normal()).abs() > 1e-9 || pl.height(origin).abs() > 1e-6 {
+    if d.dot(pl.normal()).abs() > REVOLVE_AXIS_TILT || pl.height(origin).abs() > REVOLVE_AXIS_TILT {
         return Err(DocError::Invalid("the revolve axis does not lie in the sketch plane".into()));
     }
     Ok((pl.to_local(origin), Vec2::new(d.dot(pl.x), d.dot(pl.y))))
 }
+
+/// How far off the sketch plane a revolve axis may still count as lying in it: the tilt in radians
+/// (as a sine) and the origin's height in mm, a modelling tolerance like the rotation noise a
+/// composed frame carries (`ROTATION_TOLERANCE`), far above float noise and far below anything a
+/// user could mean (#37140).
+const REVOLVE_AXIS_TILT: f64 = 1e-5;
 
 /// A construction point `name` of the timeline so far, as evaluated, in the frame `frame` places
 /// in the world: the frame a sketch is evaluated in, its component's placement or the placement
@@ -42511,18 +42522,33 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             _ => vec![String::new(); pts.len()],
         };
         let own = ModelState { bodies: st.bodies.iter().filter(|b| doc.model_body_component(b) == comp).cloned().collect(), ..ModelState::default() };
-        let mut names: Vec<String> = on_named
-            .into_iter()
-            .zip(&pts)
-            .enumerate()
-            .map(|(slot, (name, p))| {
-                if !name.is_empty() {
-                    return name;
+        let mut names = on_named;
+        // A point left unnamed is named on its own component's bodies, then on every body: each
+        // in one call for all such points (#28832), as each point is named on its own.
+        for scope in [&own, st] {
+            let open: Vec<(usize, Vec3)> = names
+                .iter()
+                .zip(&pts)
+                .enumerate()
+                .filter(|(slot, (name, _))| name.is_empty() && !kind.thread_face_slot(*slot))
+                .map(|(slot, (_, p))| (slot, *p))
+                .collect();
+            if open.is_empty() {
+                continue;
+            }
+            let at: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
+            for ((slot, _), name) in open.into_iter().zip(crate::naming::face_names_at(scope, &at)) {
+                if let Some(slot) = names.get_mut(slot) {
+                    *slot = name;
                 }
-                let name = slot_face_name(kind, slot, &own, *p);
-                if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
-            })
-            .collect();
+            }
+        }
+        for (slot, (name, p)) in names.iter_mut().zip(&pts).enumerate() {
+            if name.is_empty() && kind.thread_face_slot(slot) {
+                let own_name = slot_face_name(kind, slot, &own, *p);
+                *name = if own_name.is_empty() { slot_face_name(kind, slot, st, *p) } else { own_name };
+            }
+        }
         // Offset Faces on every piece of a split face names the face itself, so the list follows
         // it when an edit changes its pieces (#29170).
         if matches!(kind, FeatureKind::OffsetFace { .. }) {
