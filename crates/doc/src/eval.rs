@@ -330,6 +330,22 @@ mod plane_surely_new_tests {
         assert!(!has_a_new_surface(&block, &block, &[]));
     }
 
+    /// A Combine's check for tools clear of the target measures the target's exact box only for
+    /// a tool that may be clear: on a body with many curved faces that costs minutes (#18821).
+    #[test]
+    fn a_combine_measures_its_target_only_for_a_tool_that_may_be_clear() {
+        let solid = |min: Vec3, max: Vec3| kernel::box_solid(min, max).unwrap();
+        let target = ModelBody::new("Base".to_string(), solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)), 0);
+        let tool = |x: f64| Traced::unnamed(solid(Vec3::new(x, 10.0, 10.0), Vec3::new(x + 10.0, 20.0, 30.0)));
+        let names = ["A".to_string(), "B".to_string()];
+        for op in [Operation::Cut, Operation::Intersect] {
+            assert_eq!(tools_clear_note(&target, &names, &[tool(-5.0), tool(15.0)], op, "Base"), None);
+            assert!(!target.body.has_cached_exact_bounds(), "no tool can be clear, yet the target was measured");
+        }
+        let note = tools_clear_note(&target, &names, &[tool(15.0), tool(60.0)], Operation::Cut, "Base");
+        assert_eq!(note.as_deref(), Some("1 of the 2 tools lies clear of `Base` and cuts nothing from it: `B`"));
+    }
+
     /// Hints only order the comparisons ([`has_a_new_surface`]): with no hints, with each
     /// face's own face, with every face pointed at face 0, or at faces past the end, the answers
     /// are the same, for cuts that leave new planes, a new cylinder, or nothing new.
@@ -2011,10 +2027,14 @@ fn overrun_thread(depth: f64, first: f64, end: f64, walls: &[(f64, f64, Vec3)], 
 /// ends are the sketch's own report ([`SolvedSketch::ends`]).
 pub(crate) fn no_closed_profiles(ss: &SolvedSketch) -> DocError {
     const NAMED: usize = 4;
-    // (a coordinate a hair below zero reads 0, not -0)
-    let coordinate = |v: f64| if v.abs() < 5e-7 { "0".to_string() } else { show_mm(v) };
-    let named: Vec<String> =
-        ss.ends.open.iter().filter_map(|&p| ss.sketch.point(p)).take(NAMED).map(|v| format!("({}, {})", coordinate(v.x), coordinate(v.y))).collect();
+    let named: Vec<String> = ss
+        .ends
+        .open
+        .iter()
+        .filter_map(|&p| ss.sketch.point(p))
+        .take(NAMED)
+        .map(|v| format!("({}, {})", show_coordinate(v.x), show_coordinate(v.y)))
+        .collect();
     let count = ss.ends.open.len();
     let at = match named.as_slice() {
         [] => String::new(),
@@ -2041,6 +2061,11 @@ fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> Strin
         (unit, text) if unit != "mm" => text,
         _ => as_mm(),
     }
+}
+
+/// A sketch coordinate for a message: one a hair below zero reads 0, not -0.
+pub(crate) fn show_coordinate(v: f64) -> String {
+    if v.abs() < 5e-7 { "0".to_string() } else { show_mm(v) }
 }
 
 /// A length in mm, without trailing zeros.
@@ -6217,7 +6242,7 @@ fn kept_import_note(name: &str, part: &str, was: &Body, why: &str) -> kernel::Im
         paths: Vec::new(),
         faces: 0,
         times: 1,
-        detail: format!("`{name}` keeps the shape it had: read again, the file gave a body nothing can use ({why})"),
+        detail: format!("`{name}` {}: read again, the file gave a body nothing can use ({why})", crate::import_defects::KEPT_SHAPE),
     }
 }
 
@@ -17503,6 +17528,47 @@ fn warn_empty_cut(
     Ok(())
 }
 
+/// What a Combine cut or intersect says when some of its tools, not all, lie clear of the target
+/// and so give nothing to the result (all of them: the cut says it removes no material, and the
+/// intersect is refused). Judged by exact boxes, so a tool that is named is certainly clear; one
+/// whose box meets the target's is not looked at further.
+///
+/// Measuring the exact box of a body with many curved faces costs the kernel minutes (#18821), so
+/// it is not measured for a tool that is already known not to be apart: one whose vertices' box
+/// meets the target's (both lie in their exact boxes), or whose box meets the target's vertices'
+/// box or lies inside its mesh's box, as the cut itself does.
+fn tools_clear_note(target: &ModelBody, names: &[String], tools: &[Traced], op: Operation, onto: &str) -> Option<String> {
+    let gives = match op {
+        Operation::Cut => "cuts nothing from",
+        Operation::Intersect => "keeps nothing of",
+        _ => return None,
+    };
+    if tools.len() < 2 || names.len() != tools.len() {
+        return None;
+    }
+    let corners = more::vertex_box(&target.body).inflated(1e-6);
+    let may_be_clear: Vec<(&String, Option<solidcraft_geom::Aabb3>)> = names
+        .iter()
+        .zip(tools)
+        .filter(|(_, t)| !corners.meets(&more::vertex_box(&t.body)))
+        .map(|(n, t)| (n, t.body.exact_bounds().ok()))
+        .filter(|(_, b)| !more::tools_meet_vertices(target, std::slice::from_ref(b)) && !more::tools_inside(target, std::slice::from_ref(b)))
+        .collect();
+    if may_be_clear.is_empty() {
+        return None;
+    }
+    let bounds = Some(target.body.exact_bounds().ok()?.inflated(1e-6));
+    let clear: Vec<&String> = may_be_clear.into_iter().filter(|(_, b)| more::boxes_apart(&bounds, b)).map(|(n, _)| n).collect();
+    if clear.is_empty() || clear.len() == tools.len() {
+        return None;
+    }
+    let shown: Vec<String> = clear.iter().take(3).map(|n| format!("`{n}`")).collect();
+    let more = if clear.len() > 3 { format!(" (+{} more)", clear.len() - 3) } else { String::new() };
+    let verb = if clear.len() == 1 { "lies" } else { "lie" };
+    let gives = if clear.len() == 1 { gives.to_string() } else { gives.replacen("cuts", "cut", 1).replacen("keeps", "keep", 1) };
+    Some(format!("{} of the {} tools {verb} clear of `{onto}` and {gives} it: {}{more}", clear.len(), tools.len(), shown.join(", ")))
+}
+
 /// What a Join says when it left every body as it was: what it builds lies inside a body already,
 /// so it adds nothing (a cut that takes nothing says so, #9969). It names the body when one
 /// is left, and `check` says what to look at.
@@ -26814,6 +26880,7 @@ fn feature_tools_with_constructor(
         // sheet it builds.
         FeatureKind::SurfaceLoft { .. } | FeatureKind::SurfaceNetwork { operation: Operation::NewBody, .. } => surface_sheet_tools(doc, vals, f, st),
         FeatureKind::Scale { bodies, body_features, .. } => Err(scale_copy_refusal(f, st, bodies, body_features)),
+        FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } => Err(import_copy_refusal(f)),
         _ => Err(DocError::Invalid(format!("{} cannot be patterned or mirrored yet", f.name))),
     }
 }
@@ -26832,6 +26899,24 @@ fn scale_copy_refusal(f: &Feature, st: &ModelState, bodies: &[crate::BodyName], 
         _ => "the scaled body".to_string(),
     };
     DocError::Invalid(format!("{} cannot be patterned or mirrored yet: pattern or mirror {what} instead", f.name))
+}
+
+/// Why a pattern or mirror does not copy the import `f`, and what does the job (#38964): the
+/// imported body itself, or the feature that changed it, which is what is wanted when a hole in an
+/// imported part is to be repeated. The body is named when the import made one, by the name the
+/// import keeps for it: the model a copy is built from is the one before the import, without it.
+fn import_copy_refusal(f: &Feature) -> DocError {
+    let skipped = |slot: usize| matches!(&f.kind, FeatureKind::Import { skip, .. } if skip.contains(&(slot as u64)));
+    let names: Vec<&String> = f.body_names.iter().enumerate().filter(|(slot, _)| !skipped(*slot)).map(|(_, name)| name).collect();
+    let what = match names[..] {
+        [name] if !name.is_empty() => format!("the body `{name}`"),
+        [_, _, ..] => "the imported bodies".to_string(),
+        _ => "the imported body".to_string(),
+    };
+    DocError::Invalid(format!(
+        "{} cannot be patterned or mirrored yet: it is an import. Pattern or mirror {what} instead, or pick the feature to repeat, such as the one that made a hole in it",
+        f.name
+    ))
 }
 
 /// A chain of sketch curves as 3D path segments, starting at the end nearest `start`.
@@ -41574,6 +41659,7 @@ fn eval_feature_kind(
                 }
                 _ => {}
             }
+            let names: Vec<String> = tb.iter().map(|(n, _)| n.clone()).collect();
             // The grown copies cut; the tool bodies stay as they are.
             let tb = grown_cut_tools(vals, tb, offset, offset_edges, offset_faces, offset_radius.as_ref())?;
             // The tool moved to where its placement puts it (#23542). Only this copy moves: the
@@ -41588,7 +41674,12 @@ fn eval_feature_kind(
                     })
                     .collect::<Result<Vec<_>>>()?,
             };
+            // Read before the target changes.
+            let clear = st.body(target).and_then(|b| tools_clear_note(b, &names, &tb, op, &target.0));
             warn_empty_cut(st, f, op, &format!("`{target}`"), warning, |st| apply_traced(doc, st, f, tb, op, std::slice::from_ref(&target.0)))?;
+            if let Some(note) = clear {
+                append_warning(warning, note);
+            }
             if !keep_tools {
                 st.bodies.retain(|b| !resolved_tools.iter().any(|t| *t == b.name));
             }
@@ -42015,7 +42106,7 @@ fn eval_feature_kind(
             if doc.model_body_component(source) != f.component {
                 return Err(DocError::Invalid("activate the mesh body's component before reducing it".into()));
             }
-            let (_, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
+            let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
             let original = triangles.len();
             let target = match (triangle_count, percentage) {
                 (Some(n), None) if *n > 0 => *n,
@@ -42025,7 +42116,16 @@ fn eval_feature_kind(
             if target >= original {
                 return Err(DocError::Invalid(format!("target {target} must be less than the original {original} triangles")));
             }
-            let (result, achieved, removed_degenerate) = kernel::reduce_mesh_with_cleanup(&source.body, target)?;
+            let (result, achieved, removed_degenerate) = kernel::reduce_mesh_with_cleanup(&source.body, target).map_err(|error| match error {
+                // The kernel says only that there is a bad edge: say how many, and where to look (#36617).
+                kernel::KernelError::Invalid(why) if why.contains("inconsistently wound edge") => {
+                    match solidcraft_feature_mesh_fit::bad_edges::bad_edges(positions, triangles) {
+                        Some(bad) => DocError::Invalid(format!("the mesh can't be reduced: {bad}")),
+                        None => kernel::KernelError::Invalid(why).into(),
+                    }
+                }
+                other => other.into(),
+            })?;
             if achieved >= original {
                 return Err(DocError::Invalid("mesh reduction could not remove any triangles under its geometric and topology constraints".into()));
             }
