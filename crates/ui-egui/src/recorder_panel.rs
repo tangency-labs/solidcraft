@@ -95,10 +95,9 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.recorder_panel = Some(panel);
 }
 
-const STEPS_MAX_HEIGHT: f32 = 96.0;
-const CODE_ROWS: usize = 5;
-const CODE_MAX_HEIGHT: f32 = 112.0;
-pub(crate) const DEFAULT_WIDTH: f32 = 340.0;
+const STEPS_MAX_HEIGHT: f32 = 140.0;
+pub(crate) const DEFAULT_WIDTH: f32 = 420.0;
+pub(crate) const DEFAULT_HEIGHT: f32 = 460.0;
 
 enum FooterAction {
     Replay,
@@ -125,175 +124,178 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
     p.sync_from_session(app);
     let top = ui.cursor().top();
     let has_code = (p.code_dirty && !p.code_draft.trim().is_empty()) || app.session.recorder.enabled_count() > 0;
-    let footer_rows = if ui.available_width() < 420.0 { 2 } else { 1 };
+    let footer_rows = if ui.available_width() < 370.0 { 2 } else { 1 };
     let footer = ui_kit::Panel::pinned_footer(ui, "recorder-actions", footer_rows, |ui| footer_actions(ui, has_code));
 
     let mut action: Option<TransportAction> = None;
     let t = Tokens::get();
-    let body_max = ui.available_height().max(48.0);
-    let body_scroll = egui::ScrollArea::vertical().id_salt("recorder-body").min_scrolled_height(0.0).max_height(body_max).show(ui, |ui| {
-        // 1. Live state badge and transport buttons on one compact bar.
-        let state = app.session.recorder.state;
-        let total = app.session.recorder.steps.len();
-        let enabled = app.session.recorder.enabled_count();
-        ui.horizontal_wrapped(|ui| {
-            let (dot_color, state_label) = match state {
-                RecorderState::Recording => (t.error, tr!("recorder.state_recording")),
-                RecorderState::Paused => (t.warning, tr!("recorder.state_paused")),
-                RecorderState::Idle => (t.text_dim, tr!("recorder.state_idle")),
-            };
-            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-            ui.label(RichText::new(state_label).strong().color(dot_color));
+    let total_avail = ui.available_height().max(120.0);
 
-            let count_text = if total == 1 && enabled == 1 {
-                tr!("recorder.step_count_one").to_owned()
-            } else {
-                tr!("recorder.step_count", enabled = &enabled.to_string(), total = &total.to_string())
-            };
-            ui.label(RichText::new(count_text).color(t.text_dim));
-            ui.add_space(4.0);
-            match state {
-                RecorderState::Idle => {
-                    let rec_btn = ui_kit::button(ui, tr!("recorder.record"), ui_kit::Button::Primary);
-                    solidcraft_ui_registry::publish_target("recorder:record", rec_btn.rect);
-                    crate::panel_runtime::register_content_focus(ui.ctx(), &rec_btn);
-                    if rec_btn.clicked() {
-                        action = Some(TransportAction::Record);
-                    }
-                    if total > 0 {
-                        let clear_btn = ui_kit::button(ui, tr!("recorder.clear"), ui_kit::Button::Normal);
-                        solidcraft_ui_registry::publish_target("recorder:clear", clear_btn.rect);
-                        crate::panel_runtime::register_content_focus(ui.ctx(), &clear_btn);
-                        if clear_btn.clicked() {
-                            action = Some(TransportAction::Clear);
-                        }
-                    }
+    // 1. Live state badge and transport buttons on one compact bar.
+    let state = app.session.recorder.state;
+    let total = app.session.recorder.steps.len();
+    let enabled = app.session.recorder.enabled_count();
+    ui.horizontal_wrapped(|ui| {
+        let (dot_color, state_label) = match state {
+            RecorderState::Recording => (t.error, tr!("recorder.state_recording")),
+            RecorderState::Paused => (t.warning, tr!("recorder.state_paused")),
+            RecorderState::Idle => (t.text_dim, tr!("recorder.state_idle")),
+        };
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+        ui.label(RichText::new(state_label).strong().color(dot_color));
+
+        let count_text = if total == 1 && enabled == 1 {
+            tr!("recorder.step_count_one").to_owned()
+        } else {
+            tr!("recorder.step_count", enabled = &enabled.to_string(), total = &total.to_string())
+        };
+        ui.label(RichText::new(count_text).color(t.text_dim));
+        ui.add_space(4.0);
+        match state {
+            RecorderState::Idle => {
+                let rec_btn = ui_kit::button(ui, tr!("recorder.record"), ui_kit::Button::Primary);
+                solidcraft_ui_registry::publish_target("recorder:record", rec_btn.rect);
+                crate::panel_runtime::register_content_focus(ui.ctx(), &rec_btn);
+                if rec_btn.clicked() {
+                    action = Some(TransportAction::Record);
                 }
-                RecorderState::Recording => {
-                    let pause_btn = ui_kit::button(ui, tr!("recorder.pause"), ui_kit::Button::Normal);
-                    solidcraft_ui_registry::publish_target("recorder:pause", pause_btn.rect);
-                    crate::panel_runtime::register_content_focus(ui.ctx(), &pause_btn);
-                    if pause_btn.clicked() {
-                        action = Some(TransportAction::Pause);
-                    }
-                    let stop_btn = ui_kit::button(ui, tr!("recorder.stop"), ui_kit::Button::DangerOutlined);
-                    solidcraft_ui_registry::publish_target("recorder:stop", stop_btn.rect);
-                    crate::panel_runtime::register_content_focus(ui.ctx(), &stop_btn);
-                    if stop_btn.clicked() {
-                        action = Some(TransportAction::Stop);
-                    }
-                }
-                RecorderState::Paused => {
-                    let resume_btn = ui_kit::button(ui, tr!("recorder.resume"), ui_kit::Button::Primary);
-                    solidcraft_ui_registry::publish_target("recorder:resume", resume_btn.rect);
-                    crate::panel_runtime::register_content_focus(ui.ctx(), &resume_btn);
-                    if resume_btn.clicked() {
-                        action = Some(TransportAction::Resume);
-                    }
-                    let stop_btn = ui_kit::button(ui, tr!("recorder.stop"), ui_kit::Button::DangerOutlined);
-                    solidcraft_ui_registry::publish_target("recorder:stop", stop_btn.rect);
-                    crate::panel_runtime::register_content_focus(ui.ctx(), &stop_btn);
-                    if stop_btn.clicked() {
-                        action = Some(TransportAction::Stop);
+                if total > 0 {
+                    let clear_btn = ui_kit::button(ui, tr!("recorder.clear"), ui_kit::Button::Normal);
+                    solidcraft_ui_registry::publish_target("recorder:clear", clear_btn.rect);
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &clear_btn);
+                    if clear_btn.clicked() {
+                        action = Some(TransportAction::Clear);
                     }
                 }
             }
-        });
-
-        let mut collapse_undo = app.session.recorder.collapse_undo;
-        let mut include_reads = app.session.recorder.include_reads;
-        ui.horizontal_wrapped(|ui| {
-            if ui_kit::checkbox(ui, tr!("recorder.collapse_undo"), &mut collapse_undo).changed() {
-                action = Some(TransportAction::SetCollapseUndo(collapse_undo));
+            RecorderState::Recording => {
+                let pause_btn = ui_kit::button(ui, tr!("recorder.pause"), ui_kit::Button::Normal);
+                solidcraft_ui_registry::publish_target("recorder:pause", pause_btn.rect);
+                crate::panel_runtime::register_content_focus(ui.ctx(), &pause_btn);
+                if pause_btn.clicked() {
+                    action = Some(TransportAction::Pause);
+                }
+                let stop_btn = ui_kit::button(ui, tr!("recorder.stop"), ui_kit::Button::DangerOutlined);
+                solidcraft_ui_registry::publish_target("recorder:stop", stop_btn.rect);
+                crate::panel_runtime::register_content_focus(ui.ctx(), &stop_btn);
+                if stop_btn.clicked() {
+                    action = Some(TransportAction::Stop);
+                }
             }
-            if ui_kit::checkbox(ui, tr!("recorder.include_reads"), &mut include_reads).changed() {
-                action = Some(TransportAction::SetIncludeReads(include_reads));
+            RecorderState::Paused => {
+                let resume_btn = ui_kit::button(ui, tr!("recorder.resume"), ui_kit::Button::Primary);
+                solidcraft_ui_registry::publish_target("recorder:resume", resume_btn.rect);
+                crate::panel_runtime::register_content_focus(ui.ctx(), &resume_btn);
+                if resume_btn.clicked() {
+                    action = Some(TransportAction::Resume);
+                }
+                let stop_btn = ui_kit::button(ui, tr!("recorder.stop"), ui_kit::Button::DangerOutlined);
+                solidcraft_ui_registry::publish_target("recorder:stop", stop_btn.rect);
+                crate::panel_runtime::register_content_focus(ui.ctx(), &stop_btn);
+                if stop_btn.clicked() {
+                    action = Some(TransportAction::Stop);
+                }
             }
-        });
-
-        if app.session.recorder.truncated {
-            ui_kit::text(ui, tr!("recorder.truncated"), ui_kit::Text::Note("recorder-truncated"));
         }
+    });
 
-        ui.separator();
+    let mut collapse_undo = app.session.recorder.collapse_undo;
+    let mut include_reads = app.session.recorder.include_reads;
+    ui.horizontal_wrapped(|ui| {
+        if ui_kit::checkbox(ui, tr!("recorder.collapse_undo"), &mut collapse_undo).changed() {
+            action = Some(TransportAction::SetCollapseUndo(collapse_undo));
+        }
+        if ui_kit::checkbox(ui, tr!("recorder.include_reads"), &mut include_reads).changed() {
+            action = Some(TransportAction::SetIncludeReads(include_reads));
+        }
+    });
 
-        // 2. Recorded steps list.
-        ui.label(RichText::new(tr!("recorder.steps_heading")).strong());
-        egui::ScrollArea::vertical().id_salt("recorder-steps").min_scrolled_height(0.0).max_height(STEPS_MAX_HEIGHT).show(ui, |ui| {
-            if app.session.recorder.steps.is_empty() {
-                ui_kit::text(ui, tr!("recorder.empty"), ui_kit::Text::Note("recorder-empty"));
-            } else {
-                for (idx, step) in app.session.recorder.steps.iter().enumerate() {
-                    ui.push_id(step.id, |ui| {
-                        ui.horizontal(|ui| {
-                            let mut on = step.enabled;
-                            if ui_kit::checkbox(ui, "", &mut on).changed() {
-                                action = Some(TransportAction::ToggleStep(step.id, on));
-                            }
-                            let num = format!("{}.", idx + 1);
-                            let label_color = if step.enabled { t.text } else { t.text_dim };
-                            ui.label(RichText::new(num).color(t.text_dim));
-                            ui.label(RichText::new(&step.label).strong().color(label_color));
-                            let summary = summarize_params(&step.params);
-                            if !summary.is_empty() {
-                                let avail = (ui.available_width() - 28.0).max(32.0);
-                                ui.scope(|ui| {
-                                    ui.set_max_width(avail);
-                                    ui.add(egui::Label::new(RichText::new(summary).monospace().size(t.font_small).color(t.text_dim)).truncate());
-                                });
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let del = ui_kit::button(ui, "×", ui_kit::Button::Ghost).backing_on_hover_text(tr!("recorder.delete_step"));
-                                if del.clicked() {
-                                    action = Some(TransportAction::DeleteStep(step.id));
-                                }
+    if app.session.recorder.truncated {
+        ui_kit::text(ui, tr!("recorder.truncated"), ui_kit::Text::Note("recorder-truncated"));
+    }
+
+    ui.separator();
+
+    // 2. Recorded steps list (auto-shrinks to content, capped so the code editor stays spacious).
+    ui.label(RichText::new(tr!("recorder.steps_heading")).strong());
+    let steps_cap = (total_avail * 0.34).clamp(48.0, STEPS_MAX_HEIGHT);
+    egui::ScrollArea::vertical().id_salt("recorder-steps").min_scrolled_height(0.0).max_height(steps_cap).show(ui, |ui| {
+        if app.session.recorder.steps.is_empty() {
+            ui_kit::text(ui, tr!("recorder.empty"), ui_kit::Text::Note("recorder-empty"));
+        } else {
+            for (idx, step) in app.session.recorder.steps.iter().enumerate() {
+                ui.push_id(step.id, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut on = step.enabled;
+                        if ui_kit::checkbox(ui, "", &mut on).changed() {
+                            action = Some(TransportAction::ToggleStep(step.id, on));
+                        }
+                        let num = format!("{}.", idx + 1);
+                        let label_color = if step.enabled { t.text } else { t.text_dim };
+                        ui.label(RichText::new(num).color(t.text_dim));
+                        ui.label(RichText::new(&step.label).strong().color(label_color));
+                        let summary = summarize_params(&step.params);
+                        if !summary.is_empty() {
+                            let avail = (ui.available_width() - 28.0).max(32.0);
+                            ui.scope(|ui| {
+                                ui.set_max_width(avail);
+                                ui.add(egui::Label::new(RichText::new(summary).monospace().size(t.font_small).color(t.text_dim)).truncate());
                             });
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let del = ui_kit::button(ui, "×", ui_kit::Button::Ghost).backing_on_hover_text(tr!("recorder.delete_step"));
+                            if del.clicked() {
+                                action = Some(TransportAction::DeleteStep(step.id));
+                            }
                         });
                     });
-                }
-            }
-        });
-
-        ui.separator();
-
-        // 3. Live editable TypeScript view with inline feedback right above the editor.
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr!("recorder.code_heading")).strong());
-            if p.code_dirty {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let reset = ui_kit::button(ui, tr!("recorder.reset_code"), ui_kit::Button::Ghost);
-                    if reset.clicked() {
-                        action = Some(TransportAction::ResetCode);
-                    }
                 });
             }
-        });
-        if let Some((is_err, msg)) = &p.feedback {
-            let color = if *is_err { t.error } else { t.form_success };
-            ui.label(RichText::new(msg).color(color));
         }
-        if !p.preflight_issues.is_empty() {
-            egui::ScrollArea::vertical().id_salt("recorder-issues").max_height(72.0).show(ui, |ui| {
-                for issue in &p.preflight_issues {
-                    ui.label(RichText::new(issue).monospace().size(t.font_small).color(t.error));
+    });
+
+    ui.separator();
+
+    // 3. Live editable TypeScript view filling all remaining height down to the pinned footer.
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr!("recorder.code_heading")).strong());
+        if p.code_dirty {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reset = ui_kit::button(ui, tr!("recorder.reset_code"), ui_kit::Button::Ghost);
+                if reset.clicked() {
+                    action = Some(TransportAction::ResetCode);
                 }
             });
         }
-        let code_id = ui.make_persistent_id("recorder-ts-code");
-        let code_resp = egui::ScrollArea::vertical()
-            .id_salt("recorder-code-scroll")
-            .min_scrolled_height(0.0)
-            .max_height(CODE_MAX_HEIGHT)
-            .show(ui, |ui| ui_kit::text_area(ui, tr!("recorder.code_heading"), code_id, &mut p.code_draft, CODE_ROWS, MAX_SOURCE_BYTES))
-            .inner;
-        solidcraft_ui_registry::publish_target("recorder:code", code_resp.rect);
-        if code_resp.changed() {
-            p.code_dirty = true;
-            p.preflight_issues.clear();
-            p.feedback = None;
-        }
     });
+    if let Some((is_err, msg)) = &p.feedback {
+        let color = if *is_err { t.error } else { t.form_success };
+        ui.label(RichText::new(msg).color(color));
+    }
+    if !p.preflight_issues.is_empty() {
+        egui::ScrollArea::vertical().id_salt("recorder-issues").max_height(72.0).show(ui, |ui| {
+            for issue in &p.preflight_issues {
+                ui.label(RichText::new(issue).monospace().size(t.font_small).color(t.error));
+            }
+        });
+    }
+    let code_height = ui.available_height().max(72.0);
+    let rows = (code_height / ui_kit::row_height()).floor().clamp(3.0, 16.0) as usize;
+    let code_id = ui.make_persistent_id("recorder-ts-code");
+    let code_resp = egui::ScrollArea::vertical()
+        .id_salt("recorder-code-scroll")
+        .min_scrolled_height(0.0)
+        .max_height(code_height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| ui_kit::text_area(ui, tr!("recorder.code_heading"), code_id, &mut p.code_draft, rows, MAX_SOURCE_BYTES))
+        .inner;
+    solidcraft_ui_registry::publish_target("recorder:code", code_resp.rect);
+    if code_resp.changed() {
+        p.code_dirty = true;
+        p.preflight_issues.clear();
+        p.feedback = None;
+    }
 
     // Apply panel actions through the engine command surface.
     if let Some(act) = action {
@@ -303,11 +305,10 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
         handle_footer(app, ui, p, act);
     }
 
-    let body_height = body_scroll.content_size.y;
+    let used_height = ui.cursor().top() - top;
     let footer_height = footer.response.rect.height();
-    let spacing = ui.spacing().item_spacing.y * 2.0;
-    let natural = body_height + footer_height + spacing;
-    crate::panel_runtime::report_content_extent(ui, top, natural.max(320.0), false);
+    let natural = used_height + footer_height;
+    crate::panel_runtime::report_content_extent(ui, top, natural.max(DEFAULT_HEIGHT), false);
 }
 
 fn footer_actions(ui: &mut egui::Ui, has_code: bool) -> Option<FooterAction> {

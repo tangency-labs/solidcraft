@@ -251,3 +251,36 @@ fn accept_commands_captures_computed_dialog_transactions_and_file_scope_register
     // Plugin file-command group includes recorder.export.
     assert_eq!(crate::plugin::command_group_for("recorder.export", &json!({})), Some("file"));
 }
+
+#[test]
+fn recorded_body_creation_rebinds_body_name_so_fillet_replays_on_empty_design() {
+    let mut s = strict_session();
+    // Create two unrelated boxes first so the recorded box is auto-named `Body3`.
+    s.execute("solid.box", &json!({ "length": 10, "width": 10, "height": 10, "corner": [-40, 0, 0] })).unwrap();
+    s.execute("solid.box", &json!({ "length": 10, "width": 10, "height": 10, "corner": [-20, 0, 0] })).unwrap();
+
+    s.execute("recorder.start", &json!({})).unwrap();
+    let created = s.execute("solid.box", &json!({ "length": 20, "width": 20, "height": 20, "operation": "new" })).unwrap();
+    let body3 = created["created_bodies"][0].as_str().unwrap().to_owned();
+    assert_eq!(body3, "Body3");
+    let faces = s.execute("model.faces", &json!({ "body": &body3 })).unwrap();
+    let top_face = faces["faces"][0]["name"].as_str().unwrap().to_owned();
+    s.execute("solid.fillet", &json!({ "body": body3, "faces": [top_face], "radius": "2 mm" })).unwrap();
+    s.execute("recorder.stop", &json!({})).unwrap();
+
+    let ts = s.recorder.emit_typescript();
+    assert!(ts.contains("const body1 = step1.created_bodies?.[0]"), "{ts}");
+    assert!(ts.contains("body: body1"), "{ts}");
+
+    // Preflight passes cleanly on the bound TypeScript.
+    let pre = s.execute("recorder.preflight", &json!({ "source": &ts })).unwrap();
+    assert_eq!(pre["ok"], true, "{pre:?}");
+
+    // Replay on a completely empty design (where Box becomes Body1, not Body3) succeeds cleanly!
+    let mut fresh = strict_session();
+    let replayed = fresh.execute("recorder.replay", &json!({ "source": &ts })).unwrap();
+    assert_eq!(replayed["commands_run"], 2);
+    assert_eq!(replayed["changed"], true);
+    assert_eq!(fresh.doc.features.len(), 2);
+    assert!(volume_mm3(&mut fresh) > 7000.0 && volume_mm3(&mut fresh) < 8000.0);
+}

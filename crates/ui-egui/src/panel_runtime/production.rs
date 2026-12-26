@@ -1628,6 +1628,8 @@ fn registry() -> PanelResult<PanelRegistry> {
                     DOCK_TOTAL_HEIGHT + chrome_2d
                 } else if history || shots {
                     bottom_height
+                } else if product == Product::ScriptRecorder {
+                    crate::recorder_panel::DEFAULT_HEIGHT
                 } else {
                     320.0
                 },
@@ -1644,7 +1646,7 @@ fn registry() -> PanelResult<PanelRegistry> {
                 collapse_keeps_bottom: two_d,
                 ..Default::default()
             },
-            side_height_policy: if assistant { SideHeightPolicy::Fill } else { SideHeightPolicy::Content },
+            side_height_policy: if assistant || product == Product::ScriptRecorder { SideHeightPolicy::Fill } else { SideHeightPolicy::Content },
             fixed_bottom_height: shots.then_some(bottom_height),
             bottom_always_open: history,
             header_actions: product.header_actions(),

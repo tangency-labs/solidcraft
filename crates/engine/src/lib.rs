@@ -6913,7 +6913,7 @@ impl Session {
                     let undo_step_id = undo_after_id.filter(|id| Some(*id) != prev_undo_id);
                     let undone_step_id = (spec.id == "edit.undo").then_some(prev_undo_id).flatten().filter(|id| undo_after_id != Some(*id));
                     let redone_step_id = (spec.id == "edit.redo").then_some(undo_after_id).flatten().filter(|id| Some(*id) != prev_undo_id);
-                    self.recorder.note_command(spec, given, changed, hidden, undo_step_id, undone_step_id, redone_step_id);
+                    self.recorder.note_command(spec, given, &v, changed, hidden, undo_step_id, undone_step_id, redone_step_id);
                 }
                 Ok(v)
             }
@@ -8063,15 +8063,15 @@ impl Session {
             }
         }
         let prev_undo_id = self.undo.last().map(|s| s.id);
-        let accepted_for_recorder: Vec<(String, Value, bool)> =
-            prepared.steps.iter().map(|step| (step.id.clone(), step.params.clone(), step.changed)).collect();
+        let accepted_for_recorder: Vec<(String, Value, Value, bool)> =
+            prepared.steps.iter().map(|step| (step.id.clone(), step.params.clone(), step.reply.clone(), step.changed)).collect();
         let replies = prepared.steps.into_iter().map(|step| (step.id, step.reply)).collect();
         self.accept_computed(prepared.computed)?;
         if self.recorder.state == recorder::RecorderState::Recording {
             let undo_step_id = self.undo.last().map(|s| s.id).filter(|id| Some(*id) != prev_undo_id);
-            for (cmd_id, cmd_params, changed) in accepted_for_recorder {
+            for (cmd_id, cmd_params, cmd_reply, changed) in accepted_for_recorder {
                 if let Some(spec) = find_command(&cmd_id) {
-                    self.recorder.note_command(spec, &cmd_params, changed, false, undo_step_id, None, None);
+                    self.recorder.note_command(spec, &cmd_params, &cmd_reply, changed, false, undo_step_id, None, None);
                 }
             }
         }

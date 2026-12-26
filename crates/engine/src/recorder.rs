@@ -3,7 +3,7 @@
 //! TypeScript for `craft_script::ts` (and JSON command scripts), runs whole-script `oxc` +
 //! contract preflight, and replays TypeScript atomically in one Undo step via `Session::scratch`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +49,12 @@ pub struct RecordedStep {
     pub label: String,
     pub effect: craft_plugin::Effect,
     pub params: Value,
+    /// Body names created by this command (from `reply.created_bodies`), used so emitted
+    /// TypeScript binds created bodies to local variables instead of hardcoding `Body3`.
+    pub created_bodies: Vec<String>,
+    /// Feature id created by this command (from `reply.feature`), used so emitted TypeScript
+    /// rebinds topology face/edge tags like `F6:+z` to `` `F${step1.feature}:+z` ``.
+    pub created_feature: Option<u64>,
     /// Stable undo snapshot id created by this command, if it pushed an undo step.
     pub undo_step_id: Option<StepId>,
 }
@@ -195,6 +201,7 @@ impl Recorder {
         &mut self,
         spec: &CommandSpec,
         given_params: &Value,
+        reply: &Value,
         changed: bool,
         hidden: bool,
         undo_step_id: Option<StepId>,
@@ -249,6 +256,8 @@ impl Recorder {
         self.undone_steps.clear();
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
+        let created_bodies = extract_created_bodies(reply);
+        let created_feature = reply.get("feature").and_then(Value::as_u64);
         self.steps.push(RecordedStep {
             id,
             enabled: true,
@@ -256,6 +265,8 @@ impl Recorder {
             label: spec.label.to_owned(),
             effect: spec.effect,
             params: cleaned,
+            created_bodies,
+            created_feature,
             undo_step_id,
         });
         self.bump();
@@ -278,14 +289,50 @@ impl Recorder {
         }
         let _ = writeln!(out);
         let bindable: BTreeSet<&'static str> = script_api::script_commands().into_iter().collect();
+
+        // Collect all body names and `F<id>:` topology references used by later steps so we bind
+        // newly created bodies and feature ids to local variables (`step1`, `body1`). That way a
+        // script recorded on a populated design replays cleanly on an empty or different design.
+        let mut referenced_bodies = BTreeSet::new();
+        let mut referenced_features = BTreeSet::new();
+        for step in &enabled {
+            collect_referenced_bodies(&step.params, &mut referenced_bodies);
+            collect_referenced_features(&step.params, &mut referenced_features);
+        }
+
+        let mut bindings = EmitBindings::default();
+        let mut next_body_var: usize = 1;
+
         for (i, step) in enabled.iter().enumerate() {
-            let _ = writeln!(out, "// {}. {}", i + 1, step.label);
-            let args = format_js_object(&step.params);
-            if bindable.contains(step.command.as_str()) {
-                let _ = writeln!(out, "{}({args});", step.command);
+            let step_num = i + 1;
+            let _ = writeln!(out, "// {step_num}. {}", step.label);
+            let args = format_ts_params(&step.params, &bindings);
+            let call = if bindable.contains(step.command.as_str()) {
+                format!("{}({args})", step.command)
             } else {
                 let cmd_lit = serde_json::to_string(&step.command).unwrap_or_else(|_| "\"\"".to_owned());
-                let _ = writeln!(out, "cmd({cmd_lit}, {args});");
+                format!("cmd({cmd_lit}, {args})")
+            };
+
+            let to_bind_bodies: Vec<(usize, &String)> =
+                step.created_bodies.iter().enumerate().filter(|(_, name)| referenced_bodies.contains(name.as_str())).collect();
+            let bind_feature = step.created_feature.filter(|fid| referenced_features.contains(fid));
+
+            if to_bind_bodies.is_empty() && bind_feature.is_none() {
+                let _ = writeln!(out, "{call};");
+            } else {
+                let step_var = format!("step{step_num}");
+                let _ = writeln!(out, "const {step_var} = {call};");
+                if let Some(fid) = bind_feature {
+                    bindings.feature_vars.insert(fid, step_var.clone());
+                }
+                for (idx, body_name) in to_bind_bodies {
+                    let var = format!("body{next_body_var}");
+                    next_body_var = next_body_var.saturating_add(1);
+                    let fallback = serde_json::to_string(body_name).unwrap_or_else(|_| "\"Body1\"".to_owned());
+                    let _ = writeln!(out, "const {var} = {step_var}.created_bodies?.[{idx}] ?? {fallback};");
+                    bindings.body_vars.insert(body_name.clone(), var);
+                }
             }
         }
         out
@@ -389,13 +436,222 @@ pub fn summarize_params(params: &Value) -> String {
     parts.join(", ")
 }
 
-/// Format a JSON object cleanly as a TypeScript object literal (valid erasable TS/JS).
-fn format_js_object(value: &Value) -> String {
-    let compact = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
-    if compact.len() <= 96 {
+/// Extract newly created body names from a command reply.
+fn extract_created_bodies(reply: &Value) -> Vec<String> {
+    if let Some(arr) = reply.get("created_bodies").and_then(Value::as_array) {
+        let names: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        if !names.is_empty() {
+            return names;
+        }
+    }
+    if let Some(name) = reply.get("body").and_then(Value::as_str)
+        && !name.is_empty()
+    {
+        return vec![name.to_owned()];
+    }
+    Vec::new()
+}
+
+fn is_single_body_key(key: &str) -> bool {
+    matches!(key, "body" | "target" | "tool" | "solid")
+}
+
+fn is_body_list_key(key: &str) -> bool {
+    matches!(key, "bodies" | "tools" | "solids")
+}
+
+fn collect_referenced_bodies(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if is_single_body_key(k)
+                    && let Some(s) = v.as_str()
+                {
+                    out.insert(s.to_owned());
+                } else if is_body_list_key(k)
+                    && let Some(arr) = v.as_array()
+                {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            out.insert(s.to_owned());
+                        }
+                    }
+                } else {
+                    collect_referenced_bodies(v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_referenced_bodies(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_js_identifier(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn format_ts_key(key: &str) -> String {
+    if is_js_identifier(key) { key.to_owned() } else { serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned()) }
+}
+
+#[derive(Default)]
+struct EmitBindings {
+    body_vars: BTreeMap<String, String>,
+    feature_vars: BTreeMap<u64, String>,
+}
+
+/// Parse a topology face/edge tag like `"F6:+z"` into `(6, "+z")`.
+fn split_feature_tag(s: &str) -> Option<(u64, &str)> {
+    let rest = s.strip_prefix('F')?;
+    let (digits, suffix) = rest.split_once(':')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = digits.parse::<u64>().ok()?;
+    Some((id, suffix))
+}
+
+fn collect_referenced_features(value: &Value, out: &mut BTreeSet<u64>) {
+    match value {
+        Value::String(s) => {
+            if let Some((fid, _)) = split_feature_tag(s) {
+                out.insert(fid);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_referenced_features(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_referenced_features(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn escape_ts_template(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '`' => out.push_str("\\`"),
+            '$' => out.push_str("\\$"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Format command parameters as clean, readable TypeScript object literals, substituting tracked
+/// body-name strings and `F<id>:` topology tags with their bound local variables.
+fn format_ts_params(value: &Value, bindings: &EmitBindings) -> String {
+    let compact = format_ts_value(value, bindings, None, 0);
+    if compact.len() <= 64 {
         return compact;
     }
-    serde_json::to_string_pretty(value).unwrap_or(compact)
+    format_ts_value(value, bindings, Some(2), 0)
+}
+
+fn format_ts_value(value: &Value, bindings: &EmitBindings, indent_step: Option<usize>, depth: usize) -> String {
+    match value {
+        Value::String(s) => {
+            if let Some((fid, suffix)) = split_feature_tag(s)
+                && let Some(step_var) = bindings.feature_vars.get(&fid)
+            {
+                let escaped = escape_ts_template(suffix);
+                return format!("`F${{{step_var}.feature}}:{escaped}`");
+            }
+            serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                return "{}".to_owned();
+            }
+            match indent_step {
+                None => {
+                    let parts: Vec<String> =
+                        map.iter().map(|(k, v)| format!("{}: {}", format_ts_key(k), format_ts_field(k, v, bindings, None, depth + 1))).collect();
+                    format!("{{ {} }}", parts.join(", "))
+                }
+                Some(step) => {
+                    let inner_pad = " ".repeat((depth + 1) * step);
+                    let outer_pad = " ".repeat(depth * step);
+                    let mut out = String::from("{\n");
+                    for (idx, (k, v)) in map.iter().enumerate() {
+                        let rendered = format_ts_field(k, v, bindings, Some(step), depth + 1);
+                        let comma = if idx + 1 < map.len() { "," } else { "" };
+                        let _ = writeln!(out, "{inner_pad}{}: {rendered}{comma}", format_ts_key(k));
+                    }
+                    let _ = write!(out, "{outer_pad}}}");
+                    out
+                }
+            }
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return "[]".to_owned();
+            }
+            let compact_items: Vec<String> = arr.iter().map(|v| format_ts_value(v, bindings, None, depth + 1)).collect();
+            let one_line = format!("[{}]", compact_items.join(", "));
+            if indent_step.is_none() || one_line.len() <= 48 {
+                return one_line;
+            }
+            let step = indent_step.unwrap_or(2);
+            let inner_pad = " ".repeat((depth + 1) * step);
+            let outer_pad = " ".repeat(depth * step);
+            let mut out = String::from("[\n");
+            for (idx, item) in arr.iter().enumerate() {
+                let rendered = format_ts_value(item, bindings, Some(step), depth + 1);
+                let comma = if idx + 1 < arr.len() { "," } else { "" };
+                let _ = writeln!(out, "{inner_pad}{rendered}{comma}");
+            }
+            let _ = write!(out, "{outer_pad}]");
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_owned()),
+    }
+}
+
+fn format_ts_field(key: &str, value: &Value, bindings: &EmitBindings, indent_step: Option<usize>, depth: usize) -> String {
+    if is_single_body_key(key)
+        && let Some(name) = value.as_str()
+        && let Some(var) = bindings.body_vars.get(name)
+    {
+        return var.clone();
+    }
+    if is_body_list_key(key)
+        && let Some(arr) = value.as_array()
+    {
+        let items: Vec<String> = arr
+            .iter()
+            .map(|item| {
+                if let Some(name) = item.as_str()
+                    && let Some(var) = bindings.body_vars.get(name)
+                {
+                    return var.clone();
+                }
+                format_ts_value(item, bindings, None, depth + 1)
+            })
+            .collect();
+        return format!("[{}]", items.join(", "));
+    }
+    // Nested objects/arrays stay compact unless they themselves are wide.
+    let compact = format_ts_value(value, bindings, None, depth);
+    if indent_step.is_none() || compact.len() <= 48 {
+        return compact;
+    }
+    format_ts_value(value, bindings, indent_step, depth)
 }
 
 /// Commands that cannot safely run inside an atomic `recorder.replay` transaction.
