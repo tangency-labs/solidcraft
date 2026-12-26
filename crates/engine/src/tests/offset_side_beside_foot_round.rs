@@ -156,3 +156,42 @@ fn a_foot_round_builds_that_only_just_runs_over_a_side_by_its_corner() {
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-7, "{got}, want {want}");
 }
+
+/// `plate-side-by-two-foot-rounds-0.73.0.sc`, saved by 0.73.0 with its side moved in by 0.3353 and
+/// the rounded corners left behind: 8582.1314 for the 8552.8416 calculated here. It opens as saved
+/// and says that it came out differently, and Undo shows the rebuilt plate. The block `Peg` drawn on
+/// the moved side stays where it is.
+#[test]
+fn a_side_moved_wrong_by_0_73_0_opens_as_saved_and_is_right_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-side-by-two-foot-rounds-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    // The plate's volume, and the peg's volume and box.
+    let measured = |s: &mut Session| {
+        let bodies = run(s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().clone();
+        let named = |name: &str| bodies.iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{name}: {bodies:?}")).clone();
+        let (plate, peg) = (named("P"), named("Peg"));
+        (
+            plate["volume_mm3"].as_f64().unwrap(),
+            peg["volume_mm3"].as_f64().unwrap(),
+            ["min", "max"].map(|end| [0, 1, 2].map(|i| peg["bbox"][end][i].as_f64().unwrap())),
+        )
+    };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (saved, peg, at) = measured(&mut s);
+    assert!((saved - 8_582.131_421).abs() < 1e-5 && (peg - 0.4).abs() < 1e-9, "{saved}, {peg}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo") && !said.contains("Peg came out"), "{said}");
+    assert!((measured(&mut s).0 - saved).abs() < 1e-5, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+
+    let (l, w, t, c) = (42.6601, 39.4378, 4.4753, 11.3934);
+    let boss = Boss { b: 5.409, h: 7.7191, f: 1.5729, x: 34.0127 - l / 2.0, y: 32.5423 - w / 2.0 };
+    let bosses = [boss, Boss { y: -boss.y, ..boss }];
+    // Only the corners on the moved side are rounded, and a hole goes through.
+    let want = Plate { l, w, t, c, bosses: &bosses }.volume(-0.3353) + (2.0 - PI / 2.0) * c * c * t - PI * 2.9718 * 2.9718 * t;
+    let (rebuilt, same, there) = measured(&mut s);
+    assert!(rel(rebuilt, want) < 1e-7, "{rebuilt}, want {want}");
+    assert!((same - peg).abs() < 1e-9, "{same}");
+    assert!(at.iter().flatten().zip(there.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{there:?}, saved {at:?}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
