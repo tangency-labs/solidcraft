@@ -167,14 +167,17 @@ pub fn reconstruct_with_diagnostics(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> std::result::Result<MeshReconstruction, ReconstructionError> {
-    convert(k, positions, triangles, tolerance, Strips::Close)
+    convert(
+        k,
+        positions,
+        triangles,
+        tolerance,
+        Strips::Close,
+        Overlaps::Unite,
+    )
 }
 
-/// [`reconstruct_with_diagnostics`] of a mesh a repair changed: a side that a strip of zero-area
-/// triangles leaves open stays open, so the mesh is refused for it. A repair can cut a notch
-/// where both sides of a strip share a split point, and the strip's triangles still join the
-/// notch's sides: closed along them, the notch would become part of the solid without a word
-/// (#38555).
+/// [`reconstruct_with_diagnostics`] of a mesh a repair changed: [`Strips::LeaveOpen`].
 ///
 /// # Errors
 /// As [`reconstruct`].
@@ -184,25 +187,53 @@ pub fn reconstruct_leaving_strips_open(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> std::result::Result<MeshReconstruction, ReconstructionError> {
-    convert(k, positions, triangles, tolerance, Strips::LeaveOpen)
+    convert(
+        k,
+        positions,
+        triangles,
+        tolerance,
+        Strips::LeaveOpen,
+        Overlaps::Unite,
+    )
 }
 
-/// What becomes of the sides that strips of zero-area triangles leave open ([`close_strips`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Strips {
+/// What becomes of the sides that strips of zero-area triangles leave open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strips {
     /// They are split at the strip's corners, so both sides of the strip share them.
     Close,
-    /// They stay open, and the mesh is refused for them.
+    /// They stay open, and the mesh is refused for them. For a mesh a repair changed: the repair
+    /// can cut a notch where both sides of a strip share a split point, and the strip's triangles
+    /// still join the notch's sides, so closed along them the notch would become part of the solid
+    /// without a word (#38555).
     LeaveOpen,
 }
 
-/// The conversion of [`reconstruct_with_diagnostics`] and [`reconstruct_leaving_strips_open`].
-fn convert(
+/// What becomes of parts of a mesh that run through each other, where the source's own facets
+/// are kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overlaps {
+    /// They are united into one solid.
+    #[default]
+    Unite,
+    /// Each keeps its own closed shell, and the shared volume counts twice: the solid built
+    /// before parts were united (#37394), with a face per facet in the source's order, for a
+    /// caller that refers to its faces by that order.
+    Keep,
+}
+
+/// [`reconstruct_with_diagnostics`], with what becomes of open strips and of parts that run
+/// through each other.
+///
+/// # Errors
+/// As [`reconstruct`].
+pub fn convert(
     k: &mut Kernel,
     positions: &[Vec3],
     triangles: &[[u32; 3]],
     tolerance: f64,
     strips: Strips,
+    overlaps: Overlaps,
 ) -> std::result::Result<MeshReconstruction, ReconstructionError> {
     if !tolerance.is_finite() || !(1e-6..=1.).contains(&tolerance) {
         return Err(invalid("tolerance must be between 0.000001 and 1 mm").into());
@@ -237,7 +268,7 @@ fn convert(
     }
     // The fitted solids above hold the source's volume or are unions; only the source's own
     // facets keep parts that run through each other apart.
-    let overlapping = match overlap::resolve(k, &mesh, tolerance)? {
+    let overlapping = match overlap::resolve(k, &mesh, tolerance, overlaps)? {
         overlap::Shells::United(body, kind) => {
             return Ok(MeshReconstruction {
                 body: *body,
