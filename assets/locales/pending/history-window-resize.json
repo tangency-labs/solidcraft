@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "ui.timeline_show_column": "إظهار عمود الأيقونات",
+    "ui.timeline_show_list": "إظهار قائمة المحفوظات"
+  },
+  "de": {
+    "ui.timeline_show_column": "Symbolspalte anzeigen",
+    "ui.timeline_show_list": "Verlauf als Liste anzeigen"
+  },
+  "en": {
+    "ui.timeline_show_column": "Show Icon Column",
+    "ui.timeline_show_list": "Show History List"
+  },
+  "he": {
+    "ui.timeline_show_column": "הצגת עמודת סמלים",
+    "ui.timeline_show_list": "הצגת רשימת ההיסטוריה"
+  },
+  "ja": {
+    "ui.timeline_show_column": "アイコン列を表示",
+    "ui.timeline_show_list": "履歴リストを表示"
+  },
+  "ko": {
+    "ui.timeline_show_column": "아이콘 열 표시",
+    "ui.timeline_show_list": "기록 목록 표시"
+  },
+  "vi": {
+    "ui.timeline_show_column": "Hiển thị cột biểu tượng",
+    "ui.timeline_show_list": "Hiển thị danh sách lịch sử"
+  },
+  "zh": {
+    "ui.timeline_show_column": "显示图标列",
+    "ui.timeline_show_list": "显示历史记录列表"
+  }
+}

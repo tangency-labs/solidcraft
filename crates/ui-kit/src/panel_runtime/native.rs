@@ -32,12 +32,14 @@ struct Registration {
     ready: bool,
 }
 
-struct Placement {
+#[derive(Clone)]
+pub struct Placement {
     size: egui::Vec2,
     decoration: egui::Vec2,
     monitor: Option<MonitorPlacement>,
 }
 
+#[derive(Clone)]
 struct MonitorPlacement {
     name: Option<String>,
     origin: egui::Pos2,
@@ -139,40 +141,33 @@ impl DesktopNativeAdapter {
         }
         let saved = state.placement.get(instance);
         let size = saved.map_or_else(|| egui::vec2(preferred.width, preferred.height), |saved| saved.size).clamp(min, max);
-        let remembered = saved.and_then(|saved| saved.monitor.as_ref());
-        let monitor = remembered.and_then(|saved| {
-            state
-                .monitors
-                .iter()
-                .filter(|m| match &saved.name {
-                    Some(name) => m.name.as_ref() == Some(name),
-                    None => m.bounds.min == saved.origin,
-                })
-                .min_by(|a, b| a.bounds.min.distance_sq(saved.origin).total_cmp(&b.bounds.min.distance_sq(saved.origin)))
-        });
-        let offset = monitor.and(remembered).map(|saved| saved.offset);
-        let parent = (remembered.is_none())
-            .then(|| {
-                ctx.input(|input| {
-                    let viewport = input.viewport();
-                    viewport.outer_rect.zip(viewport.native_pixels_per_point)
-                })
-            })
-            .flatten();
-        let monitor = monitor
-            .or_else(|| {
-                let (parent, scale) = parent?;
-                let center = (parent.center().to_vec2() * (ctx.zoom_factor() * scale)).to_pos2();
-                state.monitors.iter().find(|m| m.bounds.contains(center))
-            })
-            .or_else(|| state.monitors.iter().find(|m| m.primary))
-            .or_else(|| state.monitors.first());
-        let decoration = state.decoration(instance);
-        let Some((size, position)) = monitor.and_then(|monitor| fit(monitor, ctx.zoom_factor() * monitor.scale, size, min, decoration, offset))
-        else {
-            return Some(builder.with_inner_size(size));
-        };
-        Some(builder.with_inner_size(size).with_position(position))
+        let (size, position) = state.fit_window(ctx, instance, saved, size, min);
+        let builder = builder.with_inner_size(size);
+        Some(if let Some(position) = position { builder.with_position(position.0) } else { builder })
+    }
+
+    /// Keep a normal placement for a different view of the same panel.
+    pub fn placement(&self, instance: &InstanceId) -> Option<Placement> {
+        self.0.borrow().placement.get(instance).cloned()
+    }
+
+    /// Compute the inner size and outer position before sending either command.
+    pub fn plan_resize(
+        &self,
+        ctx: &egui::Context,
+        instance: &InstanceId,
+        saved: Option<&Placement>,
+        default: egui::Vec2,
+        bounds: (Size, Size),
+    ) -> Option<NativeResize> {
+        if !default.is_finite() || bounds.0.validate().is_err() || bounds.1.validate().is_err() || !bounds.0.within(bounds.0, bounds.1) {
+            return None;
+        }
+        let min = egui::vec2(bounds.0.width, bounds.0.height);
+        let max = egui::vec2(bounds.1.width, bounds.1.height);
+        let size = saved.map_or(default, |p| p.size).clamp(min, max);
+        let (size, position) = self.0.borrow().fit_window(ctx, instance, saved, size, min);
+        Some(NativeResize { size, min, position })
     }
 
     /// Ask the integration to create the OS window first. Immediate viewports
@@ -336,7 +331,165 @@ impl DesktopNativeAdapter {
     }
 }
 
+/// A monitor-fitted resize for an existing viewport.
+pub struct NativeResize {
+    min: egui::Vec2,
+    size: egui::Vec2,
+    position: Option<(egui::Pos2, f32)>,
+}
+
+// AppKit interprets the desktop in logical points. Elsewhere egui-winit
+// converts positions to physical pixels using the current window scale.
+fn viewport_position(point: egui::Pos2, target: f32, current: f32) -> egui::Pos2 {
+    if cfg!(target_os = "macos") { point } else { point * (target / current) }
+}
+
+impl NativeResize {
+    pub fn size(&self) -> egui::Vec2 {
+        self.size
+    }
+
+    pub fn send(self, ctx: &egui::Context) -> PendingResize {
+        let (origin, fullscreen, maximized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect.map(|r| r.min), v.fullscreen == Some(true), v.maximized == Some(true))
+        });
+        if fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        if maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
+        let current = ctx.native_pixels_per_point().filter(|s| s.is_finite() && *s > 0.0);
+        let mut destination = None;
+        let mut corner = None;
+        if let Some((point, scale)) = self.position {
+            // OuterPosition uses the source viewport's scale. InnerSize must
+            // wait for the OS to report the new scale on a mixed-DPI move.
+            let position = viewport_position(point, scale, current.unwrap_or(scale));
+            if position.is_finite() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+                corner = origin.zip(current);
+                destination = current.filter(|s| (*s - scale).abs() > 0.001).map(|_| scale);
+            }
+        }
+        if destination.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.size));
+        }
+        PendingResize {
+            min: self.min,
+            size: self.size,
+            destination,
+            corner,
+            fullscreen,
+            maximized,
+            deadline: PendingResize::deadline(ctx, fullscreen || maximized),
+        }
+    }
+}
+
+/// A move may complete before the window system accepts the new size.
+pub struct PendingResize {
+    min: egui::Vec2,
+    size: egui::Vec2,
+    destination: Option<f32>,
+    corner: Option<(egui::Pos2, f32)>,
+    fullscreen: bool,
+    maximized: bool,
+    deadline: f64,
+}
+
+impl PendingResize {
+    fn deadline(ctx: &egui::Context, changing_mode: bool) -> f64 {
+        // Allow time for the native full-screen exit animation.
+        let timeout = Duration::from_millis(if changing_mode { 1500 } else { 500 });
+        ctx.request_repaint_after(timeout);
+        ctx.input(|i| i.time) + timeout.as_secs_f64()
+    }
+
+    pub fn timed_out(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.time) >= self.deadline
+    }
+
+    /// Send the logical size once, on the destination display.
+    pub fn arrived(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(scale) = self.destination {
+            if !ctx.native_pixels_per_point().is_some_and(|s| (s - scale).abs() <= 0.001) {
+                return false;
+            }
+            self.destination = None;
+            self.deadline = Self::deadline(ctx, false);
+            // The previous physical minimum may prevent shrinking on a lower-DPI display.
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.size));
+        }
+        (self.size - ctx.content_rect().size()).abs().max_elem() <= 1.0
+    }
+
+    /// Undo the move and mode changes on refusal. Leave the actual size
+    /// under the window manager's control instead of retrying the resize.
+    pub fn restore(&self, ctx: &egui::Context) {
+        if let Some(((corner, original), scale)) = self.corner.zip(ctx.native_pixels_per_point())
+            && scale > 0.0
+            && scale.is_finite()
+            && viewport_position(corner, original, scale).is_finite()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(viewport_position(corner, original, scale)));
+        }
+        if self.maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+        if self.fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
+    }
+}
+
 impl DesktopState {
+    fn fit_window(
+        &self,
+        ctx: &egui::Context,
+        instance: &InstanceId,
+        saved: Option<&Placement>,
+        size: egui::Vec2,
+        min: egui::Vec2,
+    ) -> (egui::Vec2, Option<(egui::Pos2, f32)>) {
+        let remembered = saved.and_then(|saved| saved.monitor.as_ref());
+        let monitor = remembered.and_then(|saved| {
+            self.monitors
+                .iter()
+                .filter(|m| match &saved.name {
+                    Some(name) => m.name.as_ref() == Some(name),
+                    None => m.bounds.min == saved.origin,
+                })
+                .min_by(|a, b| a.bounds.min.distance_sq(saved.origin).total_cmp(&b.bounds.min.distance_sq(saved.origin)))
+        });
+        let offset = monitor.and(remembered).map(|saved| saved.offset);
+        let parent = (remembered.is_none())
+            .then(|| {
+                ctx.input(|input| {
+                    let viewport = input.viewport();
+                    viewport.outer_rect.zip(viewport.native_pixels_per_point)
+                })
+            })
+            .flatten();
+        let monitor = monitor
+            .or_else(|| {
+                let (parent, scale) = parent?;
+                let center = (parent.center().to_vec2() * (ctx.zoom_factor() * scale)).to_pos2();
+                self.monitors.iter().find(|m| m.bounds.contains(center))
+            })
+            .or_else(|| self.monitors.iter().find(|m| m.primary))
+            .or_else(|| self.monitors.first());
+        let decoration = self.decoration(instance);
+        monitor
+            .and_then(|monitor| {
+                fit(monitor, ctx.zoom_factor() * monitor.scale, size, min, decoration, offset)
+                    .map(|(size, point)| (size, Some((point, monitor.scale))))
+            })
+            .unwrap_or((size, None))
+    }
+
     /// The OS frame around a panel's content: as last seen for it, else a typical one.
     fn decoration(&self, instance: &InstanceId) -> egui::Vec2 {
         self.placement.get(instance).map_or(DEFAULT_DECORATION, |saved| saved.decoration)

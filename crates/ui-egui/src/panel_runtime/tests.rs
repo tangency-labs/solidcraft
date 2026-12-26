@@ -16389,6 +16389,59 @@ fn desktop_panel_windows_reserve_ids_only_after_commit_and_fit_the_current_monit
     assert_eq!(builder.min_inner_size, Some(egui::vec2(min.width, min.height)));
     assert_eq!(builder.native_owner, Some(egui::ViewportId::ROOT));
 
+    // A view remembers its own position and inner size even after the panel moves.
+    let corner = egui::pos2(-460.0, 40.0);
+    let custom = Size { width: 310.0, height: 190.0 };
+    let outer = adapter.landing(&ctx, &instance, corner, custom, (min, max)).unwrap();
+    adapter.place(&ctx, &instance, outer);
+    let saved = adapter.placement(&instance).unwrap();
+    adapter.place(&ctx, &instance, outer.translate(egui::vec2(50.0, 20.0)));
+    let out = ctx.run_ui(Default::default(), |ui| {
+        adapter.plan_resize(ui.ctx(), &instance, Some(&saved), egui::vec2(240.0, 300.0), (min, max)).unwrap().send(ui.ctx());
+    });
+    let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.iter().any(|c| matches!(c, egui::ViewportCommand::OuterPosition(pos) if *pos == corner)));
+    assert!(commands.iter().any(|c| matches!(c, egui::ViewportCommand::InnerSize(s) if *s == egui::vec2(custom.width, custom.height))));
+
+    // AppKit uses logical desktop coordinates, other backends need the physical corner.
+    let mut input = egui::RawInput::default();
+    let source = egui::pos2(200.0, 100.0);
+    let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    viewport.native_pixels_per_point = Some(1.0);
+    viewport.outer_rect = Some(egui::Rect::from_min_size(source, egui::vec2(900.0, 600.0)));
+    viewport.maximized = Some(true);
+    let mut pending = None;
+    let out = ctx.run_ui(input.clone(), |ui| {
+        pending = Some(adapter.plan_resize(ui.ctx(), &instance, Some(&saved), egui::vec2(240.0, 300.0), (min, max)).unwrap().send(ui.ctx()));
+    });
+    let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::OuterPosition(pos) if *pos == if cfg!(target_os = "macos") {corner} else {corner * 2.0}))
+    );
+    assert!(!commands.iter().any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))));
+    let mut pending = pending.unwrap();
+    let out = ctx.run_ui(input.clone(), |ui| assert!(!pending.arrived(ui.ctx())));
+    assert!(!out.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))));
+
+    let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    viewport.native_pixels_per_point = Some(2.0);
+    viewport.maximized = Some(false);
+    let out = ctx.run_ui(input.clone(), |ui| assert!(!pending.arrived(ui.ctx())));
+    let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.iter().any(|c| matches!(c, egui::ViewportCommand::InnerSize(s) if *s == egui::vec2(custom.width, custom.height))));
+    assert!(commands.iter().any(|c| matches!(c, egui::ViewportCommand::MinInnerSize(s) if *s == egui::vec2(min.width, min.height))));
+    // If the size was refused, restore the original corner and mode.
+    let out = ctx.run_ui(input, |ui| pending.restore(ui.ctx()));
+    let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::OuterPosition(pos) if *pos == if cfg!(target_os = "macos") {source} else {source / 2.0}))
+    );
+    assert!(commands.iter().any(|c| matches!(c, egui::ViewportCommand::Maximized(true))));
+
     adapter.commit(&[HostEffect::ReleaseNative { host: host.clone() }]);
     assert!(adapter.viewport_id(&host).is_none());
     adapter.prepare(&create).unwrap();

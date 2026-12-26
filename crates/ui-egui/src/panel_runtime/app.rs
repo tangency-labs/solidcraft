@@ -114,6 +114,8 @@ pub struct AppPanelRuntime {
     /// The drag's window has its height before its panel measured its content.
     #[cfg(not(target_arch = "wasm32"))]
     drop_fit: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    history_window: history_window::HistoryWindow,
     /// A dropped window that fits its content once its panel has measured it.
     #[cfg(not(target_arch = "wasm32"))]
     fit_window: Option<(InstanceId, std::time::Instant)>,
@@ -144,6 +146,8 @@ impl AppPanelRuntime {
             desktop: None,
             #[cfg(not(target_arch = "wasm32"))]
             drop_fit: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            history_window: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             fit_window: None,
             host: None,
@@ -666,6 +670,7 @@ impl AppPanelRuntime {
         let (Some(desktop), Some(state)) = (self.desktop.clone(), self.production.clone()) else { return Ok(()) };
         self.show_drop_window(ctx, &desktop);
         if !self.runtime.layout().layout().sections.iter().any(|section| section.location.zone() == Zone::Window) {
+            self.history_window.closed();
             return Ok(());
         }
         self.reconcile(&app.session)?;
@@ -682,6 +687,7 @@ impl AppPanelRuntime {
             })
             .collect();
         let mut failure = None;
+        let mut history_presented = false;
         for (host, section) in windows {
             let drawn = &mut *drawn;
             let paint = (|| -> PanelResult<()> {
@@ -693,13 +699,24 @@ impl AppPanelRuntime {
                     self.mount_native(&app.session, &host, &ResolvedLayout::default(), &mut EmptyPanelHost)?;
                     return Ok(());
                 };
-                let (min, max) = tab_bounds(layout.layout(), layout.registry(), &section)?;
+                let (mut min, max) = tab_bounds(layout.layout(), layout.registry(), &section)?;
+                let history = active.0 == production::Product::History.id();
+                if history {
+                    // An unavailable active tab can leave History visible as the fallback.
+                    history_presented = true;
+                    history_window::constrain(ctx, &mut min, max);
+                }
+                let parent_width = ctx.content_rect().width();
                 if !desktop.owns(&host, &section.id) {
                     return Err(error(Rule::Lifecycle, "native window lost its layout registration"));
                 }
                 let title = self.runtime.instance_presentation(active)?.title;
-                let preferred = window_size(section.size, (min, max));
-                let Some(builder) = desktop.builder(ctx, &host, active, title, preferred, (min, max)) else { return Ok(()) };
+                let mut window_min = min;
+                if history {
+                    window_min.height = window_min.height.max(self.history_window.minimum_height()).min(max.height);
+                }
+                let preferred = window_size(section.size, (window_min, max));
+                let Some(builder) = desktop.builder(ctx, &host, active, title, preferred, (window_min, max)) else { return Ok(()) };
                 let Some(viewport) = desktop.viewport_id(&host) else { return Ok(()) };
                 let action = match desktop.ready(ctx, &host, &builder) {
                     Ok(false) => return Ok(()),
@@ -711,12 +728,21 @@ impl AppPanelRuntime {
                     Ok(true) => {
                         self.services.set_presentation_viewport(Some(&host));
                         let mut services = self.services.services();
-                        let mut content = super::production::ProductionFrame { app, state: state.clone() };
+                        let mut content = super::production::ProductionFrame {
+                            app,
+                            state: state.clone(),
+                            history_window: history.then_some(&mut self.history_window),
+                        };
                         let result = ctx.show_viewport_immediate(viewport, builder, |ui, class| {
                             if class == egui::ViewportClass::EmbeddedWindow {
                                 return Err(error(Rule::Capability, "desktop viewport became unavailable"));
                             }
                             desktop.observe(ui.ctx(), &host, active);
+                            if let Some(window) = &mut content.history_window
+                                && window.prepare(ui.ctx(), &desktop, active, parent_width, (min, max))
+                            {
+                                self.fit_window.take_if(|(fit, _)| fit == active);
+                            }
                             let _blur = content.app.blur.begin(ui.ctx());
                             let before = crate::semantic_content::presented_owners(content.app);
                             let painted = solidcraft_ui_registry::isolated(|| {
@@ -731,9 +757,14 @@ impl AppPanelRuntime {
                                 }
                                 Ok(action)
                             });
+                            if let Some(window) = &mut content.history_window {
+                                window.apply(ui.ctx(), &desktop, active, (min, max));
+                            }
                             // A window dropped before its panel measured its content fits
                             // it once measured, as the app's side cards do.
-                            if self.fit_window.as_ref().is_some_and(|(fit, _)| fit == active) {
+                            if self.fit_window.as_ref().is_some_and(|(fit, _)| fit == active)
+                                && !content.history_window.as_ref().is_some_and(|window| window.resizing())
+                            {
                                 let actions = self
                                     .runtime
                                     .layout()
@@ -795,6 +826,9 @@ impl AppPanelRuntime {
             if let Err(reason) = paint {
                 failure.get_or_insert(reason);
             }
+        }
+        if !history_presented {
+            self.history_window.closed();
         }
         failure.map_or(Ok(()), Err)
     }
@@ -1068,7 +1102,12 @@ impl AppPanelRuntime {
             host.cancel_gesture();
         }
         let state = self.production.clone().ok_or_else(|| error(Rule::Lifecycle, "production content binding unavailable"))?;
-        let mut content = super::production::ProductionFrame { app, state };
+        let mut content = super::production::ProductionFrame {
+            app,
+            state,
+            #[cfg(not(target_arch = "wasm32"))]
+            history_window: None,
+        };
         let result = ui
             .add_enabled_ui(!pending, |ui| host.show_deferred_with_content(ui, &mut self.runtime, self.native.as_mut(), &mut services, &mut content))
             .inner;

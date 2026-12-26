@@ -21,7 +21,7 @@ pub use host::*;
 pub use interaction::*;
 pub use layout::*;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{DesktopNativeAdapter, NativeMonitor};
+pub use native::{DesktopNativeAdapter, NativeMonitor, NativeResize, PendingResize, Placement as NativePlacement};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_ui::{
     WindowAction as NativeWindowAction, paint as paint_native_window, paint_drop as paint_native_drop, window_chrome as native_window_chrome,

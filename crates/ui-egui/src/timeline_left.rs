@@ -62,7 +62,7 @@ impl TimelineItem {
     }
 }
 
-fn names_fit(width: f32) -> bool {
+pub(crate) fn names_fit(width: f32) -> bool {
     let t = Tokens::get();
     width >= crate::ui_kit::history_width(true) - (t.space_8 + t.space_2)
 }
