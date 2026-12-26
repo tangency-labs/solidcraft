@@ -57,6 +57,10 @@
 //! the volume and volume moments do not depend on the origin; upstream integrates each
 //! face over its own trims, and the tolerant edges' gaps leak to first order in the
 //! tolerance.
+//! Not upstream (#40552): the area of a sphere's, cylinder's, cone's or torus's face is closed
+//! onto its edges the same way ([`closes_area`]), by the strips' areas seen along the surface's
+//! normal. A trim that is no straight line in the parameters is fitted, up to the edge's
+//! tolerance beside the edge, and the area over the trims was off by the strip between them.
 //! [`brep_mass_properties`] and [`brep_mass_properties_estimated`] (through
 //! [`brep_properties_in_box`]) integrate about the middle of the body's exact box and
 //! scale their errors by that box's size (#17361): the loose box upstream takes holds the
@@ -73,7 +77,7 @@
 use super::{OdeIntegrator, OdeOptions};
 use crate::curve::curve::Curve;
 use crate::error::mass::MassFailure;
-use crate::error::{Failure, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, Failure, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::{ids, AttributeStore, AttributeValue, ObjectKey};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
@@ -2409,9 +2413,133 @@ fn polygon_closure(points: &[Vec3], out: &mut [f64; 13]) {
     }
 }
 
-/// The parameter of the point of `curve` on `[t0, t1]` nearest `p`, by Gauss-Newton steps
-/// on `(E - p) . E'` from `guess` (each step `(p - E) . E' / |E'|^2`, along the tangent:
-/// Newton's own denominator `|E'|^2 + (E - p) . E''` can vanish or turn negative on a
+/// What a closure strip integrates: the volume group's 13 values, then the area's and its
+/// first moments' ([`area_column`]).
+const STRIP_VALUES: usize = 17;
+
+/// Not upstream (#40552): the area over `w` in `[0, 1]` of the ruled patch of
+/// [`ruled_column`], seen along the unit `normal`, and its first moments: the integrals of
+/// `n . (X_t x X_w)` and of `X` times it, polynomials of degree 1 and 2 in `w` (Simpson's rule,
+/// exact). The part of the patch along the normal, an edge off its surface, counts nothing; what
+/// is left out is of second order in the patch's width, by the surface's curvature.
+fn area_column(a: Vec3, da: Vec3, c: Vec3, dc: Vec3, normal: Vec3) -> [f64; 4] {
+    let xw = c - a;
+    let mut out = [0.0; 4];
+    for (w, weight) in [(0.0, 1.0 / 6.0), (0.5, 2.0 / 3.0), (1.0, 1.0 / 6.0)] {
+        let x = a * (1.0 - w) + c * w;
+        let area = weight * normal.dot((da * (1.0 - w) + dc * w).cross(xw));
+        for (o, v) in out
+            .iter_mut()
+            .zip([area, x.x * area, x.y * area, x.z * area])
+        {
+            *o += v;
+        }
+    }
+    out
+}
+
+/// Not upstream (#40552): [`area_column`]'s four values of the polygon `points`, round which its
+/// area vector is right-handed, seen along the unit `normal`; the moments by the points' mean, as
+/// it is a corner of the size of a tolerance.
+fn polygon_area(points: &[Vec3; 5], normal: Vec3) -> [f64; 4] {
+    let (mut vector, mut sum) = (Vec3::ZERO, Vec3::ZERO);
+    let [first, ..] = *points;
+    for (p, q) in points.iter().zip(points.iter().skip(1)) {
+        vector += (*p - first).cross(*q - first) * 0.5;
+    }
+    for p in points {
+        sum += *p;
+    }
+    let (area, mean) = (normal.dot(vector), sum * 0.2);
+    [area, mean.x * area, mean.y * area, mean.z * area]
+}
+
+/// The unit normal of a surface with the derivatives `su` and `sv`; none, zero, where they span
+/// no plane (at a pole, where a strip has no width along the surface either).
+fn unit_normal(su: Vec3, sv: Vec3) -> Vec3 {
+    su.cross(sv).unitize().unwrap_or(Vec3::ZERO)
+}
+
+/// The greatest tolerance of an edge that a face's area is closed onto ([`closes_area`]): ten
+/// times a new edge's. The kernel raises an edge's tolerance to hold the trims it fits to it, to
+/// a few times a new edge's (up to 4.4e-5 round the corners of a prism grown with rounded edges).
+/// One far above that says that the edge itself is loose, as in an imported part, and then the
+/// trims may be the truer of the two.
+const CLOSED_AREA_TOLERANCE: f64 = 10.0 * crate::geom::tol::ZONE_TOL_3D;
+
+/// Whether `p`, an end of a trim or of an edge, is at the corner of `vertex` for a face's area to be
+/// closed there ([`gap_closure`]): no farther from it than an edge's tolerance may be. A loose
+/// vertex, as in an imported part, would add a corner of its own size.
+fn at_corner(p: Vec3, vertex: Vec3) -> bool {
+    (p - vertex).length() <= CLOSED_AREA_TOLERANCE
+}
+
+/// How far off its face's surface an edge may lie at a point for the face's area to be closed onto
+/// it ([`gap_closure`]): a thousandth of a new edge's tolerance. An exact edge (a circle on a
+/// sphere, an ellipse on a cylinder) is on the surface to rounding, and its trim is the one that is
+/// fitted. An edge that is fitted itself, as where a hole crosses a pin (3e-6 off the pin), is as
+/// far beside its true place along the surface as off it, so its own strip would be no better: the
+/// pin's side, 1.1e-5 mm² off at each mouth over its trims, was 1.6e-5 off on the edge.
+const EDGE_OFF_SURFACE: f64 = 1e-3 * crate::geom::tol::ZONE_TOL_3D;
+
+/// Not upstream (#40552): whether face `f`'s area is closed onto its edges as its volume is
+/// ([`gap_closure`]): a face of a sphere, a cylinder, a cone or a torus (a plane's trims are its
+/// edges' own images), one of whose trims at least is no straight line in the parameters (on
+/// these surfaces such a line is a ruling or a circle, the edge itself), and all of whose edges
+/// are no looser than [`CLOSED_AREA_TOLERANCE`]. Its trims exist.
+///
+/// # Errors
+///
+/// Those of the topology walks.
+fn closes_area(b: &Brep, f: FaceId) -> Result<bool> {
+    use crate::topology::edgeuse::p1 as eu1;
+    if !is_quadric_or_torus(b, f)? {
+        return Ok(false);
+    }
+    let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    let mut fitted = false;
+    for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+        if crate::topology::loopuse::is_vertex_loopuse(b, lu)? {
+            continue;
+        }
+        for eu in eu1::loopuse_edgeuses(b, lu)? {
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                return Ok(false);
+            };
+            fitted |= !straight(trim);
+            if let Some(e) = eu1::edge(b, eu)? {
+                let tolerance = b.edge(e)?.tolerance;
+                if tolerance.is_nan() || tolerance > CLOSED_AREA_TOLERANCE {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(fitted)
+}
+
+/// Whether face `f` lies on a sphere, a cylinder, a cone or a torus.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn is_quadric_or_torus(b: &Brep, f: FaceId) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+    let surface = b.face(f)?.surface.as_ref();
+    // (a cylinder is a cone's kind)
+    Ok(surface.is_some_and(|s| {
+        matches!(
+            s.kind(),
+            SurfaceKind::Sphere(_) | SurfaceKind::Cone(_) | SurfaceKind::Torus(_)
+        )
+    }))
+}
+
+/// The parameter of the point of `curve` on `[t0, t1]` nearest `p`, and that point, by
+/// Gauss-Newton steps on `(E - p) . E'` from `guess` (each step `(p - E) . E' / |E'|^2`, along
+/// the tangent: Newton's own denominator `|E'|^2 + (E - p) . E''` can vanish or turn negative on a
 /// short, sharply curved knot span, where Gauss-Newton still moves toward `p`).
 ///
 /// `Ok(None)` where the solve cannot move from an iterate: the derivative there is zero or
@@ -2430,9 +2558,10 @@ fn nearest_on_edge(
     t1: f64,
     p: Vec3,
     guess: f64,
-) -> Result<Option<f64>> {
+) -> Result<Option<(f64, Vec3)>> {
     // (max then min: no panic on an inverted or NaN range)
     let mut t = guess.max(t0).min(t1);
+    let mut nearest = p;
     for _ in 0..64 {
         let e = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&ep), Some(&d1)) = (e.first(), e.get(1)) else {
@@ -2447,11 +2576,13 @@ fn nearest_on_edge(
         let next = (t - f / df).max(t0).min(t1);
         let step = (next - t).abs();
         t = next;
+        // (the step from it is the last one, of a rounding, or the solve ran out of steps)
+        nearest = ep;
         if step <= 1e-15 * (1.0 + t.abs()) {
             break;
         }
     }
-    Ok(Some(t))
+    Ok(Some((t, nearest)))
 }
 
 /// The grid of nearest points along each strip (see [`gap_closure`]).
@@ -2551,6 +2682,10 @@ struct ClosureSide {
     same: bool,
     trim_ends: [Vec3; 2],
     edge_ends: [Vec3; 2],
+    /// The surface's unit normals at `trim_ends`.
+    normal_ends: [Vec3; 2],
+    /// The edge's tolerance.
+    tolerance: f64,
 }
 
 /// The side of a UV line the face's boundary fills a gap with (#16735): no edge, so it
@@ -2563,11 +2698,13 @@ fn gap_side(trim: Curve, vertex: Vec3) -> ClosureSide {
         same: true,
         trim_ends: [vertex; 2],
         edge_ends: [vertex; 2],
+        normal_ends: [Vec3::ZERO; 2],
+        tolerance: 0.0,
     }
 }
 
 /// Not upstream: [`kronrod_integrate`]'s accepted pieces of the integral of `integrand`
-/// (13 values: a closure strip's column) from `a` to `b`, handed to `accept` in the order it
+/// ([`STRIP_VALUES`]: a closure strip's column) from `a` to `b`, handed to `accept` in the order it
 /// adds them up ([`kronrod_parts_with`]).
 fn kronrod_parts<F>(
     k: &Kernel,
@@ -2587,7 +2724,7 @@ where
         (a, b),
         accuracy,
         scale,
-        13,
+        STRIP_VALUES,
         integrand,
         accept,
     )
@@ -2604,7 +2741,7 @@ where
 fn strip_pieces<P: Sync>(
     k: &Kernel,
     pieces: &[P],
-    strip: &mut [f64; 13],
+    strip: &mut [f64; STRIP_VALUES],
     piece: impl Fn(&Kernel, &P, &mut dyn FnMut(&[f64])) -> Result<()> + Sync,
 ) -> Result<()> {
     let mut add = |part: &[f64]| {
@@ -2624,7 +2761,7 @@ fn strip_pieces<P: Sync>(
         if let Some(made) = made.filter(|made| made.iter().all(|(parts, _)| parts.is_some())) {
             for (parts, counted) in made {
                 k.work_counters.add_counted(&counted);
-                for part in parts.unwrap_or_default().chunks_exact(13) {
+                for part in parts.unwrap_or_default().chunks_exact(STRIP_VALUES) {
                     add(part);
                 }
             }
@@ -2637,16 +2774,33 @@ fn strip_pieces<P: Sync>(
     Ok(())
 }
 
+/// What [`gap_closure`] closes.
+#[derive(Clone, Copy)]
+struct Closes {
+    volume: bool,
+    area: bool,
+}
+
 /// Not upstream (#16735): the volume group of the strips and corners closing face `f`'s
 /// trims onto its edges' curves and vertices (see above), its area vectors the face's
 /// surface normal's way round, relative to `origin`; the strips integrated along the
 /// trims by [`kronrod_integrate`] to `accuracy` with the error scales of the face's own
 /// integration (`estimated_area`, see [`boundary_properties`]).
 ///
+/// Not upstream (#40552): with `closes.area`, also the strips' and corners' area on the surface and
+/// its first moments ([`area_column`]; no other area moment), and whether they stand: the area is
+/// left out, and `false` returned, where a strip is wider than its edge's tolerance at one of the
+/// grid's points, as the edge is then not the trim's, or the edge lies more than
+/// [`EDGE_OFF_SURFACE`] off the surface there, or a corner's ends are not [`at_corner`]. The strips
+/// along straight trims add no area ([`closes_area`]). They never split a strip's pieces, so the volume group is the same to the bit
+/// with them and without. Without `closes.volume` the volume group is not worked out, nor any strip
+/// along a straight trim.
+///
 /// # Errors
 ///
 /// Those of the evaluations; [`SolidError::Mass`] for a missing surface, UV trim or
 /// vertex.
+#[allow(clippy::too_many_arguments)] // the face's integration's inputs and what to close
 fn gap_closure(
     k: &Kernel,
     b: &mut QueryTopology<'_>,
@@ -2654,7 +2808,8 @@ fn gap_closure(
     origin: Point3,
     accuracy: f64,
     estimated_area: f64,
-) -> Result<PreciseProperties> {
+    closes: Closes,
+) -> Result<(PreciseProperties, bool)> {
     use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
     use crate::nurbs::knots::Side;
     use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -2696,7 +2851,7 @@ fn gap_closure(
             let vertex = b.vertex(v)?.point;
             let e = eu1::edge(b, eu)?
                 .ok_or_else(|| SolidError::mass(OP, MassFailure::EdgeuseWithoutEdge))?;
-            let ivl = b.edge(e)?.interval;
+            let (ivl, tolerance) = (b.edge(e)?.interval, b.edge(e)?.tolerance);
             let edge = edge::curve(b, e)?.map(|c| (c.clone(), ivl.min(), ivl.max()));
             sides.push((
                 eu,
@@ -2707,6 +2862,8 @@ fn gap_closure(
                     same,
                     trim_ends: [vertex; 2],
                     edge_ends: [vertex; 2],
+                    normal_ends: [Vec3::ZERO; 2],
+                    tolerance,
                 }),
             ));
         }
@@ -2835,9 +2992,14 @@ fn gap_closure(
     let length = (10.0 * estimated_area.sqrt())
         .max(face_box(k, b, f)?.min_distance(&Extent3d::from_point(origin)));
     let area_scale = estimated_area / 10.0;
-    let mut scale = [area_scale * length; 13];
+    let mut scale = [area_scale * length; STRIP_VALUES];
     for (i, s) in scale.iter_mut().enumerate().skip(1) {
-        *s = area_scale * det::powi(length, if i <= 3 { 2 } else { 3 });
+        *s = match i {
+            1..=3 => area_scale * det::powi(length, 2),
+            4..=12 => area_scale * det::powi(length, 3),
+            // the area's never split a piece (#40552)
+            _ => BIG_DOUBLE,
+        };
     }
     let accuracy = if accuracy < EFF_ZERO {
         EFF_ZERO_SQ
@@ -2845,18 +3007,32 @@ fn gap_closure(
         accuracy
     };
     let mut sum = [0.0_f64; 13];
+    let mut area_sum = [0.0_f64; 4];
+    // whether every strip lies along the surface, within its edge's tolerance
+    let mut within = true;
     for sides in &mut loops {
         // the strips, each along its edge's direction
         for side in sides.iter_mut() {
             let ivl = side.trim.natural_interval();
             let (c0, c1) = (ivl.min(), ivl.max());
-            let p0 = at(k, side.trim.evaluate_point(k, c0)?)?.0;
-            let p1 = at(k, side.trim.evaluate_point(k, c1)?)?.0;
+            let (p0, su0, sv0) = at(k, side.trim.evaluate_point(k, c0)?)?;
+            let (p1, su1, sv1) = at(k, side.trim.evaluate_point(k, c1)?)?;
+            let (n0, n1) = if closes.area {
+                (unit_normal(su0, sv0), unit_normal(su1, sv1))
+            } else {
+                (Vec3::ZERO, Vec3::ZERO)
+            };
+            side.normal_ends = if side.same { [n0, n1] } else { [n1, n0] };
             let Some((curve, e0, e1)) = &side.edge else {
                 // no edge curve: the strip is the cone from the trim to the vertex
                 let v = side.vertex;
                 side.trim_ends = if side.same { [p0, p1] } else { [p1, p0] };
-                let mut strip = [0.0; 13];
+                if closes.area {
+                    // (a cone wider than a corner is no strip along the surface)
+                    let middle = at(k, side.trim.evaluate_point(k, 0.5 * (c0 + c1))?)?.0;
+                    within &= [p0, middle, p1].iter().all(|p| at_corner(*p, v));
+                }
+                let mut strip = [0.0; STRIP_VALUES];
                 let breaks = trim_curve_breaks(k, &side.trim, &surface, &v_lines)?;
                 let pieces: Vec<(f64, f64)> = breaks
                     .windows(2)
@@ -2876,29 +3052,28 @@ fn gap_closure(
                             return Err(missing());
                         };
                         let (p, su, sv) = at(k, uv)?;
-                        let mut col = [0.0; 13];
                         let zero = Vec3::new(0.0, 0.0, 0.0);
-                        ruled_column(
-                            p - origin,
-                            su * duv.x + sv * duv.y,
-                            v - origin,
-                            zero,
-                            1.0,
-                            &mut col,
-                        );
-                        for (o, c) in dy.iter_mut().zip(col) {
-                            *o = c;
-                        }
+                        let rails = (p - origin, su * duv.x + sv * duv.y, v - origin, zero);
+                        strip_column(rails, closes, unit_normal(su, sv), dy);
                         Ok(())
                     })
                 })?;
                 let sigma = if side.same { 1.0 } else { -1.0 };
-                for (o, v) in sum.iter_mut().zip(strip) {
+                for (o, v) in sum.iter_mut().chain(area_sum.iter_mut()).zip(strip) {
                     *o -= sigma * v;
                 }
                 continue;
             };
             let (e0, e1) = (*e0, *e1);
+            let ea = curve.evaluate_point(k, e0)?;
+            let eb = curve.evaluate_point(k, e1)?;
+            side.trim_ends = if side.same { [p0, p1] } else { [p1, p0] };
+            side.edge_ends = if side.same { [ea, eb] } else { [eb, ea] };
+            // a straight trim is its edge: it closes no area
+            let area = closes.area && !straight(&side.trim);
+            if !(closes.volume || area) {
+                continue;
+            }
             // The strip's correspondence t(tau) from the trim's parameter to the edge's:
             // the ends to the ends, and between them on a grid the nearest points,
             // marched from one to the next; linear between the grid's points, so the
@@ -2909,16 +3084,25 @@ fn gap_closure(
             let mut last = e0;
             for i in 1..grid {
                 let tau = c0 + (c1 - c0) * f64::from(i) / f64::from(grid);
-                let p = at(k, side.trim.evaluate_point(k, tau)?)?.0;
+                let (p, su, sv) = at(k, side.trim.evaluate_point(k, tau)?)?;
                 // marched from the last point; where that seed is singular (the edge's
                 // end, for the first), from the grid point's share of the edge's interval;
                 // singular from both, the strip is refused
                 let share = e0 + (e1 - e0) * f64::from(i) / f64::from(grid);
-                last = match nearest_on_edge(k, curve, e0, e1, p, last)? {
-                    Some(t) => t,
+                let nearest;
+                (last, nearest) = match nearest_on_edge(k, curve, e0, e1, p, last)? {
+                    Some(found) => found,
                     None => nearest_on_edge(k, curve, e0, e1, p, share)?
                         .ok_or_else(|| SolidError::mass(OP, MassFailure::EdgeCurveSingular))?,
                 };
+                if area {
+                    let off = nearest - p;
+                    within &= off.length() <= side.tolerance
+                        && unit_normal(su, sv).dot(off).abs() <= EDGE_OFF_SURFACE;
+                    if !(within || closes.volume) {
+                        return Ok((PreciseProperties::default(), false));
+                    }
+                }
                 table.push((tau, last));
             }
             table.push((c1, e1));
@@ -2928,10 +3112,6 @@ fn gap_closure(
             } else {
                 table
             };
-            let ea = curve.evaluate_point(k, e0)?;
-            let eb = curve.evaluate_point(k, e1)?;
-            side.trim_ends = if side.same { [p0, p1] } else { [p1, p0] };
-            side.edge_ends = if side.same { [ea, eb] } else { [eb, ea] };
             // pieces between the grid's points, the trim's knots and its crossings of the
             // surface's knot lines; a trim without knots (a B-spline missing its NURB) is
             // malformed: its error is the volume's
@@ -2942,7 +3122,8 @@ fn gap_closure(
             breaks.extend(table.iter().map(|&(tau, _)| tau));
             breaks.sort_by(f64::total_cmp);
             breaks.dedup();
-            let mut strip = [0.0; 13];
+            let mut strip = [0.0; STRIP_VALUES];
+            let closes = Closes { area, ..closes };
             // each piece with the grid segment holding it: its start, the edge's parameter
             // there and the segment's slope
             let pieces: Vec<[f64; 5]> = breaks
@@ -2980,18 +3161,15 @@ fn gap_closure(
                         let (Some(&ep), Some(&de)) = (e.first(), e.get(1)) else {
                             return Err(missing());
                         };
-                        let mut col = [0.0; 13];
-                        ruled_column(p - origin, dp, ep - origin, de * slope, 1.0, &mut col);
-                        for (o, c) in dy.iter_mut().zip(col) {
-                            *o = c;
-                        }
+                        let rails = (p - origin, dp, ep - origin, de * slope);
+                        strip_column(rails, closes, unit_normal(su, sv), dy);
                         Ok(())
                     })
                 },
             )?;
             // the strip's area vector X_tau x X_w runs against the face's along the trim
             let sigma = if side.same { 1.0 } else { -1.0 };
-            for (o, v) in sum.iter_mut().zip(strip) {
+            for (o, v) in sum.iter_mut().chain(area_sum.iter_mut()).zip(strip) {
                 *o -= sigma * v;
             }
         }
@@ -3001,19 +3179,60 @@ fn gap_closure(
             let [_, e_end] = side.edge_ends;
             let [q_start, _] = next.trim_ends;
             let [e_start, _] = next.edge_ends;
-            let polygon = [q_end, e_end, next.vertex, e_start, q_start].map(|p| p - origin);
-            polygon_closure(&polygon, &mut sum);
+            let polygon = [q_end, e_end, next.vertex, e_start, q_start];
+            within &= polygon.iter().all(|p| at_corner(*p, next.vertex));
+            let polygon = polygon.map(|p| p - origin);
+            if closes.volume {
+                polygon_closure(&polygon, &mut sum);
+            }
+            if closes.area {
+                let ([_, n_end], [n_start, _]) = (side.normal_ends, next.normal_ends);
+                let normal = if n_end == Vec3::ZERO { n_start } else { n_end };
+                for (o, v) in area_sum.iter_mut().zip(polygon_area(&polygon, normal)) {
+                    *o += v;
+                }
+            }
         }
     }
     let mut out = PreciseProperties::default();
     let [vol, m4x, m4y, m4z, m5x, m5y, m5z, m6x, m6y, m6z, m7x, m7y, m7z] = sum;
     out.volume = vol;
-    let [_, _, _, _, m4, m5, m6, m7] = &mut out.moments;
+    let closed = closes.area && within;
+    let [m0, _, _, _, m4, m5, m6, m7] = &mut out.moments;
+    if closed {
+        let [area, x, y, z] = area_sum;
+        out.area = area;
+        *m0 = Vec3::new(x, y, z);
+    }
     *m4 = Vec3::new(m4x, m4y, m4z);
     *m5 = Vec3::new(m5x, m5y, m5z);
     *m6 = Vec3::new(m6x, m6y, m6z);
     *m7 = Vec3::new(m7x, m7y, m7z);
-    Ok(out)
+    Ok((out, closed))
+}
+
+/// [`gap_closure`]'s strip column over the rails `(a, da, c, dc)` into `dy`: the volume group
+/// ([`ruled_column`]) and the area seen along `normal` ([`area_column`]), each where `closes` has
+/// it; what is not worked out stays as it is, zero.
+fn strip_column(
+    (a, da, c, dc): (Vec3, Vec3, Vec3, Vec3),
+    closes: Closes,
+    normal: Vec3,
+    dy: &mut [f64],
+) {
+    if closes.volume {
+        let mut col = [0.0; 13];
+        ruled_column(a, da, c, dc, 1.0, &mut col);
+        for (o, v) in dy.iter_mut().zip(col) {
+            *o = v;
+        }
+    }
+    if closes.area {
+        let col = area_column(a, da, c, dc, normal);
+        for (o, v) in dy.iter_mut().skip(13).zip(col) {
+            *o = v;
+        }
+    }
 }
 /// `SmBrep::ComputePreciseProperties`, including density attributes and wire/point solids.
 /// Missing UV trim curves of the integrated faces are made on `b`.
@@ -3253,7 +3472,13 @@ fn face_summands(
         // Not upstream (#16735): the strips and corners closing the face onto its edges,
         // the use's way round as its volume
         if u.closure && behavior.close_gaps {
-            closure = Some(gap_closure(k, b, f, origin, accuracy, estimated)?);
+            // (#40552) the area too, where a solid's outside is counted once, by the use that is
+            // closed: the closure of a face counted otherwise adds none
+            let closes = Closes {
+                volume: true,
+                area: behavior.face_area == 0 && u.area && closes_area(b, f)?,
+            };
+            closure = Some(gap_closure(k, b, f, origin, accuracy, estimated, closes)?.0);
         } else if u.closure {
             make_closure_trims(k, b, f)?;
         }
@@ -3268,7 +3493,7 @@ fn face_summands(
             for m in c.moments.iter_mut().skip(4) {
                 *m *= sign;
             }
-            summands.push(Summand::Selected(c, mass.x, true, false));
+            summands.push(Summand::Selected(c, mass.x, true, u.area));
         }
     }
     Ok(summands)
@@ -3849,30 +4074,111 @@ pub fn face_area_prepared(k: &Kernel, b: &Brep, f: FaceId, accuracy: f64) -> Res
     face_area_in(k, &mut QueryTopology::Prepared(b), f, accuracy)
 }
 
+/// Not upstream (#40552): face `f`'s area (and, with that flag, its first moments) on its own,
+/// closed onto its edges where [`closes_area`] says so and [`gap_closure`] finds every edge on the
+/// surface and every strip within its tolerance; else over its trims as they are, which is every
+/// other face's measure as before. A closure that fails (an edge's curve it cannot follow) is
+/// none: the face is measured over its trims.
+///
+/// # Errors
+///
+/// Those of [`face_properties`]; [`SolidError::Unported`], a cancellation and a trim to be made
+/// ([`SolidError::PreparationRequired`]) from the closure.
+#[allow(clippy::too_many_arguments)] // face_properties' inputs
+fn closed_area(
+    k: &Kernel,
+    b: &mut QueryTopology<'_>,
+    f: FaceId,
+    accuracy: f64,
+    origin: Point3,
+    estimated_area: f64,
+    flags: u64,
+) -> Result<PreciseProperties> {
+    let over_trims = |b: &mut QueryTopology<'_>, closed: bool| {
+        face_properties_in(
+            k,
+            b,
+            f,
+            OrientType::Same,
+            accuracy,
+            origin,
+            estimated_area,
+            0.0,
+            flags,
+            closed,
+            false,
+        )
+    };
+    if is_quadric_or_torus(b, f)? {
+        if matches!(b, QueryTopology::Mutable(_)) {
+            // makes the face's missing trims, as its integration does
+            boundary(k, b, f)?;
+        }
+        if closes_area(b, f)? {
+            let closes = Closes {
+                volume: false,
+                area: true,
+            };
+            let closure = gap_closure(k, b, f, origin, accuracy, estimated_area, closes);
+            if let Some((closure, true)) = ignored(closure)? {
+                // on the loops the closure starts from
+                if let Some(mut p) = ignored(over_trims(b, true))? {
+                    p.area += closure.area;
+                    let ([first, ..], [closing, ..]) = (&mut p.moments, &closure.moments);
+                    *first += *closing;
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    over_trims(b, false)
+}
+
 /// [`face_area`] through `b` (one implementation of both forms).
 fn face_area_in(k: &Kernel, b: &mut QueryTopology<'_>, f: FaceId, accuracy: f64) -> Result<f64> {
     valid_api_number(accuracy)?;
     let bbox = face_box(k, b, f)?;
-    Ok(face_properties_in(
-        k,
-        b,
-        f,
-        OrientType::Same,
-        accuracy,
-        bbox.mid(),
-        area_estimate(&bbox),
-        0.0,
-        PPF_AREA,
-        false,
-        false,
-    )?
-    .area
-    .abs())
+    let estimated = area_estimate(&bbox);
+    Ok(
+        closed_area(k, b, f, accuracy, bbox.mid(), estimated, PPF_AREA)?
+            .area
+            .abs(),
+    )
 }
 /// `SmApiFaceComputeCentroid`: rejects a non-finite accuracy; one area/first-moment
 /// integration.
 pub fn face_centroid(k: &Kernel, b: &mut Brep, f: FaceId, accuracy: f64) -> Result<(f64, Point3)> {
-    face_centroid_in(k, &mut QueryTopology::Mutable(b.into()), f, accuracy)
+    face_centroid_in(k, &mut QueryTopology::Mutable(b.into()), f, accuracy, true)
+}
+
+/// [`face_centroid`] over the face's trims as they are, never closed onto its edges (#40552): the
+/// measure of the builds up to 0.72.0, for a value one of them stored to be compared with.
+///
+/// # Errors
+///
+/// As [`face_centroid`].
+pub fn face_centroid_over_trims(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    accuracy: f64,
+) -> Result<(f64, Point3)> {
+    face_centroid_in(k, &mut QueryTopology::Mutable(b.into()), f, accuracy, false)
+}
+
+/// [`face_centroid_over_trims`] of a B-rep read only, whose UV trim curves exist.
+///
+/// # Errors
+///
+/// As [`face_centroid_prepared`].
+pub fn face_centroid_over_trims_prepared(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    accuracy: f64,
+) -> Result<(f64, Point3)> {
+    require_uv_trims(b, Some(f))?;
+    face_centroid_in(k, &mut QueryTopology::Prepared(b), f, accuracy, false)
 }
 
 /// [`face_centroid`] of a B-rep read only, whose UV trim curves exist: the same area and
@@ -3888,7 +4194,7 @@ pub fn face_centroid_prepared(
     accuracy: f64,
 ) -> Result<(f64, Point3)> {
     require_uv_trims(b, Some(f))?;
-    face_centroid_in(k, &mut QueryTopology::Prepared(b), f, accuracy)
+    face_centroid_in(k, &mut QueryTopology::Prepared(b), f, accuracy, true)
 }
 
 /// [`face_centroid_prepared`] of each of `faces`, in their order: the same answers, bit for
@@ -3925,29 +4231,36 @@ pub fn face_centroids_prepared(
     }
 }
 
-/// [`face_centroid`] through `b` (one implementation of both forms).
+/// [`face_centroid`] through `b` (one implementation of its forms), `closed` onto the edges
+/// ([`closed_area`]) or over the trims.
 fn face_centroid_in(
     k: &Kernel,
     b: &mut QueryTopology<'_>,
     f: FaceId,
     accuracy: f64,
+    closed: bool,
 ) -> Result<(f64, Point3)> {
     valid_api_number(accuracy)?;
     let bbox = face_box(k, b, f)?;
     let origin = bbox.mid();
-    let p = face_properties_in(
-        k,
-        b,
-        f,
-        OrientType::Same,
-        accuracy,
-        origin,
-        area_estimate(&bbox),
-        0.0,
-        PPF_AREA | PPF_AREA_FIRST_MOMENTS,
-        false,
-        false,
-    )?;
+    let (estimated, flags) = (area_estimate(&bbox), PPF_AREA | PPF_AREA_FIRST_MOMENTS);
+    let p = if closed {
+        closed_area(k, b, f, accuracy, origin, estimated, flags)?
+    } else {
+        face_properties_in(
+            k,
+            b,
+            f,
+            OrientType::Same,
+            accuracy,
+            origin,
+            estimated,
+            0.0,
+            flags,
+            false,
+            false,
+        )?
+    };
     if p.area.abs() < EFF_ZERO {
         return Err(SolidError::invalid_input(OP, "zero area"));
     }
@@ -4897,19 +5210,7 @@ fn faces_area_about(
             AreaAbout::FaceMiddle => fbox.mid(),
             AreaAbout::Point(p) => p,
         };
-        let p = face_properties_in(
-            k,
-            b,
-            f,
-            OrientType::Same,
-            accuracy,
-            origin,
-            area_estimate(&fbox),
-            0.0,
-            flags,
-            false,
-            false,
-        )?;
+        let p = closed_area(k, b, f, accuracy, origin, area_estimate(&fbox), flags)?;
         // |area|, as `SmApiFaceComputeArea` takes it; the first moments flip with it
         area += p.area.abs();
         if first {
@@ -5447,6 +5748,174 @@ mod tests {
                     .is_none(),
                 "[{u0}, {u1}]"
             );
+        }
+    }
+
+    /// A ball of radius 6 about the origin cut at x = 2 (its pole is up z, so the cut's circle is no
+    /// line in its parameters): the face of the ball that is left, and the B-rep.
+    fn cut_ball(k: &mut Kernel) -> (Brep, FaceId) {
+        use crate::primitive::api_primitives as p;
+        let ball = p::create_sphere(k, Point3::ZERO, 6.0).unwrap();
+        let half = p::create_box(k, Point3::new(2.0, -10.0, -10.0), 20.0, 20.0, 20.0).unwrap();
+        let mut b = crate::boolean::api_brep::boolean_difference(k, ball, half).unwrap();
+        // the trims made once, as on any measured body
+        brep_area(k, &mut b, 1e-8).unwrap();
+        let on_ball: Vec<FaceId> = faces(&b)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| is_quadric_or_torus(&b, f).unwrap())
+            .collect();
+        let [f] = on_ball[..] else {
+            panic!("the ball's face is one: {on_ball:?}");
+        };
+        (b, f)
+    }
+
+    /// #40552: the ball's zone from x = -6 to 2 is 2 pi R h = 96 pi, its centroid the middle of its
+    /// height (a zone's area is even along its axis). Over the trim fitted to the cut's circle it
+    /// was 1.3e-5 off (as SolidCraft 0.72.0 measures it); closed onto the circle, on its own, in the
+    /// body's area and in the solid's properties, it is right, the volume too, and the same read
+    /// only.
+    #[test]
+    fn a_cut_balls_area_is_closed_onto_the_cuts_circle() {
+        let mut k = Kernel::default();
+        let (mut b, f) = cut_ball(&mut k);
+        let (zone, disk) = (96.0 * PI, 32.0 * PI);
+        let (area, centre) = face_centroid(&k, &mut b, f, 1e-9).unwrap();
+        let over_trims = face_centroid_over_trims(&k, &mut b, f, 1e-9).unwrap().0;
+        assert!(
+            near(area, zone, 1e-10),
+            "{area} for {zone}, {over_trims} over the trims"
+        );
+        assert!(
+            (over_trims - zone).abs() > 100.0 * (area - zone).abs(),
+            "the trim is fitted: {over_trims}, {area} for {zone}"
+        );
+        assert!(
+            centre.distance(Point3::new(-2.0, 0.0, 0.0)) < 1e-8,
+            "{centre:?}"
+        );
+        assert!(near(face_area(&k, &mut b, f, 1e-9).unwrap(), zone, 1e-10));
+        assert!(near(
+            brep_area(&k, &mut b, 1e-9).unwrap(),
+            zone + disk,
+            1e-10
+        ));
+        let read = face_centroid_prepared(&k, &b, f, 1e-9).unwrap();
+        assert_eq!((area.to_bits(), centre), (read.0.to_bits(), read.1));
+        let whole = estimated(&k, &mut b, &MassPropertyRequest::centroidal()).unwrap();
+        assert!(near(whole.area, zone + disk, 1e-9), "{}", whole.area);
+        // the ball less the cap 4 high: pi h^2 (R - h / 3)
+        let volume = 288.0 * PI - 16.0 * PI * (6.0 - 4.0 / 3.0);
+        assert!(
+            near(whole.volume, volume, 1e-9),
+            "{} for {volume}",
+            whole.volume
+        );
+    }
+
+    /// #40552: where the edge is not to be trusted more than the trim, the area is the one over the
+    /// trims, to the bit: an edge looser than ten times a new one's tolerance, as in an imported
+    /// part; one farther from its trim than its tolerance; one off the surface, here by 1e-5 at
+    /// the most, as where it is fitted itself; and one whose vertex is loose.
+    #[test]
+    fn a_loose_edge_leaves_the_area_over_the_trims() {
+        let mut k = Kernel::default();
+        let (mut b, f) = cut_ball(&mut k);
+        let cut: Vec<EdgeId> = crate::topology::face::p4::edges(&b, f, None, false, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                let edge = b.edge(e).unwrap();
+                let middle = edge.interval.evaluate(0.5);
+                let at = edge.curve.as_ref().unwrap().evaluate_point(&k, middle);
+                (at.unwrap().x - 2.0).abs() < 1e-6
+            })
+            .collect();
+        assert!(!cut.is_empty(), "the cut's circle");
+        let bits = |b: &mut Brep| {
+            let measure = |(area, centre): (f64, Point3)| (area.to_bits(), centre);
+            (
+                measure(face_centroid(&k, b, f, 1e-9).unwrap()),
+                measure(face_centroid_over_trims(&k, b, f, 1e-9).unwrap()),
+            )
+        };
+        let (closed, over_trims) = bits(&mut b);
+        assert_ne!(closed, over_trims, "the exact edge is closed onto");
+        for (what, tolerance, shift) in [
+            ("a loose edge", Some(2e-4), 0.0),
+            ("a strip wider than its edge's tolerance", Some(1e-9), 0.0),
+            ("an edge off the ball", Some(5e-5), 3e-5),
+        ] {
+            let was: Vec<(Option<Curve>, f64)> = cut
+                .iter()
+                .map(|&e| {
+                    let edge = b.edge_mut(e).unwrap();
+                    let was = (edge.curve.clone(), edge.tolerance);
+                    if let Some(t) = tolerance {
+                        edge.tolerance = t;
+                    }
+                    if shift != 0.0 {
+                        let by = Vec3::new(1.0, 0.0, 0.0) * shift;
+                        let moved = shifted_curve(&k, edge.curve.as_ref().unwrap(), by);
+                        edge.curve = Some(moved);
+                    }
+                    was
+                })
+                .collect();
+            let (measured, trims) = bits(&mut b);
+            assert_eq!(measured, trims, "{what}");
+            for (&e, (curve, tolerance)) in cut.iter().zip(was) {
+                let edge = b.edge_mut(e).unwrap();
+                (edge.curve, edge.tolerance) = (curve, tolerance);
+            }
+        }
+        assert_eq!(bits(&mut b).0, closed, "as it was");
+        // and a vertex that far from its edges' ends
+        let ends: Vec<(VertexId, Point3)> = cut
+            .iter()
+            .flat_map(|&e| b.edge(e).unwrap().vertices)
+            .map(|v| (v, b.vertex(v).unwrap().point))
+            .collect();
+        for &(v, p) in &ends {
+            b.vertex_mut(v).unwrap().point = p + Vec3::new(0.0, 2e-4, 0.0);
+        }
+        let (measured, trims) = bits(&mut b);
+        assert_eq!(measured, trims, "a loose vertex");
+        for &(v, p) in &ends {
+            b.vertex_mut(v).unwrap().point = p;
+        }
+        assert_eq!(bits(&mut b).0, closed, "as it was");
+    }
+
+    /// `curve` moved by `by`.
+    fn shifted_curve(k: &Kernel, curve: &Curve, by: Vec3) -> Curve {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let mut moved = curve.clone();
+        moved
+            .transform(k, &Axis2Placement::new(by, x, y), None)
+            .unwrap();
+        moved
+    }
+
+    /// #40552: a face whose trims are straight lines in its parameters is its edges' own: the box's,
+    /// the cylinder's, the cone's, the ball's and the torus's faces run no closure and measure as over
+    /// their trims, to the bit.
+    #[test]
+    fn a_face_with_straight_trims_runs_no_closure_for_its_area() {
+        let mut k = Kernel::default();
+        for mut b in curved_bodies(&mut k) {
+            for f in faces(&b).unwrap() {
+                k.work_counters.reset();
+                let (area, centre) = face_centroid(&k, &mut b, f, 1e-8).unwrap();
+                assert_eq!(k.work_counters.mass_closure_evaluations(), 0, "{f:?}");
+                let over = face_centroid_over_trims(&k, &mut b, f, 1e-8).unwrap();
+                assert_eq!(
+                    (area.to_bits(), centre),
+                    (over.0.to_bits(), over.1),
+                    "{f:?}"
+                );
+            }
         }
     }
 
@@ -6623,8 +7092,12 @@ mod tests {
                 .into_iter()
                 .map(|f| {
                     let mut q = QueryTopology::Prepared(&b);
-                    let c = gap_closure(&k, &mut q, f, Point3::new(1.0, 2.0, 3.0), 1e-9, 400.0)
-                        .unwrap();
+                    let closes = Closes {
+                        volume: true,
+                        area: true,
+                    };
+                    let origin = Point3::new(1.0, 2.0, 3.0);
+                    let (c, _) = gap_closure(&k, &mut q, f, origin, 1e-9, 400.0, closes).unwrap();
                     format!("{:?} {:?}", c.volume.to_bits(), c.moments)
                 })
                 .collect();

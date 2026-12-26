@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/round-beside-a-dimple-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a strip with a dimple and a reduced round, saved with SolidCraft 0.71.0, opened and saved again with 0.72.0 | MIT OR Apache-2.0 |

@@ -560,6 +560,14 @@ impl Body {
         refused("the centroid of a face")
     }
 
+    /// The area of face `face_index` and its centroid, over its trims.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_centroid_over_trims(&self, _face_index: usize) -> Result<Option<(f64, Vec3)>> {
+        refused("the centroid of a face")
+    }
+
     /// A mesh of the body within `tolerance`.
     ///
     /// # Errors

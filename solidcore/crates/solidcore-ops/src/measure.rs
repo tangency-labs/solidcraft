@@ -22,7 +22,8 @@ use solidcore::mass::integrator::properties::{
     brep_area_about, brep_area_about_prepared, brep_clearly_encloses_volume,
     brep_clearly_encloses_volume_prepared, brep_mass_properties_estimated,
     brep_mass_properties_estimated_prepared, edge_length, face_area, face_area_prepared,
-    face_centroid, face_centroid_prepared, face_centroids_prepared, region_material, AreaAbout,
+    face_centroid, face_centroid_over_trims, face_centroid_over_trims_prepared,
+    face_centroid_prepared, face_centroids_prepared, region_material, AreaAbout,
     EstimatedMassProperties, MassPropertyRequest, PropertyAttributes,
 };
 pub use solidcore::prism::measure::FaceRun;
@@ -3252,6 +3253,27 @@ impl Body {
             self,
             |k, b| face_centroid_prepared(k, b, f, relative_accuracy),
             |k, b| face_centroid(k, b, f, relative_accuracy),
+        )??)
+    }
+
+    /// [`Body::face_centroid`] over the face's trims as they are, not closed onto its edges
+    /// (`mass::integrator::properties::face_centroid_over_trims`): the measure of the builds up to
+    /// 0.72.0, for a value one of them stored to be compared with.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_centroid`].
+    pub fn face_centroid_over_trims(
+        &self,
+        order: &Order,
+        face: usize,
+        relative_accuracy: f64,
+    ) -> Result<FaceCentroid> {
+        let f = order::face(order, face)?;
+        FaceCentroid::finite(read_else_make(
+            "face_centroid_over_trims",
+            self,
+            |k, b| face_centroid_over_trims_prepared(k, b, f, relative_accuracy),
+            |k, b| face_centroid_over_trims(k, b, f, relative_accuracy),
         )??)
     }
 

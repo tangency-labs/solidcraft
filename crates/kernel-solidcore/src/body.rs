@@ -5301,6 +5301,22 @@ impl Body {
         Ok(found)
     }
 
+    /// [`Body::face_centroid`] as the builds up to 0.72.0 measured it, over the face's trims rather
+    /// than closed onto its edges ([`solidcore_ops::Body::face_centroid_over_trims`]): for a value a
+    /// design stores to be compared with. Not kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`Body::face_centroid`].
+    pub fn face_centroid_over_trims(&self, face_index: usize) -> Result<Option<(f64, Vec3)>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        guard("face centroid", || read_centroid(body.face_centroid_over_trims(order, face_index, FACE_CENTROID_ACCURACY)))
+    }
+
     /// [`Body::face_centroid`] of every face, in face order: those already kept, and the rest
     /// measured together ([`solidcore_ops::Body::face_centroids`]: side by side on the kernel's
     /// threads, each the same to the bit as measured alone) and kept. `None` for a face that call

@@ -239,7 +239,9 @@ struct FaceFacts {
 }
 
 fn face_facts(body: &Body, face: usize) -> kernel::Result<Option<FaceFacts>> {
-    let Some((area, centre)) = body.face_centroid(face)? else { return Ok(None) };
+    // Over the face's trims, as every version has measured it here: a design holds these numbers, and
+    // `near` would take the small change of a measure closed onto the edges (#40552) for an edit.
+    let Some((area, centre)) = body.face_centroid_over_trims(face)? else { return Ok(None) };
     let mut rim = Vec::new();
     for (e, _) in body.topology().face_edge_loops(face).into_iter().flatten().flatten() {
         let Ok(e) = usize::try_from(e) else { return Ok(None) };
