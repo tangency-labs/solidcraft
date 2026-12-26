@@ -77,6 +77,18 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
     v
 }
 
+/// A saved Move has one destination. Picking another one replaces it. Only a
+/// new Move can make several copies by adding destinations (#22900).
+fn edit_inputs(mode: usize) -> Vec<SelInput> {
+    let mut rows = inputs(mode);
+    if mode == POINT_TO_POINT
+        && let Some(to) = rows.get_mut(2)
+    {
+        to.multi = false;
+    }
+    rows
+}
+
 /// The Object row (above Selection). Object follows what is picked, and choosing it turns the
 /// picks into that kind ([`switch_object`]). An edited Move feature moves bodies alone.
 pub fn object_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
@@ -179,11 +191,13 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.insert("chain".into(), json!(total));
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    d.extra.remove("move_from");
+    d.extra.remove("move_to");
     d.kind = kind(m, &app.session.doc);
     if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
         (*x, *y, *z) = (cx, cy, cz);
     }
-    d.inputs = inputs(m);
+    d.inputs = if d.editing.is_some() { edit_inputs(m) } else { inputs(m) };
     if let Some(i) = d.inputs.first_mut() {
         i.items = bodies;
     }
@@ -1985,6 +1999,18 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 (Err(e), _) | (_, Err(e)) => return Ok(Step::Needs(e)),
             };
             p["translate"] = point_delta(to - from);
+            if chain(d).is_none() && placements(d).is_empty() && components.is_empty() {
+                p["point_to_point"] = json!([move_pick(app, d, 1, from)?, move_pick(app, d, 2, to)?]);
+                // An edit names the placement it moves, or the one saved with the Move would stay.
+                if let Some((id, _)) = d.editing
+                    && !copies(d)
+                    && let Some(body) = bodies.first()
+                    && let Some(placement) = app.session.body_placement(&app.session.model.state_before(id), body)
+                    && !app.session.doc.occurrences.is_empty()
+                {
+                    p["placement"] = json!(placement);
+                }
+            }
         }
         _ => {
             let from = match need_point(1, "the point to move") {
@@ -1996,6 +2022,132 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
         }
     }
     Ok(Step::Made(p))
+}
+
+/// Hover history is bounded. Keep each accepted snap with its row, including multiple destinations.
+pub(crate) fn keep_point_reference(app: &SolveApp, d: &mut Dialog, row: usize, pick: &Sel) {
+    let key = if row == 1 { "move_from" } else { "move_to" };
+    let mut saved = d
+        .extra
+        .remove(key)
+        .and_then(|v| match v {
+            Value::Array(a) => Some(a),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let selected = items(d, row);
+    saved.retain(|entry| selected.iter().any(|s| s != pick && entry["pick"] == json!(s)));
+    if selected.contains(pick)
+        && let Sel::Vertex { point, .. } = pick
+        && let Ok(reference) = picked_reference(app, d, pick, *point)
+    {
+        saved.push(json!({"pick":pick, "reference":reference}));
+    }
+    if !saved.is_empty() {
+        d.extra.insert(key.into(), Value::Array(saved));
+    }
+}
+
+fn move_pick(app: &SolveApp, d: &Dialog, row: usize, p: Vec3) -> Result<Value, String> {
+    let pick = items(d, row).first().ok_or_else(|| tr!("ui.move_repick").to_string())?;
+    let key = if row == 1 { "move_from" } else { "move_to" };
+    if let Some(saved) = d.extra.get(key).and_then(Value::as_array).and_then(|entries| entries.iter().find(|entry| entry["pick"] == json!(pick))) {
+        return Ok(saved["reference"].clone());
+    }
+    picked_reference(app, d, pick, p)
+}
+
+fn picked_reference(app: &SolveApp, d: &Dialog, pick: &Sel, p: Vec3) -> Result<Value, String> {
+    let repick = || tr!("ui.move_repick").to_string();
+    use solidcraft_engine::doc::{construct, naming};
+    use solidcraft_engine::snap::SnapKind;
+    let fixed = || json!({"point": [p.x, p.y, p.z]});
+    let world = || match d.editing {
+        Some((id, _)) => solidcraft_engine::doc::world_state(&app.session.placed_document(), &app.session.model.state_before(id))
+            .map(std::sync::Arc::new)
+            .map_err(|e| e.to_string()),
+        None => Ok(crate::open_meshing::session_world(&app.session)),
+    };
+    if let Sel::Vertex { body, .. } | Sel::Face { body, .. } | Sel::Edge { body, .. } = pick
+        && !body.is_empty()
+        && world()?.body(body).is_some_and(|b| b.body.is_mesh())
+    {
+        return Ok(fixed());
+    }
+    let face = |body: &str, index: usize| -> Result<Value, String> {
+        let st = world()?;
+        let b = st.body(body).ok_or_else(repick)?;
+        let names = naming::face_names(b);
+        let name = names.get(index).filter(|n| !n.is_empty()).ok_or_else(repick)?;
+        Ok(json!({"type":"face","name":name,"at":[p.x,p.y,p.z],"body":body}))
+    };
+    match pick {
+        Sel::Face { body, index, .. } => {
+            if world()?.body(body).and_then(|b| b.body.face_centroid(*index).ok().flatten()).is_some_and(|(_, c)| c.dist(p) < 1e-7) {
+                face(body, *index)
+            } else {
+                Ok(fixed())
+            }
+        }
+        Sel::Edge { body, index, point } => {
+            let st = world()?;
+            if crate::dialogs::edge_circle_in(&st, body, *index).is_none() {
+                return Ok(fixed());
+            }
+            let b = st.body(body).ok_or_else(repick)?;
+            let names = naming::edge_names(b);
+            let name = names.get(*index).filter(|n| !n.is_empty()).ok_or_else(repick)?;
+            Ok(json!({"type":"edge","at":[point.x,point.y,point.z],"name":name,"owner":body}))
+        }
+        Sel::ExternalSketchPoint { sketch, id } => Ok(json!({"sketch": sketch, "point": id})),
+        Sel::PlacedSketchPoint { .. } => Ok(fixed()),
+        Sel::Vertex { body, .. } => {
+            if let Some((item, snap)) = crate::snap_wake::snapped(app, p).filter(|(_, s)| s.body == *body) {
+                if let Sel::Face { index, .. } = item {
+                    if snap.kind == SnapKind::FaceCentre {
+                        return face(body, *index);
+                    }
+                    if matches!(snap.kind, SnapKind::Middle | SnapKind::Centre)
+                        && let Some(edge) = solidcraft_engine::snap::snap_points_from(&app.session, item)
+                            .into_iter()
+                            .find(|(candidate, _)| candidate == snap)
+                            .and_then(|(_, source)| source.edge)
+                    {
+                        // The face supplies a point inside its boundary edge. Name it on that body only.
+                        let st = world()?;
+                        let b = st.body(body).ok_or_else(repick)?;
+                        let name = naming::edge_names_at(b, &[edge]).into_iter().next().filter(|n| !n.is_empty()).ok_or_else(repick)?;
+                        return Ok(
+                            json!({"type":"snap","owner":body,"of":{"type":"edge","name":name,"at":[edge.x,edge.y,edge.z]},"kind":snap.kind,"at":[p.x,p.y,p.z]}),
+                        );
+                    }
+                }
+                if let Sel::Edge { index, point, .. } = item
+                    && matches!(snap.kind, SnapKind::Middle | SnapKind::Centre)
+                {
+                    let st = world()?;
+                    let b = st.body(body).ok_or_else(repick)?;
+                    let names = naming::edge_names(b);
+                    let name = names.get(*index).filter(|n| !n.is_empty()).ok_or_else(repick)?;
+                    return Ok(
+                        json!({"type":"snap","owner":body,"of":{"type":"edge","at":[point.x,point.y,point.z],"name":name},"kind":snap.kind,"at":[p.x,p.y,p.z]}),
+                    );
+                }
+                if body.is_empty() || matches!(snap.kind, SnapKind::Middle | SnapKind::Centre) {
+                    return crate::dialogs::construct_ref(app, pick);
+                }
+            }
+            if body.is_empty() {
+                // The origin point is the design's origin, wherever the moved part goes.
+                return Ok(if p == Vec3::ZERO { json!({"type": "origin"}) } else { fixed() });
+            }
+            let st = world()?;
+            let b = st.body(body).ok_or_else(repick)?;
+            // A corner that its edges do not name (a cone's tip) stays a fixed point.
+            Ok(construct::move_corner(b, p).map_or_else(fixed, |vertex| json!(vertex)))
+        }
+        _ => crate::dialogs::construct_ref(app, pick),
+    }
 }
 
 /// The point the turn goes through when one is given: in Rotate the picked Pivot, else the typed
@@ -2519,9 +2671,12 @@ pub fn for_feature(
         Some((at, _)) => Some([at.x, at.y, at.z].map(|v| clean_length(doc, v))),
         None => origin.clone().filter(|_| angle.is_some() && about.is_none()).map(|o| o.map(String::from)),
     };
-    // A move that only translates reopens in Translate, whichever type made it: the move keeps no
-    // type, and Free Move would show the same values beside angles it doesn't have.
-    let mode = if follows.is_some() {
+    // Older translations have no picks. Never infer a pair from their offset. A move that only
+    // translates reopens in Translate, whichever type made it: the move keeps no type, and Free
+    // Move would show the same values beside angles it doesn't have.
+    let mode = if matches!(feature, solidcraft_engine::doc::FeatureKind::Move { point_to_point: Some(_), .. }) {
+        POINT_TO_POINT
+    } else if follows.is_some() {
         FREE
     } else if angle.is_some() && (world.is_none() || about.is_some()) && still {
         ROTATE
@@ -2582,7 +2737,7 @@ pub fn for_feature(
         }
     }
     d.kind = k;
-    d.inputs = inputs(mode);
+    d.inputs = edit_inputs(mode);
     if let Some(origin) = saved_pivot {
         show_saved_pivot(doc, d, origin, mode);
     }

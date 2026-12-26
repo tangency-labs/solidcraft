@@ -97,11 +97,15 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         )
     };
 
-    // How far the bodies a Scale works on move: its point and directions are in their frame. Read
-    // from the model before the Scale, where a body a later feature uses up is still there. A
-    // Scale whose bodies aren't found goes as it moves itself.
+    // How far the bodies a Scale works on move: its point and directions are in their frame, as are
+    // a Point to Point Move's fixed points and offset. Read from the model before the feature,
+    // where a body a later feature uses up is still there. One whose bodies aren't found goes as
+    // it moves itself.
     let scaled_delta = |f: &Feature| -> Option<solidcraft_doc::Mat> {
-        let FeatureKind::Scale { bodies, body_features, .. } = &f.kind else { return None };
+        let (FeatureKind::Scale { bodies, body_features, .. } | FeatureKind::Move { bodies, body_features, point_to_point: Some(_), .. }) = &f.kind
+        else {
+            return None;
+        };
         let made = s.model.state_before(f.id).scaled_body_maker(bodies, body_features);
         let delta = |of: &Feature| {
             if moving.contains(&of.id) { mat_mul(&to_dest, &s.doc.component_transform(of.component)) } else { solidcraft_doc::IDENTITY }
@@ -325,6 +329,20 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             }
             FeatureKind::Mirror { bodies, placements, .. } => {
                 carry_picked_placements(bodies, placements);
+            }
+            // The placement a Move's points were picked in, too: of the first body it moves, or
+            // of the component a copy is made in.
+            FeatureKind::Move { bodies, copy, point_to_point: Some(points), .. } if !points.placement.is_empty() => {
+                if !*copy {
+                    if let Some(first) = bodies.first() {
+                        carry_picked_placements(std::slice::from_ref(first), std::slice::from_mut(&mut points.placement));
+                    }
+                } else if authored_here
+                    && let Some(old) = s.doc.feature(f.id)
+                    && let Some(path) = carried_path(&s.doc, &points.placement, old.component, dest)
+                {
+                    points.placement = path;
+                }
             }
             FeatureKind::Emboss { face: Some(face), .. } => {
                 let body = face.body.as_ref().to_string();

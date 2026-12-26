@@ -393,9 +393,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut plane_translation = None;
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
         // A Scale's point and directions go with the bodies it scales: with their copies, or
-        // nowhere when it is pasted without them.
+        // nowhere when it is pasted without them. So do a Point to Point Move's fixed points.
         let scaled = match &f.kind {
-            FeatureKind::Scale { bodies, body_features, .. } => s.model.state_before(f.id).scaled_body_maker(bodies, body_features),
+            FeatureKind::Scale { bodies, body_features, .. } | FeatureKind::Move { bodies, body_features, point_to_point: Some(_), .. } => {
+                s.model.state_before(f.id).scaled_body_maker(bodies, body_features)
+            }
             _ => None,
         };
         // A body made by an earlier copy is the one this copy acts on (#613).
@@ -499,6 +501,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A construction pick on a sketch or a body this paste copied is on the copy.
         kind.remap_pasted_picks(&sketches, &bodies)?;
+        // A Point to Point Move's points were picked in the world, where a body can be shown again
+        // under another name for each placement of its part.
+        let copies = super::clipboard_move::Copies {
+            comp,
+            path: &author_path,
+            bodies: &bodies,
+            features: &sketches,
+            frames: &copied_frames,
+            frame_change: &frame_change,
+        };
+        let paired = super::clipboard_move::follow_copies(s, &f, &mut kind, &copies);
         // The bodies it makes, apart from the material a cut that keeps what it removes keeps: those
         // are named in its `kept_names`.
         let bodies_made = |kept: bool| -> Vec<String> {
@@ -597,6 +610,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 explicit_planes(plane);
             }
             kind.transform_geometry(&m);
+        }
+        if !paired && let FeatureKind::Move { point_to_point, .. } = &mut kind {
+            *point_to_point = None;
+            notices.push(format!(
+                "{} was pasted as a Move by its last measured offset, without its points: they were picked in placements that the copies do not \
+                 tell apart",
+                f.name
+            ));
         }
         // A cylinder Emboss finds its face only by the persistent name recorded when it was made
         // (#1035): the copy keeps that name, pointed at the pasted features and bodies.

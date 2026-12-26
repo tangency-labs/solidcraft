@@ -921,6 +921,357 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     }
 }
 
+/// The picked occurrence owns a corner or edge even when a sibling has identical names. A fixed
+/// point ([`GeoRef::Point`]) is in the frame of the bodies the Move moves ([`move_frame`]), so it
+/// goes along when their part is moved or turned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovePick {
+    #[serde(flatten)]
+    pub geo: GeoRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::BodyName>,
+}
+
+/// The translation an older editor sees. Detect edits to that fallback before using the pair.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct MovePoints {
+    pub picks: [MovePick; 2],
+    pub captured: [String; 3],
+    /// Which placement of a part placed more than once the picks were made in, as occurrence ids
+    /// from the design down: the moved bodies' part, or for a copy the part it is made in. Empty
+    /// for the first placement, the one the plain body names mean.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placement: Vec<u64>,
+    /// For a copy, which of the Move's `bodies` each pick is on, if any: that pick is found where
+    /// the copied geometry was taken from (`copy_frames`), wherever the body's part is now.
+    #[serde(default, skip_serializing_if = "on_no_copied_body")]
+    pub copied: [Option<usize>; 2],
+}
+
+fn on_no_copied_body(copied: &[Option<usize>; 2]) -> bool {
+    copied.iter().all(Option::is_none)
+}
+
+fn lost_move_point() -> DocError {
+    bad("the Move point is missing or ambiguous. Edit the Move and pick it again")
+}
+
+// A Move cannot choose among copies or fragments by distance to a stale coordinate.
+fn move_edge<'a>(st: &'a ModelState, name: &str, owner: Option<&str>) -> Option<(&'a ModelBody, usize)> {
+    let mut found = None;
+    for b in bodies(st).filter(|b| owner.is_none_or(|n| n == b.name)) {
+        let edges = crate::naming::edge_name_index(b);
+        for (index, edge) in edges.names.iter().enumerate() {
+            if edge == name {
+                if name.is_empty() || found.is_some() {
+                    return None;
+                }
+                found = Some((b, index));
+            }
+        }
+    }
+    found
+}
+
+/// The corners `b` has at `at`.
+fn corners_at(b: &ModelBody, at: Vec3) -> impl Iterator<Item = usize> {
+    (0..b.body.topology().vertex_count()).filter(move |&i| b.body.vertex_point(i).is_some_and(|p| p.dist(at) <= point_tolerance(at)))
+}
+
+/// Whether `b` has a corner at `at`, also one [`move_corner`] cannot name.
+pub fn has_corner(b: &ModelBody, at: Vec3) -> bool {
+    corners_at(b, at).next().is_some()
+}
+
+/// Capture a corner on the picked body, even if another body touches it. `None` where there is no
+/// corner, or its edges do not name it: a cone's tip ends one edge only, and more than
+/// `MAX_VERTEX_EDGES` can meet at a pyramid's.
+pub fn move_corner(b: &ModelBody, at: Vec3) -> Option<MovePick> {
+    let topology = b.body.topology();
+    let mut candidates = corners_at(b, at);
+    let vertex = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let names = crate::naming::edge_name_index(b);
+    let edges: Vec<_> = names
+        .names
+        .iter()
+        .enumerate()
+        .filter(|(index, name)| !name.is_empty() && topology.edge_vertices(*index).is_some_and(|ends| ends.iter().any(|v| *v as usize == vertex)))
+        .map(|(_, name)| name.clone())
+        .collect();
+    (2..=MAX_VERTEX_EDGES)
+        .contains(&edges.len())
+        .then_some(MovePick { geo: GeoRef::Vertex { at, edges: Some(edges) }, owner: Some(crate::BodyName(b.name.clone())) })
+}
+
+fn move_vertex(st: &ModelState, names: &[String], owner: Option<&str>) -> Option<Vec3> {
+    if !(2..=MAX_VERTEX_EDGES).contains(&names.len()) {
+        return None;
+    }
+    let mut edges = names.iter().map(|name| move_edge(st, name, owner));
+    let (b, first) = edges.next()??;
+    let topology = b.body.topology();
+    let mut common = topology.edge_vertices(first)?.to_vec();
+    let mut seen = vec![first];
+    for edge in edges {
+        let (owner, index) = edge?;
+        if !std::ptr::eq(b, owner) || seen.contains(&index) {
+            return None;
+        }
+        seen.push(index);
+        let ends = topology.edge_vertices(index)?;
+        common.retain(|v| ends.contains(v));
+    }
+    common.dedup();
+    let [vertex] = common.as_slice() else { return None };
+    b.body.vertex_point(*vertex as usize)
+}
+
+fn move_face<'a>(st: &'a ModelState, pick: &GeoRef) -> Option<(&'a ModelBody, usize)> {
+    let GeoRef::Face { name: Some(name), body, .. } = pick else { return None };
+    let mut found = None;
+    for b in bodies(st).filter(|b| body.as_ref().is_none_or(|owner| owner.0 == b.name)) {
+        for (index, face) in crate::naming::face_names(b).iter().enumerate() {
+            if crate::naming::strip_piece(face) == crate::naming::strip_piece(name) {
+                if face != name || name.is_empty() || found.is_some() || !crate::naming::face_name_exact(b, index) {
+                    return None;
+                }
+                found = Some((b, index));
+            }
+        }
+    }
+    found
+}
+
+/// The frame a Point to Point Move of `component` measures in, in the world: that of `body`, the
+/// first body it moves, as `placement` places it. A copy measures in the frame its first source
+/// had when it was made (`copy_frames`), seen from the placement it was made in.
+pub fn move_frame(doc: &Document, component: u64, body: Option<&ModelBody>, copy_frames: &[crate::Mat], placement: &[u64]) -> Result<crate::Mat> {
+    let frame = match copy_frames.first() {
+        Some(copy) => crate::EmbossFace::component_frame(doc, component, placement).map(|m| crate::mat_mul(&m, copy)),
+        None => doc.body_frame_at(body.ok_or_else(|| bad("the moved body is missing"))?, placement),
+    };
+    // The picked placement can be gone, as a picked corner can.
+    if placement.is_empty() { frame } else { frame.map_err(|_| lost_move_point()) }
+}
+
+/// [`move_frame`] of a saved Move, where `st` is the model just before it.
+pub fn saved_move_frame(doc: &Document, st: &ModelState, f: &crate::Feature) -> Result<crate::Mat> {
+    let crate::FeatureKind::Move { bodies, body_features, point_to_point, copy_frames, .. } = &f.kind else { return Err(bad("not a move")) };
+    let body = bodies
+        .iter()
+        .find_map(|name| st.body(&name.0))
+        .or_else(|| body_features.iter().flat_map(|id| st.feature_body_names(id.0)).find_map(|name| st.body(name)));
+    move_frame(doc, f.component, body, copy_frames, point_to_point.as_ref().map_or(&[], |points| &points.placement))
+}
+
+/// The world point `at` and the world vector `along` as `frame` has them.
+fn in_move_frame(frame: &crate::Mat, at: Vec3, along: Vec3) -> Result<(Vec3, Vec3)> {
+    let (at, along) = kernel::affine::line_in_frame(frame, at.into(), along.into()).map_err(|_| bad("invalid Move frame"))?;
+    Ok((at.into(), along.into()))
+}
+
+/// The bodies a copying Move copies, as they were placed when it was made. Empty (the default) for
+/// a Move that copies none.
+#[derive(Default)]
+pub struct CopiedBodies<'a> {
+    made_in: crate::Mat,
+    taken: &'a [crate::Mat],
+    /// The bodies as they are placed now ([`Document::body_frames_with_source`]).
+    placed: Vec<(String, String, u64, Vec<u64>, crate::Mat)>,
+}
+
+/// Where a copied body is placed now and where its copy was taken from, both in the world.
+#[derive(Clone, Copy, Debug)]
+pub struct CopiedFrom {
+    now: crate::Mat,
+    taken: crate::Mat,
+}
+
+impl<'a> CopiedBodies<'a> {
+    /// `st` is the model just before the Move of `component`, whose copies were taken in
+    /// `copy_frames`, seen from `placement`.
+    pub fn new(doc: &Document, st: &ModelState, component: u64, copy_frames: &'a [crate::Mat], placement: &[u64]) -> Result<Self> {
+        if copy_frames.is_empty() {
+            return Ok(Self::default());
+        }
+        let made_in = crate::EmbossFace::component_frame(doc, component, placement).map_err(|_| lost_move_point())?;
+        Ok(Self { made_in, taken: copy_frames, placed: doc.body_frames_with_source(st) })
+    }
+
+    /// Which of the Move's `bodies` the new `pick`, made in the placed model `world`, is on: the
+    /// one copied from the placement picked. An edit can come after the part was moved: a body
+    /// that is copied once and placed once is still the one meant.
+    pub fn index(&self, world: &ModelState, pick: &MovePick, bodies: &[String]) -> Option<usize> {
+        if self.taken.is_empty() {
+            return None;
+        }
+        let name = &pick.body(world)?.name;
+        let (_, own, .., now) = self.placed.iter().find(|(shown, ..)| shown == name)?;
+        let named = || bodies.iter().zip(self.taken).enumerate().filter(move |(_, (body, _))| *body == own);
+        let same = |a: &crate::Mat, b: &crate::Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9 * (1.0 + a.abs()));
+        if let Some((k, _)) = named().find(|(_, (_, taken))| same(&crate::mat_mul(&self.made_in, taken), now)) {
+            return Some(k);
+        }
+        let placed_once = self.placed.iter().filter(|(_, other, ..)| other == own).count() == 1;
+        let mut named = named().map(|(k, _)| k);
+        match (named.next(), named.next()) {
+            (Some(k), None) if placed_once => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Where `pick` is taken from when it is on the copied body `index` ([`MovePoints::copied`]).
+    pub fn source_of(&self, world: &ModelState, pick: &MovePick, index: Option<usize>) -> Result<Option<CopiedFrom>> {
+        let Some(index) = index else { return Ok(None) };
+        let taken = self.taken.get(index).ok_or_else(lost_move_point)?;
+        let name = &pick.body(world).ok_or_else(lost_move_point)?.name;
+        let (.., now) = self.placed.iter().find(|(shown, ..)| shown == name).ok_or_else(lost_move_point)?;
+        Ok(Some(CopiedFrom { now: *now, taken: crate::mat_mul(&self.made_in, taken) }))
+    }
+}
+
+impl CopiedFrom {
+    /// The world point `at` of the body as it is placed now, on the geometry that is copied.
+    pub fn carry(&self, at: Vec3) -> Result<Vec3> {
+        if self.now == self.taken {
+            return Ok(at);
+        }
+        let (own, _) = in_move_frame(&self.now, at, Vec3::ZERO)?;
+        Ok(crate::apply_point(&self.taken, own))
+    }
+}
+
+/// [`CopiedBodies::source_of`] of the saved Move `f`'s pick `i` (From, then To), where `st` is the model
+/// just before it and `world` that model placed.
+pub fn saved_copied_from(doc: &Document, st: &ModelState, world: &ModelState, f: &crate::Feature, i: usize) -> Result<Option<CopiedFrom>> {
+    let crate::FeatureKind::Move { point_to_point: Some(points), copy_frames, .. } = &f.kind else { return Ok(None) };
+    let (Some(pick), Some(index @ Some(_))) = (points.picks.get(i), points.copied.get(i).copied()) else { return Ok(None) };
+    CopiedBodies::new(doc, st, f.component, copy_frames, &points.placement)?.source_of(world, pick, index)
+}
+
+impl MovePick {
+    /// The world point `at` as a fixed point of the Move measuring in `frame`.
+    pub fn fixed(at: Vec3, frame: &crate::Mat) -> Result<Self> {
+        let (p, _) = in_move_frame(frame, at, Vec3::ZERO)?;
+        Ok(Self { geo: GeoRef::Point { p }, owner: None })
+    }
+
+    /// The body of the placed model `st` the pick is on: its owner, else the one its names find.
+    fn body<'a>(&self, st: &'a ModelState) -> Option<&'a ModelBody> {
+        if let Some(owner) = &self.owner {
+            return st.body(&owner.0);
+        }
+        let on = match &self.geo {
+            GeoRef::Snap { of, .. } => of.as_ref(),
+            geo => geo,
+        };
+        match on {
+            GeoRef::Face { .. } => move_face(st, on).map(|(b, _)| b),
+            GeoRef::Edge { name: Some(name), .. } => move_edge(st, name, None).map(|(b, _)| b),
+            GeoRef::Vertex { edges: Some(names), .. } => move_edge(st, names.first()?, None).map(|(b, _)| b),
+            _ => None,
+        }
+    }
+
+    /// The bodies the pick is on, as the world names them: its owner, and a face's own body.
+    pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut crate::BodyName> {
+        let geo = match &mut self.geo {
+            GeoRef::Snap { of, .. } => of.as_mut(),
+            geo => geo,
+        };
+        let face = match geo {
+            GeoRef::Face { body, .. } => body.as_mut(),
+            _ => None,
+        };
+        self.owner.iter_mut().chain(face)
+    }
+
+    /// This new pick, or the fixed point where its reference finds another place than the point
+    /// picked: a snap at the middle of a whole arc is named on one of its pieces, which has a
+    /// middle of its own. `shown` is the model it was picked in and `built` the one the Move reads
+    /// it in, which can place a sketch elsewhere. A reference that finds nothing is refused. The
+    /// fixed point of a pick on a copied body (`from`) is on the geometry that is copied.
+    pub fn as_picked(self, doc: &Document, shown: &ModelState, built: &ModelState, frame: &crate::Mat, from: Option<&CopiedFrom>) -> Result<Self> {
+        let found = move_point(doc, built, &self, frame)?;
+        let picked = match &self.geo {
+            GeoRef::Point { .. } => return Ok(self),
+            GeoRef::Vertex { at, .. } | GeoRef::Face { at, name: Some(_), .. } | GeoRef::Snap { at, .. } => *at,
+            // An edge stands for its circle's centre, and the others are named, not placed.
+            _ => move_point(doc, shown, &self, frame)?,
+        };
+        if found.dist(picked) <= point_tolerance(picked) {
+            return Ok(self);
+        }
+        Self::fixed(from.map_or(Ok(picked), |from| from.carry(picked))?, frame)
+    }
+}
+
+/// The offset between two picks in `frame` ([`move_frame`]), captured for older readers and worked
+/// out again for the Move. Two fixed points are in that frame already. `copied` says for each pick
+/// on a copied body where that was taken from.
+pub fn move_delta(doc: &Document, world: &ModelState, points: &[MovePick; 2], frame: &crate::Mat, copied: &[Option<CopiedFrom>; 2]) -> Result<Vec3> {
+    let [from, to] = points;
+    if let (GeoRef::Point { p: from }, GeoRef::Point { p: to }) = (&from.geo, &to.geo) {
+        return Ok(*to - *from);
+    }
+    let at = |pick: &MovePick, copied: &Option<CopiedFrom>| -> Result<Vec3> {
+        let at = move_point(doc, world, pick, frame)?;
+        copied.map_or(Ok(at), |copied| copied.carry(at))
+    };
+    let [from_copied, to_copied] = copied;
+    let (from, to) = (at(from, from_copied)?, at(to, to_copied)?);
+    in_move_frame(frame, from, to - from).map(|(_, delta)| delta)
+}
+
+/// Resolve a pick in the placed model just before the Move, in the world. A missing
+/// reference needs repair, even if another corner now occupies the old point. `frame` is where the
+/// Move's fixed points are ([`move_frame`]).
+pub fn move_point(doc: &Document, st: &ModelState, saved: &MovePick, frame: &crate::Mat) -> Result<Vec3> {
+    let pick = &saved.geo;
+    let owner = saved.owner.as_ref().map(|n| n.0.as_str());
+    let lost = lost_move_point;
+    let vals = BTreeMap::new();
+    let ctx = Ctx { doc, st, vals: &vals, component: 0, depth: 0 };
+    let p = match pick {
+        GeoRef::Vertex { edges: Some(names), .. } => move_vertex(st, names, owner).ok_or_else(lost)?,
+        GeoRef::Face { .. } => {
+            let (b, index) = move_face(st, pick).ok_or_else(lost)?;
+            b.body.face_centroid(index).ok().flatten().map(|(_, p)| p).ok_or_else(lost)?
+        }
+        GeoRef::Edge { name: Some(name), .. } => {
+            let (body, edge) = move_edge(st, name, owner).ok_or_else(lost)?;
+            kernel::datum::edge_circle(&body.body, edge).map_err(|_| lost())?.0
+        }
+        GeoRef::Snap { of, kind, at, end } => match of.as_ref() {
+            GeoRef::Face { .. } => {
+                let (b, index) = move_face(st, of).ok_or_else(lost)?;
+                // A ball or a ring has one centre, whatever round edges end it.
+                let one = *kind == SnapAt::Centre && round_face_centre(b, index).is_some();
+                if end.is_none() && !one && (*kind == SnapAt::Middle || face_axis_ends(st, of).is_some() || face_circular_centres(st, of).is_some()) {
+                    return Err(lost());
+                }
+                snap_point(st, of, *kind, *at, *end)?
+            }
+            GeoRef::Edge { name: Some(name), .. } => {
+                let (b, i) = move_edge(st, name, owner).ok_or_else(lost)?;
+                match kind {
+                    SnapAt::Middle => kernel::datum::point_along_edge(&b.body, i, 0.5).map_err(|_| lost())?.0,
+                    SnapAt::Centre => kernel::datum::edge_circle(&b.body, i).map_err(|_| lost())?.0,
+                }
+            }
+            GeoRef::SketchCurve { .. } => snap_point_ctx(&ctx, of, *kind, *at)?,
+            _ => return Err(lost()),
+        },
+        GeoRef::Point { p } => crate::apply_point(frame, *p),
+        GeoRef::Origin | GeoRef::SketchPoint { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Datum { .. } => point(&ctx, pick)?,
+        _ => return Err(lost()),
+    };
+    if p.is_finite() && [p.x, p.y, p.z].iter().all(|v| v.abs() < 1e9) { Ok(p) } else { Err(lost()) }
+}
+
 /// The centres of the circular edges that end a cylinder or cone face, from its B-rep (low, high
 /// along its axis), if it is one.
 fn face_axis_ends(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
@@ -944,6 +1295,15 @@ fn face_axis_ends(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
         [] => None,
         [one] => Some(vec![one.1]),
         [lo, .., hi] => Some(vec![lo.1, hi.1]),
+    }
+}
+
+/// The centre of a sphere or torus face. A lemon (a turned barrel's side, #34092) has none: it
+/// snaps to its end circles, as before it was read as a torus.
+fn round_face_centre(b: &ModelBody, face: usize) -> Option<Vec3> {
+    match kernel::face_surface(&b.body, face).filter(|s| !s.is_lemon())? {
+        FaceSurface::Sphere { center, .. } | FaceSurface::Torus { center, .. } => Some(center),
+        _ => None,
     }
 }
 
@@ -1014,9 +1374,7 @@ fn snap_point(st: &ModelState, of: &GeoRef, kind: SnapAt, at: Vec3, end: Option<
                 .ok_or_else(|| bad("the snap point is gone"));
             }
             if let Ok((b, fi, _)) = face_of(st, *face_at, name, body)
-                // A lemon (a turned barrel's side, #34092) snaps to its end circles, as before it
-                // was read as a torus.
-                && let Some(FaceSurface::Sphere { center, .. } | FaceSurface::Torus { center, .. }) = kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon())
+                && let Some(center) = round_face_centre(b, fi)
             {
                 return Ok(center);
             }
@@ -2507,6 +2865,19 @@ impl GeoRef {
         match self {
             GeoRef::Face { at, name: Some(n), body: None } if crate::name_lookup::locate_face(st, n, *at).is_none() => face_bodies(st, n, *at),
             _ => Vec::new(),
+        }
+    }
+
+    /// Name the edge this picks, itself or below a snap, as `b` has it: another body can have an
+    /// edge in the same place. False where `b` has no edge there, or this picks no edge.
+    pub fn name_edge_on(&mut self, b: &ModelBody) -> bool {
+        match self {
+            GeoRef::Edge { at, name } => edge_name_on(b, *at).is_some_and(|(_, found)| {
+                *name = Some(found);
+                true
+            }),
+            GeoRef::Snap { of, .. } if matches!(**of, GeoRef::Edge { .. }) => of.name_edge_on(b),
+            _ => false,
         }
     }
 

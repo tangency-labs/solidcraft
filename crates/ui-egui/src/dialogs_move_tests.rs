@@ -5180,6 +5180,272 @@ fn rotate_pivot_takes_a_sketch_point_on_another_copy() {
     near(got, Vec3::new(5.0, 45.0, 10.0));
 }
 
+/// Both picks are resolved before the Move, including after saving and changing upstream dimensions (#29508).
+#[test]
+fn point_to_point_reopens_and_tracks_the_source_corner_and_target_face() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    for (name, expression) in [("travel", "20 mm"), ("source_x", "0 mm")] {
+        h.app.run("parameters.add", json!({"name": name, "expression": expression})).unwrap();
+    }
+    h.app.run("solid.box", json!({"body_name":"A","corner":["source_x",0,0],"length":2,"width":2,"height":2})).unwrap();
+    h.app.run("solid.box", json!({"body_name":"B","corner":["travel",0,0],"length":10,"width":8,"height":4})).unwrap();
+    h.run(&json!([
+        {"call":"ui.view","params":{"view":"bottom"}},
+        {"call":"ui.camera","params":{"target":[15,4,0],"distance":70}},
+        {"call":"engine.execute","params":{"command":"select.set","params":{"items":[{"type":"body","name":"A"}]}}},
+        {"start":"solid.move"},
+        {"click":{"handle":"dialog:Move Type"}},
+        {"click":{"handle":"dialog:Move Type:Point to Point"}},
+        {"click":{"world":[0,0,0]}},
+        {"call":"ui.view","params":{"view":"top"}},
+        {"move":{"world":[22,2,4]}},
+        {"click":{"world":[25,4,4]}}
+    ]))
+    .unwrap();
+    let dialog = h.app.dialog.as_ref().unwrap();
+    let p = params(&h.app, dialog).unwrap();
+    assert_eq!(p["point_to_point"][0]["type"], "vertex", "{p}");
+    assert_eq!(p["point_to_point"][1]["type"], "face", "{p}");
+    assert_eq!(p["point_to_point"][1]["body"], "B");
+    let original = p["point_to_point"].clone();
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let corner = |h: &crate::scenario::Harness| h.app.session.model.state().body("A").unwrap().mesh().bounds().min;
+    assert!(corner(&h).dist(Vec3::new(25.0, 4.0, 4.0)) < 1e-6);
+    let path = std::env::temp_dir().join(format!("solidcraft-move-picks-{}.sc", std::process::id()));
+    h.app.run("file.save_as", json!({"path": path, "cache": false})).unwrap();
+    let mut h = crate::scenario::Harness::new();
+    let opened = h.app.run("doc.open", json!({"path": path}));
+    let _ = std::fs::remove_file(path);
+    opened.unwrap();
+    for (name, expression) in [("travel", "28 mm"), ("source_x", "3 mm")] {
+        h.app.run("parameters.change", json!({"name": name, "expression": expression})).unwrap();
+        assert!(corner(&h).dist(Vec3::new(33.0, 4.0, 4.0)) < 1e-6, "{name}: {:?}", corner(&h));
+    }
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }));
+    assert_eq!(sel_point(&h.app, &d, items(&d, 1).first()), Some(Vec3::new(3.0, 0.0, 0.0)));
+    let to = sel_point(&h.app, &d, items(&d, 2).first()).unwrap();
+    assert!(to.dist(Vec3::new(33.0, 4.0, 4.0)) < 1e-6);
+    let unchanged = params(&h.app, &d).unwrap();
+    assert_eq!(unchanged["point_to_point"], original);
+    let mut switched = d.clone();
+    switch_type(&h.app, &mut switched, TRANSLATE);
+    assert!(params(&h.app, &switched).unwrap().get("point_to_point").is_none());
+    switch_type(&h.app, &mut switched, POINT_TO_POINT);
+    assert!(chain(&switched).is_none());
+    assert!(items(&switched, 1).is_empty() && items(&switched, 2).is_empty());
+    assert!(!switched.inputs[2].multi);
+    assert!(params(&h.app, &switched).is_err());
+    let mut replaced = d.clone();
+    replaced.inputs[2].toggle(vec![Sel::Vertex { body: String::new(), point: Vec3::new(27., 4., 4.) }]);
+    assert_eq!(items(&replaced, 2).len(), 1);
+    let changed = params(&h.app, &replaced).unwrap();
+    assert_eq!(changed["point_to_point"][0], original[0]);
+    assert_eq!(changed["point_to_point"][1], json!({"point":[27.0,4.0,4.0]}));
+    crate::dialogs::clear_input(&mut d, 2);
+    assert!(params(&h.app, &d).is_err());
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(25.0, 4.0, 4.0) }];
+    let edited = params(&h.app, &d).unwrap();
+    assert_eq!(edited["point_to_point"][0], unchanged["point_to_point"][0]);
+    h.app.run("timeline.redefine", json!({"feature":id,"command":"solid.move","params":edited})).unwrap();
+    h.app.run("parameters.change", json!({"name":"travel","expression":"40 mm"})).unwrap();
+    assert!(corner(&h).dist(Vec3::new(25.0, 4.0, 4.0)) < 1e-6);
+}
+
+/// An edited Move shows its fixed points where the world has them now, on the turned second copy
+/// they were picked on, and confirming it unchanged changes nothing.
+#[test]
+fn an_edited_point_to_point_shows_its_fixed_points_on_the_copy_they_were_picked_on() {
+    let mut h = crate::scenario::Harness::new();
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    run("component.create", json!({"name":"Part","grounded":false}));
+    run("solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+    run("component.activate", json!({"component":"root"}));
+    let second = run("occurrence.copy", json!({"component":"Part"}))["occurrence"].as_u64().unwrap();
+    run("occurrence.move", json!({"occurrence":second,"axis":[0,0,1],"origin":[0,0,0],"angle":"90 deg","capture":true}));
+    let pair = json!([{"point":[0,0,0]},{"point":[10,0,0]}]);
+    let id = run("solid.move", json!({"bodies":["Block (Part:2)"],"point_to_point":pair}))["feature"].as_u64().unwrap();
+    for (slide, y) in [(false, 0.0), (true, 50.0)] {
+        if slide {
+            h.app.run("occurrence.move", json!({"occurrence":second,"translate":[0,50,0],"capture":true})).unwrap();
+        }
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        assert_eq!(items(&d, 0).body_names(), ["Block (Part:2)"]);
+        near(sel_point(&h.app, &d, items(&d, 1).first()).unwrap(), Vec3::new(0.0, y, 0.0));
+        near(sel_point(&h.app, &d, items(&d, 2).first()).unwrap(), Vec3::new(10.0, y, 0.0));
+        let before = h.app.session.doc.feature(id).unwrap().kind.clone();
+        let p = params(&h.app, &d).unwrap();
+        assert_eq!(p["placement"], json!([second]), "{p}");
+        h.app.run("timeline.redefine", json!({"feature":id,"command":"solid.move","params":p})).unwrap();
+        assert_eq!(h.app.session.doc.feature(id).unwrap().kind, before);
+        let moved = h.app.session.world_state().unwrap().body("Block (Part:2)").unwrap().mesh().bounds();
+        near(moved.min, Vec3::new(7.0, y, 0.0));
+    }
+}
+
+/// The origin picked as To is the design's origin, not a point of the moved block's part: the
+/// block's corner is on it also after the part is moved.
+#[test]
+fn point_to_point_onto_the_origin_stays_there_when_the_part_moves() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[30,20,10],"capture":true})).unwrap();
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    d.inputs[1].items = vec![Sel::Vertex { body: "Block".into(), point: Vec3::new(30.0, 20.0, 10.0) }];
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    let d = h.app.dialog.clone().unwrap();
+    let p = params(&h.app, &d).unwrap();
+    assert_eq!(p["point_to_point"][1], json!({"type":"origin"}), "{p}");
+    // Another point with no body stays fixed.
+    let beside = Vec3::new(1.0, 0.0, 0.0);
+    let pick = Sel::Vertex { body: String::new(), point: beside };
+    assert_eq!(picked_reference(&h.app, &d, &pick, beside).unwrap(), json!({"point":[1.0, 0.0, 0.0]}));
+    let id = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    let saved = serde_json::to_value(h.app.session.doc.feature(id).unwrap()).unwrap();
+    assert_eq!(saved["point_to_point"]["picks"][1], json!({"type":"origin"}), "{saved}");
+    let corner = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().body("Block").unwrap().mesh().bounds().min;
+    near(corner(&h), Vec3::ZERO);
+    h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[0,50,0],"capture":true})).unwrap();
+    near(corner(&h), Vec3::ZERO);
+}
+
+/// A cone's tip picked as an ordinary corner: only one edge ends there, so it has no reference and
+/// stays the fixed point (0, 0, 20). To (30, 5, 0) the cone goes (30, 5, -20).
+#[test]
+fn point_to_point_moves_a_cone_from_its_tip() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cone", json!({"base":[0,0,0],"axis":[0,0,1],"radius":10,"top_radius":0,"height":20,"body_name":"Cone"})).unwrap();
+    let bounds = |h: &crate::scenario::Harness| {
+        let b = h.app.session.world_state().unwrap().body("Cone").unwrap().mesh().bounds();
+        (b.min, b.max)
+    };
+    let before = bounds(&h);
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    d.inputs[0].items = vec![Sel::Body { name: "Cone".into() }];
+    d.inputs[1].items = vec![Sel::Vertex { body: "Cone".into(), point: Vec3::new(0.0, 0.0, 20.0) }];
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(30.0, 5.0, 0.0) }];
+    let d = h.app.dialog.clone().unwrap();
+    let p = params(&h.app, &d).unwrap();
+    assert_eq!(p["point_to_point"][0], json!({"point":[0.0, 0.0, 20.0]}), "{p}");
+    h.app.run("solid.move", p).unwrap();
+    let (after, delta) = (bounds(&h), Vec3::new(30.0, 5.0, -20.0));
+    near(after.0, before.0 + delta);
+    near(after.1, before.1 + delta);
+}
+
+#[test]
+fn point_to_point_refuses_a_lost_reference_or_a_partial_pair() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2})).unwrap();
+    for pair in [
+        json!([{"point":[0,0,0]}]),
+        json!([{"point":[0,0,0]}, {"type":"vertex","at":[1,1,1],"edges":["missing-a","missing-b"]}]),
+        json!([{"point":[0,0,0]}, {"type":"face","at":[1,1,2],"name":"missing-face","body":"Body1"}]),
+    ] {
+        let before = h.app.session.doc.features.len();
+        assert!(h.app.run("solid.move", json!({"bodies":["Body1"],"point_to_point":pair})).is_err());
+        assert_eq!(h.app.session.doc.features.len(), before);
+    }
+}
+
+#[test]
+fn point_to_point_does_not_infer_picks_from_an_older_translation() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2})).unwrap();
+    let id = h.app.run("solid.move", json!({"bodies":["Body1"],"translate":[25,4,4]})).unwrap()["feature"].as_u64().unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+    assert!(!saved.to_string().contains("point_to_point"));
+    saved["format"] = json!(format!("solidcraft/{}", solidcraft_engine::doc::format::FORMAT - 1));
+    let doc = solidcraft_engine::doc::Document::from_json(&saved.to_string()).unwrap();
+    let mut d = move_dialog(FREE);
+    for_feature(&doc, &mut d, &doc.feature(id).unwrap().kind, &solidcraft_engine::doc::IDENTITY, None);
+    assert!(matches!(d.kind, Kind::Move { mode: TRANSLATE, .. }));
+    assert!(params(&h.app, &d).unwrap().get("point_to_point").is_none());
+}
+
+/// Two copies share topology names. Distance to the old location cannot identify a copy.
+#[test]
+fn point_to_point_requires_the_saved_owner_for_duplicate_corners_and_faces() {
+    use solidcraft_engine::doc::{
+        BodyName,
+        construct::{GeoRef, MovePick, move_corner, move_point},
+        naming,
+    };
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":4,"body_name":"B"})).unwrap();
+    let mut st = (*h.app.session.model.state()).clone();
+    let at = Vec3::new(5., 4., 4.);
+    let b = st.body("B").unwrap();
+    let name = naming::exact_face_name_at_body(b, at).unwrap();
+    let mut other = b.clone();
+    other.name = "Other".into();
+    st.bodies.push(other);
+    let mut corner = move_corner(st.body("B").unwrap(), Vec3::ZERO).unwrap();
+    assert_eq!(move_point(&h.app.session.doc, &st, &corner, &solidcraft_engine::doc::IDENTITY).unwrap(), Vec3::ZERO);
+    corner.owner = None;
+    assert!(move_point(&h.app.session.doc, &st, &corner, &solidcraft_engine::doc::IDENTITY).is_err());
+    corner.owner = Some(BodyName("Gone".into()));
+    assert!(move_point(&h.app.session.doc, &st, &corner, &solidcraft_engine::doc::IDENTITY).is_err());
+    let resolve = |body| {
+        move_point(
+            &h.app.session.doc,
+            &st,
+            &MovePick { geo: GeoRef::Face { at, name: Some(name.clone()), body }, owner: None },
+            &solidcraft_engine::doc::IDENTITY,
+        )
+    };
+    assert!(resolve(None).is_err());
+    assert!(resolve(Some(BodyName("Gone".into()))).is_err());
+    assert!(resolve(Some(BodyName("B".into()))).unwrap().dist(at) < 1e-7);
+}
+
+#[test]
+fn point_to_point_keeps_a_midpoint_after_hover_history_is_cleared() {
+    use solidcraft_engine::snap::{SnapKind, snap_points};
+    let mut h = holed_plate_picking_from();
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(30., 0., 10.)).unwrap();
+    let snap = snap_points(&h.app.session, &edge).into_iter().find(|p| p.kind == SnapKind::Middle).unwrap();
+    let point = snap.at;
+    let pick = Sel::Vertex { body: snap.body.clone(), point };
+    h.app.viewport.snapped.push((edge, snap));
+    let mut d = h.app.dialog.take().unwrap();
+    crate::dialogs_frame::pick(&h.app, &mut d, pick);
+    h.app.viewport.snapped.clear();
+    let saved = move_pick(&h.app, &d, 1, point).unwrap();
+    assert_eq!(saved["kind"], "middle");
+    assert_eq!(saved["owner"], "Body1");
+    assert!(saved["of"]["name"].is_string());
+}
+
+#[test]
+fn point_to_point_keeps_a_mesh_face_centre_fixed() {
+    use solidcraft_engine::snap::{SnapKind, SnapPoint};
+    let mut h = crate::preselect_tests::mesh_conversion_harness();
+    h.app.start("solid.move");
+    let d = h.app.dialog.take().unwrap();
+    let point = Vec3::new(5., 10., 30.);
+    let body = "Mesh".to_owned();
+    let face = Sel::Face { body: body.clone(), index: 0, point };
+    h.app.viewport.snapped.push((face.clone(), SnapPoint { kind: SnapKind::FaceCentre, at: point, body: body.clone() }));
+    for pick in [face, Sel::Vertex { body, point }] {
+        assert_eq!(picked_reference(&h.app, &d, &pick, point).unwrap(), json!({"point":[5.,10.,30.]}));
+    }
+}
+
 /// #36706: a turn made with no point picked is about the bodies' centre, and follows them. The
 /// box at x 0..40 moved by 250 is at 250..290; turned half round its centre and moved -100, the
 /// copy is at 150..190. With the box at 280..320 it is at 180..220: the turn, opened again, shows

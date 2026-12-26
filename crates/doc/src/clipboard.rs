@@ -794,6 +794,11 @@ impl crate::Feature {
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => checked_geo(geo, 0)?,
+            K::Move { point_to_point: Some(points), .. } => {
+                for pick in &points.picks {
+                    checked_geo(&pick.geo, 0)?;
+                }
+            }
             K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
                 for end in [reference1, reference2].into_iter().flatten() {
                     checked_geo(&end.target, 0)?;
@@ -986,6 +991,15 @@ impl crate::Feature {
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
+            K::Move { point_to_point: Some(points), .. } => {
+                if !points.placement.is_empty() {
+                    placements.remap(&mut points.placement, false)?;
+                }
+                for pick in &mut points.picks {
+                    let faces = pick.owner.as_ref().map_or(frozen_faces, |owner| frozen_faces.on_copy(owner, bodies));
+                    remap_geo(&mut pick.geo, ids, bodies, 0, placements, frozen_body_imports, faces)?;
+                }
+            }
             K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
                 for end in [reference1, reference2].into_iter().flatten() {
                     remap_geo(&mut end.target, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
@@ -1287,6 +1301,44 @@ mod clone_tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("another placement"), "{error}");
+    }
+
+    #[test]
+    fn copied_move_maps_both_picks_once() {
+        use serde_json::json;
+        let ids = BTreeMap::from([(7, 17), (17, 27)]);
+        let bodies = BTreeMap::from([("Box".into(), "Copy".into()), ("Copy".into(), "Next".into())]);
+        let mut feature: crate::Feature = serde_json::from_value(json!({
+            "id":9,"name":"Move","type":"move","bodies":["Box"],"translate":["1","0","0"],
+            "point_to_point":{"captured":["1","0","0"],"picks":[
+                {"type":"construct_point","feature":7},
+                {"type":"face","at":[1,0,0],"body":"Box","name":"F7:+x"}
+            ]}
+        }))
+        .unwrap();
+        feature.remap_clone(&ids, &BTreeMap::new(), &bodies, &BTreeMap::new(), None).unwrap();
+        let saved = serde_json::to_value(feature).unwrap();
+        let picks = &saved["point_to_point"]["picks"];
+        assert_eq!(picks[0]["feature"], 17);
+        assert_eq!(picks[1]["body"], "Copy");
+        assert_eq!(picks[1]["name"], "F17:+x");
+    }
+
+    #[test]
+    fn a_copied_moves_placement_is_the_copys() {
+        // The Move was picked in the second placement (2) of the part copied to occurrence 9.
+        let mut doc = crate::Document::new("copied Move placement");
+        let part = doc.add_component(Some("Copy"), 0).unwrap();
+        let root = doc.first_path(part);
+        let mut feature: crate::Feature = serde_json::from_value(serde_json::json!({
+            "id":9,"name":"Move","type":"move","bodies":["Box"],"translate":["1","0","0"],
+            "point_to_point":{"captured":["1","0","0"],"placement":[2],"picks":[{"type":"point","p":[0,0,0]},{"type":"point","p":[1,0,0]}]}
+        }))
+        .unwrap();
+        let roots = BTreeSet::from([1, 2]);
+        let placements = ClonePlacements { occurrences: &BTreeMap::new(), source_roots: &roots, root_path: &root, doc: &doc, same_document: true };
+        feature.remap_clone(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), Some(&placements)).unwrap();
+        assert_eq!(serde_json::to_value(feature).unwrap()["point_to_point"]["placement"], serde_json::json!(root));
     }
 
     #[test]

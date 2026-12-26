@@ -1,0 +1,58 @@
+{
+  "en": {
+    "diagnostic.move_body_missing": "the moved body is missing",
+    "diagnostic.move_frame_invalid": "invalid Move frame",
+    "diagnostic.move_offset_changed": "The saved offset has changed. Edit the Move and choose the points or the offset again.",
+    "diagnostic.move_point_lost": "the Move point is missing or ambiguous. Edit the Move and pick it again",
+    "ui.move_repick": "Select the point again."
+  },
+  "ar": {
+    "diagnostic.move_body_missing": "الجسم المنقول مفقود",
+    "diagnostic.move_frame_invalid": "إطار النقل غير صالح",
+    "diagnostic.move_offset_changed": "تغيّرت الإزاحة المحفوظة. حرّر عملية النقل وحدّد النقطتين أو الإزاحة من جديد.",
+    "diagnostic.move_point_lost": "نقطة النقل مفقودة أو غير محددة بوضوح. حرّر عملية النقل واختر النقطة من جديد",
+    "ui.move_repick": "حدّد النقطة من جديد."
+  },
+  "de": {
+    "diagnostic.move_body_missing": "Der verschobene Körper fehlt",
+    "diagnostic.move_frame_invalid": "Ungültiges Bezugssystem für die Verschiebung",
+    "diagnostic.move_offset_changed": "Der gespeicherte Versatz hat sich geändert. Bearbeite die Verschiebung und wähle die Punkte oder den Versatz erneut aus.",
+    "diagnostic.move_point_lost": "Der Verschiebungspunkt fehlt oder ist mehrdeutig. Bearbeite die Verschiebung und wähle den Punkt erneut aus",
+    "ui.move_repick": "Wähle den Punkt erneut aus."
+  },
+  "he": {
+    "diagnostic.move_body_missing": "הגוף שהוזז חסר",
+    "diagnostic.move_frame_invalid": "מערכת הצירים של ההזזה אינה תקינה",
+    "diagnostic.move_offset_changed": "ההיסט השמור השתנה. יש לערוך את ההזזה ולבחור שוב את הנקודות או את ההיסט.",
+    "diagnostic.move_point_lost": "נקודת ההזזה חסרה או אינה חד־משמעית. יש לערוך את ההזזה ולבחור שוב את הנקודה",
+    "ui.move_repick": "יש לבחור שוב את הנקודה."
+  },
+  "ja": {
+    "diagnostic.move_body_missing": "移動するボディが見つかりません",
+    "diagnostic.move_frame_invalid": "移動の座標系が無効です",
+    "diagnostic.move_offset_changed": "保存したオフセットが変更されました。移動を編集し、点またはオフセットを選び直してください。",
+    "diagnostic.move_point_lost": "移動の点が見つからないか、特定できません。移動を編集して点を選び直してください",
+    "ui.move_repick": "点を選び直してください。"
+  },
+  "ko": {
+    "diagnostic.move_body_missing": "이동할 바디가 없습니다",
+    "diagnostic.move_frame_invalid": "이동 좌표계가 잘못되었습니다",
+    "diagnostic.move_offset_changed": "저장된 오프셋이 변경되었습니다. 이동을 편집하고 두 점 또는 오프셋을 다시 선택하세요.",
+    "diagnostic.move_point_lost": "이동할 점이 없거나 여러 개입니다. 이동을 편집하고 점을 다시 선택하세요",
+    "ui.move_repick": "점을 다시 선택하세요."
+  },
+  "vi": {
+    "diagnostic.move_body_missing": "Không tìm thấy thân đã di chuyển",
+    "diagnostic.move_frame_invalid": "Hệ tọa độ di chuyển không hợp lệ",
+    "diagnostic.move_offset_changed": "Độ lệch đã lưu đã thay đổi. Hãy chỉnh sửa thao tác di chuyển và chọn lại hai điểm hoặc độ lệch.",
+    "diagnostic.move_point_lost": "Điểm di chuyển bị thiếu hoặc không xác định duy nhất. Hãy chỉnh sửa thao tác di chuyển và chọn lại điểm",
+    "ui.move_repick": "Hãy chọn lại điểm."
+  },
+  "zh": {
+    "diagnostic.move_body_missing": "找不到移动的实体",
+    "diagnostic.move_frame_invalid": "移动坐标系无效",
+    "diagnostic.move_offset_changed": "保存的偏移量已更改。请编辑移动操作，重新选择两点或偏移量。",
+    "diagnostic.move_point_lost": "移动点缺失或不明确。请编辑移动操作并重新选择该点",
+    "ui.move_repick": "请重新选择该点。"
+  }
+}

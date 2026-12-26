@@ -1608,6 +1608,14 @@ impl Session {
         self.read_hidden_by_parents(|bodies| bodies.get(name).cloned().flatten())
     }
 
+    /// The placement the body name `name` means in the world for a body of `st`, as occurrence
+    /// ids, root first: empty for its component's first placement. `None` when no body has it.
+    pub fn body_placement(&self, st: &solidcraft_doc::ModelState, name: &str) -> Option<Vec<u64>> {
+        let frames = self.placed_document().body_frames_with_source(st);
+        let (_, _, component, path, _) = frames.into_iter().find(|(world, own, ..)| world == name || own == name)?;
+        Some(if path == self.doc.first_path(component) { Vec::new() } else { path })
+    }
+
     /// The placement a sketch or construction feature is drawn at: the active one while its
     /// component is being edited, else the component's first that is placed now, where the world
     /// state has it (empty for the design's own).

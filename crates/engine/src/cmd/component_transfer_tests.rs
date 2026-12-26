@@ -913,6 +913,166 @@ fn moving_only_the_scale_or_only_its_body_keeps_the_stretched_body() {
     }
 }
 
+/// A Point to Point Move's fixed point is in its body's frame: it stays when only the Move goes to
+/// another component, and goes along when the body does. The 4 x 3 x 2 block's corner at the origin
+/// goes to the fixed (10, 0, 0), so it fills x = 10 to 14 before and after each, with the part 100 mm
+/// along X and also turned 90 degrees.
+#[test]
+fn moving_a_point_to_point_move_or_its_body_keeps_the_block_in_place() {
+    for (block, shift, turned) in [(false, true), (true, false), (true, true)].into_iter().flat_map(|(b, m)| [(b, m, false), (b, m, true)]) {
+        let what = format!("block {block}, move {shift}, turned {turned}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 3, "height": 2, "body_name": "B", "name": "Block"}));
+        let pair = json!([{"vertex": [0, 0, 0], "body": "B"}, {"point": [10, 0, 0]}]);
+        let id = run(&mut s, "solid.move", json!({"bodies": ["B"], "point_to_point": pair}))["feature"].as_u64().unwrap();
+        let part = if turned { turned_part(&mut s, [0, 0, 1], 90) } else { slid_part(&mut s) };
+        let (min, max) = ([10.0, 0.0, 0.0], [14.0, 3.0, 2.0]);
+        assert_fills(&s, "B", min, max, 0.0, &format!("{what}, before"));
+        let features: Vec<Value> = block.then(|| json!("Block")).into_iter().chain(shift.then(|| json!(id))).collect();
+        run(&mut s, "component.move_features", json!({"features": features, "component": part}));
+        assert_eq!(s.doc.feature(id).unwrap().component == part, shift, "{what}");
+        assert_fills(&s, "B", min, max, 0.0, &what);
+        let mut s = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        s.refresh();
+        assert_fills(&s, "B", min, max, 0.0, &format!("{what}, reopened"));
+    }
+}
+
+/// A component moved 100 mm along X.
+fn slid_part(s: &mut Session) -> u64 {
+    let part = run(s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+    run(s, "occurrence.move", json!({"occurrence": placed, "translate": [100, 0, 0], "capture": true, "move_grounded": true}));
+    part
+}
+
+/// The 4 x 3 x 2 block is in the root, its corner moved from the origin to the fixed (10, 0, 0) by a
+/// Move in a part 100 mm along X, or also turned 90 degrees. Both pasted, the copy lies where the
+/// block is, x = 10 to 14, in the root and in the part, and 50 mm along Y where the paste moves it
+/// so. The fixed point went with the Move's part: in the root the copy was at x = 110.
+#[test]
+fn a_pasted_point_to_point_move_keeps_its_fixed_point_on_the_copied_block() {
+    for (turned, into_part, y) in [(false, false, 0.0), (false, false, 50.0), (false, true, 0.0), (true, false, 0.0), (true, true, 0.0)] {
+        let what = format!("turned {turned}, into the part {into_part}, {y} along Y");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 3, "height": 2, "body_name": "B", "name": "Block"}));
+        let pair = json!([{"vertex": [0, 0, 0], "body": "B"}, {"point": [10, 0, 0]}]);
+        let id = run(&mut s, "solid.move", json!({"bodies": ["B"], "point_to_point": pair}))["feature"].as_u64().unwrap();
+        let part = if turned { turned_part(&mut s, [0, 0, 1], 90) } else { slid_part(&mut s) };
+        run(&mut s, "component.move_features", json!({"features": [id], "component": part}));
+        run(&mut s, "timeline.copy", json!({"features": ["Block", id]}));
+        let target = if into_part { part } else { 0 };
+        run(&mut s, "timeline.paste", json!({"component": target, "translate": [0.0, y, 0.0]}));
+        let check = |s: &Session, when: &str| {
+            assert_fills(s, "B", [10.0, 0.0, 0.0], [14.0, 3.0, 2.0], 0.0, &format!("{what}, {when}, the block"));
+            assert_fills(s, "B (2)", [10.0, y, 0.0], [14.0, y + 3.0, 2.0], 0.0, &format!("{what}, {when}, the copy"));
+        };
+        check(&s, "pasted");
+        let mut s = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        s.refresh();
+        check(&s, "reopened");
+    }
+}
+
+/// The 4 x 3 x 2 block "B" of a part placed twice, the second time turned 90 degrees about Z and 100
+/// along X, so its point (x, y) is at (100 - y, x) there. The block's corner picked in the second
+/// placement, (100, 0), goes to a fixed point or to a post's corner that is not copied. The
+/// pasted Move measures from the copy's corner:
+/// - to (90, 0), which is (0, 10) in the part: 10 along the part's Y, so the block is at y = 10 to
+///   13. The copy starts on the block's first place and its fixed point goes with it, by 0 or 50.
+/// - to the post at (80, 20), which is (20, 20) in the part: the block is at x = 20 to 24 and y = 20
+///   to 23. In the part the copy's corner in the second placement goes to the post as well,
+///   wherever the paste put it; in the root the one copy's corner does, x = 80 to 84.
+///
+/// Left on the block, the first point measured from where the block already was: no way at all.
+#[test]
+fn a_pasted_point_to_point_move_measures_from_the_copy_in_the_placement_picked() {
+    for (post, into_part, again, y) in [
+        (false, true, false, 0.0),
+        (false, true, false, 50.0),
+        (false, true, true, 50.0),
+        (false, false, false, 0.0),
+        (false, false, false, 50.0),
+        (true, true, false, 0.0),
+        (true, true, false, 50.0),
+        (true, false, false, 0.0),
+        (true, false, false, 50.0),
+    ] {
+        let what = format!("to the post {post}, into the part {into_part} (second placement {again}), {y} along Y");
+        let (mut s, part, second) = block_in_a_part_placed_twice();
+        run(&mut s, "solid.box", json!({"corner": [80, 20, 0], "length": 2, "width": 2, "height": 2, "body_name": "Post"}));
+        let to = if post { json!({"vertex": [80, 20, 0], "body": "Post"}) } else { json!({"point": [90, 0, 0]}) };
+        let pair = json!([{"vertex": [100, 0, 0], "body": "B (Part:2)"}, to]);
+        let id = run(&mut s, "solid.move", json!({"bodies": ["B (Part:2)"], "point_to_point": pair}))["feature"].as_u64().unwrap();
+        let path = if again { vec![second] } else { s.doc.first_path(part) };
+        let (target, path) = if into_part { (part, path) } else { (0, Vec::new()) };
+        run(&mut s, "timeline.copy", json!({"features": ["Block", id]}));
+        let pasted = run(&mut s, "timeline.paste", json!({"component": target, "component_path": path, "translate": [0.0, y, 0.0]}));
+        assert_eq!(pasted["notices"], json!([]), "{what}");
+        let [bx, by] = if post { [20.0, 20.0] } else { [0.0, 10.0] };
+        let [cx, cy] = match (post, into_part) {
+            (true, true) => [20.0, 20.0],
+            (true, false) => [80.0, 20.0],
+            (false, _) => [0.0, 10.0 + y],
+        };
+        let check = |s: &Session, when: &str| {
+            for (name, x, y) in [("B", bx, by), ("B (2)", cx, cy)] {
+                let what = format!("{what}, {when}, {name}");
+                assert_fills(s, name, [x, y, 0.0], [x + 4.0, y + 3.0, 2.0], 0.0, &what);
+                if name == "B" || into_part {
+                    assert_fills(s, &format!("{name} (Part:2)"), [97.0 - y, x, 0.0], [100.0 - y, x + 4.0, 2.0], 0.0, &what);
+                }
+            }
+        };
+        check(&s, "pasted");
+        let mut s = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        s.refresh();
+        check(&s, "reopened");
+    }
+}
+
+/// The block goes from its corner in the first placement to the same corner in the second, 100 along
+/// X. Pasted into the part, both placements have the copy, so it does the same. In the root there is
+/// one copy, which has that corner once: it goes the 100 last measured, and the paste says so.
+#[test]
+fn a_point_to_point_move_between_placements_is_pasted_by_its_offset_where_there_is_one_copy() {
+    for (into_part, y) in [(true, 0.0), (false, 0.0), (false, 50.0)] {
+        let what = format!("into the part {into_part}, {y} along Y");
+        let (mut s, part, _) = block_in_a_part_placed_twice();
+        let pair = json!([{"vertex": [0, 0, 0], "body": "B"}, {"vertex": [100, 0, 0], "body": "B (Part:2)"}]);
+        let id = run(&mut s, "solid.move", json!({"bodies": ["B"], "point_to_point": pair}))["feature"].as_u64().unwrap();
+        let (target, path) = if into_part { (part, s.doc.first_path(part)) } else { (0, Vec::new()) };
+        run(&mut s, "timeline.copy", json!({"features": ["Block", id]}));
+        let pasted = run(&mut s, "timeline.paste", json!({"component": target, "component_path": path, "translate": [0.0, y, 0.0]}));
+        assert_eq!(pasted["notices"].as_array().unwrap().len(), usize::from(!into_part), "{what}: {pasted}");
+        let copy = pasted["pasted"].as_array().unwrap().last().unwrap()["id"].as_u64().unwrap();
+        let saved = serde_json::to_value(s.doc.feature(copy).unwrap()).unwrap();
+        assert_eq!(saved.get("point_to_point").is_some_and(|pair| !pair.is_null()), into_part, "{what}: {saved}");
+        let check = |s: &Session, when: &str| {
+            assert_fills(s, "B", [100.0, 0.0, 0.0], [104.0, 3.0, 2.0], 0.0, &format!("{what}, {when}, the block"));
+            assert_fills(s, "B (2)", [100.0, y, 0.0], [104.0, y + 3.0, 2.0], 0.0, &format!("{what}, {when}, the copy"));
+        };
+        check(&s, "pasted");
+        let mut s = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        s.refresh();
+        check(&s, "reopened");
+    }
+}
+
+/// The 4 x 3 x 2 block "B" at the origin of a part placed there and, as `Part:2`, turned 90 degrees
+/// about Z and 100 along X. Returns the part and its second placement.
+fn block_in_a_part_placed_twice() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 3, "height": 2, "body_name": "B", "name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": part}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": "90 deg", "capture": true}));
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [100, 0, 0], "capture": true}));
+    assert_fills(&s, "B (Part:2)", [97.0, 0.0, 0.0], [100.0, 4.0, 2.0], 0.0, "placed");
+    (s, part, second)
+}
+
 /// The 10 x 20 x 30 box, doubled about the origin by `Double` (20 x 40 x 60), then scaled 2, 3
 /// and 1/2 by `Stretch`, which picks the box as what `Double` changed: 40 x 120 x 30. The
 /// directions are the box's, so moving `Double` alone into a turned component changes nothing.

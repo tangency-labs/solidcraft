@@ -1879,6 +1879,20 @@ pub struct MoveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "GeoRefParam")]
     pub about: Option<GeoRefParam>,
+    /// From and To of a Point to Point move. A face denotes its centre, a circle its centre. A
+    /// fixed `{point}` is given in world coordinates and kept in the part of the first body
+    /// moved, which it goes along with. A pick whose reference finds another point than the one
+    /// picked is kept as a fixed point, and so is a corner of the named body that no reference can
+    /// name, such as a cone's tip. The picks drive the translation.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[GeoRefParam; 2]")]
+    pub point_to_point: Option<[GeoRefParam; 2]>,
+    /// The placement `point_to_point` was picked in, as occurrence ids, root first: of the first
+    /// body's part, or with `copy` of the active part. Default: the placement the body names
+    /// mean, or the active one. Only with `point_to_point`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<u64>")]
+    pub placement: Option<Vec<u64>>,
     /// With `origin` and `angle`: `origin` belongs to the bodies, so the turn keeps its place
     /// relative to the centre of their bounding box when an earlier step moves them. Default
     /// false: `origin` stays where it is.

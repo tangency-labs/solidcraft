@@ -231,6 +231,12 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+fn move_detail(locale: Locale, text: &str) -> Option<String> {
+    ["diagnostic.move_offset_changed", "diagnostic.move_point_lost", "diagnostic.move_body_missing", "diagnostic.move_frame_invalid"]
+        .into_iter()
+        .find_map(|key| translated_detail(locale, text, key))
+}
+
 /// An airfoil error ends in the hint. The filename may itself contain the same words.
 fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     let id = "diagnostic.airfoil_binary_file";
@@ -584,7 +590,7 @@ impl LocaleNames for Locale {
         if let Some(message) = save_warning(self, text) {
             return message;
         }
-        if let Some(message) = translated_detail(self, text, "error.emboss_plane_orientation") {
+        if let Some(message) = move_detail(self, text).or_else(|| translated_detail(self, text, "error.emboss_plane_orientation")) {
             return message;
         }
         if let Some(message) = revolve_axis_hint(self, text) {
@@ -762,7 +768,7 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
+    if let Some(message) = move_detail(locale, text).or_else(|| translated_detail(locale, text, "error.emboss_plane_orientation")) {
         return message;
     }
     if let Some(message) = sheet_recognition_refusal(locale, text)
@@ -1148,6 +1154,16 @@ mod tests {
         );
         assert_eq!(super::tr_engine_error("point `origin` is fixed and cannot move"), "Der Punkt `origin` ist fest und kann nicht verschoben werden");
         assert_eq!(super::tr_engine_error("another error"), "another error");
+    }
+
+    #[test]
+    fn move_repair_is_translated_in_the_timeline_and_command_errors() {
+        install();
+        let _scope = scope("de");
+        let text = "the Move point is missing or ambiguous. Edit the Move and pick it again";
+        let expected = "Der Verschiebungspunkt fehlt oder ist mehrdeutig. Bearbeite die Verschiebung und wähle den Punkt erneut aus";
+        assert_eq!(super::tr_diagnostic(text), expected);
+        assert_eq!(super::tr_engine_error(&format!("invalid parameters for `solid.move`: {text}")), expected);
     }
 
     #[test]

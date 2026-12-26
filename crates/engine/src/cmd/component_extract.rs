@@ -1041,6 +1041,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                     local_path(path, &sc.own);
                 }
             }
+            FeatureKind::Move { point_to_point: Some(points), .. } => local_path(&mut points.placement, &sc.own),
             FeatureKind::Pattern { pattern, placements, .. } => {
                 for path in placements {
                     local_path(path, &sc.own);

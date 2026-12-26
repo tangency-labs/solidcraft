@@ -519,6 +519,300 @@ fn a_move_split_by_frame_replies_with_its_first_features_name() {
     assert_eq!(reply["name"].as_str(), s.doc.feature(first).map(|f| f.name.as_str()), "{reply}");
 }
 
+#[test]
+fn point_to_point_split_across_frames_reads_the_source_before_moving_either_body() {
+    let (mut s, _) = turned_part(
+        |s| {
+            run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"PartBox"}));
+        },
+        true,
+        (Active::Root, true),
+    );
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"RootBox"}));
+    let before = world_bbox(&s, "PartBox");
+    run(&mut s, "solid.move", json!({"bodies":["RootBox","PartBox"],"point_to_point":[{"vertex":[0,0,0],"body":"RootBox"},{"point":[0,0,3]}]}));
+    let delta = Vec3::new(0., 0., 3.);
+    assert!(near(world_bbox(&s, "RootBox").0, delta));
+    assert!(near(world_bbox(&s, "PartBox").0, before.0 + delta));
+}
+
+/// A fixed point is in the part of the body moved (the review of #38893): a part turned after the
+/// Move carries the moved block with it, as it carries a block that was never moved.
+#[test]
+fn fixed_move_points_turn_with_the_part() {
+    let (mut s, _) = turned_part(
+        |s| {
+            run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+        },
+        false,
+        (Active::Part, true),
+    );
+    run(&mut s, "solid.move", json!({"bodies":["Block"],"point_to_point":[{"point":[0,0,0]},{"point":[10,0,0]}]}));
+    assert!(near(world_bbox(&s, "Block").0, Vec3::new(10., 0., 0.)));
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","axis":[0,0,1],"origin":[0,0,0],"angle":"90 deg","capture":true}));
+    // The block from x = 10 to 14 and y = 0 to 3 turned 90 deg about Z: (x, y) goes to (-y, x).
+    let (min, max) = world_bbox(&s, "Block");
+    assert!(near(min, Vec3::new(-3., 10., 0.)) && near(max, Vec3::new(0., 14., 2.)), "{min:?} {max:?}");
+}
+
+/// A block moved from its own corner to a fixed point stays beside the other block of its part
+/// when the part is slid: only the corner went along, so the Move pulled the block back out.
+#[test]
+fn a_block_moved_to_a_fixed_point_slides_with_its_part() {
+    for active in [Active::Part, Active::Root] {
+        let (mut s, _) = turned_part(
+            |s| {
+                run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+                run(s, "solid.box", json!({"corner":[30,0,0],"length":4,"width":3,"height":2,"body_name":"Beside"}));
+            },
+            false,
+            (active, true),
+        );
+        run(&mut s, "solid.move", json!({"bodies":["Block"],"point_to_point":[{"vertex":[0,0,0],"body":"Block"},{"point":[10,0,0]}]}));
+        assert!(near(world_bbox(&s, "Block").0, Vec3::new(10., 0., 0.)));
+        run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[0,50,0],"capture":true}));
+        let (block, beside) = (world_bbox(&s, "Block"), world_bbox(&s, "Beside"));
+        assert!(near(block.0, Vec3::new(10., 50., 0.)) && near(block.1, Vec3::new(14., 53., 2.)), "{block:?}");
+        assert!(near(beside.0, Vec3::new(30., 50., 0.)), "{beside:?}");
+    }
+}
+
+/// A 4 x 3 x 2 mm block in a part placed twice, the second time turned 90 deg about Z.
+fn part_and_turned_copy() -> (Session, u64) {
+    let (mut s, _) = turned_part(
+        |s| {
+            run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+        },
+        false,
+        (Active::Root, true),
+    );
+    let second = run(&mut s, "occurrence.copy", json!({"component":"Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence":second,"axis":[0,0,1],"origin":[0,0,0],"angle":"90 deg","capture":true}));
+    let turned = world_bbox(&s, "Block (Part:2)");
+    assert!(near(turned.0, Vec3::new(-3., 0., 0.)) && near(turned.1, Vec3::new(0., 4., 2.)), "{turned:?}");
+    (s, second)
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// The second, turned copy of a part goes where the two points picked on it say, not along the
+/// first copy's axes: after the Move, a rebuild from nothing and a changed size too.
+#[test]
+fn point_to_point_moves_the_turned_copy_it_was_picked_on() {
+    let from = json!({"vertex":[0,0,0],"body":"Block (Part:2)"});
+    for pair in [json!([{"point":[0,0,0]},{"point":[10,0,0]}]), json!([from, {"point":[10,0,0]}])] {
+        let (mut s, second) = part_and_turned_copy();
+        let id = run(&mut s, "solid.move", json!({"bodies":["Block (Part:2)"],"point_to_point":pair}))["feature"].as_u64().unwrap();
+        let along_x = |s: &Session, what: &str| {
+            let (min, max) = world_bbox(s, "Block (Part:2)");
+            assert!(near(min, Vec3::new(7., 0., 0.)) && near(max, Vec3::new(10., 4., 2.)), "{what}, {pair}: {min:?} {max:?}");
+            // One definition: the first copy goes the same way in its own frame.
+            assert!(near(world_bbox(s, "Block").0, Vec3::new(0., -10., 0.)), "{what}, {pair}");
+        };
+        along_x(&s, "moved");
+        let saved = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap();
+        assert_eq!(saved["point_to_point"]["placement"], json!([second]), "{saved}");
+        let mut s = reopened(&s);
+        along_x(&s, "reopened");
+        // An edit that lists the body as it is saved keeps the placement.
+        run(&mut s, "timeline.redefine", json!({"feature":id,"command":"solid.move","params":{"bodies":["Block"],"point_to_point":pair}}));
+        along_x(&s, "edited");
+        // Naming the first copy's placement moves along that one's axes.
+        let first = json!({"bodies":["Block"],"placement":[],"point_to_point":[{"point":[0,0,0]},{"point":[10,0,0]}]});
+        run(&mut s, "timeline.redefine", json!({"feature":id,"command":"solid.move","params":first}));
+        assert!(near(world_bbox(&s, "Block").0, Vec3::new(10., 0., 0.)), "{pair}");
+    }
+}
+
+/// A copy of a block made while the turned copy of the part is the active one goes along X there.
+#[test]
+fn point_to_point_copies_in_the_turned_placement_that_is_active() {
+    let (mut s, second) = part_and_turned_copy();
+    run(&mut s, "component.activate", json!({"component":"Part","occurrence":second,"path":[second]}));
+    let pair = json!([{"point":[0,0,0]},{"point":[10,0,0]}]);
+    run(&mut s, "solid.move", json!({"bodies":["Block (Part:2)"],"copy":true,"body_name":"Twin","point_to_point":pair}));
+    for (s, what) in [(&s, "made"), (&reopened(&s), "reopened")] {
+        let (min, max) = world_bbox(s, "Twin (Part:2)");
+        assert!(near(min, Vec3::new(7., 0., 0.)) && near(max, Vec3::new(10., 4., 2.)), "{what}: {min:?} {max:?}");
+    }
+}
+
+/// A copy is taken from where the block was: its corner at x = 10 goes to the fixed x = 20 also
+/// after the block's part is at x = 15. Only the corner went along, so the copy went back to 15.
+#[test]
+fn point_to_point_copies_stay_when_the_part_copied_from_moves() {
+    let (mut s, _) = turned_part(
+        |s| {
+            run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+        },
+        false,
+        (Active::Root, true),
+    );
+    let slide = |s: &mut Session, x: f64| run(s, "occurrence.move", json!({"occurrence":"Part:1","translate":[x,0,0],"capture":true}));
+    slide(&mut s, 10.);
+    let pair = json!([{"vertex":[10,0,0],"body":"Block"},{"point":[20,0,0]}]);
+    let reply = run(&mut s, "solid.move", json!({"bodies":["Block"],"copy":true,"point_to_point":pair}));
+    let twin = reply["created_bodies"][0].as_str().unwrap().to_string();
+    let at = |s: &Session, what: &str| {
+        let (min, max) = world_bbox(s, &twin);
+        assert!(near(min, Vec3::new(20., 0., 0.)) && near(max, Vec3::new(24., 3., 2.)), "{what}: {min:?} {max:?}");
+    };
+    at(&s, "made");
+    slide(&mut s, 5.);
+    assert!(near(world_bbox(&s, "Block").0, Vec3::new(15., 0., 0.)));
+    at(&s, "after the part moved");
+    let mut s = reopened(&s);
+    at(&s, "reopened");
+    // The corner picked again where it is now is the same corner of the copy.
+    let pair = json!([{"vertex":[15,0,0],"body":"Block"},{"point":[20,0,0]}]);
+    let params = json!({"bodies":["Block"],"copy":true,"point_to_point":pair});
+    run(&mut s, "timeline.redefine", json!({"feature":reply["feature"],"command":"solid.move","params":params}));
+    at(&s, "picked again");
+}
+
+/// Of two bodies copied from two parts, a point is read where its own body was copied from; a
+/// point on a body that is not copied is read where that body is now.
+#[test]
+fn point_to_point_copies_read_each_point_on_the_body_it_is_on() {
+    let mut s = Session::default();
+    for (part, body, x) in [("Near", "A", 10.), ("Far", "B", 100.), ("Goal", "Target", 200.)] {
+        run(&mut s, "component.create", json!({"name":part,"grounded":false}));
+        run(&mut s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":body}));
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence":format!("{part}:1"),"translate":[x,0,0],"capture":true}));
+    }
+    // B's corner at x = 100 goes to the target's at x = 200: both copies go 100 mm along X.
+    let pair = json!([{"vertex":[100,0,0],"body":"B"},{"vertex":[200,0,0],"body":"Target"}]);
+    let reply = run(&mut s, "solid.move", json!({"bodies":["A","B"],"copy":true,"point_to_point":pair}));
+    let copies: Vec<String> = serde_json::from_value(reply["created_bodies"].clone()).unwrap();
+    assert_eq!(copies.len(), 2, "{reply}");
+    let xs = |s: &Session| {
+        let mut xs: Vec<f64> = copies.iter().map(|name| world_bbox(s, name).0.x).collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    };
+    let along = |got: Vec<f64>, want: [f64; 2]| assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6), "{got:?}, want {want:?}");
+    along(xs(&s), [110., 200.]);
+    run(&mut s, "occurrence.move", json!({"occurrence":"Far:1","translate":[5,0,0],"capture":true}));
+    along(xs(&s), [110., 200.]);
+    run(&mut s, "occurrence.move", json!({"occurrence":"Goal:1","translate":[7,0,0],"capture":true}));
+    along(xs(&s), [117., 207.]);
+    along(xs(&reopened(&s)), [117., 207.]);
+}
+
+/// The offset sent back as it is saved, 10 mm, beside points now 20 mm apart: the points give the
+/// offset. The part stands at y = 50, so the block's corner goes from (0, 50, 0) to (20, 50, 0). The
+/// 10 mm stayed beside the new points, and the Move asked for repair.
+#[test]
+fn an_offset_sent_back_beside_new_points_follows_the_points() {
+    let (mut s, _) = turned_part(
+        |s| {
+            run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+        },
+        false,
+        (Active::Root, true),
+    );
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[0,50,0],"capture":true}));
+    let pair = |x: f64| json!([{"vertex":[0,50,0],"body":"Block"},{"point":[x,50,0]}]);
+    let id = run(&mut s, "solid.move", json!({"bodies":["Block"],"point_to_point":pair(10.)}))["feature"].as_u64().unwrap();
+    assert!(near(world_bbox(&s, "Block").0, Vec3::new(10., 50., 0.)));
+    let offset = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap()["translate"].clone();
+    let params = json!({"bodies":["Block"],"translate":offset,"point_to_point":pair(20.)});
+    run(&mut s, "timeline.redefine", json!({"feature":id,"command":"solid.move","params":params}));
+    assert_eq!(s.model.result(id).unwrap().error, None);
+    let (min, max) = world_bbox(&s, "Block");
+    assert!(near(min, Vec3::new(20., 50., 0.)) && near(max, Vec3::new(24., 53., 2.)), "{min:?} {max:?}");
+}
+
+/// Two cylinders stand on one circle of radius 5 about the origin. Its edge is each one's own: the
+/// Move takes the circle's centre from the cylinder named, as an edge and as a snap on it.
+#[test]
+fn point_to_point_names_a_shared_round_edge_on_the_body_given() {
+    for owner in ["Tall", "Short"] {
+        for snap in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"base":[0,0,0],"body_name":"Tall"}));
+            run(&mut s, "solid.cylinder", json!({"radius":5,"height":6,"base":[0,0,0],"operation":"new","body_name":"Short"}));
+            let from = if snap {
+                json!({"type":"snap","owner":owner,"kind":"centre","at":[0,0,0],"of":{"type":"edge","at":[0,-5,0]}})
+            } else {
+                json!({"edge":[0,-5,0],"body":owner})
+            };
+            let before = world_bbox(&s, owner).0;
+            let id = run(&mut s, "solid.move", json!({"bodies":[owner],"point_to_point":[from, {"point":[0,0,20]}]}))["feature"].as_u64().unwrap();
+            assert!(near(world_bbox(&s, owner).0 - before, Vec3::new(0., 0., 20.)), "{owner}, snap={snap}");
+            let saved = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap();
+            let pick = &saved["point_to_point"]["picks"][0];
+            assert_eq!(pick["owner"], owner, "{saved}");
+            let made_by = s.doc.features.iter().find(|f| f.body_names.iter().any(|n| n == owner)).unwrap().id;
+            let edge = if snap { &pick["of"] } else { pick };
+            assert!(edge["name"].as_str().unwrap().contains(&format!("F{made_by}:")), "{saved}");
+        }
+    }
+}
+
+/// One edge ends at a cone's tip, too few to name it: From there is the fixed point (0, 0, 20). To
+/// (30, 5, 0) the cone goes (30, 5, -20). A point on its axis below the tip is no corner, and the
+/// block's corner is none of the cone's.
+#[test]
+fn point_to_point_takes_a_cones_tip_as_a_fixed_point() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"base":[0,0,0],"axis":[0,0,1],"radius":10,"top_radius":0,"height":20,"body_name":"Cone"}));
+    run(&mut s, "solid.box", json!({"corner":[100,0,0],"length":4,"width":3,"height":2,"operation":"new","body_name":"Block"}));
+    let steps = s.doc.features.len();
+    let to = |at: [f64; 3]| json!({"bodies":["Cone"],"point_to_point":[{"vertex":at,"body":"Cone"},{"point":[30,5,0]}]});
+    for no_corner in [[0., 0., 10.], [100., 0., 0.]] {
+        let refused = s.execute("solid.move", &to(no_corner)).unwrap_err().to_string();
+        assert!(refused.contains("select a body corner"), "{refused}");
+        assert_eq!(s.doc.features.len(), steps);
+    }
+    let before = world_bbox(&s, "Cone");
+    let id = run(&mut s, "solid.move", to([0., 0., 20.]))["feature"].as_u64().unwrap();
+    let (after, delta) = (world_bbox(&s, "Cone"), Vec3::new(30., 5., -20.));
+    assert!(near(after.0, before.0 + delta) && near(after.1, before.1 + delta), "{before:?} -> {after:?}");
+    let saved = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap();
+    assert_eq!(saved["point_to_point"]["picks"][0]["type"], "point", "{saved}");
+}
+
+/// The picks on a second copy are named as the world names that copy, so renaming the part or the
+/// body renames them: the Move asked for repair after either.
+#[test]
+fn point_to_point_picks_on_a_copy_follow_a_rename() {
+    let (mut s, _) = part_and_turned_copy();
+    run(&mut s, "solid.box", json!({"corner":[40,0,0],"length":4,"width":4,"height":4,"body_name":"Loose"}));
+    // From the copy's top face centre at (-1.5, 2, 2), and to its corner at (0, 0, 0).
+    let pair = json!([{"face":[-1,1,2],"body":"Block (Part:2)"},{"vertex":[0,0,0],"body":"Block (Part:2)"}]);
+    let id = run(&mut s, "solid.move", json!({"bodies":["Loose"],"point_to_point":pair}))["feature"].as_u64().unwrap();
+    let at = Vec3::new(41.5, -2., -2.);
+    assert!(near(world_bbox(&s, "Loose").0, at));
+    run(&mut s, "component.rename", json!({"component":"Part","name":"Plate"}));
+    run(&mut s, "body.rename", json!({"body":"Block","name":"Slab"}));
+    for s in [&s, &reopened(&s)] {
+        let r = s.model.result(id).unwrap();
+        assert_eq!((&r.error, &r.warning), (&None, &None));
+        assert!(near(world_bbox(s, "Loose").0, at));
+        let picks = &serde_json::to_value(s.doc.feature(id).unwrap()).unwrap()["point_to_point"]["picks"];
+        assert_eq!((&picks[0]["body"], &picks[1]["owner"]), (&json!("Slab (Plate:2)"), &json!("Slab (Plate:2)")));
+    }
+}
+
+#[test]
+fn point_to_point_moves_a_turned_body_by_the_world_delta_once() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+    };
+    let (mut s, frame) = turned_part(block, true, (Active::Root, true));
+    let before = world_bbox(&s, "Block");
+    let from = shown(&frame, 0., 0., 0.);
+    let to = shown(&frame, 2., 3., 4.);
+    run(&mut s, "solid.move", json!({"bodies":["Block"],"point_to_point":[{"vertex":from},{"point":to}]}));
+    let after = world_bbox(&s, "Block");
+    let delta = solidcraft_doc::apply_vector(&frame, Vec3::new(2., 3., 4.));
+    assert!(near(after.0, before.0 + delta) && near(after.1, before.1 + delta));
+}
+
 /// A Move turning a part's block 10 deg about one of its top edges picked where the part is shown
 /// (#17974's turn), with the part, the root or another component active, the moves captured or
 /// not: the block turns about that edge, as it does in the part left where it was. With the root

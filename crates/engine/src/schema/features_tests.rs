@@ -36,6 +36,8 @@ fn schemas_and_the_key_check_agree() {
             "occurrences",
             "origin",
             "participants",
+            "placement",
+            "point_to_point",
             "tolerance",
             "translate",
         ],
@@ -2131,6 +2133,26 @@ fn move_contract_accepts_transforms_and_reports_unknown_keys() {
     // The schema states the tolerance's bounds, as `occurrence.move`'s does.
     let schema = input_schema_for::<MoveParams>().as_value().to_string();
     assert!(schema.contains(r#""exclusiveMinimum":0"#) && schema.contains(r#""maximum":0.001"#), "{schema}");
+}
+
+#[test]
+fn move_contract_requires_a_pair_of_point_references_without_rotation() {
+    let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+    s.execute("solid.box", &json!({"length":2,"width":2,"height":2})).unwrap();
+    let p = json!({"bodies":["Body1"],"point_to_point":[{"vertex":[0,0,0]}, {"point":[25,4,4]}]});
+    let schema = input_schema_for::<MoveParams>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &p));
+    let before = s.doc.to_json();
+    for invalid in [Value::Null, json!([]), json!([{"point":[0,0,0]}]), json!([{}, {}, {}])] {
+        let mut bad = p.clone();
+        bad["point_to_point"] = invalid;
+        assert!(s.execute("solid.move", &bad).is_err(), "{bad}");
+    }
+    let mut turn = p.clone();
+    turn["angle"] = json!("30 deg");
+    assert!(s.execute("solid.move", &turn).is_err());
+    assert_eq!(s.doc.to_json(), before);
+    s.execute("solid.move", &p).unwrap();
 }
 
 /// Component copies, alone or with bodies split across frames, pass the strict contract and reply

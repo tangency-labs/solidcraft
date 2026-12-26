@@ -2100,6 +2100,43 @@ fn edited_copy_frames<'a>(s: &'a Session, params: &Value) -> Option<&'a [Mat]> {
     .then_some(copy_frames.as_slice())
 }
 
+/// The placement a Point to Point Move's picks were made in (`MovePoints::placement`): for a copy
+/// the one it is made in, else that of the first body named, by its name in the world. Empty for
+/// the first placement.
+fn move_placement(s: &Session, input: Option<&solidcraft_doc::ModelState>, obj: &Map<String, Value>) -> Vec<u64> {
+    let named = obj.get("bodies").and_then(Value::as_array).and_then(|names| names.first()).and_then(Value::as_str);
+    let Some(name) = named else { return Vec::new() };
+    if obj.get("copy").and_then(Value::as_bool) == Some(true) {
+        let path = s.feature_path(s.active_component);
+        return if path == s.doc.first_path(s.active_component) { Vec::new() } else { path };
+    }
+    let live = s.model.state();
+    s.body_placement(input.unwrap_or(&live), name).unwrap_or_default()
+}
+
+/// The placement an edited Point to Point Move was picked in, while it is there and the edit
+/// moves the same bodies: they are listed by their own names, which would mean the first
+/// placement. A copy stays in the placement it was made in, whatever it copies.
+fn edited_move_placement(s: &Session, feature: &solidcraft_doc::Feature, inner: &Value) -> Option<Vec<u64>> {
+    let solidcraft_doc::FeatureKind::Move { bodies, copy, point_to_point, .. } = &feature.kind else { return None };
+    if inner.get("copy").and_then(Value::as_bool).unwrap_or(false) != *copy {
+        return None;
+    }
+    if !*copy {
+        let given = inner.get("bodies").and_then(Value::as_array).into_iter().flatten().map(Value::as_str);
+        if point_to_point.is_none() || !given.eq(bodies.iter().map(|b| Some(b.0.as_str()))) {
+            return None;
+        }
+    }
+    let placement = point_to_point.as_ref().map(|points| points.placement.clone()).unwrap_or_default();
+    s.placed_document().placement_frame(&placement).is_ok().then_some(placement)
+}
+
+/// The placement ids of `solid.move`'s `placement`, when it is given.
+fn given_placement(obj: &Map<String, Value>) -> Option<Vec<u64>> {
+    obj.get("placement")?.as_array()?.iter().map(Value::as_u64).collect()
+}
+
 /// [`to_local`] on the placed model `world`.
 fn map_local(s: &Session, world: &solidcraft_doc::ModelState, id: &str, params: &Value) -> Option<Value> {
     map_local_with_input(s, world, id, params, None, None)
@@ -2162,6 +2199,14 @@ fn map_local_with_input(
         if let solidcraft_doc::FeatureKind::Emboss { face: Some(face), .. } = &feature.kind {
             context.active_occurrence_path = (!face.author_path.is_empty()).then(|| face.author_path.clone());
         }
+        let mut inner_params = std::borrow::Cow::Borrowed(params.get("params")?);
+        if cmd == "solid.move"
+            && inner_params.get("point_to_point").is_some()
+            && inner_params.get("placement").is_none()
+            && let Some(placement) = edited_move_placement(s, feature, &inner_params)
+        {
+            inner_params.to_mut()["placement"] = serde_json::json!(placement);
+        }
         // Nothing to map (a surface revolve has no picks; a design with no placed component needs
         // none): an untouched explicit axis is still restored below.
         let stored_axis = match (cmd, &feature.kind) {
@@ -2181,8 +2226,7 @@ fn map_local_with_input(
         // keep what is saved (#37460). Only a placed design tells the two readings apart.
         let read = if placed(s) { read_vectors(s, cmd, &feature.kind, params, &context.active_component_frame()) } else { ReadVectors::default() };
         let copies = edited_copy_frames(s, params);
-        let mapped =
-            if placed(s) || copies.is_some() { map_local_with_input(&context, world, edited, params.get("params")?, input, copies) } else { None };
+        let mapped = if placed(s) || copies.is_some() { map_local_with_input(&context, world, edited, &inner_params, input, copies) } else { None };
         let mut inner = match mapped {
             Some(inner) => inner,
             None if stored_axis.is_some() || !read.is_empty() || matches!(cmd, "solid.revolve" | "surface.revolve") => params.get("params")?.clone(),
@@ -2511,7 +2555,10 @@ fn map_local_with_input(
             Some(copies) => Some(copies.to_vec()),
             None => match obj.get("bodies").and_then(Value::as_array) {
                 Some(bodies) if !bodies.is_empty() => {
-                    let inverse = mat_inverse(&m.f.active)?;
+                    // A copy measured from picked points is made in the placement given for them.
+                    let made_in = given_placement(obj)
+                        .and_then(|path| solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), s.active_component, &path).ok());
+                    let inverse = mat_inverse(&made_in.unwrap_or(m.f.active))?;
                     Some(
                         bodies
                             .iter()
@@ -2531,6 +2578,16 @@ fn map_local_with_input(
             out.insert("_copy_frames".into(), serde_json::json!(copies));
             m.changed = true;
         }
+    }
+    if id == "solid.move" && obj.contains_key("point_to_point") {
+        if !obj.contains_key("placement") {
+            let placement = move_placement(s, input, obj);
+            if !placement.is_empty() {
+                out.insert("placement".into(), serde_json::json!(placement));
+            }
+        }
+        // The command takes the points into the bodies' frame itself, whichever they are.
+        m.changed = true;
     }
     // Picks first: their frame turns the directions.
     for pass in [true, false] {
@@ -2863,9 +2920,12 @@ fn read_vectors(s: &Session, cmd: &str, kind: &solidcraft_doc::FeatureKind, para
     // The pattern, the sweeps and these surfaces take their vectors from the world into the
     // component themselves, after this mapping.
     let constructor_maps = matches!(cmd, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.sweep") || picks_stay_world(cmd);
+    // Two picked points give the Move its offset: the one sent back beside them is not a value to
+    // keep, or it would stay while the points ask for another (`MovePoints::captured`).
+    let picked = cmd == "solid.move" && inner.get("point_to_point").is_some_and(|pair| !pair.is_null());
     let mut kept = Vec::new();
     let (mut told, mut rounded) = (Vec::new(), Vec::new());
-    for &(param, at, point) in rows {
+    for &(param, at, point) in rows.iter().filter(|(param, ..)| !(picked && *param == "/translate")) {
         let Some(given) = inner.pointer(param) else { continue };
         let given = xyz_array(given).unwrap_or_else(|| given.clone());
         let Some(stored) = saved.pointer(at) else { continue };

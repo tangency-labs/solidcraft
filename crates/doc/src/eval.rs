@@ -2241,11 +2241,24 @@ impl OriginFrames {
 
 /// What an in-place Move did (#32379): the bodies it moved and the motion it gave them, so a
 /// Mirror or Pattern of a feature made before it carries that feature's copies the same way
-/// ([`moves_since`]), whatever rebuilt those bodies since.
+/// ([`moves_since`]), whatever rebuilt those bodies since. A Point to Point Move that copies is
+/// recorded too: its motion is worked out from its picks in the model just before it, which a later
+/// Frame Member fitted to the copies no longer has ([`frame_member`]).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MoveRecord {
+    /// The bodies moved in place; none for a copy.
     pub(crate) bodies: Vec<String>,
     pub(crate) motion: Mat,
+    /// For a copy, the motion from each body copied to its copy, each in its own frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) copies: Vec<Mat>,
+}
+
+impl MoveRecord {
+    /// The motion of the bodies moved in place, or of each copy.
+    pub(crate) fn motions(&self) -> &[Mat] {
+        if self.copies.is_empty() { std::slice::from_ref(&self.motion) } else { &self.copies }
+    }
 }
 
 /// Model after some prefix of the timeline.
@@ -2341,7 +2354,7 @@ pub struct ModelState {
     /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
     /// empty ([`crate::Feature::body_name_slots_left_out`]).
     pub(crate) pattern_left_out: BTreeMap<u64, Vec<usize>>,
-    /// The in-place Moves so far, by feature id ([`MoveRecord`]).
+    /// The in-place Moves and the Point to Point copies so far, by feature id ([`MoveRecord`]).
     pub(crate) moved: BTreeMap<u64, MoveRecord>,
     /// The original slots of the bodies a pattern made when individual copies were omitted.
     pattern_body_layouts: BTreeMap<u64, PatternBodyLayout>,
@@ -5199,6 +5212,14 @@ pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
         .any(|g| matches!(&g.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()))
 }
 
+/// Whether a feature after the Move at `at` reads its [`MoveRecord`]: a copier an in-place Move's
+/// ([`copier_after`]), a Frame Member fitting its ends to earlier frames a Point to Point Move's.
+pub(crate) fn move_record_read(doc: &Document, at: usize) -> bool {
+    let Some(FeatureKind::Move { copy, point_to_point, .. }) = doc.features.get(at).map(|f| &f.kind) else { return false };
+    let fitted_after = || doc.features.iter().skip(at + 1).any(|g| matches!(g.kind, FeatureKind::FrameMember { fit_ends: true, .. }));
+    (!*copy && copier_after(doc, at)) || (point_to_point.is_some() && fitted_after())
+}
+
 /// Whether copying `features` copies a Fillet or a Chamfer, also one that a copied Pattern or
 /// Mirror among them copies.
 fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
@@ -5709,13 +5730,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // straight chain far from the sketch origin got the other way, rebuild once.
         "thin-chain-side-local".hash(&mut h);
     }
-    if matches!(f.kind, FeatureKind::Move { copy: false, .. })
-        && doc.features.iter().position(|g| g.id == f.id).is_some_and(|at| copier_after(doc, at))
-    {
+    if matches!(f.kind, FeatureKind::Move { .. }) && doc.features.iter().position(|g| g.id == f.id).is_some_and(|at| move_record_read(doc, at)) {
         // Saved in-place Moves predating their record (`ModelState::moved`) rebuild once where a
         // later Mirror or Pattern of features reads it (#32379), and so does a Move such a copier
         // is added after: from that Move on, the model is evaluated again with the record. A Move
-        // no copier follows keeps its saved state.
+        // no copier follows keeps its saved state. So does a Point to Point Move whose moved
+        // tubes a later Frame Member fits its ends to.
         "move-records-its-motion-32379".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {
@@ -8917,7 +8937,7 @@ impl Feature {
                 bodies(named(&crate::plain::<String, _>(mirrored))?)
             }
             // A turn about an edge or round face of the model reads that geometry too (#17974).
-            FeatureKind::Move { rotate_about: Some(_), .. } => None,
+            FeatureKind::Move { rotate_about: Some(_), .. } | FeatureKind::Move { point_to_point: Some(_), .. } => None,
             FeatureKind::Move { bodies: moved, .. } => bodies(named(&crate::plain::<String, _>(moved))?),
             // A body transfer reads the bodies it moves, found by name as
             // [`crate::body_transfer::evaluate`] finds them (the first of that name: a name held
@@ -9183,7 +9203,7 @@ struct ModelChange {
     plane_trim_pieces: Option<Vec<(String, PlaneTrimPiece)>>,
     /// A body Pattern's sources it left out.
     pattern_left_out: Option<Vec<usize>>,
-    /// An in-place Move's record.
+    /// An in-place Move's or a Point to Point copy's record.
     moved: Option<MoveRecord>,
     pattern_body_layout: Option<PatternBodyLayout>,
     /// A Frame Member's members' ends.
@@ -10668,6 +10688,29 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
+    if let FeatureKind::Move { point_to_point: Some(points), bodies, .. } = &f.kind {
+        // The offset turns with the frame it is measured in: the first body's (below), or for a
+        // copy its component's.
+        hash_placement(&doc.component_transform(f.component), &mut h);
+        if !points.placement.is_empty() {
+            reads.paths.push(points.placement.clone());
+        }
+        for saved in &points.picks {
+            if let Some(owner) = &saved.owner {
+                reads.placed_body(st, &owner.0);
+            }
+            let pick = &saved.geo;
+            if let crate::construct::GeoRef::Datum { datum } = pick {
+                reads.paths.push(datum.path.clone());
+            }
+            reads.geo_with_anchor(doc, 0, st, pick, &mut h, &mut has_captured_anchor);
+        }
+        if let Some(first) = bodies.first() {
+            reads.placed_body(st, &first.0);
+        } else {
+            reads.all = true;
+        }
+    }
     if let FeatureKind::Mirror { plane, .. } = &f.kind
         && let Some(anchor) = crate::face_anchor::plane_face_anchor(plane)
     {
@@ -15401,10 +15444,24 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, body_features, translate, point_to_point, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
-    let t = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
+    let t = if let Some(points) = point_to_point {
+        if translate.iter().zip(&points.captured).any(|(expr, saved)| expr.as_str() != saved.as_str())
+            || rotate_axis.is_some()
+            || rotate_about.is_some()
+            || angle.is_some()
+        {
+            return Err(DocError::Invalid("The saved offset has changed. Edit the Move and choose the points or the offset again.".into()));
+        }
+        let world = world_state(doc, st)?;
+        let frame = crate::construct::saved_move_frame(doc, st, f)?;
+        let copied = |i| crate::construct::saved_copied_from(doc, st, &world, f, i);
+        crate::construct::move_delta(doc, &world, &points.picks, &frame, &[copied(0)?, copied(1)?])?
+    } else {
+        Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?)
+    };
     let angle = match angle {
         Some(a) => val(vals, a, Kind::Angle)?,
         None => 0.0,
@@ -33409,6 +33466,7 @@ fn hole_body_moved_between(doc: &Document, st: &ModelState, src: &Feature, withi
     let scope = hole_drill_scope(src);
     st.moved
         .iter()
+        .filter(|(_, r)| !r.bodies.is_empty())
         .any(|(id, r)| doc.feature_index(*id).is_some_and(|i| i > from && i < to) && (scope.is_empty() || r.bodies.iter().any(|b| scope.contains(b))))
 }
 
@@ -40950,7 +41008,7 @@ fn eval_feature_kind(
             st.bodies.push(envelope);
             Ok(())
         }
-        FeatureKind::Move { bodies, body_features, copy, copy_frames, carry, leave, .. } => {
+        FeatureKind::Move { bodies, body_features, point_to_point, copy, copy_frames, carry, leave, .. } => {
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
                 check_same_body_frame(doc, st, &resolved_bodies, "moved")?;
@@ -41023,7 +41081,7 @@ fn eval_feature_kind(
             st.moved.remove(&f.id);
             if !*copy {
                 let names = prepped.iter().map(|(_, _, mb)| mb.name.clone()).collect();
-                st.moved.insert(f.id, MoveRecord { bodies: names, motion: base_motion });
+                st.moved.insert(f.id, MoveRecord { bodies: names, motion: base_motion, copies: Vec::new() });
             }
             if *copy || unique_targets {
                 let moved: Vec<Result<(Body, Mat)>> = if prepped.len() > 1 {
@@ -41034,9 +41092,11 @@ fn eval_feature_kind(
                 } else {
                     prepped.iter().map(transform_one).collect()
                 };
+                let mut copies = Vec::new();
                 for ((i, output, mb), res) in prepped.into_iter().zip(moved) {
                     let (nb, motion) = res?;
                     if *copy {
+                        copies.push(motion);
                         let traced = moved_copy(&mb, nb, 1);
                         let name = copy_body_name(st, f, output, &mb.name);
                         copy_sheet(st, &mb.name, &name, &motion);
@@ -41047,6 +41107,10 @@ fn eval_feature_kind(
                         *slot = moved_in_place(&mb, nb, &motion);
                         crate::body_transfer_sheet::move_surface_sheet(&mut st.surface_sheets, slot, &motion)?;
                     }
+                }
+                // A later frame fitted to the copies can't work the picks out again.
+                if point_to_point.is_some() && !copies.is_empty() {
+                    st.moved.insert(f.id, MoveRecord { bodies: Vec::new(), motion: base_motion, copies });
                 }
             } else {
                 // Rare duplicate target without `copy`: apply sequentially so later entries move
@@ -43624,6 +43688,7 @@ mod world_placement_cache_tests {
                             translate: [translate.x.to_string().into(), translate.y.to_string().into(), translate.z.to_string().into()],
                             rotate_axis: Some(axis.into()),
                             rotate_about: None,
+                            point_to_point: None,
                             origin: origin.map(crate::point_expr),
                             angle: Some(text.into()),
                             copy: false,

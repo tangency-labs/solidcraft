@@ -3859,6 +3859,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 translate: [Expr::from("0"), Expr::from("40"), Expr::from("0")],
                 rotate_axis: None,
                 rotate_about: None,
+                point_to_point: None,
                 origin: None,
                 angle: None,
                 copy: true,
@@ -7604,6 +7605,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                 bodies: vec!["BodyB".into()],
                 translate: ["0".into(), "0".into(), "0".into()],
                 rotate_axis: Some(Dir(Vec3::Z)),
+                point_to_point: None,
                 rotate_about: Some(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name), body: None }),
                 origin: Some(crate::point_expr(Vec3::new(10.0, 0.0, 0.0))),
                 angle: Some("90 deg".into()),
@@ -7689,6 +7691,40 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         assert!(solidcraft_geom::Vec2Geom::dist(cp.pos, qp.pos) < 1e-9, "linked sketch point mismatch: {:?} vs {:?}", cp.pos, qp.pos);
     }
     let _ = cap_id;
+}
+
+#[test]
+fn older_editor_changing_a_referenced_moves_offset_requires_repair() {
+    // An older reader preserves the unknown pair while replacing only translate.
+    let feature: Feature = serde_json::from_value(serde_json::json!({
+        "id": 2, "name":"Move", "type":"move", "bodies":["Box"], "translate":["20","0","0"],
+        "point_to_point":{"captured":["10","0","0"],"picks":[
+            {"type":"point","p":[0,0,0]}, {"type":"point","p":[10,0,0]}
+        ]}
+    }))
+    .unwrap();
+    let error = crate::eval::move_motion(&Document::new("Older edit"), &Default::default(), &Default::default(), &feature, &mut None).unwrap_err();
+    assert!(error.to_string().contains("saved offset has changed"), "{error}");
+}
+
+/// A Point to Point Move taken into a frame turned 90 deg about Z (its feature moved to another
+/// component) turns its offset and its fixed points, and still reads that offset as its own.
+#[test]
+fn a_referenced_move_taken_into_a_turned_frame_keeps_its_captured_offset() {
+    let mut feature: Feature = serde_json::from_value(serde_json::json!({
+        "id": 2, "name":"Move", "type":"move", "bodies":["Box"], "translate":["10","0","0"],
+        "point_to_point":{"captured":["10","0","0"],"picks":[{"type":"point","p":[1,0,0]}, {"type":"point","p":[11,0,0]}]}
+    }))
+    .unwrap();
+    feature.kind.transform_geometry(&rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+    let FeatureKind::Move { translate, point_to_point: Some(points), .. } = &feature.kind else { panic!("a Move") };
+    assert_eq!(points.captured.each_ref().map(String::as_str), translate.each_ref().map(|e| e.as_str()));
+    let doc = Document::new("Turned frame");
+    let delta = crate::construct::move_delta(&doc, &Default::default(), &points.picks, &IDENTITY, &[None, None]).unwrap();
+    assert!(delta.dist(Vec3::new(0.0, 10.0, 0.0)) < 1e-9, "{delta:?}");
+    for (e, want) in translate.iter().zip([0.0, 10.0, 0.0]) {
+        assert!((doc.eval(e, crate::expr::Kind::Length).unwrap() - want).abs() < 1e-9, "{translate:?}");
+    }
 }
 
 #[test]
@@ -9852,6 +9888,7 @@ pub(crate) mod copy_lineage {
             translate: ["0".into(), "0".into(), "0".into()],
             rotate_axis: None,
             rotate_about: None,
+            point_to_point: None,
             origin: None,
             angle: None,
             copy,
