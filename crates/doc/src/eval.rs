@@ -26698,8 +26698,10 @@ pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &Featur
 /// The point a Pattern on Path along a body's edges starts nearest, and whether the end that
 /// gives is a guess. That is the first saved point while it lies on its edge. Once it does not, it
 /// is where the edge's name moves it (the point the window shows), which says which end of a chain
-/// is meant when the first pick is on an end edge. It cannot for a single edge, whose moved point
-/// is its middle, so there the saved point stands.
+/// of three edges or more is meant when the first pick is on an end edge. It cannot for a single
+/// edge, whose moved point is its middle, so there the saved point stands. Nor for two, whichever
+/// of the picks is off its edge: one near their corner may have been nearer the second edge's far
+/// end than the first one's.
 fn pattern_path_start(
     doc: &Document,
     st: &ModelState,
@@ -26712,14 +26714,17 @@ fn pattern_path_start(
     let Some(saved) = points.first().copied() else { return (Vec3::new(f64::NAN, f64::NAN, f64::NAN), false) };
     let Ok(b) = edge_path_body(doc, st, comp, body) else { return (saved, false) };
     let named = path_points_by_name(&b, &points, names);
-    let Some(moved) = named.first().copied().filter(|p| *p != saved) else { return (saved, false) };
+    if named == points {
+        return (saved, false);
+    }
     if points.len() == 1 {
         return (saved, true);
     }
     let Ok(chain) = kernel::chain(&b.body, &named) else { return (saved, true) };
+    let Some(moved) = named.first().copied().filter(|p| *p != saved) else { return (saved, chain.len() < 3) };
     let first = kernel::chain(&b.body, &[moved]).ok().and_then(|c| c.first().map(|(edge, _)| *edge));
     let at_an_end = [chain.first(), chain.last()].iter().any(|end| end.map(|(edge, _)| *edge) == first);
-    (moved, !at_an_end || kernel::chain_closes(&b.body, &chain))
+    (moved, chain.len() < 3 || !at_an_end || kernel::chain_closes(&b.body, &chain))
 }
 
 /// The note on a Pattern on Path whose start is a guess ([`pattern_path_start`]).

@@ -5640,8 +5640,6 @@ fn edited_pattern_copies(
     Some(edited)
 }
 
-/// Give `new` the values of `old` at the places `kept` names (JSON pointers into the definition):
-/// what was sent back as `timeline.inspect` printed it stays exactly as saved, expressions too.
 /// A Pattern on Path's window shows each edge where its name finds it now and sends that back.
 /// The path starts at the end nearest the first saved point, so those picks, sent back as shown,
 /// keep the saved points: the copies stay where they are.
@@ -5664,6 +5662,8 @@ fn keep_pattern_path_start_for_the_same_picks(s: &mut Session, old: &Feature, ne
     }
 }
 
+/// Give `new` the values of `old` at the places `kept` names (JSON pointers into the definition):
+/// what was sent back as `timeline.inspect` printed it stays exactly as saved, expressions too.
 fn keep_saved_values(old: &FeatureKind, new: &mut FeatureKind, kept: &Value) -> std::result::Result<(), String> {
     let why = |e: serde_json::Error| e.to_string();
     let before = serde_json::to_value(old).map_err(why)?;

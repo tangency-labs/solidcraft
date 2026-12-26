@@ -1708,7 +1708,38 @@ fn pattern_on_path_starts_from_the_same_end_when_its_edges_move() {
         let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["pattern"].clone();
         run(&mut s, "timeline.edit", json!({"feature": id, "set": {"pattern": sent}}));
         assert_eq!(body_boxes(&mut s), want, "{peg_y} edited");
-        assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None, "{peg_y}");
+        // Two edges don't tell which end was meant, so the pattern says that it is a guess.
+        assert!(s.model.result(id).and_then(|r| r.warning.clone()).is_some_and(|w| w.contains("is a guess")), "{peg_y}");
+    }
+}
+
+/// Two edges picked beside their corner start from the far end of the second one, 11 away, not from
+/// that of the first, 95 away. Once the block has moved off the picks, the first edge's name can't
+/// tell that, and the copies turn round: the pattern says that the start is a guess. So it does
+/// when only the second pick is off its edge, and the first one, still on its own, has another end
+/// nearer. With a third edge the start is an end of the first, before the move and after it, and
+/// nothing is said.
+#[test]
+fn pattern_on_path_warns_when_the_start_of_two_edges_is_a_guess() {
+    let picks = |y: f64| [[0.0, y - 5.0, 20.0], [5.0, y, 20.0], [10.0, y - 50.0, 20.0]];
+    for (edges, by, guess) in [(2, 200.0, true), (2, 60.0, true), (3, 200.0, false)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Y", "expression": "0 mm"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 100, "height": 20, "corner": [0, "Y-100 mm", 0], "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0], "body_name": "Peg"}));
+        let params = |y: f64| json!({"bodies": ["Peg"], "path_body": "Block", "path_edges": picks(y)[..edges], "count": 3, "spacing": 5});
+        let id = run(&mut s, "solid.pattern.path", params(0.0))["feature"].as_u64().unwrap();
+        assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None, "{edges} edges");
+        run(&mut s, "parameters.change", json!({"name": "Y", "expression": format!("{by} mm")}));
+        let warning = s.model.result(id).and_then(|r| r.warning.clone());
+        assert_eq!(warning.is_some_and(|w| w.contains("is a guess")), guess, "{edges} edges moved by {by}");
+        if guess {
+            continue;
+        }
+        let moved = body_boxes(&mut s);
+        run(&mut s, "timeline.delete", json!({"feature": id}));
+        run(&mut s, "solid.pattern.path", params(by));
+        assert_eq!(moved, body_boxes(&mut s), "{edges} edges");
     }
 }
 
