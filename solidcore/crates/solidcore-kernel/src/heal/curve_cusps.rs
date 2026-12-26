@@ -233,9 +233,412 @@ pub fn split_sharp_edge_at(
     })
 }
 
+/// Splits `e` at its sharp ends where its 3D curve (`SmBSplineCurve::Test #14`) or one of its UV
+/// trims (`Test #13`) turns too sharply for the check as one edge. The edge's geometry and every
+/// tolerance stay as they are; the split is kept only when every resulting edge, trim and new
+/// vertex passes certification inside [`split_3d_edge_at`].
+///
+/// # Errors
+/// Cancellation and arena/geometry evaluation failures.
+pub fn split_sharp_edge_ends(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    env: &mut NotifyEnv<'_>,
+) -> Result<SharpEdgeSplit> {
+    k.check_cancelled(OP)?;
+    if !edge_reads_sharp(k, b, e)? {
+        return Ok(SharpEdgeSplit::NotSharp);
+    }
+    let (ivl, orig_bs) = {
+        let rec = b.edge(e)?;
+        let Some(CurveKind::BSpline(bs)) = rec.curve.as_ref().map(Curve::kind) else {
+            return Ok(SharpEdgeSplit::NotCertified);
+        };
+        (rec.interval, bs.clone())
+    };
+    let end_splits = sharp_end_split_params(k, b, e, &orig_bs, ivl)?;
+    if end_splits.is_empty() {
+        return Ok(SharpEdgeSplit::NotCertified);
+    }
+    Ok(match split_3d_edge_at(k, b, e, &end_splits, env)? {
+        Some(split) => SharpEdgeSplit::Split(split),
+        None => SharpEdgeSplit::NotCertified,
+    })
+}
+
+/// Builds an [`EdgeEnds`] for a sub-interval `[sub_lo, sub_hi]` of an edge with original ends
+/// `orig`, preserving tangent-end flags only on original endpoints (`keep_start`, `keep_end`).
+fn sub_edge_ends(
+    orig: &EdgeEnds,
+    sub_lo: f64,
+    sub_hi: f64,
+    keep_start: bool,
+    keep_end: bool,
+) -> EdgeEnds {
+    EdgeEnds {
+        interval: Extent1d::from_min_max(sub_lo, sub_hi),
+        faces_tangent: [
+            if keep_start {
+                orig.faces_tangent[0].clone()
+            } else {
+                Ok(false)
+            },
+            if keep_end {
+                orig.faces_tangent[1].clone()
+            } else {
+                Ok(false)
+            },
+        ],
+        bounds_plane: orig.bounds_plane,
+    }
+}
+
+/// Searches for exact cut parameter(s) isolating sharp end(s) of `e` where its 3D B-spline
+/// (`Test #14`) or any of its 2D B-spline UV trims (`Test #13`) fails `Bad CurveCusp` within the
+/// end vertex tolerance of an endpoint. Trims all curves to `ivl` first so out-of-interval cusps
+/// are never misclassified, and halves each sharp end until both the cut piece and its remaining
+/// complement pass 3D and 2D checks while keeping arc length at least `2 * edge_tol`.
+fn sharp_end_split_params(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    orig_bs: &BSplineCurve,
+    ivl: Extent1d,
+) -> Result<Vec<f64>> {
+    let (lo, hi) = (ivl.min(), ivl.max());
+    let span = hi - lo;
+    if !(span.is_finite() && span > 0.0) {
+        return Ok(Vec::new());
+    }
+    let edge_tol = edge::tolerance(b, e)?;
+    let boundary_zero = EFF_ZERO_PARAM * (1.0 + lo.abs().max(hi.abs()));
+    let span_zero = EFF_ZERO_PARAM * span.max(1.0);
+    let ends = edge_ends(k, b, e)?;
+    let (v_start, v_end) = edge::start_end_vertices(b, e)?;
+    let start_tol = v_start
+        .and_then(|v| b.vertex(v).ok().map(|r| r.tolerance))
+        .unwrap_or(0.0)
+        .max(edge_tol);
+    let end_tol = v_end
+        .and_then(|v| b.vertex(v).ok().map(|r| r.tolerance))
+        .unwrap_or(0.0)
+        .max(edge_tol);
+
+    let base_3d = if (lo - orig_bs.natural_interval().min()).abs() > boundary_zero
+        || (hi - orig_bs.natural_interval().max()).abs() > boundary_zero
+    {
+        let Some(t) = orig_bs.trimmed(k, lo, hi)? else {
+            return Ok(Vec::new());
+        };
+        t
+    } else {
+        orig_bs.clone()
+    };
+    let base_ivl = base_3d.natural_interval();
+    let start_pt = base_3d.evaluate_point(lo)?;
+    let end_pt = base_3d.evaluate_point(hi)?;
+
+    let mut trims: Vec<(EdgeuseId, Surface, BSplineCurve)> = Vec::new();
+    for eu in edge::edgeuses(b, e, None, None)? {
+        k.check_cancelled(OP)?;
+        let (trim_opt, holder_opt) = eu1::uv_trim_curve(b, eu)?;
+        let (Some(trim), Some(holder)) = (trim_opt, holder_opt) else {
+            continue;
+        };
+        if holder != eu {
+            continue;
+        }
+        let CurveKind::BSpline(bs) = trim.kind() else {
+            continue;
+        };
+        if bs.dim() != 2 {
+            continue;
+        }
+        let Some(f) = eu1::face(b, holder)? else {
+            continue;
+        };
+        let Some(surface) = b
+            .face(f)?
+            .surface
+            .as_ref()
+            .map(Surface::clone_for_evaluation)
+            .transpose()?
+        else {
+            continue;
+        };
+        let trimmed_2d = if (lo - bs.natural_interval().min()).abs() > boundary_zero
+            || (hi - bs.natural_interval().max()).abs() > boundary_zero
+        {
+            let Some(mut t) = bs.trimmed(k, lo, hi)? else {
+                return Ok(Vec::new());
+            };
+            let t_ivl = t.natural_interval();
+            if !are_same(t_ivl.min(), base_ivl.min()) || !are_same(t_ivl.max(), base_ivl.max()) {
+                t.edit_parameterization(&base_ivl)?;
+            }
+            t
+        } else {
+            bs.clone()
+        };
+        trims.push((holder, surface, trimmed_2d));
+    }
+
+    let collect_cusps = |sub_lo: f64, sub_hi: f64, p_ends: &EdgeEnds| -> Result<Option<Vec<f64>>> {
+        let Some(p3) = base_3d.trimmed(k, sub_lo, sub_hi)? else {
+            return Ok(None);
+        };
+        let p3_ivl = p3.natural_interval();
+        let mut bad: Vec<f64> = Vec::new();
+        let (ok3, list3) =
+            check_bspline(k, &p3, ObjectKey(u64::from(e.index())), None, Some(p_ends))?;
+        if !ok3 {
+            let ps = failing_params_for_test(&list3, 14);
+            if ps.is_empty() {
+                return Ok(None);
+            }
+            bad.extend(ps);
+        }
+        for (holder, surface, bs) in &trims {
+            k.check_cancelled(OP)?;
+            let Some(mut p2) = bs.trimmed(k, sub_lo, sub_hi)? else {
+                return Ok(None);
+            };
+            let p2_ivl = p2.natural_interval();
+            if !are_same(p2_ivl.min(), p3_ivl.min()) || !are_same(p2_ivl.max(), p3_ivl.max()) {
+                p2.edit_parameterization(&p3_ivl)?;
+            }
+            let (ok2, list2) = check_bspline(
+                k,
+                &p2,
+                ObjectKey(u64::from(holder.index())),
+                Some(surface),
+                Some(p_ends),
+            )?;
+            if !ok2 {
+                let ps = failing_params_for_test(&list2, 13);
+                if ps.is_empty() {
+                    return Ok(None);
+                }
+                bad.extend(ps);
+            }
+        }
+        Ok(Some(bad))
+    };
+
+    let piece_passes = |cut_lo: f64, cut_hi: f64, p_ends: &EdgeEnds| -> Result<bool> {
+        let Some(p3) = base_3d.trimmed(k, cut_lo, cut_hi)? else {
+            return Ok(false);
+        };
+        let p3_ivl = p3.natural_interval();
+        if !(p3_ivl.min().is_finite() && p3_ivl.max().is_finite() && p3_ivl.min() < p3_ivl.max()) {
+            return Ok(false);
+        }
+        let len = Curve::from(p3.clone())
+            .approximate_length(k, &p3_ivl, 5, false)?
+            .0;
+        if !(len.is_finite() && len >= edge_tol.max(EFF_ZERO) * 2.0) {
+            return Ok(false);
+        }
+        let (ok3, list3) =
+            check_bspline(k, &p3, ObjectKey(u64::from(e.index())), None, Some(p_ends))?;
+        if has_any_failure(ok3, &list3) {
+            return Ok(false);
+        }
+        for (holder, surface, bs) in &trims {
+            k.check_cancelled(OP)?;
+            let Some(mut p2) = bs.trimmed(k, cut_lo, cut_hi)? else {
+                return Ok(false);
+            };
+            let p2_ivl = p2.natural_interval();
+            if !are_same(p2_ivl.min(), p3_ivl.min()) || !are_same(p2_ivl.max(), p3_ivl.max()) {
+                p2.edit_parameterization(&p3_ivl)?;
+            }
+            let (ok2, list2) = check_bspline(
+                k,
+                &p2,
+                ObjectKey(u64::from(holder.index())),
+                Some(surface),
+                Some(p_ends),
+            )?;
+            if has_any_failure(ok2, &list2) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+
+    // Iteratively isolate at most two sharp ends (start and/or end), re-checking the remaining
+    // complement after the first cut because `Test #13/#14` reports only the first failure per
+    // curve.
+    let mut cur_lo = lo;
+    let mut cur_hi = hi;
+    let mut keep_start = true;
+    let mut keep_end = true;
+    let mut splits: Vec<f64> = Vec::new();
+    for _ in 0..2 {
+        k.check_cancelled(OP)?;
+        let cur_ends = sub_edge_ends(&ends, cur_lo, cur_hi, keep_start, keep_end);
+        let Some(bad_params) = collect_cusps(cur_lo, cur_hi, &cur_ends)? else {
+            return Ok(Vec::new());
+        };
+        if bad_params.is_empty() {
+            break;
+        }
+        let mut max_start: Option<f64> = None;
+        let mut min_end: Option<f64> = None;
+        for p in bad_params {
+            k.check_cancelled(OP)?;
+            if !(p.is_finite() && p >= cur_lo - span_zero && p <= cur_hi + span_zero) {
+                return Ok(Vec::new());
+            }
+            let clamped = p.max(cur_lo).min(cur_hi);
+            let at_start = keep_start
+                && (clamped <= cur_lo + span_zero
+                    || base_3d.evaluate_point(clamped)?.distance(start_pt) <= start_tol);
+            let at_end = keep_end
+                && (clamped >= cur_hi - span_zero
+                    || base_3d.evaluate_point(clamped)?.distance(end_pt) <= end_tol);
+            if at_start && !at_end {
+                max_start = Some(max_start.map_or(clamped, |m| m.max(clamped)));
+            } else if at_end && !at_start {
+                min_end = Some(min_end.map_or(clamped, |m| m.min(clamped)));
+            } else {
+                return Ok(Vec::new());
+            }
+        }
+        let (is_end, bad_p, other_bound) = match (max_start, min_end) {
+            (Some(s), other) => (false, s, other),
+            (None, Some(t)) => (true, t, None),
+            (None, None) => return Ok(Vec::new()),
+        };
+        let cur_span = cur_hi - cur_lo;
+        if !(cur_span.is_finite() && cur_span > 0.0) {
+            return Ok(Vec::new());
+        }
+        let mut len = cur_span;
+        let mut found: Option<f64> = None;
+        for _ in 0..16 {
+            k.check_cancelled(OP)?;
+            len *= 0.5;
+            let s = if is_end { cur_hi - len } else { cur_lo + len };
+            if !(s > cur_lo + span_zero && s < cur_hi - span_zero) {
+                break;
+            }
+            if (!is_end && s <= bad_p + span_zero) || (is_end && s >= bad_p - span_zero) {
+                continue;
+            }
+            if let Some(other) = other_bound {
+                if !is_end && s >= other - span_zero {
+                    continue;
+                }
+            }
+            let (cut_lo, cut_hi) = if is_end { (s, cur_hi) } else { (cur_lo, s) };
+            let (rest_lo, rest_hi) = if is_end { (cur_lo, s) } else { (s, cur_hi) };
+            let (Some(p3), Some(r3)) = (
+                base_3d.trimmed(k, cut_lo, cut_hi)?,
+                base_3d.trimmed(k, rest_lo, rest_hi)?,
+            ) else {
+                continue;
+            };
+            let (pi, ri) = (p3.natural_interval(), r3.natural_interval());
+            let (first, second) = if is_end { (ri, pi) } else { (pi, ri) };
+            if !are_same(first.min(), cur_lo)
+                || !are_same(first.max(), second.min())
+                || !are_same(second.max(), cur_hi)
+            {
+                continue;
+            }
+            let cut_s = first.max();
+            if !(cut_s > cur_lo + span_zero && cut_s < cur_hi - span_zero) {
+                continue;
+            }
+            let (piece_a, piece_b) = if is_end {
+                (cut_s, cur_hi)
+            } else {
+                (cur_lo, cut_s)
+            };
+            let cut_ends = sub_edge_ends(
+                &ends,
+                piece_a,
+                piece_b,
+                !is_end && keep_start,
+                is_end && keep_end,
+            );
+            if !piece_passes(piece_a, piece_b, &cut_ends)? {
+                continue;
+            }
+            let (rest_a, rest_b) = if is_end {
+                (cur_lo, cut_s)
+            } else {
+                (cut_s, cur_hi)
+            };
+            let rest_ends = sub_edge_ends(
+                &ends,
+                rest_a,
+                rest_b,
+                is_end && keep_start,
+                !is_end && keep_end,
+            );
+            let rest_ok = if piece_passes(rest_a, rest_b, &rest_ends)? {
+                true
+            } else if splits.is_empty() && (is_end && keep_start || !is_end && keep_end) {
+                // Allow the first cut when the remaining complement fails only at the opposite
+                // original end; the second loop iteration will isolate that end.
+                match collect_cusps(rest_a, rest_b, &rest_ends)? {
+                    Some(rem) if !rem.is_empty() => rem.into_iter().all(|q| {
+                        q.is_finite() && q >= rest_a - span_zero && q <= rest_b + span_zero && {
+                            let qc = q.max(rest_a).min(rest_b);
+                            let (pt, tol) = if is_end {
+                                (start_pt, start_tol)
+                            } else {
+                                (end_pt, end_tol)
+                            };
+                            base_3d
+                                .evaluate_point(qc)
+                                .is_ok_and(|cp| cp.distance(pt) <= tol)
+                        }
+                    }),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if rest_ok {
+                found = Some(cut_s);
+                break;
+            }
+        }
+        let Some(cut_s) = found else {
+            return Ok(Vec::new());
+        };
+        splits.push(cut_s);
+        if is_end {
+            cur_hi = cut_s;
+            keep_end = false;
+        } else {
+            cur_lo = cut_s;
+            keep_start = false;
+        }
+    }
+    if splits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let final_rest_ends = sub_edge_ends(&ends, cur_lo, cur_hi, keep_start, keep_end);
+    if !piece_passes(cur_lo, cur_hi, &final_rest_ends)? {
+        return Ok(Vec::new());
+    }
+    splits.sort_by(f64::total_cmp);
+    splits.dedup_by(|a, b| (*a - *b).abs() <= span_zero);
+    Ok(splits)
+}
+
 /// Whether the B-spline 3D curve of `e` fails `SmBSplineCurve::Test #14` or one of its
 /// B-spline UV trims fails `Test #13`.
-fn edge_reads_sharp(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+///
+/// # Errors
+/// Cancellation and arena/geometry evaluation failures.
+pub fn edge_reads_sharp(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
     let ends = edge_ends(k, b, e)?;
     if let Some(CurveKind::BSpline(bs)) = b.edge(e)?.curve.as_ref().map(Curve::kind) {
         if bs.dim() == 3 {
