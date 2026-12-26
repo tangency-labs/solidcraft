@@ -2963,7 +2963,11 @@ fn a_box_over_a_bend_beside_older_cuts_takes_the_bend() {
             let whole = exact_volume(&s);
             let last = if older.len() == 1 { [0.0, 6.0] } else { [44.0, 54.0] };
             for ([from, to], z) in older.iter().map(|b| (*b, 30.0)).chain([(last, top)]) {
-                run(&mut s, "solid.box", json!({"corner": [from, -5, -10], "length": to - from, "width": 10, "height": z + 10.0, "operation": "cut"}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [from, -5, -10], "length": to - from, "width": 10, "height": z + 10.0, "operation": "cut"}),
+                );
             }
             let cut = 10.0 * older.len() as f64;
             let want = whole - (cut + 2.0) * each_mm - cut * 25.0 * 2.0 - 2.0 * (top - 5.0) * 2.0;
