@@ -21,6 +21,8 @@ mod bead;
 mod birail;
 #[path = "../blend.rs"]
 mod blend;
+#[path = "../blend_beside_earlier_round.rs"]
+mod blend_beside_earlier_round;
 #[path = "../blend_chamfer_corner.rs"]
 mod blend_chamfer_corner;
 #[path = "../blend_crossing.rs"]

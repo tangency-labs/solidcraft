@@ -72,6 +72,7 @@ use solidcore::blend::contact_crossings::{
     may_cross_seams, split_at_contact_crossings, split_at_junction_crossings, SeamSplit as Split,
 };
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
+use solidcore::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
@@ -6860,6 +6861,53 @@ fn blend_routes(
                 Ok(None) => Err(refused),
             }
         }
+        // a round refused as running into the material where the face that limits it is an
+        // earlier round of the body beside the asked edges' faces (the earlier round ends in a
+        // cap on one of those faces, and the asked round's rail runs off that cap into it), or
+        // refused unsized (the cap and the face are one, and so are their edges): the earlier
+        // round taken off and built again with the asked edges, as one blend
+        // ([`with_earlier_round`]). Tried after every route above; where it does not build,
+        // the refusal stands
+        Err(
+            refused @ (Error::NoRoom
+            | Error::TooLarge {
+                why: Some(RoomReason::RunsIntoMaterial),
+                face: Some(_),
+                ..
+            }),
+        ) if kind == Blend::Round
+            && in_turn == InTurn::No
+            && corners == Corners::Filled
+            && setbacks.is_empty()
+            && edge_turns.is_empty() =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            let limit = match &refused {
+                Error::TooLarge { face, .. } => *face,
+                _ => None,
+            };
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.with_earlier_round", || {
+                with_earlier_round(body, asked, options, limit)
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
         other => other,
     }
 }
@@ -6908,6 +6956,463 @@ fn paired_riser(
                 )
             })
         })
+    })?
+}
+
+/// The rounds of `asked`, refused as running into the material at `limit`, built together
+/// with the earlier round that holds `limit` (without one, that an asked edge ends on): a
+/// constant round ([`solidcore::blend::round_chain::round_chain`]) that shares an edge with a
+/// face beside an asked edge. A round that ends against a curved face closes its end with that face carried
+/// on (its cap), and the cap's edge with the round's other support runs on tangentially from
+/// that face's edge with the same support. A later round of that edge takes the cap's edge
+/// into its tangent chain, and its rail on the cap runs off the cap into the earlier round,
+/// where it is refused. Built in one blend, the two rounds meet in their corner as the corner
+/// builds them.
+///
+/// On a copy of `body`: the asked edges are tagged ([`Picked`]), the earlier round is taken
+/// off (`delete_fillet_faces`, its supports run on to their sharp edge) and the sharp edges
+/// it leaves are blended at its radius with what the removal left of the asked edges, each at
+/// its own size. `body` takes the result. An asked edge the removal took away (the cap's
+/// edge) is not blended, and is reported `dropped` only where a face the blend did not make
+/// still holds a point of it ([`left_unrounded`]). `None`, `body` untouched, where no such
+/// round holds `limit`, the removal is refused, no asked edge or sharp edge is left, the
+/// earlier round built again alone does not give `body` back ([`same_solid`]: the removal took
+/// something else with it), or the blend is refused.
+///
+/// # Errors
+/// The kernel's errors from tagging and reading the copy; a cancellation, the session running
+/// out of fuel, and [`Error::ChangedMeanwhile`] where `body` changed while this was built.
+fn with_earlier_round(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+    limit: Option<[f64; 3]>,
+) -> Result<Option<Blended>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        split,
+        ..
+    } = asked;
+    let (out, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let Some(places) = native_places(&out, copied_order.as_ref(), edges)? else {
+        return Ok(None);
+    };
+    // `body` as it was, to judge by: measuring `body` itself would count as a change to it
+    let before = out.copy()?;
+    let planned = with_body("blend_with_earlier_round", &out, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        let mut beside: Vec<FaceId> = Vec::new();
+        for &e in &picked {
+            for f in edge_faces(b, e)? {
+                if !beside.contains(&f) {
+                    beside.push(f);
+                }
+            }
+        }
+        let limit = limit.map(|p| solidcore::Point3::new(p[0], p[1], p[2]));
+        let mut ends = Vec::new();
+        for &e in &picked {
+            ends.extend(edge::start_vertex(b, e)?);
+            ends.extend(edge::end_vertex(b, e)?);
+        }
+        let mut next: Vec<FaceId> = Vec::new();
+        for &f in &beside {
+            for e in solidcore::topology::face::p4::edges(b, f, None, false, None)? {
+                for g in edge_faces(b, e)? {
+                    if !beside.contains(&g) && !next.contains(&g) {
+                        next.push(g);
+                    }
+                }
+            }
+        }
+        let mut holder = None;
+        for f in next {
+            let holds = match limit {
+                Some(p) => {
+                    solidcore::query::face::p1::point_on_face(k, b, f, p, EARLIER_ROUND_NEAR)?
+                        .is_some()
+                }
+                None => solidcore::topology::face::p4::vertices(b, f, None, false, None)?
+                    .iter()
+                    .any(|v| ends.contains(v)),
+            };
+            if holds && solidcore::blend::round_chain::round_chain(k, b, &[f])?.is_ok() {
+                holder = Some(f);
+                break;
+            }
+        }
+        let Some(holder) = holder else {
+            return Ok(Ok(None));
+        };
+        let Ok(rec) = solidcore::blend::round_chain::round_chain(k, b, &[holder])? else {
+            return Ok(Ok(None));
+        };
+        if rec.chain.iter().any(|f| beside.contains(f)) {
+            return Ok(Ok(None));
+        }
+        let mut before: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
+        let mut middles: Vec<(EdgeId, [f64; 3])> = Vec::new();
+        let mut touches = false;
+        for e in b.edge_list().to_vec() {
+            let fs = edge_faces(b, e)?;
+            if let Some(p) = edge_point(k, b, e)? {
+                middles.push((e, p));
+            }
+            touches |=
+                fs.iter().any(|f| rec.chain.contains(f)) && fs.iter().any(|f| beside.contains(f));
+            before.insert(e, fs);
+        }
+        if !touches {
+            return Ok(Ok(None));
+        }
+        let mut along: Vec<Vec<[f64; 3]>> = Vec::new();
+        for (i, &e) in picked.iter().enumerate() {
+            along.push(points_along(k, b, e)?);
+            b.add_attribute(
+                EntityRef::Edge(e),
+                Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+            )?;
+        }
+        let chain: Vec<FaceId> = rec.chain.iter().copied().collect();
+        let mut was: Vec<EarlierFace> = Vec::new();
+        for &f in &chain {
+            let Some(surface) = solidcore::topology::face::p2::surface(b, f)?.cloned() else {
+                return Ok(Ok(None));
+            };
+            let tol = solidcore::topology::face::p2::tolerance(b, f)?.max(1e-9);
+            let uv = surface.natural_uv_domain_with_nurb(k)?;
+            let (u, v) = (uv.u_interval(), uv.v_interval());
+            let mid = solidcore::Point2::new(middle(u.min(), u.max()), middle(v.min(), v.max()));
+            let quadric = BlendQuadric::from_surface(k, &surface, mid, tol)
+                .ok()
+                .filter(|q| matches!(q.kind, QuadricKind::Cylinder | QuadricKind::Torus));
+            was.push(EarlierFace {
+                surface,
+                quadric,
+                carried: b
+                    .entity_attributes(EntityRef::Face(f))
+                    .into_iter()
+                    .filter(|(_, a)| a.attribute_id() >= ids::USER_1)
+                    .map(|(_, a)| a.make_copy())
+                    .collect(),
+            });
+        }
+        let editing = b.editing_enabled();
+        b.set_editing_enabled(true);
+        let done = solidcore::blend::fillet_removal::delete_fillet_faces(k, b, &chain, None);
+        b.set_editing_enabled(editing);
+        if let Err(e) = done {
+            if matches!(
+                e,
+                SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }
+            ) {
+                return Err(e);
+            }
+            return Ok(Ok(None));
+        }
+        let native = b.edge_list().to_vec();
+        let lost: Vec<[f64; 3]> = middles
+            .iter()
+            .filter(|(e, _)| !native.contains(e))
+            .map(|&(_, p)| p)
+            .collect();
+        let (mut at, mut sizes, mut of) = (Vec::new(), Vec::new(), Vec::new());
+        for (place, &e) in native.iter().enumerate() {
+            if let Some((_, i)) = picked_on(b, e) {
+                at.push(place);
+                of.push(i);
+                sizes.push(each.get(i).copied().unwrap_or(0.0));
+            }
+        }
+        if at.is_empty() {
+            return Ok(Ok(None));
+        }
+        let mut sharp = Vec::new();
+        for (place, &e) in native.iter().enumerate() {
+            let fs = edge_faces(b, e)?;
+            if fs.len() == 2
+                && fs.iter().all(|f| rec.supports.contains(f))
+                && before.get(&e) != Some(&fs)
+                && !at.contains(&place)
+            {
+                at.push(place);
+                sizes.push(rec.radius);
+                sharp.push(place);
+            }
+        }
+        if sharp.is_empty() {
+            return Ok(Ok(None));
+        }
+        untagged(b)?;
+        Ok(Ok(Some(Sharpened {
+            at,
+            of,
+            sizes,
+            sharp,
+            radius: rec.radius,
+            lost,
+            along,
+            was,
+        })))
+    })??;
+    let Some(Sharpened {
+        at,
+        of,
+        sizes,
+        sharp,
+        radius,
+        lost,
+        along,
+        was,
+    }) = planned
+    else {
+        return Ok(None);
+    };
+    let round = |b: &Body, at: &[usize], sizes: &[f64], in_turn: InTurn| match blend_impl_in(
+        b,
+        None,
+        Blend::Round,
+        at,
+        sizes,
+        &[],
+        &[],
+        Corners::Filled,
+        options,
+        in_turn,
+        split,
+    ) {
+        Ok(rounded) => Ok(Some(rounded)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => Ok(None),
+    };
+    let again = out.copy()?;
+    let Some(rounded) = round(&out, &at, &sizes, InTurn::Yes)? else {
+        return Ok(None);
+    };
+    // the earlier round alone, built again, is the body it was taken off (judged last: a
+    // refused blend does not pay for it), by any route a round of its own may take
+    let same = round(&again, &sharp, &vec![radius; sharp.len()], InTurn::No)?.is_some()
+        && same_solid(&before, &again, &lost)?;
+    if !same {
+        return Ok(None);
+    }
+    // an asked edge is dropped where every piece of it the removal left was dropped; one the
+    // removal left nothing of (the cap's edge, gone with the cap), where its place is not
+    // under the rounds
+    let mut dropped = Vec::with_capacity(edges.len());
+    for (i, points) in along.iter().enumerate() {
+        let mut left = of
+            .iter()
+            .zip(&rounded.dropped)
+            .filter(|&(&o, _)| o == i)
+            .map(|(_, &d)| d)
+            .peekable();
+        dropped.push(if left.peek().is_some() {
+            left.all(|d| d)
+        } else {
+            left_unrounded(&out, &rounded.made, points)?
+        });
+    }
+    let made = still_the_earlier_round(&out, rounded.made, &was)?;
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(Blended {
+        dropped,
+        holes: Vec::new(),
+        made,
+    }))
+}
+
+/// What [`with_earlier_round`] knows of the copy it took the earlier round off: the edges to
+/// blend and what is needed to judge and mark the result.
+struct Sharpened {
+    /// The native places of the edges to blend: what is left of the asked ones, then `sharp`.
+    at: Vec<usize>,
+    /// Per asked piece in `at`, the asked edge it is of.
+    of: Vec<usize>,
+    /// Per edge in `at`, its size.
+    sizes: Vec<f64>,
+    /// The places of the earlier round's sharp edges.
+    sharp: Vec<usize>,
+    /// The earlier round's radius.
+    radius: f64,
+    /// The middles of the edges the removal took away.
+    lost: Vec<[f64; 3]>,
+    /// Per asked edge, points along it before the removal.
+    along: Vec<Vec<[f64; 3]>>,
+    /// The earlier round's faces.
+    was: Vec<EarlierFace>,
+}
+
+/// A face of an earlier round before [`with_earlier_round`] takes it off.
+struct EarlierFace {
+    surface: solidcore::surface::surface::Surface,
+    /// The cylinder or torus it lies on, which the round built again may run farther along than
+    /// `surface` does; `None` for a ball's corner.
+    quadric: Option<BlendQuadric>,
+    /// Copies of the application's attributes on it (its history).
+    carried: Vec<Attribute>,
+}
+
+/// `made`, the faces the blend of [`with_earlier_round`] made on `body`, without those that are
+/// the earlier round's own built again: a face with the middle of every edge on the surface of
+/// one of its faces `was`. Each such face takes what the application had attached to the face it
+/// replaces, as a face kept or cut back does, so its history and the names it gives still say
+/// it is the earlier round.
+fn still_the_earlier_round(
+    body: &Body,
+    made: Vec<usize>,
+    was: &[EarlierFace],
+) -> Result<Vec<usize>> {
+    with_body("blend_with_earlier_round", body, |k, b| {
+        let faces = b.face_list().to_vec();
+        let mut new = Vec::with_capacity(made.len());
+        for i in made {
+            let Some(&f) = faces.get(i) else { continue };
+            let mut middles = Vec::new();
+            for e in solidcore::topology::face::p4::edges(b, f, None, false, None)? {
+                if let Some(p) = edge_point(k, b, e)? {
+                    middles.push(solidcore::Point3::new(p[0], p[1], p[2]));
+                }
+            }
+            let mut same = None;
+            for old in was {
+                let mut on = !middles.is_empty();
+                for &p in &middles {
+                    let off = match &old.quadric {
+                        Some(q) => q.distance(p).abs(),
+                        None => {
+                            solidcore::query::api_queries::surface_closest_point(
+                                k,
+                                &old.surface,
+                                p,
+                            )?
+                            .closest
+                            .distance
+                        }
+                    };
+                    on = on && off <= EARLIER_ROUND_NEAR;
+                }
+                if on {
+                    same = Some(old);
+                    break;
+                }
+            }
+            match same {
+                Some(old) => {
+                    for a in &old.carried {
+                        b.add_attribute(EntityRef::Face(f), a.make_copy())?;
+                    }
+                }
+                None => new.push(i),
+            }
+        }
+        Ok(Ok::<_, Error>(new))
+    })?
+}
+
+/// The points a quarter, half and three quarters along `e` of `b`, by its parameter; none for
+/// an edge or curve that cannot be read.
+fn points_along(k: &Kernel, b: &Brep, e: EdgeId) -> solidcore::Result<Vec<[f64; 3]>> {
+    let mut points = Vec::new();
+    if let Ok(rec) = b.edge(e) {
+        if let Some(c) = rec.curve.as_ref() {
+            let (lo, hi) = (rec.interval.min(), rec.interval.max());
+            let mid = middle(lo, hi);
+            for t in [middle(lo, mid), mid, middle(mid, hi)] {
+                if let Some(p) = answer(c.evaluate_point(k, t))? {
+                    points.push([p.x, p.y, p.z]);
+                }
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// How near the earlier round a point of one of its edges lies, in [`with_earlier_round`]: an
+/// edge with its cap or with another round is a curve fitted within the edge's tolerance. It
+/// picks the round to try ([`same_solid`] judges what its removal did) and tells which of the
+/// faces made is that round again, never whether the result is right.
+const EARLIER_ROUND_NEAR: f64 = 1e-3;
+
+/// How near a face a point lies on it, in [`with_earlier_round`].
+const EARLIER_ROUND_ON: f64 = 1e-5;
+
+/// Whether an asked edge that is gone from `body`, through `points`, is left unrounded: a face
+/// other than the blend's own (`made`, by index in the native face list) still holds one of the
+/// points, or there is no point to judge by. A point off every face was taken by the rounds
+/// (or lies in what they filled), and one on a face they made is on a round.
+fn left_unrounded(body: &Body, made: &[usize], points: &[[f64; 3]]) -> Result<bool> {
+    if points.is_empty() {
+        return Ok(true);
+    }
+    with_body("blend_with_earlier_round", body, |k, b| {
+        let faces = b.face_list().to_vec();
+        for p in points {
+            let p = solidcore::Point3::new(p[0], p[1], p[2]);
+            let (mut on_made, mut on_other) = (false, false);
+            for (i, &f) in faces.iter().enumerate() {
+                if solidcore::query::face::p1::point_on_face(k, b, f, p, EARLIER_ROUND_ON)?
+                    .is_some()
+                {
+                    if made.contains(&i) {
+                        on_made = true;
+                    } else {
+                        on_other = true;
+                    }
+                }
+            }
+            if on_other && !on_made {
+                return Ok(Ok::<_, Error>(true));
+            }
+        }
+        Ok(Ok(false))
+    })?
+}
+
+/// Whether `b` is the solid `a` is: their volumes and their areas agree to a part in 1e7, and
+/// every point of `on` (the middles of `a`'s edges that `b` was made without) lies on `b`.
+fn same_solid(a: &Body, b: &Body, on: &[[f64; 3]]) -> Result<bool> {
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "two of the kernel's measures compared with a tolerance, not a geometric quantity (docs/layers.md)"
+    )]
+    let agree = |x: f64, y: f64| (x - y).abs() <= 1e-7 * x.abs();
+    let (was, is) = (a.mass_properties(1e-8)?, b.mass_properties(1e-8)?);
+    if !agree(was.volume, is.volume) || !agree(was.area, is.area) {
+        return Ok(false);
+    }
+    with_body("blend_with_earlier_round", b, |k, b| {
+        let faces = b.face_list().to_vec();
+        for p in on {
+            let p = solidcore::Point3::new(p[0], p[1], p[2]);
+            let mut held = false;
+            for &f in &faces {
+                if solidcore::query::face::p1::point_on_face(k, b, f, p, EARLIER_ROUND_ON)?
+                    .is_some()
+                {
+                    held = true;
+                    break;
+                }
+            }
+            if !held {
+                return Ok(Ok::<_, Error>(false));
+            }
+        }
+        Ok(Ok(true))
     })?
 }
 
