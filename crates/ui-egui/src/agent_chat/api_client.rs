@@ -149,6 +149,12 @@ enum GoProtocol {
     Gemini,
 }
 
+/// One Go Chat attempt: a finished reply, or a refusal in the gateway's JSON shape.
+enum GoChatOutcome {
+    Reply(Reply),
+    Refused { status: u16, body: Value },
+}
+
 /// The protocol `model` speaks on a Go endpoint, by family (prefix table in
 /// match order: `minimax-m3.1-flash` must precede `minimax-`). Anything
 /// unknown stays on chat completions; a mismatch at request time falls through
@@ -1633,8 +1639,11 @@ impl Worker {
             if protocol == GoProtocol::Chat && !self.tools.is_empty() && self.no_reasoning.get() && self.reasoning_effort().is_none() {
                 body["reasoning_effort"] = json!("none");
             }
-            let (status, v) = self.go_post(protocol, &body)?;
             if protocol == GoProtocol::Chat {
+                let (status, v) = match self.go_chat_post(&mut body)? {
+                    GoChatOutcome::Reply(reply) => return Ok(reply),
+                    GoChatOutcome::Refused { status, body } => (status, body),
+                };
                 // As on plain OpenAI endpoints: ask again once with reasoning effort
                 // "none" when the refusal names it — unless the user chose an effort, whose
                 // refusal is shown instead (#10241).
@@ -1646,24 +1655,31 @@ impl Worker {
                 if refused {
                     self.no_reasoning.set(true);
                     body["reasoning_effort"] = json!("none");
-                    let (status, v) = self.go_post(protocol, &body)?;
-                    if status == 200 {
-                        return Ok(reply(self.cfg.protocol, &v));
+                    match self.go_chat_post(&mut body)? {
+                        GoChatOutcome::Reply(reply) => return Ok(reply),
+                        GoChatOutcome::Refused { status, body: v } => {
+                            let e = http_error(status, &v);
+                            if first_err.is_none() {
+                                first_err = Some(e.clone());
+                            }
+                            if !should_try_next_go(status, &v) {
+                                return Err(e);
+                            }
+                            continue;
+                        }
                     }
-                    let e = http_error(status, &v);
-                    if first_err.is_none() {
-                        first_err = Some(e.clone());
-                    }
-                    if !should_try_next_go(status, &v) {
-                        return Err(e);
-                    }
-                    continue;
                 }
+                let e = http_error(status, &v);
+                if first_err.is_none() {
+                    first_err = Some(e.clone());
+                }
+                if !should_try_next_go(status, &v) {
+                    return Err(e);
+                }
+                continue;
             }
+            let (status, v) = self.go_post(protocol, &body)?;
             if status == 200 {
-                if protocol == GoProtocol::Chat {
-                    return Ok(reply(self.cfg.protocol, &v));
-                }
                 let made = Self::go_reply(protocol, &v);
                 if protocol == GoProtocol::Gemini {
                     // Remember thought signatures for the next tool request in this turn.
@@ -1685,6 +1701,43 @@ impl Worker {
             }
         }
         Err(first_err.unwrap_or_else(|| "the request ended without an answer".to_string()))
+    }
+
+    /// One Go Chat Completions attempt: streams SSE when the host supports it,
+    /// otherwise uses the plain JSON reply. Both paths keep reasoning as thought text.
+    fn go_chat_post(&self, body: &mut Value) -> Result<GoChatOutcome, String> {
+        let Some(stream) = &self.cfg.http_stream else {
+            let (status, v) = self.go_post(GoProtocol::Chat, body)?;
+            return Ok(match status {
+                200 => GoChatOutcome::Reply(go_chat_reply(&v)),
+                _ => GoChatOutcome::Refused { status, body: v },
+            });
+        };
+        body["stream"] = json!(true);
+        if !self.no_stream_options.get() {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        let (mut status, mut v) = match self.go_post_stream(stream, body)? {
+            StreamOutcome::Streamed(reply) => return reply.map(GoChatOutcome::Reply),
+            StreamOutcome::Json(status, v) => (status, v),
+        };
+        if status == 400 && !self.no_stream_options.get() && http_error(status, &v).contains("stream_options") {
+            self.no_stream_options.set(true);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("stream_options");
+            }
+            match self.go_post_stream(stream, body)? {
+                StreamOutcome::Streamed(reply) => return reply.map(GoChatOutcome::Reply),
+                StreamOutcome::Json(s, val) => {
+                    status = s;
+                    v = val;
+                }
+            }
+        }
+        Ok(match status {
+            200 => GoChatOutcome::Reply(go_chat_reply(&v)),
+            _ => GoChatOutcome::Refused { status, body: v },
+        })
     }
 
     /// The `tools` value for one Go protocol, or nothing when the loop has no
@@ -1740,7 +1793,7 @@ impl Worker {
     /// A non-chat Go answer as the tool loop's Reply.
     fn go_reply(protocol: GoProtocol, body: &Value) -> Reply {
         match protocol {
-            GoProtocol::Chat => reply(Protocol::OpenAi, body),
+            GoProtocol::Chat => go_chat_reply(body),
             GoProtocol::Responses => go_responses_reply(body),
             GoProtocol::Messages => go_messages_reply(body),
             GoProtocol::Gemini => go_gemini_reply(body),
@@ -1869,10 +1922,13 @@ impl Worker {
         self.send_stream(stream, kind, req)
     }
 
-    /// POST for one Go protocol attempt: its own URL, always the session header,
-    /// and the Bearer key (Go speaks Bearer on every path, unlike `x-api-key`).
-    fn go_post(&self, protocol: GoProtocol, body: &Value) -> Result<(u16, Value), String> {
+    /// Headers for one Go protocol attempt: always the session header, and the
+    /// Bearer key (Go speaks Bearer on every path, unlike `x-api-key`).
+    fn go_headers(&self, protocol: GoProtocol, accept_sse: bool) -> Vec<(String, String)> {
         let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if accept_sse {
+            headers.push(("Accept".to_string(), "text/event-stream, application/json".to_string()));
+        }
         headers.push(("x-opencode-session".to_string(), self.session_id.clone()));
         if protocol == GoProtocol::Messages {
             headers.push(("anthropic-version".to_string(), ANTHROPIC_VERSION.to_string()));
@@ -1880,7 +1936,27 @@ impl Worker {
         if let Some(k) = &self.cfg.key {
             headers.push(("Authorization".into(), format!("Bearer {k}")));
         }
+        headers
+    }
+
+    /// POST for one Go protocol attempt: its own URL, always the session header,
+    /// and the Bearer key (Go speaks Bearer on every path, unlike `x-api-key`).
+    fn go_post(&self, protocol: GoProtocol, body: &Value) -> Result<(u16, Value), String> {
+        let headers = self.go_headers(protocol, false);
         self.post_to(go_url(&self.cfg.model, protocol), headers, body)
+    }
+
+    /// POST a streaming Chat Completions request to its Go endpoint.
+    fn go_post_stream(&self, stream: &HttpStreamFn, body: &Value) -> Result<StreamOutcome, String> {
+        let headers = self.go_headers(GoProtocol::Chat, true);
+        let req = HttpRequest {
+            method: "POST",
+            url: go_url(&self.cfg.model, GoProtocol::Chat),
+            headers,
+            body: Some(body.to_string().into_bytes()),
+            timeout_s: self.limit_s(),
+        };
+        self.send_stream(stream, StreamKind::OpenAiChat, req)
     }
 
     /// The request runs on a thread of its own so that Stop does not wait for the model: a
@@ -2751,6 +2827,24 @@ fn sanitize_reasoning_details(details: Option<&Value>) -> Option<Value> {
         })
         .collect();
     Some(Value::Array(clean))
+}
+
+/// A Go Chat Completions JSON answer: the same OpenAI shape, with its reasoning
+/// shown as thought text (streamed chunks do this in [`OpenAiSse`]).
+fn go_chat_reply(body: &Value) -> Reply {
+    let mut reply = openai_reply(body);
+    let message = body.pointer("/choices/0/message");
+    let mut text = Vec::new();
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(t) = message.and_then(|m| m.get(key)).and_then(Value::as_str).filter(|t| !t.is_empty()) {
+            text.push((true, t.to_string()));
+        }
+    }
+    if let Some(t) = message.and_then(|m| m.get("content")).and_then(Value::as_str).filter(|t| !t.is_empty()) {
+        text.push((false, t.to_string()));
+    }
+    reply.text = text;
+    reply
 }
 
 fn openai_reply(body: &Value) -> Reply {
@@ -4057,6 +4151,137 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         events
+    }
+
+    /// Go Chat streams SSE on the Go endpoint: reasoning deltas arrive as thought
+    /// text, and the request keeps the Go URL, session header, stream flag and usage option.
+    #[test]
+    fn go_chat_streams_reasoning_as_thought_text() {
+        use super::super::backend::HttpStreamResponse;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<HttpRequest>::new()));
+        let log = seen.clone();
+        let http: HttpFn = Arc::new(|r: &HttpRequest| {
+            if r.method == "GET" {
+                return Ok((200, b"{\"data\":[]}".to_vec()));
+            }
+            Err("plain request not expected".into())
+        });
+        let http_stream: HttpStreamFn = Arc::new(move |r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool| {
+            log.lock().unwrap().push(r.clone());
+            let lines = [
+                r#"data: {"choices":[{"delta":{"reasoning_content":"Check "}}]}"#,
+                "",
+                r#"data: {"choices":[{"delta":{"reasoning_content":"size."}}]}"#,
+                "",
+                r#"data: {"choices":[{"delta":{"content":"Done."}}]}"#,
+                "",
+                "data: [DONE]",
+                "",
+            ];
+            for line in lines {
+                if !on_line(line) {
+                    break;
+                }
+            }
+            Ok(HttpStreamResponse { status: 200, content_type: "text/event-stream".into(), streamed: true, body: Vec::new() })
+        });
+        let mut cfg = go_cfg("deepseek-v4.1-flash", http);
+        cfg.http_stream = Some(http_stream);
+        let mut b = ApiBackend::start(cfg, go_ctx()).unwrap();
+        b.prompt(&[PromptPart::Text("hi".into())]);
+        let events = wait_for_turn(&mut b);
+        let texts: Vec<(bool, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text { thought, text } => Some((*thought, text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec![(true, "Check ".to_string()), (true, "size.".to_string()), (false, "Done.".to_string())]);
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].url, "https://opencode.ai/inference/go/openai/v1/chat/completions");
+        assert!(reqs[0].headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-opencode-session") && !v.is_empty()));
+        assert!(reqs[0].headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/event-stream")));
+        let body: Value = serde_json::from_slice(reqs[0].body.as_deref().unwrap_or(b"null")).unwrap();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        drop(reqs);
+        b.shutdown(true);
+    }
+
+    /// A host whose stream returns a plain JSON answer still shows Go Chat's reasoning.
+    #[test]
+    fn go_chat_streaming_json_fallback_shows_reasoning() {
+        use super::super::backend::HttpStreamResponse;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<HttpRequest>::new()));
+        let log = seen.clone();
+        let http: HttpFn = Arc::new(|r: &HttpRequest| {
+            if r.method == "GET" {
+                return Ok((200, b"{\"data\":[]}".to_vec()));
+            }
+            Err("plain request not expected".into())
+        });
+        let http_stream: HttpStreamFn = Arc::new(move |r: &HttpRequest, _on_line: &mut dyn FnMut(&str) -> bool| {
+            log.lock().unwrap().push(r.clone());
+            let body = json!({"choices": [{"message": {
+                "role": "assistant",
+                "content": "Done.",
+                "reasoning_content": "Check size.",
+            }}]});
+            Ok(HttpStreamResponse { status: 200, content_type: "application/json".into(), streamed: false, body: body.to_string().into_bytes() })
+        });
+        let mut cfg = go_cfg("deepseek-v4.1-flash", http);
+        cfg.http_stream = Some(http_stream);
+        let mut b = ApiBackend::start(cfg, go_ctx()).unwrap();
+        b.prompt(&[PromptPart::Text("hi".into())]);
+        let events = wait_for_turn(&mut b);
+        let texts: Vec<(bool, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text { thought, text } => Some((*thought, text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec![(true, "Check size.".to_string()), (false, "Done.".to_string())]);
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: Value = serde_json::from_slice(reqs[0].body.as_deref().unwrap_or(b"null")).unwrap();
+        assert_eq!(body["stream"], true);
+        drop(reqs);
+        b.shutdown(true);
+    }
+
+    /// Without a streaming transport, a Go Chat JSON reply shows its reasoning too.
+    #[test]
+    fn go_chat_plain_reply_shows_reasoning() {
+        let http: HttpFn = Arc::new(|r: &HttpRequest| {
+            if r.method == "GET" {
+                return Ok((200, b"{\"data\":[]}".to_vec()));
+            }
+            Ok((
+                200,
+                json!({"choices": [{"message": {
+                    "role": "assistant",
+                    "content": "Done.",
+                    "reasoning_content": "Check size.",
+                }}]})
+                .to_string()
+                .into_bytes(),
+            ))
+        });
+        let mut b = ApiBackend::start(go_cfg("deepseek-v4.1-flash", http), go_ctx()).unwrap();
+        b.prompt(&[PromptPart::Text("hi".into())]);
+        let events = wait_for_turn(&mut b);
+        let texts: Vec<(bool, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text { thought, text } => Some((*thought, text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec![(true, "Check size.".to_string()), (false, "Done.".to_string())]);
+        b.shutdown(true);
     }
 
     /// Every Go protocol carries the session header; other endpoints see none.
