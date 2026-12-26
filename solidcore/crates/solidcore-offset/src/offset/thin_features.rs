@@ -59,7 +59,9 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
-use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
+use crate::offset::offset_executive::consumed::{
+    beyond_shoulder, has_one_sided_tab, plane, within_width,
+};
 use crate::offset::offset_executive::p2::{
     inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
 };
@@ -778,7 +780,9 @@ fn clear_of(b: &Brep, faces: &[FaceId], open: &[FaceId]) -> Result<bool> {
 /// off, has a part in the opening or has room for a cavity, one leaves a wall thicker than asked
 /// and `refused` is not a refusal that allows it ([`Wide`]) or a face is open (0.69.0 took no
 /// feature off an open shell), more than [`MAX_FEATURES`] are refused, the shell of what
-/// is left is refused for another reason, or a join fails: the caller's refusal stands.
+/// is left is refused for another reason, a join fails, or a feature not proved that narrow
+/// stands on a body with a thin tab level with one of its sides ([`has_one_sided_tab`]): the
+/// caller's refusal stands.
 /// `refused` is that refusal, `None` where the shell was not tried. With the shell, the walls
 /// left thicker than asked.
 ///
@@ -824,6 +828,8 @@ fn taking_off(
     let mut taken: Vec<Brep> = Vec::new();
     let mut voids: Vec<(Point3, f64)> = Vec::new();
     let mut thick: Vec<ThickWall> = Vec::new();
+    // whether a feature came off that no certificate shows narrower than two walls
+    let mut unproved = false;
     let mut wide = Wide::new();
     if let Some(e) = refused {
         wide.note(b, e)?;
@@ -852,6 +858,7 @@ fn taking_off(
             if wall_there.is_some() && !(open.is_empty() && wide.allowed(k, wall)?) {
                 continue;
             }
+            unproved |= wall_there.is_some() || !proved_thin(k, &current, &faces, wall)?;
             thick.extend(wall_there);
             voids.extend(void);
             taken.push(feature);
@@ -860,6 +867,12 @@ fn taking_off(
         }
         if !took {
             continue;
+        }
+        // (solidcraft#38443) A tab level with a side of the body used to refuse the shell of what
+        // is left, whatever else had come off. Now that it builds, a wider feature taken off
+        // beside such a tab would stay solid where the body's hollow reaches into it.
+        if unproved && has_one_sided_tab(k, &current, wall)? {
+            return Ok(None);
         }
         match shell_brep_simple(k, &current, options, open) {
             Ok(shelled) => {

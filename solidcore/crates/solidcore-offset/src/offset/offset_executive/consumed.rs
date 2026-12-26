@@ -3,6 +3,8 @@
 //! Only the source of the inner offset is simplified. The shell's outer operand is
 //! retained. A positive-weight control hull proves each removed face lies between
 //! the opposing planes; a concave root distinguishes a rib from its persistent wall.
+//! An end of the rib may be closed by a face of its own or by one of the body's that
+//! runs on past the root (a tab level with the bottom of its box), open or not.
 //! An exact shoulder cut reconstructs the surviving planar neighbors. The
 //! persistent wall's new boundary must remain on its original trimmed face.
 //!
@@ -374,7 +376,59 @@ pub(in crate::offset) fn beyond_shoulder(
 struct Candidate {
     faces: Vec<FaceId>,
     persistent: FaceId,
+    /// The plane of one of the two opposing walls.
+    wall: Plane,
     shoulder: Plane,
+    /// Whether the protrusion has a side wall of its own at one end only, the other end closed
+    /// by a face of the body's that runs on past the root ([`runs_on_past_root`]).
+    one_sided: bool,
+}
+
+/// Whether a face on `q` is square to a protrusion's opposing walls (one of them on `wall`) and
+/// to its shoulder: the way a face closes one of its two ends lies.
+fn across_an_end(q: Plane, wall: Plane, shoulder: Plane) -> bool {
+    q.normal.dot(wall.normal).abs() <= gamma(64) && q.normal.dot(shoulder.normal).abs() <= gamma(64)
+}
+
+/// Not upstream (solidcraft#38443): whether the planar face `f` closes an end of a protrusion
+/// ([`across_an_end`]) and runs on past its root, along the body below the shoulder: the bottom
+/// of a box and of a tab level with it are one face. A segment square to the opposing walls runs
+/// along such a face and never leaves the material through it, so it bounds no less of the
+/// protrusion where it is an opening.
+fn runs_on_past_root(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    wall: Plane,
+    shoulder: Plane,
+) -> Result<bool> {
+    let Some(q) = plane(b, f)? else {
+        return Ok(false);
+    };
+    Ok(across_an_end(q, wall, shoulder) && !beyond_shoulder(k, b, &[f], shoulder)?)
+}
+
+/// Whether the planar wall `f` starts farther out than `shoulder`, by more than the body's
+/// tolerance: a wall opposite it that stands on the shoulder itself then faces nothing there.
+fn starts_past(k: &Kernel, b: &Brep, f: FaceId, shoulder: Plane) -> Result<bool> {
+    // (the proof allows a tolerance either way, so the plane is moved out by two)
+    let past = Plane {
+        origin: shoulder.origin + shoulder.normal * (2.0 * b.tolerance()),
+        normal: shoulder.normal,
+    };
+    beyond_shoulder(k, b, &[f], past)
+}
+
+/// Whether `b` has a protrusion that a wall of `t` fills and that ends on one side only
+/// ([`Candidate::one_sided`]): a tab level with a side of the body.
+///
+/// # Errors
+///
+/// Those of the search for the protrusions.
+pub(in crate::offset) fn has_one_sided_tab(k: &Kernel, b: &Brep, t: f64) -> Result<bool> {
+    let mut work = b.clone_standing_for_self()?;
+    let found = candidates(k, &mut work, &[], t)?;
+    Ok(found.iter().any(|candidate| candidate.one_sided))
 }
 
 fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<Candidate>> {
@@ -446,11 +500,13 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
             let mut concave_root = None;
             let mut analytic_boundary = true;
             let mut touches_persistent = false;
+            let mut around = BTreeSet::new();
             for &f in &group {
                 for e in face4::edges(b, f, None, false, None)? {
                     let neighbors = edge::faces(b, e, None)?;
                     for next in neighbors.into_iter().filter(|next| !group.contains(next)) {
                         touches_persistent |= next == persistent;
+                        around.insert(next);
                         if !b.face(next)?.surface.as_ref().is_some_and(|s| {
                             matches!(
                                 s.kind(),
@@ -484,14 +540,34 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
                 }
             }
             if let Some(shoulder) = concave_root {
+                // Not upstream (solidcraft#38443): walls that never face each other bound no
+                // protrusion between them. A wide ledge's side and the far side of a thin tab
+                // on the ledge's end can be less than two walls apart, but the tab only starts
+                // where the ledge ends: a cut at the ledge's root would take the ledge too.
+                if starts_past(k, b, persistent, shoulder)? {
+                    continue;
+                }
                 // A pillar, closed by side walls of its own, is not a rib that runs into
                 // persistent walls: its collapse is a wall meeting across it, which
                 // the offset reports by name instead.
                 let mut pillar = false;
+                let mut one_sided = false;
                 for &f in group.iter().filter(|&&f| f != seed) {
                     if let Some(q) = plane(b, f)? {
-                        pillar |= q.normal.dot(a.normal).abs() <= gamma(64)
-                            && q.normal.dot(shoulder.normal).abs() <= gamma(64);
+                        pillar |= across_an_end(q, a, shoulder);
+                    }
+                }
+                // Not upstream (solidcraft#38443): a tab level with the body's bottom has one
+                // side wall of its own, but the other is the body's, running on past the root.
+                // Its foot breaks the shoulder's outer loop, so it is no branch behind an inner
+                // loop (`extinct_branches`) either, and is a rib that ends on one side.
+                if pillar {
+                    for &f in around.iter().filter(|&&f| f != persistent) {
+                        if runs_on_past_root(k, b, f, a, shoulder)? {
+                            pillar = false;
+                            one_sided = true;
+                            break;
+                        }
                     }
                 }
                 if analytic_boundary
@@ -502,7 +578,9 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
                     found.push(Candidate {
                         faces: group,
                         persistent,
+                        wall: a,
                         shoulder,
+                        one_sided,
                     });
                 }
             }
@@ -907,24 +985,33 @@ pub(super) fn regularize_with(
         let shoulder = found.first().map(|candidate| candidate.shoulder);
         let mut consumed = BTreeSet::new();
         let mut persistent = BTreeSet::new();
-        for candidate in found {
-            consumed.extend(candidate.faces);
+        for candidate in &found {
+            consumed.extend(candidate.faces.iter().copied());
             persistent.insert(candidate.persistent);
         }
         // A curved surviving rib can share only part of the short wall. Whole-face
         // removal would consume that surviving portion too. Leave such a group to
         // offset-space regularization of its coincident planar patches.
         let mut planar_boundary = true;
-        for &f in &consumed {
-            for e in face4::edges(&source, f, None, false, None)? {
-                for next in edge::faces(&source, e, None)? {
-                    // an opening that is the opposing wall itself is cut at the shoulder
-                    // with the protrusion and found again by its plane (SCX catalogue 17)
-                    let other_opening = openings.contains(&next) && !persistent.contains(&next);
-                    if !consumed.contains(&next)
-                        && (other_opening || plane(&source, next)?.is_none())
-                    {
-                        planar_boundary = false;
+        for candidate in &found {
+            for &f in &candidate.faces {
+                for e in face4::edges(&source, f, None, false, None)? {
+                    for next in edge::faces(&source, e, None)? {
+                        if consumed.contains(&next) {
+                            continue;
+                        }
+                        // an opening that is the opposing wall itself is cut at the shoulder
+                        // with the protrusion and found again by its plane (SCX catalogue 17),
+                        // and so is one that closes the protrusion's end and runs on past its
+                        // root (solidcraft#38443: a tab as high as the box it stands on, the
+                        // top open)
+                        let (wall, shoulder) = (candidate.wall, candidate.shoulder);
+                        let cut_short = !openings.contains(&next)
+                            || persistent.contains(&next)
+                            || runs_on_past_root(k, &source, next, wall, shoulder)?;
+                        if !cut_short || plane(&source, next)?.is_none() {
+                            planar_boundary = false;
+                        }
                     }
                 }
             }

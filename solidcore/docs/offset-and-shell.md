@@ -388,6 +388,15 @@ branches that are not columns along one direction, multiple attachments, cavity-
 branches, and infeasibility without an opposite plane pair still require the general arrangement and cavity rule. This event does not complete
 S3–S5 or change the existing refusal for exactly meeting planes.
 
+A protrusion whose foot is no inner loop, because it is level with a side of the body, is not such
+a component: the body's bottom and the bottom of a tab level with it are one face, and the tab's
+foot breaks the outer loop of the side it stands on. A shell takes it off the inset's source before
+the offset is made (`offset_executive/consumed.rs`), as it does a rib that runs from side to side:
+two opposing planar walls at most twice the wall apart, every face between them, and a cut at the
+shoulder certified by control hulls (`offset_executive/clip.rs`). An end of the rib may be its own
+face or one of the body's that is square to the walls and the shoulder and runs on past the root,
+open or not (solidcraft#38443). A post with both ends its own is left to the certificate above.
+
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
 [6]), for the shapes below.
