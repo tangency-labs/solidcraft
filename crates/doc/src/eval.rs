@@ -1340,8 +1340,26 @@ impl ModelBody {
     /// body itself. Every placement of a part, and every pose a motion study moves it to, is
     /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
     pub fn refined_source(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
-        let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
-        match body.mesh_plan_and_mesh(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) }) {
+        self.refined_plan(k, |body| body.mesh_plan_and_mesh(&q.refined_tolerance(body.size(), k)))
+    }
+
+    /// [`ModelBody::refined_source`] `k` steps finer than `q` only within a box of that frame, and at
+    /// `q` elsewhere: one closed mesh. For a body much longer than the view, whose far ends would
+    /// otherwise be planned finer for nothing (#7961).
+    pub fn refined_source_near(
+        &self,
+        q: crate::display_quality::DisplayQuality,
+        k: u8,
+        within: &solidcraft_geom::Aabb3,
+    ) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
+        self.refined_plan(k, |body| {
+            body.mesh_plan_and_mesh_finer_in(&q.refined_tolerance(body.size(), 0), &q.refined_tolerance(body.size(), k), within)
+        })
+    }
+
+    /// The plan and mesh `make` makes of the body this one's refinements are made of.
+    fn refined_plan(&self, k: u8, make: impl Fn(&Body) -> kernel::Result<(Arc<TessPlan>, Mesh)>) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
+        match make(self.reference_body()) {
             Ok((plan, mesh)) => Some((plan, Arc::new(mesh))),
             Err(e) => {
                 log::debug!("{}: no display plan refined {k} steps ({e})", self.name);

@@ -740,7 +740,7 @@ fn an_arc_is_divided_the_same_with_and_without_its_direction() {
                         let point = |t: f64| Vec3::new(r * det::cos(angle(t)), r * det::sin(angle(t)), 0.0);
                         let at = |t: f64| -> Result<Vec3> { Ok(point(t)) };
                         let along = |t: f64| Some(Vec3::new(-r * det::sin(angle(t)), r * det::cos(angle(t)), 0.0) * speed(t));
-                        let rules = size::Rules { tol: chord, max_len: f64::INFINITY, turn };
+                        let rules = size::Rules { tol: chord, max_len: f64::INFINITY, turn, focus: None };
                         let initial = if share == 1.0 { 4 } else { 1 };
                         let nodes = |direction: &dyn Fn(f64) -> Option<Vec3>| {
                             let between = edges::Between { direction, strays: &|_, _| false };
@@ -1807,7 +1807,7 @@ fn edge_gaps_are_those_of_every_chord_measured_directly() {
     for name in ["box_with_hole", "plate_with_holes_touching_at_points", "plate_990_with_small_hole", "cylinder_with_cross_hole", "disc_with_boss_tangent_inside_its_rim", "smlib_coil_lower_half", "smlib_thread_in_bore", "smlib_thread_run_out", "torus_22_4"] {
         let b = fixture(name);
         let tol = 1e-3 * size_of(name);
-        let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None };
+        let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None, focus: None };
         let nodes: Vec<edges::Nodes> = (0..b.edges.len()).map(|e| edges::sample_edge(&b, e, &rules, f64::INFINITY).unwrap()).collect();
         for reach in [2.0 * tol, 50.0 * tol, 500.0 * tol, 8e307] {
             let gaps = edge_gaps(&b, &nodes, reach);

@@ -1700,6 +1700,19 @@ impl Body {
         refused("a tessellation plan")
     }
 
+    /// [`Body::mesh_plan_and_mesh`], finer within a box.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_and_mesh_finer_in(
+        &self,
+        _t: &MeshTolerance,
+        _finer: &MeshTolerance,
+        _within: &cad_geom::Aabb3,
+    ) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        refused("a tessellation plan")
+    }
+
     /// The display plan a GPU viewport evaluates at `t`: none in the stub build, whose faces are
     /// numbered canonically rather than as the holding kernel's plan numbers them, so the viewport
     /// draws the body's mesh, as the solidcore build does for such a body.

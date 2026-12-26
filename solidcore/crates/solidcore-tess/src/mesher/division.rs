@@ -118,7 +118,7 @@ mod tests {
         // Boundaries with more nodes along u, and along v.
         let (by_u, by_v) = ([[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]], [[0.0, 0.0], [0.0, 3.0], [0.0, 6.0]]);
         for (tol, bound) in [(0.5, false), (1e-2, false), (2e-5, true)] {
-            let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None };
+            let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None, focus: None };
             let s = torus();
             let mut us = uv::divide(&s, 0, BOX[0], BOX[1], &rules, f64::INFINITY, MAX_LINES);
             let mut vs = uv::divide(&s, 1, BOX[1], BOX[0], &rules, f64::INFINITY, MAX_LINES);
@@ -140,7 +140,7 @@ mod tests {
     /// grid is whole beside [`NEVER_THINNED`] of them.
     #[test]
     fn a_division_has_at_most_one_line_more_than_its_bound() {
-        let rules = size::Rules { tol: 1e-13, max_len: f64::INFINITY, turn: None };
+        let rules = size::Rules { tol: 1e-13, max_len: f64::INFINITY, turn: None, focus: None };
         let s = torus();
         let division = Division::new(&s, BOX, &rules, f64::INFINITY);
         for d in 0..2 {

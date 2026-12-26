@@ -70,6 +70,7 @@ pub use mesher::guided::DisplayGuidePoint;
 pub use mesher::guided::GuidedMesh;
 pub use mesher::guided::mesh_with_guides;
 pub use mesher::plan;
+pub use mesher::plan_finer_in;
 pub use par::guarded;
 pub use plan::FacePlan;
 pub use plan::TessPlan;

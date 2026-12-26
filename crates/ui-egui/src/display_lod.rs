@@ -10,19 +10,27 @@
 //! still for a moment (`viewport::REFINE_STILL_MS`). Only bodies on screen and big enough get
 //! refined, within a triangle budget (the bodies that need it most first) and a cache size.
 //!
+//! Of a heavy body ([`WHOLE_TRIANGLES`]) much longer or wider than the picture only the part seen is
+//! refined ([`seen`]): its plan is made finer inside a box round that part, and at the chosen level
+//! elsewhere, still one closed mesh. An 800 mm ball screw zoomed in on three turns was planned finer
+//! over all of its 148 turns, which took seconds and ran into the mesher's limits, so the thread
+//! seen came out coarse (#7961). The box has a margin and lies on a grid ([`GridBox`]): a small pan
+//! keeps the plan, and a larger one draws what is there until the next plan is ready.
+//!
 //! The model scene draws a refined body's faces from the refined plan (on the GPU, or its CPU
 //! mesh), and its edges and highlights from that plan's mesh, so a highlight keeps lying on the
 //! drawn triangles (#1064). Display only: the reference mesh the model reads, exports and the
 //! B-rep never change.
 
 use cad_geom::det::DetMath;
+use cad_geom::view_part::{GridBox, ViewVolume, surface_share};
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use cad_values::Vec3;
 use solidcraft_engine::doc::ModelBody;
-use solidcraft_engine::doc::display_quality::{DisplayQuality, MAX_REFINE, refinement_for};
+use solidcraft_engine::doc::display_quality::{COARSEN_PX, DisplayQuality, MAX_REFINE, refinement_for};
 use solidcraft_engine::geom::{Aabb3, Mesh};
 use solidcraft_kernel::api::DisplayPlan as _;
 use solidcraft_kernel::api::TessPlan;
@@ -31,8 +39,23 @@ use solidcraft_kernel::api::TessPlan;
 pub(crate) const TRIANGLE_BUDGET: usize = 6_000_000;
 /// Most bytes the refined plans and meshes kept may take; the least recently drawn go first.
 pub(crate) const CACHE_BYTES: usize = 768 << 20;
+/// What every kept step counts for against [`CACHE_BYTES`], beside its plan and mesh. A step the
+/// planner refused has neither: a pan over a body it refuses keeps one more for each box asked for,
+/// and these have a bound too (pinned by `refused_steps_are_dropped_with_age_too`).
+const ENTRY_BYTES: usize = 16 * 1024;
 /// A body smaller than this on screen (its box's longer side, physical pixels) is not refined.
 pub(crate) const MIN_PX: f64 = 32.0;
+/// Error (physical pixels) of the chosen level under which nothing is refined, and a body refined
+/// once steps back to it ([`refinement_for`] at step 1): what is seen only from so far off needs
+/// no finer mesh.
+const FAR_PX: f64 = 2.0 * COARSEN_PX;
+/// Most of a body's surface ([`surface_share`]) that is refined on its own. A body seen over more
+/// of itself is refined whole: planning the rest again for the next view would cost more than it
+/// saves.
+const MOST_SEEN: f64 = 0.5;
+/// A body refined whole to at most this many triangles always is: it is planned in a moment, once
+/// for every view of it, where the part a view shows would be planned again as the view moves.
+const WHOLE_TRIANGLES: usize = 50_000;
 /// Refinements planned at once, off the UI thread.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_JOBS: usize = 2;
@@ -114,8 +137,22 @@ impl Lens {
             if toward.y > 0.0 { b.min.y } else { b.max.y },
             if toward.z > 0.0 { b.min.z } else { b.max.z },
         );
-        let depth = (near_corner - self.eye).dot(toward);
-        self.scale / depth.max(self.near)
+        self.px_per_mm_at((near_corner - self.eye).dot(toward))
+    }
+
+    /// Pixels per millimetre at a depth from the eye.
+    fn px_per_mm_at(&self, depth: f64) -> f64 {
+        if self.perspective { self.scale / depth.max(self.near) } else { self.scale }
+    }
+
+    /// The space `cam`'s view shows in a viewport `aspect` times as wide as it is high.
+    pub fn volume(cam: &solidcraft_viewport::Camera, aspect: f64) -> ViewVolume {
+        let (right, up, back) = cam.basis();
+        let perspective = cam.fov > 0.0;
+        let half = if perspective { (cam.fov * 0.5).det_tan() } else { cam.half_height() };
+        // An orthographic view shows what lies behind the eye too.
+        let nearest = if perspective { 0.0 } else { f64::NEG_INFINITY };
+        ViewVolume { eye: cam.eye(), sight: -back, right, up, half: [half * aspect, half], perspective, depth: [nearest, f64::INFINITY] }
     }
 }
 
@@ -128,16 +165,117 @@ pub(crate) fn error_px(q: DisplayQuality, size: f64, bounds: &Aabb3, screen_px: 
     }
 }
 
+/// The part a view shows of a body much longer or wider than the picture ([`seen`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Near {
+    /// The box round it, in the frame the body's refinements are made in ([`source_id`]).
+    pub part: Aabb3,
+    /// The box a plan made for it is finer in.
+    pub focus: GridBox,
+    /// About how much of the body's surface lies in that box.
+    pub share: f64,
+}
+
+/// What a view asks of a body with the box `bounds`, whose chosen level is `err_px` off at the box's
+/// nearest corner ([`error_px`]): the error to refine it for, and the part to refine when that is
+/// a small part of the body.
+///
+/// The part is what `view` shows of the box, as far off as the chosen level's error still counts
+/// ([`FAR_PX`]). When it is small beside the body, the error is taken where the part comes nearest
+/// the eye: the box's own nearest corner may be far outside the picture. A body seen over most of
+/// itself keeps its error and is refined whole, as is one whose part cannot be told.
+pub(crate) fn seen(b: &ModelBody, bounds: &Aabb3, q: DisplayQuality, err_px: f64, lens: &Lens, view: &ViewVolume) -> (f64, Option<Near>) {
+    if err_px <= FAR_PX {
+        return (err_px, None);
+    }
+    let chord = q.chord(b.body.size());
+    let deepest = if view.perspective { lens.scale * chord / FAR_PX } else { f64::INFINITY };
+    let view = ViewVolume { depth: [view.depth[0], deepest], ..*view };
+    // A placed copy is refined in its definition's frame, which every copy shares: the view goes there.
+    let (view, whole) = match b.placed_mesh_transform() {
+        None => (view, *bounds),
+        Some((_, place)) => {
+            let Some(back) = solidcraft_engine::doc::mat_inverse(&place) else { return (err_px, None) };
+            let (point, direction) = (solidcraft_engine::doc::apply_point, solidcraft_engine::doc::apply_vector);
+            (view.moved(|p| point(&back, p), |v| direction(&back, v)), b.reference_body().outline_bounds())
+        }
+    };
+    let Some(shown) = view.part_of(&whole) else {
+        // Nothing of it is in the picture near enough for its error to count.
+        return (0.0, None);
+    };
+    let Some(focus) = GridBox::around(&shown.bounds) else { return (err_px, None) };
+    let share = surface_share(&focus.bounds(), &whole);
+    if share > MOST_SEEN {
+        return (err_px, None);
+    }
+    (chord * lens.px_per_mm_at(shown.nearest), Some(Near { part: shown.bounds, focus, share }))
+}
+
+/// How finely a body is drawn: the steps past the chosen level, and the box they hold in (`None`:
+/// everywhere).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Step {
+    k: u8,
+    near: Option<GridBox>,
+}
+
+impl Step {
+    /// The refinement of `b` at this step, in the frame of [`source_id`].
+    fn refine(self, b: &ModelBody, q: DisplayQuality) -> Refined {
+        match self.near {
+            None => b.refined_source(q, self.k),
+            Some(near) => b.refined_source_near(q, self.k, &near.bounds()),
+        }
+    }
+}
+
 /// One shown body as the refinement sees it this frame.
 pub(crate) struct Candidate<'a> {
     pub body: &'a ModelBody,
     /// The chosen level's screen-space error ([`error_px`]).
     pub err_px: f64,
+    /// What the view shows of it ([`seen`]): the error there, and the part to refine when it is a
+    /// small part of the body. `(err_px, None)` for a body wholly in the picture.
+    pub seen: (f64, Option<Near>),
     /// Its id ([`body_id`]).
     pub id: usize,
     /// Triangles at the chosen level (an estimate of the step-0 count); `None`: its mesh's,
     /// counted only if it may be refined.
     pub triangles: Option<usize>,
+}
+
+impl Candidate<'_> {
+    /// The error it is refined for and the part refined (`None`: all of it), when it is drawn `k`
+    /// steps past the chosen level now: what the view shows of it, for a body that would have more
+    /// than [`WHOLE_TRIANGLES`] refined whole, from the `base` it has at the chosen level.
+    fn asked(&self, k: u8, base: impl Fn(&Self) -> usize) -> (f64, Option<Near>) {
+        let whole = (self.err_px, None);
+        // Told apart before its triangles are counted, which may have to mesh it.
+        if self.seen.1.is_none() && self.seen.0 >= self.err_px {
+            return whole;
+        }
+        let k = refinement_for(self.err_px, k, MAX_REFINE);
+        if k > 0 && base(self) << k > WHOLE_TRIANGLES { self.seen } else { whole }
+    }
+}
+
+/// How a body is drawn `k` steps past the chosen level where the view shows `near` of it (`None`: it
+/// is refined whole), when it is drawn at `current` now. A plan made for a part stays while its box
+/// holds what is seen, and one made for the whole body while the step does: both are at hand, and as
+/// fine as needed.
+fn step_for(k: u8, near: Option<Near>, current: Option<Step>) -> Step {
+    let holds = |s: &Step| s.near.is_none_or(|b| near.is_some_and(|n| b.holds(&n.part)));
+    current.filter(|s| s.k == k && holds(s)).unwrap_or(Step { k, near: near.map(|n| n.focus) })
+}
+
+/// About how many triangles a body has at a step not made yet, from its `base` at the chosen level:
+/// each step doubles them, over the part `near` refined.
+fn estimate(step: Step, near: Option<Near>, base: usize) -> usize {
+    match (step.near, near) {
+        (Some(_), Some(n)) => base + ((base << step.k) as f64 * n.share) as usize,
+        _ => base << step.k,
+    }
 }
 
 struct Entry {
@@ -150,7 +288,7 @@ struct Entry {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct Job {
-    key: (usize, DisplayQuality, u8),
+    key: (usize, DisplayQuality, Step),
     holder: Holder,
     rx: std::sync::mpsc::Receiver<Refined>,
 }
@@ -160,6 +298,8 @@ struct Job {
 pub(crate) struct Stats {
     /// Bodies drawn finer than the chosen level.
     pub refined_bodies: usize,
+    /// Those of them drawn finer only round the part seen.
+    pub refined_in_part: usize,
     /// Triangles those bodies draw.
     pub refined_triangles: usize,
     /// Refined plans and meshes kept, and their bytes.
@@ -179,15 +319,15 @@ pub(crate) struct Stats {
 /// The refinement state of a viewport.
 #[derive(Default)]
 pub(crate) struct Lod {
-    /// The step each body is drawn at, by [`body_id`] (absent: 0, the chosen level).
-    shown: HashMap<usize, u8>,
+    /// The step each body is drawn at, by [`body_id`] (absent: the chosen level).
+    shown: HashMap<usize, Step>,
     /// The display quality the steps in `shown` are steps of.
     shown_quality: Option<DisplayQuality>,
     /// The refinements made, by [`source_id`]: in the frame of a placed copy's definition.
-    cache: HashMap<(usize, DisplayQuality, u8), Entry>,
+    cache: HashMap<(usize, DisplayQuality, Step), Entry>,
     /// A placed copy's refinement moved into its place, by [`body_id`]: made the first time the
     /// scene asks for it ([`Lod::refined`]), kept while the copy is drawn at that step.
-    moved: std::cell::RefCell<HashMap<(usize, DisplayQuality, u8), (Holder, Arc<TessPlan>, Arc<Mesh>)>>,
+    moved: std::cell::RefCell<HashMap<(usize, DisplayQuality, Step), (Holder, Arc<TessPlan>, Arc<Mesh>)>>,
     #[cfg(not(target_arch = "wasm32"))]
     jobs: Vec<Job>,
     /// The web plans one refinement per frame: more are waiting.
@@ -206,13 +346,13 @@ impl Lod {
     /// The refined plan and mesh `b` is drawn from, when it is drawn finer than the chosen level.
     pub fn refined(&self, b: &ModelBody, q: DisplayQuality) -> Refined {
         let (id, holder) = body_id(b);
-        let k = *self.shown.get(&id)?;
-        let source = self.cache.get(&(source_id(b).0, q, k))?.refined.as_ref()?;
+        let step = *self.shown.get(&id)?;
+        let source = self.cache.get(&(source_id(b).0, q, step))?.refined.as_ref()?;
         if b.placed_definition().is_none() {
             return Some(source.clone());
         }
         let mut moved = self.moved.borrow_mut();
-        let (_, plan, mesh) = moved.entry((id, q, k)).or_insert_with(|| {
+        let (_, plan, mesh) = moved.entry((id, q, step)).or_insert_with(|| {
             let (plan, mesh) = b.refined_in_place(source);
             (holder, plan, mesh)
         });
@@ -260,7 +400,13 @@ impl Lod {
     /// The step `b` is drawn at.
     #[cfg(test)]
     pub fn step(&self, b: &ModelBody) -> u8 {
-        self.shown.get(&body_id(b).0).copied().unwrap_or(0)
+        self.shown.get(&body_id(b).0).map_or(0, |s| s.k)
+    }
+
+    /// The box `b` is drawn finer in, when that is not all of it.
+    #[cfg(test)]
+    pub fn focus(&self, b: &ModelBody) -> Option<GridBox> {
+        self.shown.get(&body_id(b).0).and_then(|s| s.near)
     }
 
     /// Choose each candidate's step, start planning the steps not made yet, and swap in those
@@ -280,12 +426,14 @@ impl Lod {
         // assembly, and every body off screen): only the others are ranked.
         let candidates: Vec<Candidate<'_>> =
             candidates.into_iter().filter(|c| self.shown.contains_key(&c.id) || refinement_for(c.err_px, 0, MAX_REFINE) > 0).collect();
+        let base = |c: &Candidate<'_>| c.triangles.unwrap_or_else(|| c.body.mesh_in_place().0.triangles.len());
+        let asked: Vec<(f64, Option<Near>)> = candidates.iter().map(|c| c.asked(self.shown.get(&c.id).map_or(0, |s| s.k), base)).collect();
         // The bodies that need it most first, within the triangle budget.
         let mut order: Vec<usize> = (0..candidates.len()).collect();
-        order.sort_by(|&a, &b| candidates[b].err_px.total_cmp(&candidates[a].err_px));
+        order.sort_by(|&a, &b| asked[b].0.total_cmp(&asked[a].0));
         let mut remaining = TRIANGLE_BUDGET;
-        let mut wanted: Vec<(usize, u8)> = Vec::new();
-        let mut requests: Vec<(usize, u8)> = Vec::new();
+        let mut wanted: Vec<(usize, Option<Step>)> = Vec::new();
+        let mut requests: Vec<(usize, Step)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let sources: Vec<usize> = candidates.iter().map(|c| source_id(c.body).0).collect();
         for i in order {
@@ -295,52 +443,53 @@ impl Lod {
             if !seen.insert(id) {
                 continue;
             }
-            let current = self.shown.get(&id).copied().unwrap_or(0);
-            let mut k = refinement_for(c.err_px, current, MAX_REFINE);
-            let triangles = std::cell::OnceCell::new();
-            let base = || *triangles.get_or_init(|| c.triangles.unwrap_or_else(|| c.body.mesh_in_place().0.triangles.len()));
-            let estimate =
-                |k: u8| self.cache.get(&(source, q, k)).and_then(|e| e.refined.as_ref()).map_or_else(|| base() << k, |(_, m)| m.triangles.len());
-            while k > 0 && estimate(k) > remaining {
-                k -= 1;
+            let current = self.shown.get(&id).copied();
+            let (err_px, near) = asked[i];
+            let k = refinement_for(err_px, current.map_or(0, |s| s.k), MAX_REFINE);
+            let count = |s: Step| {
+                self.cache
+                    .get(&(source, q, s))
+                    .and_then(|e| e.refined.as_ref())
+                    .map_or_else(|| estimate(s, near, base(c)), |(_, m)| m.triangles.len())
+            };
+            // The finest step up to `k` that fits what is left of the budget.
+            let step = (1..=k).rev().map(|k| step_for(k, near, current)).find(|&s| count(s) <= remaining);
+            if let Some(s) = step {
+                remaining -= count(s);
             }
-            if k > 0 {
-                remaining -= estimate(k);
-            }
-            wanted.push((i, k));
+            wanted.push((i, step));
         }
-        for (i, k) in wanted {
+        for (i, step) in wanted {
             let id = candidates[i].id;
-            let current = self.shown.get(&id).copied().unwrap_or(0);
-            if k == current {
+            if step == self.shown.get(&id).copied() {
                 continue;
             }
-            if k == 0 {
+            let Some(step) = step else {
                 self.shown.remove(&id);
                 changed = true;
                 continue;
-            }
-            match self.cache.get(&(sources[i], q, k)) {
+            };
+            match self.cache.get(&(sources[i], q, step)) {
                 Some(e) if e.refined.is_some() => {
-                    self.shown.insert(id, k);
+                    self.shown.insert(id, step);
                     changed = true;
                 }
                 // The planner refused this step: keep what is drawn.
                 Some(_) => {}
-                None => requests.push((i, k)),
+                None => requests.push((i, step)),
             }
         }
         self.start(q, &candidates, requests);
         // Keep the steps drawn now from being evicted.
         let shown_sources: HashMap<usize, usize> = candidates.iter().zip(&sources).map(|(c, s)| (c.id, *s)).collect();
-        for (id, k) in &self.shown {
-            if let Some(e) = shown_sources.get(id).and_then(|s| self.cache.get_mut(&(*s, q, *k))) {
+        for (id, step) in &self.shown {
+            if let Some(e) = shown_sources.get(id).and_then(|s| self.cache.get_mut(&(*s, q, *step))) {
                 e.used = self.clock;
             }
         }
         self.shown.retain(|id, _| live.contains(id));
         let shown = &self.shown;
-        self.moved.get_mut().retain(|(id, mq, k), _| *mq == q && shown.get(id) == Some(k));
+        self.moved.get_mut().retain(|(id, mq, step), _| *mq == q && shown.get(id) == Some(step));
         self.evict(live);
         self.refresh_stats(q);
         if changed {
@@ -361,8 +510,8 @@ impl Lod {
         }
     }
 
-    fn insert(&mut self, key: (usize, DisplayQuality, u8), holder: Holder, refined: Refined) {
-        let bytes = refined.as_ref().map_or(0, |(plan, mesh)| mesh_bytes(mesh) + plan.vertex_count() * 48 + mesh.triangles.len() * 12);
+    fn insert(&mut self, key: (usize, DisplayQuality, Step), holder: Holder, refined: Refined) {
+        let bytes = ENTRY_BYTES + refined.as_ref().map_or(0, |(plan, mesh)| mesh_bytes(mesh) + plan.vertex_count() * 48 + mesh.triangles.len() * 12);
         self.cache.insert(key, Entry { _holder: holder, refined, bytes, used: self.clock });
     }
 
@@ -394,26 +543,31 @@ impl Lod {
         self.more
     }
 
-    /// Plan the requested steps: off the UI thread, a few at a time, the most needed first (the
+    /// Plan the requested steps, given the most needed first: off the UI thread, a few at a time (the
     /// web has no threads: one per frame, right away).
-    fn start(&mut self, q: DisplayQuality, candidates: &[Candidate<'_>], mut requests: Vec<(usize, u8)>) {
-        requests.sort_by(|a, b| candidates[b.0].err_px.total_cmp(&candidates[a.0].err_px));
+    fn start(&mut self, q: DisplayQuality, candidates: &[Candidate<'_>], requests: Vec<(usize, Step)>) {
         #[cfg(not(target_arch = "wasm32"))]
-        for (i, k) in requests {
+        for (i, step) in requests {
             if self.jobs.len() >= MAX_JOBS {
                 break;
             }
             let body = candidates[i].body.clone();
             let (id, holder) = source_id(&body);
-            let key = (id, q, k);
+            let key = (id, q, step);
             if self.jobs.iter().any(|j| j.key.0 == id) {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::channel();
             let spawned = std::thread::Builder::new().name("display-refine".into()).spawn(move || {
                 let t0 = std::time::Instant::now();
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.refined_source(q, k))).ok().flatten();
-                log::debug!("refined {} {k} steps in {:.1} ms", body.name, t0.elapsed().as_secs_f64() * 1e3);
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.refine(&body, q))).ok().flatten();
+                log::debug!(
+                    "refined {} {} steps{} in {:.1} ms",
+                    body.name,
+                    step.k,
+                    if step.near.is_some() { " where it is seen" } else { "" },
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
                 PLANNING_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
                 let _ = tx.send(r);
             });
@@ -425,16 +579,17 @@ impl Lod {
                 }
             }
         }
+        // Also after the last one: the next frame swaps it in, though nothing in the view moved.
         #[cfg(target_arch = "wasm32")]
         {
-            self.more = requests.len() > 1;
+            self.more = !requests.is_empty();
         }
         #[cfg(target_arch = "wasm32")]
-        if let Some((i, k)) = requests.into_iter().next() {
+        if let Some((i, step)) = requests.into_iter().next() {
             let body = candidates[i].body;
             let (id, holder) = source_id(body);
-            let r = body.refined_source(q, k);
-            self.insert((id, q, k), holder, r);
+            let r = step.refine(body, q);
+            self.insert((id, q, step), holder, r);
         }
     }
 
@@ -446,7 +601,7 @@ impl Lod {
         if total <= CACHE_BYTES {
             return;
         }
-        let mut by_age: Vec<((usize, DisplayQuality, u8), u64, usize)> = self.cache.iter().map(|(k, e)| (*k, e.used, e.bytes)).collect();
+        let mut by_age: Vec<((usize, DisplayQuality, Step), u64, usize)> = self.cache.iter().map(|(k, e)| (*k, e.used, e.bytes)).collect();
         by_age.sort_by_key(|(_, used, _)| *used);
         for (key, used, bytes) in by_age {
             if total <= CACHE_BYTES || used == self.clock {
@@ -458,8 +613,9 @@ impl Lod {
     }
 
     fn refresh_stats(&mut self, q: DisplayQuality) {
-        let drawn: Vec<&Entry> = self.shown.iter().filter_map(|(id, k)| self.cache.get(&(*id, q, *k))).collect();
+        let drawn: Vec<&Entry> = self.shown.iter().filter_map(|(id, step)| self.cache.get(&(*id, q, *step))).collect();
         self.stats.refined_bodies = drawn.len();
+        self.stats.refined_in_part = self.shown.values().filter(|s| s.near.is_some()).count();
         self.stats.refined_triangles = drawn.iter().filter_map(|e| e.refined.as_ref()).map(|(_, m)| m.triangles.len()).sum();
         self.stats.cached = self.cache.len();
         self.stats.cache_bytes = self.cache.values().map(|e| e.bytes).sum();
@@ -475,11 +631,12 @@ impl Lod {
     #[cfg(test)]
     pub fn force(&mut self, b: &ModelBody, q: DisplayQuality, k: u8) -> bool {
         let (source, holder) = source_id(b);
-        let r = b.refined_source(q, k);
+        let step = Step { k, near: None };
+        let r = step.refine(b, q);
         let ok = r.is_some();
-        self.insert((source, q, k), holder, r);
+        self.insert((source, q, step), holder, r);
         if ok {
-            self.shown.insert(body_id(b).0, k);
+            self.shown.insert(body_id(b).0, step);
             self.generation += 1;
         }
         ok
@@ -505,6 +662,29 @@ mod tests {
     fn cylinder() -> ModelBody {
         let body = solidcraft_engine::kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
         ModelBody::new("Body1".into(), body, 1)
+    }
+
+    /// #7961: a refused step holds no mesh, and still counts: of more boxes asked for than the cache
+    /// has room for, the oldest go, and the one asked for last stays.
+    #[test]
+    fn refused_steps_are_dropped_with_age_too() {
+        let (id, holder) = source_id(&cylinder());
+        let mut lod = Lod::default();
+        let room = CACHE_BYTES / ENTRY_BYTES;
+        let mut last = None;
+        for i in 0..room + 100 {
+            let x = 100.0 * i as f64;
+            let near = GridBox::around(&Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 10.0, 10.0, 10.0) });
+            let key = (id, DisplayQuality::Normal, Step { k: 1, near });
+            lod.clock += 1;
+            lod.insert(key, holder.clone(), None);
+            last = Some(key);
+        }
+        assert_eq!(lod.cache.len(), room + 100, "every box its own step");
+        lod.clock += 1;
+        lod.evict(&std::collections::HashSet::from([id]));
+        assert_eq!(lod.cache.len(), room);
+        assert!(last.is_some_and(|key| lod.cache.contains_key(&key)));
     }
 
     /// Zooming in raises the error with the pixels per millimetre, perspective or not, and a
@@ -537,7 +717,7 @@ mod tests {
         let live: std::collections::HashSet<usize> = [body_id(&b).0].into();
         let base = b.plan_mesh_at(q).unwrap().triangles.len();
         let mut lod = Lod::default();
-        let cand = |err: f64| vec![Candidate { body: &b, id: body_id(&b).0, err_px: err, triangles: Some(base) }];
+        let cand = |err: f64| vec![Candidate { body: &b, id: body_id(&b).0, err_px: err, seen: (err, None), triangles: Some(base) }];
         assert!(!lod.update(q, cand(0.5), &live));
         assert_eq!(lod.step(&b), 0);
         // 6 px of error: three steps.
@@ -585,7 +765,7 @@ mod tests {
         let fine = DisplayQuality::Fine;
         let fine_err = 6.0 * fine.chord_fraction() / q.chord_fraction();
         for _ in 0..2000 {
-            lod.update(fine, vec![Candidate { body: &b, id: body_id(&b).0, err_px: fine_err, triangles: Some(base) }], &live);
+            lod.update(fine, vec![Candidate { body: &b, id: body_id(&b).0, err_px: fine_err, seen: (fine_err, None), triangles: Some(base) }], &live);
             if lod.refined(&b, fine).is_some() {
                 break;
             }
@@ -635,7 +815,7 @@ mod tests {
         let q = DisplayQuality::Normal;
         let live = |b: &ModelBody| -> std::collections::HashSet<usize> { [body_id(b).0, source_id(b).0].into() };
         fn cand(b: &ModelBody) -> Vec<Candidate<'_>> {
-            vec![Candidate { body: b, id: body_id(b).0, err_px: 6.0, triangles: None }]
+            vec![Candidate { body: b, id: body_id(b).0, err_px: 6.0, seen: (6.0, None), triangles: None }]
         }
         let mut lod = Lod::default();
         for _ in 0..2000 {
@@ -677,8 +857,8 @@ mod tests {
         let mut lod = Lod::default();
         // Each would want four steps at 3M triangles a step-0 count: only the first fits.
         let cands = vec![
-            Candidate { body: &a, id: body_id(&a).0, err_px: 2.0, triangles: Some(TRIANGLE_BUDGET / 3) },
-            Candidate { body: &b, id: body_id(&b).0, err_px: 12.0, triangles: Some(TRIANGLE_BUDGET / 3) },
+            Candidate { body: &a, id: body_id(&a).0, err_px: 2.0, seen: (2.0, None), triangles: Some(TRIANGLE_BUDGET / 3) },
+            Candidate { body: &b, id: body_id(&b).0, err_px: 12.0, seen: (12.0, None), triangles: Some(TRIANGLE_BUDGET / 3) },
         ];
         // Distinct bodies (two ModelBody::new calls), so distinct ids.
         assert_ne!(body_id(&a).0, body_id(&b).0);
@@ -686,5 +866,222 @@ mod tests {
         assert_eq!(lod.stats.planning, 1, "one refinement fits the budget");
         #[cfg(not(target_arch = "wasm32"))]
         assert_eq!(lod.jobs[0].key.0, body_id(&b).0, "the larger error first");
+    }
+
+    /// A rod 800 mm long along z.
+    fn rod() -> ModelBody {
+        let body = solidcraft_engine::kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 800.0).unwrap();
+        ModelBody::new("Rod".into(), body, 1)
+    }
+
+    const ROD: Aabb3 = Aabb3 { min: Vec3::new(-10.0, -10.0, 0.0), max: Vec3::new(10.0, 10.0, 800.0) };
+
+    /// A camera `distance` mm from the point of the rod's front at height `z`, looking along y.
+    fn at_the_rod(z: f64, distance: f64, fov: f64) -> Camera {
+        Camera { target: Vec3::new(0.0, -10.0, z), distance, yaw: 0.0, pitch: 0.0, fov, ..Camera::default() }
+    }
+
+    /// What [`seen`] says of `b` in the box `bounds`, in a viewport 1500 x 1000 pixels.
+    fn look(b: &ModelBody, bounds: &Aabb3, cam: &Camera) -> (f64, Option<Near>) {
+        let q = DisplayQuality::Normal;
+        let lens = Lens::new(cam, 1000.0);
+        seen(b, bounds, q, error_px(q, b.body.size(), bounds, Some(5000.0), &lens), &lens, &Lens::volume(cam, 1.5))
+    }
+
+    /// Zoomed in on a long rod, the part to refine is what the picture shows of it, with its error
+    /// taken where the rod comes nearest the eye. Seen whole, or over most of its length, the rod is
+    /// refined whole as before, and one out of the picture not at all. Values worked out by hand.
+    #[test]
+    fn a_long_body_is_asked_for_where_it_is_seen() {
+        let (b, q) = (rod(), DisplayQuality::Normal);
+        let chord = q.chord(b.body.size());
+        // Orthographic: half the picture's height is 0.4 of the distance, 40 mm.
+        let cam = at_the_rod(300.0, 100.0, 0.0);
+        let (err, near) = look(&b, &ROD, &cam);
+        let near = near.unwrap();
+        assert!((near.part.min.z - 260.0).abs() < 1e-6 && (near.part.max.z - 340.0).abs() < 1e-6, "{near:?}");
+        assert!((near.part.min.x + 10.0).abs() < 1e-6 && (near.part.max.y - 10.0).abs() < 1e-6, "all of its thickness: {near:?}");
+        assert!((err - chord * 1000.0 / 80.0).abs() < 1e-9, "{err}");
+        assert!(near.focus.holds(&near.part) && near.share < 0.35, "{near:?}");
+        // Perspective, half the height 0.3 of the depth: the front is 100 mm from the eye.
+        let cam = at_the_rod(300.0, 100.0, 2.0 * 0.3_f64.det_atan());
+        let (err, near) = look(&b, &ROD, &cam);
+        let near = near.unwrap();
+        // The back of the rod, 120 mm from the eye, shows 36 mm either way.
+        assert!((near.part.min.z - 264.0).abs() < 1e-6 && (near.part.max.z - 336.0).abs() < 1e-6, "{near:?}");
+        assert!((err - chord * 1000.0 / 60.0).abs() < 1e-9, "{err}");
+        // From far enough to see most of it: refined whole, with the error it had.
+        let cam = at_the_rod(400.0, 900.0, 0.0);
+        let lens = Lens::new(&cam, 1000.0);
+        let (err, near) = look(&b, &ROD, &cam);
+        assert!(near.is_none() && err == error_px(q, b.body.size(), &ROD, Some(5000.0), &lens) && err > 1.0, "{err} {near:?}");
+        // Looking past its end.
+        assert!(matches!(look(&b, &ROD, &at_the_rod(-300.0, 100.0, 0.0)), (0.0, None)));
+        // A short body fills the picture: as before.
+        let small = Aabb3 { min: Vec3::new(-10.0, -10.0, 290.0), max: Vec3::new(10.0, 10.0, 310.0) };
+        assert!(look(&b, &small, &at_the_rod(300.0, 100.0, 0.0)).1.is_none());
+        // So far off that the chosen level is under a third of a pixel out: nothing to refine.
+        let cam = at_the_rod(300.0, 100.0 * chord * 1000.0 / 80.0 / 0.3, 0.0);
+        assert!(look(&b, &ROD, &cam).1.is_none() && look(&b, &ROD, &cam).0 < FAR_PX);
+    }
+
+    /// A placed copy is looked at in its definition's own place, where its refinements are made and
+    /// its box is tight: of a rod patterned round an axis, each copy at its own slant, the part asked
+    /// for is a short length of the rod round the point looked at, brought back by the placement.
+    #[test]
+    fn a_placed_copy_is_asked_for_in_its_definitions_frame() {
+        use serde_json::json;
+        let mut s = solidcraft_engine_app::session();
+        let rod = json!({"diameter": 20, "height": 800, "base": [0, 0, 0], "axis": [0, 0, 1], "body_name": "Rod", "name": "Rod"});
+        s.execute("solid.cylinder", &rod).unwrap();
+        s.execute("solid.pattern.circular", &json!({"bodies": ["Rod"], "axis": {"origin": [0, 0, -100], "dir": [1, 0, 0]}, "count": 6})).unwrap();
+        let st = s.world_state().unwrap();
+        let copies: Vec<&ModelBody> = st.bodies.iter().filter(|b| b.placed_definition().is_some()).collect();
+        assert!(copies.len() >= 5, "{} placed copies", copies.len());
+        for b in copies {
+            let (_, place) = b.placed_mesh_transform().unwrap();
+            // Along x, square to every copy, at the point of the rod's axis 250 mm up: the picture
+            // is 72 x 48 mm, so it shows at most 43.3 mm of the rod to either side.
+            let target = solidcraft_engine::doc::apply_point(&place, Vec3::new(0.0, 0.0, 250.0));
+            let cam = Camera { target, distance: 60.0, yaw: std::f64::consts::FRAC_PI_2, pitch: 0.0, fov: 0.0, ..Camera::default() };
+            let near = look(b, &b.outline_bounds(), &cam).1.expect("a small part of it");
+            let (lo, hi) = (near.part.min, near.part.max);
+            assert!(lo.z > 206.0 && lo.z < 227.0 && hi.z > 273.0 && hi.z < 294.0, "{near:?}");
+            assert!((lo.x + 10.0).abs() < 1e-6 && (hi.y - 10.0).abs() < 1e-6, "all of its thickness: {near:?}");
+            assert!(near.focus.holds(&near.part) && near.share < 0.4, "{near:?}");
+        }
+    }
+
+    /// Triangles of a body at the chosen level that is too heavy to refine whole.
+    const HEAVY: usize = 20_000;
+
+    /// The rod seen over 40 mm of its length from the height `z`.
+    fn part(b: &ModelBody, z: f64, err_px: f64, triangles: usize) -> Vec<Candidate<'_>> {
+        let part = Aabb3 { min: Vec3::new(-10.0, -10.0, z), max: Vec3::new(10.0, 10.0, z + 40.0) };
+        let focus = GridBox::around(&part).unwrap();
+        let near = Near { part, focus, share: surface_share(&focus.bounds(), &ROD) };
+        vec![Candidate { body: b, id: body_id(b).0, err_px, seen: (err_px, Some(near)), triangles: Some(triangles) }]
+    }
+
+    /// Runs `lod` on the same view until `done`.
+    fn settle<'a>(lod: &mut Lod, b: &'a ModelBody, view: impl Fn() -> Vec<Candidate<'a>>, done: impl Fn(&Lod) -> bool) {
+        let live: std::collections::HashSet<usize> = [body_id(b).0].into();
+        for _ in 0..4000 {
+            lod.update(DisplayQuality::Normal, view(), &live);
+            if done(lod) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("step {} in {:?}", lod.step(b), lod.focus(b));
+    }
+
+    /// A small pan keeps the plan made for a part and plans nothing. A larger one plans the next
+    /// part and draws the first until that is ready, and panning back draws the first again at
+    /// once. Seen whole at the same step, the rod gets a plan of all of it, and zooming in from
+    /// there at the same step keeps that one: it is as fine everywhere.
+    #[test]
+    fn a_plan_of_a_part_stays_while_its_box_holds_what_is_seen() {
+        let (b, q) = (rod(), DisplayQuality::Normal);
+        let live: std::collections::HashSet<usize> = [body_id(&b).0].into();
+        let mut lod = Lod::default();
+        settle(&mut lod, &b, || part(&b, 200.0, 3.0, HEAVY), |l| l.step(&b) == 2);
+        let first = lod.focus(&b).expect("refined in part");
+        assert!(lod.stats.refined_in_part == 1 && lod.stats.cached == 1);
+        assert!(!lod.update(q, part(&b, 212.0, 3.0, HEAVY), &live), "a small pan changes nothing");
+        assert_eq!((lod.focus(&b), lod.stats.planning, lod.stats.cached), (Some(first), 0, 1), "and plans nothing");
+        // Farther: the first stays drawn while the next is planned.
+        assert!(!lod.update(q, part(&b, 500.0, 3.0, HEAVY), &live));
+        assert_eq!((lod.step(&b), lod.focus(&b), lod.stats.planning), (2, Some(first), 1));
+        settle(&mut lod, &b, || part(&b, 500.0, 3.0, HEAVY), |l| l.focus(&b) != Some(first));
+        assert_eq!((lod.step(&b), lod.stats.cached), (2, 2));
+        assert!(lod.update(q, part(&b, 200.0, 3.0, HEAVY), &live), "back: from the plans kept");
+        assert_eq!((lod.focus(&b), lod.stats.planning), (Some(first), 0));
+        let whole = || vec![Candidate { body: &b, id: body_id(&b).0, err_px: 3.0, seen: (3.0, None), triangles: Some(HEAVY) }];
+        settle(&mut lod, &b, whole, |l| l.focus(&b).is_none());
+        assert_eq!((lod.step(&b), lod.stats.refined_in_part), (2, 0));
+        assert!(!lod.update(q, part(&b, 200.0, 3.0, HEAVY), &live) && lod.focus(&b).is_none(), "the whole one is fine enough");
+        // Closer: a finer step, of the part again.
+        settle(&mut lod, &b, || part(&b, 200.0, 6.0, HEAVY), |l| l.step(&b) == 3);
+        assert!(lod.focus(&b).is_some());
+    }
+
+    /// What a fresh [`Lod`] starts planning for `cands`: the steps, and whether of a part only.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn planned(b: &ModelBody, cands: Vec<Candidate<'_>>) -> Option<(u8, bool)> {
+        let mut lod = Lod::default();
+        lod.update(DisplayQuality::Normal, cands, &[body_id(b).0].into());
+        lod.jobs.first().map(|j| (j.key.2.k, j.key.2.near.is_some()))
+    }
+
+    /// The triangle budget counts a part's refinement for the part: a body of 2 million triangles
+    /// seen over a tenth of itself gets the two steps it needs, which refined whole would be
+    /// 8 million, past the budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_budget_counts_only_the_part_refined() {
+        let b = rod();
+        assert_eq!(planned(&b, part(&b, 200.0, 3.0, TRIANGLE_BUDGET / 3)), Some((2, true)));
+        let whole = vec![Candidate { body: &b, id: body_id(&b).0, err_px: 3.0, seen: (3.0, None), triangles: Some(TRIANGLE_BUDGET / 3) }];
+        assert_eq!(planned(&b, whole), Some((1, false)));
+    }
+
+    /// A light body is refined whole wherever the view stands, as before parts were refined: one plan
+    /// serves every view of it. A heavy one, of which the picture shows nothing near enough to tell
+    /// its facets, is not refined for the end of it that passes by the eye.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_a_heavy_body_is_refined_for_what_is_seen() {
+        let b = rod();
+        // Two steps: 50,000 triangles, and one more at the chosen level is past them.
+        assert_eq!(planned(&b, part(&b, 200.0, 3.0, WHOLE_TRIANGLES / 4)), Some((2, false)));
+        assert_eq!(planned(&b, part(&b, 200.0, 3.0, WHOLE_TRIANGLES / 4 + 1)), Some((2, true)));
+        let passing = |triangles: usize| vec![Candidate { body: &b, id: body_id(&b).0, err_px: 3.0, seen: (0.0, None), triangles: Some(triangles) }];
+        assert_eq!(planned(&b, passing(100)), Some((2, false)));
+        assert_eq!(planned(&b, passing(HEAVY)), None);
+    }
+
+    /// A bar with sixteen round bosses, seen at one of them: the boss is drawn as finely as the
+    /// whole bar refined would draw it, a boss far off as the chosen level does, for a fraction of
+    /// the triangles, and the mesh is still closed.
+    #[test]
+    fn a_long_body_refined_in_part_is_fine_there_and_closed() {
+        use serde_json::json;
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 800, "width": 30, "height": 10, "corner": [0, -15, -10], "body_name": "Bar"})).unwrap();
+        for i in 0..16 {
+            s.execute("solid.cylinder", &json!({"diameter": 12, "height": 15, "base": [25 + 50 * i, 0, 0], "operation": "join"})).unwrap();
+        }
+        let st = s.world_state().unwrap();
+        assert_eq!(st.bodies.len(), 1);
+        let (b, q) = (&st.bodies[0], DisplayQuality::Normal);
+        let seen = Aabb3 { min: Vec3::new(210.0, -15.0, -10.0), max: Vec3::new(240.0, 15.0, 15.0) };
+        let step = Step { k: MAX_REFINE, near: GridBox::around(&seen) };
+        let (_, near) = step.refine(b, q).unwrap();
+        let (_, whole) = Step { k: MAX_REFINE, near: None }.refine(b, q).unwrap();
+        let (_, chosen) = b.refined_display(q, 0).unwrap();
+        // The segments round each boss's top, 15 mm up.
+        let round = |m: &Mesh, x: f64| {
+            let top = |p: Vec3| (p.z - 15.0).abs() < 1e-9 && (p.x - x).abs() < 7.0;
+            let points: std::collections::HashSet<[u64; 2]> =
+                m.positions.iter().filter(|p| top(**p)).map(|p| [p.x.to_bits(), p.y.to_bits()]).collect();
+            points.len()
+        };
+        assert_eq!(round(&near, 225.0), round(&whole, 225.0), "the boss seen");
+        assert!(2 * round(&whole, 225.0) > 3 * round(&chosen, 225.0), "{} against {}", round(&whole, 225.0), round(&chosen, 225.0));
+        for x in [25.0, 425.0, 775.0] {
+            assert_eq!(round(&near, x), round(&chosen, x), "a boss far off, at x = {x}");
+        }
+        let count = |m: &Mesh| m.triangles.len();
+        assert!(count(&near) * 2 < count(&whole), "{} against {}", count(&near), count(&whole));
+        // Closed: each side of a triangle is met once the other way.
+        let mut sides = std::collections::HashMap::new();
+        for t in &near.triangles {
+            let p = t.map(|i| near.positions[i as usize]).map(|p| [p.x, p.y, p.z].map(|c| (c * 1e6).round() as i64));
+            for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
+                *sides.entry((a.min(b), a.max(b))).or_insert(0) += if a < b { 1 } else { -1 };
+            }
+        }
+        assert!(sides.values().all(|n| *n == 0), "{} open sides", sides.values().filter(|n| **n != 0).count());
     }
 }

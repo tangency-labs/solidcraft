@@ -720,7 +720,7 @@ fn a_short_cylinder_keeps_both_rims_when_its_vertices_have_a_larger_tolerance() 
     }
     let wall = body.faces.iter().position(|f| matches!(f.surface, brep::Surface::Cylinder { .. })).expect("cylinder wall");
     let middle = body.faces[wall].domain.map(|[lo, hi]| lo.midpoint(hi));
-    let prepared = super::prepare(&body, 0.01, None, Purpose::Display, &[]).expect("cylinder boundaries");
+    let prepared = super::prepare(&body, 0.01, None, None, Purpose::Display, &[]).expect("cylinder boundaries");
     // The cylinder's NURBS runs from one rim to the other along v, even within the boundary's pole tolerance.
     assert!(!prepared.evals[wall].pole(middle, 1, prepared.boundaries[wall].reach), "the axial generator has two distinct ends");
     let (plan, _) = meshed(&body, &MeshSpec::chord(0.01), 2.0, None);
@@ -2620,7 +2620,7 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     let b = crate::fixtures::fixture("issue_35859_whole_cone");
     let (eval, _) = super::surface::eval_face(&b.faces[0]).expect("the cone evaluates");
     let s = poles::Face::new(eval, 0.01);
-    let rules = size::Rules { tol: 0.5, max_len: 38.89360919881287, turn: None };
+    let rules = size::Rules { tol: 0.5, max_len: 38.89360919881287, turn: None, focus: None };
     let size = (9.723402299703217, [2.1574987446005616, 1.941604022608147]);
     let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let z = -25.00000000000004;
@@ -2831,5 +2831,171 @@ fn a_narrow_bump_in_an_extruded_spline_side_is_as_high_all_the_way_up() {
         }
 // A tenth over the chord: the farthest point may lie between the places looked at.
         assert!(worst.0 <= 1.1 * tol, "{what}: {} off the side at {:?}", worst.0, worst.1);
+    }
+}
+
+/// A bar 400 x 20 x 10 with five holes of 8 mm through it, at x = 40, 120, 200, 280 and
+/// 360.
+fn long_bar() -> brep::Brep {
+    let mut bar = make_box([0.0, -10.0, -10.0], [400.0, 20.0, 10.0]).expect("bar");
+    for x in [40.0, 120.0, 200.0, 280.0, 360.0] {
+        let hole = make_cylinder([x, 0.0, -11.0], 4.0, 12.0).expect("hole");
+        bar = boolean(bar, hole, BooleanOp::Subtract).expect("cut").expect("a body");
+    }
+    record(&bar)
+}
+
+/// How many points of `m` lie on the circle of radius `r` about (x, y) at height `z`, each once.
+fn round_points(m: &Mesh, [x, y, z]: [f64; 3], r: f64) -> usize {
+    let on = |p: &P| (p.z - z).abs() < 1e-9 && (det::hypot(p.x - x, p.y - y) - r).abs() < 1e-9;
+    let points: std::collections::BTreeSet<[u64; 2]> = m.positions.iter().filter(|p| on(p)).map(|p| [p.x.to_bits(), p.y.to_bits()]).collect();
+    points.len()
+}
+
+/// The sides of `m`'s triangles that no other triangle has the other way round, its corners told
+/// apart to a nanometre.
+fn open_sides(m: &Mesh) -> usize {
+    let mut sides: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
+    for t in &m.triangles {
+        let c = corners(m, t).map(|p| [p.x, p.y, p.z].map(|x| (x * 1e6).round() as i64));
+        for (a, b) in [(c[0], c[1]), (c[1], c[2]), (c[2], c[0])] {
+            *sides.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+        }
+    }
+    sides.values().filter(|n| **n != 0).count()
+}
+
+/// How far inside a round face a point lies.
+type Depth = fn([f64; 3]) -> f64;
+
+/// The mesh of a plan that has every face.
+fn whole_mesh(planned: crate::Result<(TessPlan, PlanStats)>) -> Mesh {
+    let (plan, stats) = planned.expect("a plan");
+    assert!(stats.unmeshed.is_empty() && stats.lenient.is_empty(), "{:?} {:?}", stats.unmeshed, stats.lenient);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{refused:?}");
+    m
+}
+
+/// #7961: a plan finer in a box is one closed mesh that keeps the finer chord for all that reaches
+/// into the box, and the coarse one away from it. On a long bar with holes, the box round the middle
+/// hole gives that hole the segments the whole finer plan does, and every other one those of the
+/// coarse plan. On a long rod and a ring the box cuts through the round faces themselves: no facet in
+/// it is past the finer chord and none anywhere past the coarse one. The ring's half away from the
+/// box keeps the coarse plan's facets, and the ring has a fraction of the whole finer plan's.
+#[test]
+fn a_plan_finer_in_a_box_is_closed_and_coarse_outside_it() {
+    let angle = |k: f64| Some(std::f64::consts::PI / k);
+    let (t, finer) = (crate::MeshTolerance { chord: 0.4, angle: angle(9.0) }, crate::MeshTolerance { chord: 0.01, angle: angle(36.0) });
+    let within = |lo: [f64; 3], hi: [f64; 3]| cad_geom::Aabb3 { min: P::new(lo[0], lo[1], lo[2]), max: P::new(hi[0], hi[1], hi[2]) };
+
+    let bar = long_bar();
+    let near = whole_mesh(crate::plan_finer_in(&bar, &t, 400.0, &finer, &within([190.0, -10.0, -10.0], [210.0, 10.0, 0.0])));
+    let (coarse, fine) = (whole_mesh(crate::plan(&bar, &t, 400.0)), whole_mesh(crate::plan(&bar, &finer, 400.0)));
+    assert_eq!(open_sides(&near), 0, "the bar");
+    for z in [-10.0, 0.0] {
+        let count = |m: &Mesh, x: f64| round_points(m, [x, 0.0, z], 4.0);
+        assert!(count(&fine, 200.0) > count(&coarse, 200.0) && count(&coarse, 200.0) >= 4, "{} {}", count(&fine, 200.0), count(&coarse, 200.0));
+        assert_eq!(count(&near, 200.0), count(&fine, 200.0), "the hole in the box, at z = {z}");
+        for x in [40.0, 120.0, 280.0, 360.0] {
+            assert_eq!(count(&near, x), count(&coarse, x), "the hole at x = {x}, z = {z}");
+        }
+    }
+
+    let rod = record(&make_cylinder([0.0, 0.0, 0.0], 10.0, 400.0).expect("rod"));
+    let ring = record(&make_torus([0.0, 0.0, 0.0], 60.0, 10.0).expect("ring"));
+    let rod_off = |c: [f64; 3]| 10.0 - det::hypot(c[0], c[1]);
+    let ring_off = |c: [f64; 3]| 10.0 - det::hypot(det::hypot(c[0], c[1]) - 60.0, c[2]);
+    // The ring's box holds a length of its tube, whole, a quarter turn from the seam round the tube.
+    let cases: [(&str, &brep::Brep, cad_geom::Aabb3, Depth); 2] =
+        [("rod", &rod, within([-11.0, -11.0, 183.0], [11.0, 11.0, 217.0]), rod_off), ("ring", &ring, within([-15.0, 45.0, -11.0], [15.0, 75.0, 11.0]), ring_off)];
+    for (what, b, box_, off) in cases {
+        let near = whole_mesh(crate::plan_finer_in(b, &t, 400.0, &finer, &box_));
+        assert_eq!(open_sides(&near), 0, "{what}");
+        let mut inside = 0;
+        for tri in &near.triangles {
+            let c = corners(&near, tri);
+            // The rod's two flat ends.
+            if what == "rod" && (c.iter().all(|p| p.z.abs() < 1e-9) || c.iter().all(|p| (p.z - 400.0).abs() < 1e-9)) {
+                continue;
+            }
+            let mean = |f: fn(&P) -> f64| c.iter().map(f).sum::<f64>() / 3.0;
+            let m = [mean(|p| p.x), mean(|p| p.y), mean(|p| p.z)];
+            let d = off(m);
+            assert!(d <= 0.4 * 1.001, "{what}: {d} at {m:?}");
+            let (lo, hi) = (box_.min, box_.max);
+            if (lo.x..=hi.x).contains(&m[0]) && (lo.y..=hi.y).contains(&m[1]) && (lo.z..=hi.z).contains(&m[2]) {
+                inside += 1;
+                assert!(d <= 0.01 * 1.001, "{what}: {d} in the box, at {m:?}");
+            }
+        }
+        assert!(inside > 0, "{what}: no facet in the box");
+        if what == "ring" {
+            let (coarse, fine) = (whole_mesh(crate::plan(b, &t, 400.0)), whole_mesh(crate::plan(b, &finer, 400.0)));
+            let away = |m: &Mesh| m.triangles.iter().filter(|t| corners(m, t).iter().all(|p| p.y < 0.0)).count();
+            assert!(away(&near) < 2 * away(&coarse), "{} facets away from the box against {}", away(&near), away(&coarse));
+            assert!(near.triangles.len() * 2 < fine.triangles.len(), "{} facets against {}", near.triangles.len(), fine.triangles.len());
+        }
+    }
+}
+
+/// #7961: the finer facet angle holds in a box so short that no line across the face is put in for
+/// it. The coarse facets of these rods turn 11 and 14 degrees and sag less than the finer chord, so
+/// only the angle tells them from the 5 degree ones asked for in the box; the triangles are divided
+/// there and the rest of the rod keeps its long ones.
+#[test]
+fn a_short_box_holds_the_finer_facet_angle() {
+    for (r, parts) in [(1.0, 16.0), (0.5, 13.0)] {
+        let angle = |k: f64| Some(std::f64::consts::PI / k);
+        let (t, finer) = (crate::MeshTolerance { chord: 0.01, angle: angle(parts) }, crate::MeshTolerance { chord: 0.01, angle: angle(36.0) });
+        let rod = record(&make_cylinder([0.0, 0.0, 0.0], r, 100.0).expect("rod"));
+        let box_ = cad_geom::Aabb3 { min: P::new(-2.0, -2.0, 49.0), max: P::new(2.0, 2.0, 51.0) };
+        let near = whole_mesh(crate::plan_finer_in(&rod, &t, 100.0, &finer, &box_));
+        assert_eq!(open_sides(&near), 0, "r = {r}");
+        // The most a triangle's corners lie apart round the axis, in the box and away from it.
+        let (mut inside, mut away) = (0.0f64, 0.0f64);
+        for tri in &near.triangles {
+            let c = corners(&near, tri);
+            let (lo, hi) = c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
+            if hi - lo < 1e-9 {
+                continue;
+            }
+            let turn = (0..3).map(|k| {
+                let (a, b) = (c[k], c[(k + 1) % 3]);
+                det::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y).abs()
+            });
+            let most = turn.fold(0.0, f64::max);
+            if lo <= 51.0 && hi >= 49.0 {
+                inside = inside.max(most);
+            } else {
+                away = away.max(most);
+            }
+        }
+        let degrees = |x: f64| x.to_degrees();
+        assert!(inside > 0.0 && inside <= (std::f64::consts::PI / 36.0) * (1.0 + 1e-9), "r = {r}: {} degrees in the box", degrees(inside));
+        assert!(away > 1.5 * std::f64::consts::PI / 36.0, "r = {r}: {} degrees away from it", degrees(away));
+        let fine = whole_mesh(crate::plan(&rod, &finer, 100.0));
+        assert!(near.triangles.len() < 4 * fine.triangles.len(), "r = {r}: {} facets against {}", near.triangles.len(), fine.triangles.len());
+    }
+}
+
+/// With the same tolerance in the box as outside it, the plan is the one made without a box, to the
+/// bit: reading the rules by place changes nothing of its own. On a bar with holes, a ring, a ball
+/// sunk into a plate, and a coil whose flanks are narrow bands.
+#[test]
+fn a_box_with_the_same_tolerance_changes_nothing() {
+    let (ball, ball_size) = sunk_ball();
+    let ring = record(&make_torus([0.0, 0.0, 0.0], 60.0, 10.0).expect("ring"));
+    let coil = "smlib_coil_lower_half";
+    for (what, b, size) in [("bar", long_bar(), 400.0), ("ring", ring, 150.0), ("ball", ball, ball_size), ("coil", crate::fixtures::fixture(coil), crate::fixtures::size_of(coil))] {
+        let t = crate::MeshTolerance { chord: size * 1e-3, angle: Some(crate::DISPLAY_ANGLE) };
+        // A box over one half of the body, and one it stays clear of.
+        let all = b.vertices.iter().map(|v| v.point[0]).fold(f64::NEG_INFINITY, f64::max);
+        for lo in [all - 0.4 * size, all + size] {
+            let box_ = cad_geom::Aabb3 { min: P::new(lo, -1e3, -1e3), max: P::new(lo + 1e3, 1e3, 1e3) };
+            let (with, _) = crate::plan_finer_in(&b, &t, size, &t, &box_).expect(what);
+            let (without, _) = crate::plan(&b, &t, size).expect(what);
+            assert!(with == without, "{what}, the box from x = {lo}");
+        }
     }
 }
