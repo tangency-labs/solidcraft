@@ -315,9 +315,11 @@ mod smlib {
     /// point of those spread over the faces of `a` and `b` proves it wrong ([`refuted`]): with a
     /// vertex for each crossing or with one for both, edges there can close a wrong piece that passes
     /// the check. A point within [`MOVED`] of both bodies' faces says nothing: the result's own wall
-    /// can run past it on either side there. Nor does one that belongs on the result's own wall and has
-    /// that wall within [`MOVED`]: on a tube of a quarter of a millimetre the wall can lie further off
-    /// than the result's tolerance, and the result still be right.
+    /// can run past it on either side there. Where an edge of `a` or `b` is looser than that, as an
+    /// imported one can be, its tolerance is what the result's walls can be off by (#39348). Nor does
+    /// a point that belongs on the result's own wall and has that wall within as much: on a tube of a
+    /// quarter of a millimetre the wall can lie further off than the result's tolerance, and the
+    /// result still be right.
     ///
     /// # Errors
     /// Where the points cannot be had, or the work was stopped.
@@ -327,9 +329,11 @@ mod smlib {
             // (a spacing this small is coarsened to give the most points allowed)
             points.extend(body.area_samples(1e-3, HELD_AGAINST)?.points.into_iter().map(|p| p.point));
         }
-        let (by_a, by_b) = (within(a, &points, MOVED)?, within(b, &points, MOVED)?);
+        let loosest = |body: &Body| (0..body.edge_count()).filter_map(|e| body.edge_tolerance(e)).fold(0.0, f64::max);
+        let moved = MOVED.max(loosest(a)).max(loosest(b));
+        let (by_a, by_b) = (within(a, &points, moved)?, within(b, &points, moved)?);
         let points: Vec<_> = points.into_iter().zip(by_a.into_iter().zip(by_b)).filter(|(_, (a, b))| !(*a && *b)).map(|(p, _)| p).collect();
-        Ok(refuted(a, b, op, made, &points, MOVED))
+        Ok(refuted(a, b, op, made, &points, moved))
     }
 
     /// Whether `made` is an answer no point proves wrong ([`held_against`]). `false` where that
