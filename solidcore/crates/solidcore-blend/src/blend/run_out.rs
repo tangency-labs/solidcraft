@@ -3318,6 +3318,10 @@ const ALONG: [f64; 7] = [0.0, -0.5, 0.5, -0.875, 0.875, -0.97, 0.97];
 /// Where across it a chamfer's face is read, as parts of the way from one end to the other.
 const ACROSS: [f64; 5] = [0.5, 0.25, 0.75, 0.05, 0.95];
 
+/// How far from its plane a chamfer's face can lie, by its width, and still be that chamfer's
+/// ([`AcrossChamfer::beside`]).
+const OFF_PLANE: f64 = 1e-3;
+
 /// A chamfer asked of an edge beside a round face ([`plan_sized_chamfer_cut`]).
 pub struct SizedChamfer {
     /// Its cut, where nothing else of the part is in the way of it.
@@ -3348,6 +3352,19 @@ impl AcrossChamfer {
             ACROSS
                 .into_iter()
                 .map(move |part| p + (q - p) * part + self.half * along)
+        })
+    }
+
+    /// By place along the edge, for each point across the chamfer's face there ([`Self::points`]) the
+    /// two on either side of it, [`OFF_PLANE`] of the chamfer's width away.
+    pub fn beside(&self) -> impl Iterator<Item = [[Point3; 2]; ACROSS.len()]> + '_ {
+        let [p, q] = self.ends;
+        let off = self.normal * ((q - p).length() * OFF_PLANE);
+        ALONG.into_iter().map(move |along| {
+            ACROSS.map(|part| {
+                let on = p + (q - p) * part + self.half * along;
+                [on - off, on + off]
+            })
         })
     }
 

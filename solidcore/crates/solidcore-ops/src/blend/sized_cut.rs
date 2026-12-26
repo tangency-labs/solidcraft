@@ -266,10 +266,33 @@ fn has_its_face(made: &Body, before: &Body, chamfer: &AcrossChamfer) -> Result<b
     Ok(false)
 }
 
+/// Whether `made` was cut within a hair of `chamfer`'s plane, all the way across at one place along the
+/// edge: there its boundary lies between the two sides of each point ([`AcrossChamfer::beside`]),
+/// where `before` had material. A chamfer as wide as its whole round face, and a few thousandths of a
+/// millimetre more, ends at the end of that face.
+fn a_hair_off(made: &Body, before: &Body, chamfer: &AcrossChamfer) -> Result<bool> {
+    'places: for across in chamfer.beside() {
+        for sides in across {
+            let mut left = 0;
+            for p in sides.map(|p| [p.x, p.y, p.z]) {
+                if before.classify_point(p)? != PointClass::Inside {
+                    continue 'places;
+                }
+                left += usize::from(made.classify_point(p)? == PointClass::Inside);
+            }
+            if left != 1 {
+                continue 'places;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Why `made` is refused, where a chamfer of it is not the one asked: its edge is still there, or
-/// neither a point of that one's face nor any new face on its plane is. A chamfer that is cut short by
-/// another face, or has a hole through it, keeps a face on its plane. Asked larger than a face beside
-/// its edge where an end of it lies past that face.
+/// neither a point of that one's face nor any new face on its plane is, nor one a hair off it
+/// ([`a_hair_off`]). A chamfer that is cut short by another face, or has a hole through it, keeps a
+/// face on its plane. Asked larger than a face beside its edge where an end of it lies past that face.
 fn not_as_asked(made: &Body, planned: &Planned, together: bool) -> Result<Option<Error>> {
     let mut why = None;
     for chamfer in &planned.across {
@@ -277,7 +300,9 @@ fn not_as_asked(made: &Body, planned: &Planned, together: bool) -> Result<Option
             return Ok(Some(Error::NoRoom));
         };
         if !any_on(made, [chamfer.edge])?
-            && (any_on(made, chamfer.points())? || has_its_face(made, &planned.snapshot, chamfer)?)
+            && (any_on(made, chamfer.points())?
+                || has_its_face(made, &planned.snapshot, chamfer)?
+                || a_hair_off(made, &planned.snapshot, chamfer)?)
         {
             continue;
         }
