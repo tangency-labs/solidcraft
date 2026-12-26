@@ -116,7 +116,20 @@ fn views_without_a_mark_stay_parts() {
     // A third view beside two states, which nothing says is one.
     let three = folded_and_flat() + &view(80, "design", "fixture");
     assert_eq!(told(&states(&three, &[20, 40, 80], &[])), [("folded", Some(2), true), ("fixture", None, true), ("flat pattern", Some(1), false)]);
-    assert!(states(&three, &[20, 40, 80], &[40])[0].iter().all(|s| s.used));
+    // It is a part of its own: what an assembly places of the one says nothing of the other.
+    let apart = |placed: &[u64]| {
+        let found = states(&three, &[20, 40, 80], placed);
+        found[0].iter().map(|s| (s.definition, s.used, s.apart)).collect::<Vec<_>>()
+    };
+    assert_eq!(apart(&[]), [(20, true, false), (80, true, true), (40, false, false)]);
+    assert_eq!(apart(&[80]), apart(&[]));
+    assert_eq!(apart(&[40]), [(80, true, true), (40, true, false), (20, false, false)]);
+    // Without the steps nothing says which of two unmarked views the marked one is a state of.
+    let unsaid = states(&three.replace("process state", "other"), &[20, 40, 80], &[]);
+    assert_eq!(
+        unsaid[0].iter().map(|s| (s.definition, s.used, s.apart)).collect::<Vec<_>>(),
+        [(20, true, false), (80, true, false), (40, false, false)]
+    );
 }
 
 /// The mark alone does not make two parts one: they need the same part number and revision.
@@ -163,4 +176,24 @@ fn a_part_of_too_many_states_names_none() {
     let file = |n: u64| views(n).iter().map(|d| view(*d, "", &format!("s{d}"))).collect::<String>() + &marked(200);
     assert_eq!(states(&file(64), &views(64), &[])[0].len(), 64);
     assert_eq!(states(&file(65), &views(65), &[]), Vec::<States>::new());
+}
+
+/// A state whose shape is spread over more representations than are followed is not known whole, so
+/// the views of that part stay parts. Those of another part do not depend on it.
+#[test]
+fn a_state_of_too_many_representations_names_none() {
+    let linked = |n: u64| -> String {
+        let one = |i: u64| {
+            let before = if i == 0 { 43 } else { 1000 + i - 1 };
+            format!("#{0}=SHAPE_REPRESENTATION('',(),#5);\n#{1}=SHAPE_REPRESENTATION_RELATIONSHIP('','',#{before},#{0});\n", 1000 + i, 3000 + i)
+        };
+        (0..n).map(one).collect()
+    };
+    assert_eq!(told(&states(&(folded_and_flat() + &linked(1023)), &[20, 40], &[])), FOLDED_FIRST);
+    assert_eq!(states(&(folded_and_flat() + &linked(1024)), &[20, 40], &[]), Vec::<States>::new());
+    let other = view(120, "design", "folded") + &view(140, "flat", "flat pattern") + &marked(140) + &step(160, 140, 120);
+    let other = other.replace(",#11,", ",#13,") + "#13=PRODUCT_DEFINITION_FORMATION('B','',#10);\n";
+    let found = states(&(folded_and_flat() + &linked(1024) + &other), &[20, 40, 120, 140], &[]);
+    assert_eq!(told(&found), FOLDED_FIRST);
+    assert_eq!(found[0][0].definition, 120);
 }
