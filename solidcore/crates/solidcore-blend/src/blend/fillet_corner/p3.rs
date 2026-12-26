@@ -1631,6 +1631,24 @@ impl FilletCorner {
                     if !is_chamfer_corner {
                         concave_eus = find_concave_edgeuses(k, b, vertex, &all_eus)?;
                     }
+                    // Not upstream (#39005): as for the 3x2 corner above (#2256), where a convex
+                    // and a concave edge of one face leave the vertex along one tangent, the
+                    // face closes to a point there and the rails cross before the corner. A
+                    // post whose foot touches its bar's rim does so twice over: the rim comes
+                    // in, touches the foot and leaves again. The corner patch over the four
+                    // sections, set back from the vertex, stood out past the bar's side
+                    let rails_cross = !is_chamfer_corner
+                        && rails_cross_beside_a_closing_face(
+                            k,
+                            b,
+                            vertex,
+                            solver_eus,
+                            tan_tol_deg,
+                        )?;
+                    let crossing = || SolidError::Unsupported {
+                        operation: OP_CREATE,
+                        reason: MIXED_CORNER_RAILS_CROSS,
+                    };
                     if concave_eus.is_empty() {
                         let mut c = make(FilletCornerKind::ConvexNByN);
                         c.chamfer = is_chamfer_corner; // SetChamfer
@@ -1650,22 +1668,15 @@ impl FilletCorner {
                             pinched =
                                 p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false);
                         }
+                        // each blend shrinking to the vertex, no rail runs on past it
+                        if rails_cross && !pinched {
+                            return Err(crossing());
+                        }
                         c.pinch = pinched;
                         Some(c)
                     } else {
-                        // Not upstream: as for the 3x2 corner above (#2256), where a convex
-                        // and a concave edge of one face leave the vertex along one tangent,
-                        // the face closes to a point there and the rails cross before the
-                        // corner. A post as wide as its bar touches the bar's rim so, twice
-                        // over: the rim comes in, touches the foot and leaves again. The
-                        // corner patch over the four sections, set back from the vertex, stood
-                        // out past the bar's side.
-                        if rails_cross_beside_a_closing_face(k, b, vertex, solver_eus, tan_tol_deg)?
-                        {
-                            return Err(SolidError::Unsupported {
-                                operation: OP_CREATE,
-                                reason: MIXED_CORNER_RAILS_CROSS,
-                            });
+                        if rails_cross {
+                            return Err(crossing());
                         }
                         Some(make(FilletCornerKind::ConcaveNByN))
                     }
