@@ -1144,7 +1144,8 @@ fn a_face_pick_off_every_face_says_where_it_is() {
 
 /// A face index names a face of the body where the sketch attaches: the index of another face of
 /// that body, with the point on this one, is refused, not followed to the point. Only Redefine
-/// Sketch Plane, which reads its pick off the finished design, retries by the point.
+/// Sketch Plane, which reads its pick off the finished design, retries by the point. The refusal
+/// names the face the point is on, not a face that "no longer exists" (#29787).
 #[test]
 fn a_valid_index_of_another_face_is_refused_not_followed_to_the_point() {
     let mut s = Session::default();
@@ -1153,8 +1154,10 @@ fn a_valid_index_of_another_face_is_refused_not_followed_to_the_point() {
     let other =
         s.world_state().unwrap().body("Base").unwrap().body.faces(0.01).unwrap().into_iter().find(|face| json!(face.index) != top["index"]).unwrap();
     let wrong = json!({"body":"Base","index":other.index,"face":top["face"]});
-    let error = s.execute("sketch.create", &json!({"plane":wrong})).unwrap_err();
-    assert!(error.to_string().contains("no longer exists"), "{error}");
+    let error = s.execute("sketch.create", &json!({"plane":wrong})).unwrap_err().to_string();
+    let named = format!("face index {} is not the face at", other.index);
+    assert!(error.contains(&named) && error.contains(&format!("which is on face {} of Base", top["index"])), "{error}");
+    assert!(!error.contains("no longer exists"), "{error}");
 }
 
 /// A point 0.3 mm from the edge two faces share, on a 100 mm block, is on its own face: the
