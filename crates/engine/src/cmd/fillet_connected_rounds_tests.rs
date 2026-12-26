@@ -573,6 +573,52 @@ fn between_faces_apart_leaves_walls_that_lean_to_the_kernel() {
     });
 }
 
+/// A ring 20 high from radius 30 to 45, turned by `command` (a solid or a closed surface body),
+/// with a groove around it from z = 6 to z = 14: the groove's two walls share no edge.
+fn grooved_ring(command: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XZ"}));
+    run(&mut s, "sketch.line", json!({"points":[[30,0],[45,0],[45,-6],[36,-6],[36,-14],[45,-14],[45,-20],[30,-20],[30,0]],"infer":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, command, json!({"axis":"y","body_name":"Block"}));
+    s
+}
+
+/// A surface body whose shells all close is no solid, though its edges all bound two faces: the
+/// command makes no round across a gap of it, and a saved one fails when its body became such a
+/// surface.
+#[test]
+fn between_faces_apart_needs_a_solid_not_a_closed_surface() {
+    let kernel = std::sync::Arc::new(WebKernel::default());
+    on_kernel(&kernel, || {
+        let walls = json!({"between_faces":[[42,0,6],[42,0,14]],"radius":10,"body":"Block"});
+        let mut sheet = grooved_ring("surface.revolve");
+        assert!(sheet.model.state().body("Block").is_some_and(|b| b.is_closed_sheet()));
+        let before = sheet.doc.to_json();
+        let err = sheet.execute("solid.fillet", &walls).unwrap_err().to_string();
+        assert!(err.contains("one solid"), "{err}");
+        assert_eq!(sheet.doc.to_json(), before);
+        assert!(kernel.asked.lock().unwrap().is_empty());
+
+        // Stitched it is a solid and takes the round; without the stitch the saved round fails.
+        let mut solid = grooved_ring("surface.revolve");
+        run(&mut solid, "surface.stitch", json!({"bodies":["Block"]}));
+        assert!(solid.model.state().body("Block").is_some_and(|b| !b.is_surface()));
+        let stitch = solid.doc.features.last().unwrap().id;
+        run(&mut solid, "solid.fillet", walls);
+        assert_eq!(last_error(&solid), None);
+        assert_eq!(kernel.asked.lock().unwrap().len(), 1);
+        run(&mut solid, "timeline.suppress", json!({"feature":stitch,"suppressed":true}));
+        assert!(solid.model.state().body("Block").is_some_and(|b| b.is_closed_sheet()));
+        let error = last_error(&solid).expect("the fillet fails");
+        assert!(error.contains("one solid"), "{error}");
+        assert_eq!(kernel.asked.lock().unwrap().len(), 1);
+        // Two faces of the closed surface that share an edge are rounded along it, as before.
+        run(&mut sheet, "solid.fillet", json!({"between_faces":[[42,0,14],[36,0,10]],"radius":1,"body":"Block"}));
+        assert_eq!(last_error(&sheet), None);
+    });
+}
+
 /// A saved fillet between faces that share no edge repeats nothing: a pattern of it is refused.
 #[test]
 fn between_faces_apart_is_not_patterned() {

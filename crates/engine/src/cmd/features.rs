@@ -4608,6 +4608,9 @@ fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<BetweenPicks>
         }
         BetweenFaces::Chamfer(strip) => (vec![a, c, strip], Some(FilletStyle::AcrossChamfer)),
         BetweenFaces::BackToBack => return Err(bad(cmd, solidcraft_doc::BACK_TO_BACK)),
+        // A closed surface body has no gap to fill, whatever its topology says; an edge its faces
+        // share is rounded as any picked edge of it is.
+        BetweenFaces::Apart if b.is_surface() => return Err(bad(cmd, "`between_faces` needs two faces on one solid")),
         BetweenFaces::Apart => (vec![a, c], Some(FilletStyle::AcrossGap { near })),
     };
     if near.is_some() && !matches!(style, Some(FilletStyle::AcrossGap { .. })) {

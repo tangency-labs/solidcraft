@@ -40848,7 +40848,7 @@ fn eval_feature_kind(
             let (other, b) = fillet_face(st, f, body, 1, second)?;
             let needs = || DocError::Invalid("a fillet between faces that share no edge needs two different faces of one solid".into());
             let mb = st.bodies.get_mut(at).filter(|_| at == other && a != b).ok_or_else(needs)?;
-            if mb.body.is_surface() || mb.body.is_mesh() {
+            if mb.is_surface() || mb.body.is_mesh() {
                 return Err(needs());
             }
             let round = mb.round_across_gap(doc, [a, b], val(vals, radius, Kind::Length)?, near.as_ref().map(|p| p.0))?;
