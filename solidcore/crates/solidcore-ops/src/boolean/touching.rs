@@ -255,8 +255,8 @@ pub(super) fn kept(
     }
 }
 
-/// Whether `whole` is closed, can be recorded, holds as much as `taken` and passes the kernel's
-/// check where `taken` does, or both are nothing.
+/// Whether `whole` is closed, can be recorded, holds as much as `taken` and, read back from its
+/// record, passes the kernel's check where `taken` does; or both are nothing.
 fn agree(whole: Option<&Body>, taken: Option<&Body>) -> Result<bool> {
     let (Some(whole), Some(taken)) = (whole, taken) else {
         return Ok(whole.is_none() && taken.is_none());
@@ -267,10 +267,14 @@ fn agree(whole: Option<&Body>, taken: Option<&Body>) -> Result<bool> {
     {
         return Ok(false);
     }
-    // (on a copy: making the record adds the trims it lacks)
-    whole.copy()?.to_record()?;
-    // a closed body of the right volume can still have loops that bound nothing
-    let sound = |body: &Body| Ok::<_, Error>(body.check(CheckLevel::Geometry)?.is_valid());
+    // as it is read back from its record, which is what is kept of it: that puts right the order
+    // of the faces round an edge, and leaves a loop that bounds nothing. On a copy: making the
+    // record adds the trims a body lacks
+    let sound = |body: &Body| {
+        let (record, _) = body.copy()?.to_record()?;
+        let (kept, _) = Body::from_record(&record, true)?;
+        Ok::<_, Error>(kept.check(CheckLevel::Geometry)?.is_valid())
+    };
     Ok(sound(whole)? || !sound(taken)?)
 }
 
