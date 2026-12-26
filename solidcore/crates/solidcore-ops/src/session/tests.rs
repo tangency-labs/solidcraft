@@ -1400,11 +1400,13 @@ fn a_second_try_does_not_leave_the_crossings_out() {
 /// without the split. Held against the dip alone the operation is refused, and with the splits
 /// alone the wrong body is kept.
 ///
-/// The cut is a real one, of a pocket whose wall stops 0.00002 short of a block's side; the crossing
-/// and its dip are noted by the test, the pocket having no curved side, and the full check tells
-/// the wrong body. The block has 4.5 · 6 · 2.8 = 75.6. The pocket is 3.375 - 0.45 = 2.925 long,
-/// (5.99998 + 5.999974) / 2 - 1.8 = 4.199977 wide on average and 2.8 - 1.12 = 1.68 deep:
-/// 20.638686978. That leaves 54.961313022.
+/// The cut is a real one, of a pocket whose wall stops 0.00002 short of a block's side; the
+/// crossing and its dip are noted by the test, the pocket having no curved side, and the full check
+/// tells the wrong body. The wall is turned by 2.6 millionths of a radian, so that over the block's
+/// box its plane could meet the side's: by 2, the tolerance would be tightened to tell the two
+/// apart, and the first cut would be right (#32094). The block has 4.5 · 6 · 2.8 = 75.6. The pocket
+/// is 3.375 - 0.45 = 2.925 long, (5.99998 + 5.999972395) / 2 - 1.8 = 4.1999761975 wide on average
+/// and 2.8 - 1.12 = 1.68 deep: 20.638683035. That leaves 54.961316965.
 #[test]
 fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split() {
     use crate::boolean::boolean;
@@ -1450,7 +1452,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
         });
         certifying(false, || {
             let block = made([[0.0, 0.0], [4.5, 0.0], [4.5, 6.0], [0.0, 6.0]], 0.0, 2.8);
-            let wall = [[3.375, 5.999974], [0.45, 5.99998]];
+            let wall = [[3.375, 5.999972395], [0.45, 5.99998]];
             let pocket = made([[0.45, 1.8], [3.375, 1.8], wall[0], wall[1]], 1.12, 2.8);
             boolean(block, pocket, BooleanOp::Subtract)
         })
@@ -1466,7 +1468,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert_eq!(runs.take(), [false, false, true]);
     assert!(valid(&body));
     let got = body.volume(1e-8).unwrap();
-    assert!((got - 54.961_313_022).abs() < 1e-10, "{got}");
+    assert!((got - 54.961_316_965_485).abs() < 1e-10, "{got}");
 
     let held = settling_contacts_held(cut, Result::is_ok, wrong);
     assert!(matches!(held, Err(Error::Empty)));
@@ -1475,4 +1477,65 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     let split = settling_splits(cut, Result::is_ok, |_| true);
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
+}
+
+/// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
+/// taken as on it there from the start, and is not first tried as off it again.
+#[test]
+fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
+    let tried = std::cell::RefCell::new(Vec::new());
+    let refused = settling_latitudes(
+        || {
+            settling_poles(
+                || {
+                    let poles = CONTACTS.with(|c| c.borrow().poles().reading());
+                    tried.borrow_mut().push((ball_reading(), poles));
+                    // (so that every reading runs)
+                    CONTACTS.with(|c| c.borrow().kept_short().note());
+                    false
+                },
+                |&built| built,
+            )
+        },
+        |&built| built,
+    );
+    assert!(!refused);
+    let later = BallReading::OTHERS.map(|b| (b, PoleReading::ByDerivatives));
+    let first = (BallReading::USUAL, PoleReading::ByDistance);
+    assert_eq!(tried.take(), [&[first], &later[..]].concat());
+    assert!(!TRYING_AGAIN.with(Cell::get));
+}
+
+/// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
+/// reach a pole only by a latitude with which some face was kept short of one: by the other it
+/// would do the same again. An answer that stands ends it, and one inside another tells it.
+#[test]
+fn balls_are_not_read_again_where_that_changes_nothing() {
+    let usual = BallReading::USUAL;
+    let [axis, poles, both] = BallReading::OTHERS;
+    // which latitudes keep a face short, and what runs then
+    for (short, stands_by, ran) in [
+        (vec![], None, vec![usual, axis]),
+        (vec![usual], None, vec![usual, axis, poles]),
+        (vec![axis], None, vec![usual, axis, both]),
+        (vec![usual, axis], None, vec![usual, axis, poles, both]),
+        (vec![usual, axis], Some(poles), vec![usual, axis, poles]),
+        (vec![usual], Some(usual), vec![usual]),
+    ] {
+        let runs = std::cell::RefCell::new(Vec::new());
+        let attempt = || {
+            let reading = ball_reading();
+            runs.borrow_mut().push(reading);
+            if short.contains(&reading) {
+                CONTACTS.with(|c| c.borrow().kept_short().note());
+            }
+            Some(reading) == stands_by
+        };
+        let own = KeptShort::default();
+        let readings = ContactReadings::default().with_kept_short(own.clone());
+        let stood = with_readings(readings, || settling_latitudes(attempt, |r| *r));
+        assert_eq!(runs.take(), ran, "{short:?}");
+        assert_eq!(stood, stands_by.is_some());
+        assert_eq!(own.any(), !short.is_empty());
+    }
 }

@@ -64,10 +64,32 @@ rigid, revolute, slider, cylindrical, planar and ball joints (revolute and slide
 the others are written without them, with a warning), each grounded placement fixed to the world, each
 placement of a component as a rigid body, each component's mass, centre of mass and principal inertia from
 its bodies' materials, and a physics scene. Gears between two revolute joints and a rack and pinion become
-PhysX gear and rack-and-pinion joints that couple the two joints. PhysX's gears turn opposite ways and its
-rack moves with the pinion's turn, so gears that turn the same way (an internal gear, or reversed
-gears), a rack that moves against the pinion's turn, other joint kinds, suppressed joints, screws, cams
-and other motion links are left out with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
+PhysX gear and rack-and-pinion joints beside the articulation, which Newton does not read. With
+`couplings: mimic`, each motion link between revolute or slider joints (gears, a rack and pinion, a screw)
+becomes instead a mimic constraint on the joint it drives, inside the articulation, which Newton and Isaac
+Sim both read: the driven joint's value is the ratio times its driver's, with the ratio's sign. Between two
+joints of one kind it is written both as PhysX's mimic and as Newton's (`NewtonMimicAPI`), with MuJoCo's
+equality parameters (`MjcEqualityJointAPI`'s `solref` 0.005 s, critically damped, and a nearly hard
+`solimp`), so a coupling carrying load holds in Newton's MuJoCo solver. A chain of
+links is coupled to its farthest written driver. A driven joint without limits gets its driver's range
+through the link, which PhysX needs before it applies a mimic; `follower_margin` (degrees, or mm for a
+slider) widens it so the driver's own limit stops the pair first. A link whose driver has no limits, or
+whose joints are not in one articulation (PhysX applies a mimic only within one), stays a PhysX coupling
+joint, with a warning. Cams, suppressed joints and links of other joint kinds are left out with a warning.
+For a robot a simulator loads as it is: `floating_base: true` leaves the grounded placements free instead
+of fixed to the world (the articulation stays rooted there); `physics_scene: false` leaves the scene out,
+for an asset loaded into a simulator's own scene; `name` names the root prim; and
+`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). The joints
+keep their names. Each revolute or slider joint's saved dynamics (`joint.dynamics`) go with it: a
+position drive as a `UsdPhysics` drive limited by the effort, the armature and speed limit as
+PhysX joint attributes, and the friction as PhysX's per-axis friction effort; Newton, which reads its own
+attributes, gets the armature, passive damping, friction and speed limit as `NewtonJointAPI`'s;
+`self_collision: false` (or `true`) turns an articulation's
+self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
+mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
+warning) and `none` not at all. An open surface has no collision unless `box`, `sphere` or `cylinder` is
+chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
+drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
@@ -78,7 +100,6 @@ written; a `.usda` or `.usdc` file, or an export of chosen bodies, leaves the pi
 With `render_setup`, a body the setup gives optics is written as glass, in every encoding: the setup's
 index of refraction, and full transmission on the MaterialX OpenPBR shader with the colour 1 mm of the
 absorption leaves (a reader of the preview surface alone shows it opaque, and a warning says so).
-Collision shapes are not written yet.
 
 **File → Export Rhino…** (`file.export` with a `.3dm` path) writes a Rhino 8 file through cadmpeg, from
 the design directly. cadmpeg's Rhino writer does not write assemblies yet, so every body is written where

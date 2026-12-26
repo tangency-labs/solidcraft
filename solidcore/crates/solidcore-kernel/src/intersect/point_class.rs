@@ -110,8 +110,8 @@
 //!   at that position and grows its tolerance over the gap to the split point, where
 //!   upstream puts the vertex between the two. A vertex the object already had is merged as
 //!   upstream merges it, and so is, where a boolean was refused without that, a split
-//!   point whose own tolerance covers the seam point's neighbourhood
-//!   (`ContactReadings::on_loose_edges`). An existing spline edge on a sphere that a second body shares
+//!   point whose own tolerance covers the seam point's neighbourhood, or that lies more than a
+//!   tenth of its tolerance from it (`ContactReadings::on_loose_edges`). An existing spline edge on a sphere that a second body shares
 //!   is split about 1e-8 from the seam point, and the vertex between them was up to that far
 //!   beside the seam: the face's seam test refused it as an edge near the seam (test 36). Where
 //!   the split point and the seam point are one point but for rounding
@@ -2315,11 +2315,22 @@ fn merge_vertex_neighborhood(
     }
 }
 
+/// The share of its own tolerance a split point is moved to a seam with nothing in doubt
+/// ([`goes_to_seam`]). A spline edge on a face it was cut in lies far nearer (about 1e-8 at a
+/// tolerance of 1e-5). Where the two bodies' walls run a hair apart, as a screwed groove's and a
+/// disc's a little narrower than it, the way is as long as the tolerance.
+const SEAM_MOVE_SHARE: f64 = 0.1;
+
 /// Whether a split point at `zone_tol_3d`, `gap` away from a seam point at `src_zone_tol_3d`, is
-/// moved to the seam: always, except where its own tolerance covers the seam point's neighbourhood
-/// and the operation leaves such vertices on their edges (`ContactReadings::on_loose_edges`).
+/// moved to the seam: always, except where one of two holds and the operation merges such points
+/// as without the seam (`ContactReadings::on_loose_edges`):
+/// - its own tolerance covers the seam point's neighbourhood: the edge is loose, and the vertex
+///   then stays on it;
+/// - the way is more than [`SEAM_MOVE_SHARE`] of its own tolerance: the vertex then goes between
+///   the two points, as upstream puts it, and its tolerance grows by less.
 fn goes_to_seam(k: &Kernel, zone_tol_3d: f64, src_zone_tol_3d: f64, gap: f64) -> bool {
-    !covers(zone_tol_3d, src_zone_tol_3d, gap) || !k.contact_readings().keeps_on_loose_edge()
+    let doubtful = covers(zone_tol_3d, src_zone_tol_3d, gap) || gap > SEAM_MOVE_SHARE * zone_tol_3d;
+    !doubtful || !k.contact_readings().keeps_on_loose_edge()
 }
 
 /// Whether a neighbourhood of radius `zone_tol_3d` holds one of radius `other_zone_tol_3d` whose
