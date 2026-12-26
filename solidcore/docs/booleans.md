@@ -65,7 +65,9 @@ boolean_intersection, boolean_with_options}` and the manifold engine under them
 points (`solidcore-ops/src/boolean.rs`). The ops union of a list (`union_all`) unites it pairwise,
 level by level; two solids of a pair that are proved apart are put side by side instead of
 intersected (`boolean/apart.rs`): every shell's certified box lies farther than their intersection
-tolerance from every shell box of the other, so a boolean would pair none of their faces, and
+tolerance from every shell box of the other, or, where two boxes come nearer, as those of pins on a
+turned plate do, the two shells lie that far apart along a direction read from their own axes and
+planes (`boolean/apart_across.rs`), so a boolean would pair none of their faces, and
 the second operand's topology is copied into the first (`MergeBrep`) with the boolean's operand
 preparation and union tail.
 

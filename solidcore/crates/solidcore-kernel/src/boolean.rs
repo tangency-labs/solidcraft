@@ -5,6 +5,7 @@
 //! files in `source/SMLib`, and the boolean entry points of `SM_API/SmApiBrep`.
 
 pub mod apart;
+mod apart_across;
 pub mod api_brep;
 pub mod edge_history;
 pub mod merge;
