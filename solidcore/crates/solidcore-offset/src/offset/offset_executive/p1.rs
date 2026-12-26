@@ -5065,13 +5065,15 @@ fn keep_the_whole_base(
 
 /// The NURBS form of `surface` as a surface of its own, as an offset's definition keeps its base.
 fn bare_net(kernel: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
-    Ok(as_b_spline(kernel, surface)?
-        .and_then(|form| form.gw_nurb().cloned())
-        .map(|form| {
-            Surface::from(
-                crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(form, false),
-            )
-        }))
+    Ok(
+        crate::blend::fillet_section::station::as_b_spline(kernel, surface)?
+            .and_then(|form| form.gw_nurb().cloned())
+            .map(|form| {
+                Surface::from(
+                    crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(form, false),
+                )
+            }),
+    )
 }
 
 /// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
