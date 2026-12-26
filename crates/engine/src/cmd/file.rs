@@ -98,7 +98,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "units?: for an STL or OBJ file (see file.insert_mesh); ",
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
-            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, datums, tolerances, not_read?}); ",
+            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, planes?, datums, tolerances, not_read?}); ",
             "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
@@ -993,8 +993,8 @@ fn add_read_step(
     let turned = if options.y_up { turn_up(s, &placed)? } else { None };
     let created = created_bodies(s, id);
     let pmi = pmi_source.map(|(text, names)| {
-        let names = if created.len() == sf.import.bodies.len() { created.clone() } else { names };
-        super::annotation::add_step_pmi(s, &text, &sf.import, id, &names)
+        let became = became_bodies(s, id, &created, &names, sf.import.bodies.len());
+        super::annotation::add_step_pmi(s, &text, &sf.import, id, &became)
     });
     let folder = if options.folder { import_folder(s, id, &placed)? } else { None };
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -1304,6 +1304,22 @@ fn add_sketches_alone(
 /// The bodies an import feature built, by name.
 fn created_bodies(s: &Session, feature: u64) -> Vec<String> {
     s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect()
+}
+
+/// The model body each of the file's `count` bodies became, in the file's order: of `created`, the
+/// bodies Import feature `feature` made, and none for a body it does not build (a later placement
+/// of a repeated part). Should the feature have made another number of bodies than that, the names
+/// the file gives them.
+fn became_bodies(s: &Session, feature: u64, created: &[String], names: &[String], count: usize) -> Vec<Option<String>> {
+    let built: Vec<usize> = s.doc.feature(feature).map(|f| f.body_name_slots(count)).unwrap_or_default().into_iter().filter(|k| *k < count).collect();
+    let mut became = vec![None; count];
+    for (nth, k) in built.iter().enumerate() {
+        let name = if built.len() == created.len() { created.get(nth) } else { names.get(*k) };
+        if let Some(slot) = became.get_mut(*k) {
+            *slot = name.cloned();
+        }
+    }
+    became
 }
 
 /// Add a MeshImport feature for a 3MF, STL, OBJ or glTF file, in a new component named after the
@@ -1772,6 +1788,11 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             out["transform"] = json!(o.transform);
         }
         s.refresh();
+        if options.pmi
+            && let Some(feature) = out["feature"].as_u64()
+        {
+            super::annotation::settle_step_pmi(s, feature);
+        }
     }
     if s.answers_import_checks() {
         let stop = s.stop_token();

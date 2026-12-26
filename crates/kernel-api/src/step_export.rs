@@ -6,6 +6,7 @@
 //! annotation becomes which record is decided above it.
 
 pub use solidcore_record::step::protocol::Ap242Edition;
+use std::collections::BTreeSet;
 
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts
 /// them: its faces (the body's face indices, ascending), its axis and its size.
@@ -268,11 +269,29 @@ impl StepPmi {
     }
 }
 
+/// The file's own `DATUM` (its entity id) behind each letter of a [`ReadPmi`]: two parts of an
+/// assembly may each have a datum A, so the letters alone don't say which one a tolerance names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PmiDatumIds {
+    /// The datum each of [`StepPmi::datums`] establishes, in their order; none when the file gives
+    /// its datum feature letters but no `DATUM`.
+    pub datums: Vec<Option<u64>>,
+    /// The datum each of [`StepPmi::dimensions`] establishes, in their order; none for most.
+    pub dimensions: Vec<Option<u64>>,
+    /// The datums each of [`StepPmi::tolerances`] names, in their order and that of its `datums`.
+    pub tolerances: Vec<Vec<u64>>,
+    /// Every datum the file ties to a shape aspect of any kind, also one that was left out of
+    /// [`StepPmi`]; a tolerance may name a datum that is not here, by its letters alone.
+    pub established: BTreeSet<u64>,
+}
+
 /// The semantic PMI read from a STEP file, over the bodies it was imported with.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadPmi {
     /// Items are indices into the bodies given to the read and their records.
     pub pmi: StepPmi,
+    /// Which of the file's datums the records of `pmi` establish and name.
+    pub datum_ids: PmiDatumIds,
     /// One line for each record left out, saying which and why.
     pub not_read: Vec<String>,
 }

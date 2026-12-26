@@ -145,7 +145,7 @@ fn the_pmi_the_writer_writes_reads_back_as_given() {
     let (bodies, pmi) = every_kind();
     let written = export(&bodies, &pmi);
     let ex = p21::parse(&written.text).unwrap();
-    let (read, not_read) = read_ids(&ex);
+    let (read, _, not_read) = read_ids(&ex);
     assert_eq!(not_read, Vec::<String>::new());
     let ids = renamed(&pmi, |item| match item {
         PmiItem::Face(f) => PmiItem::Face(PmiFace { body: 0, face: written.face_ids[f.body][f.face] as usize }),
@@ -241,6 +241,30 @@ fn the_pmi_of_an_export_reads_back_on_the_imported_bodies() {
     assert_eq!(got, expected);
 }
 
+/// #38933: two parts of one file may each have a datum A, and each tolerance says which `DATUM` it
+/// names. The writer gives a letter once, so its datum B is relettered to A in the text. F2 names
+/// the first A (the block's bottom), and F3, which named A, B and C, now names both: its first two
+/// letters are the same and their ids are not.
+#[test]
+fn a_tolerance_says_which_of_two_datums_of_one_letter_it_names() {
+    let (bodies, pmi) = every_kind();
+    let written = export(&bodies, &pmi);
+    let relettered = written.text.replace("DATUM_FEATURE('B'", "DATUM_FEATURE('A'").replace(".F.,'B')", ".F.,'A')");
+    assert_ne!(relettered, written.text);
+    let imported = crate::step_import(&relettered).unwrap();
+    let read = step_read_pmi(&relettered, &imported.bodies).unwrap();
+    assert_eq!(read.not_read, Vec::<String>::new());
+    assert_eq!(read.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["A", "A"]);
+    let ids = &read.datum_ids;
+    let [Some(first), Some(second)] = ids.datums[..] else { panic!("both have their DATUM: {ids:?}") };
+    assert_ne!(first, second);
+    // Datum C is the first size's; no other dimension establishes one.
+    let c = ids.dimensions[0].unwrap();
+    assert_eq!(ids.dimensions, [Some(c), None, None, None, None, None]);
+    // F1 to F6, as `every_kind` gives their datums.
+    assert_eq!(ids.tolerances, [vec![], vec![first], vec![first, second, c], vec![c], vec![], vec![first]]);
+}
+
 /// #36562: the file reads back the same whichever AP242 edition it declares, its bodies and every
 /// kind of PMI.
 #[test]
@@ -283,6 +307,11 @@ fn a_file_without_pmi_reads_none_and_what_cannot_be_read_is_listed() {
     assert_eq!(read.pmi.dimensions.len(), 3, "{:?}", read.not_read);
     assert_eq!(read.not_read.len(), 4, "{:?}", read.not_read);
     assert!(read.not_read.iter().any(|w| w.starts_with("tolerance `F3`") && w.contains("did not come in")), "{:?}", read.not_read);
+    // Datum C, on a pin's size, is left out, and `F4`, the third tolerance read, names it: the file
+    // still ties it to its feature.
+    let c = read.datum_ids.tolerances[2][0];
+    assert!(!read.datum_ids.dimensions.contains(&Some(c)) && read.datum_ids.established.contains(&c), "{:?}", read.datum_ids);
+    assert_eq!(read.datum_ids.established.len(), 3, "A, B and C: {:?}", read.datum_ids);
     assert!(step_read_pmi("not a step file", &[]).is_err());
 }
 
