@@ -86,6 +86,37 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
     }
 }
 
+/// A tube a quarter of a millimetre high joined with a box whose side stops a hair inside its chamfered
+/// bore: 0.72.0 joined it right. The joined body's wall lies further off the tube's than its own small
+/// tolerance, which is no proof that it is wrong.
+#[test]
+fn a_box_joined_to_a_tiny_tube_a_hair_inside_its_bore_is_not_refused() {
+    let [outside, bore, height, chamfer] = [0.21601988115589227, 0.1316647713617975, 0.24811493722245348, 0.011988015631998616];
+    let corner = [0.13163637030105366, -0.2592238573870707, -0.02481149372224535];
+    let size = [0.12758748708601705, 0.5184477147741414, 0.2977379246669442];
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": outside, "height": height, "axis": [0, 0, 1], "body_name": "Tube"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, -height], "radius": bore, "height": 3.0 * height, "axis": [0, 0, 1], "operation": "cut", "targets": ["Tube"]}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[-bore, 0, 0], [-bore, 0, height]], "distance": chamfer}));
+    run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": "Box"}));
+    run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Box"], "operation": "join"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+
+    let (near, far) = (corner[0], corner[0] + size[0]);
+    let rim = PI * chamfer * (bore * bore + bore * chamfer + chamfer * chamfer / 3.0);
+    let tube = PI * outside * outside * height - PI * bore * bore * (height - 2.0 * chamfer) - 2.0 * rim;
+    // what the two share: the tube's outside past the box's side, less the bore's part there
+    let bored = size[1] * size[0] * height - material([bore, height, chamfer], size[1], [near, far], [-height, 0.0]);
+    let shared = 2.0 * (half_disc(outside, outside) - half_disc(near, outside)) * height - bored;
+    let expected = tube + size[0] * size[1] * size[2] - shared;
+    let got = volume(&mut s);
+    assert!(rel(got, expected) < 3e-6, "{got}, expected {expected}");
+}
+
 /// An oval bar 0.000003 mm past the top of a grooved block, turned about its axis, intersected with it.
 /// Its side crosses edges of the block twice close together. With a vertex for each crossing, and with
 /// one for both, the kernel can give a closed body that passes the check and is wrong, such as one of

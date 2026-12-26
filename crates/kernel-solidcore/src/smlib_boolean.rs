@@ -173,7 +173,7 @@ mod smlib {
                 || boolean_as_read(a, b, op),
                 |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
                 |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
-                |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
+                |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips, 0.0).map(Err),
             )
         };
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
@@ -253,13 +253,13 @@ mod smlib {
     /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong
     /// ([`solidcraft_smlib::Brep::refuting_point`], #36862), or the stop where the work was stopped.
     /// `None` where none does, or where that cannot be told.
-    fn refuted(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, dips: &[[f64; 3]]) -> Option<KernelError> {
+    fn refuted(a: &Body, b: &Body, op: BoolOp, result: Option<&Body>, dips: &[[f64; 3]], reach: f64) -> Option<KernelError> {
         if dips.is_empty() {
             return None;
         }
         let at = || -> Result<Option<[f64; 3]>> {
             let (sa, sb, whole) = (a.smlib()?, b.smlib()?, result.map(Body::smlib).transpose()?);
-            sa.refuting_point(&sb, kind(op), whole.as_deref(), dips).map_err(|e| failed("operation", e))
+            sa.refuting_point(&sb, kind(op), whole.as_deref(), dips, reach).map_err(|e| failed("operation", e))
         };
         match at() {
             Ok(at) => at.map(|[x, y, z]| {
@@ -290,7 +290,9 @@ mod smlib {
     /// point of those spread over the faces of `a` and `b` proves it wrong ([`refuted`]): with a
     /// vertex for each crossing or with one for both, edges there can close a wrong piece that passes
     /// the check. A point within [`MOVED`] of both bodies' faces says nothing: the result's own wall
-    /// can run past it on either side there.
+    /// can run past it on either side there. Nor does one that belongs on the result's own wall and has
+    /// that wall within [`MOVED`]: on a tube of a quarter of a millimetre the wall can lie further off
+    /// than the result's tolerance, and the result still be right.
     ///
     /// # Errors
     /// Where the points cannot be had, or the work was stopped.
@@ -302,7 +304,7 @@ mod smlib {
         }
         let (by_a, by_b) = (within(a, &points, MOVED)?, within(b, &points, MOVED)?);
         let points: Vec<_> = points.into_iter().zip(by_a.into_iter().zip(by_b)).filter(|(_, (a, b))| !(*a && *b)).map(|(p, _)| p).collect();
-        Ok(refuted(a, b, op, made, &points))
+        Ok(refuted(a, b, op, made, &points, MOVED))
     }
 
     /// Whether `made` is an answer no point proves wrong ([`held_against`]). `false` where that

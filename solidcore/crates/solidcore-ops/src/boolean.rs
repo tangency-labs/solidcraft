@@ -209,16 +209,19 @@ fn operation(op: BooleanOp) -> BooleanOperation {
 /// The first of `points` that shows `result` is not `a` op `b` (`None`: the result is empty), where the
 /// boundary of one of the two goes through the other's material or its void, clear of its boundary.
 /// The result's boundary, its material or its void is known there from the two alone. A point that
-/// does not lie so, or that the kernel cannot place, shows nothing.
+/// does not lie so, or that the kernel cannot place, shows nothing. Nor does one the result's boundary
+/// is known to go through where a face of the result lies within `reach` of it: the operation moved
+/// its wall by that little (0: only as far as [`Body::locate_points`] allows for).
 ///
 /// # Errors
-/// Those of [`Body::locate_points`].
+/// Those of [`Body::locate_points`], and with a `reach` those of [`Body::face_distances_within`].
 pub fn refuting_point(
     a: &Body,
     b: &Body,
     op: BooleanOp,
     result: Option<&Body>,
     points: &[[f64; 3]],
+    reach: f64,
 ) -> Result<Option<[f64; 3]>> {
     if points.is_empty() {
         return Ok(None);
@@ -256,6 +259,13 @@ pub fn refuting_point(
             },
         };
         if *found != known {
+            if let (Some(result), true, PointLocation::OnBoundary) = (result, reach > 0.0, &known) {
+                let order = result.to_record()?.1;
+                let near = result.face_distances_within(&order, &[*point], reach)?;
+                if near.iter().flatten().flatten().any(|d| *d <= reach) {
+                    continue;
+                }
+            }
             return Ok(Some(*point));
         }
     }
@@ -1781,7 +1791,7 @@ mod tests {
         let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
         let (inside, clear) = ([1.0, 0.5, 0.5], [0.0, 0.5, 0.5]);
         let refuted = |op, result: Option<&Body>, points: &[[f64; 3]]| {
-            refuting_point(&a, &b, op, result, points).unwrap()
+            refuting_point(&a, &b, op, result, points, 0.0).unwrap()
         };
         for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
             let right = boolean(a.copy().unwrap(), b.copy().unwrap(), op).unwrap();
@@ -1808,6 +1818,26 @@ mod tests {
             refuted(BooleanOp::Intersect, None, &[[0.7, 0.5, 0.5], [3.0; 3]]),
             None
         );
+    }
+
+    /// tangency-labs/solidcraft#39348: the start face of two joined cubes, moved in by a hundredth, is
+    /// that face for a point on it where walls may lie two hundredths off, and no nearer than it is.
+    /// Moved in by a tenth it is not, nor is a body with nothing there.
+    #[test]
+    fn a_wall_within_reach_of_where_it_belongs_shows_nothing() {
+        all_fixes();
+        let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
+        let start = [0.0, 0.5, 0.5];
+        let refuted = |moved: f64, reach: f64| {
+            let result = make_box([moved, 0.0, 0.0], [1.5 - moved, 1.0, 1.0]).unwrap();
+            refuting_point(&a, &b, BooleanOp::Union, Some(&result), &[start], reach).unwrap()
+        };
+        assert_eq!(refuted(0.01, 0.0), Some(start));
+        assert_eq!(refuted(0.01, 0.005), Some(start));
+        assert_eq!(refuted(0.01, 0.02), None);
+        assert_eq!(refuted(0.1, 0.02), Some(start));
+        let empty = refuting_point(&a, &b, BooleanOp::Union, None, &[start], 0.02).unwrap();
+        assert_eq!(empty, Some(start));
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each
