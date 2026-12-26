@@ -1,0 +1,185 @@
+use super::*;
+
+/// Sections (`Intersect` of a body) saved by 0.68.0, which fitted lines and circles to the cut
+/// display mesh, and by 0.73.0, which cuts the exact faces (#40999). The offsets and profiles built
+/// on them follow the curves they were made from, whichever of the two these are.
+///
+/// The rod is 100 long and leans 5 degrees; the sketch cuts it across. Its section by 0.68.0 is one
+/// circle of radius 4.007489692 for a rod of radius 4, and in proportion for another rod.
+const FITTED: f64 = 4.007_489_692_181_863 / 4.0;
+
+fn opened(fixture: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// The one body `Plate`, extruded from the sketch, has this volume and every feature builds.
+fn plate_is(s: &mut Session, volume: f64, tolerance: f64, when: &str) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+    let bodies = run(s, "inspect.measure", json!({}));
+    let plates: Vec<&Value> = bodies["bodies"].as_array().into_iter().flatten().filter(|b| b["name"] == "Plate").collect();
+    assert_eq!(plates.len(), 1, "{when}: {bodies}");
+    let got = plates[0]["volume_mm3"].as_f64().expect("a volume");
+    assert!((got - volume).abs() < tolerance, "{when}: {got}, not {volume}");
+}
+
+/// The ids of the curves in the sketch that holds the section, as the design is evaluated now.
+fn curve_ids(s: &Session) -> Vec<String> {
+    let sketch = s.doc.features.iter().find(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { sketch, .. } if !sketch.links.is_empty()));
+    let sketch = s.model.state().sketch(sketch.expect("the section's sketch").id).expect("evaluated").sketch.clone();
+    sketch.curves.iter().map(|c| c.id.clone()).collect()
+}
+
+/// Opened and computed again, then opened and made `edit` as the first step, then saved, opened
+/// and put back: the plate has the volume that belongs to the size each time, on the same curves.
+fn follows(fixture: &str, saved: f64, edit: Value, back: Value, edited: f64, tolerance: f64) {
+    let mut s = opened(fixture);
+    let ids = curve_ids(&s);
+    plate_is(&mut s, saved, tolerance, "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    plate_is(&mut s, saved, tolerance, "computed again");
+    assert_eq!(curve_ids(&s), ids, "computed again");
+
+    let mut s = opened(fixture);
+    run(&mut s, "timeline.edit", edit);
+    plate_is(&mut s, edited, tolerance, "edited first");
+    assert_eq!(curve_ids(&s), ids, "edited first");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved-again.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    plate_is(&mut s, edited, tolerance, "saved again");
+    run(&mut s, "timeline.edit", back);
+    plate_is(&mut s, saved, tolerance, "put back");
+    assert_eq!(curve_ids(&s), ids, "put back");
+}
+
+fn rod(radius: &str) -> Value {
+    json!({"feature": 1, "set": {"radius": radius}})
+}
+
+/// A 2 mm plate of the section's circle offset 1 outwards. 0.68.0 gives 226.901139 for the wider rod.
+#[test]
+fn an_offset_of_a_section_saved_by_0_68_0_follows_the_rod() {
+    let plate = |radius: f64| 2.0 * std::f64::consts::PI * (radius * FITTED + 1.0) * (radius * FITTED + 1.0);
+    follows("section-offset-0.68.0.sc", plate(4.0), rod("5"), rod("4"), plate(5.0), 1e-4);
+}
+
+/// A 2 mm ring of radius 15 whose hole is the section, picked by its curve. 0.68.0 gives
+/// 1256.048246 for the wider rod.
+#[test]
+fn a_profile_of_a_section_saved_by_0_68_0_follows_the_rod() {
+    let ring = |radius: f64| 2.0 * std::f64::consts::PI * (225.0 - radius * FITTED * radius * FITTED);
+    follows("section-ring-0.68.0.sc", ring(4.0), rod("5"), rod("4"), ring(5.0), 1e-4);
+}
+
+/// The section of a lofted wing, 72 lines in 0.68.0, offset 1 outwards and extruded 2, then 3.
+#[test]
+fn an_offset_of_a_loft_section_saved_by_0_68_0_builds() {
+    const AREA: f64 = 1_066.184_793_751 / 2.0;
+    let height = |mm: &str| json!({"feature": 5, "set": {"extent": {"distance": mm}}});
+    follows("section-loft-0.68.0.sc", 2.0 * AREA, height("3"), height("2"), 3.0 * AREA, 1e-4);
+}
+
+/// A rod cut along its axis was four exact lines in 0.68.0 already, and stays those: the plate is
+/// their rectangle, 100 long, offset 1 outwards.
+#[test]
+fn a_section_0_68_0_cut_exactly_stays_as_it_was() {
+    let plate = |radius: f64| 2.0 * (2.0 * radius + 2.0) * 102.0;
+    follows("section-along-axis-0.68.0.sc", plate(4.0), rod("5"), rod("4"), plate(5.0), 1e-6);
+}
+
+/// The offset of the exact section, saved by 0.73.0: an ellipse in two splines, which it keeps.
+/// The area inside the offset is the ellipse's, plus its length times 1, plus a circle of radius 1:
+/// 157.559693 for a plate of 2, which the offset's spline fit meets within 1e-4.
+#[test]
+fn an_offset_of_a_section_saved_by_0_73_0_keeps_its_splines() {
+    let (a, b) = (4.0 / 5f64.to_radians().det_cos(), 4.0);
+    let steps = 4096;
+    let turn = std::f64::consts::TAU / f64::from(steps);
+    let length: f64 = (0..steps).map(|i| f64::from(i) * turn).map(|t| (a * t.det_sin()).det_hypot(b * t.det_cos())).sum::<f64>() * turn;
+    let area = std::f64::consts::PI * a * b + length + std::f64::consts::PI;
+    let height = |mm: &str| json!({"feature": 3, "set": {"extent": {"distance": mm}}});
+    follows("section-splines-0.73.0.sc", 2.0 * area, height("3"), height("2"), 3.0 * area, 1e-4);
+    let s = opened("section-splines-0.73.0.sc");
+    assert_eq!(curve_ids(&s), ["s1", "s2", "s3"]);
+    assert!(!s.doc.to_json().contains("\"section\""), "an exact section needs no mark");
+}
+
+/// How the design's one section link is read, by what the design stores.
+fn reading(s: &Session) -> solidcraft_sketch::SectionReading {
+    let links = s.doc.features.iter().filter_map(feature_sketch).flat_map(|sketch| &sketch.links);
+    links.map(|link| link.section).next().expect("the section's link")
+}
+
+/// The first design opened and saved by 0.73.0, which kept its circle and lost the plate: it builds,
+/// also when the rod is made wider as the first step. The rod as it was saved says that the circle
+/// is an old one; that is stored without an unsaved change, and Undo leaves none.
+#[test]
+fn an_offset_0_73_0_lost_and_saved_again_builds() {
+    use solidcraft_sketch::SectionReading;
+    let plate = |radius: f64| 2.0 * std::f64::consts::PI * (radius * FITTED + 1.0) * (radius * FITTED + 1.0);
+    let mut s = opened("section-offset-0.68.0-resaved-0.73.0.sc");
+    run(&mut s, "timeline.compute_all", json!({}));
+    plate_is(&mut s, plate(4.0), 1e-4, "computed again");
+
+    let mut s = opened("section-offset-0.68.0-resaved-0.73.0.sc");
+    assert_eq!(reading(&s), SectionReading::Unsettled);
+    run(&mut s, "timeline.edit", rod("5"));
+    assert_eq!(reading(&s), SectionReading::Sampled);
+    plate_is(&mut s, plate(5.0), 1e-4, "edited first");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.document_differs(), "the answer is no unsaved change");
+}
+
+/// An upright rod with its exact circle, saved by 0.73.0. The circle looks like one of 0.68.0's, but
+/// tilted as the first step, or after the design was saved and opened, the rod gives its exact
+/// ellipse: the plate is 2 times the area 16π / cos 5°, 100.914977, within the 1e-4 its splines meet
+/// that by. 0.68.0's circle would give 100.907790.
+#[test]
+fn a_circle_saved_by_0_73_0_becomes_the_exact_ellipse_when_its_rod_is_tilted() {
+    use solidcraft_sketch::SectionReading;
+    let (sin, cos) = (5f64.to_radians().det_sin(), 5f64.to_radians().det_cos());
+    let tilt = |s: &mut Session, when: &str| {
+        run(s, "timeline.edit", json!({"feature": 1, "set": {"axis": [sin, 0.0, cos]}}));
+        assert_eq!(reading(s), SectionReading::Exact, "{when}");
+        plate_is(s, 32.0 * std::f64::consts::PI / cos, 1e-4, when);
+        assert!(!curve_ids(s).contains(&"c1".to_string()), "{when}: {:?}", curve_ids(s));
+    };
+    let mut s = opened("section-upright-0.73.0.sc");
+    plate_is(&mut s, 32.0 * std::f64::consts::PI, 1e-6, "as saved");
+    assert_eq!(reading(&s), SectionReading::Unsettled);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved-again.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    tilt(&mut s, "tilted first");
+
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    tilt(&mut s, "saved, opened and tilted");
+}
+
+/// A section made now is exact: a circle while the rod stands upright, and the ellipse once it
+/// leans, not the circle of a section made before 0.69.0.
+#[test]
+fn a_section_made_now_follows_the_exact_rod() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 100, "base": [0, 0, -50], "body_name": "Rod"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Rod"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 2, "body_name": "Plate"}));
+    assert_eq!(curve_ids(&s), ["c1"]);
+    let (sin, cos) = (5f64.to_radians().det_sin(), 5f64.to_radians().det_cos());
+    run(&mut s, "timeline.edit", json!({"feature": 1, "set": {"axis": [sin, 0.0, cos]}}));
+    assert!(!curve_ids(&s).contains(&"c1".to_string()), "{:?}", curve_ids(&s));
+    assert!(!s.doc.to_json().contains("\"section\""));
+    plate_is(&mut s, 32.0 * std::f64::consts::PI / cos, 1e-4, "leaning");
+}

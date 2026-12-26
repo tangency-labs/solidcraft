@@ -38,7 +38,11 @@ mod order;
 // Pierce constraints read their curve again with the links.
 #[path = "project_pierce.rs"]
 mod pierce;
+
+#[path = "project_sampled.rs"]
+mod sampled;
 pub use pierce::pierced_curve;
+pub(crate) use sampled::mark as mark_sampled_sections;
 
 /// Apply the paste offset after resolving the support plane, so picks and evaluation
 /// use the same sketch coordinates even when the support moves.
@@ -458,8 +462,10 @@ enum CacheQuery {
     NamedFace { index: usize, at: [u64; 3], skip: Vec<usize> },
     FaceIndices { indices: Vec<usize>, skip: Vec<usize> },
     FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    Sampled { face: Option<usize>, by_name: bool },
 }
 
+/// `Sampled`: the section of the body, or of one face, as [`sampled`] reads it.
 enum CacheQueryRef<'a> {
     Edge { at: [u64; 3] },
     Face { at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
@@ -472,6 +478,7 @@ enum CacheQueryRef<'a> {
     NamedFace { index: usize, at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
     FaceIndices { indices: &'a [usize], skip: &'a std::collections::BTreeSet<usize> },
     FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    Sampled { face: Option<usize>, by_name: bool },
 }
 
 impl CacheQuery {
@@ -495,6 +502,7 @@ impl CacheQuery {
                 Self::FaceOffset { at, edge, distance, tolerance },
                 CacheQueryRef::FaceOffset { at: q_at, edge: q_edge, distance: q_distance, tolerance: q_tolerance },
             ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance,
+            (Self::Sampled { face, by_name }, CacheQueryRef::Sampled { face: q_face, by_name: q_by_name }) => face == q_face && by_name == q_by_name,
             _ => false,
         }
     }
@@ -556,6 +564,11 @@ impl CacheQueryRef<'_> {
                 distance.hash(state);
                 tolerance.hash(state);
             }
+            Self::Sampled { face, by_name } => {
+                11u8.hash(state);
+                face.hash(state);
+                by_name.hash(state);
+            }
         }
     }
 
@@ -574,6 +587,7 @@ impl CacheQueryRef<'_> {
             Self::FaceOffset { at, edge, distance, tolerance } => {
                 CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance }
             }
+            Self::Sampled { face, by_name } => CacheQuery::Sampled { face: *face, by_name: *by_name },
         }
     }
 }
@@ -4312,6 +4326,7 @@ pub(crate) fn refresh_sketch_links_with(
         // plane (#27440). A link that owns no wire is read as before, so a planar include that
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
+        let by_name = named_face.is_some();
         let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
             let outlines = sk.saved_text_source_geometry_with_missing_for(&l.id, &source);
             // A static text's stored source describes its stored curves, and so does a text whose
@@ -4383,6 +4398,16 @@ pub(crate) fn refresh_sketch_links_with(
         };
         match resolved {
             Ok(mut r) => {
+                // A section link made before sections were exact keeps its curves (#40999).
+                let (reading, section) = sampled::read(st, plane, sk, l, &r, by_name);
+                if let Some(section) = section {
+                    r = section;
+                }
+                if reading != l.section
+                    && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
+                {
+                    link.section = reading;
+                }
                 if let Some(relative) = &relative {
                     map_wires(&mut r, relative);
                 }

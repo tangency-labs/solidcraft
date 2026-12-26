@@ -6576,6 +6576,10 @@ impl Session {
                 self.background_checks = background;
             }
         }
+        // Before the first edit, while the model still is the one the design was saved with.
+        if spec.undoable {
+            cmd::old_sections::settle(self);
+        }
         // Bodies are made with their names trimmed, so a command given one with its spaces finds it.
         let mut trimmed = params.clone();
         let params = if self.trim_body_names(spec.id, &mut trimmed) { &trimmed } else { params };
