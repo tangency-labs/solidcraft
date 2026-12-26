@@ -23,7 +23,8 @@ pub const PINNED_LEFT_WIDTH: f32 = 160.0;
 pub const CHIP_WIDTH: f32 = 38.0;
 pub const CHIP_HEIGHT: f32 = 32.0;
 pub const SCROLLBAR_RESERVE_HEIGHT: f32 = 10.0;
-pub const MIN_DOCK_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
+/// Two rows at least: a short resize keeps the 2D view and never leaves a lone row.
+pub const MIN_DOCK_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + 2.0 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
 pub const DOCK_TOTAL_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + 4.0 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
 pub const VIRTUAL_GROUP_HEIGHT: f32 = DOCK_TOTAL_HEIGHT;
 
@@ -2282,7 +2283,7 @@ fn affected_components(
         }
     }
 
-    for fid in f.kind.feature_body_ids() {
+    for fid in f.feature_body_ids() {
         if let Some(state) = before_state {
             for name in state.feature_body_names(fid.0) {
                 if let Some(mb) = state.bodies.iter().find(|body| body.name == name) {

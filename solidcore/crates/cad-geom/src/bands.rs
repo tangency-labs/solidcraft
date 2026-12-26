@@ -1,5 +1,9 @@
 //! The measures that tell two bands of facets round one axis (cylinders or cones) from one sphere
-//! or torus through the three circles bounding them.
+//! or torus through the three circles bounding them: which facets are in which row, how far each row
+//! turns, how far the steps of the mesh round the axis would have it turn, and which rows of a stack
+//! of them are a round.
+
+use std::ops::Range;
 
 use crate::analytic::Analytic;
 use crate::det;
@@ -46,6 +50,50 @@ pub fn two_circles(
         }
     }
     found.try_into().ok()
+}
+
+/// The positions in `facets` of the facets of each of two rows round the line through `origin` along
+/// the unit `axis`: their corners are on three circles round it within `tol`, and each facet runs
+/// from one row's circle to its other. `None` when they are not two such rows. Unlike the sharpest
+/// edge between them, this finds the rows of a mesh whose steps round the axis bend more than the
+/// rim the rows share.
+#[must_use]
+pub fn two_rows(
+    facets: impl IntoIterator<Item = [[f64; 3]; 3]>,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+) -> Option<[Vec<usize>; 2]> {
+    let mut circles: Vec<(f64, f64)> = Vec::new();
+    let mut rows: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    for (i, facet) in facets.into_iter().enumerate() {
+        let mut on = [0; 3];
+        for (circle, corner) in on.iter_mut().zip(facet) {
+            let (h, r) = meridian(corner, origin, axis);
+            let known = circles
+                .iter()
+                .position(|&(a, b)| (a - h).abs() <= tol && (b - r).abs() <= tol);
+            *circle = match known {
+                Some(k) => k,
+                None if circles.len() < 3 => {
+                    circles.push((h, r));
+                    circles.len() - 1
+                }
+                None => return None,
+            };
+        }
+        let [a, b, c] = on;
+        let between = (a.min(b).min(c), a.max(b).max(c));
+        if between.0 == between.1 || on.iter().any(|&k| k != between.0 && k != between.1) {
+            return None;
+        }
+        match rows.iter_mut().find(|(circles, _)| *circles == between) {
+            Some((_, row)) => row.push(i),
+            None => rows.push((between, vec![i])),
+        }
+    }
+    let [(_, first), (_, second)] = <[_; 2]>::try_from(rows).ok()?;
+    Some([first, second])
 }
 
 /// Whether a facet of `past`, on the far side of one of a band's two `circles` ([`two_circles`]),
@@ -206,6 +254,433 @@ pub fn half_turn([(h0, r0), (h1, r1)]: [(f64, f64); 2], radius: f64) -> f64 {
     det::asin((chord / (2.0 * radius)).min(1.0))
 }
 
+/// A circle round an axis: its height along the axis and its radius.
+pub type Circle = (f64, f64);
+
+/// Rows of facets round one axis, each between two circles, each row going on where the one before
+/// it ends ([`stack`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stack {
+    /// The circles from one end to the other: row `i` runs from circle `i` to circle `i + 1`.
+    pub circles: Vec<Circle>,
+    /// Each facet's row, in the order the facets were given.
+    pub row_of: Vec<usize>,
+}
+
+/// More circles than this are no stack: a coarse round has a few, and each corner is looked up
+/// among them.
+const MOST_CIRCLES: usize = 256;
+
+/// The rows `facets` are in round the line through `origin` along the unit `axis`, circles told
+/// apart to `tol`. `None` when some facet does not run from one circle to one other, or the rows do
+/// not follow each other from one end to another (they fork, come apart, or close up as the rows of
+/// a whole ring do).
+#[must_use]
+pub fn stack(
+    facets: impl IntoIterator<Item = [[f64; 3]; 3]>,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+) -> Option<Stack> {
+    let mut found: Vec<Circle> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut span_of: Vec<usize> = Vec::new();
+    for facet in facets {
+        let mut at = [0_usize; 3];
+        for (slot, p) in at.iter_mut().zip(facet) {
+            let (h, r) = meridian(p, origin, axis);
+            let known = found
+                .iter()
+                .position(|&(a, b)| (a - h).abs() <= tol && (b - r).abs() <= tol);
+            *slot = if let Some(known) = known {
+                known
+            } else {
+                if found.len() == MOST_CIRCLES {
+                    return None;
+                }
+                found.push((h, r));
+                found.len() - 1
+            };
+        }
+        let [a, b, c] = at;
+        let span = (a.min(b).min(c), a.max(b).max(c));
+        if span.0 == span.1 || at.iter().any(|&i| i != span.0 && i != span.1) {
+            return None;
+        }
+        let known = spans.iter().position(|&s| s == span).unwrap_or(spans.len());
+        if known == spans.len() {
+            spans.push(span);
+        }
+        span_of.push(known);
+    }
+    if spans.len() + 1 != found.len() {
+        return None;
+    }
+    // from one end, along the rows
+    let rows_at = |c: usize| spans.iter().filter(|s| s.0 == c || s.1 == c).count();
+    let mut at = (0..found.len()).find(|&c| rows_at(c) == 1)?;
+    let mut circles = vec![*found.get(at)?];
+    let mut order: Vec<Option<usize>> = vec![None; spans.len()];
+    for row in 0..spans.len() {
+        let (place, span) = order
+            .iter_mut()
+            .zip(&spans)
+            .find(|(place, span)| place.is_none() && (span.0 == at || span.1 == at))?;
+        *place = Some(row);
+        at = if span.0 == at { span.1 } else { span.0 };
+        circles.push(*found.get(at)?);
+    }
+    let row_of = span_of
+        .into_iter()
+        .map(|s| order.get(s).copied().flatten())
+        .collect::<Option<Vec<usize>>>()?;
+    Some(Stack { circles, row_of })
+}
+
+/// What the rows of a [`Run`] make up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunKind {
+    /// Rows straight on from each other, or one row by itself: a cylinder, a cone or a flat ring.
+    Straight,
+    /// Rows turning by equal angles about one centre: a sphere or torus.
+    Round,
+    /// The flat disc that closes the stack on its axis.
+    End,
+}
+
+/// Rows of a stack next to each other that are one face.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// The rows, by their place in the stack.
+    pub rows: Range<usize>,
+    /// What they make up.
+    pub kind: RunKind,
+}
+
+impl Run {
+    /// The circles that bound its rows, of the stack's `circles`.
+    #[must_use]
+    pub fn circles<'a>(&self, circles: &'a [Circle]) -> &'a [Circle] {
+        circles
+            .get(self.rows.start..=self.rows.end)
+            .unwrap_or_default()
+    }
+}
+
+/// Rows that bend less than this from one to the next (radians) go straight on: half a degree.
+const BEND: f64 = std::f64::consts::PI / 360.0;
+
+/// Rows that bend more than this from one to the next (radians, 63 degrees) are not a round's: one
+/// goes round in six chords or more.
+const SHARPEST: f64 = 1.1;
+
+/// Chords whose lengths are nearer each other than this ratio turn alike on one arc.
+const ALIKE: f64 = 1.02;
+
+/// Bends whose sizes are nearer each other than this ratio are the same bend.
+const SAME_BEND: f64 = 1.1;
+
+/// How two rows meet at the circle they share.
+#[derive(Clone, Copy)]
+enum Joint {
+    Apart,
+    Straight,
+    /// Equal chords, with the bend from one to the other.
+    Alike(f64),
+}
+
+/// The rows between `circles` in the runs that are one face each, in order. Rows of equal chords
+/// that bend alike turn by equal angles about one centre, so they are a round; the others are faces
+/// of their own, but for a row of another length whose circles are on a round beside it (its last
+/// row, cut short).
+///
+/// A row may be as long as those of the round it runs into, and so turn alike with the first of
+/// them. The straight row a round is tangent to bends half as far into it as its rows do from one to
+/// the next, so of two unequal bends beside each other the lesser is such a joint when it is half
+/// the greater; otherwise either could be the round and the answer is `None`. Two rows alone, one of
+/// them along the axis or square to it, are a shaft or a flat face and its chamfer.
+///
+/// `tol` is how well the circles are known.
+#[must_use]
+pub fn runs(circles: &[Circle], tol: f64) -> Option<Vec<Run>> {
+    let steps: Vec<(f64, f64)> = circles
+        .iter()
+        .zip(circles.iter().skip(1))
+        .map(|(a, b)| (b.0 - a.0, b.1 - a.1))
+        .collect();
+    let turns: Vec<f64> = steps
+        .iter()
+        .zip(steps.iter().skip(1))
+        .map(|(a, b)| det::atan2(a.0 * b.1 - a.1 * b.0, a.0 * b.0 + a.1 * b.1))
+        .collect();
+    let slope = |step: &(f64, f64)| det::atan2(step.0.abs(), step.1.abs());
+    // a ball's last row rises to its pole by half the angle it bends at its rim; a flat end not at all
+    let closes = |c: Option<&Circle>, step: Option<&(f64, f64)>, turn: Option<&f64>| {
+        c.is_some_and(|c| c.1 <= tol)
+            && step.is_some_and(|s| slope(s) < turn.map_or(BEND, |t| 0.25 * t.abs()))
+    };
+    let first = closes(circles.first(), steps.first(), turns.first());
+    let last = closes(circles.last(), steps.last(), turns.last());
+    let is_end = |row: usize| (first && row == 0) || (last && row + 1 == steps.len());
+
+    let joints: Vec<Joint> = turns
+        .iter()
+        .zip(steps.iter().zip(steps.iter().skip(1)))
+        .enumerate()
+        .map(|(i, (&turn, (a, b)))| {
+            let (a, b) = (length(*a), length(*b));
+            if is_end(i) || is_end(i + 1) {
+                Joint::Apart
+            } else if turn.abs() < BEND {
+                Joint::Straight
+            } else if turn.abs() <= SHARPEST
+                && ((a - b).abs() <= 2.0 * tol || a.max(b) <= ALIKE * a.min(b))
+            {
+                Joint::Alike(turn)
+            } else {
+                Joint::Apart
+            }
+        })
+        .collect();
+    // a row belongs to one run: where the joints at its two ends disagree, one of them parts it
+    let mut parted = vec![false; joints.len()];
+    for (i, (a, b)) in joints.iter().zip(joints.iter().skip(1)).enumerate() {
+        let part = match (*a, *b) {
+            (Joint::Alike(a), Joint::Alike(b)) => {
+                if a * b < 0.0 {
+                    return None;
+                }
+                let (less, more) = (a.abs().min(b.abs()), a.abs().max(b.abs()));
+                if more <= SAME_BEND * less {
+                    continue;
+                }
+                if (more - 2.0 * less).abs() > 0.2 * less {
+                    return None;
+                }
+                if a.abs() < b.abs() { i } else { i + 1 }
+            }
+            (Joint::Straight, Joint::Alike(_)) => i + 1,
+            (Joint::Alike(_), Joint::Straight) => i,
+            _ => continue,
+        };
+        if let Some(p) = parted.get_mut(part) {
+            *p = true;
+        }
+    }
+
+    let mut out: Vec<Run> = Vec::new();
+    for row in 0..steps.len() {
+        let next = row + 1;
+        let joint = row
+            .checked_sub(1)
+            .filter(|&j| parted.get(j) == Some(&false))
+            .and_then(|j| joints.get(j));
+        let kind = match joint {
+            Some(Joint::Straight) => Some(RunKind::Straight),
+            Some(Joint::Alike(_)) => Some(RunKind::Round),
+            Some(Joint::Apart) | None => None,
+        };
+        match (kind, out.last_mut()) {
+            (Some(kind), Some(run)) if run.rows.len() == 1 || run.kind == kind => {
+                run.rows.end = next;
+                run.kind = kind;
+            }
+            _ => out.push(Run {
+                rows: row..next,
+                kind: if is_end(row) {
+                    RunKind::End
+                } else {
+                    RunKind::Straight
+                },
+            }),
+        }
+    }
+    let level = |row: usize| {
+        steps
+            .get(row)
+            .map(slope)
+            .is_some_and(|s| s < BEND || s > std::f64::consts::FRAC_PI_2 - BEND)
+    };
+    let mut out: Vec<Run> = out
+        .into_iter()
+        .flat_map(|run| {
+            if run.kind == RunKind::Round && run.rows.len() == 2 && run.rows.clone().any(level) {
+                let (start, middle, end) = (run.rows.start, run.rows.start + 1, run.rows.end);
+                [start..middle, middle..end]
+                    .map(|rows| Run {
+                        rows,
+                        kind: RunKind::Straight,
+                    })
+                    .to_vec()
+            } else {
+                vec![run]
+            }
+        })
+        .collect();
+
+    // a single row of another length on a round's own circle, bending the same way, is of it
+    let same_way = |j: usize, k: usize| {
+        turns
+            .get(j)
+            .zip(turns.get(k))
+            .is_some_and(|(a, b)| a * b > 0.0)
+    };
+    let mut i = 0;
+    while let Some(run) = out.get(i).cloned() {
+        if run.kind == RunKind::Round
+            && let Some((centre, radius)) = arc_of(run.circles(circles))
+        {
+            let (start, end) = (run.rows.start, run.rows.end);
+            let on = |r: Option<&Run>, circle: usize| {
+                r.is_some_and(|r| r.kind == RunKind::Straight && r.rows.len() == 1)
+                    && circles
+                        .get(circle)
+                        .is_some_and(|c| (apart(*c, centre) - radius).abs() <= tol)
+            };
+            if let Some(before) = i.checked_sub(1)
+                && start > 0
+                && on(out.get(before), start - 1)
+                && same_way(start - 1, start)
+            {
+                out.remove(before);
+                i = before;
+                if let Some(r) = out.get_mut(i) {
+                    r.rows.start = start - 1;
+                }
+                continue;
+            }
+            if on(out.get(i + 1), end + 1) && end > 1 && same_way(end - 1, end - 2) {
+                out.remove(i + 1);
+                if let Some(r) = out.get_mut(i) {
+                    r.rows.end = end + 1;
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The sphere and the torus through the rows of a round between `circles` (a [`RunKind::Round`]
+/// run's) round the line through `origin` along the unit `axis`: the sphere only where the arc's
+/// centre is on the axis within `tol`, the torus only where it is on the circles' own side of it.
+#[must_use]
+pub fn round_surfaces(
+    circles: &[Circle],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+) -> [Option<Analytic>; 2] {
+    let Some((centre, minor)) = arc_of(circles) else {
+        return [None, None];
+    };
+    let at = along(origin, axis, centre.0);
+    let sphere = (centre.1.abs() <= tol).then(|| {
+        let sum: f64 = circles.iter().map(|&c| apart(c, (centre.0, 0.0))).sum();
+        Analytic::Sphere {
+            center: at,
+            radius: sum / circles.len() as f64,
+        }
+    });
+    let torus = (centre.1 > 0.0).then_some(Analytic::Torus {
+        axis,
+        center: at,
+        major: centre.1,
+        minor,
+    });
+    [sphere, torus]
+}
+
+/// The surface of rows straight on from one circle to another round the line through `origin` along
+/// the unit `axis`: a plane where they are at one height (to half a degree), a cylinder where their
+/// radii are equal within `tol`, else a cone.
+#[must_use]
+pub fn straight_surface(
+    [(h0, r0), (h1, r1)]: [Circle; 2],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+) -> Analytic {
+    let (up, out) = (h1 - h0, r1 - r0);
+    if det::atan2(up.abs(), out.abs()) < BEND {
+        return Analytic::Plane {
+            origin: along(origin, axis, 0.5 * (h0 + h1)),
+            normal: axis,
+        };
+    }
+    if out.abs() <= tol {
+        return Analytic::Cylinder {
+            axis,
+            point: origin,
+            radius: 0.5 * (r0 + r1),
+        };
+    }
+    // the cone widens along its own axis
+    let way = if up * out > 0.0 { 1.0 } else { -1.0 };
+    Analytic::Cone {
+        axis: axis.map(|c| way * c),
+        apex: along(origin, axis, h0 - r0 * up / out),
+        half_angle: det::atan2(out.abs(), up.abs()),
+    }
+}
+
+/// The point `h` along `axis` from `origin`.
+fn along(origin: [f64; 3], axis: [f64; 3], h: f64) -> [f64; 3] {
+    [
+        origin[0] + axis[0] * h,
+        origin[1] + axis[1] * h,
+        origin[2] + axis[2] * h,
+    ]
+}
+
+/// The length of a step in the meridian half-plane.
+fn length(step: (f64, f64)) -> f64 {
+    (step.0 * step.0 + step.1 * step.1).sqrt()
+}
+
+/// How far apart two points of the meridian half-plane are.
+fn apart(a: Circle, b: Circle) -> f64 {
+    length((a.0 - b.0, a.1 - b.1))
+}
+
+/// The centre and radius of the arc through the first, the middle and the last of `circles`, in the
+/// meridian half-plane; `None` when they are on one line.
+fn arc_of(circles: &[Circle]) -> Option<(Circle, f64)> {
+    let a = *circles.first()?;
+    let b = *circles.get(circles.len() / 2)?;
+    let c = *circles.last()?;
+    let (u, v) = ((b.0 - a.0, b.1 - a.1), (c.0 - a.0, c.1 - a.1));
+    let twice = 2.0 * (u.0 * v.1 - u.1 * v.0);
+    let (uu, vv) = (u.0 * u.0 + u.1 * u.1, v.0 * v.0 + v.1 * v.1);
+    let to = ((v.1 * uu - u.1 * vv) / twice, (u.0 * vv - v.0 * uu) / twice);
+    let radius = length(to);
+    (radius.is_finite() && radius > 0.0).then_some(((a.0 + to.0, a.1 + to.1), radius))
+}
+
+/// The chord of an arc of `radius` that turns twice `half_turn`.
+#[must_use]
+pub fn chord(half_turn: f64, radius: f64) -> f64 {
+    2.0 * radius * det::sin(half_turn)
+}
+
+/// How far an arc of `radius` that turns twice `half_turn` stands off the middle of its chord.
+#[must_use]
+pub fn rise(half_turn: f64, radius: f64) -> f64 {
+    // 1 - cos, without the cancellation for a small turn
+    let s = det::sin(0.5 * half_turn);
+    2.0 * radius * s * s
+}
+
+/// Half the turn of an arc of `radius` that stands off its chord as far as an arc of radius `at`
+/// turning twice `half_turn` does ([`rise`]): the row a mesher holding one chord height makes along
+/// an arc of `radius`, where its step round a circle of radius `at` is twice `half_turn`.
+#[must_use]
+pub fn turn_rising_alike(half_turn: f64, at: f64, radius: f64) -> f64 {
+    let s = det::sin(0.5 * half_turn) * (at / radius).sqrt();
+    2.0 * det::asin(s.min(1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +807,194 @@ mod tests {
         assert!((step - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
         let slant = [[5.0, 0.0, 0.0], [0.0, 4.0, 1.0], [3.0, 0.0, 2.0]];
         assert!(half_step([slant], origin, axis, 1e-9).is_none());
+    }
+
+    /// The circles of a shaft of radius 20 and length 10 with a round of radius 7 at its end, in
+    /// `n` equal rows of a quarter turn, and the flat end's centre.
+    fn shaft(n: u32) -> Vec<Circle> {
+        let mut circles = vec![(0.0, 20.0)];
+        for i in 0..=n {
+            let a = std::f64::consts::FRAC_PI_2 * f64::from(i) / f64::from(n);
+            circles.push((10.0 + 7.0 * det::sin(a), 13.0 + 7.0 * det::cos(a)));
+        }
+        circles.push((17.0, 0.0));
+        circles
+    }
+
+    fn kinds(circles: &[Circle]) -> Vec<(Range<usize>, RunKind)> {
+        let runs = runs(circles, 1e-6).unwrap();
+        runs.into_iter().map(|r| (r.rows, r.kind)).collect()
+    }
+
+    /// A quarter round in 2, 3 or 4 rows is one run, whichever end the stack starts at. In one row
+    /// (a chord of 9.90 at 45 degrees) nothing tells it from a chamfer, though the shaft beside it
+    /// is as long as the chord within 2 %.
+    #[test]
+    fn the_rows_of_a_round_are_one_run_beside_their_shaft() {
+        use RunKind::{End, Round, Straight};
+        for n in 2..=4 {
+            let mut circles = shaft(n);
+            let (end, all) = (n as usize + 1, n as usize + 2);
+            let want = [(0..1, Straight), (1..end, Round), (end..all, End)];
+            assert_eq!(kinds(&circles), want);
+            circles.reverse();
+            let want = [(0..1, End), (1..end, Round), (end..all, Straight)];
+            assert_eq!(kinds(&circles), want);
+        }
+        let want = [(0..1, Straight), (1..2, Straight), (2..3, End)];
+        assert_eq!(kinds(&shaft(1)), want);
+    }
+
+    /// The shaft as long as the round's rows, 14 sin(22.5 deg) = 5.3576: it bends 22.5 degrees into
+    /// the round, half the 45 its rows bend, so it is the shaft. A row bending 33.75 degrees into two
+    /// that bend 45, all of one length, could be of either round; rows bending there and back too.
+    #[test]
+    fn a_shaft_as_long_as_the_rows_is_told_by_its_bend() {
+        let mut circles = shaft(2);
+        circles[0].0 = 10.0 - 14.0 * det::sin(std::f64::consts::FRAC_PI_8);
+        assert_eq!(
+            kinds(&circles)[..2],
+            [(0..1, RunKind::Straight), (1..3, RunKind::Round)]
+        );
+        let walk = |degrees: [f64; 3]| {
+            let mut at = (0.0, 50.0);
+            let mut circles = vec![at];
+            for d in degrees {
+                let (s, c) = det::sin_cos(d.to_radians());
+                at = (at.0 + 5.0 * c, at.1 - 5.0 * s);
+                circles.push(at);
+            }
+            circles
+        };
+        assert!(runs(&walk([5.0, 38.75, 83.75]), 1e-6).is_none());
+        assert!(runs(&walk([5.0, 50.0, 5.0]), 1e-6).is_none());
+    }
+
+    /// Rows turning 30, 30 and 10 degrees on one circle are one round, its last row cut short; a
+    /// ball's fan at its pole, 15 degrees after a row of 15, is of the ball and no flat end.
+    #[test]
+    fn a_short_last_row_and_a_pole_are_of_their_round() {
+        let on = |degrees: &[f64]| -> Vec<Circle> {
+            let at = |d: &f64| det::sin_cos(d.to_radians());
+            degrees
+                .iter()
+                .map(at)
+                .map(|(s, c)| (9.0 * s, 9.0 * c))
+                .collect()
+        };
+        assert_eq!(
+            kinds(&on(&[5.0, 35.0, 65.0, 75.0])),
+            [(0..3, RunKind::Round)]
+        );
+        assert_eq!(
+            kinds(&on(&[75.0, 65.0, 35.0, 5.0])),
+            [(0..3, RunKind::Round)]
+        );
+        assert_eq!(kinds(&on(&[60.0, 75.0, 90.0])), [(0..2, RunKind::Round)]);
+    }
+
+    /// Two rows of facets up z, given out of order: circles (0, 2), (3, 2), (5, 1). A facet with
+    /// corners on all three is in no row.
+    #[test]
+    fn facets_are_stacked_in_rows() {
+        let at = |h: f64, r: f64, turned: bool| if turned { [0.0, r, h] } else { [r, 0.0, h] };
+        let upper = [at(3.0, 2.0, false), at(3.0, 2.0, true), at(5.0, 1.0, true)];
+        let lower = [at(0.0, 2.0, false), at(0.0, 2.0, true), at(3.0, 2.0, true)];
+        let (origin, axis) = ([0.0; 3], [0.0, 0.0, 1.0]);
+        let stacked = stack([upper, lower, upper], origin, axis, 1e-9).unwrap();
+        // the walk starts at the first circle met that one row alone ends at: (5, 1)
+        assert_eq!(stacked.circles, [(5.0, 1.0), (3.0, 2.0), (0.0, 2.0)]);
+        assert_eq!(stacked.row_of, [0, 1, 0]);
+        let across = [at(0.0, 2.0, false), at(3.0, 2.0, true), at(5.0, 1.0, true)];
+        assert!(stack([upper, lower, across], origin, axis, 1e-9).is_none());
+        assert!(stack([], origin, axis, 1e-9).is_none());
+    }
+
+    /// The shaft's round is the torus of radii 13 and 7 at height 10; the circles (3, 4), (4, 3) and
+    /// (5, 0) are on the sphere of radius 5. From (0, 2) to (2, 4) is a cone at 45 degrees from an
+    /// apex at height -2, and the same the other way up opens downwards.
+    #[test]
+    fn the_surfaces_of_runs() {
+        let (origin, axis) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let circles = shaft(2);
+        let [sphere, torus] = round_surfaces(&circles[1..4], origin, axis, 0.05);
+        assert!(sphere.is_none());
+        let Some(Analytic::Torus {
+            center,
+            major,
+            minor,
+            ..
+        }) = torus
+        else {
+            panic!("{torus:?}")
+        };
+        assert!((center[2] - 10.0).abs() < 1e-9 && (center[0] - 1.0).abs() < 1e-12);
+        assert!((major - 13.0).abs() < 1e-9 && (minor - 7.0).abs() < 1e-9);
+        let ball = [(3.0, 4.0), (4.0, 3.0), (5.0, 0.0)];
+        let [Some(Analytic::Sphere { center, radius }), _] =
+            round_surfaces(&ball, origin, axis, 0.05)
+        else {
+            panic!("no sphere")
+        };
+        assert!(center[2].abs() < 1e-9 && (radius - 5.0).abs() < 1e-9);
+        for (circles, apex, up) in [
+            ([(0.0, 2.0), (2.0, 4.0)], -2.0, 1.0),
+            ([(0.0, 4.0), (2.0, 2.0)], 4.0, -1.0),
+        ] {
+            let cone = straight_surface(circles, origin, axis, 0.05);
+            let Analytic::Cone {
+                axis: a,
+                apex: p,
+                half_angle,
+            } = cone
+            else {
+                panic!("{cone:?}")
+            };
+            assert!((p[2] - apex).abs() < 1e-12 && (a[2] - up).abs() < 1e-12);
+            assert!((half_angle - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+            assert!(cone.signed_distance([1.0 + circles[1].1, 0.0, 2.0]).abs() < 1e-12);
+        }
+        let flat = straight_surface([(5.0, 1.0), (5.0, 4.0)], origin, axis, 0.05);
+        assert!(matches!(flat, Analytic::Plane { .. }));
+        let wall = straight_surface([(5.0, 4.0), (9.0, 4.0)], origin, axis, 0.05);
+        assert!(matches!(wall, Analytic::Cylinder { radius, .. } if radius == 4.0));
+    }
+
+    /// Two rows of four facets round z between circles of radius 3, 2, and 1 at heights 0, 1, and 3. The
+    /// steps round, a quarter turn each, bend far more than the rim between the rows. A facet
+    /// across both rows, a fourth circle, or one row alone is no two rows.
+    #[test]
+    fn two_rows_are_told_by_their_circles() {
+        let (origin, axis) = ([0.0; 3], [0.0, 0.0, 1.0]);
+        let quarter = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+        let at = |(h, r): (f64, f64), k: usize| [r * quarter[k % 4][0], r * quarter[k % 4][1], h];
+        let circles = [(0.0, 3.0), (1.0, 2.0), (3.0, 1.0), (4.0, 3.0)];
+        let mut facets = Vec::new();
+        for k in 0..4 {
+            facets.push([at(circles[0], k), at(circles[0], k + 1), at(circles[1], k)]);
+            facets.push([at(circles[1], k), at(circles[1], k + 1), at(circles[2], k)]);
+        }
+        let rows = |facets: &[[[f64; 3]; 3]]| two_rows(facets.iter().copied(), origin, axis, 1e-9);
+        assert_eq!(rows(&facets), Some([vec![0, 2, 4, 6], vec![1, 3, 5, 7]]));
+        assert_eq!(rows(&facets[..1]), None);
+        for third in [circles[2], circles[3]] {
+            let mut more = facets.clone();
+            more.push([at(circles[0], 0), at(circles[1], 0), at(third, 0)]);
+            assert_eq!(rows(&more), None);
+        }
+    }
+
+    /// An arc of radius 5 turning 2 asin(3/5) has the chord 6 and stands 5 - 4 off its middle. One of
+    /// radius 10 standing 1 off as well has half its turn at acos(9/10), and one of radius 0.4 can
+    /// not stand that far off: its turn is taken as whole.
+    #[test]
+    fn the_chord_and_the_rise_of_an_arc() {
+        let half = det::asin(0.6);
+        assert!((chord(half, 5.0) - 6.0).abs() < 1e-12);
+        assert!((rise(half, 5.0) - 1.0).abs() < 1e-12);
+        let alike = turn_rising_alike(half, 5.0, 10.0);
+        assert!((alike - det::acos(0.9)).abs() < 1e-12);
+        assert!((rise(alike, 10.0) - 1.0).abs() < 1e-12);
+        assert!((turn_rising_alike(half, 5.0, 0.4) - std::f64::consts::PI).abs() < 1e-12);
     }
 }

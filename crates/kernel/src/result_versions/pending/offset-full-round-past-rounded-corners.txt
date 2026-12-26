@@ -1,1 +1,0 @@
-offset: a full round of a thin curved rim past rounded corners is put back whole (#36152)
