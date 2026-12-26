@@ -77,6 +77,13 @@ impl Map {
         [a[0] * u + a[1] * v + self.t[0], b[0] * u + b[1] * v + self.t[1]]
     }
 
+    /// The map to `surface`'s parameters in a file whose length unit is `mm` millimetres.
+    fn in_unit(self, surface: &Surface, mm: f64) -> Self {
+        let [u, v] = super::uv_lengths(surface).map(|length| if length { mm } else { 1.0 });
+        let [a, b] = self.m;
+        Self { m: [a.map(|x| x / u), b.map(|x| x / v)], t: [self.t[0] / u, self.t[1] / v] }
+    }
+
     /// The record's natural normal is the STEP surface's (both are ∂S/∂u × ∂S/∂v, so they differ
     /// by the sign of the map's determinant).
     pub fn keeps_normal(&self) -> bool {
@@ -812,7 +819,8 @@ impl BrepWriter<'_, '_, '_> {
                 return Err(format!("face {}: loop {} is no edge loop", u.face, u.r#loop));
             };
             let used = edges.get(u.position as usize).ok_or_else(|| format!("face {}: no use at {}", u.face, u.position))?;
-            let (_, map) = self.surface(u.face)?;
+            let (surface, map) = self.surface(u.face)?;
+            let map = map.in_unit(&surface, self.g.mm());
             pcurves.push((u.face, pcurve(&used.pcurve, map)?));
         }
         if pcurves.is_empty() {

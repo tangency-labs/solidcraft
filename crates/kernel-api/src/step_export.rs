@@ -5,6 +5,7 @@
 //! pattern size counts ([`RoundFeature`]). The kernel writes the entities; which
 //! annotation becomes which record is decided above it.
 
+pub use solidcore_record::step::length_unit::LengthUnit;
 pub use solidcore_record::step::protocol::Ap242Edition;
 
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts
@@ -72,6 +73,8 @@ pub struct StepHeader {
     pub description: String,
     /// The AP242 edition a STEP file declares (IGES has none).
     pub edition: Ap242Edition,
+    /// The unit a STEP file states its lengths in (an IGES file is in millimetres).
+    pub length_unit: LengthUnit,
 }
 
 /// STEP text and the exact written identity of each input body's faces.

@@ -19,7 +19,7 @@ pub use pmi::{
 pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
 pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
-pub use solidcraft_kernel_api::step_export::{Ap242Edition, StepExport, StepHeader};
+pub use solidcraft_kernel_api::step_export::{Ap242Edition, LengthUnit, StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -34,6 +34,7 @@ fn product_header(h: &StepHeader) -> product::Header {
         preprocessor_version: product::PREPROCESSOR.into(),
         originating_system: "SolidCraft".into(),
         edition: h.edition,
+        length_unit: h.length_unit,
     }
 }
 
@@ -170,6 +171,75 @@ mod tests {
             let matches: Vec<_> = read.face_origin.iter().enumerate().filter(|(_, id)| **id == ids[index]).collect();
             assert_eq!(matches.len(), 1, "one imported face for each box face");
             assert!(read.body.point_lies_on_face(matches[0].0, center, 1e-8).unwrap().is_some(), "{source:?} at {center:?}");
+        }
+    }
+
+    /// #34015: a file in any unit reads back as the same body. The block is the issue's: 60 × 40 × 25
+    /// less a hole of radius 5 through it, 60000 − 625π mm³. The others have every kind of face
+    /// written: a ball, a cone, a ring, a slanted cut (an ellipse) and a hole across a cylinder (a
+    /// spline edge), with volumes by hand where there is a formula.
+    #[test]
+    fn every_length_unit_reads_back_as_the_same_body() {
+        use std::f64::consts::PI;
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+        let block = cut(&block, &crate::cylinder(Vec3::new(30.0, 20.0, -5.0), Vec3::Z, 5.0, 35.0).unwrap());
+        let rod = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
+        let drilled = cut(&rod, &crate::cylinder(Vec3::new(-20.0, 0.0, 20.0), Vec3::X, 4.0, 40.0).unwrap());
+        // Radius 10 at the foot and 4 at the top, 15 up.
+        let cone = crate::build::revolve_about_axis(Vec3::ZERO, -Vec3::Z, &[[0.0, 0.0], [10.0, 0.0], [4.0, 15.0], [0.0, 15.0]]).remove(0);
+        // Cut through the axis at 20, so what one side is short of the other has over.
+        let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: *Vec3::new(1.0, 0.0, 0.5).unit().unwrap(), y: Vec3::Y };
+        let slanted = crate::half_space_part(&rod, &slant, false).unwrap().unwrap();
+        let bodies = [
+            ("block", block, Some(60_000.0 - 625.0 * PI)),
+            ("ball", crate::sphere(Vec3::new(3.0, 4.0, 5.0), 12.5).unwrap(), Some(4.0 / 3.0 * PI * 12.5_f64.det_powi(3))),
+            ("cone", cone, Some(PI * 15.0 / 3.0 * (100.0 + 40.0 + 16.0))),
+            ("slanted rod", slanted, Some(2000.0 * PI)),
+            ("ring", crate::torus(Vec3::ZERO, 20.0, 5.0).unwrap(), Some(2.0 * PI * PI * 20.0 * 25.0)),
+            ("drilled rod", drilled, None),
+        ];
+        for (name, body, volume) in &bodies {
+            let was = crate::measure(body).unwrap();
+            for unit in LengthUnit::ALL {
+                let header = StepHeader { length_unit: unit, ..Default::default() };
+                let text = step_export_bodies(&[ExportBody { name: "Part".into(), body, color: None }], &header).unwrap();
+                let read = crate::step_import(&text).unwrap();
+                assert!(read.warnings.is_empty(), "{name} {unit:?}: {:?}", read.warnings);
+                assert_eq!(read.bodies.len(), 1, "{name} {unit:?}");
+                assert!(read.bodies[0].closed && read.bodies[0].refused.is_none(), "{name} {unit:?}");
+                let m = crate::measure(&read.bodies[0].body).unwrap();
+                let want = volume.unwrap_or(was.volume);
+                assert!((m.volume - want).abs() < 1e-7 * want, "{name} {unit:?}: volume {} for {want}", m.volume);
+                assert!((m.area - was.area).abs() < 1e-7 * was.area, "{name} {unit:?}: area {} for {}", m.area, was.area);
+                assert_eq!(m.faces, was.faces, "{name} {unit:?}");
+            }
+        }
+    }
+
+    /// #34015: where a part is placed is a length too. A cube 100 mm along x and turned a quarter
+    /// turn about z, written in feet, is read where it was.
+    #[test]
+    fn a_placement_is_written_in_the_files_unit() {
+        let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 5.0, -7.0, 1.0]];
+        let part =
+            |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+        let products = [
+            part("Root", vec![], vec![(1, turned, "Cube:1".into())]),
+            part("Cube", vec![ExportBody { name: "Cube".into(), body: &cube, color: None }], vec![]),
+        ];
+        let placed = |unit| {
+            let text = step_export_products(&products, 0, &StepHeader { length_unit: unit, ..Default::default() }).unwrap();
+            let read = crate::step_import(&text).unwrap();
+            assert_eq!((read.bodies.len(), read.warnings.len()), (1, 0), "{unit:?}: {:?}", read.warnings);
+            let b = read.bodies[0].body.exact_bounds().unwrap();
+            [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+        };
+        for unit in LengthUnit::ALL {
+            let got = placed(unit);
+            let want = [80.0, 5.0, -7.0, 100.0, 15.0, 23.0];
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{unit:?}: {got:?}");
         }
     }
 

@@ -1042,7 +1042,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
                 crate::dialogs::cancel(app);
             }
             app.dialog = Some(crate::dialogs::Dialog::new(
-                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app), edition: 0 },
+                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app), edition: 0, unit: 0 },
                 Vec::new(),
             ));
         }
@@ -1345,10 +1345,11 @@ fn step_pmi_default(app: &SolveApp) -> bool {
 const STEP_EDITIONS: [u8; 3] = [1, 3, 4];
 
 /// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, and a later
-/// AP242 `edition` (an index into [`STEP_EDITIONS`]). Leave the user's usual writer and assembly
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]) or another length `unit` (an index into
+/// `LengthUnit::ALL`, millimetres first). Leave the user's usual writer and assembly
 /// structure alone when the options are as they start.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize) {
-    if !named_selections && !pmi && edition == 0 {
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, unit: usize) {
+    if !named_selections && !pmi && edition == 0 && unit == 0 {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
@@ -1357,6 +1358,9 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
             let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
             if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
                 params["ap242_edition"] = json!(edition);
+            }
+            if let Some(unit) = solidcraft_kernel::LengthUnit::ALL.get(unit).filter(|_| unit > 0) {
+                params["units"] = json!(unit.symbol());
             }
             if named_selections {
                 params["named_selections"] = json!(true);
@@ -4748,6 +4752,41 @@ mod header_report_tests {
         for (edition, declared) in [("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"), ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }")] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
+    /// #34015: STEP options › Length unit: as it starts the file is the one the plain STEP… row
+    /// writes; another unit is what the file is then written in, with the box the same size.
+    #[test]
+    fn step_options_choose_the_length_unit_of_the_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("block.step");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        run_file_row(&mut h.app, "file.export_step");
+        h.settle();
+        let plain = std::fs::read_to_string(&path).unwrap();
+        for unit in [None, Some("cm"), Some("m"), Some("in"), Some("ft")] {
+            run_file_row(&mut h.app, "export_step_options");
+            h.frames(3);
+            if let Some(unit) = unit {
+                h.step(&json!({"click":{"handle":"dialog:step:unit"}})).unwrap();
+                h.frames(2);
+                h.step(&json!({"click":{"handle":format!("dialog:Length unit:step_export.unit_{unit}")}})).unwrap();
+                h.frames(2);
+            }
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text == plain, unit.is_none(), "{unit:?}");
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('INCH'"), unit == Some("in"));
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('FOOT'"), unit == Some("ft"));
+            let read = solidcraft_kernel::step_import(&text).unwrap();
+            let volume = solidcraft_kernel::measure(&read.bodies[0].body).unwrap().volume;
+            assert!((volume - 12_000.0).abs() < 1e-3, "{unit:?}: {volume}");
         }
     }
 
