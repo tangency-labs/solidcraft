@@ -3257,6 +3257,117 @@ pub(super) fn lifted_bezier_block(lift: f64) -> String {
         .collect()
 }
 
+/// A cylinder of radius 5 mm, 10 mm high, in a file accurate to 1e-6 mm, whose wall is `off` mm
+/// wider than its two rims.
+fn cylinder_wider_than_its_rims(off: f64) -> String {
+    let mut s = String::from(HEAD);
+    s += "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=CARTESIAN_POINT('',(0.,0.,10.));\n#3=DIRECTION('',(0.,0.,1.));\n#4=DIRECTION('',(1.,0.,0.));\n";
+    s += "#5=DIRECTION('',(0.,0.,-1.));\n#6=AXIS2_PLACEMENT_3D('',#1,#3,#4);\n#7=AXIS2_PLACEMENT_3D('',#2,#3,#4);\n";
+    s += "#8=AXIS2_PLACEMENT_3D('',#1,#5,#4);\n#9=CIRCLE('',#6,5.);\n#10=CIRCLE('',#7,5.);\n#11=CARTESIAN_POINT('',(5.,0.,0.));\n";
+    s += "#12=CARTESIAN_POINT('',(5.,0.,10.));\n#13=VERTEX_POINT('',#11);\n#14=VERTEX_POINT('',#12);\n#15=EDGE_CURVE('',#13,#13,#9,.T.);\n";
+    s += "#16=EDGE_CURVE('',#14,#14,#10,.T.);\n#17=VECTOR('',#3,1.);\n#18=LINE('',#11,#17);\n#19=EDGE_CURVE('',#13,#14,#18,.T.);\n";
+    // The wall, round the bottom rim, up the seam, back round the top rim and down the seam.
+    s += "#30=ORIENTED_EDGE('',*,*,#15,.T.);\n#31=ORIENTED_EDGE('',*,*,#19,.T.);\n#32=ORIENTED_EDGE('',*,*,#16,.F.);\n";
+    s += "#33=ORIENTED_EDGE('',*,*,#19,.F.);\n#34=EDGE_LOOP('',(#30,#31,#32,#33));\n#35=FACE_OUTER_BOUND('',#34,.T.);\n";
+    s += &format!("#36=CYLINDRICAL_SURFACE('',#6,{:.17E});\n#37=ADVANCED_FACE('',(#35),#36,.T.);\n", 5.0 + off);
+    // The bottom and the top.
+    for (k, edge, sense, axes) in [(40, 15, ".F.", 8), (50, 16, ".T.", 7)] {
+        s += &format!("#{k}=ORIENTED_EDGE('',*,*,#{edge},{sense});\n#{}=EDGE_LOOP('',(#{k}));\n", k + 1);
+        s += &format!("#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=PLANE('',#{axes});\n", k + 2, k + 1, k + 3);
+        s += &format!("#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", k + 4, k + 2, k + 3);
+    }
+    s += "#60=CLOSED_SHELL('',(#37,#44,#54));\n#61=MANIFOLD_SOLID_BREP('part',#60);\n#62=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#61),#100);\n";
+    s += &context(100, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    s += TAIL;
+    s
+}
+
+/// [`bezier_block`] (split at 1 µm) with the top's edge from (0, 0, 10) to (20, 0, 10) bowed `off`
+/// mm above the flat top at its middle, its ends on it: a cubic whose control points stand
+/// (0, h, h, 0) above it is 3/4 h above it at its middle. The wall y = 0 holds the bowed edge.
+fn block_with_an_edge_bowed_off_its_top(off: f64) -> String {
+    let z = 10.0 + off * 4.0 / 3.0;
+    bezier_block("20.", 1e-3)
+        .lines()
+        .map(|l| match l.rsplit_once(',') {
+            Some((head, _)) if ["#1041=", "#1042="].iter().any(|p| l.starts_with(p)) => format!("{head},{z:.17E}));\n"),
+            _ => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// The one body of the STEP file `text`, which the import's check passes.
+fn accepted_part(text: &str) -> Body {
+    let mut imp = step_import(text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", imp.warnings);
+    imp.bodies.remove(0).body
+}
+
+/// #39712: a fillet or chamfer that fails on an edge the file leaves off its faces names that
+/// edge, how far apart it may be, and what to change. The import takes these parts, so nothing
+/// else said that the file is the reason.
+#[test]
+fn a_blend_that_fails_on_a_loose_imported_edge_names_the_edge_and_the_file() {
+    let rim = [Vec3::new(-5.0, 0.0, 0.0)];
+    let off = 2e-4;
+    let loose = accepted_part(&cylinder_wider_than_its_rims(off));
+    let start = "the edge at (-5.000, 0.000, 0.000) meets its faces only to within ";
+    for (what, made) in [("fillet", fillet(&loose, &rim, 0.5)), ("chamfer", crate::chamfer(&loose, &rim, 0.5))] {
+        let said = made.unwrap_err().to_string();
+        assert_eq!(said.matches("meets its faces only to within").count(), 1, "{what}: {said}");
+        let (_, rest) = said.split_once(start).unwrap_or_else(|| panic!("{what}: {said}"));
+        // The edge's tolerance holds the whole gap, and stays under the 1000 times 1e-6 mm the import's check takes.
+        let (within, rest) = rest.split_once(" mm, in a part accurate to 0.000001 mm").unwrap_or_else(|| panic!("{what}: {said}"));
+        let within: f64 = within.parse().unwrap();
+        assert!(within >= off && within < 1e-3, "{what}: {within}");
+        assert!(rest.contains("rebuild the faces at that edge in the program that made the file"), "{what}: {said}");
+    }
+    // A gap of ten times the file's accuracy stops neither.
+    let near = accepted_part(&cylinder_wider_than_its_rims(1e-5));
+    assert!(fillet(&near, &rim, 0.5).is_ok() && crate::chamfer(&near, &rim, 0.5).is_ok());
+    // Faces not known to come from a file are not put down to one.
+    let said = fillet(&loose.with_face_sources(None), &rim, 0.5).unwrap_err().to_string();
+    assert!(!said.contains("meets its faces"), "{said}");
+}
+
+/// #39712: a fillet on an exact edge that ends where a loose one does names the loose one.
+#[test]
+fn a_blend_that_fails_beside_a_loose_imported_edge_names_that_edge() {
+    let part = accepted_part(&block_with_an_edge_bowed_off_its_top(2e-4));
+    let said = fillet(&part, &[Vec3::new(0.0, 0.0, 5.0)], 1.0).unwrap_err().to_string();
+    assert!(said.contains("the edge at (10.000, 0.000, 10.000) meets its faces only to within "), "{said}");
+    // An edge that meets no loose one is rounded: 20 mm along, less the corner's 1 - pi/4 mm² outside the round.
+    let rounded = fillet(&part, &[Vec3::new(10.0, 30.0, 0.0)], 1.0).unwrap();
+    let want = 6000.0 - 20.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    // The bow adds at most its height over the 20 × 30 mm top.
+    assert!((measure(&rounded).unwrap().volume - want).abs() < 600.0 * 2e-4, "{want}");
+}
+
+/// #39712: the fillet of an edge 300 times the file's accuracy off its face is built, and the
+/// check of the feature's result refuses it for the edges' tolerances: that refusal names the edge
+/// too, whether the check runs at the feature's end or with the step. The part is as an import first
+/// shows it: once its own check has healed it, the fillet fails before there is a result to check.
+#[test]
+fn a_blend_refused_for_a_loose_edges_tolerance_names_the_edge() {
+    use crate::validation::{Validation, check_kept, validating};
+    let part = step_import_unchecked(&block_with_an_edge_bowed_off_its_top(3e-4)).unwrap().bodies.remove(0).body;
+    let edge = [Vec3::new(10.0, 0.0, 10.0)];
+    let (kept, deferred) = validating(Validation::EachFeature, || fillet(&part, &edge, 1.0));
+    assert!(deferred);
+    let at_the_end = check_kept(&kept.unwrap()).unwrap_err().to_string();
+    let with_the_step = validating(Validation::EachStep, || fillet(&part, &edge, 1.0)).0.unwrap_err().to_string();
+    for said in [at_the_end, with_the_step] {
+        assert!(said.contains("SmBrep::Test #59 Tolerance"), "{said}");
+        assert_eq!(said.matches("the edge at (10.000, 0.000, 10.000) meets its faces only to within ").count(), 1, "{said}");
+    }
+    // Faces not known to come from a file are not put down to one.
+    let made_here = part.with_face_sources(None);
+    let (kept, _) = validating(Validation::EachFeature, || fillet(&made_here, &edge, 1.0));
+    let said = check_kept(&kept.unwrap()).unwrap_err().to_string();
+    assert!(said.contains("SmBrep::Test #59 Tolerance") && !said.contains("meets its faces"), "{said}");
+}
+
 /// A tetrahedron whose spline face's control net steps back 0.5 µm along each of its sides
 /// (tests/step-regressions/net_steps_back_within_tolerance.step): the steps are taken out when it
 /// is read, so SMLib's check takes the part. As written the check failed it on "Bad NonMonotonic

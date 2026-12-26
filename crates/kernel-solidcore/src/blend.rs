@@ -3377,6 +3377,114 @@ pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelErr
     crate::failure::and_said(e, &why)
 }
 
+/// [`noting_continuation`], then [`noting_loose_edge`]: what may be behind a blend's failure `e`
+/// on exactly `edges` of `body`, `sizes` its radii or distances, asked only once it has failed.
+pub(crate) fn noting_causes(e: KernelError, body: &Body, edges: &[usize], hidden: &[bool], sizes: &[f64]) -> KernelError {
+    noting_loose_edge(noting_continuation(e, body, edges, hidden), body, edges, sizes)
+}
+
+/// How many times the body's tolerance an imported edge's own has to be before a failed blend of
+/// any size is put down to it ([`noting_loose_edge`]). Measured on a cylinder wider than its rims
+/// and a block with a bowed edge, in files accurate to 1e-7 to 1e-4 mm: chamfers began to fail at
+/// a gap of 60 to 90 times that, fillets later, and the STEP reader gives an edge two to three
+/// times its gap as its tolerance.
+const LOOSE_IMPORTED_EDGE: f64 = 130.0;
+
+/// The part of a blend's size an imported edge's tolerance has to pass to be behind its failure
+/// though it is under [`LOOSE_IMPORTED_EDGE`]. Measured on the same parts with sizes of 0.05 to
+/// 2 mm in coarser files: blends began to fail at a gap of 2.5 % of the size, two to three times
+/// that as the edge's tolerance.
+const LOOSE_FOR_SIZE: f64 = 0.04;
+
+/// How many times the body's tolerance an edge's has to be to count as off its faces at all: at
+/// less, the gap is about what the file says it is accurate to. For an edge the picked one meets
+/// at a corner this is enough: the blend ends on it, and on the measured block rounds of 8 mm
+/// began to fail beside an edge bowed 3 times the file's accuracy, rounds of 1 mm at 20 times.
+const OFF_ITS_FACES: f64 = 5.0;
+
+/// A blend's failure `e` on `edges` of `body` (the record's) with `sizes` (its radii or
+/// distances), naming the loosest imported edge among them where it is loose enough to stop a
+/// blend ([`LOOSE_IMPORTED_EDGE`], [`LOOSE_FOR_SIZE`]), or else among those they meet at a corner
+/// ([`OFF_ITS_FACES`]; #39712), a face's own seam aside: the import takes such an edge and most
+/// operations work on it, but a blend trims both faces back to it and can find them apart. A
+/// closer edge is not named: the blend failed for something else. Only a failure of the operation
+/// gets the note: a refusal (too large, not blendable) names its own reason. An edge counts as
+/// imported where every face beside it is ([`crate::FaceSource::Imported`]); a step that keeps no
+/// sources, as a blend does, leaves none to name.
+pub(crate) fn noting_loose_edge(e: KernelError, body: &Body, edges: &[usize], sizes: &[f64]) -> KernelError {
+    if !matches!(e, KernelError::Failed(_) | KernelError::Wrapper { .. }) || e.to_string().contains(LOOSE_EDGE) {
+        return e;
+    }
+    match loose_imported_edge(body, edges, sizes) {
+        Some((at, tolerance)) => crate::failure::and_said(e, &format!(" ({})", loose_edge_note(at, tolerance, body.tolerance()))),
+        None => e,
+    }
+}
+
+/// The edge [`noting_loose_edge`] names: a point on it and its tolerance (mm).
+fn loose_imported_edge(body: &Body, edges: &[usize], sizes: &[f64]) -> Option<(Vec3, f64)> {
+    let sources = body.face_sources()?;
+    let rec = crate::native::shared_brep_record(body).ok()?;
+    let over = loose_over(rec.tolerance, sizes);
+    let corners: BTreeSet<u32> = edges.iter().filter_map(|&e| rec.edges.get(e)).flat_map(|e| e.vertices).collect();
+    let (edge, tolerance) = loosest_imported_edge(&rec, sources, over, |i, _| edges.contains(&i)).or_else(|| {
+        let seam = |e: &solidcore_record::brep::Edge| e.uses.windows(2).all(|u| matches!(u, [a, b] if a.face == b.face));
+        let beside = |i: usize, e: &solidcore_record::brep::Edge| !edges.contains(&i) && !seam(e) && e.vertices.iter().any(|v| corners.contains(v));
+        loosest_imported_edge(&rec, sources, OFF_ITS_FACES * rec.tolerance, beside)
+    })?;
+    Some((edge_point(body, edge)?, tolerance))
+}
+
+/// The tolerance (mm) a picked edge has to pass to be behind the failure of its blend with `sizes`
+/// on a body of tolerance `body`.
+fn loose_over(body: f64, sizes: &[f64]) -> f64 {
+    let smallest = sizes.iter().copied().filter(|s| *s > 0.0).fold(f64::INFINITY, f64::min);
+    (LOOSE_IMPORTED_EDGE * body).min((LOOSE_FOR_SIZE * smallest).max(OFF_ITS_FACES * body))
+}
+
+/// The loosest edge of `rec` that `wanted` takes, between imported faces only (`sources`, one per
+/// face of `rec`) and with a tolerance of more than `over` mm, with that tolerance.
+pub(crate) fn loosest_imported_edge(
+    rec: &Brep,
+    sources: &[Option<crate::FaceSource>],
+    over: f64,
+    wanted: impl Fn(usize, &solidcore_record::brep::Edge) -> bool,
+) -> Option<(usize, f64)> {
+    let imported = |face: u32| matches!(sources.get(face as usize), Some(Some(crate::FaceSource::Imported { .. })));
+    rec.edges
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| e.tolerance > over && !e.uses.is_empty() && e.uses.iter().all(|u| imported(u.face)) && wanted(*i, e))
+        .map(|(i, e)| (i, e.tolerance))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// What a note on a loose edge says of it: also how a failure that already has one is told.
+const LOOSE_EDGE: &str = "meets its faces only to within";
+
+/// A failure's words on the edge through `at`, whose tolerance is `tolerance` mm in a body accurate
+/// to `body` mm, and what to change. The tolerance covers the gap the import found and a margin.
+pub(crate) fn loose_edge_note(at: Vec3, tolerance: f64, body: f64) -> String {
+    format!(
+        "the edge at ({:.3}, {:.3}, {:.3}) {LOOSE_EDGE} {} mm, in a part accurate to {} mm, which may be why: rebuild \
+         the faces at that edge in the program that made the file so that they meet, then export it again",
+        at.x,
+        at.y,
+        at.z,
+        short_mm(tolerance),
+        short_mm(body)
+    )
+}
+
+/// `v` mm to two significant digits, without an exponent.
+fn short_mm(v: f64) -> String {
+    // the exponent of `v` as it is written to two digits: 9.99e-5 is 0.00010
+    let exponent = format!("{v:.1e}").split_once('e').and_then(|(_, e)| e.parse::<i32>().ok()).unwrap_or(0);
+    let digits = usize::try_from(1 - exponent).unwrap_or(0);
+    let shown = format!("{v:.digits$}");
+    if shown.contains('.') { shown.trim_end_matches('0').trim_end_matches('.').to_string() } else { shown }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -3384,6 +3492,21 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
+
+    /// #39712: how loose an edge has to be before a blend's failure is put down to it. On the parts
+    /// measured in a file accurate to 1e-6 mm every blend built at a gap of 3e-5 mm (an edge
+    /// tolerance of 9e-5 mm at three times the gap), and chamfers failed from 7e-5 mm on (1.4e-4 mm
+    /// at twice). In one accurate to 0.01 mm a 0.5 mm chamfer built at 0.01 mm (0.03 mm) and failed
+    /// at 0.02 mm (0.06 mm).
+    #[test]
+    fn an_edge_is_loose_for_a_blend_by_the_files_accuracy_or_by_the_blends_size() {
+        assert!((9e-5..1.4e-4).contains(&loose_over(1e-6, &[0.5])));
+        assert!((0.03..0.06).contains(&loose_over(0.01, &[0.5])));
+        // The smallest size decides, a law's zero end aside, and no edge is loose within the file's own accuracy.
+        assert_eq!(loose_over(1e-3, &[2.0, 0.0, 1.0]), 0.04);
+        assert_eq!(loose_over(1e-3, &[1e-3]), 5e-3);
+        assert_eq!(loose_over(1e-6, &[]), 130.0 * 1e-6);
+    }
 
     /// solidcore#3466: the round 2.8 of a window's outer top edge in a wall 3 thick (x 0 to 3,
     /// the window z 15 to 45 through it, its sides `|y| = 15 + 0.2 x` to x = 2.6, then narrowing
