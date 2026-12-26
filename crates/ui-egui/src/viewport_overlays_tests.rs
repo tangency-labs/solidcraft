@@ -4019,3 +4019,82 @@ fn corner_toasts_stay_in_the_corner_under_a_window_that_ends_above_it() {
         }
     }
 }
+
+/// #38920: the direction of the three analyses is taken from the selected face, edge, axis or
+/// plane, and turned round, with the analysis's other settings kept.
+#[test]
+fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
+    use solidcraft_engine::status_items::StatusSetting as S;
+    fn direction(h: &Harness) -> [f64; 3] {
+        match h.app.session.status_items().remove(0).setting {
+            S::Draft { pull, angle_deg } => {
+                assert_eq!(angle_deg, 3.5);
+                pull
+            }
+            S::Accessibility { direction } => direction,
+            S::Overhang { direction, angle_deg, angle_tolerance_deg } => {
+                assert_eq!((angle_deg, angle_tolerance_deg), (40.0, 0.05));
+                direction
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let near = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} is not {want:?}");
+    for (command, params) in [
+        ("inspect.draft", json!({"angle":3.5})),
+        ("inspect.accessibility", json!({})),
+        ("inspect.overhang", json!({"angle":40,"angle_tolerance_deg":0.05})),
+    ] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.cylinder", json!({"base":[0,0,0],"axis":[1,2,2],"diameter":10,"height":30,"body_name":"Pin"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"YZ","offset":5,"name":"Bed"})).unwrap();
+        h.app.run(command, params).unwrap();
+        let key = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        let press = |h: &mut Harness, id: &str| {
+            let ctx = h.ctx.clone();
+            crate::viewport_details::dispatch(&mut h.app, &ctx, &key, crate::ui_kit::DetailEvent::Action(id.into()));
+        };
+        let effect = h.app.session.status_items().remove(0);
+        let actions: Vec<_> = crate::viewport_details::description(&h.app, &effect).actions.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(actions, ["direction_selection", "direction_reverse"], "{command}");
+        let start = direction(&h);
+
+        // Nothing selected: the direction stays, and a message says what to select.
+        h.app.session.selection.clear();
+        press(&mut h, "direction_selection");
+        assert_eq!(direction(&h), start, "{command}");
+
+        // The round face gives the pin's axis, and Reverse the opposite.
+        let state = h.app.session.world_state().unwrap();
+        let faces = state.body("Pin").unwrap().body.face_count();
+        let round = (0..faces).find(|&index| crate::dialogs::planar_face(&h.app.session, "Pin", index).is_none()).unwrap();
+        h.app.session.selection = vec![Sel::Face { body: "Pin".into(), index: round, point: Vec3::ZERO }];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0]);
+        press(&mut h, "direction_reverse");
+        near(direction(&h), [-1.0 / 3.0, -2.0 / 3.0, -2.0 / 3.0]);
+
+        // Each flat end gives its own normal, out of the material.
+        let ends: Vec<_> = (0..faces).filter_map(|index| Some((index, crate::dialogs::planar_face(&h.app.session, "Pin", index)?.1))).collect();
+        assert_eq!(ends.len(), 2);
+        for (index, normal) in ends {
+            h.app.session.selection = vec![Sel::Face { body: "Pin".into(), index, point: Vec3::ZERO }];
+            press(&mut h, "direction_selection");
+            near(direction(&h), [normal.x, normal.y, normal.z]);
+        }
+
+        // An origin axis and a construction plane; two picks leave the direction as it is.
+        let axis = Sel::Axis { name: "Y".into(), feature: None };
+        h.app.session.selection = vec![axis.clone()];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [0.0, 1.0, 0.0]);
+        let plane = Sel::Plane { name: "Bed".into(), feature: None };
+        h.app.session.selection = vec![plane.clone()];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [1.0, 0.0, 0.0]);
+        h.app.session.selection = vec![axis, plane];
+        press(&mut h, "direction_selection");
+        near(direction(&h), [1.0, 0.0, 0.0]);
+    }
+}
