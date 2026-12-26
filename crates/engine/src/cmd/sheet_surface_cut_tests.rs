@@ -665,7 +665,7 @@ fn a_box_beside_another_along_a_bend_takes_its_share_of_the_bend() {
 /// past a panel's face is. 2 mm sheet, inside radius 3, the flange's flat from z 5 to 30.
 #[test]
 fn a_narrow_strip_of_the_flange_beside_two_cuts_stays() {
-    let each_mm = PI / 4.0 * (5.0_f64.powi(2) - 3.0_f64.powi(2));
+    let each_mm = PI / 4.0 * (5.0_f64.det_powi(2) - 3.0_f64.det_powi(2));
     for (strip, low) in [(0.3, 5.0), (0.3, 10.0), (2.0, 5.0), (2.0, 10.0), (5.0, 5.0)] {
         let mut s = bend_of(2.0, 0.44, 3.0);
         let whole = exact_volume(&s);
