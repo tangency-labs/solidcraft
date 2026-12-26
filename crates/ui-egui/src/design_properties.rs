@@ -1682,4 +1682,55 @@ mod tests {
         assert!(h.widget(&unmeasured).is_some(), "{unmeasured}");
         assert!(h.widget(&d(summary)).is_none(), "the list already says it");
     }
+
+    /// The window holds the text of the design it opened on, and OK writes what was changed into the
+    /// design shown. So it goes when another design takes the tab: opened by a program, or by the
+    /// user into a blank tab.
+    #[test]
+    fn the_window_goes_when_another_design_takes_the_tab() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("document.metadata.set", json!({"values": {"part_number": "PN-B"}})).unwrap();
+        let other = h.dir.join("other.sc").to_string_lossy().into_owned();
+        h.app.run("file.save_as", json!({"path": other})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("document.metadata.set", json!({"values": {"part_number": "PN-A"}})).unwrap();
+        h.app.start("document.metadata");
+        h.frames(2);
+        assert!(h.app.design_properties.is_some());
+        assert_eq!(h.call("engine.execute", json!({"command": "doc.open", "params": {"path": other}}))["ok"], true);
+        h.frames(2);
+        // Type on and press OK, as the person would if the window had stayed.
+        if let Some(d) = h.app.design_properties.as_mut() {
+            d.fields[1].push_str("-rev2");
+        }
+        h.frames(2);
+        let _ = h.step(&json!({"widget": "OK"}));
+        h.frames(2);
+        assert_eq!(h.app.session.doc.metadata.part_number(), Some("PN-B"), "nothing typed for the design before");
+        assert!(h.app.design_properties.is_none(), "the window went with its design");
+
+        h.app.start("document.metadata");
+        h.frames(2);
+        assert_eq!(h.call("engine.execute", json!({"command": "file.new"}))["ok"], true);
+        h.frames(2);
+        assert!(h.app.design_properties.is_none(), "file.new in the tab");
+
+        // A file opened by the person takes the blank tab's place.
+        h.app.start("document.metadata");
+        h.frames(2);
+        h.app.open_chosen_file(&other);
+        h.settle();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.metadata.part_number(), Some("PN-B"), "the file took the blank tab");
+        assert!(h.app.design_properties.is_none(), "the blank design's window went with it");
+
+        // Closing the only tab puts a blank design in it.
+        h.app.start("document.metadata");
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 1);
+        crate::documents::close(&mut h.app, 0, true);
+        h.frames(2);
+        assert!(h.app.design_properties.is_none(), "the closed design's window went with it");
+    }
 }

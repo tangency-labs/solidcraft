@@ -2961,6 +2961,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     give_up_renames_of_other_designs(app);
     if fresh {
         reset_chat(app);
+        close_design_windows(app);
         // Another design in the tab: what waits for the blank one's tab no longer does.
         app.docs.active_tab = next_tab();
         if app.agent_chat.following_document {
@@ -3653,6 +3654,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         *app.forms_prototype = Default::default();
         forget_sketch_views(app);
         give_up_renames_of_other_designs(app);
+        close_design_windows(app);
         if following {
             reset_chat(app);
         }
@@ -3761,6 +3763,13 @@ pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
     app.sketch_last_views = Default::default();
     app.pre_sketch_cam = None;
     app.pre_sketch_component = None;
+}
+
+/// Parameters and Design Properties hold the text of the design they were opened on, and what is
+/// typed in them goes by name into the design shown. So they go with a design replaced in its tab.
+pub(crate) fn close_design_windows(app: &mut SolveApp) {
+    app.params = None;
+    app.design_properties = None;
 }
 
 /// A replacement starts a fresh conversation, unless the current chat itself requested it
