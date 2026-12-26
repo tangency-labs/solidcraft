@@ -2398,7 +2398,7 @@ impl Dialog {
                 fits(i.accept, sel)
                     && (as_curve.is_none() || i.accept & CURVES != 0)
                     && (i.accept != AXIS_PICKS || id != "solid.coil")
-                    && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
+                    && (i.multi || i.items.is_empty() || split_trim::adds_tool(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (i.accept != AXIS_PICKS || takes_as_axis(s, sel))
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
@@ -2406,7 +2406,7 @@ impl Dialog {
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
                 if matches!(d.kind, Kind::Split { trim: false, .. }) && inp.label == split_trim::SPLITTING_TOOL {
-                    if !inp.items.is_empty() && !matches!(sel, Sel::Plane { .. }) {
+                    if inp.items.first().is_some_and(|tool| !split_trim::cuts_with(tool, sel)) {
                         continue;
                     }
                     inp.multi = !inp.items.is_empty();
@@ -3953,7 +3953,7 @@ impl Dialog {
     /// The add key can open a list on inputs where a plain click replaces a single pick.
     pub(crate) fn prepare_add_pick(&mut self, s: &Session, sel: &Sel) {
         if let Some(input) = self.inputs.get_mut(self.active)
-            && split_trim::adds_plane(&self.kind, input, sel)
+            && split_trim::adds_tool(&self.kind, input, sel)
         {
             input.multi = true;
         }
@@ -4021,14 +4021,14 @@ impl Dialog {
                 self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
                     && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(&self.inputs, name).is_some())
             });
-            let Some(tool) = sels.first() else { return };
-            split_trim::prepare_tool_pick(self, tool);
-            if matches!(tool, Sel::Plane { .. }) {
-                sels.retain(|pick| matches!(pick, Sel::Plane { .. }));
+            let Some(tool) = split_trim::boxed_tool(self.inputs.get(1), &sels, add) else { return };
+            split_trim::prepare_tool_pick(self, &tool);
+            if split_trim::cuts_with(&tool, &tool) {
+                sels.retain(|pick| split_trim::cuts_with(&tool, pick));
                 if let Some(input) = self.inputs.get_mut(1) {
-                    input.multi = sels.len() > 1 || (add && matches!(input.items.first(), Some(Sel::Plane { .. })));
+                    input.multi = sels.len() > 1 || (add && input.items.first().is_some_and(|pick| split_trim::cuts_with(&tool, pick)));
                     if input.multi {
-                        input.items.retain(|pick| matches!(pick, Sel::Plane { .. }));
+                        input.items.retain(|pick| split_trim::cuts_with(&tool, pick));
                     }
                 }
             }
@@ -13122,25 +13122,36 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         json!({"body": body, "tool": {"body": b, "point": pt(*point)}, "tool_plane": tool_plane})
                     }
                 }
-                // A sketch curve, in the sketch it was picked in (#1552): a straight line splits as
-                // its plane, any other curve as the sheet it sweeps. The further curves of a
-                // chain an edited Split Body holds stay while the same curve is the tool.
-                Some(Sel::SketchCurve { id, sketch: named }) => {
+                // Sketch curves, in the sketch they were picked in (#1552): a straight line splits as
+                // its plane, any other curve, or each chain they join into, as the sheet it sweeps.
+                Some(Sel::SketchCurve { sketch: named, .. }) => {
+                    let mut ids = sels(d, 1).curve_ids();
                     let picked = named.or_else(|| d.extra.get("tool_sketch").and_then(Value::as_u64));
                     let st = crate::open_meshing::session_world(s);
-                    let holding: Vec<u64> = st.sketches.iter().filter(|ss| ss.sketch.curve_index(id).is_some()).map(|ss| ss.feature).collect();
+                    let holding: Vec<u64> =
+                        st.sketches.iter().filter(|ss| ids.iter().all(|id| ss.sketch.curve_index(id).is_some())).map(|ss| ss.feature).collect();
                     let sketch = match picked {
                         Some(k) if holding.contains(&k) => k,
                         None if holding.len() == 1 => holding.first().copied().ok_or("pick a sketch curve")?,
                         _ => return Err("pick the sketch curve in the viewport".into()),
                     };
-                    let mut p = json!({"body": body, "sketch": sketch, "line": id});
-                    if let Some(chain) = d.extra.get("tool_curves").filter(|c| c["sketch"] == json!(sketch) && c["line"] == json!(id)) {
-                        if chain["curves"].as_array().is_some_and(|c| !c.is_empty()) {
-                            p["curves"] = chain["curves"].clone();
-                        }
-                        if chain["extend"] == json!(false) {
+                    let mut p = json!({"body": body, "sketch": sketch});
+                    // An edited split keeps cutting as drawn while a curve it had is a tool, and the
+                    // saved order while its curves are the same: the pieces are named in that order.
+                    if let Some(saved) = d.extra.get("tool_curves").filter(|c| c["sketch"] == json!(sketch)) {
+                        let was: Vec<String> =
+                            saved["curves"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+                        if saved["extend"] == json!(false) && was.iter().any(|id| ids.contains(id)) {
                             p["extend"] = json!(false);
+                        }
+                        if was.len() == ids.len() && was.iter().all(|id| ids.contains(id)) {
+                            ids = was;
+                        }
+                    }
+                    if let Some((first, rest)) = ids.split_first() {
+                        p["line"] = json!(first);
+                        if !rest.is_empty() {
+                            p["curves"] = json!(rest);
                         }
                     }
                     p
@@ -13819,10 +13830,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             {
                 continue;
             }
-            // Saved selection mode is editor state, not a command parameter.
-            if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode"
-                || m.contains_key("trim_planes") && matches!(k.as_str(), "tool_sketch" | "tool_curves")
-            {
+            // The saved selection mode and curves are editor state, not command parameters.
+            if matches!(d.kind, Kind::Split { .. }) && matches!(k.as_str(), "split_tool_mode" | "tool_sketch" | "tool_curves") {
                 continue;
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
@@ -17377,16 +17386,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = vec![Sel::Body { name: body.to_string() }];
             }
-            // A chain saved without `line` (written by hand) shows its first curve as the tool.
-            let first = line.as_ref().or(curves.first());
-            if let (Some(k), Some(id)) = (sketch, first) {
-                d.extra.insert("tool_sketch".into(), json!(k.0));
-                let rest: Vec<&String> = curves.iter().filter(|c| *c != id).collect();
-                if !rest.is_empty() || !extend {
-                    d.extra.insert("tool_curves".into(), json!({"sketch": k.0, "line": id, "curves": rest, "extend": extend}));
+            // Each once, though a file written by hand names one twice.
+            let mut ids: Vec<&String> = line.iter().collect();
+            for id in curves {
+                if !ids.contains(&id) {
+                    ids.push(id);
                 }
+            }
+            if let (Some(k), false) = (sketch, ids.is_empty()) {
+                d.extra.insert("tool_sketch".into(), json!(k.0));
+                d.extra.insert("tool_curves".into(), json!({"sketch": k.0, "curves": ids, "extend": extend}));
                 if let Some(inp) = d.inputs.get_mut(1) {
-                    inp.items = vec![crate::selection::curve_pick(id, k.0, s.active_sketch)];
+                    inp.items = ids.iter().map(|id| crate::selection::curve_pick(id, k.0, s.active_sketch)).collect();
+                    inp.multi = inp.items.len() > 1;
                 }
             } else if tool.is_none()
                 && *tool_sheet == solidcraft_engine::doc::SplitSheet::Body

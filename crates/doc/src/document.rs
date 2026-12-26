@@ -2522,14 +2522,16 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_body_features: Vec<FeatureId>,
         /// Curves of this sketch as the tool (#1552), which follow the sketch: one straight line
-        /// splits as the plane through it along the sketch's normal; any other curve, or the
+        /// splits as the plane through it along the sketch's normal; any other curve, or each
         /// chain `line` and `curves` join into, is swept along the normal through the body, its
         /// open ends continued past it, and cuts as that sheet.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sketch: Option<SketchId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         line: Option<String>,
-        /// More curves of `sketch`, joined end to end with `line` into one chain (#7492).
+        /// More curves of `sketch`: those that meet end to end, `line` among them, cut as one
+        /// chain (#7492), and each chain cuts the pieces it crosses, an end that lies on another
+        /// stopping there (#28993).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         curves: Vec<String>,
         /// With sketch curves: an open chain's ends run on along their tangents past the body (the

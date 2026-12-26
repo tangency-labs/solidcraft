@@ -29,21 +29,36 @@ pub(super) fn plane_input(trim: bool) -> SelInput {
     }
 }
 
-/// Preselection and the add modifier can turn one plane into a list.
-pub(super) fn adds_plane(kind: &Kind, input: &SelInput, sel: &Sel) -> bool {
-    matches!(kind, Kind::Split { trim: false, .. })
-        && input.label == SPLITTING_TOOL
-        && matches!(sel, Sel::Plane { .. })
-        && matches!(input.items.first(), Some(Sel::Plane { .. }))
+/// The picks that cut together in one feature: planes, or curves of one sketch (#28993).
+pub(super) fn cuts_with(tool: &Sel, sel: &Sel) -> bool {
+    match (tool, sel) {
+        (Sel::Plane { .. }, Sel::Plane { .. }) => true,
+        (Sel::SketchCurve { sketch: a, .. }, Sel::SketchCurve { sketch: b, .. }) => a == b,
+        _ => false,
+    }
 }
 
-/// A plain pick replaces a single tool. Once a list is open, only plane picks join it.
+/// The pick a box is for: when adding to curves, one that joins them, which a box finds after the
+/// faces of the body; else the first.
+pub(super) fn boxed_tool(input: Option<&SelInput>, sels: &[Sel], add: bool) -> Option<Sel> {
+    let held = input.and_then(|input| input.items.first()).filter(|tool| add && matches!(tool, Sel::SketchCurve { .. }));
+    held.and_then(|tool| sels.iter().find(|sel| cuts_with(tool, sel))).or(sels.first()).cloned()
+}
+
+/// Preselection and the add modifier can turn one plane or curve into a list.
+pub(super) fn adds_tool(kind: &Kind, input: &SelInput, sel: &Sel) -> bool {
+    matches!(kind, Kind::Split { trim: false, .. }) && input.label == SPLITTING_TOOL && input.items.first().is_some_and(|tool| cuts_with(tool, sel))
+}
+
+/// A plain pick replaces a single tool. Once a list of planes is open, only plane picks join it.
+/// Curves of one sketch add up from the first, as in Split Face's tool.
 pub(super) fn prepare_tool_pick(d: &mut Dialog, sel: &Sel) {
     if d.active != 1 || !matches!(d.kind, Kind::Split { trim: false, .. }) {
         return;
     }
     if let Some(input) = d.inputs.get_mut(1) {
-        input.multi &= matches!(sel, Sel::Plane { .. });
+        let list = input.multi && !input.items.is_empty() || matches!(sel, Sel::SketchCurve { .. });
+        input.multi = list && input.items.iter().all(|tool| cuts_with(tool, sel));
     }
     d.extra.remove("split_tool_mode");
 }

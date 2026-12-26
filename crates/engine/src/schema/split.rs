@@ -70,8 +70,10 @@ pub struct SplitBodyParams {
     /// split follows the curve when the sketch changes.
     #[serde(default, deserialize_with = "line")]
     pub line: Option<String>,
-    /// With `sketch`: more curve ids, joined end to end with `line` (when given) into one chain
-    /// that splits the body as the sheet it sweeps, as for a single curve.
+    /// With `sketch`: more curve ids. Curves that meet end to end, `line` among them, join into one
+    /// chain that splits the body as the sheet it sweeps, as for a single curve. Curves that do
+    /// not meet are separate cuts, in any order: each cuts the pieces it crosses and must cut one,
+    /// and an end that lies on another of the curves stops there instead of being continued.
     #[serde(default, deserialize_with = "curves")]
     pub curves: Option<Vec<String>>,
     /// With `sketch`: true (the default) continues an open chain's ends along their tangents past

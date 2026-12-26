@@ -5475,6 +5475,120 @@ fn split_body_reselecting_the_same_crossing_planes_keeps_piece_names_in_order() 
     assert_eq!(commands[0].1["params"], params);
 }
 
+/// #28993: the splitting tool takes several curves of one sketch, joined or not, one click each.
+#[test]
+fn split_body_takes_several_sketch_curves_and_reopens_them_all() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"Target"}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"Cuts"}},
+        {"command":"sketch.line","params":{"points":[[10,5],[10,25]],"ids":["a"]}},
+        {"command":"sketch.line","params":{"points":[[20,5],[20,25]],"ids":["b"]}},
+        {"command":"sketch.line","params":{"points":[[30,5],[30,25]],"ids":["c"]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"Other"}},
+        {"command":"sketch.line","params":{"points":[[5,15],[35,15]],"ids":["a"]}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let [cuts, other] = ["Cuts", "Other"].map(|name| app.session.doc.find_feature(name).unwrap().id);
+    let curve = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(cuts) };
+    let elsewhere = Sel::SketchCurve { id: "a".into(), sketch: Some(other) };
+    let plane = Sel::Plane { name: "YZ".into(), feature: None };
+    let target = Sel::Body { name: "Target".into() };
+
+    // Curves selected before the window opens all go in; one of another sketch does not join them.
+    let d = start(&mut app, vec![target.clone(), curve("a"), curve("b"), elsewhere.clone()], "solid.split_body");
+    assert_eq!(d.inputs[1].items, [curve("a"), curve("b")]);
+
+    let mut d = start(&mut app, vec![target], "solid.split_body");
+    d.active = 1;
+    for id in ["a", "b", "c"] {
+        d.pick(&app.session, curve(id));
+    }
+    assert_eq!(d.inputs[1].items, [curve("a"), curve("b"), curve("c")]);
+    // A click on one that is in takes it out.
+    d.pick(&app.session, curve("b"));
+    assert_eq!(d.inputs[1].items, [curve("a"), curve("c")]);
+    // A plane, or a curve of another sketch, is another tool, and curves take a plane's place.
+    d.pick(&app.session, plane.clone());
+    assert_eq!(d.inputs[1].items, std::slice::from_ref(&plane));
+    d.pick(&app.session, elsewhere.clone());
+    assert_eq!(d.inputs[1].items, std::slice::from_ref(&elsewhere));
+    // A box takes the curves of one sketch, and with the add key adds to those already in, though the
+    // faces it holds come first; without it the first pick is the tool, as before.
+    let face = Sel::Face { body: "Target".into(), index: 0, point: Vec3::new(0.0, 0.0, 0.0) };
+    d.take_box(&app.session, vec![face.clone(), curve("a"), curve("b")], false);
+    assert_eq!(d.inputs[1].items, std::slice::from_ref(&face));
+    d.take_box(&app.session, vec![curve("a"), plane.clone(), elsewhere.clone(), curve("b")], false);
+    assert_eq!(d.inputs[1].items, [curve("a"), curve("b")]);
+    d.take_box(&app.session, vec![face, elsewhere, curve("c")], true);
+    assert_eq!(d.inputs[1].items, [curve("a"), curve("b"), curve("c")]);
+
+    let commands = crate::dialogs::apply_commands(&app, &d).unwrap();
+    assert_eq!(commands[0].1, json!({"body":"Target","sketch":cuts,"line":"a","curves":["b","c"]}));
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 4);
+
+    // Edit Feature lists them all; one picked again keeps the saved order, and so the pieces' names.
+    let split = app.session.doc.features.last().unwrap().id;
+    app.edit_feature(split);
+    let mut edit = app.dialog.take().unwrap();
+    assert_eq!(edit.inputs[1].items, [curve("a"), curve("b"), curve("c")]);
+    assert!(edit.inputs[1].multi, "the row lists them all");
+    edit.active = 1;
+    edit.pick(&app.session, curve("a"));
+    edit.pick(&app.session, curve("a"));
+    let commands = crate::dialogs::apply_commands(&app, &edit).unwrap();
+    assert_eq!(commands[0].1["params"], json!({"body":"Target","sketch":cuts,"line":"a","curves":["b","c"]}));
+    // Curves clicked out again leave no list open for planes.
+    let mut emptied = edit.clone();
+    for id in ["a", "b", "c"] {
+        emptied.pick(&app.session, curve(id));
+    }
+    for name in ["XY", "XZ"] {
+        emptied.pick(&app.session, Sel::Plane { name: name.into(), feature: None });
+    }
+    assert_eq!(emptied.inputs[1].items, [Sel::Plane { name: "XZ".into(), feature: None }]);
+    // One taken out: the rest still cut.
+    edit.pick(&app.session, curve("b"));
+    crate::dialogs::run_dialog(&mut app, &edit).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 3);
+}
+
+/// #28993: curves selected in the open sketch are the tool when Split Body finishes it.
+#[test]
+fn split_body_takes_the_curves_selected_in_the_open_sketch() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"Target"}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"Cuts"}},
+        {"command":"sketch.line","params":{"points":[[10,5],[10,25]],"ids":["a"]}},
+        {"command":"sketch.line","params":{"points":[[20,5],[20,25]],"ids":["b"]}}
+    ]));
+    let cuts = app.session.doc.find_feature("Cuts").unwrap().id;
+    let d = start(&mut app, ["a", "b"].map(|id| Sel::SketchCurve { id: id.into(), sketch: None }).to_vec(), "solid.split_body");
+    assert_eq!(app.session.active_sketch, None);
+    assert_eq!(d.inputs[1].items, ["a", "b"].map(|id| Sel::SketchCurve { id: id.into(), sketch: Some(cuts) }));
+}
+
+/// #28993: a split whose curves cut as drawn stays so when a curve is added to it in the window.
+#[test]
+fn split_body_edit_keeps_curves_cutting_as_drawn() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"Target"}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"Cuts"}},
+        {"command":"sketch.line","params":{"points":[[10,-5],[10,35]],"ids":["a"]}},
+        {"command":"sketch.line","params":{"points":[[20,-5],[20,35]],"ids":["b"]}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let cuts = app.session.doc.find_feature("Cuts").unwrap().id;
+    let split = app.session.execute("solid.split_body", &json!({"body":"Target","sketch":cuts,"line":"a","extend":false})).unwrap();
+    app.edit_feature(split["feature"].as_u64().unwrap());
+    let mut edit = app.dialog.take().unwrap();
+    edit.active = 1;
+    edit.pick(&app.session, Sel::SketchCurve { id: "b".into(), sketch: Some(cuts) });
+    let commands = crate::dialogs::apply_commands(&app, &edit).unwrap();
+    assert_eq!(commands[0].1["params"], json!({"body":"Target","sketch":cuts,"line":"a","curves":["b"],"extend":false}));
+}
+
 #[test]
 fn split_body_a_face_pick_replaces_all_plane_tools_and_a_plane_replaces_the_face() {
     let mut app = app_with(json!([

@@ -4511,8 +4511,9 @@ impl SolveApp {
             }
         }
         // A curve selected in the open sketch names no sketch. Once the sketch is finished, another
-        // sketch's curve can have the same id, so a construction command gets it with its sketch.
-        if let Some(sketch) = previous_sketch.filter(|_| id.starts_with("construct.")) {
+        // sketch's curve can have the same id, so a construction command and Split Body get it with
+        // its sketch.
+        if let Some(sketch) = previous_sketch.filter(|_| id.starts_with("construct.") || id == "solid.split_body") {
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchCurve { sketch: owner @ None, .. } = sel {
                     *owner = Some(sketch);
@@ -4523,7 +4524,7 @@ impl SolveApp {
         // Finishing the sketch puts the timeline back and drops the selection, because a face
         // picked on a later feature would no longer exist. A profile of this sketch still does,
         // and Extrude and Revolve are started to use it (#22673); a point of this sketch likewise
-        // places Box, Sphere, Torus and Wedge (#9403).
+        // places Box, Sphere, Torus and Wedge (#9403), and its curves split a body (#28993).
         let kept_sketch_sels: Vec<_> = match (previous_sketch, id) {
             (Some(sketch), "solid.extrude" | "solid.revolve") => self
                 .session
@@ -4537,6 +4538,13 @@ impl SolveApp {
                 .selection
                 .iter()
                 .filter(|sel| matches!(sel, solidcraft_engine::Sel::ExternalSketchPoint { sketch: owner, .. } if *owner == sketch))
+                .cloned()
+                .collect(),
+            (Some(sketch), "solid.split_body") => self
+                .session
+                .selection
+                .iter()
+                .filter(|sel| matches!(sel, solidcraft_engine::Sel::SketchCurve { sketch: Some(owner), .. } if *owner == sketch))
                 .cloned()
                 .collect(),
             _ => Vec::new(),
