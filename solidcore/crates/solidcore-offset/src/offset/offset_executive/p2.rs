@@ -6146,8 +6146,9 @@ pub struct SimpleShell {
 ///
 /// (not upstream, solidcraft#37404) An inward shell refused after its inset met a region between
 /// walls on the two sides of a face, as where a corner of a slot goes through a side of another
-/// one, is made again with those regions traced (`Kernel::walls_apart`). That none builds leaves
-/// the first refusal.
+/// one, is made again with those regions traced (`Kernel::walls_apart`). That shell, too, is kept
+/// only where it lost no hollow and its wall is nowhere thinner than asked; the first refusal
+/// stands otherwise.
 ///
 /// # Errors
 ///
@@ -6171,10 +6172,7 @@ pub fn shell_brep_simple_reporting(
     kernel.walls_apart.trace(true);
     let again = shell_trying_short_walls(kernel, original, options, faces);
     kernel.walls_apart.trace(false);
-    match again {
-        Err(e) if !e.is_cancelled() => Err(refused),
-        r => r,
-    }
+    kept_where_whole(kernel, original, options, faces, again, refused)
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with the regions between walls of its inset
@@ -6185,7 +6183,6 @@ fn shell_trying_short_walls(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     kernel.short_walls.leave_alone(false);
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);
@@ -6196,11 +6193,28 @@ fn shell_trying_short_walls(
     kernel.short_walls.leave_alone(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.short_walls.leave_alone(false);
+    kept_where_whole(kernel, original, options, faces, again, refused)
+}
+
+/// The inward shell made `again` after one was `refused`, where it lost no hollow behind an open
+/// face ([`crate::offset::wall_room::opening_lost`]), nor one of several pockets behind it
+/// ([`super::cavity::solid_in_shell`]), and its wall is nowhere thinner than asked
+/// ([`crate::offset::wall_room::wall_kept`]); the first refusal otherwise.
+fn kept_where_whole(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    again: Result<SimpleShell>,
+    refused: SolidError,
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
         let shell = &made.shell;
         let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+            && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+            && super::cavity::solid_in_shell(kernel, original, faces, wall, shell)?.is_none();
         Ok(whole.then_some(made))
     });
     match kept {
