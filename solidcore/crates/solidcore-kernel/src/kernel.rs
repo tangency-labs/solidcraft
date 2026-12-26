@@ -568,6 +568,11 @@ pub struct Caches {
     /// option, only the import's narrow seam. (tangency-labs/solidcore#3368 makes the proved
     /// raise fast enough for import and removes the sampled path.)
     pub(crate) prove_lazy_trim_raise: bool,
+    /// Not upstream (tangency-labs/solidcraft#37409): whether such a trim of a long edge
+    /// (`topology::edgeuse::p3`'s `SEWN_EDGE_KNOTS`) raises it by its sampled distance, as a
+    /// file's import asks while it sews the faces it read
+    /// ([`Kernel::with_long_trims_sampled`]). Crate-private: not a kernel option.
+    pub(crate) sample_long_trim_raise: bool,
     /// Not upstream (#21105): whether a UV trim built now leaves its edge's tolerance as
     /// it is, as `SetUVTrimCurve` does on a B-rep marked `m_bValidateOnly`. Set only for
     /// the duration of a validate-only tolerance pass ([`Kernel::with_held_trim_raise`]),
@@ -668,6 +673,7 @@ impl Default for Caches {
             face_box_memo: Arc::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
+            sample_long_trim_raise: false,
             hold_trim_raise: Cell::new(false),
             origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
@@ -692,6 +698,7 @@ impl Caches {
     pub fn clear(&mut self) {
         *self = Self {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
+            sample_long_trim_raise: self.sample_long_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
@@ -918,6 +925,7 @@ pub struct WorkCounters {
     face_trim_domains: Cell<u64>,
     flat_wall_snapshots: Cell<u64>,
     heal_candidate_snapshots: Cell<u64>,
+    heal_undo_records: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
 }
@@ -1693,13 +1701,22 @@ impl WorkCounters {
         self.flat_wall_snapshots.get()
     }
 
-    /// Copies of a whole B-rep that the partial-coincidence heal took to try a candidate edit
-    /// and roll it back if refused (`heal::partial_coincidence`'s rollback guard). A candidate
-    /// its certification refuses takes none (#32995): with one copy each, the heal grew with
-    /// the candidates times the body's size. Not the fork's.
+    /// Candidate edits the partial-coincidence heal tried so that it could roll them back if
+    /// refused (`heal::partial_coincidence`'s rollback guard). A candidate its certification
+    /// refuses is not tried (#32995): with a copy of the B-rep each, the heal grew with the
+    /// candidates times the body's size. Not the fork's.
     #[must_use]
     pub fn heal_candidate_snapshots(&self) -> u64 {
         self.heal_candidate_snapshots.get()
+    }
+
+    /// Records (topology and its geometry, and the notification records) copied so that a
+    /// refused heal edit could be put back (`Brep::with_undo_log`): those the edit wrote.
+    /// With a copy of the whole B-rep for each edit, the heal grew with its edits times the
+    /// body's size (#36256). Not the fork's.
+    #[must_use]
+    pub fn heal_undo_records(&self) -> u64 {
+        self.heal_undo_records.get()
     }
 
     /// Checks of a B-rep as it was before a candidate edit of the partial-coincidence heal
@@ -1815,6 +1832,7 @@ impl WorkCounters {
         self.face_trim_domains.set(0);
         self.flat_wall_snapshots.set(0);
         self.heal_candidate_snapshots.set(0);
+        self.heal_undo_records.set(0);
         self.heal_candidate_checks.set(0);
         self.inner_shell_ray_solves.set(0);
     }
@@ -2200,10 +2218,17 @@ impl WorkCounters {
             .set(self.flat_wall_snapshots.get().saturating_add(1));
     }
 
-    /// Counts one copy of a B-rep taken to try a partial-coincidence heal candidate.
+    /// Counts one partial-coincidence heal candidate tried under the rollback guard.
     pub(crate) fn add_heal_candidate_snapshot(&self) {
         self.heal_candidate_snapshots
             .set(self.heal_candidate_snapshots.get().saturating_add(1));
+    }
+
+    /// Counts `records` copied to be able to put back a heal edit.
+    pub(crate) fn add_heal_undo_records(&self, records: usize) {
+        let records = u64::try_from(records).unwrap_or(u64::MAX);
+        self.heal_undo_records
+            .set(self.heal_undo_records.get().saturating_add(records));
     }
 
     /// Counts one check of a B-rep as it was before a partial-coincidence heal candidate.
@@ -2335,6 +2360,7 @@ impl WorkCounters {
             face_trim_domains,
             flat_wall_snapshots,
             heal_candidate_snapshots,
+            heal_undo_records,
             heal_candidate_checks,
             inner_shell_ray_solves,
         } = self;
@@ -2434,6 +2460,7 @@ impl WorkCounters {
             face_trim_domains,
             flat_wall_snapshots,
             heal_candidate_snapshots,
+            heal_undo_records,
             heal_candidate_checks,
             inner_shell_ray_solves,
         ]
@@ -3368,6 +3395,7 @@ impl Kernel {
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                sample_long_trim_raise: k.caches.sample_long_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
                 // (and trims meet at a vertex as the caller's do)
@@ -3600,6 +3628,25 @@ impl Kernel {
         self.caches.prove_lazy_trim_raise = false;
         let out = f(self);
         self.caches.prove_lazy_trim_raise = proved;
+        out
+    }
+
+    /// Internal to file import, not a kernel option: runs `f` with the UV trims built on long
+    /// edges (more than 256 knots) raised by their sampled distance, as with "Certify
+    /// geometry" off, or by the drop's own distance where that declines, instead of the proved
+    /// one, then restores the proved raise. Every other edge is raised as without it.
+    ///
+    /// Sewing the faces of a file proves each trim again for every place it is asked at, and
+    /// one proof cuts the edge at each of its knots first: a part with a thread's edges of
+    /// 8,192 arcs took most of an hour to open (tangency-labs/solidcraft#37409). For a part that
+    /// `topology::edgeuse::p3::has_very_long_edges` says it of. The result's
+    /// check is the one every stitch has. As with [`Kernel::with_sampled_trim_raise`], a faster
+    /// proof is what removes this path.
+    #[doc(hidden)]
+    pub fn with_long_trims_sampled<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = std::mem::replace(&mut self.caches.sample_long_trim_raise, true);
+        let out = f(self);
+        self.caches.sample_long_trim_raise = held;
         out
     }
 
