@@ -1618,7 +1618,7 @@ crates/kernel-solidcore/src/smlib_sweeps.rs:imp::bends_reached normalized=1
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::broken_at_seams normalized=2
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::carried_along normalized=2
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::circle_on_axis dot=1
-crates/kernel-solidcore/src/smlib_sweeps.rs:imp::cornered dot=2
+crates/kernel-solidcore/src/smlib_sweeps.rs:imp::cornered_by dot=2
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::cornered_controlled dot=2,normalized=2
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::curve cross=1,normalized=1
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::direction_offset cross=1,dot=3,normalized=2

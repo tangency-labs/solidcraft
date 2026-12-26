@@ -1495,10 +1495,6 @@ mod imp {
         Plane { origin: center + turned(pl.origin - center, k, angle), x: turned(pl.x, k, angle), y: turned(pl.y, k, angle) }
     }
 
-    fn moved_plane(pl: &Plane, by: Vec3) -> Plane {
-        Plane { origin: pl.origin + by, ..*pl }
-    }
-
     /// Where `s` starts and ends.
     fn seg_ends(s: &crate::PathSeg) -> Result<(Vec3, Vec3)> {
         Ok(match *s {
@@ -1931,7 +1927,99 @@ mod imp {
     /// History: the start cap is the face in the profile's plane, the end cap the face in its
     /// plane at the path's end; each wall comes from the profile segment it is swept from, found
     /// on the first run's start or half-way along each run.
+    ///
+    /// A round tube's corner beside an arc ([`round_on_path`]) is the exception: both runs carry
+    /// on along themselves, an arc as an arc, and each loses what of it stands past the corner
+    /// outside the other, so they meet where their walls do and no straight stub is left on the
+    /// arc. Where the kernel cannot cut them so, the corner is mitred by the plane as above.
     fn cornered(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], runs: &[std::ops::Range<usize>], translate: bool) -> Result<Body> {
+        if !translate
+            && path.iter().any(|s| arc_spec(s).is_some())
+            && round_on_path(plane, pieces, path)
+            && let Ok(body) = cornered_by(plane, pieces, path, runs, false, true)
+            // (a very thin tube can leave a cut too fine to pass the check: mitre it instead)
+            && body.smlib().is_ok_and(|b| b.check(solidcraft_smlib::CheckLevel::All).is_ok_and(|c| c.is_valid()))
+        {
+            return Ok(body);
+        }
+        cornered_by(plane, pieces, path, runs, translate, false)
+    }
+
+    /// Whether the profile is one circle square to the path where it starts, centred on it.
+    fn round_on_path(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> bool {
+        let (Some(start), Some((t0, _))) = (path.first().map(crate::PathSeg::start), path.first().and_then(crate::PathSeg::tangents)) else {
+            return false;
+        };
+        let Some(Seg2::Arc { center, radius, .. }) = pieces.first().map(|x| x.seg) else { return false };
+        let tol = 1e-6 * (1.0 + radius);
+        let turn: f64 = pieces
+            .iter()
+            .map(|x| match x.seg {
+                Seg2::Arc { center: c, radius: r, sweep, .. } if c.dist(center) <= tol && (r - radius).abs() <= tol => sweep,
+                _ => f64::NAN,
+            })
+            .sum();
+        (turn.abs() - std::f64::consts::TAU).abs() <= 1e-6
+            && plane.to_world(center).dist(start) <= tol
+            && plane.normal().dist(t0).min(plane.normal().dist(-t0)) <= 1e-6
+    }
+
+    /// What of `a` stands past the corner `at` (towards `past`) outside `b`: the lumps of `a`
+    /// less `b` that lie there, whole within `near` of the corner.
+    fn past_corner(a: &Brep, b: &Brep, at: Vec3, past: Vec3, near: f64) -> Result<Vec<Brep>> {
+        let rest = combined(a, b, solidcraft_smlib::BooleanOp::Subtract, "sweep corner")?;
+        let lumps = crate::native::body_from_smlib(&rest)?.lumps()?;
+        let mut tips = Vec::new();
+        for lump in &lumps {
+            let bounds = lump.exact_bounds()?;
+            let centre = (bounds.min + bounds.max) * 0.5;
+            if crate::PathSeg::beyond_corner(centre, at, past, near) && bounds.min.dist(at).max(bounds.max.dist(at)) <= near {
+                tips.push(crate::native::smlib_body(lump)?);
+            }
+        }
+        if tips.is_empty() || tips.len() == lumps.len() {
+            return Err(failed("sweep corner", "the runs do not part at the corner"));
+        }
+        Ok(tips)
+    }
+
+    /// `length` more of `s` from its end `b`, carrying on as it does there (`t`).
+    fn carried_on(s: &crate::PathSeg, b: Vec3, t: Vec3, length: f64) -> crate::PathSeg {
+        match *s {
+            crate::PathSeg::Arc { a, center, axis, angle } => {
+                let turn = angle.signum() * length / a.dist(center);
+                crate::PathSeg::Arc { a: b, center, axis, angle: turn }
+            }
+            _ => crate::PathSeg::Line { a: b, b: b + t * length },
+        }
+    }
+
+    /// `length` of `s` before its start `a0`, running into it (`t`): the reversed segment
+    /// carried on, and turned round again.
+    fn led_in(s: &crate::PathSeg, a0: Vec3, t: Vec3, length: f64) -> crate::PathSeg {
+        carried_on(&s.reversed(), a0, -t, length).reversed()
+    }
+
+    /// The line, or the turn about one axis, that `a` and then `b` run as one.
+    fn joined_segs(a: &crate::PathSeg, b: &crate::PathSeg) -> crate::PathSeg {
+        match (*a, *b) {
+            (crate::PathSeg::Arc { a, center, axis, angle }, crate::PathSeg::Arc { angle: more, .. }) => {
+                crate::PathSeg::Arc { a, center, axis, angle: angle + more }
+            }
+            (crate::PathSeg::Line { a, .. }, crate::PathSeg::Line { b, .. }) => crate::PathSeg::Line { a, b },
+            _ => *b,
+        }
+    }
+
+    /// [`cornered`]; `curved` cuts each corner beside an arc by the runs themselves.
+    fn cornered_by(
+        plane: &Plane,
+        pieces: &[Piece],
+        path: &[crate::PathSeg],
+        runs: &[std::ops::Range<usize>],
+        translate: bool,
+        curved: bool,
+    ) -> Result<Body> {
         let start = path.first().map(seg_ends).transpose()?.map(|(a, _)| a).ok_or_else(|| KernelError::Invalid("empty path".into()))?;
         // How far the profile reaches from the path.
         let reach = pieces
@@ -1953,6 +2041,11 @@ mod imp {
         let mut pose = *plane;
         let mut parts: Vec<Brep> = Vec::with_capacity(runs.len());
         let mut inside = Vec::new();
+        // The corners cut by the runs themselves: the run into each, the run out, and its mitre.
+        let mut met: Vec<(usize, usize, CornerMitre)> = Vec::new();
+        let by_runs = |into: Option<&crate::PathSeg>, out: Option<&crate::PathSeg>| {
+            curved && (into.and_then(arc_spec).is_some() || out.and_then(arc_spec).is_some())
+        };
         // The mitre the next run starts from: its point, its normal (along the run), its corner
         // axis and the turn.
         let mut entry: Option<CornerMitre> = match closing {
@@ -1970,6 +2063,9 @@ mod imp {
                 Some(s) => Some(tangent(Some(s))?.0),
                 None => closing,
             };
+            let out_of = runs.get(ri + 1).and_then(|r| path.get(r.start)).or_else(|| closing.and(path.first()));
+            let into = ri.checked_sub(1).and_then(|k| runs.get(k)).and_then(|r| path.get(r.end - 1)).or_else(|| closing.and(path.last()));
+            let (round_entry, round_exit) = (by_runs(into, Some(first)), by_runs(Some(last), out_of));
             // The plane halving the corner at the run's end, its corner axis, and the turn there.
             let exit = next.map(|t2| mitre_of(b1, t1, t2)).transpose()?;
             // Each piece's sweep says where it left the profile: half-way along it each wall lies
@@ -1986,23 +2082,46 @@ mod imp {
                 // analytically (lines and arcs), so an out-of-plane profile offset along the
                 // corner axis does not inflate the lead (#23185).
                 let run_length: f64 = segs.iter().map(seg_len).sum();
-                let pre = entry.map_or(0.0, |m| corner_mitre_lead(pose.origin, pose.x, pose.y, pieces, m, false));
+                // A corner cut by the runs takes them a radius further, clear of where they meet.
+                let past = |round: bool| if round { reach } else { 0.0 };
+                let pre = entry.map_or(0.0, |m| corner_mitre_lead(pose.origin, pose.x, pose.y, pieces, m, false) + past(round_entry));
                 let predicted_exit = carried_along(segs, run_length).map(|m| placed(&pose, &m));
                 let post = exit.map_or(0.0, |m| match predicted_exit {
                     Some(end_pose) => corner_mitre_lead(end_pose.origin, end_pose.x, end_pose.y, pieces, m, true),
                     None => mitre_lead(&offsets, reach, m.turn, true),
-                });
+                } + past(round_exit));
                 let mut route = Vec::with_capacity(segs.len() + 2);
-                if pre > 0.0 {
-                    route.push(crate::PathSeg::Line { a: a0 - t0 * pre, b: a0 });
+                // (straight past a mitre's plane; along the run itself where the runs cut each other)
+                let straight_in = crate::PathSeg::Line { a: a0 - t0 * pre, b: a0 };
+                let lead_in = if round_entry && pre > 0.0 { led_in(first, a0, t0, pre) } else { straight_in };
+                let straight_on = crate::PathSeg::Line { a: b1, b: b1 + t1 * post };
+                let carry_on = if round_exit { carried_on(last, b1, t1, post) } else { straight_on };
+                // (a run cut by the runs themselves takes its lead as part of its end segment, so
+                // the wall past the corner is one face with the wall before it)
+                if pre > 0.0 && !round_entry {
+                    route.push(lead_in);
                 }
                 route.extend_from_slice(segs);
                 if post > 0.0 {
-                    route.push(crate::PathSeg::Line { a: b1, b: b1 + t1 * post });
+                    if round_exit && let Some(end) = route.last_mut() {
+                        *end = joined_segs(end, &carry_on);
+                    } else {
+                        route.push(carry_on);
+                    }
                 }
-                let from = moved_plane(&pose, t0 * -pre);
+                if pre > 0.0 && round_entry {
+                    // (no lead-in segment was pushed: the run's own first segment leads the route)
+                    if let Some(start) = route.first_mut() {
+                        *start = joined_segs(&lead_in, start);
+                    }
+                }
+                // The profile carried back over a lead-in, or a lead-out, of either kind.
+                let back = |pl: &Plane, s: &crate::PathSeg| carried_along(&[s.reversed()], seg_len(s)).map(|m| placed(pl, &m));
+                let bad = || KernelError::Invalid("path arc axis".into());
+                let from = if pre > 0.0 { back(&pose, &lead_in).ok_or_else(bad)? } else { pose };
                 let (mut piece, [_, middle, last_affine]) = swept_run(&from, pieces, &route, false)?;
-                let exit_pose = moved_plane(&placed(&from, &last_affine), t1 * -post);
+                let end_pose = placed(&from, &last_affine);
+                let exit_pose = if post > 0.0 { back(&end_pose, &carry_on).ok_or_else(bad)? } else { end_pose };
                 // Each wall is known by its piece's middle half way along the stretch of the run
                 // that point keeps between the mitres: a point standing `s` ahead of the path
                 // keeps the stretch `s` back from the run's (a profile at a slant to a run shorter
@@ -2014,19 +2133,22 @@ mod imp {
                     let at = carried_along(&route, pre + 0.5 * run_length - ahead).map_or_else(|| apply(&middle, q), |m| apply(&m, q));
                     Seed { at, piece, exact: false }
                 }));
-                let lead = usize::from(pre > 0.0);
+                let lead = usize::from(pre > 0.0 && !round_entry);
                 inside.extend(segment_seeds(&from, pieces, &route, lead..lead + segs.len(), false));
-                if let Some(m) = entry {
+                if let Some(m) = entry.filter(|_| !round_entry) {
                     let cut = mitre_cutter(pose.origin, pose.x, pose.y, pieces, m.at, -t0, -m.normal, m.axis, pre, arc_spec(first))?;
                     piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
                 }
-                if let Some(m) = exit {
+                if let Some(m) = exit.filter(|_| !round_exit) {
                     let cut = mitre_cutter(exit_pose.origin, exit_pose.x, exit_pose.y, pieces, m.at, t1, m.normal, m.axis, post, arc_spec(last))?;
                     piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
                 }
                 (piece, exit_pose)
             };
             parts.push(piece);
+            if let Some(m) = exit.filter(|_| round_exit) {
+                met.push((ri, if ri + 1 < runs.len() { ri + 1 } else { 0 }, m));
+            }
             // The profile at the run's end, then turned through the corner onto the next run.
             pose = at_end;
             entry = None;
@@ -2035,7 +2157,17 @@ mod imp {
                 entry = Some(m);
             }
         }
-        let brep = joined_runs(parts)?;
+        let mut tips = Vec::new();
+        for (i, j, m) in met {
+            let (Some(a), Some(b)) = (parts.get(i), parts.get(j)) else { return Err(KernelError::Internal("sweep corner".into())) };
+            let near = 4.0 * reach + 4.0 * reach * (0.5 * m.turn).det_tan().abs();
+            tips.extend(past_corner(a, b, m.at, m.normal, near)?);
+            tips.extend(past_corner(b, a, m.at, -m.normal, near)?);
+        }
+        let mut brep = joined_runs(parts)?;
+        for tip in &tips {
+            brep = combined(&brep, tip, solidcraft_smlib::BooleanOp::Subtract, "sweep corner")?;
+        }
         let body = body_of(brep, "sweep")?;
         let roles = roles(&body, plane, (!closed).then_some(&pose), &seeds(plane, pieces, |q| q), &inside, false)?;
         with_history(body, &roles, pieces)

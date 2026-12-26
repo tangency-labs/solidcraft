@@ -1,0 +1,1 @@
+make: a round tube swept along arcs carries an arc on to the corner beside it instead of ending it in a straight stub
