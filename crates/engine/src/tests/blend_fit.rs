@@ -4207,6 +4207,84 @@ fn both_strips_keep_edges(s: &Session, radius: f64) {
     }
 }
 
+/// Four strips joined at their low ends to one crossbar. A narrow strip can be
+/// the first copy or a later one, after a round that fits both its faces.
+#[test]
+fn a_patterned_fillet_keeps_the_far_edge_even_when_only_later_strips_are_narrow() {
+    for widths in [[5, 5, 5, 5], [10, 10, 5, 5]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [20, -1, 0], "length": 10, "width": 72, "height": 3, "body_name": "P"}));
+        let mut want = 10.0 * 72.0 * 3.0;
+        for (i, width) in widths.into_iter().enumerate() {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, 20 * i, 0], "length": 20, "width": width, "height": 8, "operation": "join", "targets": ["P"]}),
+            );
+            want += if width == 5 {
+                rounded_strip_volume(true, 7.5, true) - 10.0 * 5.0 * 3.0
+            } else {
+                20.0 * (10.0 * 8.0 - (1.0 - PI / 4.0) * 7.5 * 7.5)
+            };
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 8]], "radius": 7.5}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fillet1"], "dir1": [0, 1, 0], "count1": 4, "spacing1": 20}));
+        has_volume(&mut s, want, "each strip rounded to its own width");
+    }
+}
+
+/// Keeping the far edge fails at the step. The source and its copy can both roll past it.
+#[test]
+fn a_patterned_fillet_that_cannot_keep_the_edge_rolls_past_on_both_strips() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 2.119, "height": 6.051, "operation": "new", "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [9.36, -1, 3.4006620000000005], "length": 30, "width": 4.119, "height": 6.051, "operation": "cut", "targets": ["P"]}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["P"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 60}));
+    run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 6.051]], "radius": 2.749, "overflow": "keep_edges"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fillet1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 60}));
+
+    // The same design saved with a 2 mm round that fits. Increasing its radius
+    // after opening also sends the pattern through replay.
+    let (mut edited, said) = opened_as_saved("strip-before-overflow-0.72.0.sc");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut edited, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": 2.749}}));
+    for session in [&s, &edited] {
+        assert!(warning(session, "Fillet1").contains("rolls past"));
+        assert!(session.model.results.iter().all(|r| r.error.is_none()), "{:?}", session.model.results);
+        let state = session.world_state().unwrap();
+        assert_eq!(state.bodies.len(), 2);
+        for b in &state.bodies {
+            // The circular segment in rounded_strip_volume, here over 9.36 mm of stock.
+            let got = b.body.volume_at(1e-9).unwrap();
+            assert!((got - 253.71).abs() < 0.005, "{}: {got}", b.name);
+        }
+    }
+}
+
+/// SolidCraft CLI 0.72.0 saved two stepped strips with an Exact 7.5 mm round
+/// patterned from the first strip. Only the original kept its far edge.
+#[test]
+fn an_exact_fillet_pattern_saved_by_0_72_0_opens_as_saved_and_keeps_both_edges_on_rebuild() {
+    let (mut s, said) = opened_as_saved("strip-exact-pattern-0.72.0.sc");
+    assert!(said.contains("came out differently"), "{said}");
+    let state = s.world_state().unwrap();
+    assert_eq!(state.bodies.len(), 2);
+    for b in &state.bodies {
+        let want = rounded_strip_volume(true, 7.5, b.name == "P");
+        let got = b.body.volume_at(1e-9).unwrap();
+        assert!((got - want).abs() < 1e-6, "{}: {got} vs {want}", b.name);
+    }
+    // Undo the choice to keep the saved shape and take the recheck's result.
+    run(&mut s, "edit.undo", json!({}));
+    both_strips_keep_edges(&s, 7.5);
+    run(&mut s, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": 7}}));
+    both_strips_keep_edges(&s, 7.0);
+}
+
 /// A copy uses the source's overflow both at the requested radius and when
 /// replaying the smaller radius Reduce found on the first strip.
 #[test]
