@@ -124,7 +124,7 @@ pub fn member_touching(s: &Session, step: Option<u64>, member: &end_cap::Member,
 /// any full turns, plus the kernel's delta, as a degree expression.
 fn parallel_angle(s: &Session, plane: &PlaneRef, member: &end_cap::Member, target: &Value, cmd: &str) -> Result<Expr> {
     let line_err = || bad(cmd, "Select a straight edge, a sketch line or an axis");
-    let geo = super::construct::geo(s, Some(target), cmd, "parallel_to").map_err(|_| line_err())?;
+    let geo = super::construct::pick_ref(s, Some(target), cmd, "parallel_to").map_err(|_| line_err())?;
     let vals = s.doc.evaluation_values();
     let state = s.world_state()?;
     let line = solidcraft_doc::construct::straight_direction(&s.placed_document(), &vals, &state, &geo).map_err(|_| line_err())?;

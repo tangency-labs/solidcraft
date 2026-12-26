@@ -209,11 +209,11 @@ pub(super) fn model_axis_param(s: &Session, v: Option<&Value>, cmd: &str) -> Res
     let (g, line) = if cmd == "solid.coil" {
         // A Coil finds its edge or face in the world as it evaluates, so its world pick is named
         // there too: an unplaced body's edge may pass through the pick where no placed one does.
-        let g = geo_in(s, Some(v), cmd, "axis", &state)?;
+        let g = read_geo(s, Some(v), cmd, "axis", &state, true)?;
         let line = solidcraft_doc::construct::coil_model_axis(&state, &g);
         (placed_edge_of_pick(s, &state, g), line)
     } else {
-        let g = geo_in(s, Some(v), cmd, "axis", &state)?;
+        let g = read_geo(s, Some(v), cmd, "axis", &state, true)?;
         let line = solidcraft_doc::construct::model_axis_in(Some(&s.doc), &state, &g, 0);
         (g, line)
     };
@@ -361,6 +361,12 @@ pub(super) fn geo_on_body(s: &Session, v: Option<&Value>, cmd: &str, what: &str,
 
 /// [`geo`], with its picked faces and edges named in `st`: the state the reference is found in.
 fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft_doc::ModelState) -> Result<GeoRef> {
+    read_geo(s, v, cmd, what, st, false)
+}
+
+/// [`geo_in`]; with `keep_shared`, a picked edge keeps a name that other placements of its part
+/// share too: the caller tells them apart, or always has gone by the name.
+fn read_geo(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft_doc::ModelState, keep_shared: bool) -> Result<GeoRef> {
     let v = v.ok_or_else(|| bad(cmd, format!("`{what}` is required: {REF}")))?;
     let mut g = match geo_form(v) {
         Ok(GeoForm::Saved(g)) => g,
@@ -421,16 +427,35 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         Err(GeoFormError::Saved(e)) => return Err(bad(cmd, format!("`{what}`: {e}"))),
         Err(GeoFormError::Unknown) => return Err(bad(cmd, format!("`{what}` must be {REF}"))),
     };
+    let new_pick = g.is_unnamed_edge_or_corner();
     // A face picked on a body is named on that body: the cut faces of a split body share a
     // name, and the body says which half was picked (#31340).
     g.name_picks_on(st, v.get("body").and_then(Value::as_str));
+    // The placements of a component share their edge names: a pick its names would not keep on its
+    // own placement goes by its place. Names saved before stay: their pick may have moved since.
+    if new_pick && !keep_shared && !s.doc.occurrences.is_empty() && solidcraft_doc::is_identity(&s.active_component_frame()) {
+        g.drop_names_of_another_placement(st, &s.model.state());
+    }
     // Given no body, a face both halves of a split hold at the point is not guessed (#31340):
     // an offset or a midplane goes the way the half's face points. A tangent plane is the one
     // plane both halves' faces lie on, whichever is picked (#31138).
-    if cmd != "construct.plane.tangent"
-        && let [_, _, ..] = g.face_bodies(st).as_slice()
-    {
-        return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", g.face_bodies(st).join(", "))));
+    let meeting = g.face_bodies(st);
+    if let [first, _, ..] = meeting.as_slice() {
+        let source = |body: &str| st.body(body).map(solidcraft_doc::ModelBody::definition_name);
+        let one_part = meeting.iter().all(|body| source(body) == source(first));
+        if one_part && (cmd == "construct.plane.tangent" || g.faces_point_one_way(st, &meeting)) {
+            // Placements of one component lie on each other with the same face: it goes by its
+            // place, which is right on whichever of them stays there.
+            let face = match &mut g {
+                GeoRef::Snap { of, .. } => &mut **of,
+                picked => picked,
+            };
+            if let GeoRef::Face { name, .. } = face {
+                *name = None;
+            }
+        } else if cmd != "construct.plane.tangent" {
+            return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", meeting.join(", "))));
+        }
     }
     // A construction's picks are read where the design places the bodies (`frames::pending_pick_frame`).
     if cmd.starts_with("construct.")
@@ -493,13 +518,50 @@ pub(super) fn pick_ref(s: &Session, v: Option<&Value>, cmd: &str, what: &str) ->
     geo_in(s, v, cmd, what, &*pick_names(s)?)
 }
 
-/// The model a construction command names its picks in. Where the feature goes into a moved
-/// component's frame (`component::to_active_frame`), its picks are still in the world, so they
-/// are named in the world, where they lie, and keep that name as they move (#30211). Named in
-/// the unmoved model, a pick would take the name of whatever lies at its world position there:
-/// another body of the component, or a root body.
+/// The model a construction command names its picks in: the world, where they lie, whichever
+/// component is active. They keep that name where the feature then goes into a moved component's
+/// frame (`component::to_active_frame`, #30211). Named in the unmoved model, a pick would take the
+/// name of whatever lies at its world position there, another part's too, or get none on a moved
+/// part. Only picks already in a moved component's own frame (`frames::mapped`) are named in it.
+///
+/// A feature of a component sees every other component at one placement
+/// (`solidcraft_doc::state_in_frame`), so there the bodies of further placements name nothing:
+/// their names would find the one it sees. Nor does a body that stands in a pose, which a feature
+/// reads where its design has it (`frames::refuse_posed_picks`).
 pub(super) fn pick_names(s: &Session) -> Result<std::sync::Arc<solidcraft_doc::ModelState>> {
-    if super::component::moves_into_active_frame(s) { s.world_state() } else { Ok(s.model.state()) }
+    if crate::frames::mapped() && !solidcraft_doc::is_identity(&s.active_component_frame()) {
+        return Ok(s.model.state());
+    }
+    let world = s.world_state()?;
+    let posed = !s.doc.assembly.poses.is_empty() || s.pending_poses.is_some();
+    if s.doc.occurrences.is_empty() || (s.active_component == 0 && !posed) {
+        return Ok(world);
+    }
+    let placed = s.placed_document();
+    let (active, own_first) = (s.active_path(), placed.first_path(s.active_component));
+    let seen = |component: u64, path: &[u64]| {
+        if posed && placed.path_is_posed(path) {
+            return false;
+        }
+        if s.active_component == 0 {
+            return true;
+        }
+        let first = placed.first_path(component);
+        // What is inside the active component is seen inside the placement that is active.
+        match first.strip_prefix(own_first.as_slice()) {
+            Some(inside) => path.strip_prefix(active.as_slice()) == Some(inside),
+            None => path == first,
+        }
+    };
+    let frames = placed.body_frames(&s.model.state());
+    let hidden: std::collections::HashSet<&str> =
+        frames.iter().filter(|(_, component, path, _)| !seen(*component, path)).map(|(name, ..)| name.as_str()).collect();
+    if hidden.is_empty() {
+        return Ok(world);
+    }
+    let mut st = (*world).clone();
+    st.bodies.retain(|b| !hidden.contains(b.name.as_str()));
+    Ok(std::sync::Arc::new(st))
 }
 
 fn axis_face(s: &mut Session, p: &Value) -> Result<Value> {
