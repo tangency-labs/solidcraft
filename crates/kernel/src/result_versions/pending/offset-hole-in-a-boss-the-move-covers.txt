@@ -1,0 +1,1 @@
+offset: a round that follows a moved face over a low boss leaves the hole in its top open, or the move is refused; it filled the hole (#40857)
