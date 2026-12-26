@@ -100,6 +100,7 @@ const SLICERS: &[&str] = &[
     "ideamaker",
     "lychee",
     "qidi",
+    "snapmaker",
     "chitubox",
     "creatware",
     "slic3r",
