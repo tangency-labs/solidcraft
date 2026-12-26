@@ -114,10 +114,17 @@ impl Body {
             // Joined by the kernel holding the body, when another does and joins them; else by
             // SMLib on the record.
             let merged = match self.held_merged(&eligible) {
-                Some(merged) => merged?,
-                None => merge_edges(&self, &eligible)?,
+                Some(merged) => merged,
+                None => merge_edges(&self, &eligible),
             };
-            let Some((body, h)) = merged else { return Ok(None) };
+            // The join only tidies a body that is whole without it. Where it is refused (slivers
+            // a wall's offset left beside a round cap), the body stays as the operation made it,
+            // with its faces' sources. A crash or a stop is no refusal: it fails the operation.
+            let (body, h) = match merged {
+                Ok(Some(made)) => made,
+                Err(e @ (KernelError::Internal(_) | KernelError::Stopped(_))) => return Err(e),
+                Ok(None) | Err(_) => return Ok(None),
+            };
             // Each face keeps the source of the first face it is made of.
             let mut metadata = 2_000_000usize;
             let mut output = Vec::with_capacity(h.faces.len());
