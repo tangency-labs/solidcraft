@@ -156,11 +156,12 @@ fn split_round(k: &Kernel, b: &Brep, moved: FaceId, faces: &[FaceId], tol: f64) 
             // a piece that runs into both is a whole round; the hole's pieces reach the two at
             // least past its wall
             let whole = (beside.iter()).any(|at| at.contains(&moved) && at.contains(&support));
-            let met = |side: FaceId| {
-                pieces.iter().any(|(_, past)| past.contains(&side))
-                    || beside.iter().any(|at| at.contains(&side))
-            };
-            if !whole && met(moved) && met(support) {
+            // (with no piece beside the moved face, the hole's wall ends that face, as a notch
+            // ends it that parts a side: it moves up to there, and leaves no round behind)
+            let left = beside.iter().any(|at| at.contains(&moved));
+            let met = pieces.iter().any(|(_, past)| past.contains(&support))
+                || beside.iter().any(|at| at.contains(&support));
+            if !whole && left && met {
                 return Ok(true);
             }
         }
