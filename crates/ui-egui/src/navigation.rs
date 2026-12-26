@@ -19,7 +19,7 @@ use solidcraft_kernel::points::{centroid_and_mean_radius, point_displacement, po
 use solidcraft_viewport::Camera;
 
 use crate::SolveApp;
-use crate::prefs::{OrbitAround, model_point_under, pivot_under};
+use crate::prefs::{OrbitAround, model_point_under, orbit_point_under, pivot_under};
 use crate::space_mouse::Motion;
 use crate::viewport::{NavMode, axis_rect, boxes_in_view, nearest_quarter_turn, pick, projection};
 
@@ -384,7 +384,7 @@ fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option
         OrbitAround::Cursor => Some(match app.viewport.twist_pivot {
             Some(p) => p,
             None => {
-                let p = pivot_under(app, &projection(app, rect), hover.unwrap_or(rect.center()));
+                let p = orbit_point_under(app, &projection(app, rect), hover.unwrap_or(rect.center()));
                 app.viewport.twist_pivot = Some(p);
                 p
             }
@@ -1948,7 +1948,7 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
                 OrbitAround::Origin => Some(Vec3::ZERO),
                 OrbitAround::Cursor => {
                     let at = app.viewport.mouse.filter(|p| rect.contains(*p)).unwrap_or(rect.center());
-                    Some(pivot_under(app, &projection(app, rect), at))
+                    Some(orbit_point_under(app, &projection(app, rect), at))
                 }
             }
         });
@@ -2497,7 +2497,7 @@ fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option
         }
         OrbitAround::Origin => (Some(Vec3::ZERO), kept),
         OrbitAround::Cursor => {
-            let p = kept.0.unwrap_or_else(|| pivot_under(app, &projection(app, rect), at));
+            let p = kept.0.unwrap_or_else(|| orbit_point_under(app, &projection(app, rect), at));
             (Some(p), (Some(p), None))
         }
     }

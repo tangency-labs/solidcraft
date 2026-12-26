@@ -3066,14 +3066,18 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
-/// The point of a face, vertex, edge or sketch curve under a screen position, or of a section's
-/// cut face there; `None` over empty space.
+/// The point of a face, vertex, edge, sketch curve or point cloud under a screen position, or of a
+/// section's cut face there; `None` over empty space.
 pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
     use crate::viewport::Hit;
     crate::viewport::pick(app, proj, at)
         .into_iter()
         .find_map(|h| match h {
-            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
+            Hit::Face { point, .. }
+            | Hit::Vertex { point, .. }
+            | Hit::Edge { point, .. }
+            | Hit::SketchCurve { point, .. }
+            | Hit::PointCloudPoint { point, .. } => Some(point),
             _ => None,
         })
         // A section's cut face is no hit of the picker: its point under the pointer, so a turn that
@@ -3096,6 +3100,24 @@ pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2
     }
     let b = crate::viewport::view_bounds(app);
     if b.is_empty() { app.cam.target } else { b.center() }
+}
+
+/// The point a turn about the cursor (Orbit around: Under the cursor) turns about: the model point
+/// under a screen position, as in [`pivot_under`]; over empty space, the point under it as deep as
+/// the camera's target, as FreeCAD's "Drag at cursor" does, so the view turns about where the drag
+/// began, not about the middle of the bodies.
+pub(crate) fn orbit_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
+    model_point_under(app, proj, at).unwrap_or_else(|| target_depth_point_under(proj, at))
+}
+
+/// The point under a screen position on the plane through the camera's target that faces the
+/// camera; the target itself when the line of sight runs along that plane.
+pub(crate) fn target_depth_point_under(proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
+    let (origin, direction) = proj.ray(at);
+    let depth = |p: Vec3| proj.cam.frame_coords(p).z;
+    let along = depth(origin + direction) - depth(origin);
+    let t = -depth(origin) / along;
+    if t.is_finite() { origin + direction * t } else { proj.cam.target }
 }
 
 // Existing callers retain their numeric-editor API; kit owns the widget.
@@ -16374,6 +16396,65 @@ mod tests {
         assert!(s.distance(at) < 2.0, "{s:?}");
     }
 
+    /// A drag begun over empty space turns about the point under the cursor as deep as the view's
+    /// target, as FreeCAD's "Drag at cursor" does, not about the middle of the bodies; that point
+    /// stays still on screen, in parallel and perspective views.
+    #[test]
+    fn orbiting_from_empty_space_turns_around_the_point_under_the_cursor() {
+        for fov in [0.0, 0.6] {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            app.run("solid.box", json!({"length": 40, "width": 40, "height": 40})).unwrap();
+            app.preferences.orbit_around = OrbitAround::Cursor;
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+            app.fit_view();
+            app.cam.fov = fov;
+            let at = egui::pos2(60.0, 60.0);
+            let proj = crate::viewport::projection(&app, rect);
+            assert!(model_point_under(&app, &proj, at).is_none(), "the corner of the view is empty");
+            let pivot = orbit_point_under(&app, &proj, at);
+            assert!(proj.to_screen(pivot).unwrap().distance(at) < 1.0, "the pivot is under the cursor (fov {fov})");
+            assert!(app.cam.frame_coords(pivot).z.abs() < 1e-6, "the pivot is as deep as the target (fov {fov})");
+            orbit(&mut app, rect, 40.0, 25.0, Some(at));
+            assert_eq!(app.viewport.orbit_pivot, Some(pivot));
+            let after = crate::viewport::projection(&app, rect).to_screen(pivot).unwrap();
+            assert!(after.distance(at) < 2.0, "fov {fov}: {at:?} -> {after:?}");
+        }
+        // With nothing in the design, the same: the point under the cursor as deep as the target.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.orbit_around = OrbitAround::Cursor;
+        app.cam.target = Vec3::new(5.0, -3.0, 2.0);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let at = egui::pos2(60.0, 60.0);
+        orbit(&mut app, rect, 40.0, 25.0, Some(at));
+        let pivot = app.viewport.orbit_pivot.unwrap();
+        assert!(pivot.dist(Vec3::new(5.0, -3.0, 2.0)) > 1.0, "not the target: {pivot:?}");
+        let after = crate::viewport::projection(&app, rect).to_screen(pivot).unwrap();
+        assert!(after.distance(at) < 2.0, "{at:?} -> {after:?}");
+    }
+
+    /// A drag begun on a point cloud (a simulation result is drawn as one) turns about the cloud's
+    /// point under the cursor, not about the middle of the view.
+    #[test]
+    fn orbiting_from_a_point_cloud_turns_around_its_point_under_the_cursor() {
+        let path = std::env::temp_dir().join(format!("orbit-cloud-{}.xyz", std::process::id()));
+        let grid: String = (-20..=20).flat_map(|x| (-20..=20).map(move |y| format!("{x} {y} 0\n"))).collect();
+        std::fs::write(&path, grid).unwrap();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        app.preferences.orbit_around = OrbitAround::Cursor;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        app.fit_view();
+        let proj = crate::viewport::projection(&app, rect);
+        let point = Vec3::new(12.0, -7.0, 0.0);
+        let at = proj.to_screen(point).unwrap();
+        let pivot = orbit_point_under(&app, &proj, at);
+        assert!(pivot.dist(point) < 1.5, "the cloud's point under the cursor: {pivot:?}");
+        orbit(&mut app, rect, 40.0, 25.0, Some(at));
+        let after = crate::viewport::projection(&app, rect).to_screen(pivot).unwrap();
+        assert!(after.distance(at) < 2.0, "{at:?} -> {after:?}");
+    }
+
     /// A drag that starts on an edge turns around the edge's point under the cursor, not its
     /// middle, and that point stays still on screen.
     #[test]
@@ -16422,31 +16503,6 @@ mod tests {
         let at = proj.to_screen(on_line).unwrap();
         let pivot = pivot_under(&app, &proj, at);
         assert!(pivot.dist(on_line) < 2.0, "{pivot:?}");
-    }
-
-    /// A drag that starts over empty space turns around the visible geometry's centre, not a
-    /// point far off to the side; with nothing visible it turns around the view's centre.
-    #[test]
-    fn orbiting_from_empty_space_turns_around_the_visible_geometry() {
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.run("solid.box", json!({"length": 40, "width": 40, "height": 40})).unwrap();
-        app.preferences.orbit_around = OrbitAround::Cursor;
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        app.fit_view();
-        let corner = egui::pos2(10.0, 10.0);
-        let proj = crate::viewport::projection(&app, rect);
-        let hits = crate::viewport::pick(&app, &proj, corner);
-        use crate::viewport::Hit;
-        assert!(!hits.iter().any(|h| matches!(h, Hit::Face { .. } | Hit::Edge { .. } | Hit::Vertex { .. })), "the corner is empty space");
-        let centre = crate::viewport::view_bounds(&app).center();
-        orbit(&mut app, rect, 40.0, 25.0, Some(corner));
-        assert_eq!(app.viewport.orbit_pivot, Some(centre));
-
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.preferences.orbit_around = OrbitAround::Cursor;
-        app.cam.target = cad_values::Vec3::new(5.0, -3.0, 2.0);
-        orbit(&mut app, rect, 40.0, 25.0, Some(corner));
-        assert_eq!(app.viewport.orbit_pivot, Some(cad_values::Vec3::new(5.0, -3.0, 2.0)));
     }
 
     /// The Y up preference turns the view: the camera's up axis follows it, startup included.

@@ -3544,10 +3544,12 @@ fn render_preview_navigates_like_the_modelling_viewport_in_every_preset() {
                     for _ in 0..30 {
                         both(vec![], none, &mut design, &mut render);
                     }
-                    if around == crate::prefs::OrbitAround::ViewCentre {
+                    if around != crate::prefs::OrbitAround::Origin {
                         // The modelling viewport turns about the point Home centres the model on (#14651), a
                         // little below the view's centre; the Render preview frames its own picture and turns
-                        // about its target. The turn itself is the same, only the point it holds still differs.
+                        // about its target. Begun over empty space, a turn about the cursor holds the point under
+                        // it as deep as the target, which each picture's own frame places. The turn itself is the
+                        // same, only the point it holds still differs.
                         let (d, r) = (design.cam, render.cam);
                         let same = |a: f64, b: f64| (a - b).abs() < 1e-9;
                         assert!(
@@ -12341,7 +12343,8 @@ fn gray_canvas_empty_space_orbit_ignores_cropped_geometry_and_its_hidden_surface
         assert!(crate::viewport::pick_for_tool(&h.app, &proj, from).is_empty(), "tool picks obey the same image boundary");
         assert!(crate::select_other::rows(&h.app, &proj, from).is_empty());
         assert!(crate::viewport::pick_cached(&mut h.app, &proj, from).is_empty(), "surface zoom uses the same clipped candidates");
-        assert_eq!(crate::prefs::pivot_under(&h.app, &proj, from), Vec3::ZERO, "gray cursor orbit uses the visible body's centre");
+        let pivot = crate::prefs::orbit_point_under(&h.app, &proj, from);
+        assert!(pivot.z.abs() < 1e-6, "gray cursor orbit turns about the point as deep as the target, not the hidden surface: {pivot:?}");
         let before = h.app.cam;
         let document = h.app.session.doc.clone();
         let history = (h.app.session.undo.len(), h.app.session.redo.len());
@@ -12349,7 +12352,11 @@ fn gray_canvas_empty_space_orbit_ignores_cropped_geometry_and_its_hidden_surface
         h.step(&json!({"drag":[[from.x,from.y],[to.x,to.y]],"ctrl":ctrl,"steps":1})).unwrap();
         h.frames(2);
         assert_ne!((h.app.cam.yaw, h.app.cam.pitch), (before.yaw, before.pitch), "{preset}: empty gray canvas accepts the preset's orbit gesture");
-        assert!(h.app.cam.target.len() < 1e-9, "the hidden extrapolated surface cannot become the orbit pivot");
+        let held = crate::viewport::projection(&h.app, outer).to_screen(pivot).unwrap();
+        assert!(
+            held.distance(from) < 2.0,
+            "{preset}: the orbit turned about the point under the cursor, not the hidden surface: {from:?} -> {held:?}"
+        );
         assert_eq!((h.app.cam.distance, h.app.cam.fov), (before.distance, before.fov));
         assert_eq!(h.app.session.selection, selection);
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
