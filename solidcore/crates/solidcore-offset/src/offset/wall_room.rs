@@ -19,6 +19,7 @@
 //! [`WallRoom::NotShown`] claims nothing (the capi refuses the shell then; C++ SMLib corrupts
 //! memory on a wall with no room, solidcore#380).
 
+use crate::blend::fillet_cliff_overflow::distance_to_surface;
 use crate::error::native_failure;
 use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
@@ -31,7 +32,9 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::offset::offset_executive::reach::smooth_openings;
-use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
+use crate::query::api_queries::{
+    face_bounding_box, face_classify_uv, face_closest_point_in_shape, face_normal_at_point,
+};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
     face_distance_lower_bound, measurable, plane_distance_lower_bound,
@@ -1015,6 +1018,199 @@ fn square_rims(k: &Kernel, b: &mut Brep, open: &[FaceId]) -> Result<Vec<(FaceId,
         }
     }
     Ok(found)
+}
+
+/// (not upstream, solidcraft#38713) Whether the inward shell `made` of the solid `b` has lost a wall:
+/// a point inside one of the faces of `b` that are not `open` lies on no face of `made`, though a
+/// shell takes nothing off them. The walls round a closed hollow of `b` that touches another cut at
+/// one corner go this way.
+///
+/// `false` is no claim that every wall is whole ([`walls_stand`]): one point of each face is tried,
+/// and a face that gives none, or cannot be measured, is left out.
+///
+/// # Errors
+/// Those of the evaluations and closest-point solves but operation failures.
+pub(crate) fn wall_lost(k: &mut Kernel, b: &Brep, made: &Brep, open: &[FaceId]) -> Result<bool> {
+    let mut left = FaceSet::new();
+    for f in brep_p1::faces(made, None)? {
+        if !left.add(k, made, f)? {
+            return Ok(false);
+        }
+    }
+    let on = RESOLUTION * made.tolerance().max(b.tolerance());
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    let mut read = made.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    for f in brep_p1::faces(b, None)? {
+        if open.contains(&f) {
+            continue;
+        }
+        k.check_cancelled(OP)?;
+        let inside = match calculate_an_internal_point(k, &mut probe, f) {
+            Ok(p) => p,
+            Err(e) if e.is_operation_failure() => continue,
+            Err(e) => return Err(e),
+        };
+        let within = on.max(RESOLUTION * b.face(f)?.tolerance);
+        // (the point can lie outside its own face, as on a cone's top with a hole a hair from its
+        // rim: then it says nothing about the face)
+        if left.clear_of(k, &objects, inside, within, usize::MAX)?
+            && lies_on(k, b, f, inside, within)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `p` is within `within` of face `f` of `b`; `false` where that cannot be measured.
+///
+/// # Errors
+/// Those of the closest-point solve but operation failures.
+fn lies_on(k: &mut Kernel, b: &Brep, f: FaceId, p: Point3, within: f64) -> Result<bool> {
+    let mut own = FaceSet::new();
+    if !own.add(k, b, f)? {
+        return Ok(false);
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    Ok(own.nearest(k, &objects, p)?.0 < within)
+}
+
+/// (not upstream, solidcraft#36836) Whether the inward shell `made` of the solid `b` still has every
+/// face of `b` that is not `open`: a shell takes nothing off them. A hollow that swallows a wall,
+/// such as those round a closed hollow of `b`, takes the wall's own faces along, and then nothing
+/// is left there for [`wall_kept`] to measure.
+///
+/// Tested at a point inside each face and along its edges. `false` where one cannot be measured.
+///
+/// # Errors
+/// Those of the evaluations and closest-point solves but operation failures.
+pub(crate) fn walls_stand(k: &mut Kernel, b: &Brep, made: &Brep, open: &[FaceId]) -> Result<bool> {
+    let mut left = FaceSet::new();
+    for f in brep_p1::faces(made, None)? {
+        if !left.add(k, made, f)? {
+            return Ok(false);
+        }
+    }
+    let on = RESOLUTION * made.tolerance().max(b.tolerance());
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    let mut read = made.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    for f in brep_p1::faces(b, None)? {
+        if open.contains(&f) {
+            continue;
+        }
+        k.check_cancelled(OP)?;
+        let mut points = edge_points(k, b, f)?;
+        match calculate_an_internal_point(k, &mut probe, f) {
+            Ok(p) => points.push(p),
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        for p in points {
+            if left.clear_of(k, &objects, p, on, usize::MAX)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// (not upstream, solidcraft#36836) Whether every face of the hollow of the inward shell `made` of
+/// the solid `b` is the inset of one face of `b` that is not `open`: all of it lies `wall` from
+/// that face's surface. A hollow whose narrow edge is cut off ends there in a face that is no
+/// inset, farther than the wall from the body, which [`wall_kept`] does not ask about. One can end
+/// in a face the wall from a face's surface on its other side, which is no inset either: the wall
+/// has to lie behind the hollow's face.
+///
+/// The surface is taken past the face, as the hollow's sharp corners reach past it
+/// ([`distance_to_surface`]). Tested at a point inside each face and along its edges, to the
+/// tolerance of those edges. `false` where one cannot be measured.
+///
+/// # Errors
+/// Those of the evaluations and point solves but operation failures.
+pub(crate) fn hollow_of_insets(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    let (mut all, mut walls) = (FaceSet::new(), Vec::new());
+    for f in brep_p1::faces(b, None)? {
+        if !all.add(k, b, f)? {
+            return Ok(false);
+        }
+        if !open.contains(&f) {
+            walls.push(f);
+        }
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let mut probe = made.clone_standing_for_self_keeping_definitions()?;
+    let on = RESOLUTION * made.tolerance().max(b.tolerance());
+    for f in brep_p1::faces(made, None)? {
+        k.check_cancelled(OP)?;
+        let inside = match calculate_an_internal_point(k, &mut probe, f) {
+            Ok(p) => p,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !all.clear_of(k, &objects, inside, on, usize::MAX)? {
+            continue;
+        }
+        let mut within = on;
+        for e in face_edges(made, f)? {
+            within = within.max(on + edge::tolerance(made, e)?);
+        }
+        let Some(out) = outer_faceuse(made, f)? else {
+            return Ok(false);
+        };
+        let normal = match face_normal_at_point(k, &mut probe, f, inside, within, out) {
+            Ok(n) => n,
+            Err(e) if e.is_operation_failure() => None,
+            Err(e) => return Err(e),
+        };
+        let Some(normal) = normal else {
+            return Ok(false);
+        };
+        // (each point, and how far it is from the surface: the first lies on it)
+        let mut points = vec![(inside - normal.value * wall, 0.0), (inside, wall)];
+        points.extend(edge_points(k, made, f)?.into_iter().map(|p| (p, wall)));
+        let mut inset = false;
+        for &w in &walls {
+            let mut holds = true;
+            for &(p, asked) in &points {
+                let far = match distance_to_surface(k, b, w, p) {
+                    Ok(d) => d,
+                    Err(e) if e.is_operation_failure() => f64::INFINITY,
+                    Err(e) => return Err(e),
+                };
+                let off = (far - asked).abs();
+                if off.is_nan() || off > within {
+                    holds = false;
+                    break;
+                }
+            }
+            if holds {
+                inset = true;
+                break;
+            }
+        }
+        if !inset {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The ends, the middle and the quarters of every edge of face `f` that has a curve.

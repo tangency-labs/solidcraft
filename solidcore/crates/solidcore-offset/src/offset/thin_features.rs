@@ -61,7 +61,8 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{
-    inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
+    inset_face_collapses, inset_face_folds, shell_brep_of_half_walls, shell_brep_simple,
+    ShellOptions,
 };
 use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
 use crate::primitive::api_primitives::create_sphere;
@@ -958,6 +959,19 @@ pub fn shell_brep_with_walls(
         Err(e) => e,
         Ok(made) => return Ok((made, Vec::new())),
     };
+    // (solidcraft#36836) a wall of exactly half the width between two opposite faces, which
+    // no way above built
+    if wall > 0.0
+        && options.create_offset_solid
+        && options.offset.extend_convex_edges
+        && !refused.is_unported_or_cancelled()
+        && crate::query::api_queries::brep_is_manifold_solid(b)?
+    {
+        match shell_brep_of_half_walls(k, b, options, open) {
+            Err(e) if !e.is_unported_or_cancelled() => {}
+            made => return made.map(|made| (made, Vec::new())),
+        }
+    }
     // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
     // that cause and the wall the shell must stay under, in place of what the unmated edge
     // left (a body that is not a manifold solid, or an unbridged gap); the shell is refused

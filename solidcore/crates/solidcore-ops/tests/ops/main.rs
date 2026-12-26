@@ -181,6 +181,8 @@ mod round_runs_out_past_its_side_edge;
 mod sheet_reverse;
 #[path = "../shell_circle_to_slot.rs"]
 mod shell_circle_to_slot;
+#[path = "../shell_half_walls.rs"]
+mod shell_half_walls;
 #[path = "../shell_leaning_loft.rs"]
 mod shell_leaning_loft;
 #[path = "../shell_leaning_rim.rs"]

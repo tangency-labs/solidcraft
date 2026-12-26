@@ -1722,7 +1722,7 @@ fn retained_offset_target_patch(
 }
 
 /// Offset one ordinary face with the existing geometry-creation executive.
-fn ordinary_face_offset(
+pub(super) fn ordinary_face_offset(
     k: &Kernel,
     b: &Brep,
     make: &OffsetGeometryCreation,

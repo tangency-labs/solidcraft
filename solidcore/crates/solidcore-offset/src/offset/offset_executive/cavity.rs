@@ -18,9 +18,13 @@
 //! Not in the fork (solidcraft#32440): `solid_where_hollow`, points that every correct shell
 //! hollows, tried against the regions an inset keeps.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::consumed::plane;
 use super::p1::{solve_original_brep_point, OriginalKeys};
 use crate::error::offset::OffsetFailure;
 use crate::error::{ignored, EntityRef, Failure, Result, SM_ERR_NULL_POINTER};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
@@ -31,19 +35,18 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{
-    closest_to_members, closest_to_points, face_classify_uv, face_normal_at_uv,
-    face_parameters_at_point, Probe,
+    closest_to_members, closest_to_points, face_classify_uv, face_normal_at_point,
+    face_normal_at_uv, face_parameters_at_point, Probe,
 };
 use crate::query::brep::{evaluate_surface_normal, BrepClassifier};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
-use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::face::p2 as face;
+use crate::topology::face::{p2 as face, p4 as face4};
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{Brep, BrepId, EdgeId, EdgeuseId, FaceId, RegionId};
+use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, EdgeuseId, FaceId, RegionId, VertexId};
 
 const OP: &str = "offset::offset_executive::cavity::is_cavity_region";
 
@@ -63,6 +66,197 @@ fn on_body(
         .is_some_and(|s| s.start.solution_value <= hit))
 }
 
+/// How far beside a face [`leaves_out_a_wall`] looks, in the body's tolerances: clear of the
+/// zone in which a point reads as on the face's own inset.
+const BESIDE: f64 = 250.0;
+
+/// The planar walls (faces the shell does not leave open) that meet along the edges
+/// and at the vertices of a body, by their unit normals into the material.
+struct Corners {
+    /// Each edge between two such walls, a straight one: its ends and the walls' normals.
+    edges: Vec<([Point3; 2], [Vec3; 2])>,
+    /// Each vertex where only such walls meet, and their normals.
+    vertices: Vec<(Point3, Vec<Vec3>)>,
+}
+
+impl Corners {
+    fn of(body: &Brep, open: &[FaceId]) -> Result<Self> {
+        let mut edges = Vec::new();
+        // a vertex that a face other than a planar wall reaches is `None`
+        let mut around: BTreeMap<VertexId, Option<Vec<Vec3>>> = BTreeMap::new();
+        for f in bp1::faces(body, None)? {
+            let inward = if open.contains(&f) {
+                None
+            } else {
+                plane(body, f)?.map(|p| p.normal * -1.0)
+            };
+            for v in face4::vertices(body, f, None, false, None)? {
+                let walls = around.entry(v).or_insert_with(|| Some(Vec::new()));
+                match (inward, walls.as_mut()) {
+                    (Some(n), Some(walls)) => walls.push(n),
+                    _ => *walls = None,
+                }
+            }
+        }
+        for e in bp1::edges(body, None)? {
+            let mut inward = Vec::new();
+            for f in edge::faces(body, e, None)? {
+                if !open.contains(&f) {
+                    inward.extend(plane(body, f)?.map(|p| p.normal * -1.0));
+                }
+            }
+            // (two planes meet in a straight line)
+            if let (&[a, b], &[Some(from), Some(to)]) =
+                (inward.as_slice(), edge::vertices(body, e, None)?.as_slice())
+            {
+                let ends = [vertex::point(body, from)?, vertex::point(body, to)?];
+                edges.push((ends, [a, b]));
+            }
+        }
+        let mut vertices = Vec::new();
+        for (v, walls) in around {
+            if let Some(walls) = walls {
+                vertices.push((vertex::point(body, v)?, walls));
+            }
+        }
+        Ok(Self { edges, vertices })
+    }
+
+    /// Whether `point`, in the material, lies in the sharp corner that the insets by `wall` of
+    /// the walls meeting at an edge or a vertex keep solid: nearer than `wall` to the plane of
+    /// each, though it can be farther than that from the edge.
+    fn keep_solid(&self, point: Point3, wall: f64) -> bool {
+        let within = |from: Point3, walls: &[Vec3]| {
+            walls.iter().all(|&n| {
+                let depth = (point - from).dot(n);
+                depth > 0.0 && depth < wall
+            })
+        };
+        self.edges.iter().any(|([from, to], walls)| {
+            let along = (point - *from).dot(*to - *from);
+            (0.0..=(*to - *from).dot(*to - *from)).contains(&along) && within(*from, walls)
+        }) || self.vertices.iter().any(|(at, walls)| within(*at, walls))
+    }
+}
+
+/// Not the fork's (solidcraft#36836): whether the inset `result` of `body` by `wall` (> 0, the
+/// faces `open` left open) has a wall of a cavity that bounds none of the regions `kept`
+/// (`None`: of its finite regions): a pocket the merge did not close, whose faces would be
+/// dropped and the pocket left solid.
+///
+/// The merge has cut every inset where it meets another, so a face of `result` is a wall of the
+/// cavity as a whole or not at all. One that bounds no kept region is such a wall where a point
+/// a hair beside it is in the cavity: no nearer than `wall` to the body, open faces aside, and in
+/// no corner the mitred insets keep solid ([`Corners`]). Corners between curved walls are not
+/// known here, so a piece in one counts as a wall: the answer is for a caller that can do
+/// without the cavity.
+///
+/// # Errors
+///
+/// Those of the body's point-solve cache and solves, and of the topology and point-on-face
+/// queries.
+pub(super) fn leaves_out_a_wall(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    open: &[FaceId],
+    result: &mut Brep,
+    kept: Option<&[RegionId]>,
+    wall: f64,
+) -> Result<bool> {
+    let infinite = result.infinite_region();
+    let mut bounding = BTreeSet::new();
+    for region in bp1::regions(result, None)? {
+        if Some(region) == infinite || kept.is_some_and(|k| !k.contains(&region)) {
+            continue;
+        }
+        for shell in result.region(region)?.get_shells(None, |_, _| Ok(false))? {
+            for fu in result.shell(shell)?.get_faceuses()? {
+                bounding.extend(result.faceuse(fu)?.face);
+            }
+        }
+    }
+    let left: Vec<FaceId> = bp1::faces(result, None)?
+        .into_iter()
+        .filter(|f| !bounding.contains(f))
+        .collect();
+    if left.is_empty() {
+        return Ok(false);
+    }
+    let corners = Corners::of(body, open)?;
+    let walls: Vec<FaceId> = bp1::faces(body, None)?
+        .into_iter()
+        .filter(|f| !open.contains(f))
+        .collect();
+    let cache = super::p1::make_original_brep_cache(kernel, body)?;
+    let previous = body.editing_enabled();
+    body.set_editing_enabled(false);
+    let found = (|| {
+        for f in left {
+            kernel.check_cancelled(OP)?;
+            // a face with no point or normal to test is taken as a wall
+            let Some(point) = ignored(face::calculate_an_internal_point(kernel, result, f))? else {
+                return Ok(true);
+            };
+            let Some(outer) = face::outer_faceuse(result, f)? else {
+                return Ok(true);
+            };
+            let hit = 10.0 * result.tolerance();
+            let normal = ignored(face_normal_at_point(kernel, result, f, point, hit, outer))?;
+            let Some(normal) = normal.flatten() else {
+                return Ok(true);
+            };
+            for side in [BESIDE, -BESIDE] {
+                let beside = point + normal.value * (side * body.tolerance());
+                if in_cavity(kernel, body, &cache, &corners, [open, &walls], beside, wall)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })();
+    body.set_editing_enabled(previous);
+    found
+}
+
+/// Whether `point` is in the cavity that the sharp inset of `body` by `wall` leaves (see
+/// [`leaves_out_a_wall`]); `faces` are the body's open ones and its walls.
+fn in_cavity(
+    kernel: &Kernel,
+    body: &mut Brep,
+    cache: &(BrepCache, OriginalKeys),
+    corners: &Corners,
+    [open, walls]: [&[FaceId]; 2],
+    point: Point3,
+    wall: f64,
+) -> Result<bool> {
+    let near = wall - 10.0 * body.tolerance();
+    if on_body(kernel, body, cache, point, near)? {
+        // nearer than the wall: to a wall, or only to an open face, which has none
+        if !on_one_of(kernel, body, open, point, near)?
+            || on_one_of(kernel, body, walls, point, near)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(!corners.keep_solid(point, wall))
+}
+
+/// Whether `point` lies within `hit` of one of the body's faces `faces`.
+fn on_one_of(
+    kernel: &Kernel,
+    body: &mut Brep,
+    faces: &[FaceId],
+    point: Point3,
+    hit: f64,
+) -> Result<bool> {
+    for &f in faces {
+        if crate::query::face::p1::point_on_face(kernel, body, f, point, hit)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `sm_IsCavityRegion` (fork): whether finite region `region` of the merged offset
 /// `result` is cavity. A face of the cavity is the offset of a face of `body`, `wall`
 /// from it, and the body's face lies behind it: from a point inside the face, `wall`
@@ -72,7 +266,9 @@ fn on_body(
 /// behind them, or with the body's face on the region's side.
 ///
 /// `cache` is the body's point-solve cache; the body's editing is disabled for the
-/// solves (`SmTemporaryChangeValue`) and restored after.
+/// solves (`SmTemporaryChangeValue`) and restored after. Where the kernel keeps such regions
+/// ([`Kernel::open_ahead`]), a body's face in `open`, one the shell leaves open, is not counted
+/// ahead; a region kept for that is noted there.
 ///
 /// # Errors
 ///
@@ -85,17 +281,24 @@ pub(super) fn is_cavity_region(
     result: &mut Brep,
     region: RegionId,
     wall: f64,
+    open: &[FaceId],
 ) -> Result<bool> {
     let previous = body.editing_enabled();
     body.set_editing_enabled(false);
-    let status = count_behind_ahead(kernel, body, cache, result, region, wall);
+    let status = count_behind_ahead(kernel, body, cache, result, region, wall, open);
     body.set_editing_enabled(previous);
-    let (behind, ahead) = status?;
-    Ok(behind > 0 && ahead == 0)
+    let (behind, ahead, open_ahead) = status?;
+    // (not the fork's, solidcraft#36836) a face the shell leaves open has no wall: the cavity
+    // runs up to it, so it can lie the wall ahead of the cavity's floor
+    let cavity = behind > 0 && ahead == 0 && (open_ahead == 0 || kernel.open_ahead.kept());
+    if cavity && open_ahead > 0 {
+        kernel.open_ahead.note();
+    }
+    Ok(cavity)
 }
 
 /// The counts of the region's faces with the body's face `wall` behind them and ahead
-/// of them (`lBehind`, `lAhead`).
+/// of them (`lBehind`, `lAhead`), those with only one of `open` ahead apart.
 fn count_behind_ahead(
     kernel: &Kernel,
     body: &mut Brep,
@@ -103,10 +306,12 @@ fn count_behind_ahead(
     result: &mut Brep,
     region: RegionId,
     wall: f64,
-) -> Result<(usize, usize)> {
+    open: &[FaceId],
+) -> Result<(usize, usize, usize)> {
     let hit = 10.0 * body.tolerance();
     let mut behind = 0_usize;
     let mut ahead = 0_usize;
+    let mut open_ahead = 0_usize;
     let shells = result.region(region)?.get_shells(None, |_, _| Ok(false))?;
     for shell in shells {
         let faceuses = result.shell(shell)?.get_faceuses()?;
@@ -161,16 +366,19 @@ fn count_behind_ahead(
                 continue;
             }
             let is_behind = on_body(kernel, body, cache, point - normal * wall, hit)?;
-            let is_ahead = on_body(kernel, body, cache, point + normal * wall, hit)?;
+            let ahead_at = point + normal * wall;
+            let is_ahead = on_body(kernel, body, cache, ahead_at, hit)?;
             if is_behind {
                 behind += 1;
             }
-            if is_ahead {
+            if is_ahead && on_one_of(kernel, body, open, ahead_at, hit)? {
+                open_ahead += 1;
+            } else if is_ahead {
                 ahead += 1;
             }
         }
     }
-    Ok((behind, ahead))
+    Ok((behind, ahead, open_ahead))
 }
 
 /// (not upstream, solidcraft#32440) The grid each wall gives points from in
@@ -201,6 +409,12 @@ const FROM_EDGE: [f64; 5] = [1.0, 1.02, 1.08, 1.25, 1.6];
 /// (not upstream, solidcraft#37404) How far, in walls, the points of [`points_under_openings`] lie
 /// under their face: just under it, and clear of a boundary there made loosely.
 const UNDER: [f64; 2] = [0.002, 0.25];
+
+/// (not upstream, solidcraft#36836) Where [`points_along_rounds`] takes its points across a face's
+/// UV box, each way.
+const ALONG_ROUND: [f64; 11] = [
+    0.02, 0.04, 0.08, 0.15, 0.3, 0.5, 0.7, 0.85, 0.92, 0.96, 0.98,
+];
 
 const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 
@@ -251,51 +465,70 @@ pub(super) fn solid_where_hollow(
     cavity: &Brep,
     tried: Option<Vec<Point3>>,
 ) -> Result<Option<Point3>> {
+    solid_point(kernel, body, open, wall, fit, cavity, tried, true)
+}
+
+/// [`solid_where_hollow`] of the points `tried` without its second look: beside a round's end the
+/// hollow can be a wedge a few hundredths wide, and [`in_sharp_corner`] takes a point in one for a
+/// point in the corner at the far end of the wall next to the round. For
+/// [`points_along_rounds`], which lie the wall behind a round and in no corner of it.
+///
+/// # Errors
+///
+/// Those of [`solid_where_hollow`].
+pub(super) fn solid_along_rounds(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    cavity: &Brep,
+    tried: Vec<Point3>,
+) -> Result<Option<Point3>> {
+    solid_point(kernel, body, open, wall, fit, cavity, Some(tried), false)
+}
+
+/// [`solid_where_hollow`], with its second look at a point (`twice`) or without.
+#[allow(clippy::too_many_arguments)]
+fn solid_point(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    cavity: &Brep,
+    tried: Option<Vec<Point3>>,
+    twice: bool,
+) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
-    let walls: Vec<FaceId> = bp1::faces(&body, None)?
-        .into_iter()
-        .filter(|f| !open.contains(f))
-        .collect();
     let margin = CLEAR
         * fit
             .max(largest_tolerance(&body)?)
             .max(largest_tolerance(cavity)?);
-    if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
+    let Some(hollowed) = hollowed_points(kernel, &mut body, open, wall, margin, tried)? else {
         return Ok(None);
-    }
-    let points = match tried {
-        Some(points) => points,
-        None => stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?,
     };
-    let pairs = concave_pairs(kernel, &mut body, &walls)?;
-    let points = clear_of_walls(
-        kernel,
-        &mut body,
-        &walls,
-        &pairs,
-        points,
-        wall + margin,
-        margin,
-    )?;
     // copies the second look at a point runs on, as the classifiers hold these
     let mut asked = body.clone_standing_for_self()?;
-    let rims = open_rims(&body, &walls, open)?;
     let mut apart_from_cavity: Option<Brep> = None;
     let mut in_body = BrepClassifier::of_brep(&body);
     let mut in_cavity = BrepClassifier::of_brep(cavity);
     let body_zone = brep_zone_tol_3d(kernel, &body, SmallTopoType::NormalSize);
     let cavity_zone = brep_zone_tol_3d(kernel, cavity, SmallTopoType::NormalSize);
-    for p in points {
+    for &p in &hollowed.points {
         kernel.check_cancelled(OP_SOLID)?;
         if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(false)
             && material_at(kernel, &mut in_body, body_zone, p)? == Some(true)
         {
+            if !twice {
+                return Ok(Some(p));
+            }
             let copy = match apart_from_cavity.as_mut() {
                 Some(copy) => copy,
                 None => apart_from_cavity.insert(cavity.clone_standing_for_self()?),
             };
             let explained = beside_nearest(kernel, copy, p, margin)? == Some(true)
-                || in_sharp_corner(kernel, &mut asked, &walls, &rims, &pairs, p, wall, margin)?;
+                || hollowed.in_sharp_corner(kernel, &mut asked, p)?;
             if !explained {
                 return Ok(Some(p));
             }
@@ -524,6 +757,104 @@ fn in_sharp_corner(
     Ok(false)
 }
 
+/// What [`hollowed_points`] finds, with what the second look at a point needs.
+struct Hollowed {
+    /// The faces of the body that are not left open.
+    walls: Vec<FaceId>,
+    /// Their edges with the open faces ([`open_rims`]).
+    rims: Vec<(FaceId, EdgeId, EdgeuseId)>,
+    /// Those of them that can leave a mitre ([`concave_pairs`]).
+    pairs: Vec<(FaceId, FaceId)>,
+    wall: f64,
+    margin: f64,
+    points: Vec<Point3>,
+}
+
+impl Hollowed {
+    /// [`in_sharp_corner`] of `body`, the body the points were taken from or a copy of it.
+    fn in_sharp_corner(&self, kernel: &mut Kernel, body: &mut Brep, p: Point3) -> Result<bool> {
+        let (walls, rims, pairs) = (&self.walls, &self.rims, &self.pairs);
+        in_sharp_corner(kernel, body, walls, rims, pairs, p, self.wall, self.margin)
+    }
+}
+
+/// Those of `tried`, or of the points of the walls ([`stepped_points`]), that every correct shell of
+/// `body` by `wall` with the faces `open` left open hollows, by `margin` ([`solid_where_hollow`]).
+/// `None` for a wall or margin that is no length.
+fn hollowed_points(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    margin: f64,
+    tried: Option<Vec<Point3>>,
+) -> Result<Option<Hollowed>> {
+    if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
+        return Ok(None);
+    }
+    let walls: Vec<FaceId> = bp1::faces(body, None)?
+        .into_iter()
+        .filter(|f| !open.contains(f))
+        .collect();
+    let points = match tried {
+        Some(points) => points,
+        None => stepped_points(kernel, body, &walls, wall + 2.0 * margin)?,
+    };
+    let pairs = concave_pairs(kernel, body, &walls)?;
+    let clear = wall + margin;
+    let points = clear_of_walls(kernel, body, &walls, &pairs, points, clear, margin)?;
+    let rims = open_rims(body, &walls, open)?;
+    Ok(Some(Hollowed {
+        walls,
+        rims,
+        pairs,
+        wall,
+        margin,
+        points,
+    }))
+}
+
+/// (not upstream, solidcraft#38713) Whether the inward shell `made` of `body` by `wall` (> 0, the
+/// faces `open` left open) left a part of its hollow solid: one of the points
+/// [`solid_where_hollow`] tries is in its material, and the second look made there agrees. Asked of a
+/// shell itself, once its cavity is gone.
+///
+/// # Errors
+///
+/// Those of [`solid_where_hollow`].
+pub(super) fn left_solid(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    made: &Brep,
+) -> Result<bool> {
+    let mut body = body.clone_standing_for_self()?;
+    let margin = CLEAR * largest_tolerance(&body)?.max(largest_tolerance(made)?);
+    let Some(hollowed) = hollowed_points(kernel, &mut body, open, wall, margin, None)? else {
+        return Ok(false);
+    };
+    let mut asked: Option<Brep> = None;
+    let mut in_made = BrepClassifier::of_brep(made);
+    let zone = brep_zone_tol_3d(kernel, made, SmallTopoType::NormalSize);
+    for &p in &hollowed.points {
+        kernel.check_cancelled(OP_SOLID)?;
+        if material_at(kernel, &mut in_made, zone, p)? != Some(true) {
+            continue;
+        }
+        let copy = match asked.as_mut() {
+            Some(copy) => copy,
+            None => asked.insert(made.clone_standing_for_self()?),
+        };
+        let explained = beside_nearest(kernel, copy, p, margin)? == Some(false)
+            || hollowed.in_sharp_corner(kernel, &mut body, p)?;
+        if !explained {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The largest of `b`'s tolerance and its faces', edges' and vertices'.
 fn largest_tolerance(b: &Brep) -> Result<f64> {
     let mut most = b.tolerance();
@@ -690,6 +1021,87 @@ pub(super) fn points_under_openings(
             };
             if let Some(on) = ignored(surface.evaluate_point(kernel, uv))? {
                 points.extend(depths.map(|down| on - normal.value * down));
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// (not upstream, solidcraft#36836) Points of `body` a wall behind its curved walls, for
+/// [`solid_where_hollow`], close together towards the edges of each. Where a round ends flush with
+/// the inset of the face across, as it does under a wall of half the width, the hollow between the
+/// two is a wedge that starts at nothing, and the points of [`stepped_points`] miss a narrow one.
+/// `cavity` is the one they are tried against: its tolerance counts in how far a point has to be
+/// clear of the walls, as `body`'s does.
+///
+/// # Errors
+///
+/// Those of the copy, the topology queries and the cancel token; a point whose evaluation fails
+/// is left out.
+pub(super) fn points_along_rounds(
+    kernel: &Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    cavity: &Brep,
+) -> Result<Vec<Point3>> {
+    let mut body = body.clone_standing_for_self()?;
+    let fit = largest_tolerance(&body)?.max(largest_tolerance(cavity)?);
+    let step = wall + 2.0 * CLEAR * fit;
+    let mut points = Vec::new();
+    for f in bp1::faces(&body, None)? {
+        kernel.check_cancelled(OP_SOLID)?;
+        let flat = matches!(
+            body.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        );
+        let Some(out) = face::outer_faceuse(&body, f)?.filter(|_| !flat && !open.contains(&f))
+        else {
+            continue;
+        };
+        // the box of the face's edges, not of its surface: a round's surface can go all the way
+        // about where the face is a quarter of it
+        let mut on_edges = Vec::new();
+        for e in face4::edges(&body, f, None, false, None)? {
+            let Some(curve) = edge::curve(&body, e)? else {
+                continue;
+            };
+            let along = edge::interval(&body, e)?;
+            let near = edge::tolerance(&body, e)?.max(body.tolerance()) * CLEAR;
+            for share in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let on = ignored(curve.evaluate_point(kernel, along.evaluate(share)))?;
+                on_edges.extend(on.map(|p| (p, near)));
+            }
+        }
+        let mut around: Option<Extent2d> = None;
+        for (p, near) in on_edges {
+            let uv = ignored(face_parameters_at_point(kernel, &mut body, f, p, near))?;
+            if let Some(uv) = uv.flatten() {
+                around
+                    .get_or_insert_with(|| Extent2d::from_point(uv))
+                    .add_point(uv);
+            }
+        }
+        let whole = body.face(f)?.uv_domain;
+        let domain = around.unwrap_or(whole);
+        let (lo, hi) = (domain.min(), domain.max());
+        for a in ALONG_ROUND {
+            for b in ALONG_ROUND {
+                let uv = Point2::new(lo.x + (hi.x - lo.x) * a, lo.y + (hi.y - lo.y) * b);
+                if ignored(face_classify_uv(kernel, &mut body, f, uv))?
+                    != Some(PointClassType::Face)
+                {
+                    continue;
+                }
+                let Some(normal) = ignored(face_normal_at_uv(kernel, &body, f, uv, out))? else {
+                    continue;
+                };
+                let Some(surface) = body.face(f)?.surface.as_ref() else {
+                    continue;
+                };
+                if let Some(on) = ignored(surface.evaluate_point(kernel, uv))? {
+                    points.push(on - normal.value * step);
+                }
             }
         }
     }
