@@ -4054,8 +4054,9 @@ impl MeasureLabels {
     }
 }
 
-/// Label `i`, drawn at `rect`, follows a drag of the pointer; a double-click puts it back.
-fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egui::Rect) {
+/// Label `i`, whose own place is `own` and which is drawn at `rect`, follows a drag of the pointer;
+/// a double-click puts it back.
+fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, own: egui::Rect, rect: egui::Rect) {
     labels.set_drawn(i, rect);
     let r = crate::motion::handle(ui, rect, egui::Id::unique(("sc_measure_label", i)), egui::Sense::click_and_drag());
     if r.dragged() {
@@ -4063,16 +4064,15 @@ fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egu
     } else if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    let Some(now) = labels.offset_mut(i).map(|offset| *offset) else { return };
     let mut to_offset = None;
     if r.double_clicked() {
         to_offset = Some(egui::Vec2::ZERO);
     } else if r.dragged()
         && let (Some(from), Some(to)) = (ui.input(|i| i.pointer.press_origin()), r.interact_pointer_pos())
     {
-        // Where it was at the press, plus how far the pointer went since: the label stays under
-        // the pointer where it was grabbed.
-        let start = *labels.grab.get_or_insert(now);
+        // Where it showed at the press, plus how far the pointer went since: the label stays under
+        // the pointer where it was grabbed, also when the view's edge had stopped the last drag.
+        let start = *labels.grab.get_or_insert(rect.min - own.min);
         let moved = start + (to - from);
         // Far enough to leave any view, finite whatever the pointer reports.
         if moved.is_finite() {
@@ -4173,7 +4173,7 @@ fn measure_line(
     }
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
-    drag_label(ui, labels, 0, rect);
+    drag_label(ui, labels, 0, own, rect);
 }
 
 /// The dot at an end of a measured line, and on the edge under a fillet's or chamfer's arrow.
@@ -4237,7 +4237,7 @@ fn measure_spacing(
             egui::StrokeKind::Inside,
         );
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
-        drag_label(ui, labels, PAIR_LABELS + g, rect);
+        drag_label(ui, labels, PAIR_LABELS + g, own, rect);
     }
 }
 
@@ -4270,14 +4270,15 @@ fn measure_angle(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, angle:
     let Some(at) = to(layout.text) else { return };
     // As a circle's label: kept in the view, and dragged from where it shows.
     let on_arc = egui::Rect::from_center_size(at, size);
-    let rect = moved_label(proj, label_in_view(proj, on_arc), labels.offset(0));
+    let own = label_in_view(proj, on_arc);
+    let rect = moved_label(proj, own, labels.offset(0));
     crate::scenario::publish_target("measure:label", rect);
     if rect != on_arc {
         painter.line_segment([at, rect.clamp(at)], Stroke::new(1.0, t.manipulator));
     }
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
-    drag_label(ui, labels, 0, rect);
+    drag_label(ui, labels, 0, own, rect);
 }
 
 /// "1" and "2" beside the measured line's ends (#6020), as the panel lists the picks: each just
@@ -4381,18 +4382,18 @@ fn measure_components(
             )
         };
         let preferred = clamp(egui::Rect::from_center_size(at + offset, size));
-        let mut rect = preferred;
+        let mut own = preferred;
         // Four labels at most. Search both sides of the anchor, including at viewport edges.
         'place: for row in 0..12 {
             for side in [1.0, -1.0] {
                 let candidate = clamp(preferred.translate(vec2(0.0, side * row as f32 * (size.y + 4.0))));
                 if occupied.iter().all(|other| !other.expand(3.0).intersects(candidate)) {
-                    rect = candidate;
+                    own = candidate;
                     break 'place;
                 }
             }
         }
-        let rect = moved_label(proj, rect, labels.offset(i + 1));
+        let rect = moved_label(proj, own, labels.offset(i + 1));
         occupied.push(rect);
         if !shown {
             continue;
@@ -4402,7 +4403,7 @@ fn measure_components(
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
         let handle = format!("measure:label:{axis}");
         crate::scenario::publish_target(&handle, rect);
-        drag_label(ui, labels, i + 1, rect);
+        drag_label(ui, labels, i + 1, own, rect);
     }
 }
 
@@ -5481,14 +5482,21 @@ mod tests {
             frame(vec![]);
             let (rest, leader) = frame(vec![]);
             assert!((rest.right() - 796.0).abs() < 0.01 && leader[0].distance(rim) < 0.01, "in the view: {rest:?}, {leader:?}");
-            let from = rest.center();
-            frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
-            let to = from - vec2(50.0, 0.0);
-            frame(vec![egui::Event::PointerMoved(to)]);
-            frame(vec![button(to, false)]);
-            let (moved, leader) = frame(vec![]);
+            let mut pull = |label: egui::Rect, by: f32| {
+                let (from, to) = (label.center(), label.center() + vec2(by, 0.0));
+                frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+                frame(vec![egui::Event::PointerMoved(to)]);
+                frame(vec![button(to, false)]);
+                frame(vec![])
+            };
+            let (moved, leader) = pull(rest, -50.0);
             assert!((moved.min - rest.min - vec2(-50.0, 0.0)).length() < 0.01, "pulled by 50: {rest:?} to {moved:?}");
             assert!(leader[0].distance(rim) < 0.01 && leader[1].distance(moved.clamp(rim)) < 0.01, "{leader:?} from {rim:?} to {moved:?}");
+            // Pulled 10 past the edge it stops there, and the next pull moves it from there at once.
+            let (stopped, _) = pull(moved, 60.0);
+            assert!((stopped.right() - 796.0).abs() < 0.01, "at the edge: {stopped:?}");
+            let (moved, _) = pull(stopped, -30.0);
+            assert!((moved.min - stopped.min - vec2(-30.0, 0.0)).length() < 0.01, "pulled by 30: {stopped:?} to {moved:?}");
         }
     }
 

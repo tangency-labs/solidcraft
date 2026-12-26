@@ -291,13 +291,23 @@ fn a_corners_two_angles_switch_with_an_arc_on_the_chosen_side() {
         }
         h.call("ui.view", json!({"view":"top"}));
     }
-    // The label drags away, and a double-click puts it back.
+    // The label drags away, stops at the view's lower edge, drags on from there, and a double-click
+    // puts it back.
     let own = crate::scenario::rect_of("measure:label").unwrap();
-    let from = own.left_top() + egui::vec2(6.0, 4.0);
-    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x - 120.0, "y1": from.y - 90.0, "steps": 6}));
-    h.frames(2);
+    let mut drag = |x: f32, y: f32| {
+        let before = crate::scenario::rect_of("measure:label").unwrap();
+        let from = before.left_top() + egui::vec2(6.0, 4.0);
+        h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x + x, "y1": from.y + y, "steps": 6}));
+        h.frames(2);
+        crate::scenario::rect_of("measure:label").unwrap().min - before.min
+    };
+    let moved = drag(-120.0, -90.0);
+    assert!((moved - egui::vec2(-120.0, -90.0)).length() < 1.0, "the label follows the pointer: {moved:?}");
+    let stopped = drag(0.0, 160.0);
+    assert!(stopped.x.abs() < 1.0 && stopped.y > 90.0 && stopped.y < 150.0, "the label stays in the view: {stopped:?}");
+    let moved = drag(0.0, -60.0);
+    assert!((moved - egui::vec2(0.0, -60.0)).length() < 1.0, "the label follows the pointer from where it showed: {moved:?}");
     let moved = crate::scenario::rect_of("measure:label").unwrap();
-    assert!((moved.min - own.min - egui::vec2(-120.0, -90.0)).length() < 1.0, "the label follows the pointer: {moved:?}");
     h.call("ui.click", json!({"x": moved.center().x, "y": moved.center().y, "double": true}));
     h.frames(2);
     assert_eq!(crate::scenario::rect_of("measure:label").unwrap(), own);
