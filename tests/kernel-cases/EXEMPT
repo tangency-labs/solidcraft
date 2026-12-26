@@ -32,6 +32,7 @@ annotation.texture.add            model annotations: no geometry, tested in crat
 annotation.texture.delete         model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.texture.edit           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.texture.inspect        model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures

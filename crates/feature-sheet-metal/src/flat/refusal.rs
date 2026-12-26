@@ -31,6 +31,9 @@ pub enum Refusal {
     Rule(RuleRefusal),
     /// The fold takes one place in space for each of the flat's pieces: how many it has.
     Roots(usize),
+    /// A test has switched the flat off ([`super::the_flat_fails_from_now_on`]).
+    #[cfg(feature = "test-support")]
+    SwitchedOff,
 }
 
 /// Why a panel is not laid out.
@@ -162,6 +165,8 @@ impl std::fmt::Display for Refusal {
             Refusal::TooLarge => write!(f, "past the development's work limit"),
             Refusal::Rule(why) => write!(f, "rule: {why:?}"),
             Refusal::Roots(n) => write!(f, "{n} pieces need {n} roots"),
+            #[cfg(feature = "test-support")]
+            Refusal::SwitchedOff => write!(f, "a test has switched the flat off"),
         }
     }
 }
