@@ -16,6 +16,7 @@
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
 use super::{ruling_on_face, FaceBeside};
+use crate::blend::fillet_section::interval::{round_down, round_up};
 use crate::eval::normal_section::normal_section;
 use crate::eval::query::bezier_spans;
 use crate::eval::spline::{affine, linear};
@@ -23,6 +24,7 @@ use crate::eval::vec::VecExt;
 use crate::eval::{uv, EvalSurface, SurfaceEval};
 use crate::geom::vector3d::Vec3;
 use crate::math::det;
+use crate::nurbs::math::gamma;
 
 /// The most points of a ruling [`ruling_copies_face`] reads. Past it the ruling is not proved to
 /// lie on the face.
@@ -189,6 +191,9 @@ pub fn ruling_copies_face<E>(
 /// - The feet of the points between start in that box and move with the point, so they could leave
 ///   it only through a side. Each side, but for those where the surface ends, lies wholly farther
 ///   out than both feet, by more than `within`.
+///
+/// The bounds hold their own rounding ([`extent`]). That of the ruling's points, of their heights
+/// and of the plane's normal, at most 32 operations on their coordinates, is taken off both tests.
 fn lies_between(
     surface: &SurfaceEval,
     [f, g]: [&Foot; 2],
@@ -214,7 +219,9 @@ fn lies_between(
         return false;
     };
     let height = f.face.height;
-    let flat = |[from, to]: [f64; 2]| from >= height - tol && to <= height + tol;
+    let rounding = gamma(32) * (sum(f.at) + sum(g.at) + height.abs() + within);
+    let room = tol - rounding;
+    let flat = |[from, to]: [f64; 2]| from >= height - room && to <= height + room;
     if !extent(form, &u.parts(), &v.parts(), f.at, normal).is_some_and(flat) {
         return false;
     }
@@ -225,7 +232,7 @@ fn lies_between(
         };
         way.sides().iter().zip([-out, out]).all(|(side, out)| {
             let Some(side) = side else { return true };
-            let farthest = (g.at - f.at).dot(out).max(0.0) + within;
+            let farthest = (g.at - f.at).dot(out).max(0.0) + within + rounding;
             let side = way.split(*side);
             let bounds = if first {
                 extent(form, &side, &v.parts(), f.at, out)
@@ -290,7 +297,11 @@ impl Way {
 }
 
 /// Bounds of `dir · (S − q)` over the boxes `us` × `vs` of `form`'s parameters, `dir` a unit, from
-/// its control points. `None` where they can't be read, or for no box.
+/// its control points, their rounding included ([`Cut`]). `None` where they can't be read, or for
+/// no box.
+///
+/// The control points are moved to `q`, or to a turned profile's own origin, before they are cut,
+/// so only the move itself rounds by where they are stored.
 fn extent(
     form: &EvalSurface,
     us: &[[f64; 2]],
@@ -301,7 +312,7 @@ fn extent(
     let mut bounds: Option<[f64; 2]> = None;
     let mut add = |at: f64, by: f64| {
         let [from, to] = bounds.unwrap_or([f64::INFINITY, f64::NEG_INFINITY]);
-        bounds = Some([from.min(at - by), to.max(at + by)]);
+        bounds = Some([from.min(round_down(at - by)), to.max(round_up(at + by))]);
         (at.is_finite() && by.is_finite()).then_some(())
     };
     for u in us {
@@ -309,8 +320,13 @@ fn extent(
             match form {
                 EvalSurface::Plane { .. } => return None,
                 EvalSurface::Nurbs(n) => {
-                    for c in patch(n.knots(), n.count(), n.ctrl(), [*u, *v])? {
-                        add((point(&c) - q).dot(dir), 0.0)?;
+                    let net = Cut::moved(n.ctrl(), q);
+                    let cut = patch(n.knots(), n.count(), &net, [*u, *v])?;
+                    for c in &cut.points {
+                        let (at, by) = cut.point(c)?;
+                        // The dot product, 5 operations.
+                        let by = 2.0 * by + gamma(8) * sum(at);
+                        add(at.dot(dir), by)?;
                     }
                 }
                 EvalSurface::Revolved {
@@ -327,22 +343,29 @@ fn extent(
                     }
                     let (sin, cos) = det::sin_cos(0.5 * (from + to));
                     let (aside, near) = det::sin_cos(half);
-                    let spans = bezier_spans(profile.knots(), profile.ctrl(), t)?;
+                    let cut = Cut::moved(profile.ctrl(), *origin).over(profile.knots(), t)?;
+                    // The origin's place, sized on where the three are stored.
+                    let base = affine(transform, *origin) - q;
+                    let [size, shift] = sizes(transform);
+                    let stored = gamma(16) * (size * sum(*origin) + shift + sum(q));
+                    // An angle rounds by a part of itself, its sine and cosine by that and an ulp.
+                    let angles = 1.0 + from.abs() + to.abs();
                     // At every angle a point of the piece is a mean of the profile's control points
                     // turned that far. Turned by d from the middle angle, one at r from the axis
                     // moves by r (cos d − 1) outward and r sin d along the turn.
-                    for c in spans.iter().flat_map(|(_, piece)| piece) {
-                        let from_axis = point(c) - *origin;
+                    for c in &cut.points {
+                        let (from_axis, off) = cut.point(c)?;
                         let up = *axis * from_axis.dot(*axis);
                         let radial = from_axis - up;
                         let out = radial * cos + axis.cross(radial) * sin;
-                        let at = affine(transform, *origin + up + out);
+                        let at = linear(transform, up + out).dot(dir) + base.dot(dir);
                         let [out, turn] =
                             [out, axis.cross(out)].map(|w| linear(transform, w).dot(dir));
-                        add(
-                            (at - q).dot(dir),
-                            (1.0 - near) * out.abs() + aside * turn.abs(),
-                        )?;
+                        let moved = (1.0 - near) * out.abs() + aside * turn.abs();
+                        // Its own error through three maps of length 1 at most (it, and the two
+                        // moves), and under 64 operations on it, the angles' among them.
+                        let by = size * (6.0 * off + gamma(64) * angles * sum(from_axis));
+                        add(at, moved + by + stored)?;
                     }
                 }
             }
@@ -351,38 +374,116 @@ fn extent(
     bounds
 }
 
-/// The point of the homogeneous `c`.
-fn point(c: &[f64; 4]) -> Vec3 {
-    Vec3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3])
+/// The sum of the sizes of a vector's coordinates: no less than its length.
+fn sum(v: Vec3) -> f64 {
+    v.x.abs() + v.y.abs() + v.z.abs()
 }
 
-/// The Bézier control points (homogeneous) of the part over the box `u` × `v` of the tensor
-/// spline on `knots` with `count` control points `ctrl` each way (u fastest). `None` where it is
-/// no such spline, or a weight is not positive.
+/// The sums of the sizes of `m`'s linear entries, which it lengthens no vector by more than, and
+/// of its shift's.
+fn sizes(m: &[[f64; 4]; 3]) -> [f64; 2] {
+    let sizes = |of: fn(&[f64; 4]) -> f64| m.iter().map(of).sum();
+    [
+        sizes(|[x, y, z, _]| x.abs() + y.abs() + z.abs()),
+        sizes(|[_, _, _, shift]| shift.abs()),
+    ]
+}
+
+/// Homogeneous control points `(w x, w y, w z, w)` with what they may be off by.
+struct Cut {
+    points: Vec<[f64; 4]>,
+    /// The error of each of their first three coordinates, at most.
+    off: f64,
+    /// The error of each weight, at most.
+    weight_off: f64,
+}
+
+impl Cut {
+    /// The control points `ctrl` seen from `q`: `w x − w q`, a product and a difference.
+    fn moved(ctrl: &[[f64; 4]], q: Vec3) -> Cut {
+        let points = ctrl
+            .iter()
+            .map(|[x, y, z, w]| [x - w * q.x, y - w * q.y, z - w * q.z, *w]);
+        let stored = |[x, y, z, w]: &[f64; 4]| {
+            let place = x.abs().max(y.abs()).max(z.abs());
+            place + w.abs() * sum(q)
+        };
+        Cut {
+            points: points.collect(),
+            off: gamma(4) * ctrl.iter().map(stored).fold(0.0, f64::max),
+            weight_off: 0.0,
+        }
+    }
+
+    /// The Bézier control points over `range` of the spline on `knots` with these control points.
+    /// `None` where it is no such spline, a weight is not positive, or `range` misses it.
+    ///
+    /// Cutting inserts knots: each insertion replaces a point by a mean of two, at most 14
+    /// roundings of the larger one and 5 more on the error they carry. No point goes through
+    /// more of them than the degree at each end and at each knot between two pieces.
+    fn over(&self, knots: &[f64], range: [f64; 2]) -> Option<Cut> {
+        let spans = bezier_spans(knots, &self.points, range)?;
+        let degree = knots.len().checked_sub(self.points.len() + 1)?;
+        let rounding = gamma(20 * degree * (spans.len() + 2));
+        let largest = |of: fn(&[f64; 4]) -> f64| self.points.iter().map(of).fold(0.0, f64::max);
+        let place = largest(|[x, y, z, _]| x.abs().max(y.abs()).max(z.abs()));
+        let weight = largest(|[_, _, _, w]| w.abs());
+        let grown = 1.0 + rounding;
+        (!spans.is_empty()).then(|| Cut {
+            points: spans.into_iter().flat_map(|(_, c)| c).collect(),
+            off: grown * self.off + rounding * place,
+            weight_off: grown * self.weight_off + rounding * weight,
+        })
+    }
+
+    /// The point of `c`, one of these, and how far it may be off, as a length. `None` where its
+    /// weight may be 0.
+    fn point(&self, c: &[f64; 4]) -> Option<(Vec3, f64)> {
+        let [x, y, z, w] = *c;
+        let least = w - self.weight_off;
+        let at = Vec3::new(x / w, y / w, z / w);
+        // Each coordinate, `(x + a) / (w + b) − x / w`; the division rounds once.
+        let off = (2.0 * self.off + sum(at) * self.weight_off) / least + gamma(4) * sum(at);
+        (least > 0.0).then_some((at, off))
+    }
+}
+
+/// The Bézier control points of the part over the box `u` × `v` of the tensor spline on `knots`
+/// with `net`, `across` × `along` control points (u fastest): cut along v, column by column, then
+/// along u. `None` where it is no such spline, or a weight is not positive.
 fn patch(
     knots: &[Vec<f64>; 2],
     [across, along]: [usize; 2],
-    ctrl: &[[f64; 4]],
+    net: &Cut,
     [u, v]: [[f64; 2]; 2],
-) -> Option<Vec<[f64; 4]>> {
+) -> Option<Cut> {
     let [ku, kv] = knots;
-    let points = |knots: &[f64], ctrl: &[[f64; 4]], range| -> Option<Vec<[f64; 4]>> {
-        let spans = bezier_spans(knots, ctrl, range)?;
-        (!spans.is_empty()).then(|| spans.into_iter().flat_map(|(_, c)| c).collect())
+    let part = |points: Option<Vec<[f64; 4]>>, off: f64, weight_off: f64| {
+        Some(Cut {
+            points: points?,
+            off,
+            weight_off,
+        })
     };
-    let columns: Vec<Vec<[f64; 4]>> = (0..across)
+    let columns: Vec<Cut> = (0..across)
         .map(|i| {
-            let column = (0..along).map(|j| ctrl.get(j * across + i).copied());
-            points(kv, &column.collect::<Option<Vec<_>>>()?, v)
+            let column = (0..along).map(|j| net.points.get(j * across + i).copied());
+            part(column.collect(), net.off, net.weight_off)?.over(kv, v)
         })
         .collect::<Option<_>>()?;
-    let mut out = Vec::new();
-    for k in 0..columns.first()?.len() {
-        let row: Vec<[f64; 4]> = columns
-            .iter()
-            .map(|c| c.get(k).copied())
-            .collect::<Option<_>>()?;
-        out.extend(points(ku, &row, u)?);
+    let most = |of: fn(&Cut) -> f64| columns.iter().map(of).fold(0.0, f64::max);
+    let (off, weight_off) = (most(|c| c.off), most(|c| c.weight_off));
+    let mut out = Cut {
+        points: Vec::new(),
+        off: 0.0,
+        weight_off: 0.0,
+    };
+    for k in 0..columns.first()?.points.len() {
+        let row = columns.iter().map(|c| c.points.get(k).copied());
+        let row = part(row.collect(), off, weight_off)?.over(ku, u)?;
+        out.points.extend(row.points);
+        out.off = out.off.max(row.off);
+        out.weight_off = out.weight_off.max(row.weight_off);
     }
     Some(out)
 }
@@ -535,6 +636,58 @@ mod tests {
         let slanted = Vec3::new(0.6, 0.8, 0.0);
         assert_eq!(copies(&level, from, slanted, 10.0), Some(true));
         assert_eq!(copies(&bump, from, slanted, 10.0), Some(false));
+    }
+
+    /// The bounds of a cut piece hold what cutting it rounds off. A strip 1 by 1 whose control
+    /// points are all at one height lies at that height exactly, but the points cut from it are
+    /// means `a h + (1 − a) h`, some of them an ulp off it: of these 380 pieces a few have all
+    /// theirs on one side. Seen from a point on it 10⁶ out the bounds are as wide as a rounding of
+    /// that place, and no wider. A turned profile's are the same.
+    #[test]
+    fn the_bounds_of_a_cut_piece_hold_its_rounding() {
+        let ends = [0.0, 0.0, 1.0, 1.0];
+        let whole = [[0.0, 1.0]];
+        let mut missed = 0;
+        for h in [0.1, 0.3, 0.7, 0.9] {
+            for place in [0.0, 1e6] {
+                let corner = |x: f64, y: f64| [x + place, y, h, 1.0];
+                let ctrl = vec![
+                    corner(0.0, 0.0),
+                    corner(1.0, 0.0),
+                    corner(0.0, 1.0),
+                    corner(1.0, 1.0),
+                ];
+                let strip = EvalSurface::nurbs([1, 1], [ends.into(), ends.into()], [2, 2], ctrl);
+                let rod = EvalSurface::Revolved {
+                    profile: EvalCurve::new(
+                        1,
+                        ends.into(),
+                        vec![[place + 1.0, 0.0, h, 1.0], [place + 2.0, 0.0, h, 1.0]],
+                    ),
+                    origin: X * place,
+                    axis: Z,
+                    transform: [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ],
+                    swap: false,
+                };
+                for k in 1..96 {
+                    let part = [f64::from(k) / 97.0, f64::from(k + 1) / 97.0];
+                    for form in [&strip, &rod] {
+                        let [from, to] = extent(form, &[part], &whole, X * place, Z).unwrap();
+                        assert!(from <= h && h <= to, "{part:?}: {h} not in {from}…{to}");
+                        assert!(to - from < 1e-11 + 1e-13 * place, "{from}…{to}");
+                    }
+                    let cut = bezier_spans(&ends, &[[0.0, 0.0, h, 1.0]; 2], part).unwrap();
+                    let cut = cut.iter().flat_map(|(_, c)| c).map(|c| c[2] / c[3]);
+                    let cut: Vec<f64> = cut.collect();
+                    missed += u32::from(cut.iter().all(|z| *z < h) || cut.iter().all(|z| *z > h));
+                }
+            }
+        }
+        assert!(missed > 0, "no piece shows it");
     }
 
     /// A ruling that runs on past the end of a spline wall, at 3 here, is still a copy of it; with
