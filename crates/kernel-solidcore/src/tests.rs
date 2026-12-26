@@ -4985,8 +4985,8 @@ fn arc_oval(a: f64, r: f64, side: f64) -> Loop2 {
         return Loop2::circle_from(Vec2::ZERO, r, 0.6131);
     }
     let pi = std::f64::consts::PI;
-    let c = ((side - r).powi(2) - a * a).sqrt();
-    let half = c.atan2(a);
+    let c = ((side - r) * (side - r) - a * a).sqrt();
+    let half = c.det_atan2(a);
     let arc = |x: f64, y: f64, radius: f64, start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(x, y), radius, start, sweep };
     Loop2 {
         segs: vec![
@@ -5032,7 +5032,7 @@ fn an_oval_extruded_on_one_side_and_lofted_on_the_other_shells_at_any_wall() {
         let below = crate::loft_with_rails_joined(&sections, &joins, &[], crate::RailFit::Scale).unwrap();
         let part = boolean(&above, &below, BoolOp::Union).unwrap().unwrap();
         // a point beside each loft wall, half way down, and one on the foot
-        let half = |[a, r, side]: [f64; 3]| if a == 0.0 { r } else { side - ((side - r).powi(2) - a * a).sqrt() };
+        let half = |[a, r, side]: [f64; 3]| if a == 0.0 { r } else { side - ((side - r) * (side - r) - a * a).sqrt() };
         let (x, y) = ((rim[0] + rim[1] + foot[0] + foot[1]) / 2.0, (half(rim) + half(foot)) / 2.0);
         let at = |x: f64, y: f64| Vec3::new(x, y, -down / 2.0);
         let picks = [at(x, 0.0), at(-x, 0.0), at(0.0, y), at(0.0, -y), Vec3::new(0.5, 0.5, -down)];
