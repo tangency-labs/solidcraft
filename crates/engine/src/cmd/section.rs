@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, expr, str_, string_list};
+use crate::params::{bad, bool_, expr, expr_problem, str_, string_list};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
 use crate::{Result, SectionPlane, SectionState, Session};
@@ -447,7 +447,14 @@ pub(super) fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Op
 /// The length `key` gives. A bare number is in the design's length unit, as the Section Analysis
 /// dialog shows it.
 fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(e) = expr(p, key) else { return Ok(None) };
+    // Left out or null is no distance; a value no distance can take is refused, not read as left
+    // out (the plane would be made at the origin).
+    let Some(e) = expr(p, key) else {
+        return match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            other => Err(bad(cmd, format!("`{key}` {}", expr_problem(other)))),
+        };
+    };
     let kind = solidcraft_doc::expr::Kind::Length;
     let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
     crate::cmd::features::typed_value(&s.doc, &typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
