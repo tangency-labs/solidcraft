@@ -79,7 +79,8 @@
 //!   the crossings the guesses left instead of proving them
 //!   ([`LsiGlobalSolver::add_sampled_roots`]): the leaf solve's own Newton solve from a grid of
 //!   seeds over each leaf whose guesses ran, except a leaf the leaf solve closed with its normal
-//!   map, keeping the transversal crossings a solution does not already stand for. It types
+//!   map, keeping the transversal crossings a solution does not already stand for. A leaf that
+//!   gave a crossing is started from its border too, where its normal faces the other way. It types
 //!   nothing and marks no limit roots; with the setting on the pass is as above.
 
 use core::cell::RefCell;
@@ -112,7 +113,7 @@ use crate::geom::tree::{AuxDataType, NodeId, Tree};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
-use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO};
+use crate::math::{max2, min2, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::knots::Side;
 use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
@@ -341,9 +342,32 @@ fn pseudo_hit(hit: &Result<PseudoHit>) -> Option<(u32, f64, f64)> {
 /// ([`LsiGlobalSolver::add_sampled_roots`]).
 const SAMPLED_SEEDS: usize = 3;
 
+/// The points of a leaf's border [`LsiGlobalSolver::add_sampled_roots`] starts from where the leaf
+/// gave a crossing: its corners and the middles of its sides.
+const BORDER_SEEDS: [[f64; 2]; 8] = [
+    [0.0, 0.0],
+    [0.0, 0.5],
+    [0.0, 1.0],
+    [0.5, 0.0],
+    [0.5, 1.0],
+    [1.0, 0.0],
+    [1.0, 0.5],
+    [1.0, 1.0],
+];
+
 /// The least sine of the angle between the line and the surface's tangent plane at a
 /// crossing [`LsiGlobalSolver::add_sampled_roots`] adds.
 const SAMPLED_MIN_SINE: f64 = 1.0e-3;
+
+/// A place [`LsiGlobalSolver::add_sampled_roots`] found the line on a leaf.
+#[derive(Debug, Clone, Copy)]
+struct SampledHit {
+    /// The line's parameter.
+    t: f64,
+    /// The unit normal along the line's direction: its sign is the side the line comes from.
+    /// Zero for a contact ([`SAMPLED_MIN_SINE`]).
+    across: f64,
+}
 
 /// A leaf whose guesses ran, kept for [`CertifiedLsi::certified_pass`]: what
 /// [`LsiGlobalSolver::local_solve_branch`] had made of the leaf when it started its
@@ -1180,10 +1204,8 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
         kept: &Kept<O>,
         reach: f64,
     ) -> Result<SideRecord> {
-        let tol = self.base.tolerance_3d;
         let line = Curve::from(Line::infinite(self.line_point, self.line_vector, 3, false));
         let direction = self.line_vector.unitize()?;
-        let speed2 = self.line_vector.dot(self.line_vector);
         for job in kept.leaves.iter().filter(|job| !job.single) {
             k.check_cancelled(OP_LSI)?;
             let leaf = LsiLeaf {
@@ -1197,59 +1219,94 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
                 conts: job.conts,
                 nodes: job.nodes,
             };
-            let mut found: Vec<f64> = Vec::new();
+            let mut found: Vec<SampledHit> = Vec::new();
             for i in 0..SAMPLED_SEEDS {
                 for j in 0..SAMPLED_SEEDS {
                     let at = |n: usize| (2 * n + 1) as f64 / (2 * SAMPLED_SEEDS) as f64;
                     let uv = job.domain.evaluate(at(i), at(j));
-                    let Some(point) = ignored(leaf.eval.evaluate_point(k, uv))? else {
-                        continue;
-                    };
-                    let t = job
-                        .interval
-                        .clamp_value((point - self.line_point).dot(self.line_vector) / speed2);
-                    let Some(Some(hit)) = ignored(surface_local_curve_intersect(
-                        k,
-                        leaf.eval,
-                        &leaf.domain,
-                        &leaf.line,
-                        &leaf.interval,
-                        tol,
-                        uv,
-                        t,
-                    ))?
-                    else {
-                        continue;
-                    };
-                    if !hit.t.is_finite() || found.iter().any(|&f| (f - hit.t).abs() <= reach) {
-                        continue;
-                    }
-                    found.push(hit.t);
-                    // a crossing, not a contact: the line leaves the tangent plane
-                    let Some(normal) =
-                        ignored(leaf.eval.evaluate_normal(k, hit.uv, Side::Left, Side::Left))?
-                    else {
-                        continue;
-                    };
-                    let Ok(normal) = normal.unitize() else {
-                        continue;
-                    };
-                    if normal.dot(direction).abs() < SAMPLED_MIN_SINE {
-                        continue;
-                    }
-                    let (u, v) = (hit.uv.x, hit.uv.y);
-                    let root = certified_line::CertifiedRoot {
-                        point: [u, v, hit.t],
-                        enclosure: [Ivl::from(u), Ivl::from(v), Ivl::from(hit.t)],
-                        unique: [Ivl::from(u), Ivl::from(v)],
-                    };
-                    // (as a certified root: one whose evaluation, filter or point test
-                    // fails is not added)
-                    ignored(self.add_certified_root(k, &leaf, &root, reach, false))?;
+                    self.add_sampled_root(k, &leaf, uv, direction, reach, &mut found)?;
+                }
+            }
+            // A line that dips through the leaf crosses it twice, in and out. Where one crossing
+            // is beside the leaf's border, every seed can lie past the turn between them and
+            // lead to the other, and a ray that loses the first is told it starts on the wrong
+            // side. The surface's normal faces the line the other way at the crossing lost, so
+            // the border is started from where the normal does.
+            if !found.iter().any(|hit| hit.across != 0.0) {
+                continue;
+            }
+            for [u, v] in BORDER_SEEDS {
+                let uv = job.domain.evaluate(u, v);
+                let Some(Ok(normal)) =
+                    ignored(leaf.eval.evaluate_normal(k, uv, Side::Left, Side::Left))?
+                        .map(Vec3::unitize)
+                else {
+                    continue;
+                };
+                let across = normal.dot(direction);
+                if found.iter().all(|hit| hit.across * across <= 0.0) {
+                    self.add_sampled_root(k, &leaf, uv, direction, reach, &mut found)?;
                 }
             }
         }
         Ok(SideRecord::NotRun)
+    }
+
+    /// The crossing of `leaf` the leaf solve's Newton solve reaches from `uv`, added unless one
+    /// in `found` is at its place on the line, where it is noted ([`Self::add_sampled_roots`]).
+    fn add_sampled_root(
+        &mut self,
+        k: &Kernel,
+        leaf: &LsiLeaf<'s, O>,
+        uv: Point2,
+        direction: Vec3,
+        reach: f64,
+        found: &mut Vec<SampledHit>,
+    ) -> Result<()> {
+        let Some(point) = ignored(leaf.eval.evaluate_point(k, uv))? else {
+            return Ok(());
+        };
+        let speed2 = self.line_vector.dot(self.line_vector);
+        let t = leaf
+            .interval
+            .clamp_value((point - self.line_point).dot(self.line_vector) / speed2);
+        let Some(Some(hit)) = ignored(surface_local_curve_intersect(
+            k,
+            leaf.eval,
+            &leaf.domain,
+            &leaf.line,
+            &leaf.interval,
+            self.base.tolerance_3d,
+            uv,
+            t,
+        ))?
+        else {
+            return Ok(());
+        };
+        if !hit.t.is_finite() || found.iter().any(|f| (f.t - hit.t).abs() <= reach) {
+            return Ok(());
+        }
+        // a crossing, not a contact: the line leaves the tangent plane
+        let across = ignored(leaf.eval.evaluate_normal(k, hit.uv, Side::Left, Side::Left))?
+            .and_then(|normal| normal.unitize().ok())
+            .map(|normal| normal.dot(direction))
+            .filter(|across| across.abs() >= SAMPLED_MIN_SINE);
+        found.push(SampledHit {
+            t: hit.t,
+            across: across.unwrap_or(0.0),
+        });
+        if across.is_none() {
+            return Ok(());
+        }
+        let (u, v) = (hit.uv.x, hit.uv.y);
+        let root = certified_line::CertifiedRoot {
+            point: [u, v, hit.t],
+            enclosure: [Ivl::from(u), Ivl::from(v), Ivl::from(hit.t)],
+            unique: [Ivl::from(u), Ivl::from(v)],
+        };
+        // (as a certified root: one whose evaluation, filter or point test fails is not added)
+        ignored(self.add_certified_root(k, leaf, &root, reach, false))?;
+        Ok(())
     }
 
     /// Types every point and range solution of the solve from the typed `components`
@@ -2469,7 +2526,6 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
 mod tests {
     use super::*;
     use crate::geom::solution_array::ObjectKind;
-    use crate::math::Vec3;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
@@ -3033,6 +3089,64 @@ mod tests {
         let first = ray.as_slice().first().map(|sol| sol.start.parameters[0]);
         assert!(
             first.is_some_and(|t| (t - expected[0]).abs() < 1.0e-9),
+            "{first:?}"
+        );
+    }
+
+    /// A line that dips through a wall just past where two of the wall's cubic pieces meet, at the
+    /// foot of its dip: two crossings of the second piece, at 0.44 % and 25.7 % of its length. With
+    /// "Certify geometry" off the guesses and every seed of the grid lead to the second, and a ray
+    /// from inside the body missed where it leaves (solidcraft#38786). The crossings are those of
+    /// the piece's own cubic, `y(v) = -0.5805`, by bisection.
+    #[test]
+    fn a_line_dipping_through_a_wall_beside_a_knot_gets_both_crossings_with_certify_off() {
+        let k = Kernel {
+            certify_geometry: false,
+            ..Kernel::default()
+        };
+        let curve = [
+            [58.5635, 0.196],
+            [61.322_498, -0.100_963],
+            [64.071_514, -0.502_854],
+            [66.8312, -0.5795],
+            [69.581_734, -0.655_892],
+            [72.342_867, -0.409_193],
+            [75.099, -0.2012],
+        ];
+        let net = [0.0, -4.088]
+            .map(|z| curve.map(|[x, y]| CPoint::new(x, y, z, NOW)).to_vec())
+            .to_vec();
+        let n = crate::nurbs::srf_basic::Surface::new(
+            net,
+            1,
+            3,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+        )
+        .unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(n, false));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 2.0);
+        let start = Vec3::new(3.5615, -0.5805, -0.295);
+        let hits = |ray: bool| -> Vec<f64> {
+            s.base_global_line_intersect::<H>(&k, H(0), &domain, start, Vec3::X, None, ray, 2.0e-5)
+                .unwrap()
+                .as_slice()
+                .iter()
+                .map(|sol| start.x + sol.start.parameters[0])
+                .collect()
+        };
+        let expected = [66.867_895_152, 68.954_537_610];
+        let found = hits(false);
+        assert_eq!(found.len(), 2, "{found:?}");
+        for (x, e) in found.iter().zip(expected) {
+            assert!((x - e).abs() < 1.0e-6, "{found:?}");
+        }
+        // and a ray's first hit is where it leaves the body
+        let first = hits(true);
+        assert!(
+            first
+                .first()
+                .is_some_and(|x| (x - expected[0]).abs() < 1.0e-6),
             "{first:?}"
         );
     }
