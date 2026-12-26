@@ -331,12 +331,13 @@ pub(crate) fn enter(app: &mut SolveApp, id: u64) {
         app.forms_prototype.repair_offer = Some((id, error.clone()));
     }
 }
-/// Starts a tool that makes a Form from what the design has: `form.pipe`, `form.extrude` or
-/// `form.surface`.
+/// Starts a tool that makes a Form from what the design has: `form.pipe`, `form.extrude`,
+/// `form.revolve` or `form.surface`.
 pub(crate) fn start_source(app: &mut SolveApp, command: &str) {
     let mode = match command {
         "form.pipe" => tool_panel::Mode::Pipe,
         "form.extrude" => tool_panel::Mode::Extrude,
+        "form.revolve" => tool_panel::Mode::Revolve,
         _ => tool_panel::Mode::Surface,
     };
     let pipe = mode != tool_panel::Mode::Surface;
@@ -482,6 +483,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.surface"
             | "form.pipe"
             | "form.extrude"
+            | "form.revolve"
             | "form.blend.import"
     ) {
         app.forms_prototype.elements.clear();

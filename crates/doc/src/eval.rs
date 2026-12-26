@@ -7894,6 +7894,15 @@ impl PlacementReads {
         !self.all && self.components.is_empty() && self.paths.is_empty() && self.placed.is_empty() && self.bodies.is_empty()
     }
 
+    /// An edge on one occurrence (`GeoRef::PlacedEdge`): that placement, and the one it was
+    /// picked in when it was not the feature's.
+    fn placed_edge(&mut self, path: &[u64], author_path: &[u64]) {
+        self.paths.push(path.to_vec());
+        if !author_path.is_empty() {
+            self.paths.push(author_path.to_vec());
+        }
+    }
+
     /// A body's complete placement in the feature's input state, including its offset. Later
     /// transfers do not change where an earlier feature read it.
     fn placed_body(&mut self, st: Option<&ModelState>, name: &str) {
@@ -8172,12 +8181,7 @@ impl PlacementReads {
             },
             G::Snap { of, .. } => self.geo_with_anchor(doc, comp, st, of, h, has_captured),
             // An edge on one occurrence reads that placement (and the one it was authored in).
-            G::PlacedEdge { path, author_path, .. } => {
-                self.paths.push(path.clone());
-                if !author_path.is_empty() {
-                    self.paths.push(author_path.clone());
-                }
-            }
+            G::PlacedEdge { path, author_path, .. } => self.placed_edge(path, author_path),
             G::Vertex { .. } | G::Edge { .. } | G::Face { .. } => {
                 self.all = true;
                 if comp == 0 {
@@ -10750,9 +10754,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 .map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component)),
             AxisRef::SketchLine { sketch: Some(sketch), .. } => doc.feature(*sketch).map(|s| s.component),
             AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } } => {
-                reads.paths.push(path.clone());
+                reads.placed_edge(path, author_path);
                 if !author_path.is_empty() {
-                    reads.paths.push(author_path.clone());
                     frame = path_frame(doc, author_path);
                 }
                 // The edge direction is oriented in the world before it enters the Coil's frame.
@@ -10771,7 +10774,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.components.insert(owner);
         }
     }
-    if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } = &f.kind {
+    if let Some(axis) = turned_about(&f.kind) {
         match axis {
             AxisRef::SketchLine { sketch: Some(sketch), .. } => {
                 if doc.feature(*sketch).is_some_and(|s| s.component != f.component) {
@@ -11269,6 +11272,24 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     crate::forms::PipeSource::Edges { body, .. } => reads.placed_body(st, body.as_ref()),
                     crate::forms::PipeSource::Sketch { sketch, .. } => reads.sketch(doc, sketch.0),
                 }
+                // An edge or face a Form Revolve turns about is found in the world, as a Coil's
+                // is: wherever its body is placed, by a move or a joint, and in any copy of it.
+                match pipe.axis() {
+                    Some(AxisRef::Model { geo: crate::construct::GeoRef::Edge { .. } | crate::construct::GeoRef::Face { .. } }) => {
+                        reads.all = true;
+                        reads.unlisted = true;
+                    }
+                    // An edge of one placement is found where that placement puts its body, and
+                    // oriented in the world before it enters the Form's frame, as a Coil's is: a
+                    // Form of CAD edges turns right-handed about it.
+                    Some(AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } }) => {
+                        reads.placed_edge(path, author_path);
+                        if f.component != 0 {
+                            reads.components.insert(0);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         // A surface extrude To Next runs into whichever body is in its way, respecting any pinned
@@ -11317,7 +11338,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     }
                     continue;
                 }
-                if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } = &src.kind {
+                if let Some(axis) = turned_about(&src.kind) {
                     match axis {
                         AxisRef::SketchLine { sketch: Some(sketch), .. } => {
                             if doc.feature(*sketch).is_some_and(|s| s.component != src.component) {
@@ -14945,6 +14966,7 @@ impl CaptureStepper {
             | FeatureKind::SheetSurfaceConvert { .. }
             | FeatureKind::SheetRecognize { .. }
             | FeatureKind::SheetFold { .. } => true,
+            FeatureKind::Form { .. } if matches!(turned_about(&f.kind), Some(AxisRef::Model { .. })) => true,
             FeatureKind::ReplaceFace { target, .. } => crate::face_anchor::plane_face_anchor(target).is_some() || plane_reads_geometry(target),
             FeatureKind::Mirror { placements, .. } => !placements.is_empty(),
             _ => f.profile_frame.is_some(),
@@ -21014,37 +21036,134 @@ pub(crate) fn revolve_axis(
                 _ => Err(DocError::Invalid(format!("`{curve}` is not a line"))),
             }
         }
-        AxisRef::SketchLine { curve, sketch: Some(owner) } => {
-            let (o, d) = sketch_line(*owner, curve)?;
-            line_in_sketch_plane(ss, o, d)
-        }
         AxisRef::SketchAxis { axis } => match axis.to_ascii_lowercase().as_str() {
             "x" => Ok((Vec2::ZERO, Vec2::X)),
             "y" => Ok((Vec2::ZERO, Vec2::Y)),
             other => Err(DocError::Unknown(format!("sketch axis `{other}`"))),
         },
         AxisRef::World { axis } => {
-            let (world, d) = match axis.to_ascii_uppercase().as_str() {
-                "X" => ("X", Vec3::X),
-                "Y" => ("Y", Vec3::Y),
-                "Z" => ("Z", Vec3::Z),
-                other => return Err(DocError::Unknown(format!("axis `{other}`"))),
-            };
+            let (world, d) = world_axis(axis)?;
             let pl = &ss.plane;
-            if d.dot(pl.normal()).abs() > 1e-9 || pl.height(Vec3::ZERO).abs() > 1e-9 {
+            if !world_axis_in_plane(pl, d) {
                 return Err(DocError::WorldRevolveAxisOutsideSketchPlane { axis: world });
             }
             Ok((pl.to_local(Vec3::ZERO), Vec2::new(d.dot(pl.x), d.dot(pl.y))))
         }
-        AxisRef::Line { origin, dir } => line_in_sketch_plane(ss, point(vals, origin)?, dir.0),
-        AxisRef::Model { geo } => {
-            let (o, d) = crate::construct::model_axis_in(doc, st, geo, component)?;
+        AxisRef::SketchLine { sketch: Some(_), .. } | AxisRef::Line { .. } | AxisRef::Model { .. } | AxisRef::Construction { .. } => {
+            let (o, d) = axis_in_space(doc, component, vals, axis, st, construct, sketch_line)?;
             line_in_sketch_plane(ss, o, d)
         }
-        AxisRef::Construction { feature } => {
-            let (o, d) = construct(*feature)?;
-            line_in_sketch_plane(ss, o, d)
+    }
+}
+
+/// The axis a feature turns a profile about and finds again on each evaluation: a Revolve's, a
+/// surface Revolve's, and that of a Form Revolve which follows its source.
+fn turned_about(kind: &FeatureKind) -> Option<&AxisRef> {
+    match kind {
+        FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } => Some(axis),
+        FeatureKind::Form { definition, .. } => definition.pipe.as_deref().filter(|pipe| pipe.follow_path).and_then(crate::forms::Pipe::axis),
+        _ => None,
+    }
+}
+
+/// Whether the world axis through the origin along the unit `direction` lies in `plane`, as a
+/// Revolve takes a world axis: the plane passes through the origin, and the axis runs square to
+/// its normal. Each is held to its own tolerance.
+pub fn world_axis_in_plane(plane: &Plane, direction: Vec3) -> bool {
+    plane.height(Vec3::ZERO).abs() <= 1e-9 && cad_geom::axis_geom::is_square_to(direction, plane.normal(), 1e-9)
+}
+
+#[cfg(test)]
+mod world_axis_in_plane_tests {
+    use super::*;
+
+    /// The XY plane lowered by `offset` and tilted about Y so that X leaves it by `tilt`: the
+    /// origin lies `offset` above it, and X's unit point `tilt` further, along its normal
+    /// (tilt, 0, 1), whose length differs from 1 by under 1e-18.
+    fn lowered_and_tilted(offset: f64, tilt: f64) -> Plane {
+        Plane { origin: Vec3::new(0.0, 0.0, -offset), x: Vec3::new(1.0, 0.0, -tilt), y: Vec3::Y }
+    }
+
+    /// The origin's distance from the plane and the axis's slope out of it are each held to
+    /// 1e-9 on its own, as a Revolve on `main` holds them: a plane 9.5e-10 off the origin takes
+    /// X, which leaves it by 1e-10, though X's unit point then lies 1.05e-9 from the plane, and
+    /// 7.5e-10 of each passes too. 2e-9 of either is refused.
+    #[test]
+    fn a_world_axis_holds_its_distance_and_its_slope_each_to_its_own_tolerance() {
+        assert!(world_axis_in_plane(&lowered_and_tilted(9.5e-10, 1e-10), Vec3::X));
+        assert!(world_axis_in_plane(&lowered_and_tilted(7.5e-10, 7.5e-10), Vec3::X));
+        assert!(!world_axis_in_plane(&lowered_and_tilted(2e-9, 0.0), Vec3::X));
+        assert!(!world_axis_in_plane(&lowered_and_tilted(0.0, 2e-9), Vec3::X));
+        assert!(world_axis_in_plane(&Plane::XZ, Vec3::Z));
+        assert!(!world_axis_in_plane(&Plane::XZ, Vec3::Y));
+    }
+}
+
+/// The world axis `axis` names: its letter, and its direction through the origin.
+fn world_axis(axis: &str) -> Result<(&'static str, Vec3)> {
+    match axis.to_ascii_uppercase().as_str() {
+        "X" => Ok(("X", Vec3::X)),
+        "Y" => Ok(("Y", Vec3::Y)),
+        "Z" => Ok(("Z", Vec3::Z)),
+        other => Err(DocError::Unknown(format!("axis `{other}`"))),
+    }
+}
+
+/// A revolve axis that is given in space, not in the profile's own sketch: a point of it and its
+/// direction, with the arguments of [`revolve_axis`]. A profile with a sketch plane takes it where
+/// it lies in that plane; one without, of CAD edges or 3D sketch curves, as it is. A line or an
+/// axis of the profile's own sketch is refused here, as there is no such sketch.
+fn axis_in_space(
+    doc: Option<&Document>,
+    component: u64,
+    vals: &BTreeMap<String, Value>,
+    axis: &AxisRef,
+    st: &ModelState,
+    construct: &dyn Fn(crate::FeatureId) -> Result<(Vec3, Vec3)>,
+    sketch_line: &dyn Fn(u64, &str) -> Result<(Vec3, Vec3)>,
+) -> Result<(Vec3, Vec3)> {
+    match axis {
+        AxisRef::SketchLine { curve, sketch: Some(owner) } => sketch_line(*owner, curve),
+        AxisRef::World { axis } => world_axis(axis).map(|(_, d)| (Vec3::ZERO, d)),
+        AxisRef::Line { origin, dir } => Ok((point(vals, origin)?, dir.0)),
+        AxisRef::Model { geo } => crate::construct::model_axis_in(doc, st, geo, component),
+        AxisRef::Construction { feature } => construct(*feature),
+        AxisRef::SketchLine { sketch: None, .. } | AxisRef::SketchAxis { .. } => Err(DocError::Invalid(
+            "this axis is a line or an axis of the profile's sketch, and the profile is not drawn in one: \
+             name the sketch of the line ({sketch, curve}), or give an edge, a construction axis, X, Y, Z or {origin, dir}"
+                .into(),
+        )),
+    }
+}
+
+/// The axis a Form Revolve turns its profile about: a point of it and its direction in the frame
+/// of the Form's source model. `drawn` is the sketch whose plane the profile is drawn in: the
+/// axis is then found as a solid Revolve finds its own ([`revolve_axis`]), in that plane. A
+/// profile of CAD edges or 3D sketch curves has no such sketch and takes an axis given in space
+/// ([`axis_in_space`]).
+pub(crate) fn form_revolve_axis(model: &crate::forms::SourceModel<'_>, drawn: Option<&SolvedSketch>, axis: &AxisRef) -> Result<(Vec3, Vec3)> {
+    let crate::forms::SourceModel { doc, component, state, values, unframed } = *model;
+    // Only the origin of a stated line is read with the values.
+    let own = match (values, axis) {
+        (None, AxisRef::Line { .. }) => doc.evaluation_values(),
+        _ => BTreeMap::new(),
+    };
+    let vals = values.unwrap_or(&own);
+    let construct = |id| construction_axis_unreversed_in(doc, state, id, component);
+    // The source model is in the Form's frame, its sketches with it. An edge of one placement
+    // is found on its body as evaluated and placed by that placement into the Form's frame
+    // (`model_axis_in`), as a Coil's is: in the source model it stands placed already.
+    let sketch_line = |owner: u64, curve: &str| sketch_line_world(require_sketch(doc, state, owner, "sketch")?, curve);
+    let axis_state = match axis {
+        AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { .. } } => unframed,
+        _ => state,
+    };
+    match drawn {
+        Some(ss) => {
+            let (o, d) = revolve_axis(Some(doc), component, vals, ss, axis, axis_state, &construct, &sketch_line)?;
+            Ok((ss.plane.to_world(o), ss.plane.dir_to_world(d)))
         }
+        None => axis_in_space(Some(doc), component, vals, axis, axis_state, &construct, &sketch_line),
     }
 }
 
@@ -24187,7 +24306,8 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     };
     let mut resolved = std::borrow::Cow::Borrowed(definition.as_ref());
     if let Some(pipe) = &definition.pipe {
-        let cage = pipe.recompute(&definition.cage, &source)?;
+        let model = crate::forms::SourceModel { doc, component: f.component, state: &source, values: Some(vals), unframed: st };
+        let cage = pipe.recompute(&definition.cage, &model)?;
         resolved.to_mut().cage = cage;
     }
     if let Some(matching) = &definition.matching {

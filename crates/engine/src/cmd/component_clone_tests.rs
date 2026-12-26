@@ -1517,6 +1517,34 @@ fn paste_new_copies_a_revolve_that_stops_at_a_face_of_its_own_component() {
     near(volume(&mut s, part), want);
 }
 
+/// A Form Revolve of a cube's upright edge about another of its upright edges, in the cube's
+/// component: Paste New builds the copy with no failing feature, and its profile edge and its
+/// axis name the copy's cube's edges.
+#[test]
+fn paste_new_copies_a_form_revolve_about_an_edge_of_its_own_component() {
+    use solidcraft_doc::{AxisRef, FeatureKind, construct::GeoRef, forms::PipeSource};
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Support"}));
+    let mesh = s.model.state().body("Support").unwrap().mesh();
+    let on = |p: &solidcraft_kernel::api::Vec3| (p.x - 20.0).abs() < 1e-8 && p.y.abs() < 1e-8;
+    let profile = mesh.edges.iter().position(|edge| edge.first().is_some_and(on) && edge.last().is_some_and(on)).unwrap();
+    run(&mut s, "form.revolve", json!({"body":"Support","edges":[profile],"axis":{"edge":[0,0,10]},"segments":2}));
+    run(&mut s, "form.prototype.commit", json!({"name":"Sleeve","tolerance":0.01}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(failing.is_empty(), "{failing:?}");
+    let copied = |of: fn(&FeatureKind) -> bool| s.doc.features.iter().find(|f| f.component == new && of(&f.kind)).unwrap();
+    let cube = copied(|kind| matches!(kind, FeatureKind::Box { .. })).id;
+    let FeatureKind::Form { definition, .. } = &copied(|kind| matches!(kind, FeatureKind::Form { .. })).kind else { panic!("the copy has no Form") };
+    let pipe = definition.pipe.as_ref().unwrap();
+    let Some(AxisRef::Model { geo: GeoRef::Edge { name: Some(axis), .. } }) = pipe.axis() else { panic!("{:?}", pipe.axis()) };
+    assert_eq!(axis, &format!("F{cube}:-x|F{cube}:-y"));
+    let PipeSource::Edges { edges, .. } = &pipe.source else { panic!("{:?}", pipe.source) };
+    assert_eq!(edges[0].name, format!("F{cube}:+x|F{cube}:-y"));
+}
+
 fn occ_world_origin(s: &Session, path: &[u64]) -> [f64; 3] {
     let w = s.occurrence_placement(path).unwrap().world;
     [w[3][0], w[3][1], w[3][2]]

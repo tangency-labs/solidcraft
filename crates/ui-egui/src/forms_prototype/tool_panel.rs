@@ -30,6 +30,7 @@ pub(super) enum Mode {
     Match,
     Pipe,
     Pull,
+    Revolve,
     Smooth,
     Straighten,
     Surface,
@@ -53,6 +54,7 @@ impl Mode {
             Self::Match => "forms.prototype.match",
             Self::Pipe => "cmd.form.pipe",
             Self::Pull => "forms.pull.pull",
+            Self::Revolve => "cmd.form.revolve",
             Self::Smooth => "forms.smooth.smooth",
             Self::Straighten => "forms.prototype.straighten",
             Self::Surface => "forms.prototype.surface",
@@ -63,7 +65,7 @@ impl Mode {
     }
     /// The tools whose source is sketch curves or picked CAD edges.
     fn curve_source(self) -> bool {
-        matches!(self, Self::Pipe | Self::Extrude)
+        matches!(self, Self::Pipe | Self::Extrude | Self::Revolve)
     }
 }
 struct Pending {
@@ -496,7 +498,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let mut state = State {
         repair: form.repair.is_some(),
         surface_mapping: 0,
-        pipe: mode.curve_source().then(|| pipe_panel::Inputs::new(app, mode == Mode::Extrude)),
+        pipe: mode.curve_source().then(|| pipe_panel::Inputs::new(app, mode)),
         mirror: (mode == Mode::MakeSymmetric).then(|| mirror_panel::Inputs::new(app)),
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
@@ -2161,6 +2163,171 @@ mod tests {
         assert!(!pipe_panel::extrude_asks_for_loop_for_test(&state));
         app.forms_prototype.tool_panel = Some(state);
         cancel(&mut app);
+    }
+    /// A sketch Nose on the XZ plane, whose vertical is the world Z axis: the lines `a` and `b`
+    /// from 10 mm beside the vertical out to 20 mm and then 20 mm up, and drawn after them the
+    /// construction line `axis` up the vertical. Its feature id.
+    fn revolve_sketch(app: &mut SolveApp) -> u64 {
+        let sketch = app.session.execute("sketch.create", &json!({"plane":"XZ","name":"Nose"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[10,0],[20,0],[20,20]],"ids":["a","b"]})).unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[0,0],[0,30]],"ids":["axis"],"construction":true})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        sketch
+    }
+    #[test]
+    fn revolve_ribbon_offers_the_lines_of_the_sketch_as_axes_and_previews_the_turn_with_expression_fields() {
+        use solidcraft_engine::doc::forms::Generator;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let sketch = revolve_sketch(&mut app);
+        app.start("form.revolve");
+        assert!(app.dialog.is_none());
+        assert!(matching(&app));
+        let original = app.session.forms_prototype.as_ref().unwrap().definition();
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        assert!(state.mode == Mode::Revolve);
+        // The construction line comes first and is the axis. The profile's own lines and the
+        // world axes follow.
+        let (axes, chosen) = pipe_panel::revolve_axes_for_test(&state);
+        assert_eq!(axes, ["axis", "a", "b", "X", "Y", "Z"]);
+        assert_eq!(chosen, 0);
+        // The whole sketch is the profile, with the defaults of the fields: an angle field's 360 is degrees.
+        let given = params(&app, &state).unwrap();
+        let expected = json!({"sketch":sketch,"angle":360.0,"symmetric":false,"segments":16,"around":16,"corner_angle":30.0,"caps":true,
+            "regenerate":false,"axis":{"curve":"axis"}});
+        assert_eq!(given, json!({"revolve":expected}));
+        app.forms_prototype.tool_panel = Some(state);
+        // Sixteen segments along the two lines are 17 controls, turned to sixteen rings.
+        let form = preview(&mut app, given);
+        assert!(matches!(form.pipe.as_ref().unwrap().generator, Some(Generator::Revolve(_))));
+        assert_eq!((form.cage.points.len(), form.cage.faces.len()), (16 * 17, 16 * 16));
+        assert!(form.pipe_segments.is_empty());
+        // Typed expressions, and the world Z axis in place of the line that lies on it.
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        pipe_panel::set_revolve_field_for_test(&mut state, "angle", "45 deg + 45 deg");
+        pipe_panel::set_revolve_field_for_test(&mut state, "around", "2 * 2");
+        pipe_panel::choose_revolve_axis_for_test(&mut state, 5);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["revolve"]["angle"], 90.0);
+        assert_eq!(given["revolve"]["around"], 4);
+        assert_eq!(given["revolve"]["axis"], "Z");
+        app.forms_prototype.tool_panel = Some(state);
+        // A quarter of a turn in four segments is five rows of the 17 controls.
+        let form = preview(&mut app, given);
+        assert_eq!((form.cage.points.len(), form.cage.faces.len()), (5 * 17, 4 * 16));
+        // A value out of the range of its field is refused before it is sent.
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        for (field, wrong, right) in
+            [("angle", "0", "90"), ("angle", "400", "90"), ("around", "0", "4"), ("segments", "257", "16"), ("corner_angle", "0", "30")]
+        {
+            pipe_panel::set_revolve_field_for_test(&mut state, field, wrong);
+            assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.invalid_number"), "{field} {wrong}");
+            pipe_panel::set_revolve_field_for_test(&mut state, field, right);
+            assert!(params(&app, &state).is_ok(), "{field} {right}");
+        }
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), original);
+        assert!(!matching(&app));
+    }
+    #[test]
+    fn revolve_ribbon_takes_the_first_world_axis_in_the_plane_of_a_sketch_without_lines() {
+        // A circle alone offers only the world axes. On the XY plane it takes X, which lies in
+        // that plane where Z does not; on the YZ plane, Y.
+        for (plane, chosen) in [("XY", 0), ("YZ", 1)] {
+            let mut app = SolveApp::new(Default::default(), Default::default());
+            app.session.execute("sketch.create", &json!({"plane":plane,"name":"Tube"})).unwrap();
+            app.session.execute("sketch.circle.center", &json!({"center":[15,0],"radius":5})).unwrap();
+            app.session.execute("sketch.finish", &json!({})).unwrap();
+            app.start("form.revolve");
+            let state = app.forms_prototype.tool_panel.take().unwrap();
+            assert_eq!(pipe_panel::revolve_axes_for_test(&state), (vec!["X".to_owned(), "Y".into(), "Z".into()], chosen), "{plane}");
+            assert_eq!(params(&app, &state).unwrap()["revolve"]["axis"], ["X", "Y"][chosen], "{plane}");
+            app.forms_prototype.tool_panel = Some(state);
+            cancel(&mut app);
+        }
+    }
+    #[test]
+    fn revolve_settings_reopened_choose_the_axis_of_the_form_or_keep_one_the_panel_does_not_offer() {
+        use solidcraft_engine::doc::AxisRef;
+        use solidcraft_engine::doc::forms::Generator;
+        let axis_of = |app: &SolveApp| {
+            let pipe = app.session.forms_prototype.as_ref().unwrap().pipe.as_ref().unwrap();
+            let Some(Generator::Revolve(revolve)) = &pipe.generator else { panic!("a revolve") };
+            revolve.axis.clone()
+        };
+        // What the reopened panel chooses for the axis that the command `named`, given the
+        // profile's sketch, and what it sends.
+        let reopened = |named: &dyn Fn(u64) -> serde_json::Value| {
+            let mut app = SolveApp::new(Default::default(), Default::default());
+            let sketch = revolve_sketch(&mut app);
+            let request = json!({"sketch":sketch,"angle":123.456789123456,"axis":named(sketch)});
+            app.session.execute("form.revolve", &request).unwrap();
+            start(&mut app, Mode::Revolve);
+            let state = app.forms_prototype.tool_panel.take().unwrap();
+            let (_, chosen) = pipe_panel::revolve_axes_for_test(&state);
+            let given = params(&app, &state).unwrap();
+            (app, state, chosen, given)
+        };
+        // A line of the sketch, named with its sketch or without, and a world axis are chosen in
+        // the list. While the Form's axis stays chosen none is sent and the command keeps the
+        // Form's, as it was named. A script gives the angle more digits than the nine a typed
+        // angle is rounded to, and the field left alone keeps them.
+        let own_line = |_: u64| json!("axis");
+        let line_of_sketch = |sketch: u64| json!({"sketch":sketch,"curve":"axis"});
+        let world = |_: u64| json!("Z");
+        let cases: [(&str, &dyn Fn(u64) -> serde_json::Value, usize); 3] =
+            [("own line", &own_line, 0), ("line of sketch", &line_of_sketch, 0), ("Z", &world, 5)];
+        for (named, axis, at) in cases {
+            let (mut app, mut state, chosen, given) = reopened(axis);
+            assert_eq!(chosen, at, "{named}");
+            assert!(given["revolve"].get("axis").is_none(), "{named}: {given}");
+            assert_eq!(given["revolve"]["angle"], 123.456789123456);
+            let kept = axis_of(&app);
+            let saved = serde_json::to_value(&kept).unwrap();
+            match named {
+                "own line" => assert_eq!(saved, json!({"type":"sketch_line","curve":"axis"})),
+                "line of sketch" => assert_eq!(saved, json!({"type":"sketch_line","curve":"axis","sketch":given["revolve"]["sketch"]})),
+                _ => assert_eq!(saved, json!({"type":"world","axis":"Z"})),
+            }
+            // Another axis of the list is sent, and so is the Form's own once it is chosen again.
+            pipe_panel::choose_revolve_axis_for_test(&mut state, 1);
+            assert_eq!(params(&app, &state).unwrap()["revolve"]["axis"], json!({"curve":"a"}), "{named}");
+            pipe_panel::choose_revolve_axis_for_test(&mut state, at);
+            let given = params(&app, &state).unwrap();
+            assert!(given["revolve"].get("axis").is_none(), "{named}: {given}");
+            app.forms_prototype.tool_panel = Some(state);
+            preview(&mut app, given);
+            assert_eq!(axis_of(&app), kept, "{named}");
+            cancel(&mut app);
+        }
+        // A line beside the origin is none of the list: nothing is chosen, no axis is sent and
+        // the command keeps the Form's.
+        let (mut app, state, chosen, given) = reopened(&|_| json!({"origin":[0,0,5],"dir":[0,0,1]}));
+        let kept = AxisRef::Line { origin: solidcraft_engine::doc::point_expr(Vec3::new(0.0, 0.0, 5.0)), dir: solidcraft_engine::doc::Dir(Vec3::Z) };
+        assert_eq!(axis_of(&app), kept);
+        assert_eq!(chosen, usize::MAX);
+        assert!(given["revolve"].get("axis").is_none(), "{given}");
+        app.forms_prototype.tool_panel = Some(state);
+        preview(&mut app, given);
+        assert_eq!(axis_of(&app), kept);
+        cancel(&mut app);
+        // Sculpted, the Form takes the settings it already has from the reopened panel, with the
+        // axis it keeps, and keeps its shape.
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let moved = form.control_positions()[0] + Vec3::Z * -1.0;
+        app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[moved.x,moved.y,moved.z]]})).unwrap();
+        let sculpted = app.session.forms_prototype.as_ref().unwrap().definition();
+        assert!(!sculpted.pipe.as_ref().unwrap().follow_path);
+        start(&mut app, Mode::Revolve);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        let given = params(&app, &state).unwrap();
+        let mut scratch = app.session.scratch();
+        scratch.forms_prototype = app.session.forms_prototype.clone();
+        scratch.execute("form.prototype.tool.preview", &given).unwrap();
+        assert_eq!(scratch.forms_prototype.as_ref().unwrap().definition(), sculpted);
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), sculpted);
     }
     #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {

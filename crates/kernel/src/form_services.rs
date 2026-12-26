@@ -4,7 +4,7 @@
 //! offsets, cubic tensor fits, and Pull's landings in `form_cage::pull`), Catmull-Clark subdivision
 //! ([`form_subdivision`]: stencils, limits, display normals, trim walls), Match ([`form_match`]),
 //! the Form curve checks ([`form_curves`]) and the values of the proof that a Form keeps an offset
-//! from a body ([`form_clearance`]). A cage's symmetry and the cage of an extruded
+//! from a body ([`form_clearance`]). A cage's symmetry and the cage of an extruded or revolved
 //! profile are open maths the feature names directly (`cad_geom::cage_symmetry`,
 //! `cad_geom::cage_profile`).
 //!

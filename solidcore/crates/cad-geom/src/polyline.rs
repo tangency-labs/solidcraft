@@ -12,6 +12,51 @@ fn pieces(line: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
     line.iter().copied().zip(line.iter().skip(1).copied())
 }
 
+/// A polyline with the arc length of each of its points from the first, measured once to find
+/// any number of points along it.
+pub(crate) struct Measured<'a> {
+    points: &'a [Vec3],
+    /// How far along the polyline each point lies.
+    marks: Vec<f64>,
+}
+
+impl<'a> Measured<'a> {
+    pub(crate) fn new(points: &'a [Vec3]) -> Self {
+        let mut walked = 0.0;
+        let further = pieces(points).map(|(a, b)| {
+            walked += (b - a).len();
+            walked
+        });
+        let first = points.first().map(|_| 0.0);
+        Self {
+            marks: first.into_iter().chain(further).collect(),
+            points,
+        }
+    }
+
+    /// The length of the polyline: zero with fewer than two points.
+    pub(crate) fn length(&self) -> f64 {
+        self.marks.last().copied().unwrap_or(0.0)
+    }
+
+    /// The point at the arc length `length` from the first point: an end beyond either of
+    /// them. `None` without points.
+    pub(crate) fn along(&self, length: f64) -> Option<Vec3> {
+        // The first piece that ends no sooner, and from there the first that has length.
+        let ends = self.marks.get(1..).unwrap_or_default();
+        let reached = ends.partition_point(|end| *end < length);
+        let rest = pieces(self.points).zip(&self.marks).skip(reached);
+        for ((from, to), start) in rest {
+            let long = (to - from).len();
+            if long > 0.0 {
+                let share = ((length - start) / long).max(0.0);
+                return Some(from + (to - from) * share);
+            }
+        }
+        self.points.last().copied()
+    }
+}
+
 /// The distance from `p` to the segment from `a` to `b`.
 #[must_use]
 pub fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -39,20 +84,12 @@ pub fn segment_side(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// for a line of no length.
 #[must_use]
 pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
-    let total: f64 = pieces(line).map(|(a, b)| a.dist(b)).sum();
+    let measured = Measured::new(line);
+    let total = measured.length();
     if !(total > 0.0 && t.is_finite()) {
         return None;
     }
-    let goal = total * t.clamp(0.0, 1.0);
-    let mut acc = 0.0;
-    for (a, b) in pieces(line) {
-        let l = a.dist(b);
-        if l > 0.0 && acc + l >= goal {
-            return Some(a + (b - a) * ((goal - acc) / l));
-        }
-        acc += l;
-    }
-    line.last().copied()
+    measured.along(total * t.clamp(0.0, 1.0))
 }
 
 /// Where a point `end` stops along a sampled path (`line`, with its direction `tangents` at each
@@ -152,7 +189,9 @@ pub fn rail_end_levels(
 
 #[cfg(test)]
 mod tests {
-    use super::{point_segment_distance, polyline_fraction_at, polyline_point_at, segment_side};
+    use super::{
+        Measured, point_segment_distance, polyline_fraction_at, polyline_point_at, segment_side,
+    };
     use crate::Aabb2;
     use crate::vec_geom::Vec3Geom;
     use cad_values::{Vec2, Vec3};
@@ -178,6 +217,39 @@ mod tests {
             assert!((bounds.distance2_to(p) - distance * distance).abs() < 1e-12);
         }
         assert!((point_segment_distance(Vec2::new(3.0, 4.0), a, a) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_point_along_a_measured_polyline_is_found_by_its_arc_length() {
+        // 3 along X, a piece without length, and 4 along Y.
+        let points = [
+            Vec3::ZERO,
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(3.0, 4.0, 0.0),
+        ];
+        let measured = Measured::new(&points);
+        assert_eq!(measured.length(), 7.0);
+        let at = |length: f64| measured.along(length).unwrap();
+        assert_eq!(at(0.0), Vec3::ZERO);
+        assert_eq!(at(1.5), Vec3::new(1.5, 0.0, 0.0));
+        assert_eq!(at(3.0), Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(at(5.0), Vec3::new(3.0, 2.0, 0.0));
+        assert_eq!(at(7.0), Vec3::new(3.0, 4.0, 0.0));
+        // Beyond either end it is that end.
+        assert_eq!(at(-1.0), Vec3::ZERO);
+        assert_eq!(at(9.0), Vec3::new(3.0, 4.0, 0.0));
+        assert_eq!(Measured::new(&points[..1]).along(1.0), Some(Vec3::ZERO));
+        assert_eq!(Measured::new(&points[..1]).length(), 0.0);
+        assert_eq!(Measured::new(&[]).along(0.0), None);
+        // A piece without length at the start is passed over.
+        let stalled = [Vec3::ZERO, Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0)];
+        let measured = Measured::new(&stalled);
+        assert_eq!(measured.along(0.0), Some(Vec3::ZERO));
+        assert_eq!(measured.along(1.0), Some(Vec3::new(1.0, 0.0, 0.0)));
+        // The point a share of the way along is the one at that share of its length.
+        let share = polyline_point_at(&points, 5.0 / 7.0).unwrap();
+        assert!(share.dist(Vec3::new(3.0, 2.0, 0.0)) < 1e-12, "{share:?}");
     }
 
     /// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a

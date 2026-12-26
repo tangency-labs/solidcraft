@@ -806,6 +806,12 @@ impl crate::Feature {
                 }
             }
             K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => checked_geo(at, 0)?,
+            // A Form Revolve about an edge or face, as a Revolve about one.
+            K::Form { definition, .. } => {
+                if let Some(crate::AxisRef::Model { geo }) = definition.pipe.as_deref().and_then(crate::forms::Pipe::axis) {
+                    checked_geo(geo, 0)?;
+                }
+            }
             _ => {}
         }
         // Typed feature references are remapped once here. The geometry pass handles
@@ -862,6 +868,9 @@ impl crate::Feature {
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {
                     pipe.source.remap_names(ids, bodies);
+                    if let Some(crate::AxisRef::Model { geo }) = pipe.axis_mut() {
+                        remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                    }
                 }
                 if let Some(profile) = &mut definition.profile {
                     profile.remap_names(ids, bodies);
@@ -1134,6 +1143,13 @@ impl crate::FeatureKind {
                 };
             }
         });
+        // The CAD edges a Form pipe, extrusion or revolve is made of are kept by their names
+        // beside their picks, as a copy into a new component remaps them.
+        if let Self::Form { definition, .. } = self
+            && let Some(pipe) = &mut definition.pipe
+        {
+            pipe.source.remap_names(ids, bodies);
+        }
         result
     }
 }
