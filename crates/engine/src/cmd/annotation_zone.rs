@@ -4,7 +4,8 @@
 //! parallel planes. Anything else answers with a status and why, never with a guessed zone.
 //!
 //! The face and the datums are the body's exact planes ([`solidcraft_doc::Document::flat_face`]),
-//! found again by name each time. Nothing is saved or changed.
+//! found again by name each time, and only by the name's exact history: a face that geometry alone
+//! finds may be another one. Nothing is saved or changed.
 //!
 //! Parallelism and perpendicularity are for 0° and 90° to the first datum. A later datum at that
 //! angle doesn't make up for a first one that isn't. The zone is at exactly that angle, however
@@ -43,7 +44,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(ZONE, "Inspect Toleranc
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<ZoneResult>)
-    .params("frame: id; occurrence?: [occurrence ids from the top down] a placement of the frame's component (default: where the frame's face stands) → the tolerance zone the frame asks for, read off the exact model: {frame, status, why?, datums, shape: between_two_planes, width_mm (the whole width, half on each side of the middle), middle: {point, normal} in the design's frame, angle_deg? (angularity: the model's angle between the face and the first datum), covers: {body, face, path?}, held, free}. held and free say what the datums fix: direction (which way the zone faces), angle (only its angle to the datum), turn (about the datum's normal), position (along the zone's normal). For flatness, parallelism, perpendicularity and angularity of a flat face against flat datum faces. Otherwise there is no zone, and status and why say the reason: lost|ambiguous|suppressed|failed|unmeasurable (the face or a datum isn't found as one face), invalid (the frame can't have a zone as it is, such as perpendicularity whose first datum isn't at 90°), not_yet (not described yet). Read-only.")];
+    .params("frame: id; occurrence?: [occurrence ids from the top down] a placement of the frame's component (default: where the frame's face stands) → the tolerance zone the frame asks for, read off the exact model: {frame, status, why?, datums, shape: between_two_planes, width_mm (the whole width, half on each side of the middle), middle: {point, normal} in the design's frame, angle_deg? (angularity: the model's angle between the face and the first datum), covers: {body, face, path?}, held, free}. held and free say what the datums fix: direction (which way the zone faces), angle (only its angle to the datum), turn (about the datum's normal), position (along the zone's normal). For flatness, parallelism, perpendicularity and angularity of a flat face against flat datum faces. Otherwise there is no zone, and status and why say the reason: lost|ambiguous|suppressed|failed|unmeasurable (the face or a datum isn't found as one face, or not by its name's exact history, so it may be another face), invalid (the frame can't have a zone as it is, such as perpendicularity whose first datum isn't at 90°, or a datum on another component's face, which annotation.check lists as other_component), not_yet (not described yet). Read-only.")];
 
 /// Two directions within this angle, in degrees, are at the same angle: the kernel's own measure of
 /// parallel edges.
@@ -217,11 +218,13 @@ impl<'a> Place<'a> {
     }
 
     /// The flat face `face` names here; `None` when it isn't flat. `what` is what the reason calls it.
+    /// A face of another component's body, saved without a placement of it, gives no zone:
+    /// `annotation.check` lists it as `other_component`.
     fn flat(&self, face: &ModelFace, what: &str) -> std::result::Result<Option<FlatFace>, NoZone> {
         let owner = self.doc.body_component(&face.body, face.origin_feature);
         let path = match self.path {
             Some(path) if owner == self.component => path,
-            _ if self.asked => {
+            _ if self.asked && !face.path.is_empty() => {
                 return Err(NoZone::not_yet(format!(
                     "{what}: body `{}` belongs to component {owner}, and where that stands for a placement of component {} isn't worked out yet",
                     face.body, self.component
@@ -230,7 +233,19 @@ impl<'a> Place<'a> {
             _ => &face.path,
         };
         let placed = ModelFace { path: path.to_vec(), ..face.clone() };
-        self.doc.flat_face(self.model, &placed).map_err(|status| NoZone::not_found(what, status))
+        let found = self.doc.flat_face(self.model, &placed).map_err(|status| NoZone::not_found(what, status))?;
+        // Only once the body is found: one that is gone is lost, whatever component it was of.
+        if owner != self.component && face.path.is_empty() {
+            return Err(NoZone::invalid(format!(
+                "{what}: body `{}` belongs to component {owner}, and the frame to component {}",
+                face.body, self.component
+            )));
+        }
+        if found.as_ref().is_some_and(|found| !found.exact) {
+            let why = format!("{what}: face `{}` isn't found by exact history, and the one face like it may be another: pick it again", face.name);
+            return Err(NoZone { status: "unmeasurable", why });
+        }
+        Ok(found)
     }
 
     /// The flat face that the datum `named` is, for a zone along `own`. A datum of another shape, or

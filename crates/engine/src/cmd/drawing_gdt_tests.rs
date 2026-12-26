@@ -2510,6 +2510,83 @@ fn a_tolerance_zone_whose_face_or_datum_is_lost_gives_the_reason_and_no_zone() {
     assert_eq!(reply["datums"], json!(["A"]), "the letter the frame still names");
 }
 
+/// A name that finds one face, but not by its exact history, may have found another face, so it gives
+/// no zone. A slot splits the box's top; a step then takes the piece right of it, and the piece on
+/// the left is the only one still called the top. A strip's face is named from geometry once
+/// Surface Extend has rebuilt the strip.
+#[test]
+fn a_tolerance_zone_is_not_described_on_a_face_that_may_be_another() {
+    let mut s = model_fixture();
+    let cut = |x: u32, length: u32, name: &str| json!({"corner": [x, -1, 20], "length": length, "width": 42, "height": 11, "operation": "cut", "name": name});
+    run(&mut s, "solid.box", cut(30, 10, "Slot"));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [60.0, 20.0, 30.0]); // A, the piece on the right
+    let [left, right] = [15, 60].map(|x| tolerance_on(&mut s, plane, json!({"face": [x, 20, 30]}), "flatness", 0.1, &[]));
+    let front = tolerance_on(&mut s, plane, json!({"face": [5, 0, 5]}), "perpendicularity", 0.1, &["A"]);
+    // The pieces run from 0 to 30 and from 40 to 80 along X.
+    assert_middle(&zone(&mut s, json!({"frame": left})), [15.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+    assert_middle(&zone(&mut s, json!({"frame": right})), [60.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+    assert_eq!(zone(&mut s, json!({"frame": front}))["status"], "ok");
+
+    run(&mut s, "solid.box", cut(35, 46, "Step"));
+    assert_no_zone(&zone(&mut s, json!({"frame": right})), "unmeasurable", "the frame's face");
+    assert_no_zone(&zone(&mut s, json!({"frame": front})), "unmeasurable", "datum A");
+    assert_middle(&zone(&mut s, json!({"frame": left})), [15.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+
+    // A strip from z 0 to z 20 on a line along X, then 5 longer.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["created"]["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [5, 0, 10]}), "flatness", 0.1, &[]);
+    assert_eq!(zone(&mut s, json!({"frame": id}))["status"], "ok");
+    run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [[5, 0, 20]], "distance": "5 mm"}));
+    assert_eq!(run(&mut s, "annotation.frame.inspect", json!({"frame": id}))["status"], "ok", "its name still finds one face");
+    assert_no_zone(&zone(&mut s, json!({"frame": id})), "unmeasurable", "exact history");
+}
+
+/// A face of another component's body, picked without a placement of it, is one that
+/// `annotation.check` lists as `other_component`, and gives no zone, whether a placement is asked for
+/// or not. In a placement of that part it can be a datum.
+#[test]
+fn a_tolerance_zone_is_not_described_with_another_components_face() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Base"}));
+    let (base, stands) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Base"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let made = run(&mut s, "component.create", json!({"name": "Plate"}));
+    let (plate, placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate", "name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": base, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let datum = datum_on(&mut s, plane, [120.0, 10.0, 0.0]); // A, the plate's bottom
+    let on_datum = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "parallelism", 0.1, &["A"]);
+    let on_face = tolerance_on(&mut s, plane, json!({"face": [120, 10, 10]}), "flatness", 0.1, &[]);
+
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let found: Vec<_> = checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].clone(), f["object"]["id"].clone())).collect();
+    assert_eq!(found, [(json!("other_component"), json!(datum)), (json!("other_component"), json!(on_face))], "{checked}");
+    let why = format!("body `Plate` belongs to component {plate}, and the frame to component {base}");
+    for (id, what) in [(on_datum, "datum A"), (on_face, "the frame's face")] {
+        for params in [json!({"frame": id}), json!({"frame": id, "occurrence": [stands]})] {
+            assert_no_zone(&zone(&mut s, params), "invalid", &format!("{what}: {why}"));
+        }
+    }
+
+    // The same bottom, picked in the plate's placement.
+    let in_place = json!({"face": {"point": [120, 10, 0], "path": [placed]}});
+    run(&mut s, "annotation.datum.edit", json!({"datum": datum, "set": {"controls": in_place}}));
+    let reply = zone(&mut s, json!({"frame": on_datum}));
+    assert_middle(&reply, [40.0, 20.0, 30.0], [0.0, 0.0, 1.0]);
+    assert_no_zone(&zone(&mut s, json!({"frame": on_datum, "occurrence": [stands]})), "not_yet", "belongs to component");
+    // A face whose body is gone is lost, not another component's.
+    run(&mut s, "timeline.delete", json!({"feature": "Block"}));
+    assert_no_zone(&zone(&mut s, json!({"frame": on_face})), "lost", "the frame's face");
+}
+
 #[test]
 fn a_tolerance_that_gives_no_zone_says_whether_it_is_wrong_or_not_described_yet() {
     let mut s = model_fixture();
