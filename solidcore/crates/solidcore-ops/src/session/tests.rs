@@ -1509,3 +1509,22 @@ fn a_choice_holds_for_every_reading_of_the_contacts() {
     );
     assert_eq!((answer, tries), (1, vec![true, false]));
 }
+
+/// A further try of a choice reads the points near poles one way only, and does not start the try for
+/// a pole inside itself; outside a choice, and after one, an operation reads them as it did.
+#[test]
+fn a_further_try_of_a_choice_starts_no_try_for_a_pole() {
+    use PoleReading::{ByDerivatives, ByDistance};
+    let reading = || CONTACTS.with(|c| c.borrow().poles().reading());
+    let mut tries = Vec::new();
+    let _ = settling_choices(
+        || {
+            CONTACTS.with(|c| c.borrow().late_steps().settle(1, 0));
+            settling_poles(|| tries.push((further_try(), reading())), |()| false);
+        },
+        |()| false,
+    );
+    assert_eq!(tries, [(false, ByDistance), (true, ByDerivatives)]);
+    assert!(!further_try());
+    assert_eq!(settling_poles(reading, |_| false), ByDistance);
+}

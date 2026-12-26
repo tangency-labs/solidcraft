@@ -154,7 +154,7 @@ use crate::intersect::point_class::{
 };
 use crate::intersect::topology_solver::p1::{CurveRef, TopologySolver};
 use crate::intersect::topology_solver::p2::TopologySolveOptions;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, PoleReading};
 use crate::math::{max2, max3, min2, Point3, BIG_DOUBLE, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
@@ -3702,12 +3702,17 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                 // circle was tied to the cylinder, and the ring between them, the tolerance wide,
                 // lost its volume (#33513, `a_ring_a_tolerance_wide_keeps_its_volume`). There the
                 // strict test stays, as it does when the caller asks for it because the body with
-                // the edge split was refused (`ContactReadings::strict`).
+                // the edge split was refused (`ContactReadings::strict`). And not at a pole: it
+                // is no corner but a point inside its face, which the curves beside it pass on
+                // either side. A box corner edge exactly the tolerance off a sphere's axis, split
+                // there, was tied to the pole, and the cut's loop beside it was left open (#29854).
+                // An operation refused so is done again with the split (`passed_beside`).
                 let strictly = dropped.distance + rounding < tol;
                 let within = strictly
                     || (!k.contact_readings().is_strict()
                         && dropped.distance - rounding <= tol
-                        && on_a_face_of(k, &*brep, e, point, tol, rounding)?);
+                        && on_a_face_of(k, &*brep, e, point, tol, rounding)?
+                        && !passed_beside(k, &*brep, v)?);
                 if dropped.success
                     && !exact
                     && within
@@ -3754,6 +3759,57 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
         }
     }
     Ok(pairs)
+}
+
+/// Not upstream (#29854): whether vertex `v`, exactly the tolerance off an edge, is a pole that the
+/// edge passes beside, so it does not split it. That counts as a point read off its pole: an
+/// operation refused with it is done again with the points beside a pole read as on it
+/// ([`PoleReading::ByDerivatives`]), and there the pole splits the edge as any vertex does. The
+/// intersection of a ball with a box whose corner is that far off its axis builds only so.
+///
+/// # Errors
+///
+/// Those of [`is_pole`].
+fn passed_beside<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    brep: &impl IntersectorBrepP2<O>,
+    v: O,
+) -> Result<bool> {
+    let poles = k.contact_readings().poles();
+    let beside = poles.reading() == PoleReading::ByDistance && is_pole(brep, v)?;
+    if beside {
+        poles.note_beside();
+    }
+    Ok(beside)
+}
+
+/// Not upstream (#29854): whether vertex `v` is a pole, a point inside its one face: it has edges,
+/// and each has that face on both its sides, as a sphere's seam
+/// ([`crate::topology::vertex::inside_face`]). Such an edge has four uses, two on each side of the
+/// face; the free edge of a sheet has two.
+///
+/// # Errors
+///
+/// Those of the topology walks.
+fn is_pole<O: ClassObject + SolutionObject + Ord>(
+    brep: &impl IntersectorBrepP2<O>,
+    v: O,
+) -> Result<bool> {
+    let edges = brep.vertex_edges(v)?;
+    let mut only = None;
+    for &e in &edges {
+        let uses = brep.edge_use_faces(e)?;
+        if uses.len() < 4 {
+            return Ok(false);
+        }
+        for f in uses {
+            if f.is_none() || only.is_some_and(|o| Some(o) != f) {
+                return Ok(false);
+            }
+            only = f;
+        }
+    }
+    Ok(!edges.is_empty())
 }
 
 /// Not upstream (#33513): whether `point` lies strictly within `tol` of the surface of a face
