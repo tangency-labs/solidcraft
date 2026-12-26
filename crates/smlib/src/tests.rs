@@ -167,8 +167,12 @@ const NO_KERNEL: &[&str] = &[
     "kept_edges",
     // whether a blend since the scope left a ride on an edge out: the same, no kernel call
     "left_a_ride",
+    // whether a chamfer since the scope cut past an edge it was to keep: a count too
+    "cut_past",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
+    // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
+    "from_profile",
     // what an error already in hand stands for, no kernel call
     "is_generic_kernel_failure",
     "is_axis_inside_face",
@@ -221,11 +225,15 @@ const ANSWERING: &[&str] = &[
     "shell",
     "shell_faces",
     "shell_faces_with_walls",
+    "curved_wall_at_four_face_corner",
     "offset_faces_by_index",
+    "offset_faces_keeping_rounds",
     "offset_faces",
     "transform_face",
     "thicken",
     "thicken_closed",
+    "thicken_by_joints",
+    "has_rim_joints",
     "offset_solid",
     "merge_faces",
     "merge_faces_keeping_edges",
@@ -235,17 +243,21 @@ const ANSWERING: &[&str] = &[
     "split_body",
     "split_body_by_sheet",
     "trim_sheet",
+    "trim_sheet_by_solid",
     "split_sheet",
     "untrim_face",
     "extend_sheet",
     "extend_sheet_measured",
+    "extend_sheet_keeping_splits",
     "extend_distances_at_corners",
+    "extend_room_to_a_turn",
     "face_points",
     "trim_by_dropped_curves",
     "trim_faces_by_curves",
     "stitch",
     "stitch_at_requested_tolerance",
     "stitch_uncovered",
+    "stitch_imported",
     "sheet_from_net",
     "offset_sheet",
     "offset_sheet_joined",
@@ -266,6 +278,7 @@ const ANSWERING: &[&str] = &[
     "check",
     "check_local",
     "face_flat_corners",
+    "has_trim_pole_at_middle",
     "check_owned",
     "check_stitched",
     "make_cylinder",
@@ -282,6 +295,8 @@ const ANSWERING: &[&str] = &[
     "sweep",
     "sweep_placed",
     "project_curves",
+    "project_curves_with_turns",
+    "project_curves_past_face",
     "face_section",
     "loft",
     "loft_with",
@@ -413,14 +428,18 @@ fn every_entry_point_answers() {
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
-    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0).map(|(made, _)| made));
+    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
+    says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
+    assert!(a.offset_faces_keeping_rounds(&[usize::MAX], &[], 1.0).is_err());
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
+    says("thicken_by_joints", a.thicken_by_joints(1.0, false));
+    says("has_rim_joints", a.has_rim_joints());
     says("offset_solid", a.offset_solid(1.0, true));
     says("merge_faces", a.merge_faces(&top, 0.1));
     says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));
@@ -437,11 +456,15 @@ fn every_entry_point_answers() {
     let sheet = says("planar_faces", Brep::planar_faces(&lines)).unwrap();
     says("split_body_by_sheet", a.split_body_by_sheet(&sheet, 0));
     says("trim_sheet", a.trim_sheet(&sheet, &[p(5.0, 5.0, 5.0)]));
+    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, Some(p(5.0, 5.0, 5.0)), &[]));
+    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, None, &[p(5.0, 5.0, 5.0)]));
     says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
+    says("extend_room_to_a_turn", sheet.extend_room_to_a_turn(&[p(5.0, 0.0, 5.0)], 0.1));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
@@ -450,6 +473,7 @@ fn every_entry_point_answers() {
     says("stitch", sheet.stitch(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
+    says("stitch_imported", sheet.stitch_imported(0.1));
     says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
     says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
     says("offset_sheet", sheet.offset_sheet(1.0));
@@ -477,6 +501,7 @@ fn every_entry_point_answers() {
     says("check_stitched", a.check_stitched(CheckLevel::All));
     says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
     says("face_flat_corners", a.face_flat_corners(0));
+    says("has_trim_pole_at_middle", a.has_trim_pole_at_middle());
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
@@ -492,6 +517,8 @@ fn every_entry_point_answers() {
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
     says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("project_curves_with_turns", a.project_curves_with_turns(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));
     let lifted: Vec<Curve> = (0..4)
         .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })

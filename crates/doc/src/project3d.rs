@@ -337,7 +337,7 @@ pub(crate) fn flat_outline(m: &Mesh, at: Vec3) -> Vec<Vec<Vec3>> {
         let d = |i: &usize| {
             tri.get(*i).map_or(f64::INFINITY, |t| {
                 let [a, b, c] = at_of(t);
-                crate::project::closest_on_triangle(at, a, b, c).dist(at)
+                cad_geom::simplify::closest_on_triangle(at, a, b, c).dist(at)
             })
         };
         d(x).total_cmp(&d(y))

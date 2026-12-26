@@ -424,6 +424,7 @@ The change applies the next time SolidCraft starts.</string>
       <string id="Slicer_ideamaker">ideaMaker</string>
       <string id="Slicer_lychee">Lychee Slicer</string>
       <string id="Slicer_qidi">QIDI Studio</string>
+      <string id="Slicer_snapmaker">Snapmaker Orca</string>
       <string id="Slicer_chitubox">CHITUBOX</string>
       <string id="Slicer_creatware">CreatWare</string>
       <string id="Slicer_slic3r">Slic3r</string>

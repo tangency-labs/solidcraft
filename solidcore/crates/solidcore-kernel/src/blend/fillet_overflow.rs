@@ -410,7 +410,7 @@ pub fn edge_on_continued_wall(
 
 /// Continues a cylindrical or conical wall face `f` of `body` ([`ContinuedWall::Cone`]) along
 /// its axis so its analytic surface domain covers all `points` (plus a small axial margin) as
-/// well as the face itself, a cone no further than its apex.
+/// well as the face itself; of a cone, those on the face's side of its apex.
 ///
 /// # Errors
 /// Propagates surface continuation and evaluation errors.
@@ -441,8 +441,10 @@ pub fn continued_cone_covering(
     let margin = 0.05 * smos_max(s_max - s_min, 1.0) + 10.0 * tol;
     let (mut s_lo, mut s_hi) = (s_min - margin, s_max + margin);
     // A cone ends at its apex: past it lies the other nappe, which is not the wall continued
-    // (a conical pit whose apex the points' box reaches past). The extent stops there, on the
-    // face's side of the apex, where the radius `radius + tan_angle * s` is positive.
+    // (a conical pit whose apex the points' box reaches past). The extent asked for stops
+    // there, on the face's side of the apex, where the radius `radius + tan_angle * s` is
+    // positive. A face that ends short of the apex can still get a surface that runs past it:
+    // the continuation grows by whole lengths of the face's own.
     if tan_angle > 0.0 {
         s_lo = smos_max(s_lo, -radius / tan_angle);
     } else if tan_angle < 0.0 {
@@ -1314,8 +1316,8 @@ enum ExtendSurface {
         y: Vec3,
         /// Whether `normal` is the surface's own normal (not its reverse).
         natural: bool,
-        /// The edge uses of the face's `OrientType::Same` face use.
-        same_fu_eus: Vec<EdgeuseId>,
+        /// The edge uses of the outer loop of the face's `OrientType::Same` face use.
+        outer_eus: Vec<EdgeuseId>,
     },
     Curved {
         surface: Box<Surface>,
@@ -1671,8 +1673,8 @@ pub fn extend(
                     .faceuse(fu)
                     .is_ok_and(|rec| rec.orientation == OrientType::Same)
             });
-            let same_fu_eus = match same_fu {
-                Some(fu) => eu1::faceuse_edgeuses(target, fu, false, None)?,
+            let outer_eus = match same_fu {
+                Some(fu) => eu1::faceuse_edgeuses(target, fu, true, None)?,
                 None => Vec::new(),
             };
             ExtendSurface::Planar {
@@ -1681,7 +1683,7 @@ pub fn extend(
                 x,
                 y,
                 natural: own.dot(normal) > 0.0,
-                same_fu_eus,
+                outer_eus,
             }
         }
         None if allow_curved => {
@@ -1891,7 +1893,7 @@ pub fn extend(
                             x,
                             y,
                             natural,
-                            same_fu_eus,
+                            outer_eus,
                         } => takes_off(
                             k,
                             target,
@@ -1901,7 +1903,7 @@ pub fn extend(
                             (*at, *normal, *x, *y),
                             blended,
                             fills_void,
-                            (*natural, same_fu_eus, &boundary),
+                            (*natural, outer_eus, &boundary),
                         )?,
                         ExtendSurface::Curved {
                             surface,
@@ -2008,7 +2010,7 @@ pub fn extend(
                     x,
                     y,
                     natural,
-                    same_fu_eus,
+                    outer_eus,
                 } => takes_off(
                     k,
                     target,
@@ -2018,7 +2020,7 @@ pub fn extend(
                     (*at, *normal, *x, *y),
                     blended,
                     fills_void,
-                    (*natural, same_fu_eus, &boundary),
+                    (*natural, outer_eus, &boundary),
                 )?,
                 ExtendSurface::Curved {
                     surface,
@@ -2066,14 +2068,16 @@ pub fn extend(
 /// (toward the blended edge's nearest point, seen in the plane: the material may lie on
 /// both sides, a lip over the end).
 ///
-/// Not the fork's: a loop that fills a void and runs along edges of the face (`boundary`, each
-/// with its place in the loop) bounds the wall continued past those edges, its rim. Its inside
-/// lies in the void, and outside the face: it runs along the rim against the face's own way
-/// round it ([`loop_ccw_outside_face`], with the plane's own normal by `natural` and the face's
-/// `OrientType::Same` edge uses). The blended edge does not lie on a wall's plane, and seen in
-/// that plane it is on the far side of the crease from the rim wherever the wall leans over
-/// the edge (a ball cut flat beside a leg's foot), so it does not tell the side there. Of the
-/// two ways round a closed rim only one runs outside the face; the other holds the face itself.
+/// Not the fork's: a loop that fills a void and runs along edges of the face's outer loop
+/// (`boundary` holds the edges, each with its place in the loop, and `outer_eus` the outer
+/// loop's edge uses) bounds the wall continued past those edges, its rim. Its inside lies in the
+/// void, and outside the face: it runs along the rim against the face's own way round it
+/// ([`loop_ccw_outside_face`], with the plane's own normal by `natural`). The blended edge does
+/// not lie on a wall's plane, and seen in that plane it is on the far side of the crease from
+/// the rim wherever the wall leans over the edge (a ball cut flat beside a leg's foot), so it
+/// does not tell the side there. Of the two ways round a closed outer rim only one runs outside
+/// the face; the other holds the face itself. Round the rim of a hole both ways run outside the
+/// face, so there the blended edge's side decides (a rod's foot in a bore).
 #[allow(clippy::too_many_arguments)]
 fn takes_off(
     k: &Kernel,
@@ -2084,7 +2088,7 @@ fn takes_off(
     (at, normal, x, y): (Point3, Vec3, Vec3, Vec3),
     blended: &[EdgeId],
     fills_void: bool,
-    (natural, same_fu_eus, boundary): (bool, &[EdgeuseId], &[(EdgeId, usize)]),
+    (natural, outer_eus, boundary): (bool, &[EdgeuseId], &[(EdgeId, usize)]),
 ) -> Result<bool> {
     let mut uv = Vec::new();
     loop_polygon(k, &ext.lp, at, x, y, &mut uv)?;
@@ -2182,8 +2186,13 @@ fn takes_off(
         } else {
             MaterialLocation::Inside
         };
-    if fills_void && !boundary.is_empty() {
-        let outside = loop_ccw_outside_face(k, target, same_fu_eus, boundary, &ext.lp)?;
+    let mut on_outer = false;
+    for &eu in outer_eus {
+        let e = eu1::edge(target, eu)?;
+        on_outer |= boundary.iter().any(|&(b, _)| e == Some(b));
+    }
+    if fills_void && on_outer {
+        let outside = loop_ccw_outside_face(k, target, outer_eus, boundary, &ext.lp)?;
         return Ok(belongs && outside == Some((area > 0.0) == natural));
     }
     let mut nearest = BIG_DOUBLE;

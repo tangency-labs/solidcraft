@@ -171,7 +171,7 @@ fn number_schema(_: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CurvatureCombParams {
-    /// Sketch curve ids (the first 1000 are used).
+    /// Sketch curve ids, flat or 3D (the first 1000 are used).
     #[serde(default)]
     pub curves: Option<StringList>,
     /// The sketch the curves are in (default: the one being edited). Read only with `curves`.
@@ -200,7 +200,8 @@ pub struct CurvatureCombParams {
     #[schemars(schema_with = "multiplier_schema")]
     pub length: Option<f64>,
     /// Keep the combs shown and add these, every comb again at one scale. With nothing picked it
-    /// draws those shown again with this call's options.
+    /// draws those shown again with this call's options. Saved picks that cannot be drawn are
+    /// reported in `missing`.
     #[serde(default, deserialize_with = "flag")]
     pub add: Option<bool>,
     /// Turn the analysis off.
@@ -214,7 +215,7 @@ pub struct CurvatureCombParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MinimumRadiusParams {
-    /// Sketch curve ids (the first 1000 are used).
+    /// Sketch curve ids, flat or 3D (the first 1000 are used).
     #[serde(default)]
     pub curves: Option<StringList>,
     /// The sketch the curves are in (default: the one being edited). Read only with `curves`.
@@ -281,6 +282,13 @@ pub struct CurvatureCombs {
     pub combs: Vec<Comb>,
     /// The tooth length per unit of curvature used for every comb (mm²).
     pub scale: f64,
+    /// Where two of the curves and edges meet end to end. Omitted when none do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<CurveJoin>,
+    /// With `add`, English messages naming each missing saved pick and why it could not be drawn.
+    /// Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -302,6 +310,21 @@ pub struct Comb {
     pub min_radius: Option<f64>,
 }
 
+/// Where an end of one curve or edge meets an end of another, within 0.001 mm. A reply lists the
+/// first 1000.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct CurveJoin {
+    /// The two, named as in the reply's list.
+    pub curves: [String; 2],
+    /// The first one's end.
+    pub at: [f64; 3],
+    /// How far the second turns from the first running on (degrees, 0 to 180); 0 is tangent.
+    pub angle_deg: f64,
+    /// The length of the difference between their curvature vectors there (1/mm); 0 at a tangent
+    /// join is curvature-continuous (G2).
+    pub curvature_jump_per_mm: f64,
+}
+
 /// Whether a count is zero, so the reply leaves it out.
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -317,6 +340,9 @@ pub struct MinimumRadii {
     pub min_radius: Option<f64>,
     /// Where that is; `null` with it.
     pub at: Option<[f64; 3]>,
+    /// Where two of the curves and edges meet end to end. Omitted when none do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<CurveJoin>,
     /// How many of the faces could not be measured, so that `min_radius` leaves them out: a
     /// tighter bend may be on one. Their items carry a `note`. Absent when every face was read.
     #[serde(default, skip_serializing_if = "is_zero")]
