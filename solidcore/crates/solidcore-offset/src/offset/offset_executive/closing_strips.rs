@@ -87,6 +87,9 @@ const THIN_SECTIONS: u32 = 8;
 /// The sine under which two faces are parallel in a section: the corner of their offsets then
 /// lies far from the strip, or nowhere.
 const PARALLEL: f64 = 1e-7;
+/// The pieces of a rail that are each looked at for where it crosses a section. A rail that runs
+/// round an axis crosses it twice, and an eighth of a turn never does.
+const PIECES: u32 = 8;
 /// The part of the body's tolerance a corner may still move by when its steps have settled.
 const SETTLED: f64 = 1e-3;
 /// The cosine between a strip's rail and the normal of the face at its end under which the strip
@@ -329,15 +332,38 @@ impl Path {
         })
     }
 
-    /// Where the rail crosses `section`; its nearer end where it does not reach it.
-    fn meets(&self, k: &Kernel, section: Section) -> Result<f64> {
+    /// Where the rail crosses `section`, within `tol`; its nearer end where it does not reach it.
+    ///
+    /// A rail that runs more than half a turn round an axis crosses the section again on the far side
+    /// of it, so the crossing nearest to the section's own point is taken. The far one made the strip
+    /// look closed where it is widest: a chamfer round a hole was split for nothing (#40644), pinned
+    /// by `a_section_meets_a_rail_on_its_own_side_of_the_axis`.
+    fn meets(&self, k: &Kernel, section: Section, tol: f64) -> Result<f64> {
         let Section { through, along } = section;
-        let (t, _) = crossing(self.span, |t| {
+        let off = |t: f64| -> Result<f64> {
             Ok(self
                 .at(k, t)?
                 .map_or(f64::NAN, |(p, _)| (p - through).dot(along)))
-        })?;
-        Ok(t)
+        };
+        let part = |i: u32| self.span.evaluate(f64::from(i) / f64::from(PIECES));
+        let mut nearest: Option<(f64, f64)> = None;
+        for i in 0..PIECES {
+            let (t, crosses) = crossing(Extent1d::from_min_max(part(i), part(i + 1)), off)?;
+            if !crosses && off(t)?.abs() > tol {
+                continue;
+            }
+            let Some((p, _)) = self.at(k, t)? else {
+                continue;
+            };
+            let gap = p.distance(through);
+            if nearest.is_none_or(|(least, _)| gap < least) {
+                nearest = Some((gap, t));
+            }
+        }
+        match nearest {
+            Some((_, t)) => Ok(t),
+            None => Ok(crossing(self.span, off)?.0),
+        }
     }
 }
 
@@ -558,7 +584,10 @@ impl Shape {
         let Some(section) = self.section(k, wall, u)? else {
             return Ok(None);
         };
-        let (t, s) = (first.meets(k, section)?, second.meets(k, section)?);
+        let (t, s) = (
+            first.meets(k, section, tol)?,
+            second.meets(k, section, tol)?,
+        );
         let (Some((p, _)), Some((q, _))) = (first.at(k, t)?, second.at(k, s)?) else {
             return Ok(None);
         };
@@ -1261,15 +1290,15 @@ fn closing(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{any, keeps_wall, split, Splits};
+    use super::{any, keeps_wall, split, Path, Section, Splits};
     use crate::boolean::api_brep::boolean_difference;
     use crate::curve::curve::Curve;
     use crate::geom::attribute::AttributeStore;
     use crate::kernel::Kernel;
-    use crate::math::{Point3, Vec3};
+    use crate::math::{det, Point3, Vec3};
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::primitive::api_curve_ops::create_curve_interp_points;
-    use crate::primitive::api_curves::create_line_segment;
+    use crate::primitive::api_curves::{create_arc, create_line_segment};
     use crate::primitive::api_primitives::{create_box, create_cone};
     use crate::sweep::api_brep::create_linear_sweep;
     use crate::topology::brep::p1 as bp1;
@@ -1706,6 +1735,31 @@ pub(super) mod tests {
         let (made, _, gained) = split_at(wall, 0.0);
         assert_eq!(made.unwrap().corners.len(), 0);
         assert_eq!(gained, [0; 3]);
+    }
+
+    /// A section across a chamfer that runs 197 degrees round a hole meets its outer rail (radius 35)
+    /// beside the point of its inner one (radius 25), at the same angle, 10 away: never on the far
+    /// side of the hole, 60 away, where the plane of the section crosses the arc again for the first
+    /// 17 degrees and the last. The whole-body pin is
+    /// `cube_with_fillet_punctured_by_chamfered_hole_shells_closed_and_open` (solidcore-ops).
+    #[test]
+    fn a_section_meets_a_rail_on_its_own_side_of_the_axis() {
+        let k = Kernel::default();
+        let curve = Curve::from(create_arc(Point3::ZERO, 35.0, 0.0, 197.0).unwrap());
+        let span = curve.natural_interval();
+        let rail = Path { curve, span };
+        for degrees in [0.0_f64, 5.0, 16.0, 60.0, 98.5, 140.0, 181.0, 192.0, 197.0] {
+            let angle = degrees.to_radians();
+            let (sin, cos) = (det::sin(angle), det::cos(angle));
+            let section = Section {
+                through: Point3::new(25.0 * cos, 25.0 * sin, 0.0),
+                along: Vec3::new(-sin, cos, 0.0),
+            };
+            let t = rail.meets(&k, section, 1.0e-5).unwrap();
+            let (met, _) = rail.at(&k, t).unwrap().unwrap();
+            let want = Point3::new(35.0 * cos, 35.0 * sin, 0.0);
+            assert!(met.distance(want) < 1.0e-6, "{degrees} degrees: {met:?}");
+        }
     }
 
     /// An open part at the end of a strip whose inset is thinner than the tolerance has no face of

@@ -82,7 +82,7 @@ use cad_geom::interval::{round_down, round_up};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-const OP: &str = "query::contact::FaceClearance";
+pub(super) const OP: &str = "query::contact::FaceClearance";
 
 /// What is proved of a face and another one ([`FaceClearance::proves_inside`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
