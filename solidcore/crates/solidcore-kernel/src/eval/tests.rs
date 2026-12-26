@@ -38,6 +38,217 @@ const IDENTITY: [[f64; 4]; 3] = [
     [0.0, 0.0, 1.0, 0.0],
 ];
 
+#[test]
+fn sphere_frame_proves_both_poles_clear_of_all_edges() {
+    let support = a_frame();
+    let tilted = Frame {
+        origin: support.origin,
+        x_axis: [0.8, 0.0, -0.6],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let rims: Vec<_> = [-4.0, 4.0]
+        .into_iter()
+        .map(|z| Curve::Circle {
+            frame: Frame {
+                origin: [1.0, 2.0, 3.0 + z],
+                ..support.clone()
+            },
+            radius: 3.0,
+        })
+        .collect();
+    let edges: Vec<_> = rims.iter().map(|c| (c, [0.0, TAU], 1e-5)).collect();
+    assert_eq!(
+        form::sphere_frame(&tilted, 5.0, &support, 3.0, &edges, &[], &[]),
+        tilted
+    );
+    let near_angle = det::asin(0.6) + 0.001;
+    let (near_sin, near_cos) = det::sin_cos(near_angle);
+    let near = Frame {
+        origin: support.origin,
+        x_axis: [near_cos, 0.0, -near_sin],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    assert_eq!(
+        form::sphere_frame(&near, 5.0, &support, 3.0, &edges, &edges, &[]),
+        near
+    );
+    assert_eq!(
+        form::sphere_frame(&tilted, 5.0, &support, 3.0, &edges, &edges, &[]),
+        support
+    );
+    assert_eq!(
+        form::sphere_frame(&support, 5.0, &tilted, 3.0, &edges, &edges, &[]),
+        support
+    );
+    assert_eq!(
+        form::sphere_frame(&tilted, 5.0, &support, 0.0, &edges, &edges, &[]),
+        tilted
+    );
+    assert_eq!(
+        form::sphere_frame(&tilted, 5.0, &tilted, 3.0, &edges, &edges, &[]),
+        tilted
+    );
+    // A candidate clear of the rims still must not put a pole on another boundary edge.
+    let crossing = Curve::Line {
+        start: [1.0, 2.0, -3.0],
+        end: [1.0, 2.0, 9.0],
+    };
+    let mut blocked = edges;
+    blocked.push((&crossing, [0.0, 1.0], 1e-5));
+    assert_eq!(
+        form::sphere_frame(&tilted, 5.0, &support, 3.0, &blocked, &blocked, &[]),
+        tilted
+    );
+}
+
+/// Equality and adjacent doubles do not prove clearance outside a closed tolerance ball.
+#[test]
+fn sphere_boundary_clearance_requires_a_proved_gap() {
+    use crate::geom::certified::{next_down, next_up};
+    use crate::geom::extent3d::Extent3d;
+    let tolerance = 0.1;
+    let rounding = crate::nurbs::math::gamma(64) * 5.0;
+    let guarded = tolerance + rounding;
+    for sign in [-1.0, 1.0] {
+        let pole = Vec3::new(0.0, 0.0, sign * 5.0);
+        for d in [
+            next_down(tolerance),
+            tolerance,
+            next_up(tolerance),
+            next_down(guarded),
+            guarded,
+            next_up(guarded),
+        ] {
+            let vertex = Extent3d::from_point(Vec3::new(d, 0.0, pole.z));
+            assert!(!form::sphere_boundary_clearance(
+                &vertex, pole, tolerance, rounding
+            ));
+        }
+        let clear = Extent3d::from_point(Vec3::new(tolerance + 32.0 * rounding, 0.0, pole.z));
+        assert!(form::sphere_boundary_clearance(
+            &clear, pole, tolerance, rounding
+        ));
+    }
+}
+
+/// Integer equality, an independently enclosed interior point, and norm overflow are not gaps.
+#[test]
+fn sphere_boundary_clearance_refuses_rounded_and_overflowing_distances() {
+    use crate::geom::extent3d::Extent3d;
+    let (x, y, z, r) = (
+        947_154_807_481_939_u128,
+        26_734_298_306_456_u128,
+        3_248_501_071_348_u128,
+        947_537_600_732_181_u128,
+    );
+    assert_eq!(x * x + y * y + z * z, r * r);
+    let pole = Vec3::new(0.0, 0.0, 5.0);
+    let rounding = crate::nurbs::math::gamma(64) * 5.0;
+    for (vertex, tolerance) in [
+        (
+            Vec3::new(
+                947_154_807_481_939.0,
+                26_734_298_306_456.0,
+                3_248_501_071_353.0,
+            ),
+            947_537_600_732_181.0,
+        ),
+        // For these stored doubles tau² - distance² = 7393995162752547 / 18014398509481984 > 0.
+        (
+            Vec3::new(57_538_053.88918138, 95_688_990.96775067, 5.0),
+            111_655_768.4930815,
+        ),
+        (
+            Vec3::new(det::powi(2.0, 600), 0.0, 5.0),
+            det::powi(2.0, 601),
+        ),
+    ] {
+        assert!(!form::sphere_boundary_clearance(
+            &Extent3d::from_point(vertex),
+            pole,
+            tolerance,
+            rounding,
+        ));
+    }
+    // Squared subnormal distances underflow; the shared absolute error still prevents a proof.
+    let tiny = Extent3d::from_point(Vec3::new(det::powi(2.0, -600), 0.0, 0.0));
+    assert!(!form::sphere_boundary_clearance(
+        &tiny,
+        Vec3::ZERO,
+        det::powi(2.0, -601),
+        crate::nurbs::math::gamma(64) * det::powi(2.0, -610),
+    ));
+}
+
+#[test]
+fn sphere_boundary_clearance_accounts_for_radius_rounding_after_translation() {
+    use crate::geom::certified::{next_down, next_up};
+    use crate::geom::extent3d::Extent3d;
+    for origin in [
+        Vec3::ZERO,
+        Vec3::new(1.0, 2.0, 3.0),
+        Vec3::new(1e9, -1e9, 1e9),
+    ] {
+        for radius in [next_down(5.0), 5.0, next_up(5.0)] {
+            let rounding = crate::nurbs::math::gamma(64) * (origin.len() + radius);
+            for sign in [-1.0, 1.0] {
+                let pole = origin + Vec3::new(0.0, 0.0, sign * radius);
+                for tolerance in [0.1, 0.125] {
+                    for d in [next_down(tolerance), tolerance, next_up(tolerance)] {
+                        let vertex = origin + Vec3::new(d, 0.0, sign * 5.0);
+                        assert!(!form::sphere_boundary_clearance(
+                            &Extent3d::from_point(vertex),
+                            pole,
+                            tolerance,
+                            rounding,
+                        ));
+                    }
+                    let clear = origin + Vec3::new(tolerance + 1e-3, 0.0, sign * 5.0);
+                    assert!(form::sphere_boundary_clearance(
+                        &Extent3d::from_point(clear),
+                        pole,
+                        tolerance,
+                        rounding,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sphere_boundary_clearance_uses_the_nearest_box_point_and_refuses_invalid_data() {
+    use crate::geom::extent3d::Extent3d;
+    let pole = Vec3::new(0.0, 0.0, 5.0);
+    let near = Extent3d::from_points(Vec3::new(0.05, -1.0, 4.0), Vec3::new(10.0, 1.0, 6.0));
+    let far = Extent3d::from_points(Vec3::new(0.2, -1.0, 4.0), Vec3::new(10.0, 1.0, 6.0));
+    assert!(!form::sphere_boundary_clearance(&near, pole, 0.1, 0.0));
+    assert!(form::sphere_boundary_clearance(&far, pole, 0.1, 0.0));
+    assert!(!form::sphere_boundary_clearance(
+        &far,
+        pole,
+        f64::MAX,
+        f64::MAX
+    ));
+    for bounds in [
+        Extent3d::new(),
+        Extent3d::from_point(Vec3::new(f64::NAN, 0.0, 0.0)),
+        Extent3d::from_point(Vec3::new(f64::INFINITY, 0.0, 0.0)),
+    ] {
+        assert!(!form::sphere_boundary_clearance(&bounds, pole, 0.1, 0.0));
+    }
+    for invalid in [f64::NAN, f64::INFINITY, -1.0] {
+        assert!(!form::sphere_boundary_clearance(&far, pole, invalid, 0.0));
+        assert!(!form::sphere_boundary_clearance(&far, pole, 0.1, invalid));
+    }
+    assert!(!form::sphere_boundary_clearance(
+        &far,
+        Vec3::new(f64::NAN, 0.0, 5.0),
+        0.1,
+        0.0
+    ));
+}
+
 fn line(a: Vec3, b: Vec3) -> EvalCurve {
     EvalCurve::new(
         1,
@@ -2879,4 +3090,54 @@ fn a_foot_is_where_the_point_lies_off_the_surface_along_its_normal() {
         cylinder.is_foot(uv, q + n * 3.0 + t * 0.5, 1e-9),
         Some(false)
     );
+}
+
+/// The 3-4-5 pole coincidence is an arithmetic event. Enlarging a modeling tolerance
+/// must not turn a nearby rim into an exactly coincident one, including far from the origin.
+#[test]
+fn sphere_frame_witness_does_not_grow_with_modelling_tolerance() {
+    for origin in [[0.0; 3], [1e6, -1e6, 1e6], [1e9, -1e9, 1e9]] {
+        let support = Frame {
+            origin,
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let tilted = Frame {
+            x_axis: [0.8, 0.0, -0.6],
+            ..support.clone()
+        };
+        let rims: Vec<_> = [-4.0, 4.0]
+            .into_iter()
+            .map(|z| Curve::Circle {
+                frame: Frame {
+                    origin: [origin[0], origin[1], origin[2] + z],
+                    ..support.clone()
+                },
+                radius: 3.0,
+            })
+            .collect();
+        for tolerance in [2e-6, 2e-5, 2e-4] {
+            let edges: Vec<_> = rims
+                .iter()
+                .map(|curve| (curve, [0.0, TAU], tolerance))
+                .collect();
+            assert_eq!(
+                form::sphere_frame(&tilted, 5.0, &support, 3.0, &edges, &edges, &[]),
+                support
+            );
+            for delta in [-1e-3, 1e-3, -1e-6, 1e-6, -1e-8, 1e-8] {
+                let angle = det::asin(0.6) + delta;
+                let (sin, cos) = det::sin_cos(angle);
+                let near = Frame {
+                    x_axis: [cos, 0.0, -sin],
+                    ..support.clone()
+                };
+                assert_eq!(
+                    form::sphere_frame(&near, 5.0, &support, 3.0, &edges, &edges, &[]),
+                    near,
+                    "origin {origin:?}, delta {delta}, tolerance {tolerance}"
+                );
+            }
+        }
+    }
 }
