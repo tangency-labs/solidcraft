@@ -2054,20 +2054,38 @@ fn an_included_s_shaped_edge_keeps_its_height_over_the_sketch() {
 
 /// The rim is one whole circle once the pocket is gone, and its projection becomes that circle. An
 /// older design can hold an arc under a numbered name although its rim was whole all along, and
-/// keeps it (`numbered_arc_projections_keep_the_pieces_that_an_offset_uses`); this arc was a piece.
+/// keeps it (`numbered_arc_projections_keep_the_pieces_that_an_offset_uses`); this arc was a piece,
+/// which its link says: from the start, and in an older design, whose link did not say it or had no
+/// name yet, from when its sketch is saved again.
 #[test]
 fn a_projected_arc_becomes_the_whole_rim_when_the_pocket_over_it_goes() {
-    for edited in [false, true] {
-        let mut s = disc_with_a_pocket_over_its_rim(false);
+    for (left_out, edited) in [(&[][..], false), (&[][..], true), (&["numbered_piece"][..], true), (&["numbered_piece", "edge_name"][..], true)] {
+        let made = disc_with_a_pocket_over_its_rim(false);
+        assert!(rim_link(&made).numbered_piece);
+        let mut saved: Value = serde_json::from_str(&made.doc.to_json()).unwrap();
+        let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+        let link = rim.pointer_mut("/sketch/links/0").and_then(Value::as_object_mut).unwrap();
+        link.retain(|key, _| !left_out.contains(&key.as_str()));
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        assert_eq!(rim_link(&s).numbered_piece, left_out.is_empty());
         if edited {
             edit_rim(&mut s);
         }
-        assert!(matches!(rim_curve(&s), solidcraft_sketch::LinkGeom::Arc { .. }), "{:?}", rim_curve(&s));
-        assert!(rim_link(&s).edge_name.is_some_and(|name| name.contains("top#")), "the top's pieces are numbered");
+        let link = rim_link(&s);
+        assert!(link.numbered_piece && link.edge_name.is_some_and(|name| name.contains("top#")), "{left_out:?}");
+        let whole = |s: &Session| {
+            let curve = rim_curve(s);
+            let solidcraft_sketch::LinkGeom::Circle(c, r) = curve else { panic!("the whole rim, {left_out:?} {edited}: {curve:?}") };
+            assert!(c.len() < 1e-7 && (r - 50.0).abs() < 1e-7, "{c:?} {r}");
+        };
+        let (x, y) = ((6400f64 / 3.0).sqrt(), (1100f64 / 3.0).sqrt());
+        rim_is_the_arc_to(&s, x, y);
         run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
-        let curve = rim_curve(&s);
-        let solidcraft_sketch::LinkGeom::Circle(c, r) = curve else { panic!("the whole rim, edited {edited}: {curve:?}") };
-        assert!(c.len() < 1e-7 && (r - 50.0).abs() < 1e-7, "{c:?} {r}");
+        whole(&s);
+        run(&mut s, "edit.undo", json!({}));
+        rim_is_the_arc_to(&s, x, y);
+        run(&mut s, "edit.redo", json!({}));
+        whole(&s);
     }
 }
 

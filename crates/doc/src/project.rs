@@ -3029,6 +3029,13 @@ pub fn resolved_edge_name(st: &ModelState, r: &Resolved) -> Option<String> {
     crate::naming::edge_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
 }
 
+/// Whether the edge name `name` holds a face told apart from others by a number (`F2:top#2`). An
+/// edge link keeps that the body had that piece when it was read ([`solidcraft_sketch::Link::numbered_piece`]).
+pub fn names_numbered_piece(name: &str) -> bool {
+    use crate::persistent_name::{EdgeName, Suffix};
+    EdgeName::parse(name).is_ok_and(|edge| edge.faces.iter().any(|face| face.suffixes.iter().any(|s| matches!(s, Suffix::Numbered(_)))))
+}
+
 /// The persistent name of the vertex a `Vertex` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose vertices have no names.
 pub fn resolved_vertex_name(st: &ModelState, r: &Resolved) -> Option<String> {
@@ -4219,7 +4226,11 @@ pub(crate) fn refresh_sketch_links_with(
         let mut keep_numbered_pick = false;
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
             let found = locate_named_edge(st, l.kind, body, name, *at);
-            if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
+            if l.kind == LinkKind::Project
+                && relative.is_none()
+                && !l.numbered_piece
+                && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point)
+            {
                 recovered_rim = recover_projected_numbered_arc(doc, st, plane, sk, l)
                     .or_else(|| recover_old_extruded_rim(doc, st, plane, sk, l, &source))
                     .map(|(edge, arc)| (edge, Some(arc)));
@@ -4251,8 +4262,8 @@ pub(crate) fn refresh_sketch_links_with(
                 {
                     hit.edge = edge;
                 }
-                // Recovery depends on the exact saved point, not the display chord's
-                // nearest point. Keep the old name and its evidence through edits.
+                // Recovery depends on the saved point. Keep the old name and its evidence
+                // through edits.
                 keep_numbered_pick = l.kind == LinkKind::Project
                     && relative.is_none()
                     && st
@@ -4263,6 +4274,11 @@ pub(crate) fn refresh_sketch_links_with(
                 named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
             }
         }
+        // The body has the numbered piece the link names: its number is no older build's.
+        let on_numbered_piece = l.edge_name.as_deref().filter(|name| names_numbered_piece(name)).is_some_and(|name| {
+            let found = named_edge.as_ref().and_then(|(body, index, ..)| Some((st.body(body)?, *index)));
+            found.is_some_and(|(body, index)| crate::naming::edge_name_index(body).find_exact(name) == Some(index))
+        });
         let (recovered_edge, recovered_arc) = recovered_rim.map_or((None, None), |(edge, arc)| (Some(edge), arc));
         // A vertex the link keeps by name is that vertex of its body, wherever it went. When no
         // vertex has the name any more no other vertex is taken for it: the sketch fails.
@@ -4392,7 +4408,9 @@ pub(crate) fn refresh_sketch_links_with(
                     link.vertex_name = Some(name);
                 }
                 let saved_arc = recovered_arc.or_else(|| match &named_edge {
-                    Some((_, _, at, true)) if relative.is_none() && l.kind == LinkKind::Project => saved_numbered_arc(st, plane, sk, l, *at, &r),
+                    Some((_, _, at, true)) if relative.is_none() && l.kind == LinkKind::Project && !l.numbered_piece => {
+                        saved_numbered_arc(st, plane, sk, l, *at, &r)
+                    }
                     _ => None,
                 });
                 // A source that turned or moved within the sketch plane since the link was read
@@ -4403,9 +4421,12 @@ pub(crate) fn refresh_sketch_links_with(
                     in_plane_motion(&seen, now, sketch_plane)
                 });
                 let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
-                    // Retain the arc's saved pick. The resolved point is on the display polyline.
+                    // Retain the arc's saved pick.
                     if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
+                    }
+                    if on_numbered_piece && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id) {
+                        link.numbered_piece = true;
                     }
                     // What is stored from here on was read with the planes as they are now. A link
                     // without the digest keeps reading by its number.
@@ -4472,6 +4493,7 @@ pub(crate) fn refresh_sketch_links_with(
                 if let Some(name) = new_edge_name
                     && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
                 {
+                    link.numbered_piece = names_numbered_piece(&name);
                     link.edge_name = Some(name);
                 }
                 match updated {
