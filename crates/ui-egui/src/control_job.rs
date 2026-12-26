@@ -2657,7 +2657,11 @@ impl SolveApp {
         saved_events: Vec<crate::control::BackgroundSavedEvent>,
         saved_recent_paths: Vec<String>,
         revoked_plugins: Vec<String>,
+        starred_look: bool,
     ) {
+        if starred_look {
+            crate::render_workspace::library::favorites_changed(self);
+        }
         if !saved_events.is_empty() || !saved_recent_paths.is_empty() {
             crate::control::post_background_saved(self, saved_events, saved_recent_paths);
         }
@@ -2699,11 +2703,12 @@ impl SolveApp {
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
         let mut check_idle_release = false;
-        let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
+        let (saved_events, saved_recent_paths, revoked_plugins, starred_look) = {
+            let SolveApp { docs, preferences, library_places, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
+                library_places,
                 policy,
                 keymap,
                 viewport_dark,
@@ -2721,6 +2726,7 @@ impl SolveApp {
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                starred_look: false,
                 read_answers: None,
             };
             for slot in docs.background_mut() {
@@ -2911,9 +2917,9 @@ impl SolveApp {
                 bg.read_answers = None;
                 let _ = job.req.reply.send(reply);
             }
-            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.starred_look)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, starred_look);
         if check_idle_release {
             crate::documents::release_idle_background_forms(self);
         }
@@ -2974,11 +2980,12 @@ impl SolveApp {
         let mut check_idle_release = false;
         // A request waits for its design's checks: a frame looks at them again soon.
         let mut checks_running = false;
-        let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
+        let (saved_events, saved_recent_paths, revoked_plugins, starred_look) = {
+            let SolveApp { docs, preferences, library_places, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
+                library_places,
                 policy,
                 keymap,
                 viewport_dark,
@@ -2996,6 +3003,7 @@ impl SolveApp {
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                starred_look: false,
                 read_answers: None,
             };
             'slots: for slot in docs.background_mut() {
@@ -3090,9 +3098,9 @@ impl SolveApp {
                     }
                 }
             }
-            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.starred_look)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, starred_look);
         if check_idle_release {
             crate::documents::release_idle_background_forms(self);
         }
@@ -3123,8 +3131,8 @@ impl SolveApp {
         let apply_off_thread = self.apply_off_thread;
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
-        let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+        let (saved_events, saved_recent_paths, revoked_plugins, starred_look) = {
+            let SolveApp { docs, preferences, library_places, policy, keymap, help, plugins, .. } = self;
             let Some(slot) = docs.slot_for_tab_mut(tab_id) else {
                 let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
                 return;
@@ -3143,6 +3151,7 @@ impl SolveApp {
             req.started.store(true, Ordering::Relaxed);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
+                library_places,
                 policy,
                 keymap,
                 viewport_dark,
@@ -3160,6 +3169,7 @@ impl SolveApp {
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                starred_look: false,
                 read_answers: None,
             };
             if let Some(req) = offload_background_chat_control(
@@ -3175,9 +3185,9 @@ impl SolveApp {
                 let reply = crate::control::handle_background_slot(slot, &mut bg, None, &req);
                 let _ = req.reply.send(reply);
             }
-            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.starred_look)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, starred_look);
         crate::documents::release_background_forms_for_tab(self, tab_id);
         ctx.request_repaint();
     }
@@ -3474,6 +3484,9 @@ fn offload_background_chat_control(
     #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<ControlRequest> {
     crate::plugins::apply_policy(&mut slot.session, bg.preferences);
+    // A plugin reads them on a copy of the session.
+    crate::library_picks::sync(&mut slot.session, bg.preferences);
+    crate::library_places::give(&mut slot.session, bg.library_places);
     if cfg!(not(target_arch = "wasm32"))
         && matches!(req.method.as_str(), "engine.execute" | "command")
         && let Some((command, params)) = executed(&req.params)
