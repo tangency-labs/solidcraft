@@ -120,6 +120,13 @@ receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File �
 STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
 writes the file, with the same model and PMI: only the schema identifier and year it declares change.
 
+SolidCraft's own writer writes hidden bodies to STEP too, marked hidden: a program that reads the
+mark, SolidCraft included, opens them hidden. The status line says how many there are, and so does
+`hidden_in_file` in the reply of `file.export_step`. To leave them out, turn on File › Export › Visible
+bodies only, or pass `"visible_only": true`. In a file with components, a body is hidden when it is
+hidden in every placement of its component; hidden in some of them only, it is written shown and
+named in a warning.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with

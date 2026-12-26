@@ -1304,6 +1304,11 @@ pub struct ExportResult {
     /// Bodies that could not be meshed and were skipped in the export (#18780).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
+    /// STEP, written by SolidCraft: how many bodies the file has hidden, as the view hides them. A
+    /// component's body counts once, and only when it is hidden in every placement of the
+    /// component. Left out when there are none; `visible_only` leaves the bodies themselves out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_in_file: Option<usize>,
     /// STL, OBJ and 3MF: a warning for each face the mesh path left short of its smallest angle
     /// or chord tolerance (and each edge whose sampling stopped off it), led by its body's name.
     /// With `lay_on_print_faces`, also one for each body that has a print face but was written
@@ -2157,6 +2162,10 @@ pub struct OpenedFile {
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
+    /// STEP only: what else the file holds that the import did not use, by kind, as
+    /// `file.insert_step` lists it. Only when there is some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_used: Vec<super::insert_step::NotUsed>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.

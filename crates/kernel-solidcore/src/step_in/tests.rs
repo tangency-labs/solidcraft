@@ -16,6 +16,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             tree: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
+            not_used: Vec::new(),
             schema: String::new(),
             system: String::new(),
             preprocessor: String::new(),
@@ -3493,6 +3494,7 @@ fn part_jobs(body: &Body, placements: &[M4]) -> (Vec<checks::Job>, checks::Heals
         instances: placements.iter().map(|m| (7, *m)).collect(),
         paints: checks::Paints::default(),
         uses: [(7, placements.len())].into_iter().collect(),
+        looks: HashMap::new(),
     };
     (jobs, heals)
 }
@@ -10196,6 +10198,21 @@ fn a_part_checked_once_heals_every_instance() {
     assert_eq!(issues[0].kind, IssueKind::Repaired);
 }
 
+/// #40822 review: a healed part is dressed at each of its places as the body read there: in the
+/// colour of the part that place is of, not all of them in the first one's.
+#[test]
+fn a_healed_part_keeps_the_colour_of_each_part_that_shares_it() {
+    let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let at = [IDENTITY, translation([20.0, 0.0, 0.0]), translation([40.0, 0.0, 0.0])];
+    let (jobs, mut heals) = part_jobs(&hair_step_body(3e-4, 1e-3), &at);
+    heals.paints.colors = [(60, red), (80, blue)].into();
+    heals.looks = [(0, 60), (1, 80)].into();
+    let checks = ImportChecks::start(jobs, heals, 2, None);
+    checks.wait().expect("ended");
+    let healed = checks.heals().expect("healed");
+    assert_eq!(healed.bodies().iter().map(|b| b.body.color()).collect::<Vec<_>>(), [Some(red), Some(blue), None]);
+}
+
 /// #17689: the heal in the import's checks is the same whatever the number of threads: the same
 /// bodies healed, the same digest, and the same notes and warnings in the same order.
 #[test]
@@ -11924,6 +11941,7 @@ fn a_mapped_item_placed_by_an_operator_with_skew_axes_is_placed_on_their_orthono
         let placed = &boxes[2];
         assert!(placed.min.dist(Vec3::new(60.0, 0.0, 0.0)) < 1e-6, "{op}: {placed:?}");
         assert!(placed.max.dist(Vec3::new(60.0 + size[0], size[1], size[2])) < 1e-6, "{op}: {placed:?}");
+        assert_eq!(imp.not_used, [], "{op}: it placed the cube");
     }
 }
 
@@ -14081,7 +14099,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI4corrupt".to_vec();
+            *bytes = b"SCSTEPI5corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
@@ -14843,6 +14861,190 @@ fn index_walks_the_entities_in_id_order() {
     rd.index();
     assert_eq!(rd.styled_items.len(), 2);
     assert_eq!(rd.colors.get(&5), Some(&[1.0, 0.0, 0.0]));
+}
+
+/// A cube (`#101`) in the representation `#60` with `styles`, read. The cube's records end at
+/// #511.
+fn styled_cube(styles: &str) -> crate::ImportedBody {
+    let rep = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+    let units = context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    let imp = step_import(&format!("{HEAD}{}{units}{rep}{styles}{TAIL}", cube_entities())).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    imp.bodies.into_iter().next().unwrap()
+}
+
+/// The records of a surface style of colour `rgb` that `#id` gives `item`: an over-riding one when
+/// `over` is the style it names. `more` goes into the side style (`,#90`).
+fn surface_style(id: u64, item: u64, over: Option<u64>, rgb: &str, more: &str) -> String {
+    let [a, b, c, d, e, f, g] = [1, 2, 3, 4, 5, 6, 7].map(|i| id + i);
+    let styled = match over {
+        Some(over) => format!("OVER_RIDING_STYLED_ITEM('',(#{a}),#{item},#{over})"),
+        None => format!("STYLED_ITEM('',(#{a}),#{item})"),
+    };
+    format!(
+        "#{id}={styled};\n#{a}=PRESENTATION_STYLE_ASSIGNMENT((#{b}));\n#{b}=SURFACE_STYLE_USAGE(.BOTH.,#{c});\n#{c}=SURFACE_SIDE_STYLE('',(#{d}{more}));\n#{d}=SURFACE_STYLE_FILL_AREA(#{e});\n#{e}=FILL_AREA_STYLE('',(#{f}));\n#{f}=FILL_AREA_STYLE_COLOUR('',#{g});\n#{g}=COLOUR_RGB('{rgb}',{rgb});\n"
+    )
+}
+
+const RED: &str = "1.,0.,0.";
+const BLUE: &str = "0.,0.,1.";
+const GREEN: &str = "0.,1.,0.";
+
+/// #40822: a style that over-rides another one on the same item replaces it, whichever of the two
+/// has the lower record number: its colour, its name and its transparency. A chain ends at its
+/// last style, a line's style replaces no surface colour, and styles that name each other in a
+/// ring leave the item one of theirs.
+#[test]
+fn an_over_riding_style_replaces_the_one_it_names_in_any_order() {
+    let look = |styles: &str| {
+        let body = styled_cube(styles);
+        let paint = body.body.paint().unwrap();
+        (body.color.unwrap(), paint.name.clone().unwrap(), paint.opacity)
+    };
+    let (red, blue, green) =
+        (([1.0, 0.0, 0.0], RED.to_string(), 1.0), ([0.0, 0.0, 1.0], BLUE.to_string(), 1.0), ([0.0, 1.0, 0.0], GREEN.to_string(), 1.0));
+    // Blue over red with the higher number, then with the lower one.
+    assert_eq!(look(&(surface_style(600, 101, None, RED, "") + &surface_style(620, 101, Some(600), BLUE, ""))), blue);
+    assert_eq!(look(&(surface_style(620, 101, None, RED, "") + &surface_style(600, 101, Some(620), BLUE, ""))), blue);
+    // The replaced style's transparency goes with it.
+    let glass = "#90=SURFACE_STYLE_TRANSPARENT(0.5);\n";
+    assert_eq!(look(&format!("{glass}{}{}", surface_style(600, 101, None, RED, ",#90"), surface_style(620, 101, Some(600), BLUE, ""))), blue);
+    // Three in a chain, the last one in the middle of the numbers.
+    let chain =
+        surface_style(640, 101, None, RED, "") + &surface_style(600, 101, Some(640), BLUE, "") + &surface_style(620, 101, Some(600), GREEN, "");
+    assert_eq!(look(&chain), green);
+    // A line's colour over the surface's, and a colour over that.
+    let line = "#90=OVER_RIDING_STYLED_ITEM('',(#91),#101,#600);\n#91=PRESENTATION_STYLE_ASSIGNMENT((#92));\n#92=CURVE_STYLE('',$,$,#607);\n";
+    assert_eq!(look(&(surface_style(600, 101, None, RED, "") + line)), red);
+    assert_eq!(look(&(surface_style(600, 101, None, RED, "") + line + &surface_style(620, 101, Some(90), BLUE, ""))), blue);
+    // Rings: a style that names itself, and two that name each other.
+    assert_eq!(look(&surface_style(600, 101, Some(600), RED, "")), red);
+    assert_eq!(look(&(surface_style(600, 101, Some(620), RED, "") + &surface_style(620, 101, Some(600), BLUE, ""))), red);
+}
+
+/// #40822: a face's colour wins over its body's, whichever style comes first and names which, and
+/// a body's over the colour of its part, a style on the part's representation or on one linked to
+/// it; a body without a colour has its part's, with its transparency.
+#[test]
+fn a_face_colour_wins_over_the_body_and_a_body_colour_over_the_part() {
+    let cube = cube_entities();
+    let face: u64 = cube.lines().find(|l| l.contains("=ADVANCED_FACE(")).and_then(|l| l.strip_prefix('#')?.split('=').next()?.parse().ok()).unwrap();
+    let look = |styles: &str| {
+        let body = styled_cube(styles);
+        let faces: Vec<_> = body.body.paint().unwrap().faces.iter().map(|f| f.color).collect();
+        (body.color, faces)
+    };
+    let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    // The face's style over-rides the body's: the body keeps its own on the other faces.
+    for (body, over) in [(600, 620), (620, 600)] {
+        let styles = surface_style(body, 101, None, RED, "") + &surface_style(over, face, Some(body), BLUE, "");
+        assert_eq!(look(&styles), (Some(red), vec![blue]), "face style #{over} over body style #{body}");
+    }
+    let linked = "#61=SHAPE_REPRESENTATION('',(),#20);\n#62=SHAPE_REPRESENTATION_RELATIONSHIP('','',#61,#60);\n";
+    for part in [60, 61] {
+        for (body, whole) in [(600, 620), (620, 600)] {
+            let styles = format!("{linked}{}{}", surface_style(body, 101, None, RED, ""), surface_style(whole, part, None, BLUE, ""));
+            assert_eq!(look(&styles), (Some(red), vec![]), "body style #{body}, part style #{whole} on #{part}");
+        }
+        let glass = styled_cube(&format!("{linked}#90=SURFACE_STYLE_TRANSPARENT(0.5);\n{}", surface_style(600, part, None, BLUE, ",#90")));
+        let paint = glass.body.paint().unwrap();
+        assert_eq!((glass.color, paint.opacity, paint.name.as_deref()), (Some(blue), 0.5, Some(BLUE)), "the part's colour on #{part}");
+    }
+}
+
+/// The bodies of the cube (`#101`) with the products, shapes and styles of `records`, each with its
+/// part, its colour and that colour's name and opacity.
+fn part_looks(records: &str) -> Vec<(String, Option<String>, f32)> {
+    let units = context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    let imp = step_import(&format!("{HEAD}{}{units}{MATERIAL_UNITS}{records}{TAIL}", cube_entities())).unwrap();
+    let look = |b: &crate::ImportedBody| {
+        let paint = b.body.paint();
+        let name = paint.and_then(|p| p.name.clone());
+        assert_eq!((b.color, name.is_some()), (b.body.color(), b.color.is_some()), "{:?}", b.path);
+        (b.path.last().cloned().unwrap_or_default(), name, paint.map_or(1.0, |p| p.opacity))
+    };
+    imp.bodies.iter().map(look).collect()
+}
+
+/// #40822 review: two parts whose shapes share one body each show it in their own part's colour,
+/// with its name and transparency, and a third part without a colour shows it in none. So it is
+/// where each part's representation lists the body and where a relationship links it to the body's
+/// one. A colour of the body itself, or of the representation that lists it, is every part's.
+#[test]
+fn parts_sharing_a_body_each_give_it_their_own_colour() {
+    let parts = product(50, "Red") + &product(70, "Blue") + &product(90, "Plain");
+    let listed = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#80=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n\
+        #99=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+    let linked = "#60=SHAPE_REPRESENTATION('',(),#20);\n#80=SHAPE_REPRESENTATION('',(),#20);\n#99=SHAPE_REPRESENTATION('',(),#20);\n\
+        #700=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#701=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#700);\n\
+        #702=SHAPE_REPRESENTATION_RELATIONSHIP('','',#80,#700);\n#703=SHAPE_REPRESENTATION_RELATIONSHIP('','',#700,#99);\n";
+    let owned = "#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n#81=SHAPE_DEFINITION_REPRESENTATION(#74,#80);\n#98=SHAPE_DEFINITION_REPRESENTATION(#94,#99);\n\
+        #790=SURFACE_STYLE_TRANSPARENT(0.5);\n";
+    let styles = surface_style(600, 60, None, RED, "") + &surface_style(620, 80, None, BLUE, ",#790");
+    let look = |part: &str, name: Option<&str>, opacity: f32| (part.to_string(), name.map(str::to_string), opacity);
+    for (what, shapes) in [("listed", listed), ("linked", linked)] {
+        let file = format!("{parts}{shapes}{owned}{styles}");
+        assert_eq!(part_looks(&file), [look("Red", Some(RED), 1.0), look("Blue", Some(BLUE), 0.5), look("Plain", None, 1.0)], "{what}");
+        let own = part_looks(&(file + &surface_style(640, 101, None, GREEN, "")));
+        assert_eq!(own, ["Red", "Blue", "Plain"].map(|part| look(part, Some(GREEN), 1.0)), "{what}: the body's own colour");
+    }
+    let nearer = part_looks(&format!("{parts}{linked}{owned}{styles}{}", surface_style(640, 700, None, GREEN, "")));
+    assert_eq!(nearer, ["Red", "Blue", "Plain"].map(|part| look(part, Some(GREEN), 1.0)), "the colour of the representation that lists it");
+}
+
+/// #40822 review: a part's colour reaches a body its shape places by a mapped item (the shape #60
+/// maps #63, which lists the cube), and two parts that map one body each give it their own colour.
+/// The colour nearer to the body wins: the mapped representation's over the mapped item's, and that
+/// over the part's.
+#[test]
+fn a_parts_colour_reaches_a_body_it_maps() {
+    let shape = |rep: u64, pds: u64| {
+        let (item, sdr) = (rep + 1, rep + 2);
+        format!(
+            "#{rep}=SHAPE_REPRESENTATION('',(#{item},#65),#20);\n#{item}=MAPPED_ITEM('',#64,#65);\n#{sdr}=SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep});\n"
+        )
+    };
+    let mapped = "#63=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n#64=REPRESENTATION_MAP(#65,#63);\n\
+        #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n#790=SURFACE_STYLE_TRANSPARENT(0.5);\n";
+    let look = |part: &str, name: &str, opacity: f32| (part.to_string(), Some(name.to_string()), opacity);
+    let one = format!("{}{}{mapped}{}", product(50, "Plate"), shape(60, 54), surface_style(600, 60, None, RED, ",#790"));
+    assert_eq!(part_looks(&one), [look("Plate", RED, 0.5)]);
+    let placed = one + &surface_style(620, 61, None, BLUE, "");
+    assert_eq!(part_looks(&placed), [look("Plate", BLUE, 1.0)], "the mapped item's colour");
+    assert_eq!(part_looks(&(placed + &surface_style(640, 63, None, GREEN, ""))), [look("Plate", GREEN, 1.0)], "the mapped shape's colour");
+    let two = format!(
+        "{}{}{}{}{mapped}{}{}",
+        product(50, "Red"),
+        product(70, "Blue"),
+        shape(60, 54),
+        shape(80, 74),
+        surface_style(600, 60, None, RED, ""),
+        surface_style(620, 80, None, BLUE, "")
+    );
+    assert_eq!(part_looks(&two), [look("Red", RED, 1.0), look("Blue", BLUE, 1.0)]);
+    // A frame that maps the shape of another part, the bolt: that part's colour, on its own
+    // representation #80 linked to the shape, is nearer than the frame's.
+    let frame = format!("{}{}{}{mapped}{}", product(50, "Frame"), product(70, "Bolt"), shape(60, 54), surface_style(600, 60, None, RED, ""));
+    let bolt = "#80=SHAPE_REPRESENTATION('',(#65),#20);\n#81=SHAPE_DEFINITION_REPRESENTATION(#74,#80);\n#82=SHAPE_REPRESENTATION_RELATIONSHIP('','',#80,#63);\n";
+    let bolts = |file: String| part_looks(&file).into_iter().map(|(_, name, _)| name).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(bolts(format!("{frame}{bolt}")), [Some(RED.to_string())].into(), "the frame's colour");
+    let own = format!("{frame}{bolt}{}", surface_style(620, 80, None, BLUE, ""));
+    assert_eq!(bolts(own), [Some(BLUE.to_string())].into(), "the bolt's own colour");
+}
+
+/// #40822: `INVISIBILITY` on a style ends with a style that over-rides it on the same item, unless
+/// the over-riding one is invisible too; a face's style leaves its body hidden.
+#[test]
+fn an_over_riding_style_shows_the_body_the_replaced_one_hid() {
+    let hidden =
+        |over: &str, named: &str| styled_cube(&format!("{}{over}#90=INVISIBILITY(({named}));\n", surface_style(600, 101, None, RED, ""))).hidden;
+    let null = "#80=PRESENTATION_STYLE_ASSIGNMENT((NULL_STYLE(.NULL.)));\n#70=OVER_RIDING_STYLED_ITEM('',(#80),#101,#600);\n";
+    assert!(hidden("", "#600"));
+    assert!(!hidden(null, "#600"));
+    assert!(hidden(null, "#70") && hidden(null, "#600,#70"));
+    let cube = cube_entities();
+    let face = cube.lines().find(|l| l.contains("=ADVANCED_FACE(")).and_then(|l| l.strip_prefix('#')?.split('=').next()?.parse().ok()).unwrap();
+    assert!(hidden(&surface_style(620, face, Some(600), BLUE, ""), "#600"));
 }
 
 /// Time of a STEP file's structure read less its parse (the index walk and what follows it), on

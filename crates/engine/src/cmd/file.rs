@@ -35,7 +35,7 @@ use crate::schema::file::{
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
-use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, SurfaceBody};
+use crate::schema::insert_step::{InsertStepParams, NotUsed, StepImportHeader, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
 use crate::schema::save::{
     PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams, SaveResult, SignedSave,
@@ -98,7 +98,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "units?: for an STL or OBJ file (see file.insert_mesh); ",
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
-            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, datums, tolerances, not_read?}); ",
+            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, datums, tolerances, not_read?}, and not_used?: what else the file holds that was not used); ",
             "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
@@ -142,7 +142,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_STEP_CONTRACT)
         .output(output_schema_for::<crate::schema::insert_step::InsertPartResult>)
         .params(concat!(
-            "path: STEP, IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
+            "path: STEP, IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid), not_used?: [{kind, name, count, records?, more_records?}] what else a STEP file holds that the import did not use, by kind (joints, hole features, wire harness segments, PMI items without `pmi: true`, ...; no warning; omitted when there is none); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -963,6 +963,7 @@ fn add_read_step(
     // The file's layers, by body, become folders.
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
     let surface_bodies = surfaced_bodies(&sf.import, &body_names);
+    let not_used = not_used(&sf.import, options.pmi);
     // And the physical materials it states become theirs.
     let materials: Vec<Option<solidcraft_kernel::FileMaterial>> = sf.import.bodies.iter().map(|b| b.material.clone()).collect();
     // With `pmi`, the STEP text its records are read from and the names the bodies are given.
@@ -1026,6 +1027,7 @@ fn add_read_step(
         split_root: None,
         split_files: None,
         surface_bodies,
+        not_used,
         step_import: matches!(options.reader, solidcraft_io::StepReader::SolidCraft).then(|| StepImportHeader {
             file_name: sf.import.file_name.clone(),
             time_stamp: sf.import.time_stamp.clone(),
@@ -1040,6 +1042,42 @@ fn add_read_step(
         pmi,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+}
+
+/// What the file holds that `import` did not use, as a reply lists it. With `pmi` the PMI is not
+/// in it: it was read, and the reply's `pmi` lists each item that could not be.
+fn not_used(import: &solidcraft_kernel::StepImport, pmi: bool) -> Vec<NotUsed> {
+    use solidcraft_kernel::NotUsedKind;
+    let name = |kind| match kind {
+        NotUsedKind::Joint => "joints",
+        NotUsedKind::HoleFeature => "hole features",
+        NotUsedKind::FormFeature => "form features",
+        NotUsedKind::WireHarness => "wire harness segments",
+        NotUsedKind::PlyTable => "ply tables",
+        NotUsedKind::AdditiveSetup => "additive manufacturing setups",
+        NotUsedKind::ProcessPlan => "process plans",
+        NotUsedKind::Requirement => "requirements",
+        NotUsedKind::PointCloud => "point clouds",
+        NotUsedKind::AnalysisModel => "analysis models",
+        NotUsedKind::PlacementColor => "colours of single placements",
+        NotUsedKind::PlacementVisibility => "visibility of single placements",
+        NotUsedKind::SavedView => "saved views",
+        NotUsedKind::Document => "documents",
+        NotUsedKind::Pmi => "PMI items",
+        NotUsedKind::Other => "other records",
+    };
+    import
+        .not_used
+        .iter()
+        .filter(|n| !(pmi && n.kind == NotUsedKind::Pmi))
+        .map(|n| NotUsed {
+            kind: n.kind.id().to_string(),
+            name: name(n.kind).to_string(),
+            count: n.count,
+            records: n.records.clone(),
+            more_records: Some(n.more_records).filter(|more| *more > 0),
+        })
+        .collect()
 }
 
 /// The bodies of `import` that came in as open surfaces because no closed solid could be made of
@@ -1219,6 +1257,7 @@ fn add_rebuilt(
         split_root: None,
         split_files: None,
         surface_bodies: Vec::new(),
+        not_used: Vec::new(),
         step_import: None,
         pmi: None,
     };
@@ -1295,6 +1334,7 @@ fn add_sketches_alone(
         split_root: None,
         split_files: None,
         surface_bodies: Vec::new(),
+        not_used: Vec::new(),
         step_import: None,
         pmi: None,
     };
@@ -2731,6 +2771,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             content_sha256: r.content_sha256,
             import_reused: r.import_reused,
             pmi: r.pmi,
+            not_used: r.not_used,
             history: r.history,
             features_added: r.features_added,
             board_path: r.board_path,
@@ -3433,6 +3474,8 @@ struct ImportedFile {
     import_reused: Option<bool>,
     #[serde(default)]
     pmi: Option<crate::schema::insert_step::PmiRead>,
+    #[serde(default)]
+    not_used: Vec<NotUsed>,
     /// FreeCAD only: the rebuilt history (`features`) or the sketches (`sketches`) came in.
     #[serde(default)]
     history: Option<String>,
@@ -5408,14 +5451,70 @@ fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option
 fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, options: StepAssemblyOptions) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
-    let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+    let mut painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+    let (hidden, partly_hidden) = hide_component_bodies(s, &mut painted);
     let (bytes, mut warnings) =
         solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options))?;
+    warnings.extend(partly_hidden);
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
+    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped).map(|reply| with_hidden(reply, hidden))
+}
+
+/// Marks each of the placed `bodies` of `state` (every one when empty) that the view hides, so a
+/// STEP file has it hidden (#40822), and says how many. `visible_only` leaves them out instead
+/// ([`export_bodies`]).
+fn hide_bodies(s: &Session, state: &mut solidcraft_doc::ModelState, bodies: &[String]) -> usize {
+    let written = |b: &solidcraft_doc::ModelBody| !b.body.is_mesh() && (bodies.is_empty() || bodies.contains(&b.name));
+    let mut hidden = 0;
+    for b in state.bodies.iter_mut().filter(|b| written(b) && !s.body_visible(&b.name)) {
+        b.body = b.body.clone().with_hidden(true);
+        hidden += 1;
+    }
+    hidden
+}
+
+/// [`hide_bodies`] for a STEP assembly of the model `state`, which has a component's body once for
+/// all the component's placements: it is hidden there, and counted, when the view hides it in each
+/// of them. A body hidden in some of them only is written shown and named in the warnings returned.
+fn hide_component_bodies(s: &Session, state: &mut solidcraft_doc::ModelState) -> (usize, Vec<String>) {
+    let (mut hidden, mut warnings) = (0, Vec::new());
+    if s.shows_every_body() {
+        return (hidden, warnings);
+    }
+    let mut paths: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
+    for (component, path, _) in s.doc.placements() {
+        paths.entry(component).or_default().push(path);
+    }
+    let owners = s.doc.model_body_components(state);
+    let names = solidcraft_doc::WorldNames::new(&s.doc, state);
+    let hidden_in = |b: &solidcraft_doc::ModelBody, component: u64| {
+        let paths = paths.get(&component).map(Vec::as_slice).unwrap_or_default();
+        (paths.iter().filter(|path| !s.body_visible(&names.name(&b.name, component, path))).count(), paths.len())
+    };
+    let counts: Vec<(usize, usize)> = state.bodies.iter().zip(owners).map(|(b, component)| hidden_in(b, component)).collect();
+    for (b, (unseen, placed)) in state.bodies.iter_mut().zip(counts).filter(|(b, (unseen, _))| *unseen > 0 && !b.body.is_mesh()) {
+        if unseen == placed {
+            b.body = b.body.clone().with_hidden(true);
+            hidden += 1;
+        } else {
+            let name = &b.name;
+            warnings.push(format!(
+                "{name}: hidden in {unseen} of the {placed} placements of its component: written shown, as the file gives a component's body one visibility"
+            ));
+        }
+    }
+    (hidden, warnings)
+}
+
+/// `reply` with how many bodies the STEP file has hidden, as `hidden_in_file`; left out when it has none.
+fn with_hidden(mut reply: Value, hidden: usize) -> Value {
+    if hidden > 0 {
+        reply["hidden_in_file"] = json!(hidden);
+    }
+    reply
 }
 
 /// The STEP of `bodies`, chosen in a design with components: they keep the components they are
@@ -5479,6 +5578,7 @@ fn export_to_stamped(
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
     let mut warnings = Vec::new();
+    let mut hidden = 0;
     // With Certify Geometry on, the blends are proved before the file is written ([`prove_for_export`]);
     // off, the bodies are written as built.
     let proof_notes = if format == Format::STEP { prove_for_export(s, bodies)? } else { Vec::new() };
@@ -5494,7 +5594,10 @@ fn export_to_stamped(
         // file the design's properties where the format has a place for them.
         let bytes;
         let world = solidcraft_profile::scope("export", "world_state", || s.world_state())?;
-        let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
+        let mut painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
+        if format == Format::STEP {
+            hidden = hide_bodies(s, &mut painted, bodies);
+        }
         let thumbnail = export_thumbnail(s, format, bodies);
         (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
             solidcraft_io::export_with_parts_noted(&painted, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())
@@ -5502,7 +5605,7 @@ fn export_to_stamped(
         bytes
     };
     let (bytes, stamped) = if stamp && format == Format::STEP { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, format, &bytes, warnings, proof_notes, stamped)
+    write_export_reply(path, format, &bytes, warnings, proof_notes, stamped).map(|reply| with_hidden(reply, hidden))
 }
 
 /// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
@@ -6277,7 +6380,8 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         }
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
-        let state = s.doc.painted(&*s.world_state()?);
+        let mut state = s.doc.painted(&*s.world_state()?);
+        let hidden = hide_bodies(s, &mut state, &bodies);
         // The planes as the model is now (RFC 0025: worked out when read), so each dimension
         // writes what it measures on the geometry exported; one whose geometry is gone is listed.
         let mut now = s.doc.annotations.clone();
@@ -6307,7 +6411,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             not_written: report.not_written,
         })
         .map_err(|e| EngineError::Other(e.to_string()))?;
-        return Ok(reply);
+        return Ok(with_hidden(reply, hidden));
     }
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
     if !products && names.is_empty() && !persistent && !s.doc.occurrences.is_empty() {
@@ -6320,7 +6424,8 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
     // a design of one body, built or imported, is the same file either way.
-    let state = s.doc.painted(&*s.world_state()?);
+    let mut state = s.doc.painted(&*s.world_state()?);
+    let hidden = hide_bodies(s, &mut state, &bodies);
     // Opting into saved face names explicitly requests a flat file of all placed bodies.
     if !products && !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
         const LISTED: usize = 8;
@@ -6343,7 +6448,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata, edition)?
     };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
+    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped).map(|reply| with_hidden(reply, hidden))
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
@@ -9653,6 +9758,7 @@ Shape { geometry Box { size 2 2 2 } }",
             let opened = s.execute("doc.open", &json!({"path": sample, "pmi": true})).unwrap();
             assert_eq!((opened["pmi"]["datums"].as_u64(), opened["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{opened}");
             assert_eq!(opened["pmi"]["not_read"].as_array().map(Vec::len), Some(1), "the position tolerance is listed: {opened}");
+            assert!(opened.get("not_used").is_none(), "and nothing of it is listed twice (#39233): {opened}");
             assert!(s.doc.annotations.has_pmi());
             let out = dir.join(file);
             let path = out.to_string_lossy();
@@ -9664,6 +9770,9 @@ Shape { geometry Box { size 2 2 2 } }",
         let mut s = Session::default();
         let opened = s.execute("doc.open", &json!({"path": sample})).unwrap();
         assert!(opened.get("pmi").is_none() && !s.doc.annotations.has_pmi(), "{opened}");
+        // The same six items: two datums, three tolerances and the one that `pmi` lists.
+        let left = opened["not_used"].as_array().unwrap();
+        assert_eq!((left.len(), &left[0]["kind"], &left[0]["count"]), (1, &json!("pmi"), &json!(6)), "{opened}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

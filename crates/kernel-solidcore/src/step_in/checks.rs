@@ -60,6 +60,9 @@ pub(super) struct Heals {
     pub as_read: bool,
     /// Each body of the import, by its index: its item and placement.
     pub instances: Vec<(u64, M4)>,
+    /// What a body of the import, by its index, has its colour from when that is not its item: its
+    /// part's representation or mapped item.
+    pub looks: HashMap<usize, u64>,
     /// The file's colours, for the healed parts' faces.
     pub paints: Paints,
     /// How many bodies place each item (one placed more than once shares its display).
@@ -224,7 +227,7 @@ fn heal_item(jobs: &[Job], outcomes: &[Outcome], item: u64, of: &[usize], heals:
             log::debug!(target: "step", "the healed part of item #{item} could not be placed");
             return ItemHeal::default();
         };
-        let body = super::dress(&heals.paints, body, item, &healed.face_origin);
+        let body = super::dress(&heals.paints, body, item, heals.looks.get(&index).copied().unwrap_or(item), &healed.face_origin);
         let body = match &shown {
             Some((shared, at)) => body.with_display_of(shared.clone(), super::mat_mul(m, &super::placement_inverse(at))),
             None if heals.uses.get(&item).is_some_and(|n| *n > 1) => {

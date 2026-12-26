@@ -231,7 +231,8 @@ pub struct InsertStepKeys {
     pub body_index: Option<usize>,
     /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
     /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
-    /// new annotation plane), as `file.export_step` with `pmi: true` writes it. Default: false.
+    /// new annotation plane), as `file.export_step` with `pmi: true` writes it. With
+    /// `split_to_files` none comes in and `not_used` lists it. Default: false.
     #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub pmi: Option<bool>,
@@ -466,6 +467,11 @@ pub struct StepInserted {
     /// why. Only when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_bodies: Vec<SurfaceBody>,
+    /// What else the STEP file holds that the import did not use, one entry for each kind, in a
+    /// fixed order with `other` last. Only when there is some; a read with `body_index` lists none.
+    /// It is no warning: what came in is as the file has it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_used: Vec<NotUsed>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -488,6 +494,27 @@ pub struct PmiRead {
     /// Each datum, tolerance or dimension of the file not brought in, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_read: Vec<String>,
+}
+
+/// One kind of information a STEP file holds that the import did not use.
+#[derive(Debug, Serialize, serde::Deserialize, JsonSchema)]
+pub struct NotUsed {
+    /// Its id: `joint`, `hole_feature`, `form_feature`, `wire_harness`, `ply_table`,
+    /// `additive_setup`, `process_plan`, `requirement`, `point_cloud`, `analysis_model`,
+    /// `placement_color`, `placement_visibility`, `saved_view`, `document`, `pmi` (not with
+    /// `pmi: true`, which says itself what it did not read, unless the parts were split to files)
+    /// or `other`.
+    pub kind: String,
+    /// The same in plain words, as `hole features`.
+    pub name: String,
+    /// How many there are.
+    pub count: usize,
+    /// The STEP records they are written as, the most frequent first; the first few names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<String>,
+    /// How many record names `records` leaves out, when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_records: Option<usize>,
 }
 
 /// The STEP header fields a split writes into the top-level `.sc` as `step.import`.

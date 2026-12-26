@@ -68,6 +68,39 @@ the face trim, or on an explicit seam edge. Narrow faces such as rounded gear to
 tips therefore stay narrow through the full thickness instead of wrapping around
 the supporting ellipse in the middle.
 
+## What the import did not use
+
+A STEP file can hold more than shapes, names, colours, layers and materials. After an import SolidCraft says which other kinds of information the file has, and how many of each:
+
+| Listed as | Counted |
+|---|---|
+| joints | kinematic pairs, and joints no pair refers to |
+| hole features | holes placed in a part or an assembly, and definitions of holes that are placed nowhere |
+| form features | slots, pockets, bosses, threads and other features |
+| wire harness segments, ply tables, additive manufacturing setups, process plans, point clouds, analysis models | one for each |
+| requirements | products of the category `requirement`, and assignments of a requirement the file does not have as such a product |
+| colours of single placements | placements of a part that have a colour or transparency of their own, each once, also when several faces have one |
+| visibility of single placements | placements that are hidden while the part is shown, or shown while it is hidden, each once |
+| saved views | cameras with a name |
+| documents | files the STEP file refers to, and documents without such a file |
+| PMI items | datums, dimensions, tolerances and notes, when the file is read without its PMI ([formats/step-pmi.md](formats/step-pmi.md)) |
+| other records | records with a meaning of their own that no other row covers, and records of no known kind |
+
+The status line names the first four kinds. Messages lists all of them with the STEP records they are written as. `file.insert_step` and `doc.open` give the same list as `not_used`:
+
+```json
+"not_used": [
+  {"kind": "joint", "name": "joints", "count": 1, "records": ["KINEMATIC_PAIR"]},
+  {"kind": "other", "name": "other records", "count": 5, "records": ["VENDOR_D", "VENDOR_A", "VENDOR_B"], "more_records": 1}
+]
+```
+
+`records` has at most three names, the most frequent first, and `more_records` says how many more there are. The command line prints the kinds as a note on stderr. The list is no warning: `--fail-on-import-warnings` goes on, and what came in is as the file has it. With `pmi: true` the PMI is not in it, as the reply's `pmi` lists each item that did not come in; `split_to_files` reads no PMI, so there it stays in the list.
+
+The key is absent when there is nothing to say. A thing written as several records counts once when they refer to each other, such as a pair and its joint. Geometry, units, contexts, the styles of bodies and faces and the file's papers (approvals, people, dates) are never listed, nor is what already has a warning of its own, such as free curves. A read with `body_index` lists nothing, as the rest was left out on purpose.
+
+A file can give one of several equal parts a colour of its own, or hide it (`CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM`, `INVISIBILITY` and `CONTEXT_DEPENDENT_INVISIBILITY`). SolidCraft does not take these over yet: every placement comes in with the colour of the part, and shown or hidden as the part is. In a nested assembly a placement is told apart by the whole way to it, as the file writes it. When several styles replace each other at one placement, the last one counts. A placement that ends with the look the part has anyway is not counted, nor is one the file does not have. A style for a saved view belongs to that view.
+
 ## Files from other CAD systems
 
 Files from different systems differ in which way is up and in what they call their solids. `doc.open`, `file.insert_step` and the MCP `open` tool take two options for STEP and IGES files; without them a file comes in as written.
@@ -126,6 +159,12 @@ Imported body colours and face colours are retained through later features. Body
 colours remain the fallback under explicit design appearances and materials; face
 colours follow persistent face names. A removed face has no colour assignment to
 display on the resulting body.
+
+A face's colour in the file wins over its body's, and a body's over the one its part has. A body
+that several parts share has each part's own colour in that part, and a part's colour also reaches a
+body it places by a mapped item. A style that overrides another (`OVER_RIDING_STYLED_ITEM`) replaces
+the one it names, wherever the two are in the file; a body that only the replaced style hid
+(`INVISIBILITY`) is shown.
 
 ## IGES
 
