@@ -1205,6 +1205,115 @@ fn station_supports(b: &crate::Brep, id: EdgeId) -> Result<bool> {
     Ok(true)
 }
 
+/// The unit direction of the lines a straight-ruled face of edge use `u` consists of: a
+/// cylinder's axis, an extrusion's direction. `None` for a face of another kind.
+fn ruling(b: &crate::Brep, u: EdgeuseId) -> Result<Option<Vec3>> {
+    if let Some(Symmetry::Axis {
+        axis,
+        cylinder: true,
+        ..
+    }) = symmetry(b, u)?
+    {
+        return Ok(Some(axis));
+    }
+    let Some(face) = eu1::face(b, u)? else {
+        return Ok(None);
+    };
+    match crate::topology::face::p2::surface(b, face)?.map(crate::surface::surface::Surface::kind) {
+        Some(SurfaceKind::SurfOfExtrusion(e)) => Ok(e.extrusion_vector().unitize().ok()),
+        _ => Ok(None),
+    }
+}
+
+/// The stations [`held_strip_folds`] compares along an edge.
+const FOLD_STATIONS: u32 = 64;
+
+/// Whether a chamfer of `distance` and `angle` held along edge `id`, between a plane and a
+/// straight-ruled face, folds over itself: over some stretch longer than `tol` one of its edges
+/// runs back along the chamfered edge while the other runs on, as
+/// [`crate::blend::fillet_standard_solver::touch_circle::rails_fold`] finds it on the traced
+/// rails. Between those faces both edges are known without a trace: a ruled face has one normal
+/// along a line of it, so the section whose foot is on that line holds the direction of the
+/// chamfered edge where the line meets it as its normal. `uses` are the edge uses of the face the
+/// distance is along and of the other. False for faces of other kinds, and where a station cannot
+/// be read.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn held_strip_folds(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    uses: [EdgeuseId; 2],
+    (distance, angle): (f64, f64),
+    tol: f64,
+) -> Result<bool> {
+    let [own, other] = uses;
+    let (wall, flat, on_wall) = if on_plane(b, own)? {
+        (other, own, false)
+    } else if on_plane(b, other)? {
+        (own, other, true)
+    } else {
+        return Ok(false);
+    };
+    let Some(line) = ruling(b, wall)? else {
+        return Ok(false);
+    };
+    let interval = b.edge(id)?.interval;
+    let o = BinormalOptions::default();
+    // the chamfered edge's point and the strip's two edges at a station
+    let mut last: Option<[Point3; 3]> = None;
+    let mut back = 0.0_f64;
+    for i in 0..=FOLD_STATIONS {
+        k.check_cancelled(OP_ALONG)?;
+        let t = interval.evaluate(f64::from(i) / f64::from(FOLD_STATIONS));
+        let (at_flat, at_wall) = match (
+            evaluate_binormal(k, b, flat, t, false, &o),
+            evaluate_binormal(k, b, wall, t, false, &o),
+        ) {
+            (Ok(f), Ok(w)) => (f, w),
+            (Err(e), _) | (_, Err(e)) if e.is_cancelled() => return Err(e),
+            _ => return Ok(false),
+        };
+        let (into_flat, into_wall) = (at_flat.binormal.unitize()?, at_wall.binormal.unitize()?);
+        // clamp: constant bounds, the lower below the upper (cannot panic)
+        let wedge = det::acos(into_flat.dot(into_wall).clamp(-1.0, 1.0));
+        let far = distance * det::sin(angle) / det::sin(wedge + angle);
+        let up = line.dot(into_wall);
+        if !(angle + wedge < crate::math::PI && far.is_finite() && up.abs() > 1e-6) {
+            return Ok(false);
+        }
+        let (on_flat, along_wall) = if on_wall {
+            (far, distance)
+        } else {
+            (distance, far)
+        };
+        let point = at_flat.point;
+        let wall_foot = point + line * (along_wall / up);
+        let flat_foot = wall_foot - into_wall * along_wall + into_flat * on_flat;
+        let here = [point, flat_foot, wall_foot];
+        if let Some([p, f, w]) = last {
+            let step = point - p;
+            let length = step.length();
+            if length > 0.0 {
+                let run = |to: Point3, from: Point3| (to - from).dot(step) / length;
+                let (u, v) = (run(flat_foot, f), run(wall_foot, w));
+                if u * v < 0.0 {
+                    back += u.abs().min(v.abs());
+                    if back > tol {
+                        return Ok(true);
+                    }
+                } else {
+                    back = 0.0;
+                }
+            }
+        }
+        last = Some(here);
+    }
+    Ok(false)
+}
+
 /// The wedge between the faces of edge uses `u0`, `u1` at parameter `t` of their edge.
 pub(super) fn wedge_at(
     k: &Kernel,
@@ -2308,6 +2417,38 @@ impl FilletSession<'_> {
             if stationwise && matches!(size, ChamferSize::DistanceAngle { .. }) {
                 // refused, it is built as before
                 super::note_open_chain_stationwise();
+                // the angle fits the edge at its middle, but its wedge can be wider elsewhere on
+                // a round: past the other face at any station, no chamfer of the angle exists,
+                // which the trace takes a minute and more to find
+                let id = edges
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                if let Some(w) = widest_wedge(k, target, id, size)? {
+                    if ChamferDefinition::new(size, w).is_err() {
+                        return Err(refused_size(id, size, w));
+                    }
+                    // an angle a hair under that room has a section longer than the body is
+                    // across, whose two feet cannot both lie on it
+                    if let ChamferSize::DistanceAngle { distance, angle } = size {
+                        let options = crate::query::brep::BoundingBoxOptions::default();
+                        let across =
+                            crate::query::brep::calculate_bounding_box(k, &mut *target, options)?
+                                .size()
+                                .length();
+                        let chord = distance * det::sin(w) / det::sin(w + angle);
+                        if across > distance && chord > across {
+                            return Err(BlendRefusal::ChamferAngleTooLarge {
+                                edge: id,
+                                angle,
+                                largest: crate::math::PI
+                                    - w
+                                    - det::asin(distance * det::sin(w) / across),
+                            }
+                            .error(OP_ALONG, crate::error::SM_ERR_INVALID_INPUT));
+                        }
+                    }
+                }
             }
             measured.push((wedge, stationwise));
         }
@@ -2388,6 +2529,23 @@ impl FilletSession<'_> {
             let [a, b] = asked.setbacks();
             if !(a.is_finite() && a > 0.0 && b.is_finite() && b > 0.0) {
                 return Err(size_invalid(id));
+            }
+            // (#37076) a held angle's strip that folds is refused once traced
+            // (`LinearCrossSectionFsg::definition_surface`); the trace of one can take minutes
+            if let (true, ChamferSize::DistanceAngle { distance, angle }) = (stationwise, size) {
+                let target: &mut crate::Brep = &mut *self.objects.target;
+                // twice the tolerance the rails are traced and compared to
+                let tol = 8.0 * edge::tolerance(target, id)? * self.executive.tolerance_factor;
+                let uses = if on_second { [u1, u0] } else { [u0, u1] };
+                if held_strip_folds(k, target, id, uses, (distance, angle), tol)? {
+                    return Err(SolidError::blend_at(
+                        OP_ALONG,
+                        crate::error::blend::BlendFailure::NoRoom(
+                            crate::blend::fillet_executive::NoRoomReason::OffsetFolds,
+                        ),
+                        EntityRef::Edge(id),
+                    ));
+                }
             }
             // a setback is how far a rail lies from the edge along its face, whether it was
             // given as a distance or computed from an angle or a chord: one below the

@@ -16076,6 +16076,92 @@ fn a_recess_or_flared_hole_wholly_inside_a_sharp_bend_is_read_as_the_bends() {
     assert!((taken - PI * 25.0).abs() < 0.01, "the recess took {taken}");
 }
 
+/// The 100 x 60 x 2 flange (K = 0.5) with a 60 high edge flange, unfolded: the bend is
+/// (R + 1) · angle wide in the flat from x 100. A hole flared from Ø6 to Ø10 takes
+/// π 2/3 (3² + 3·5 + 5²) = 98π/3 = 102.63 mm³ of the 2 mm sheet; a plain Ø10 one takes 50π = 157.08.
+/// In the middle of a bend that turns 90° or 120° it is on no panel's chart, and was cut as the
+/// plain hole (#37943): it is refused, whichever end is wide, as it is across the bend's edge, and
+/// so is a drilled countersink. On the flat wall, 0.1 short of the bend, it is still cut as drawn.
+/// Straight walls through the bend, and a tapered slot, cut as its shadow (its outline at its wide
+/// end), still go through: the slot, 12 between centres and 4 wide, opens by 2 tan 20° a side to
+/// r = 2 + 2 tan 20°, and takes (24 r + π r²) 2.
+#[test]
+fn a_flared_hole_in_the_middle_of_a_bend_is_refused_not_widened() {
+    let unfolded = |radius: f64, degrees: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": 2, "k_factor": 0.5, "bend_radius": radius, "active": true}));
+        base(&mut s, 100.0, 60.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 60, "angle": format!("{degrees} deg"), "position": "outside"}));
+        run(&mut s, "sheet.unfold", json!({}));
+        (s, 100.0 + (radius + 1.0) * degrees.to_radians() / 2.0)
+    };
+    let flare = |x: f64, bottom: f64, top: f64| json!({"radius": bottom, "top_radius": top, "height": 2, "base": [x, 30, 0], "operation": "cut"});
+    let refused = |s: &mut Session, command: &str, params: Value, case: &str| {
+        let flat = exact_volume(s);
+        let error = s.execute(command, &params).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("a countersink reaches into a bend zone: not supported yet"), "{case}: {error:?}");
+        assert!((exact_volume(s) - flat).abs() < 1e-6, "{case}: refused, yet {flat} became {}", exact_volume(s));
+    };
+    for (radius, degrees) in [(4.0, 90.0), (10.0, 90.0), (4.0, 120.0)] {
+        for (bottom, top) in [(3.0, 5.0), (5.0, 3.0)] {
+            let (mut s, middle) = unfolded(radius, degrees);
+            for x in [middle, 100.0] {
+                refused(&mut s, "solid.cone", flare(x, bottom, top), &format!("R {radius}, {degrees}°, Ø{} at the top, x {x}", 2.0 * top));
+            }
+        }
+    }
+    let (mut s, middle) = unfolded(4.0, 90.0);
+    let drilled = json!({"position": [middle, 30, 2], "type": "countersink", "diameter": 4, "cs_diameter": 7, "cs_angle": "90 deg"});
+    refused(&mut s, "solid.hole", drilled, "a drilled countersink");
+
+    let takes = |s: &mut Session, command: &str, params: Value, want: f64| {
+        let flat = exact_volume(s);
+        run(s, command, params);
+        let taken = flat - exact_volume(s);
+        assert!((taken - want).abs() < 1e-4, "{command} took {taken}, not {want}");
+    };
+    for x in [50.0, 94.9] {
+        for (bottom, top) in [(3.0, 5.0), (5.0, 3.0)] {
+            let (mut s, _) = unfolded(4.0, 90.0);
+            takes(&mut s, "solid.cone", flare(x, bottom, top), 98.0 * PI / 3.0);
+        }
+    }
+    let (mut s, middle) = unfolded(4.0, 90.0);
+    takes(&mut s, "solid.cylinder", json!({"radius": 5, "height": 2, "base": [middle, 30, 0], "axis": "Z", "operation": "cut"}), 50.0 * PI);
+    let (mut s, middle) = unfolded(4.0, 90.0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slot"}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0": [middle, 24], "p1": [middle, 36], "width": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = 2.0 + 2.0 * 20.0_f64.to_radians().det_tan();
+    takes(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 2, "taper": "20 deg", "operation": "cut"}), 2.0 * (24.0 * r + PI * r * r));
+}
+
+/// `sheet-flared-hole-in-bend-0.69.0.sc` is the flange above (R 4, 90°), unfolded, with the hole
+/// flared from Ø6 to Ø10 in the middle of the bend, saved with its model by the 0.69.0 release as
+/// the plain Ø10 hole. The flat is the base, and the 2 x 60 section of the bend's 5 · π/2 and of
+/// the flange's 60 less its outside setback (4 + 2) tan 45°: 12000 + 120 (5π/2 + 54) = 19422.478
+/// mm³, and the plain hole takes 50π. Opened, the design is shown and kept as it was saved, and
+/// says that the hole can't be rebuilt and why; Undo shows the sheet without it.
+#[test]
+fn a_flared_hole_in_a_bend_saved_by_0_69_0_is_kept_and_says_it_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flared-hole-in-bend.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-flared-hole-in-bend-0.69.0.sc")).unwrap();
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    let whole = 12000.0 + 120.0 * (2.5 * PI + 54.0);
+    let saved = whole - 50.0 * PI;
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(said.contains("Cone1 can't be rebuilt in this version (") && said.contains("a countersink reaches into a bend zone"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - whole).abs() < 1e-4, "rebuilt without the hole: {}", volume(&mut s));
+    assert!(s.model.results.iter().any(|r| r.name == "Cone1" && r.error.is_some()), "the hole says why it is not there");
+}
+
 /// `sheet-hole-beside-sharp-bend-0.70.0.sc` is the 100 x 60 x 2 flange (R 4, K = 0.5) with a 70
 /// high edge flange folded 150°, unfolded, a Ø10 hole cut at (94, 30), saved with its model by the
 /// 0.70.0 release, which also cut a slit in the bend: the file holds 19126.089 mm³. Without the

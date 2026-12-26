@@ -212,6 +212,36 @@ pub fn certifying<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with this thread's calls only trying whether a size builds (solidcore's
+/// `Kernel::trying_size`), for a search of sizes that throws away what it builds: a chamfer by
+/// distance and angle that is proved otherwise is sampled. The caller builds the size it settles
+/// on again, outside this.
+pub fn trying_sizes<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRYING_SIZES.with(|t| t.set(self.0));
+        }
+    }
+    let _restore = Restore(TRYING_SIZES.with(|t| t.replace(true)));
+    f()
+}
+
+/// Whether this thread's calls only try sizes ([`trying_sizes`]).
+#[must_use]
+pub fn tries_sizes() -> bool {
+    TRYING_SIZES.with(Cell::get)
+}
+
+/// How many chamfers this thread has held station by station so far
+/// (`solidcore::blend::fillet_executive::session::open_chains_held_stationwise`): the only ones
+/// [`trying_sizes`] builds otherwise. Compared before and after a call, it says whether that call
+/// was one.
+#[must_use]
+pub fn chamfers_held_stationwise() -> u64 {
+    solidcore::blend::fillet_executive::session::open_chains_held_stationwise()
+}
+
 /// Sets this thread's "Certify geometry" for its calls from now on ([`certifying`] for a scope),
 /// giving the setting before, for the caller to put back.
 pub fn set_thread_certify(on: bool) -> bool {
@@ -968,6 +998,7 @@ where
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
+        let trying = k.trying_size;
         let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
@@ -1017,6 +1048,7 @@ where
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
+                    wk.trying_size = trying;
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]
@@ -1101,6 +1133,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// This thread's own fixes, when it named some ([`set_thread_fixes`]).
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
+    /// Whether this thread's calls only try sizes ([`trying_sizes`]).
+    static TRYING_SIZES: Cell<bool> = const { Cell::new(false) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// Whether this thread's calls try work the body check refused again ([`second_try`]).
@@ -1567,6 +1601,7 @@ fn run_work(
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
+    k.trying_size = TRYING_SIZES.with(Cell::get);
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
