@@ -4477,7 +4477,8 @@ pub enum FeatureKind {
         /// on to move a side) stay as they were (`format/pending/surface-loft-union-knots.rs`). Off
         /// for a new surface loft and after an edit that changes its sections: each column of the
         /// sections is then put on the knots its curves need within the kernel's approximation
-        /// tolerance.
+        /// tolerance. Kept between two of its sections (`keep_between`), a loft has the exact union
+        /// whatever this says: it is cut along the sections' lines on its walls.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         union_knots: bool,
         /// Leave construction curves out of every planar section. A body's edges and a 3D wire

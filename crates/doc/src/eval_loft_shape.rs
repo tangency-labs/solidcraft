@@ -174,9 +174,11 @@ pub(crate) fn kernel_shape(connectors: &[LoftConnector], leave: &[Option<LoftEnd
 }
 
 /// Which columns of a surface loft's sections keep the exact union of their knots: every one in a
-/// loft `saved` with its mark (`union_knots`).
-pub(crate) fn united_knots(saved: bool) -> kernel::UnitedKnots {
-    if saved { kernel::UnitedKnots::Every } else { kernel::UnitedKnots::No }
+/// loft `saved` with its mark (`union_knots`), and in one of which only the part between two
+/// sections is `kept` (`keep_between`). That part is cut along the sections' lines on its walls, so
+/// the walls run through the sections exactly, not within the tolerance fewer knots take.
+pub(crate) fn united_knots(saved: bool, kept: bool) -> kernel::UnitedKnots {
+    if saved || kept { kernel::UnitedKnots::Every } else { kernel::UnitedKnots::No }
 }
 
 /// [`kernel_shape`] for the handles, which show what they can: the connectors that resolve, the
@@ -791,6 +793,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             continuity,
             measured_spacing,
             union_knots,
+            keep_between,
             omit_construction,
             steady_halves,
             ..
@@ -835,7 +838,8 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             // same knots.
             let fit = super::kernel_rail_fit(*rail_fit);
             let (frame_joins, frame_rails) = (joins.clone(), rails.clone());
-            let (homogeneous_spacing, united_knots) = (!*measured_spacing, united_knots(*union_knots));
+            let kept = super::surface::loft_keep_between(*keep_between, sections.len()).is_ok_and(|keep| keep.is_some());
+            let (homogeneous_spacing, united_knots) = (!*measured_spacing, united_knots(*union_knots, kept));
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
                 let shape = kernel::LoftShape { homogeneous_spacing, united_knots, ..shape.clone() };
                 kernel::loft_sheet_end_frames(secs, &frame_joins, &frame_rails, fit, &shape).ok()

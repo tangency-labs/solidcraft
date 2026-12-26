@@ -1388,11 +1388,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         } => {
             // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
             let homogeneous_spacing = !*measured_spacing;
-            // A loft saved before #34057 keeps the exact union of its sections' knots, so an Edit
-            // Face made on its net still finds it.
-            let united_knots = super::loft_shape::united_knots(*union_knots);
             use kernel::Continuity::{G0, G1};
             let keep_between = loft_keep_between(*keep_between, sections.len())?;
+            // A loft saved before #34057 keeps the exact union of its sections' knots, so an Edit
+            // Face made on its net still finds it. One cut at its sections below has it too: they
+            // are lines of its walls only when it is skinned through them exactly.
+            let united_knots = super::loft_shape::united_knots(*union_knots, keep_between.is_some());
             // Kept between two sections: only where the walls are skinned through the sections
             // exactly, each section a line of its walls' surfaces.
             let blended = |why: &str| -> Result<()> {
@@ -1859,7 +1860,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
 
 /// A Surface Loft's `keep_between` checked against its `count` sections: `None` for none, or
 /// for the first and the last section (the whole loft, nothing to cut).
-fn loft_keep_between(keep: Option<[usize; 2]>, count: usize) -> Result<Option<[usize; 2]>> {
+pub(super) fn loft_keep_between(keep: Option<[usize; 2]>, count: usize) -> Result<Option<[usize; 2]>> {
     match keep {
         None => Ok(None),
         Some([a, b]) if a < b && b < count => Ok(((a, b) != (0, count - 1)).then_some([a, b])),

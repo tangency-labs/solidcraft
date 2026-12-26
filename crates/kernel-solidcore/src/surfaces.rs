@@ -3722,7 +3722,9 @@ pub fn loft_sheet_square_ends(
 /// cut back, exactly, to the lines of it those sections lie along (solidcore's
 /// `loft_relimit::relimit_between_sections`). Each wall stays the face it was (its history over
 /// `[body]` modified, carried back to what `body` was made from), so it keeps its name; the
-/// walls are sewn again where they met.
+/// walls are sewn again where they met. The sections must be lines of the walls: `body` is lofted
+/// on the exact union of their knots ([`UnitedKnots::Every`]). On fewer it passes within a
+/// tolerance beside them, and a narrow wall then has no line that is the section.
 ///
 /// # Errors
 /// A wall that is neither one untrimmed spline face nor a flat one of three or four edges (a
