@@ -657,8 +657,14 @@ the traced fit of a section 2e-5 below an apex was up to 3e-4 off, several times
 width, since a whole turn there fits within the drop tolerance. A curve through the apex has no
 angle there and is traced. A piece that ends within 1e-6 of a joint of the circle's segments runs on
 past it on its own segment's extension; there the UV curve is off by up to the square of that way
-over the radius, never by more than the drop tolerance. On a plane every curve's UV image is
-the same curve in the plane's frame.
+over the radius, never by more than the drop tolerance.
+Being on the section does not make the curve a trim the body check takes, which also reads its shape
+in (u, v). On a cone a section is traced where its exact curve would fail there (`check_takes`), in
+two ways. A little below the apex the few control points of a rational piece turn to follow the apex's
+side of the domain. On a cone metres wide v runs over thousands and u does not, so the curve nearly
+stops in (u, v) where its height along the axis turns; that it does not stop on the surface is proved only for
+polynomial trims (`trim_image.rs`), which the traced fit is and a rational curve is not.
+On a plane every curve's UV image is the same curve in the plane's frame.
 Other exact pcurves (sphere, torus sections) are open work.
 
 **Where a closed section starts.** The start of a closed section is a vertex of the result that
