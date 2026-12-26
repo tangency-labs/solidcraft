@@ -14,6 +14,7 @@ use cad_geom::annotation;
 use cad_geom::det;
 use cad_geom::det::DetMath;
 use cad_geom::rigid::Rigid2;
+use cad_geom::wide_ring::wide_ring;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1458,11 +1459,12 @@ fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<Seg
 /// A graphical item as a stroke. Points are in the object's frame (no mapping applied).
 fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Option<KicadStroke> {
     let layer = layer_of(expr).unwrap_or_default();
-    let width =
-        field(expr, "width").and_then(|e| numbers(e, 1).ok()).and_then(|n| n.first().copied()).filter(|w| w.is_finite() && *w >= 0.0).unwrap_or(0.15);
-    let width = if is_mask(&layer) { field(expr, "stroke").and_then(|e| scalar(e, "width")).unwrap_or(width) } else { width };
+    // KiCad 7 and later write the width inside `(stroke (width 0.2) (type solid))`, earlier ones as
+    // `(width 0.2)`. A filled shape is `(fill yes)` in KiCad 9 and `(fill solid)` before it.
+    let width = field(expr, "stroke").and_then(|e| scalar(e, "width")).or_else(|| scalar(expr, "width"));
+    let width = width.filter(|w| w.is_finite() && *w >= 0.0).unwrap_or(0.15);
     let fill = field(expr, "fill").and_then(|e| children(e).get(1)).and_then(atom);
-    let filled = fill == Some("yes") || (is_mask(&layer) && fill == Some("solid"));
+    let filled = matches!(fill, Some("yes" | "solid"));
     let points = match kind {
         "gr_line" => match (point_of(expr, "start"), point_of(expr, "end")) {
             (Some(a), Some(b)) => vec![a, b],
@@ -3843,6 +3845,14 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
         }
         dirs.push([dx / len, dy / len]);
     }
+    // A closed stroke may be so wide that its edges cross themselves (a dot drawn as a small circle
+    // with a thick line, say), so what it covers is traced.
+    if closed && !round {
+        let ring: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        if let Some(region) = wide_ring(&ring, width) {
+            return Some(region);
+        }
+    }
     let normal = |d: [f64; 2]| [-d[1], d[0]];
     // Round ends and corners: the points of the arc of radius `half` round `p` from angle `from`,
     // turning by `sweep`, its ends included, with chords no longer than the board's curves have.
@@ -4914,7 +4924,9 @@ fn copper_meshes(
         if graphic.filled && points.len() >= 3 {
             add(plate, &|p| p.add_loop(&points, z0, z1));
         } else {
-            add(plate, &|p| p.add_track(&points, graphic.width, graphic.closed, None, z0, z1));
+            // A width of 0 is KiCad's default line, as on the silkscreen.
+            let width = if graphic.width > 0.0 { graphic.width } else { 0.15 };
+            add(plate, &|p| p.add_track(&points, width, graphic.closed, None, z0, z1));
         }
     }
     let mut text_failed = false;

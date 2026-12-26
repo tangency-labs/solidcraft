@@ -2574,6 +2574,75 @@ fn layer_area(imported: &KicadImport, layer: &str, thickness: f64) -> f64 {
         .sum()
 }
 
+/// A closed line so wide that it covers what it goes round is filled, not lost and not left with a
+/// hole. One that only covers its small sides keeps its opening. Corners are mitered.
+#[test]
+fn a_closed_line_wider_than_its_inside_is_filled() {
+    let polygon = |points: &[(f64, f64)], width: f64| {
+        let list: String = points.iter().map(|(x, y)| format!("(xy {} {})", x + 10.0, y + 10.0)).collect();
+        format!("gr_poly (pts {list}) (stroke (width {width}) (type solid)) (fill none)")
+    };
+    let ell = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)];
+    let mut turned = ell;
+    turned.reverse();
+    let chamfered = [(0.2, 0.0), (9.8, 0.0), (10.0, 0.2), (10.0, 9.8), (9.8, 10.0), (0.2, 10.0), (0.0, 9.8), (0.0, 0.2)];
+    // The outer edge is 12 square less its four corners, and the opening 8 square.
+    let corner = 2.2 - 2f64.sqrt();
+    for layer in ["F.SilkS", "F.Cu"] {
+        for (item, expected, within) in [
+            ("gr_rect (start 5 5) (end 6 6) (stroke (width 1) (type solid)) (fill none)".to_string(), 4.0, 1e-6),
+            ("gr_rect (start 5 5) (end 6 6) (stroke (width 2) (type solid)) (fill none)".to_string(), 9.0, 1e-6),
+            ("gr_rect (start 5 5) (end 9 6) (stroke (width 1.5) (type solid)) (fill none)".to_string(), 5.5 * 2.5, 1e-6),
+            ("gr_circle (center 5 5) (end 5.1 5) (stroke (width 0.3) (type solid)) (fill none)".to_string(), 0.0625 * std::f64::consts::PI, 0.01),
+            // An L 1 wide: a square 3.2 wide without the 1 square its notch leaves.
+            (polygon(&ell, 1.2), 3.2 * 3.2 - 1.0, 1e-6),
+            (polygon(&turned, 1.2), 3.2 * 3.2 - 1.0, 1e-6),
+            (polygon(&chamfered, 2.0), 144.0 - 2.0 * corner * corner - 64.0, 1e-6),
+        ] {
+            let found = drawing_area(layer, &item);
+            assert!((found - expected).abs() < within, "{layer} {item}: {found}, not {expected}");
+        }
+    }
+}
+
+/// A line wider than the bends of the curvy shape it goes round comes in whole, and leaves the rest
+/// of its layer whole: two tracks that touch are still one piece.
+#[test]
+fn a_wide_line_round_a_curvy_shape_leaves_its_layer_in_one_piece() {
+    let curve: Vec<[f64; 2]> = (0..2000)
+        .map(|i| {
+            let t = std::f64::consts::TAU * f64::from(i) / 2000.0;
+            let r = 8.0 + 3.0 * (5.0 * t).det_cos();
+            [20.0 + r * t.det_cos(), 20.0 + r * t.det_sin()]
+        })
+        .collect();
+    let list: String = curve.iter().map(|[x, y]| format!("(xy {x:.5} {y:.5})")).collect();
+    let line = format!("gr_poly (pts {list}) (stroke (width 4) (type solid)) (fill none)");
+    // Its area, counted in 0.1 mm squares: those with their middle within 2 mm of the curve (every
+    // tenth of its points is within 0.01 mm of it).
+    let middle = |i: i32| 5.05 + 0.1 * f64::from(i);
+    let near = |x: f64, y: f64| {
+        let sides = curve.iter().step_by(10).zip(curve.iter().step_by(10).cycle().skip(1));
+        sides.into_iter().any(|(a, b)| {
+            let (dx, dy, px, py) = (b[0] - a[0], b[1] - a[1], x - a[0], y - a[1]);
+            let t = ((px * dx + py * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (px - t * dx).det_hypot(py - t * dy) < 2.0
+        })
+    };
+    let squares = (0..300).flat_map(|i| (0..300).map(move |j| (i, j))).filter(|&(i, j)| near(middle(i), middle(j))).count();
+    let counted = squares as f64 * 0.01;
+    for (layer, tracks) in [
+        ("F.Cu", ["segment (start 2 2) (end 10 2) (width 1)", "segment (start 10 2) (end 10 4) (width 0.5)"]),
+        ("F.SilkS", ["gr_line (start 2 2) (end 10 2) (width 1)", "gr_line (start 10 2) (end 10 4) (width 0.5)"]),
+    ] {
+        let (bodies, alone) = drawing_bodies(layer, &tracks);
+        assert_eq!(bodies, 1, "{layer}");
+        let (bodies, area) = drawing_bodies(layer, &[tracks[0], &line, tracks[1]]);
+        assert_eq!(bodies, 1, "{layer}");
+        assert!((area - alone - counted).abs() < 0.005 * counted, "{layer}: {area}, not {alone} and {counted}");
+    }
+}
+
 #[test]
 fn traces_stop_at_drilled_holes() {
     let source = r#"(kicad_pcb (general (thickness 1.6))
@@ -2607,6 +2676,41 @@ fn closed_silk_shapes_are_drawn_all_the_way_round() {
     let volume = solidcraft_kernel::measure(&body).unwrap().volume;
     // A 10 × 5 mm rectangle: perimeter 30 mm × 0.2 mm wide × 0.01 mm thick, every side drawn.
     assert!((volume - 0.06).abs() < 1e-6, "{volume}");
+}
+
+/// The area one drawing on a layer comes in with.
+fn drawing_area(layer: &str, item: &str) -> f64 {
+    drawing_bodies(layer, &[item]).1
+}
+
+/// How many bodies some drawings on a layer come in as, and their area.
+fn drawing_bodies(layer: &str, items: &[&str]) -> (usize, f64) {
+    let items: String = items.iter().map(|item| format!(r#"({item} (layer "{layer}"))"#)).collect();
+    let source = format!(r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts")) {items})"#);
+    let options = KicadOptions { copper: KicadCopper::Mesh, components: false, silkscreen: true, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "drawing.kicad_pcb", &options, &mut load).unwrap();
+    let (mesh, thickness) = if layer == "F.Cu" { ("Copper F.Cu", 0.035) } else { ("Silkscreen F.SilkS", 0.01) };
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    (meshes.iter().filter(|body| body.name.starts_with(mesh)).count(), layer_area(&imported, mesh, thickness))
+}
+
+/// KiCad 7 and later write a drawing's width inside `stroke`, and before KiCad 9 a filled shape is
+/// `(fill solid)`: silkscreen and copper take both, as they take the older and newer forms.
+#[test]
+fn silk_and_copper_drawings_keep_the_width_and_fill_every_kicad_version_writes() {
+    for layer in ["F.SilkS", "F.Cu"] {
+        // A 10 x 5 rectangle's outline: its sides are 30 long, round or square at the corners.
+        for (stroke, width) in [("(stroke (width 0.5) (type solid)) (fill none)", 0.5), ("(width 0.5) (fill none)", 0.5), ("(fill none)", 0.15)] {
+            let found = drawing_area(layer, &format!("gr_rect (start 5 5) (end 15 10) {stroke}"));
+            assert!((found - 30.0 * width).abs() < 0.5 * width * width, "{layer} {stroke}: {found}");
+        }
+        for fill in ["solid", "yes"] {
+            let found =
+                drawing_area(layer, &format!("gr_poly (pts (xy 5 5) (xy 15 5) (xy 15 10) (xy 5 10)) (stroke (width 0) (type solid)) (fill {fill})"));
+            assert!((found - 50.0).abs() < 1e-3, "{layer} {fill}: {found}");
+        }
+    }
 }
 
 #[test]
