@@ -172,7 +172,10 @@ impl Writer<'_> {
     fn bore(&mut self, face: &FaceName, feature: FeatureId, role: &Role) -> Option<String> {
         let Role::Other(text) = role else { return None };
         let (part, segment) = text.rsplit_once(":side:")?;
-        if part != "bore" && !(part.starts_with("point:") && part.ends_with(":bore")) {
+        // At a sketch point it is written after the point's id, or after a digest of a long one
+        // ([`crate::eval::hole_point_role`]).
+        let at_point = part.starts_with("point:") || part.starts_with("point-digest:");
+        if part != "bore" && !(at_point && part.ends_with(":bore")) {
             return None;
         }
         let pointed = (self.depth == 0).then(|| bore_of(face, feature, part));
@@ -287,7 +290,7 @@ fn counts(parts: &[&str]) -> bool {
         }
         match before(1) {
             _ if !bare(part.split('.').next().unwrap_or(part)) => false,
-            Some("point") => false,
+            Some("point" | "point-digest") => false,
             Some("side") => matches!(before(2), None | Some("groove")),
             _ => true,
         }
