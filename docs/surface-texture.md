@@ -6,6 +6,25 @@ existing serde/thiserror dependencies. It does not register commands, save an
 annotation in a Drawing, place it on a sheet, make leaders, attach it to a view or
 dimension, or implement ISO 13715 edges.
 
+On the model, `annotation.texture.add`, `.edit`, `.inspect` and `.delete` (#36560) save an
+`Indication` unchanged on one face, on an annotation plane
+(`solidcraft_doc::annotations::ModelTexture`). They refuse what the record can't hold, and ask
+for a missing acceptance rule. `annotation.list` lists the textures. `annotation.check` reports a
+lost or split face, and two textures on one face that ask for different things of one parameter:
+only there is a microinch compared with a micrometre, by its exact ratio of 0.0254. A STEP
+export with PMI lists each texture under `pmi.not_written`.
+
+In the window, **Annotate › GD&T › Surface Text.** (`crates/ui-egui/src/model_gdt.rs`, the same tool
+as the frames and datums) puts one on a face. Its panel holds what the record holds
+(`crates/ui-egui/src/surface_texture.rs`): each standard keeps its own parameters while the panel is
+open, no value is converted, and OK waits for a missing limit or acceptance rule, as the record saves
+both and has no default for them. Until then the symbol being placed reads `Ra ?`. The view draws
+`preview_geometry` at the drawing's text height of 3.5 mm with the sheet's text and stroke painter
+(`solidcraft_engine::drawing_scene::texture`), at a constant size on screen like a frame, its leader
+starting at the symbol's tip and ending with a dot on the face. `at` is that tip. A number is written as it is saved, in powers of ten
+when it is longer than 128 bytes, in the symbol and in the Browser. A design with only surface
+textures says after a STEP export how many of those in the exported design weren't written.
+
 `Indication` contains an explicit standard, symbol kind (any process, removal
 required, removal prohibited), ordered parameter lines, optional lay and process,
 and an all-round intent. The standard belongs to the indication; changing the

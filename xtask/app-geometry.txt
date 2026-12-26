@@ -2223,7 +2223,6 @@ crates/ui-egui/src/drag_extrude.rs:show components=1
 crates/ui-egui/src/drag_snap.rs:find_inner components=5
 crates/ui-egui/src/drag_snap.rs:satisfied_after_drag components=5
 crates/ui-egui/src/drawing_sheet_page.rs:OnScreen::paper components=4
-crates/ui-egui/src/drawing_sheet_page.rs:OnScreen::screen components=4
 crates/ui-egui/src/drawing_sheet_page.rs:cut_to components=4
 crates/ui-egui/src/drawing_sheet_page.rs:framed components=4
 crates/ui-egui/src/drawing_sheet_page.rs:hint components=1

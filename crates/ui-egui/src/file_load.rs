@@ -1128,7 +1128,8 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             Kind::Export { .. } => {
                 let (command, params) = request.command();
                 let r = app.run(command, params);
-                say_export(app, &request, &r);
+                let design = app.session.doc.clone();
+                say_export(app, &request, &design, &r);
                 r
             }
             Kind::UpdateLinks | Kind::ReloadCloud | Kind::ChangeConfiguration => {
@@ -1187,7 +1188,8 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
         let r = app.run(command, params);
-        say_export(app, &request, &r);
+        let design = app.session.doc.clone();
+        say_export(app, &request, &design, &r);
         return;
     }
     // The session the copy is taken from, as `run` has it before a command.
@@ -1199,14 +1201,15 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
     let _ = begin_request(app, request);
 }
 
-/// What File › Export and the right-click Export… say once the export has run: where the file
-/// went with its warnings ([`crate::toolbar::exported`]), and for File › Export a failure again.
-fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
+/// What File › Export and the right-click Export… say once the export of `design` has run: where the
+/// file went with its warnings ([`crate::toolbar::exported_from`]), and for File › Export a failure
+/// again.
+fn say_export(app: &mut SolveApp, request: &Request, design: &Document, r: &Result<Value, String>) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
         Ok(result) => {
             let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
-            crate::toolbar::exported(app, &request.path, result, visible_only)
+            crate::toolbar::exported_from(app, design, &request.path, result, visible_only)
         }
         Err(e) if status_error => app.set_status(e.clone(), true),
         Err(_) => {}
@@ -1218,7 +1221,7 @@ fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) 
 /// or its failure on the status line, the bug report's step and the plugins' event, then
 /// [`say_export`]. What `run` does after a command that changes the design (the sketch's camera,
 /// the sheet's views) is left out: an export changes nothing, and it lands later.
-fn export_landed(app: &mut SolveApp, request: &Request, said: Vec<String>, r: Result<Value, String>) -> Result<Value, String> {
+fn export_landed(app: &mut SolveApp, request: &Request, design: &Document, said: Vec<String>, r: Result<Value, String>) -> Result<Value, String> {
     let (command, params) = request.command();
     for line in said {
         app.session.echo(line);
@@ -1226,7 +1229,7 @@ fn export_landed(app: &mut SolveApp, request: &Request, said: Vec<String>, r: Re
     app.finish_command(command, &r);
     crate::plugin_events::command_completed(app, command, r.is_ok());
     crate::issue_report::ticket::step_params(app, command, &params);
-    say_export(app, request, &r);
+    say_export(app, request, design, &r);
     r
 }
 
@@ -3021,7 +3024,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             match job {
                 Ok(mut made) if matches!(request.kind, Kind::Export { .. }) => {
                     let said = std::mem::take(&mut made.session.log);
-                    let r = export_landed(app, request, said, Ok(made.result));
+                    let r = export_landed(app, request, &running.base, said, Ok(made.result));
                     request.answer(r);
                 }
                 Ok(made) if request.kind.exports() && request.print => {
@@ -3306,7 +3309,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         // Said as when the command ran here (the status line, the run's messages).
                         app.finish_command(request.command().0, &Err(e));
                     } else if matches!(request.kind, Kind::Export { .. }) {
-                        let _ = export_landed(app, request, Vec::new(), Err(e));
+                        let _ = export_landed(app, request, &running.base, Vec::new(), Err(e));
                     } else if let Kind::Recover { id, dir } = &request.kind {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);

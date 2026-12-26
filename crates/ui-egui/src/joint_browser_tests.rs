@@ -1802,6 +1802,7 @@ fn an_annotation_plane_offset_beside_a_parameter_is_drawn_in_the_designs_unit() 
         sketch: solidcraft_engine::doc::sketch::Sketch::new(),
         frames: Vec::new(),
         datums: Vec::new(),
+        textures: Vec::new(),
         hidden: false,
     });
     let z = crate::model_annotations::plane_of(&h.app, id).map_or(f64::NAN, |p| p.origin.z);
@@ -2100,6 +2101,79 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
     assert!(h.app.dialog.is_none(), "a drag opens no tool");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.annotations.planes[0].datums[0].at, [40.0, -10.0]);
+}
+
+/// #36560: a placed surface texture is handled as a frame is. Its symbol stands with its tip at its
+/// place, a drag moves it on its plane and a click opens it in its tool; its row in the Browser says
+/// its limit with the unit, opens it, and its menu deletes it; and the folder's menu hides its kind.
+#[test]
+fn a_surface_texture_moves_opens_hides_and_goes_as_a_frame_does() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let line = json!({"parameter": "Ra", "tolerance": "upper", "limit_um": 0.8, "acceptance": "maximum"});
+    let indication = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "removal_required", "process": "ground"});
+    let params = json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [40, -25], "indication": indication});
+    let id = h.app.run("annotation.texture.add", params).unwrap()["id"].as_u64().unwrap();
+    h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
+    h.frames(3);
+    let rect = crate::model_annotations::drawn_rect(id).expect("the symbol is drawn");
+    // The symbol itself is 3.5 mm lettering on a leg about twice as high: over 24 points at the least
+    // size, where 16 points are 3.5 mm.
+    assert!(rect.width() > 24.0 && rect.height() > 24.0, "{rect:?}");
+    let at = |h: &Harness| h.app.session.doc.annotations.planes[0].textures[0].at;
+
+    // Its letters take the forms of the app's language, the system's (English here) when the app follows
+    // it: worked out again when that language changes, and only then.
+    let symbols = |h: &mut Harness, language: &str| {
+        h.app.preferences.language = language.into();
+        crate::model_annotations::placed(&h.app)
+    };
+    let english = symbols(&mut h, "en");
+    assert!(std::sync::Arc::ptr_eq(&english, &symbols(&mut h, "system")), "the system's language, not the word");
+    assert!(!std::sync::Arc::ptr_eq(&english, &symbols(&mut h, "ja")));
+    symbols(&mut h, "en");
+
+    let (from, to) = (rect.center(), rect.center() + egui::vec2(80.0, 0.0));
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    assert!(at(&h)[0] > 45.0 && (at(&h)[1] + 25.0).abs() < 1e-6, "moved along the plane's x only: {:?}", at(&h));
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
+    assert!(h.app.dialog.is_none(), "a drag opens no tool");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(at(&h), [40.0, -25.0]);
+    h.frames(2);
+    h.step(&json!({"click": [from.x, from.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::model_gdt::editing(&h.app), Some(id), "a click opens it in its tool");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none());
+
+    let row = "Ra 0.8 µm, ground";
+    assert!(crate::scenario::handle_at(&format!("row:{row}")).is_some(), "{:?}", crate::browser::drawn_rows());
+    let items = |h: &Harness| crate::model_annotations::folder_items(&h.app, 0);
+    let hide = items(&h).into_iter().find(|i| i.label == "Hide Surface Textures").expect("the folder's menu has the kind");
+    h.app.run(&hide.id, hide.params.unwrap_or_default()).unwrap();
+    h.frames(2);
+    assert!(crate::model_annotations::drawn_rect(id).is_none(), "its kind is hidden");
+    assert!(items(&h).iter().any(|i| i.label == "Show Surface Textures"));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+    assert!(crate::model_annotations::drawn_rect(id).is_some());
+
+    let at = crate::scenario::handle_at(&format!("row:{row}")).unwrap();
+    h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.menu.target, Target::Annotation { id });
+    let steps = h.app.session.undo.len();
+    click(&mut h, "menu:ui.deleteAnnotation");
+    h.frames(2);
+    assert!(h.app.session.doc.annotations.planes[0].textures.is_empty(), "its menu deletes it");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
 /// RFC 0025 §4.6 (S1W): a weld's symbol is drawn on the model at its joint, from the weld's own

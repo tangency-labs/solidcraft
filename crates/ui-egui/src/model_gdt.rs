@@ -1,6 +1,6 @@
-//! The model's GD&T tools (RFC 0025, S1c): Feature Control Frame and Datum Feature, on the Annotate
-//! tab's GD&T group, place frames and datums on the model as the drawing's tools place them on a
-//! sheet, with the model's own controls.
+//! The model's GD&T tools (RFC 0025, S1c): Feature Control Frame, Datum Feature and Surface Texture,
+//! on the Annotate tab's GD&T group, place frames, datums and surface textures on the model as the
+//! drawing's tools place them on a sheet, with the model's own controls.
 //!
 //! - Any tool on the Annotate tab enters Annotate mode (`annotation.begin`) on the plane the view
 //!   looks at, when the design has it; Finish or Cancel on the tab, or Esc twice, leaves it, and
@@ -13,8 +13,10 @@
 //!   the screen: the plane the view looks at most squarely, a plane the design has before a new one.
 //! - Once Feature is picked, the box follows the pointer on that plane and a click places it; Move
 //!   places it again. The fields are the drawing's own editor ([`gdt::fields`]), never a copy.
-//! - A click on a placed frame or datum opens the same tool on it: OK runs `annotation.frame.edit` or
-//!   `annotation.datum.edit`, and a new pick in Feature changes what it controls.
+//! - Surface Texture (#36560) takes a face, in Face, and shows the texture's own fields
+//!   ([`crate::surface_texture::fields`]); its place is its symbol's tip. All else is as a frame's.
+//! - A click on a placed frame, datum or surface texture opens the same tool on it: OK runs `annotation.frame.edit`,
+//!   `annotation.datum.edit` or `annotation.texture.edit`, and a new pick in Feature changes what it controls.
 //! - Annotation Plane: pick an origin or construction plane or a planar face, or choose a standard
 //!   view's plane (or one the design has, which is made active again, never doubled); OK makes
 //!   it and makes it the active plane of Annotate mode, whose tools then put annotations on it.
@@ -36,14 +38,16 @@ use solidcraft_theme::Tokens;
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind as DialogKind, tool_body::ToolBody};
 use crate::drawing_workspace::gdt::{self, Draft, Given, Kind};
-use crate::model_annotations;
+use crate::model_annotations::{self, Layout};
 use crate::selection::{self, SelInput};
+use crate::surface_texture;
 use crate::tool_form::Field;
 use crate::viewport::{Hit, Proj};
 
 /// The tools' ids: their ribbon buttons, and the commands a new one runs.
 pub(crate) const DATUM: &str = "annotation.datum.add";
 pub(crate) const FRAME: &str = "annotation.frame.add";
+pub(crate) const TEXTURE: &str = "annotation.texture.add";
 
 /// The Annotation Plane tool's id: its ribbon button, and the command it runs for a new plane.
 pub(crate) const PLANE: &str = "annotation.plane.add";
@@ -63,7 +67,7 @@ const MEASURE: selection::Accept = selection::EDGES | selection::VERTICES;
 /// The standard views a new plane can be square to, as `annotation.plane.add {on: {view}}` names them.
 const VIEWS: [(&str, &str); 6] = [("front", "Front"), ("top", "Top"), ("right", "Right"), ("back", "Back"), ("bottom", "Bottom"), ("left", "Left")];
 
-/// The plane a frame or datum goes on.
+/// The plane an annotation goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum On {
     /// An annotation plane the design has.
@@ -77,6 +81,8 @@ pub(crate) enum On {
 pub(crate) enum What {
     /// A datum feature or a feature control frame, by the drawing's GD&T fields.
     Gdt,
+    /// A surface texture, by its own fields: the GD&T fields go unused.
+    Texture,
     /// A plane dimension: its value and tolerance are the sketch dimension's own, edited once it
     /// is placed, so the GD&T fields go unused.
     Dimension,
@@ -84,17 +90,21 @@ pub(crate) enum What {
     Plane,
 }
 
-/// One frame or datum being placed, or a placed one being edited; or a plane dimension.
+/// One frame, datum or surface texture being placed, or a placed one being edited; or a plane
+/// dimension.
 #[derive(Clone, Debug)]
 pub struct Tool {
     pub(crate) what: What,
     /// Its fields, as the drawing's editor keeps them.
     pub(crate) fields: Draft,
+    /// A surface texture's fields.
+    pub(crate) texture: Option<surface_texture::Draft>,
     /// The placed one being edited.
     pub(crate) editing: Option<u64>,
     /// Its plane: None follows the screen until it is placed.
     pub(crate) on: Option<On>,
-    /// Where it goes, in mm on its plane: a frame's lower-left corner, a datum box's lower middle.
+    /// Where it goes, in mm on its plane: a frame's lower-left corner, a datum box's lower middle,
+    /// a surface texture's tip.
     pub(crate) at: Option<[f64; 2]>,
     /// The next click in the view places it again.
     pub(crate) moving: bool,
@@ -107,7 +117,21 @@ pub struct Tool {
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None, component: 0 }
+        Tool {
+            what: What::Gdt,
+            fields: Draft::new(kind),
+            texture: None,
+            editing: None,
+            on: None,
+            at: None,
+            moving: false,
+            clicked: None,
+            component: 0,
+        }
+    }
+
+    fn texture(draft: surface_texture::Draft) -> Tool {
+        Tool { what: What::Texture, texture: Some(draft), ..Tool::new(Kind::Frame) }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -115,6 +139,7 @@ impl Tool {
         match self.what {
             What::Dimension => return DIMENSION,
             What::Plane => return PLANE,
+            What::Texture => return TEXTURE,
             What::Gdt => {}
         }
         match self.fields.kind {
@@ -123,16 +148,21 @@ impl Tool {
         }
     }
 
+    /// What it places, as the view draws it: nothing for a plane or a plane dimension.
+    fn placed(&self) -> Option<model_annotations::Kind> {
+        match (self.what, self.fields.kind) {
+            (What::Gdt, Kind::Frame) => Some(model_annotations::Kind::Frame),
+            (What::Gdt, Kind::Datum) => Some(model_annotations::Kind::Datum),
+            (What::Texture, _) => Some(model_annotations::Kind::Texture),
+            (What::Dimension | What::Plane, _) => None,
+        }
+    }
+
     /// The command OK runs, which names the window: the add, or the edit of a placed one.
     pub(crate) fn command(&self) -> &'static str {
-        if self.what != What::Gdt {
-            return self.tool();
-        }
-        match (self.fields.kind, self.editing.is_some()) {
-            (Kind::Frame, false) => FRAME,
-            (Kind::Datum, false) => DATUM,
-            (Kind::Frame, true) => "annotation.frame.edit",
-            (Kind::Datum, true) => "annotation.datum.edit",
+        match self.placed().filter(|_| self.editing.is_some()) {
+            Some(kind) => kind.edit().0,
+            None => self.tool(),
         }
     }
 
@@ -147,6 +177,7 @@ impl Tool {
         match self.what {
             What::Dimension => return "ui.model_gdt.dimension_title",
             What::Plane => return "ui.model_gdt.plane_title",
+            What::Texture => return "cmd.drawing.surface_texture",
             What::Gdt => {}
         }
         match self.fields.kind {
@@ -163,6 +194,12 @@ impl Tool {
         let known = self.editing.is_some() || !selection::items(inputs, 0).is_empty();
         known && (self.moving || self.at.is_none())
     }
+
+    /// Whether OK waits: for its place, or for a surface texture's limit or acceptance rule, which
+    /// the panel asks for.
+    pub(crate) fn waiting(&self, inputs: &[SelInput]) -> bool {
+        self.placing(inputs) || self.texture.as_ref().is_some_and(|t| t.indication().is_err_and(|problem| problem.missing))
+    }
 }
 
 /// The tools: Feature to pick, then the place, then the fields.
@@ -171,6 +208,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(DialogKind, Vec<SelInput>)> {
         DATUM => Kind::Datum,
         FRAME => Kind::Frame,
         PLANE => return Some(start_plane(app)),
+        TEXTURE => return Some(start_texture(app)),
         _ => return None,
     };
     let mut tool = Tool::new(kind);
@@ -184,6 +222,16 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(DialogKind, Vec<SelInput>)> {
         Kind::Datum => "ui.model_gdt.feature_datum_tip",
     });
     Some((DialogKind::ModelGdt(Box::new(tool)), vec![feature]))
+}
+
+/// Surface Texture: the face it is on, one selected before it started when it is the only one.
+fn start_texture(app: &SolveApp) -> (DialogKind, Vec<SelInput>) {
+    let units = &app.session.doc.units;
+    let mut tool = Tool::texture(surface_texture::Draft::new(standard(app, app.session.active_component), units));
+    tool.on = mode_plane(app);
+    tool.component = component(app, &tool, &[]);
+    let face = SelInput::new("Face", selection::FACES, false).tip("ui.surface_texture.face_tip");
+    (DialogKind::ModelGdt(Box::new(tool)), vec![face])
 }
 
 /// Annotation Plane: a plane or planar face picked (one selected before it started is taken), or a
@@ -209,7 +257,7 @@ pub(crate) fn enters_mode(app: &SolveApp, id: &str) -> bool {
     if id == crate::brush_3d::COMMAND {
         return false;
     }
-    matches!(id, DATUM | FRAME)
+    matches!(id, DATUM | FRAME | TEXTURE)
         || (app.ui.tab == "ANNOTATE"
             && crate::workspace::SECTIONS.iter().any(|s| s.tab == "ANNOTATE" && s.panel != "FINISH ANNOTATE" && s.ids.contains(&id)))
 }
@@ -311,12 +359,12 @@ fn component(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> u64 {
     picked.or(chosen).unwrap_or(app.session.active_component)
 }
 
-/// The plane placed frame or datum `id` is on.
+/// The plane placed annotation `id` is on.
 fn plane_with(app: &SolveApp, id: u64) -> Option<&AnnotationPlane> {
-    app.session.doc.annotations.planes.iter().find(|p| p.frames.iter().any(|f| f.id == id) || p.datums.iter().any(|d| d.id == id))
+    app.session.doc.annotations.planes.iter().find(|p| model_annotations::kind_on(p, id).is_some())
 }
 
-/// Edit placed frame or datum `id` in its tool: its fields, plane and place, and what it controls
+/// Edit placed annotation `id` in its tool: its fields, plane and place, and what it controls
 /// kept until Feature picks again.
 pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     let Some(plane) = plane_with(app, id) else { return };
@@ -329,6 +377,9 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
         tool = Tool::new(Kind::Datum);
         tool.fields.letters = d.letters.clone();
         tool.at = Some(d.at);
+    } else if let Some(t) = plane.textures.iter().find(|t| t.id == id) {
+        tool = Tool::texture(surface_texture::Draft::of(&t.indication, &app.session.doc.units));
+        tool.at = Some(t.at);
     } else {
         return;
     }
@@ -348,22 +399,20 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     }
 }
 
-/// Delete placed frame or datum `id`, one undo step. A datum's frames stay, and need attention.
+/// Delete placed annotation `id`, one undo step. A datum's frames stay, and need attention.
 pub(crate) fn delete(app: &mut SolveApp, id: u64) {
-    let Some(plane) = plane_with(app, id) else { return };
-    let (command, key) =
-        if plane.frames.iter().any(|f| f.id == id) { ("annotation.frame.delete", "frame") } else { ("annotation.datum.delete", "datum") };
+    let Some(kind) = plane_with(app, id).and_then(|plane| model_annotations::kind_on(plane, id)) else { return };
     if editing(app) == Some(id) {
         crate::dialogs::cancel(app);
         app.dialog = None;
     }
-    if let Err(why) = app.run(command, json!({ key: id })) {
+    if let Err(why) = app.run(kind.delete(), json!({ (kind.edit().1): id })) {
         app.set_status(why, true);
     }
 }
 
-/// The Delete key while the tool edits a placed frame or datum, with no field taking the key:
-/// that frame or datum goes, as a selected item does. True when it took the key.
+/// The Delete key while the tool edits a placed annotation, with no field taking the key: that
+/// annotation goes, as a selected item does. True when it took the key.
 pub(crate) fn delete_editing(app: &mut SolveApp, typing: bool) -> bool {
     match editing(app) {
         Some(id) if !typing => {
@@ -374,7 +423,7 @@ pub(crate) fn delete_editing(app: &mut SolveApp, typing: bool) -> bool {
     }
 }
 
-/// The placed frame or datum the open tool edits: the view leaves it to the tool's preview.
+/// The placed annotation the open tool edits: the view leaves it to the tool's preview.
 pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
     match app.dialog.as_ref().map(|d| &d.kind) {
         Some(DialogKind::ModelGdt(k)) => k.editing,
@@ -486,7 +535,8 @@ fn controls(k: &Tool, inputs: &[SelInput]) -> Option<Value> {
     })
 }
 
-/// The tool's panel: Plane, what to do next, Move, then the drawing's GD&T fields.
+/// The tool's panel: Plane, what to do next, Move, then the drawing's GD&T fields, or a surface
+/// texture's.
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: &[SelInput]) -> bool {
     // A pick on another component's face or edge: a new one is that component's, on its plane,
     // with its next free datum letter.
@@ -533,9 +583,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
             _ => "",
         }
     } else if k.editing.is_none() && selection::items(inputs, 0).is_empty() {
-        match k.fields.kind {
-            Kind::Frame => tr!(app, "ui.model_gdt.pick_frame"),
-            Kind::Datum => tr!(app, "ui.model_gdt.pick_datum"),
+        match (k.what, k.fields.kind) {
+            (What::Texture, _) => tr!(app, "ui.surface_texture.pick_face"),
+            (_, Kind::Frame) => tr!(app, "ui.model_gdt.pick_frame"),
+            (_, Kind::Datum) => tr!(app, "ui.model_gdt.pick_datum"),
         }
     } else if k.placing(inputs) {
         tr!(app, "ui.model_gdt.place")
@@ -554,6 +605,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     }
     if k.what == What::Dimension {
         return false;
+    }
+    if let Some(draft) = k.texture.as_mut() {
+        return surface_texture::fields(host, draft, surface_texture::language(app));
     }
     // The fields: the drawing's own editor.
     let letters = letters(app, component);
@@ -623,31 +677,25 @@ pub fn commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(St
     match k.what {
         What::Dimension => return dimension_commands(app, k, inputs),
         What::Plane => return plane_commands(app, k, inputs),
-        What::Gdt => {}
+        What::Gdt | What::Texture => {}
     }
     let controls = controls(k, inputs);
     if k.editing.is_none() && controls.is_none() {
-        return Err(tr!(app, "ui.model_gdt.pick_first").into());
+        let first = if k.what == What::Texture { tr!(app, "ui.surface_texture.pick_first") } else { tr!(app, "ui.model_gdt.pick_first") };
+        return Err(first.into());
     }
     let Some(at) = k.at.filter(|_| !k.moving) else { return Err(tr!(app, "ui.model_gdt.place_first").into()) };
     let component = component(app, k, inputs);
-    let standard = standard(app, component);
-    if let Some(problem) = k.fields.problem(standard) {
-        return Err(problem);
-    }
-    let mut set = match k.fields.kind {
-        Kind::Frame => gdt::frame_values(&k.fields.frame(standard)?),
-        Kind::Datum => json!({"letters": k.fields.letters}),
+    let mut set = match &k.texture {
+        Some(draft) => json!({"indication": draft.indication().map_err(|problem| problem.text)?}),
+        None => gdt_values(&k.fields, standard(app, component))?,
     };
     set["at"] = json!(at);
     if let Some(controls) = controls {
         set["controls"] = controls;
     }
-    if let Some(id) = k.editing {
-        let (command, key) = match k.fields.kind {
-            Kind::Frame => ("annotation.frame.edit", "frame"),
-            Kind::Datum => ("annotation.datum.edit", "datum"),
-        };
+    if let Some((id, kind)) = k.editing.zip(k.placed()) {
+        let (command, key) = kind.edit();
         return Ok(vec![(command.into(), json!({key: id, "set": set}))]);
     }
     // A new frame leaves an unset projected zone out.
@@ -667,6 +715,17 @@ pub fn commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(St
     }
     out.push((k.tool().to_string(), set));
     Ok(out)
+}
+
+/// A frame's or a datum's fields, as its command takes them; why not, when they make none.
+fn gdt_values(fields: &Draft, standard: Standard) -> Result<Value, String> {
+    if let Some(problem) = fields.problem(standard) {
+        return Err(problem);
+    }
+    Ok(match fields.kind {
+        Kind::Frame => gdt::frame_values(&fields.frame(standard)?),
+        Kind::Datum => json!({"letters": fields.letters}),
+    })
 }
 
 /// What OK runs for a plane dimension: `sketch.dimension` on the plane (made first when it is a new
@@ -706,7 +765,7 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
     let mut made = None;
     let mut result = Ok(());
     for (command, mut params) in commands {
-        // The plane the plane command made: a frame's or datum's `plane`, a dimension's `sketch`.
+        // The plane the plane command made: an annotation's `plane`, a dimension's `sketch`.
         for key in ["plane", "sketch"] {
             if params.get(key).is_some_and(Value::is_null) {
                 params[key] = json!(made);
@@ -749,7 +808,7 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
 }
 
 /// A click in the view: places the open tool's box on its plane while it waits for its place, or,
-/// with no tool open, opens the tool on the placed frame or datum clicked. True when it took the
+/// with no tool open, opens the tool on the placed annotation clicked. True when it took the
 /// click.
 pub(crate) fn click(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     match app.dialog.as_ref() {
@@ -785,7 +844,7 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     }
 }
 
-/// Each frame: the open tool's frame or datum as it will stand, on its plane at the pointer while it
+/// Each frame: the open tool's annotation as it will stand, on its plane at the pointer while it
 /// waits for its place, else at its place, with its leader to what it controls.
 pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer: Option<Pos2>) {
     let Some(d) = app.dialog.as_ref() else { return };
@@ -795,6 +854,11 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
             paint_plane(painter, proj, &plane);
         }
         return;
+    }
+    // Asked for here, whether or not the symbol has a place yet: the panel says when no font has its
+    // letters.
+    if k.texture.as_ref().and_then(|draft| draft.symbol(surface_texture::language(app))).is_some_and(|symbol| symbol.pending) {
+        surface_texture::ask_again(painter.ctx());
     }
     let Some((_, plane)) = on(app, k, &d.inputs) else { return };
     let local = match (k.placing(&d.inputs), pointer, k.at) {
@@ -820,16 +884,10 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
         crate::scenario::publish_rect("viewport:model_gdt_preview", egui::Rect::from_center_size(at, egui::vec2(12.0, 12.0)));
         return;
     }
-    let standard = standard(app, component(app, k, &d.inputs));
-    let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
-    let (layout, kind) = match k.fields.kind {
-        Kind::Frame => (k.fields.frame(standard).ok().and_then(|f| drawing_scene::gdt::frame_items(&f).ok()), model_annotations::Kind::Frame),
-        Kind::Datum => (rules::DatumIdentifier { standard, letters: k.fields.letters.clone() }.layout(style).ok(), model_annotations::Kind::Datum),
-    };
-    let Some(layout) = layout else { return };
+    let Some((layout, kind)) = layout(app, k, &d.inputs).zip(k.placed()) else { return };
     let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
     let scale = model_annotations::view_pixels_per_mm(app, proj);
-    let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
+    let rect = model_annotations::box_rect(kind, at, layout.size_mm(), scale);
     let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
     let on_face = match selection::items(&d.inputs, 0).first() {
         Some(sel) => matches!(sel, Sel::Face { .. }),
@@ -837,6 +895,20 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     };
     model_annotations::paint_box(painter, rect, end, on_face, kind, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
+}
+
+/// The open tool's box as its fields make it, at its paper size: none while they make none.
+fn layout(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<Layout> {
+    if let Some(draft) = &k.texture {
+        return draft.symbol(surface_texture::language(app)).map(Layout::Texture);
+    }
+    let standard = standard(app, component(app, k, inputs));
+    let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
+    let layout = match k.fields.kind {
+        Kind::Frame => drawing_scene::gdt::frame_items(&k.fields.frame(standard).ok()?).ok()?,
+        Kind::Datum => rules::DatumIdentifier { standard, letters: k.fields.letters.clone() }.layout(style).ok()?,
+    };
+    Some(Layout::Gdt(layout))
 }
 
 /// The plane Annotation Plane makes or makes active, as it lies now: a picked origin or
@@ -880,7 +952,7 @@ fn paint_plane(painter: &egui::Painter, proj: &Proj, plane: &Plane) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenario::Harness;
+    use crate::scenario::{self, Harness};
 
     fn tool(h: &Harness, id: &str) -> (Tool, Vec<SelInput>) {
         let (kind, inputs) = start(&h.app, id).unwrap();
@@ -1108,6 +1180,162 @@ mod tests {
         assert!(cmds[0].1["set"].get("controls").is_none(), "what it controls stays until picked again");
         run(&mut h.app, &k, &inputs).unwrap();
         assert_eq!(h.app.session.doc.annotations.planes[0].frames[0].at, [95.0, 25.0]);
+    }
+
+    /// The open tool's surface texture fields.
+    fn texture(h: &Harness) -> surface_texture::Draft {
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(DialogKind::ModelGdt(k)) => k.texture.clone().expect("a surface texture's tool"),
+            _ => panic!("no tool open"),
+        }
+    }
+
+    /// Types `text` in the open tool's field `handle`, in place of what is there.
+    fn fill(h: &mut Harness, handle: &str, text: &str) {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": text})).unwrap();
+        h.frames(2);
+    }
+
+    /// Chooses `option` in the list `handle`, whose row is `row`, both as the form names them.
+    fn choose(h: &mut Harness, handle: &str, row: &str, option: &str) {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": format!("dialog:{row}:{option}")}})).unwrap();
+        h.frames(2);
+    }
+
+    /// #36560: Surface Texture, from the Annotate tab to the symbol on the face. The record saves a
+    /// limit and an acceptance rule and has no default for either: OK waits for both, without an
+    /// error, and the symbol being placed never shows a limit nobody gave. Placed, it is one undo step
+    /// inside the mode.
+    #[test]
+    fn a_surface_texture_waits_for_its_limit_and_its_rule_then_goes_on_its_face() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        h.app.ui.tab = "ANNOTATE".into();
+        h.app.start(TEXTURE);
+        assert!(h.app.session.annotating(), "it enters Annotate mode");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![face(40.0, 0.0, 15.0)];
+        let DialogKind::ModelGdt(k) = &mut d.kind else { panic!("the tool opens") };
+        k.at = Some([90.0, 40.0]);
+        k.on = Some(On::View("front"));
+        h.frames(3);
+        let missing = |h: &Harness| texture(h).indication().unwrap_err();
+        assert_eq!(missing(&h).text, "Type the limit for Ra.");
+        // What is missing is said right under its own field, not at the end of a form that scrolls.
+        let said_under = |field: &str| {
+            let (field, said) = (scenario::rect_of(field).unwrap(), scenario::rect_of("dialog:hint:texture_missing_0").unwrap());
+            said.top() >= field.bottom() && said.top() - field.bottom() < field.height()
+        };
+        assert!(said_under("texture:limit:0"));
+        fill(&mut h, "texture:limit:0", "0,8");
+        assert_eq!((missing(&h).text.as_str(), missing(&h).missing), ("Choose the acceptance rule for Ra.", true));
+        assert!(said_under("texture:rule:0"));
+        crate::dialogs::confirm(&mut h.app);
+        h.frames(2);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.is_none()) && !h.app.viewport.corner_ok, "OK waits for the rule");
+        assert!(texture(&h).symbol("en").is_some(), "the symbol can be placed before it is complete");
+        choose(&mut h, "texture:rule:0", "ui.surface_texture.rule", "ui.surface_texture.rule_maximum");
+        choose(&mut h, "texture:removal", "ui.surface_texture.removal", "ui.surface_texture.removal_required");
+        assert!(h.app.viewport.corner_ok, "nothing is missing: {:?}", texture(&h).indication());
+        assert!(scenario::rect_of("dialog:hint:texture_missing_0").is_none());
+        let steps = h.app.session.undo.len();
+        crate::dialogs::confirm(&mut h.app);
+        h.frames(3);
+        let [plane] = &h.app.session.doc.annotations.planes[..] else { panic!("the front view's plane") };
+        let [placed] = &plane.textures[..] else { panic!("one surface texture") };
+        assert_eq!((plane.name.as_str(), placed.at), ("Front", [90.0, 40.0]));
+        assert_eq!(placed.indication.text().unwrap(), {
+            let line = json!({"parameter": "Ra", "tolerance": "upper", "limit_um": 0.8, "acceptance": "maximum"});
+            let same = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "removal_required", "all_round": false});
+            serde_json::from_value::<solidcraft_engine::geom::surface_texture::Indication>(same).unwrap().text().unwrap()
+        });
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    }
+
+    /// #36560: no value changes its meaning in the panel. A placed texture opens with all its record
+    /// holds and gives the same record back, in millimetres and in inches; another standard starts
+    /// with its own empty parameter, and back in the first the values are as they were. What the
+    /// record refuses is said in the panel, not dropped.
+    #[test]
+    fn a_surface_textures_fields_keep_the_record_and_each_standards_own_values() {
+        use solidcraft_engine::geom::surface_texture::Indication;
+        let iso = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [
+            {"parameter": "Ra", "tolerance": "upper", "limit_um": 3.2, "acceptance": "sixteen_percent"},
+            {"parameter": "Ra", "tolerance": "lower", "limit_um": 1.6, "acceptance": "sixteen_percent"},
+            {"parameter": "Pt", "tolerance": "upper", "limit_um": 0.0000001, "acceptance": "median"}]},
+            "kind": "removal_prohibited", "lay": "radial", "process": "cast", "all_round": true});
+        let asme = json!({"specification": {"standard": "asme_y14_36_2018", "unit": "microinch", "lines": [
+            {"parameter": "Ra", "maximum": 32, "minimum": 16}, {"parameter": "Rz", "maximum": 125}]}, "kind": "any_process", "all_round": false});
+        let record = |v: &Value| serde_json::from_value::<Indication>(v.clone()).unwrap();
+        for units in ["mm", "in"] {
+            for v in [&iso, &asme] {
+                assert_eq!(surface_texture::Draft::of(&record(v), units).indication(), Ok(record(v)), "{units}");
+            }
+        }
+        assert_eq!(surface_texture::label(&record(&asme)), "Ra 16-32 / Rz 125 µin");
+        assert_eq!(surface_texture::label(&record(&iso)), "U Ra 3.2 µm T16% / L Ra 1.6 µm T16% / Pt 0.0000001 µm Tmed, cast");
+        // The least limits the record takes are longer than a symbol's number: written as it writes them.
+        let mut small = [iso.clone(), asme.clone()];
+        small[0]["specification"]["lines"] = json!([{"parameter": "Ra", "tolerance": "upper", "limit_um": 1e-130, "acceptance": "maximum"}]);
+        small[1]["specification"]["lines"] = json!([{"parameter": "Ra", "maximum": 1e-130}]);
+        assert_eq!(small.map(|v| surface_texture::label(&record(&v))), ["Ra 1e-130 µm, cast", "Ra 1e-130 µin"]);
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        let params = json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [90, 40], "indication": asme});
+        let id = h.app.run(TEXTURE, params).unwrap()["id"].as_u64().unwrap();
+        edit(&mut h.app, id);
+        h.frames(3);
+        choose(&mut h, "texture:standard", "ui.drawing_gdt.standard", "ISO 21920-1:2021");
+        assert!(texture(&h).indication().is_err_and(|p| p.missing), "no ASME value is read as an ISO one");
+        choose(&mut h, "texture:standard", "ui.drawing_gdt.standard", "ASME Y14.36-2018");
+        assert_eq!(texture(&h).indication(), Ok(record(&asme)));
+        fill(&mut h, "texture:minimum:0", "40");
+        let problem = texture(&h).indication().unwrap_err();
+        assert_eq!((problem.text.as_str(), problem.missing), ("The lower limit is above the upper one.", false));
+        fill(&mut h, "texture:minimum:0", "20");
+        h.step(&json!({"click": {"handle": "texture:delete:1"}})).unwrap();
+        h.frames(2);
+        crate::dialogs::confirm(&mut h.app);
+        h.frames(2);
+        let mut edited = asme.clone();
+        edited["specification"]["lines"] = json!([{"parameter": "Ra", "maximum": 32, "minimum": 20}]);
+        let placed = &h.app.session.doc.annotations.planes[0].textures[0];
+        assert_eq!((placed.id, &placed.indication, placed.at), (id, &record(&edited), [90.0, 40.0]), "edited in place");
+    }
+
+    /// #36560: while a symbol waits for the search for its font, the open tool asks for the next frame,
+    /// so its letters come without a move of the mouse. The search answers on its own thread, so the
+    /// first question for a letter always waits: this one is asked for in no other test.
+    #[test]
+    fn a_surface_texture_being_filled_in_asks_again_for_the_font_it_waits_for() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.start(TEXTURE);
+        h.frames(2);
+        let ctx = egui::Context::default();
+        let next_frame = |h: &mut Harness, process: &str| {
+            let line = json!({"parameter": "Ra", "tolerance": "upper", "limit_um": 0.8, "acceptance": "maximum"});
+            let v = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "any_process", "process": process, "all_round": false});
+            let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the tool is open") };
+            k.texture = Some(surface_texture::Draft::of(&serde_json::from_value(v).unwrap(), "mm"));
+            let rect = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let proj = crate::viewport::projection(&h.app, rect);
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&h.app, ui.painter(), &proj, None));
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        for _ in 0..3 {
+            next_frame(&mut h, "ground");
+        }
+        assert_eq!(next_frame(&mut h, "ground"), std::time::Duration::MAX, "nothing to wait for");
+        assert!(next_frame(&mut h, "\u{2a6a5}") <= std::time::Duration::from_millis(16), "the symbol waits for its font");
     }
 
     /// A dimension on the annotation plane of a component placed away from the origin is drawn on

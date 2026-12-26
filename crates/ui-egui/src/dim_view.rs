@@ -1822,10 +1822,10 @@ pub(crate) enum Dragged {
     /// An annotation plane's dimension (RFC 0025), dragged in the model view on its plane:
     /// `sketch.dimension_text` with the plane's id as the sketch.
     Plane { sketch: u64, id: String, plane: solidcraft_kernel::api::record::Plane },
-    /// A feature control frame or datum feature on an annotation plane (RFC 0025), by its id,
-    /// dragged in the model view on its plane: `annotation.frame.edit` or `annotation.datum.edit`
-    /// with its new place, `at`.
-    Annotation { id: u64, frame: bool, plane: solidcraft_kernel::api::record::Plane },
+    /// A feature control frame, datum feature or surface texture on an annotation plane (RFC 0025),
+    /// by its id, dragged in the model view on its plane: its kind's edit command
+    /// ([`crate::model_annotations::Kind::edit`]) with its new place, `at`.
+    Annotation { id: u64, kind: crate::model_annotations::Kind, plane: solidcraft_kernel::api::record::Plane },
     /// A weld's symbol on the model (RFC 0025 §4.6), by the weld's id, dragged on the plane of two
     /// of its joint's axes: `weld.symbol.place` with the elbow's new offset in the joint's frame.
     /// `axes` are the frame's axes along the plane's x, its y and across it; `across` the offset
@@ -2274,9 +2274,9 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
                 let at = *from + by;
                 let _ = app.session.execute("sketch.dimension_text", &json!({"sketch": sketch, "dimension": id, "at": [at.x, at.y]}));
             }
-            Dragged::Annotation { id, frame, .. } => {
+            Dragged::Annotation { id, kind, .. } => {
                 let at = *from + by;
-                let (command, key) = if *frame { ("annotation.frame.edit", "frame") } else { ("annotation.datum.edit", "datum") };
+                let (command, key) = kind.edit();
                 let _ = app.session.execute(command, &json!({key: id, "set": {"at": [at.x, at.y]}}));
             }
             Dragged::Weld { id, axes, across, .. } => {
@@ -2348,8 +2348,7 @@ pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool
     let Some((id, kind)) = crate::model_annotations::hit(app, proj, press) else { return false };
     let Some((plane, [x, y])) = crate::model_annotations::place_of(app, id) else { return false };
     let Some(at) = on_plane(proj, &plane, press) else { return false };
-    let frame = kind == crate::model_annotations::Kind::Frame;
-    begin_drag(app, Dragged::Annotation { id, frame, plane }, Vec2::new(x, y), at);
+    begin_drag(app, Dragged::Annotation { id, kind, plane }, Vec2::new(x, y), at);
     true
 }
 

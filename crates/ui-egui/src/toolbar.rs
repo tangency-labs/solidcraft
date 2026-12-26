@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, SURFACE_TYPES, StateOverlay, command_state};
 #[cfg(test)]
 use solidcraft_engine::cmd::state::{PERSISTENT_COMMANDS, persistent_command};
+use solidcraft_engine::doc::Document;
 
 use crate::ribbon::{self, BUTTON_MIN_WIDTH, ButtonSize, GROUP_HEIGHT, ICON_GROUP_HEIGHT};
 use crate::{SolveApp, app_bar};
@@ -1414,10 +1415,17 @@ fn takes_visible_only(name: &str) -> bool {
     Format::from_name(name).is_ok_and(|format| format.takes("visible_only"))
 }
 
+/// [`exported_from`] the design shown: for an export that has just run on it.
+pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
+    let design = app.session.doc.clone();
+    exported_from(app, &design, path, result, visible_only);
+}
+
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
-/// stays readable after the chip fades.
-pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
+/// stays readable after the chip fades. `design`: the one the file was written from, which may have
+/// been edited since.
+pub(crate) fn exported_from(app: &mut SolveApp, design: &Document, path: &str, result: &Value, visible_only: bool) {
     use crate::i18n::LocaleNames as _;
 
     let listed = |key: &str| -> Vec<String> {
@@ -1450,10 +1458,16 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
         say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
-    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
+    } else if solidcraft_engine::io::is_step_path(path) && design.annotations.has_pmi() {
         // Written without it: say so, so nobody sends the file on thinking it is there.
         line.push_str(" · ");
         line.push_str(tr!(language, "ui.exported_without_pmi"));
+    }
+    // Surface textures are never in a STEP file. With GD&T they are among what it leaves out.
+    let textures = design.annotations.planes.iter().map(|p| p.textures.len()).sum::<usize>();
+    if textures > 0 && result.get("pmi").is_none() && solidcraft_engine::io::is_step_path(path) {
+        line.push_str(" · ");
+        line.push_str(&tr!(language, "ui.exported_without_textures", count = &textures.to_string()));
     }
     app.set_localized_status(line, false);
 }
@@ -4733,6 +4747,65 @@ mod header_report_tests {
         assert!(said(&h, "GD&T not read in:"), "the dimension is listed with why");
         let text = export(&mut h, "again.step");
         assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "a flat file: {text}");
+    }
+
+    /// #36560: no STEP file holds the model's surface textures. A design that has nothing else on its
+    /// model says so after the export, and in the STEP options before it; one without them says nothing.
+    #[test]
+    fn a_step_export_says_how_many_surface_textures_it_leaves_out() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("textured.step").to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(path.clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        let export = |h: &mut crate::scenario::Harness| {
+            run_file_row(&mut h.app, "file.export_step");
+            h.frames(3);
+            h.settle();
+            h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
+        };
+        let none = export(&mut h);
+        assert!(none.contains("textured.step") && !none.contains("urface texture"), "{none}");
+
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        for (face, limit) in [([20, 15, 10], 0.8), ([20, 0, 5], 3.2)] {
+            let line = json!({"parameter": "Ra", "tolerance": "upper", "limit_um": limit, "acceptance": "maximum"});
+            let indication = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "any_process"});
+            let params = json!({"plane": plane, "controls": {"face": face}, "at": [60, 20], "indication": indication});
+            h.app.run("annotation.texture.add", params).unwrap();
+        }
+        assert!(!h.app.session.doc.annotations.has_pmi(), "surface textures alone are nothing a STEP file can hold");
+        let line = export(&mut h);
+        assert!(line.ends_with("Surface textures not written: 2."), "{line}");
+        exported(&mut h.app, "plain.stl", &json!({}), false);
+        assert!(!h.app.status.as_ref().unwrap().0.contains("urface texture"), "only a STEP file is asked for them");
+
+        // The two in the file's design are counted, whatever is done while the file is written: one
+        // deleted and a datum placed since are no part of it.
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        run_file_row(&mut h.app, "file.export_step");
+        held_export(&mut h, &started);
+        let first = h.app.session.doc.annotations.planes[0].textures[0].id;
+        h.app.run("annotation.texture.delete", json!({"texture": first})).unwrap();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 15, 10]}, "at": [70, 20]})).unwrap();
+        release.send(()).unwrap();
+        h.settle();
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(line.ends_with("Surface textures not written: 2.") && !line.contains("GD&T"), "{line}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+
+        run_file_row(&mut h.app, "export_step_options");
+        h.frames(3);
+        let raw = egui::RawInput { screen_rect: Some(h.ctx.content_rect()), focused: true, ..Default::default() };
+        let output = h.ctx.run_ui(raw, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        });
+        let texts: Vec<_> = crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_owned()).collect();
+        assert!(texts.iter().any(|t| t.contains("won't be in the file (2)")), "{texts:?}");
     }
 
     /// #36562: STEP options › AP242 edition: as it starts the file is the one the plain STEP… row

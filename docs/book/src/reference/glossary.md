@@ -1453,7 +1453,8 @@ A drawing requirement for the small-scale shape of a manufactured surface, expre
 parameters and a production-process symbol.
 
 - **In SolidCraft:** `solidcraft_geom::surface_texture::Indication`; the record retains its
-  standard, parameter limits, lay, process note and all-round intent.
+  standard, parameter limits, lay, process note and all-round intent. On the model, the **Surface
+  Texture** tool and `annotation.texture.add` put one on a face, on an annotation plane.
 - **Don't use:** appearance, render material.
 - **For translators:** describes manufactured geometry and acceptance requirements.
 

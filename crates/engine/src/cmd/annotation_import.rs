@@ -103,6 +103,7 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         sketch: solidcraft_sketch::Sketch::new(),
         frames: Vec::new(),
         datums: Vec::new(),
+        textures: Vec::new(),
         hidden: false,
     };
     s.doc_mut().annotations.planes.push(plane);
