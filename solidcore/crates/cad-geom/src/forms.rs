@@ -325,6 +325,39 @@ pub fn line(start: [f64; 3], end: [f64; 3], [t0, t1]: [f64; 2]) -> (Vec<f64>, Ve
     (vec![t0, t0, t1, t1], vec![arr(p0), arr(p1)])
 }
 
+/// The furthest, in mm, that keeping a line by two points may move a point of its edge
+/// ([`line_reach`]): under what a face's check takes for an edge beside its seam (1e-9).
+pub const LINE_DRIFT: f64 = 1e-9;
+
+/// How many times `direction` from `origin` a line's second point is to lie, for the line
+/// `origin + t * direction` over the parameters `interval` to be kept by those two points: 1
+/// where that keeps the edge within [`LINE_DRIFT`], else the greatest power of two that stays on
+/// the edge's side of its furthest parameter.
+///
+/// The second point is rounded to the size of its coordinates, and the direction read back from
+/// the two points is off by that rounding over their distance. One direction of 1 mm at 70,000 mm
+/// from the origin loses 1e-11 of it, and an edge 100,000 mm long then ends 2e-7 mm beside where
+/// it did: a cylinder's seam no longer lies on the cylinder. From a point as far off as the edge
+/// is long, the end is off by a rounding or two. A power of two divides the edge's parameters
+/// exactly.
+#[must_use]
+pub fn line_reach(origin: [f64; 3], direction: [f64; 3], [t0, t1]: [f64; 2]) -> f64 {
+    let far = t0.abs().max(t1.abs());
+    let lost = origin
+        .iter()
+        .zip(direction)
+        .map(|(o, d)| ((o + d - o) - d).abs())
+        .fold(0.0, f64::max);
+    if !(far.is_finite() && lost * far > LINE_DRIFT) {
+        return 1.0;
+    }
+    let mut reach = 1.0;
+    while reach * 2.0 <= far {
+        reach *= 2.0;
+    }
+    reach
+}
+
 /// The piece of the ellipse on `frame` with `radii` from `ends[0]` to `ends[1]`, the short way
 /// (at most a quarter turn): one rational quadratic arc on the knots 0 and 1, built from its
 /// ends. For an ellipse far larger than the piece (a plane almost along a cylinder's axis cuts
@@ -1100,5 +1133,31 @@ mod tests {
         assert!(off.abs() < 1e-9, "{off}");
         assert!(conic_piece(&frame, radii, [at(t0), at(t0)]).is_none());
         assert!(conic_piece(&frame, radii, [at(0.0), at(3.0)]).is_none());
+    }
+
+    /// A line kept by two points has its second point 1 mm on where that keeps its edge within
+    /// [`LINE_DRIFT`], and at the greatest power of two within the edge where it does not. The
+    /// direction read back over the two points is then within a rounding of the largest coordinate
+    /// over the edge's length: at 70 m off and 100 m long, 2^-53 * 2^17 / 2^16 a coordinate.
+    #[test]
+    fn a_long_far_line_has_its_second_point_far_on() {
+        let d = [2. / 7., 3. / 7., 6. / 7.];
+        assert_eq!(line_reach([10., 20., 30.], d, [0., 500.]), 1.);
+        // on whole and half millimetres nothing is rounded, however far
+        assert_eq!(line_reach([70_000.5, 0., 0.], [0.5, 0., 0.], [0., 1e6]), 1.);
+        // a short edge far out stays as it is
+        assert_eq!(line_reach([70_000.1, 0.1, 0.1], d, [0., 10.]), 1.);
+        // the edge may lie before the line's origin
+        let o = [-30_000.1, 50_000.3, 70_000.7];
+        for r in [[0., 100_000.], [-100_000., 0.], [-100_000., 7.]] {
+            let n = line_reach(o, d, r);
+            assert_eq!(n, 65_536.);
+            for (o, d) in o.into_iter().zip(d) {
+                let back = (o + d * n - o) / n;
+                assert!((back - d).abs() <= f64::EPSILON, "{back} {d}");
+            }
+        }
+        assert_eq!(line_reach(o, d, [0., f64::INFINITY]), 1.);
+        assert_eq!(line_reach([f64::NAN; 3], d, [0., 1.]), 1.);
     }
 }

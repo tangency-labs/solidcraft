@@ -1,0 +1,38 @@
+{
+  "en": {
+    "dxf.tangent_keep": "Export tangent edges",
+    "dxf.tangent_omit": "Do not export tangent edges"
+  },
+  "de": {
+    "dxf.tangent_keep": "Tangentialkanten exportieren",
+    "dxf.tangent_omit": "Tangentialkanten nicht exportieren"
+  },
+  "ko": {
+    "dxf.tangent_keep": "접선 모서리 내보내기",
+    "dxf.tangent_omit": "접선 모서리 내보내지 않기"
+  },
+  "ar": {
+    "dxf.tangent_keep": "تصدير الحواف المماسية",
+    "dxf.tangent_omit": "عدم تصدير الحواف المماسية"
+  },
+  "he": {
+    "dxf.tangent_keep": "לייצא קצוות משיקים",
+    "dxf.tangent_omit": "לא לייצא קצוות משיקים"
+  },
+  "ja": {
+    "dxf.tangent_keep": "接線エッジを出力する",
+    "dxf.tangent_omit": "接線エッジを出力しない"
+  },
+  "vi": {
+    "dxf.tangent_keep": "Xuất các cạnh tiếp tuyến",
+    "dxf.tangent_omit": "Không xuất các cạnh tiếp tuyến"
+  },
+  "zh": {
+    "dxf.tangent_keep": "导出相切边",
+    "dxf.tangent_omit": "不导出相切边"
+  },
+  "fr": {
+    "dxf.tangent_keep": "Exporter les arêtes tangentes",
+    "dxf.tangent_omit": "Ne pas exporter les arêtes tangentes"
+  }
+}
