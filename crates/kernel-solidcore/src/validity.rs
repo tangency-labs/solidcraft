@@ -68,14 +68,20 @@ pub(crate) fn narrow_faces(body: &Body, limit: f64) -> Result<Measured<NarrowFac
         if crate::watch::stopped() {
             return Err(crate::watch::cancelled_error("measuring the faces").to_string());
         }
-        match query.face_narrower_than(face, limit) {
+        match crate::watch::under_stop(|| query.face_narrower_than(face, limit)) {
             Ok(None) => {}
             Ok(Some(found)) => {
                 let area = body.face_area(face).ok().flatten();
                 out.found.push(NarrowFace { face, width: found.width, length: area.and_then(|a| found.length(a)), at: found.at });
             }
+            // Stopped part way is no answer about this face.
+            Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("measuring the faces").to_string()),
             Err(e) => out.failed.push((face, e.to_string())),
         }
+    }
+    // The last face's area may have been stopped.
+    if crate::watch::stopped() {
+        return Err(crate::watch::cancelled_error("measuring the faces").to_string());
     }
     Ok(out)
 }
@@ -111,6 +117,7 @@ pub(crate) fn loose_edges(body: &Body, limit: f64) -> Result<Measured<LooseEdge>
                         loose = Some(LooseEdge { edge, face, gap: far.distance.value, at: far.edge_point });
                     }
                 }
+                Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("measuring the edges").to_string()),
                 Err(e) => {
                     out.failed.push((edge, e.to_string()));
                     break;

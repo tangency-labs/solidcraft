@@ -25,8 +25,19 @@
 //! a narrower place on it; one narrower than the limit is never called wide.
 //!
 //! The boundary is every edge the face is trimmed by but the seam where its surface meets itself
-//! and an edge that is a single point (a pole): a face goes on past both. A face without a
-//! boundary (a sphere, a torus) is not narrow.
+//! and an edge that is a pole of its surface: a face goes on past both. An edge is a pole's where
+//! the surface is proved to collapse all along it ([`SurfaceEval::pole_if_certified`]), never
+//! because it is short. A face without a boundary (a sphere, a torus) is not narrow.
+//!
+//! What is measured is the face's parameter surface. A face given by a definition (a round, a
+//! sweep) lies only within its certified deviation `d` of that at the same parameters
+//! ([`super::Face::deviation`]), so each distance between two of its points is within `2 d` of the
+//! one measured, and so is the radius of the largest circle. That is counted in, once each way: a
+//! face is wide where a circle `4 d` wider than the limit fits on the surface measured, and the
+//! width given is `4 d` less than the circle met there, so that wide a circle fits on the face
+//! itself. The face can be up to another `8 d` wider than that than the search alone leaves open.
+//! Where `4 d` is more than [`MARGIN`] of the limit and the circle met is no further than that from
+//! it, the face may be either, and is refused; so is one whose deviation is not known.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion: the stretches wait in
 //! a queue, at most [`MAX_PLACES`] looked at for one face.
@@ -41,6 +52,7 @@ use super::super::vec::VecExt;
 use super::super::{Curve2, SurfaceEval};
 use super::{foot_on_segment, sampled, Loop, Query};
 use crate::error::{Result, SolidError};
+use crate::kernel::CancelToken;
 use crate::math::{det, Vec3};
 
 const OP: &str = "eval::query::face_narrower_than";
@@ -63,8 +75,12 @@ const MAX_SHARPEN: usize = 48;
 /// How far, as a fraction of its radius, a ball may overlap the boundary and still count as only
 /// touching it.
 const TOUCH: f64 = 1e-7;
-/// An edge no longer than this (mm) is a single point.
+/// An edge whose derivative is no longer than this (mm) has no direction to follow its turns by: it
+/// is followed by how far it bows alone.
 const POINT: f64 = 1e-6;
+/// How far apart the points of a pole may lie, for what rounding leaves of one: as a fraction of
+/// the size of the face, and of its distance from the origin.
+const POLE: (f64, f64) = (1e-10, 1e-12);
 /// How much larger, as a fraction, a circle is that counts as larger than another.
 const SAME: f64 = 1e-9;
 /// Neighbouring pieces of an edge that share a box in the search for the nearest, and boxes that
@@ -76,7 +92,8 @@ const CORNER: f64 = 0.02;
 /// The largest circle that fits on a face ([`Query::face_narrower_than`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceWidth {
-    /// Its diameter (mm): twice how far its centre is from the face's boundary.
+    /// Its diameter (mm): twice how far its centre is from the face's boundary, less what the
+    /// face's deviation may take from that.
     pub width: f64,
     /// Its centre, on the face.
     pub at: Vec3,
@@ -93,13 +110,20 @@ pub fn strip_length(area: f64, width: f64) -> Option<f64> {
 impl Query {
     /// How wide face `f` is where it is narrower than `limit` mm (its [`FaceWidth`]), `None` where
     /// a circle that wide fits on it. See the module docs for what is proved and what is
-    /// searched.
+    /// searched. `cancel` is polled at every circle tried and every edge sampled.
     ///
     /// # Errors
     /// [`SolidError::InvalidInput`] for a face the record does not have or a `limit` that is not
     /// finite and above 0; [`SolidError::Unsupported`] for a face whose surface or trims cannot be
-    /// evaluated, or whose boundary has more turns than the search follows.
-    pub fn face_narrower_than(&self, f: usize, limit: f64) -> Result<Option<FaceWidth>> {
+    /// evaluated, whose boundary has more turns than the search follows, or whose deviation from
+    /// its parameter surface is not known or leaves open whether it is narrower than `limit`;
+    /// [`SolidError::Cancelled`] when `cancel` fires.
+    pub fn face_narrower_than(
+        &self,
+        f: usize,
+        limit: f64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<FaceWidth>> {
         if !(limit.is_finite() && limit > 0.0) {
             return Err(SolidError::invalid_input(
                 OP,
@@ -116,8 +140,14 @@ impl Query {
             .get(f)
             .and_then(Option::as_ref)
             .ok_or_else(|| unsupported("the face's surface cannot be evaluated"))?;
-        let reach = 0.5 * limit;
-        let Some(mut region) = Region::new(surface, &face.loops, reach)? else {
+        // How far the largest circle's radius may be from the one measured.
+        let off = 2.0
+            * face
+                .deviation
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .ok_or_else(|| unsupported("how far the face lies from its net is not known"))?;
+        let reach = 0.5 * limit + off;
+        let Some(mut region) = Region::new(surface, &face.loops, reach, cancel)? else {
             return Ok(None);
         };
         // Most faces are wide where the first circle is tried, and that needs no closer sampling
@@ -148,13 +178,21 @@ impl Query {
             Ok(_) => {}
             // That the face is narrow is settled where the first search came to its end: a boundary
             // too long to follow this closely leaves the circle it has.
-            Err(_) if met == Met::Nothing => {}
+            Err(SolidError::Unsupported { .. }) if met == Met::Nothing => {}
             Err(e) => return Err(e),
         }
         let place = best.map(|b| region.sharpened(&b, reach));
-        Ok(place.filter(|p| p.radius < reach).map(|p| FaceWidth {
-            width: 2.0 * p.radius,
-            at: p.centre,
+        let Some(place) = place.filter(|p| p.radius < reach) else {
+            return Ok(None);
+        };
+        if 2.0 * off > MARGIN * limit && place.radius + off >= 0.5 * limit {
+            return Err(unsupported(
+                "the face is as wide as the limit to within how far it may lie from its net",
+            ));
+        }
+        Ok(Some(FaceWidth {
+            width: 2.0 * (place.radius - off).max(0.0),
+            at: place.centre,
         }))
     }
 }
@@ -164,6 +202,14 @@ fn unsupported(reason: &'static str) -> SolidError {
     SolidError::Unsupported {
         operation: OP,
         reason,
+    }
+}
+
+/// Stops the search where `cancel` fires.
+fn poll(cancel: Option<&CancelToken>) -> Result<()> {
+    match cancel {
+        Some(token) => token.check(OP),
+        None => Ok(()),
     }
 }
 
@@ -274,6 +320,7 @@ struct Found {
 /// A face's surface and boundary, ready for the search.
 struct Region<'q> {
     surface: &'q SurfaceEval,
+    cancel: Option<&'q CancelToken>,
     /// The edges, longest first, then the corners.
     sides: Vec<Side<'q>>,
     blocks: Vec<Block>,
@@ -289,14 +336,19 @@ struct Region<'q> {
 impl<'q> Region<'q> {
     /// A face's boundary, sampled for a search that reaches `reach`; `None` for a face
     /// without one.
-    fn new(surface: &'q SurfaceEval, loops: &'q [Loop], reach: f64) -> Result<Option<Region<'q>>> {
-        let mut sides = Vec::new();
-        let mut corners = Vec::new();
+    fn new(
+        surface: &'q SurfaceEval,
+        loops: &'q [Loop],
+        reach: f64,
+        cancel: Option<&'q CancelToken>,
+    ) -> Result<Option<Region<'q>>> {
+        let mut read = Vec::new();
         let (mut lo, mut hi) = empty_box();
         let uses = uses_of(loops);
         for l in loops {
             let Loop::Edges(edges) = l else { continue };
-            let bounding: Vec<_> = edges
+            poll(cancel)?;
+            let edges: Vec<_> = edges
                 .iter()
                 .filter(|u| uses.get(&u.edge) == Some(&1))
                 .map(|u| {
@@ -311,15 +363,22 @@ impl<'q> Region<'q> {
                 })
                 .collect::<Option<_>>()
                 .ok_or_else(unread)?;
-            // A pole's edge is a single point: the face goes on past it.
-            let bounding: Vec<_> = bounding
+            for (_, p) in edges.iter().flat_map(|(_, points)| points) {
+                (lo, hi) = grown(lo, hi, *p);
+            }
+            read.push(edges);
+        }
+        let size = hi.dist(lo);
+        let pole = POLE.0 * size + POLE.1 * lo.len().max(hi.len());
+        let mut sides = Vec::new();
+        let mut corners = Vec::new();
+        for edges in read {
+            // A pole's edge is a single point of the surface: the face goes on past it.
+            let bounding: Vec<_> = edges
                 .into_iter()
-                .filter(|(_, points)| length(points) > POINT)
+                .filter(|(edge, points)| !edge.is_pole(surface, points, pole))
                 .collect();
-            for (i, (edge, points)) in bounding.iter().enumerate() {
-                for (_, p) in points {
-                    (lo, hi) = grown(lo, hi, *p);
-                }
+            for (i, (edge, _)) in bounding.iter().enumerate() {
                 let next = bounding.get(i + 1).or_else(|| bounding.first());
                 if let Some((next, _)) = next {
                     corners.extend(corner(surface, edge, next));
@@ -340,9 +399,9 @@ impl<'q> Region<'q> {
             points: Vec::new(),
             length: 0.0,
         }));
-        let size = hi.dist(lo);
         let mut region = Region {
             surface,
+            cancel,
             sides,
             blocks: Vec::new(),
             boxes: Vec::new(),
@@ -362,6 +421,7 @@ impl<'q> Region<'q> {
             if matches!(side.start, Start::Corner { .. }) {
                 continue;
             }
+            poll(self.cancel)?;
             side.points = side.start.points(self.surface, sag).ok_or_else(unread)?;
             if side.points.len() >= MAX_PIECES.1 {
                 return Err(too_many_turns());
@@ -422,6 +482,7 @@ impl<'q> Region<'q> {
             if !whole && self.settled(&a, &b, goal) {
                 continue;
             }
+            poll(self.cancel)?;
             looked_at += 1;
             if looked_at > MAX_PLACES {
                 return Err(too_many_turns());
@@ -793,6 +854,22 @@ impl Start<'_> {
         let (p, su, sv) = surface.derivs(uv[0], uv[1])?;
         let d = (su * along[0] + sv * along[1]) * (b - a);
         (p.is_finite() && d.is_finite()).then_some((uv, p, d, su.cross(sv)))
+    }
+
+    /// Whether the edge is a pole of the surface: its `points` lie within `reach` of one another,
+    /// and at each of them the surface is proved to collapse to within that along one of its
+    /// parameters. A short edge anywhere else is none.
+    fn is_pole(&self, surface: &SurfaceEval, points: &[(f64, Vec3)], reach: f64) -> bool {
+        let Some((_, first)) = points.first() else {
+            return false;
+        };
+        points.iter().all(|(s, p)| {
+            p.dist(*first) <= reach
+                && self.frame(surface, *s).is_some_and(|(uv, ..)| {
+                    let flat = surface.pole_if_certified(uv, reach);
+                    flat.is_ok_and(|[u, v]| u || v)
+                })
+        })
     }
 
     /// Points along the edge within `sag` of it, each with its `s`; an infinite `sag` still

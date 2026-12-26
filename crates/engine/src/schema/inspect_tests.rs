@@ -2262,6 +2262,72 @@ fn check_body_cancelled_anywhere_is_not_complete() {
     assert!(cancelled > 12, "cancelled at each edge at least: {cancelled}");
 }
 
+/// Measuring the faces and the edges of a body, stopped by the kernel's own token at any of its
+/// checks, says that it was stopped: never that a face or an edge could not be measured, and never
+/// a part of the answer as if it were the whole.
+#[test]
+fn measuring_a_body_stopped_anywhere_is_not_a_failed_measurement() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 0.01, "height": 5, "body_name": "Sheet"}));
+    let state = s.model.state();
+    let body = &state.bodies[0].body;
+    let faces = || solidcraft_kernel::narrow_faces(body, 0.05).map(|m| format!("{m:?}"));
+    let edges = || solidcraft_kernel::loose_edges(body, 0.01).map(|m| format!("{m:?}"));
+    let measures: [(&str, &dyn Fn() -> Result<String, String>); 2] = [("measuring the faces", &faces), ("measuring the edges", &edges)];
+    for (what, measure) in measures {
+        let whole = measure();
+        assert!(whole.as_ref().is_ok_and(|m| m.contains("failed: []")), "{whole:?}");
+        let (mut stopped, mut n) = (0, 1);
+        loop {
+            let (answer, spent) = solidcraft_kernel::within_polls(n, measure);
+            if !spent {
+                assert_eq!(answer, whole);
+                break;
+            }
+            assert_eq!(answer, Err(format!("the operation failed: {what} cancelled")), "at check {n}");
+            stopped += 1;
+            // Every check at first, then further and further apart.
+            n += 1 + n / 20;
+        }
+        assert!(stopped > 20, "{what}: stopped at {stopped} checks only");
+    }
+}
+
+/// A round where two cylinders cross and the flanks of a cut thread are kept by their definition,
+/// and what is measured is a net within a certified deviation of it. The faces are far wider than
+/// the limit, also one not much larger than that deviation, so none is left unchecked.
+#[cfg(feature = "solidcore")]
+#[test]
+fn check_body_measures_faces_known_by_a_definition() {
+    use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Tee"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 25, "base": [0, 0, 20], "axis": "X", "operation": "join", "targets": ["Tee"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 26]], "radius": 1}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [40, 0, 0], "body_name": "Shaft"}));
+    run(&mut s, "solid.thread", json!({"face": [45, 0, 6], "designation": "M10x1.5", "modeled": true}));
+    let state = s.model.state();
+    for name in ["Tee", "Shaft"] {
+        let record = state.body(name).unwrap().body.record().clone();
+        let deviations: Vec<f64> = (record.faces.iter())
+            .filter_map(|f| match &f.surface {
+                Surface::Blend { definition } => match definition.as_ref() {
+                    BlendDefinition::Procedural(d) => Some(d.bound),
+                    _ => None,
+                },
+                Surface::Sweep { definition } => Some(definition.bound),
+                _ => None,
+            })
+            .collect();
+        println!("{name}: {deviations:?}");
+        assert!(!deviations.is_empty() && deviations.iter().all(|d| *d > 0.0 && *d < 1e-3), "{name}: {deviations:?}");
+        for tiny in [0.05, 0.001] {
+            let r = check_body(&mut s, json!({"bodies": [name], "tiny_mm": tiny}));
+            assert_eq!((&r["complete"], findings(&r, "narrow_face").len()), (&json!(true), 0), "{name}: {r}");
+        }
+    }
+}
+
 #[test]
 fn check_body_refuses_hostile_input_in_every_mode() {
     let id = "inspect.check_body";

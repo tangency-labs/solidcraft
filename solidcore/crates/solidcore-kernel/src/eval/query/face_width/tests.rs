@@ -3,6 +3,7 @@
 use super::super::{strip_length, Edge, Face, FaceWidth, Loop, Query, Record, Use};
 use crate::error::SolidError;
 use crate::eval::{Curve2, Frame, Surface};
+use crate::kernel::CancelToken;
 use crate::math::det;
 
 /// A straight trim from `a` to `b`.
@@ -97,7 +98,7 @@ fn face(surface: Surface, loops: Vec<Vec<Curve2>>, seam: Option<[usize; 2]>) -> 
 }
 
 fn width(q: &Query, limit: f64) -> FaceWidth {
-    q.face_narrower_than(0, limit).unwrap().unwrap()
+    q.face_narrower_than(0, limit, None).unwrap().unwrap()
 }
 
 /// `got` is `want` to a millionth of it.
@@ -117,7 +118,7 @@ fn a_long_strip_is_as_wide_as_its_short_side() {
     assert!((got.at - middle).length() < 1e-6, "{:?}", got.at);
     let square = polygon(&[[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
     let q = face(plane(), vec![square], None);
-    assert_eq!(q.face_narrower_than(0, 0.05).unwrap(), None);
+    assert_eq!(q.face_narrower_than(0, 0.05, None).unwrap(), None);
 }
 
 /// A strip of 1 mm² that is 0.01 wide is 100 long; without a width there is no length.
@@ -134,8 +135,8 @@ fn a_strips_length_is_its_area_over_its_width() {
 fn the_limit_itself_is_not_narrow() {
     let square = polygon(&[[0., 0.], [0.9, 0.], [0.9, 0.9], [0., 0.9]]);
     let q = face(plane(), vec![square], None);
-    assert_eq!(q.face_narrower_than(0, 0.05).unwrap(), None);
-    assert_eq!(q.face_narrower_than(0, 0.9).unwrap(), None);
+    assert_eq!(q.face_narrower_than(0, 0.05, None).unwrap(), None);
+    assert_eq!(q.face_narrower_than(0, 0.9, None).unwrap(), None);
     assert_near(width(&q, 1.0).width, 0.9);
     // A limit far past the face's own size measures the same.
     assert_near(width(&q, 1e6).width, 0.9);
@@ -177,7 +178,7 @@ fn corners_that_point_into_the_face_hold_the_circle() {
     ];
     let q = face(plane(), vec![polygon(&cross)], None);
     assert_near(width(&q, 0.05).width, w * std::f64::consts::SQRT_2);
-    assert_eq!(q.face_narrower_than(0, 0.028).unwrap(), None);
+    assert_eq!(q.face_narrower_than(0, 0.028, None).unwrap(), None);
 }
 
 /// In the bend of an L with arms `w` wide the circle touches both outer sides and the corner
@@ -197,7 +198,7 @@ fn a_flat_ring_is_as_wide_as_the_gap_between_its_circles() {
     let loops = vec![circle([4., 5.], 10., true), circle([4., 5.], 9.99, false)];
     let q = face(plane(), loops, None);
     assert_near(width(&q, 0.05).width, 0.01);
-    assert_eq!(q.face_narrower_than(0, 0.0099).unwrap(), None);
+    assert_eq!(q.face_narrower_than(0, 0.0099, None).unwrap(), None);
 }
 
 /// A long narrow ring is measured in a search in step with its length: the circles of a ring 200 mm
@@ -224,7 +225,7 @@ fn a_long_strip_as_wide_as_the_limit_but_for_a_hair_is_measured() {
     };
     let got = width(&ring(0.05 - 1e-6), 0.05);
     assert!((got.width - (0.05 - 1e-6)).abs() < 1e-8, "{}", got.width);
-    let wider = ring(0.05 + 1e-6).face_narrower_than(0, 0.05);
+    let wider = ring(0.05 + 1e-6).face_narrower_than(0, 0.05, None);
     assert_eq!(wider.unwrap(), None);
 }
 
@@ -286,7 +287,7 @@ fn one_wide_place_in_a_long_strip_counts() {
         line([0., 2. * h], [0., 0.]),
     ];
     let q = face(plane(), vec![strip], None);
-    assert_eq!(q.face_narrower_than(0, 0.05).unwrap(), None);
+    assert_eq!(q.face_narrower_than(0, 0.05, None).unwrap(), None);
     let got = width(&q, 0.3);
     assert_near(got.width, 2.0 * r);
     let centre = q.face_point(0, c).unwrap();
@@ -320,7 +321,10 @@ fn a_band_round_a_cylinder_is_as_wide_as_it_is_high() {
     assert_near(got.width, 0.01);
     assert!((got.at.x - 1.005).abs() < 1e-9, "{:?}", got.at);
     // A tube 0.04 round and 5 long: its ends are 5 apart, and nothing else bounds it.
-    assert_eq!(band(0.02, 5.).face_narrower_than(0, 0.05).unwrap(), None);
+    assert_eq!(
+        band(0.02, 5.).face_narrower_than(0, 0.05, None).unwrap(),
+        None
+    );
 }
 
 /// A quarter of a cylinder of radius 0.02, 5 long: the circle round the middle line touches both
@@ -389,7 +393,91 @@ fn a_poles_edge_bounds_nothing() {
     assert!((got - want).abs() < 1e-4 * want, "{got} is not {want}");
     // The whole ball has no boundary at all.
     let ball = face(surface, Vec::new(), None);
-    assert_eq!(ball.face_narrower_than(0, 1e6).unwrap(), None);
+    assert_eq!(ball.face_narrower_than(0, 1e6, None).unwrap(), None);
+}
+
+/// An edge is left out for being a pole, never for being short: a square and a disc smaller than a
+/// thousandth of a micrometre, and a spline patch of that size whose lines are all so short, keep
+/// their boundary and measure what they are.
+#[test]
+fn edges_however_short_bound_a_face() {
+    let side = 5e-7;
+    let corners = [[0., 0.], [side, 0.], [side, side], [0., side]];
+    let square = face(plane(), vec![polygon(&corners)], None);
+    assert_near(width(&square, 0.05).width, side);
+    let disc = face(plane(), vec![circle([0.2, 0.1], 0.4 * side, true)], None);
+    assert_near(width(&disc, 0.05).width, 0.8 * side);
+    let at = |[x, y]: [f64; 2]| [x, y, 0.];
+    let patch = Surface::Spline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: vec![
+            vec![at(corners[0]), at(corners[3])],
+            vec![at(corners[1]), at(corners[2])],
+        ],
+    };
+    let all = polygon(&[[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+    assert_near(width(&face(patch, vec![all], None), 0.05).width, side);
+}
+
+/// A face known to within a deviation of its net: each distance on it may be twice that off, so a
+/// strip gives four times the deviation away, and one wider than the limit by less than that is not
+/// called wide. A larger deviation still tells a strip far from the limit, on either side; one so
+/// near that it could be either is refused, and so is a face whose deviation is not known.
+#[test]
+fn a_faces_deviation_counts_against_its_width() {
+    let narrower = |wide: f64, deviation: Option<f64>| {
+        let trims = polygon(&[[0., 0.], [5., 0.], [5., wide], [0., wide]]);
+        let mut record = face(plane(), vec![trims], None).record().clone();
+        record.faces[0].deviation = deviation;
+        Query::new(record).face_narrower_than(0, 0.05, None)
+    };
+    let width = |wide, deviation| narrower(wide, Some(deviation)).unwrap().unwrap().width;
+    assert_near(width(0.01, 1e-5), 0.01 - 4e-5);
+    assert_eq!(narrower(0.05 + 3e-5, Some(0.0)).unwrap(), None);
+    assert_near(width(0.05 + 3e-5, 1e-5), 0.05 - 1e-5);
+    assert_eq!(narrower(0.05 + 5e-5, Some(1e-5)).unwrap(), None);
+    // 4 d is a twentieth of the limit at 6.25e-4: past that a strip within it is refused.
+    assert_near(width(0.049, 6.2e-4), 0.049 - 4.0 * 6.2e-4);
+    assert_near(width(0.04, 1e-3), 0.04 - 4e-3);
+    assert_near(width(1e-3, 1e-3), 0.0);
+    assert_eq!(narrower(0.06, Some(1e-3)).unwrap(), None);
+    for (wide, deviation) in [
+        (0.049, Some(6.3e-4)),
+        (0.047, Some(1e-3)),
+        (0.053, Some(1e-3)),
+        (0.01, Some(1.0)),
+        (0.01, None),
+        (0.01, Some(-1e-9)),
+        (0.01, Some(f64::NAN)),
+        (0.01, Some(f64::INFINITY)),
+    ] {
+        let refused = narrower(wide, deviation);
+        assert!(
+            matches!(refused, Err(SolidError::Unsupported { .. })),
+            "{wide} {deviation:?}: {refused:?}"
+        );
+    }
+}
+
+/// Cancelled at any of its polls, the search ends there and says so, also in its second part,
+/// whose other refusals leave the answer of the first.
+#[test]
+fn the_search_stops_where_it_is_cancelled() {
+    let triangle = polygon(&[[0., 0.], [0.03, 0.], [0., 0.04]]);
+    let q = face(plane(), vec![triangle], None);
+    let count = CancelToken::after_polls(u64::MAX);
+    let whole = q.face_narrower_than(0, 0.05, Some(&count)).unwrap();
+    assert_eq!(whole, Some(width(&q, 0.05)));
+    let polls = count.polls().unwrap();
+    assert!(polls > 20, "only {polls} polls");
+    for n in 1..=polls {
+        let stopped = q.face_narrower_than(0, 0.05, Some(&CancelToken::after_polls(n)));
+        assert!(
+            matches!(stopped, Err(SolidError::Cancelled { .. })),
+            "poll {n} of {polls}: {stopped:?}"
+        );
+    }
 }
 
 /// Far from the origin the width is still that of the face: rounding there is 2e-12 mm.
@@ -416,18 +504,18 @@ fn what_cannot_be_measured_is_refused() {
     );
     for limit in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(matches!(
-            q.face_narrower_than(0, limit),
+            q.face_narrower_than(0, limit, None),
             Err(SolidError::InvalidInput { .. })
         ));
     }
     assert!(matches!(
-        q.face_narrower_than(1, 1.0),
+        q.face_narrower_than(1, 1.0, None),
         Err(SolidError::InvalidInput { .. })
     ));
     let mut record = q.record().clone();
     record.faces[0].parameters = None;
     assert!(matches!(
-        Query::new(record).face_narrower_than(0, 1.0),
+        Query::new(record).face_narrower_than(0, 1.0, None),
         Err(SolidError::Unsupported { .. })
     ));
     let mut record = q.record().clone();
@@ -437,7 +525,7 @@ fn what_cannot_be_measured_is_refused() {
         pcurve: line([f64::NAN, 0.], [1., 0.]),
     }])];
     assert!(matches!(
-        Query::new(record).face_narrower_than(0, 1.0),
+        Query::new(record).face_narrower_than(0, 1.0, None),
         Err(SolidError::Unsupported { .. })
     ));
 }
