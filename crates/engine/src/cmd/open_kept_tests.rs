@@ -2164,3 +2164,44 @@ fn a_linked_design_with_two_equal_bodies_keeps_both() {
     s.execute("component.insert_design", &json!({"path": part})).unwrap();
     assert_eq!(volumes(&s).len(), 2);
 }
+
+/// #41291: a file without room for every state leaves some out, and opening evaluates their features again.
+/// Where that takes long, a window is given the design as saved at once, view-only, then the design
+/// itself, ready to edit; this build's file and another build's alike. Not where it is quick.
+#[test]
+fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+    for (took, waits) in [(5000.0, true), (20.0, false)] {
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        saved.records["features"][0]["ms"] = json!(took);
+        let pieces: Vec<_> = (0..saved.bodies.len()).map(|i| vec![(i, 1)]).collect();
+        let (thinned, _, _) = saved.thinned(&pieces, 0).unwrap();
+        assert!(thinned.records["features"][0].get("state").is_none() && (thinned.left_out_ms() - took).abs() < 1e-9, "the box's state is left out");
+        let own = dir.path().join(format!("own-{waits}.sc"));
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&thinned)).unwrap();
+        std::fs::write(&own, bytes).unwrap();
+        let others = with_stale_model(dir.path(), &format!("other-{waits}.sc"), &s.doc, &thinned);
+        for (path, another) in [(own, false), (others, true)] {
+            let what = format!("took {took} ms, another build's: {another}");
+            let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = shown.clone();
+            let mut opened = Session { open_stale: Some(Box::new(move |design: Session| seen.lock().unwrap().push(design))), ..Session::default() };
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            let mut shown = std::mem::take(&mut *shown.lock().unwrap());
+            assert_eq!(shown.len(), usize::from(waits), "{what}: shown once, or not at all");
+            if let Some(design) = shown.first_mut() {
+                assert!(design.provisional && design.read_only && design.model.is_shown_only(), "{what}");
+                assert_eq!((volumes(design), design.model.recomputed), (volumes(&s), 0), "{what}: as saved, nothing evaluated for it");
+                assert!(design.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).is_err(), "{what}: view-only");
+            }
+            assert!(!opened.provisional && !opened.read_only && opened.model.recomputed > 0, "{what}: the design itself");
+            assert_eq!((volumes(&opened), opened.rechecking()), (volumes(&s), another), "{what}");
+            opened.settle_recheck(true);
+            assert!(!opened.is_dirty() && opened.undo.is_empty(), "{what}");
+            opened.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 1, "width": 1, "height": 1})).unwrap();
+        }
+    }
+}
