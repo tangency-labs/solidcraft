@@ -8,6 +8,11 @@
 macro_rules! general_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// OK in a feature window whose preview fails keeps the feature anyway (#34504): it goes
+            /// in the timeline in its failed state, with its inputs and error, as a feature that fails
+            /// on rebuild does, and the design saves with it. Off (the default): OK refuses it, as
+            /// before.
+            accept_failed_features: bool = false, PAGE_GENERAL => check_id_help("prefs.accept_failed_features", "prefs.accept_failed_features_tip");
             /// Opening, inserting or dropping a file whose format has import options (STEP, IGES,
             /// FreeCAD, Rhino, glTF) asks them first (`import_options`). Desktop File › Open also
             /// asks for SVG placement options. Off imports with defaults.

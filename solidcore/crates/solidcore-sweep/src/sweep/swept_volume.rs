@@ -44,6 +44,7 @@ pub mod one_sided;
 pub mod planar;
 pub mod shadow;
 pub mod traced;
+pub mod turned;
 
 use crate::eval::geometry::{Curve, Frame, Surface};
 use crate::math::det;
@@ -142,7 +143,7 @@ impl Refusal {
     pub fn reason(self) -> &'static str {
         match self {
             Refusal::Motion => "swept volume: the motion moves nothing or is not finite",
-            Refusal::WholeTurn => "swept volume: a turn of a whole revolution or more is not built yet",
+            Refusal::WholeTurn => "swept volume: a whole turn of this tool is not built yet; turn it less than a whole turn",
             Refusal::SurfaceKind => {
                 "swept volume: a face whose surface is not a plane, cylinder, cone, sphere or torus has no exact characteristic yet"
             }
@@ -152,7 +153,7 @@ impl Refusal {
             Refusal::SkewAxes => {
                 "swept volume: a cylinder, cone or torus turned about an axis skew to its own has no exact characteristic yet"
             }
-            Refusal::OnAxis => "swept volume: a vertex on the turn's axis is not swept yet",
+            Refusal::OnAxis => "swept volume: a tool with a corner on the axis is not turned about it yet; move the axis or the tool so that no corner lies on it",
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
             Refusal::Region => {
                 "swept volume: no loops put together are shown to bound the region the section sweeps"
@@ -228,6 +229,9 @@ const SMALL: f64 = 1e-12;
 
 /// The most turns a screw makes.
 pub const MAX_SCREW_TURNS: f64 = 100.0;
+
+/// The most half turns a motion is taken in one at a time ([`Motion::half_turns`]).
+pub const MOST_PARTS: usize = 16;
 
 impl Motion {
     /// The motion with its axis made unit, or why it is refused: not finite, moving nothing,
@@ -334,6 +338,25 @@ impl Motion {
         }
     }
 
+    /// Whether this is a screw about the line through `origin` along the unit `axis`, rising
+    /// `pitch` a turn, to rounding: a surface that screw sweeps then slides along itself.
+    #[must_use]
+    pub fn is_screw(&self, origin: V, axis: V, pitch: f64) -> bool {
+        let Ok(Motion::Screw {
+            point,
+            axis: own,
+            angle,
+            rise,
+        }) = self.checked()
+        else {
+            return false;
+        };
+        norm(sub(own, axis)) <= SMALL
+            && norm(cross(own, sub(origin, point))) <= SMALL * (norm(origin) + norm(point))
+            && (rise * core::f64::consts::TAU - pitch * angle).abs()
+                <= SMALL * (pitch * angle).abs()
+    }
+
     /// The motion's end as an affine matrix in the row form a body's transform takes: rows 0-2
     /// the images of x, y and z, row 3 the move of the origin (`p' = p·A + t`).
     ///
@@ -364,6 +387,69 @@ impl Motion {
     #[must_use]
     pub fn shift(&self, p: V) -> V {
         sub(self.at(p, 1.0), p)
+    }
+
+    /// A turn of a whole revolution or more ([`Refusal::WholeTurn`]) as the turn of exactly one:
+    /// it carries a body through the same points. `None` for any other motion.
+    #[must_use]
+    pub fn whole_turn(&self) -> Option<Motion> {
+        let (Motion::Turn { point, axis, angle }
+        | Motion::Screw {
+            point,
+            axis,
+            angle,
+            rise: 0.0,
+        }) = *self
+        else {
+            return None;
+        };
+        let whole = 2.0 * core::f64::consts::PI;
+        (finite(point) && angle.is_finite() && angle >= whole).then_some(())?;
+        Some(Motion::Turn {
+            point,
+            axis: unit(axis)?,
+            angle: whole,
+        })
+    }
+
+    /// The motion as that many equal motions one after another, each at most a half turn: the
+    /// first of them, and their count. What the motion carries a body through is the union of
+    /// what each carries it through from where the one before leaves it. `None` for a slide, for
+    /// a motion of a half turn or less, and for one of more than [`MOST_PARTS`] half turns.
+    #[must_use]
+    pub fn half_turns(&self) -> Option<(Motion, usize)> {
+        let count = |angle: f64| {
+            (2..=MOST_PARTS).find(|&n| angle <= n as f64 * core::f64::consts::PI * (1.0 + SMALL))
+        };
+        match *self {
+            Motion::Slide { .. } => None,
+            Motion::Turn { point, axis, angle } => {
+                (angle > core::f64::consts::PI).then_some(())?;
+                let n = count(angle)?;
+                let part = Motion::Turn {
+                    point,
+                    axis,
+                    angle: angle / n as f64,
+                };
+                Some((part, n))
+            }
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => {
+                (angle > core::f64::consts::PI).then_some(())?;
+                let n = count(angle)?;
+                let part = Motion::Screw {
+                    point,
+                    axis,
+                    angle: angle / n as f64,
+                    rise: rise / n as f64,
+                };
+                Some((part, n))
+            }
+        }
     }
 
     /// `p` moved by the fraction `t` of the motion.
@@ -1160,11 +1246,11 @@ fn mix4(a: [f64; 4], b: [f64; 4], f: impl Fn(f64, f64) -> f64) -> [f64; 4] {
 }
 
 /// Bézier pieces with their knot spans: each span and its homogeneous control points.
-type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
+pub(crate) type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
 
 /// De Casteljau's split of the homogeneous Bézier `net` at `s` (any real `s`): the nets over
 /// `[0, s]` and `[s, 1]`, so `s` past `[0, 1]` continues the curve's own polynomial.
-fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+pub(crate) fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
     let mut level = net.to_vec();
     let mut left: Vec<[f64; 4]> = level.first().copied().into_iter().collect();
     let mut right: Vec<[f64; 4]> = level.last().copied().into_iter().collect();
@@ -1186,7 +1272,7 @@ fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
 /// The Bézier pieces of a clamped NURBS of degree `p` (homogeneous points) with their knot
 /// spans, by knot insertion [The NURBS Book, A5.6]. `None` for a knot vector that is not
 /// clamped or does not match the points.
-fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
+pub(crate) fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
     let kn = |i: usize| knots.get(i).copied();
     let m = knots.len().checked_sub(1)?;
     if p == 0 || knots.len() != pts.len() + p + 1 || pts.len() <= p {
@@ -2319,6 +2405,93 @@ pub fn slide_onto(from: V, to: V) -> V {
     sub(to, from)
 }
 
+/// Whether a path's pieces, each given by where it starts and ends, run end to end within
+/// `tolerance`.
+#[must_use]
+pub fn end_to_end(pieces: &[[V; 2]], tolerance: f64) -> bool {
+    pieces.windows(2).all(|w| match w {
+        [[_, end], [start, _]] => norm(sub(*start, *end)) <= tolerance,
+        _ => true,
+    })
+}
+
+/// The turn of an arc from the angle `start` to `end`.
+#[must_use]
+pub fn arc_turn(start: f64, end: f64) -> f64 {
+    end - start
+}
+
+/// How a ball meets the axis of a turn that passes through it ([`ball_through_axis`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BallOnAxis {
+    /// The ball is centred on the axis, to within the tolerance: the turn carries it onto itself.
+    Centred,
+    /// The axis passes through it beside its centre.
+    Beside {
+        /// The direction its centre moves in at the start (unit).
+        ahead: V,
+        /// `-ahead`.
+        behind: V,
+        /// The unit direction from the axis to its centre.
+        out: V,
+        /// Where the axis leaves it, along the axis' direction, and where it comes in.
+        poles: [V; 2],
+        /// Its section by the half-plane from the axis through its centre is bounded by the axis
+        /// between the poles and by its great circle about `behind`, between these angles off
+        /// `out`.
+        arc: [f64; 2],
+    },
+}
+
+/// How the ball about `centre` of `radius` meets the axis of the turn `motion`, where the axis
+/// passes through it; `None` where it does not (or only touches it, to rounding) and for any
+/// other motion.
+///
+/// What such a ball sweeps in a turn of `θ < 2π` is the union of three solids: its section by the
+/// half-plane from the axis through its centre, revolved by `θ`; its half behind that plane at the
+/// start; and its half ahead of that plane at the end. Each lies in the swept volume. And they
+/// cover it: a point at azimuth `ψ` lies in the ball turned by `t` when it is within `radius` of
+/// that ball's centre, and all the centres are at one height and one distance from the axis, so
+/// it lies in one of the balls exactly when it lies in the one whose centre's azimuth is nearest.
+/// For `0 ≤ ψ ≤ θ` that is the ball at `ψ`, whose section there is the revolved one. For any other
+/// `ψ` it is the ball at the start or at the end: at the end for `θ < ψ ≤ θ/2 + π`, which is less
+/// than a half turn ahead of its centre, and at the start for the rest, less than a half turn
+/// behind its own.
+#[must_use]
+pub fn ball_through_axis(
+    centre: V,
+    radius: f64,
+    tolerance: f64,
+    motion: &Motion,
+) -> Option<BallOnAxis> {
+    let Motion::Turn { point, axis, .. } = *motion else {
+        return None;
+    };
+    let from = sub(centre, point);
+    let foot = add(point, mul(axis, dot(from, axis)));
+    let off = sub(centre, foot);
+    let distance = norm(off);
+    // the turn moves the centre, and so every point of the ball's sphere, by twice that at most
+    if 2.0 * distance <= tolerance {
+        return Some(BallOnAxis::Centred);
+    }
+    let square = radius * radius - distance * distance;
+    if !(distance < radius && square > 0.0) {
+        return None;
+    }
+    let up = mul(axis, det::sqrt(square));
+    let out = unit(off)?;
+    let ahead = unit(cross(axis, out))?;
+    let half = core::f64::consts::PI - det::acos(distance / radius);
+    Some(BallOnAxis::Beside {
+        ahead,
+        behind: mul(ahead, -1.0),
+        out,
+        poles: [add(foot, up), sub(foot, up)],
+        arc: [-half, half],
+    })
+}
+
 /// The two frames a torus about the line through `centre` along `axis` can have where the NURBS
 /// form it is given by starts at the homogeneous point `corner`: its longitude measured from the
 /// corner's direction, the form's seam, and turning about `axis` or against it. `None` for a
@@ -2696,19 +2869,55 @@ pub fn edge_point(curve: &Curve, interval: [f64; 2]) -> Option<(V, V)> {
     Some(([p.x, p.y, p.z], [d.x, d.y, d.z]))
 }
 
+/// How the two faces of an edge meet at a point of it ([`edge_sense`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeSense {
+    /// The solid within the wedge of the two faces: the edge stands out.
+    Convex,
+    /// The solid round the wedge of the two faces: the edge is cut in.
+    Concave,
+    /// The faces tangent, within what their normals are known to: neither.
+    Tangent,
+}
+
+/// The turn of two unit normals about a unit tangent below which an edge's faces are tangent.
+const TANGENT_TURN: f64 = 1e-9;
+
+/// How an edge whose two faces have outward unit normals `n1` and `n2` at a point where the
+/// curve's derivative is `t` meets there. `along`: the first face's boundary, seen from outside,
+/// runs round it the way `t` points. `bound`: how far each normal may be from the exact one (0
+/// for normals taken as exact); the faces are tangent where the normals' turn about `t` is no
+/// larger than [`TANGENT_TURN`] plus what those errors can make of it. `None` for a derivative
+/// with no direction (zero or not finite) or normals that are not finite.
+#[must_use]
+pub fn edge_sense(n1: V, n2: V, t: V, along: bool, bound: [f64; 2]) -> Option<EdgeSense> {
+    let t = unit(t)?;
+    let turn = dot(cross(n1, n2), t);
+    if !turn.is_finite() {
+        return None;
+    }
+    let turn = if along { turn } else { -turn };
+    // |n1 x n2 - (n1 + e1) x (n2 + e2)| <= |e1| + |e2| + |e1| |e2| for unit n1, n2
+    let within = TANGENT_TURN + bound[0] + bound[1] + bound[0] * bound[1];
+    Some(if turn > within {
+        EdgeSense::Convex
+    } else if turn < -within {
+        EdgeSense::Concave
+    } else {
+        EdgeSense::Tangent
+    })
+}
+
 /// Whether an edge whose two faces have outward unit normals `n1` and `n2` at a point where
 /// the curve's derivative is `t` is convex there: the solid within the wedge of the two faces,
-/// or the faces tangent. `along`: the first face's boundary, seen from outside, runs round it
-/// the way `t` points.
+/// or the faces tangent ([`edge_sense`] with exact normals, not concave). `along`: the first
+/// face's boundary, seen from outside, runs round it the way `t` points.
 #[must_use]
 pub fn edge_convex(n1: V, n2: V, t: V, along: bool) -> bool {
-    let Some(t) = unit(t) else { return false };
-    let turn = dot(cross(n1, n2), t);
-    if along {
-        turn >= -1e-9
-    } else {
-        turn <= 1e-9
-    }
+    matches!(
+        edge_sense(n1, n2, t, along, [0.0; 2]),
+        Some(EdgeSense::Convex | EdgeSense::Tangent)
+    )
 }
 
 /// How far a face on one of `surfaces` may bulge past its vertices: the largest radius among
@@ -2749,16 +2958,45 @@ pub fn grid(domain: [[f64; 2]; 2]) -> Vec<[f64; 2]> {
     out
 }
 
+/// The point at `uv` of `surface` and its unit normal, the natural one when `outward` (otherwise
+/// reversed); `None` where the surface has no normal or no point.
+#[must_use]
+pub fn point_and_normal(surface: &Surface, uv: [f64; 2], outward: bool) -> Option<(V, V)> {
+    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
+    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
+    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
+    Some(([p.x, p.y, p.z], if outward { n } else { mul(n, -1.0) }))
+}
+
 /// Which way the point at `uv` of `surface` moves under `motion`, its outward normal the
 /// natural one when `outward` (otherwise reversed); `None` where the surface has no normal or no
 /// point.
 #[must_use]
 pub fn side_at(motion: &Motion, surface: &Surface, uv: [f64; 2], outward: bool) -> Option<Side> {
-    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
-    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
-    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
-    let n = if outward { n } else { mul(n, -1.0) };
-    Some(motion.side([p.x, p.y, p.z], n))
+    let (p, n) = point_and_normal(surface, uv, outward)?;
+    Some(motion.side(p, n))
+}
+
+/// The point `by` off `p` along the unit `n`, as the moving solid meets it: moved back to where
+/// the solid starts, at times along `motion`. One of them inside the solid says the motion takes
+/// the solid over that point.
+///
+/// The times run from the whole motion towards its start, or its end when `from_end`, each
+/// `√2` nearer than the last. Material that grows steadily over `p` from that end on is so met
+/// before it is `√2 · by` deep, however soon it has passed.
+#[must_use]
+pub fn met_beyond(motion: &Motion, p: V, n: V, by: f64, from_end: bool) -> Vec<V> {
+    const HALVINGS: usize = 30;
+    let q = add(p, mul(n, by));
+    let mut whole = 1.0;
+    let mut out = Vec::new();
+    for _ in 0..HALVINGS {
+        for t in [whole, whole * core::f64::consts::FRAC_1_SQRT_2] {
+            out.push(motion.at(q, if from_end { t - 1.0 } else { -t }));
+        }
+        whole *= 0.5;
+    }
+    out
 }
 
 /// A wall on a sphere ([`sphere_wall`]).
@@ -2838,7 +3076,7 @@ fn sphere_part(
     let t = (am * dot(between, a) - dot(between, m)) / square;
     let centre = add(point, mul(a, s));
     let size = radius + norm(between);
-    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size {
+    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size + BESIDE {
         return None;
     }
     let ball = det::sqrt(t * t + radius * radius);
@@ -2918,6 +3156,11 @@ fn sphere_part(
         natural,
     ))
 }
+
+/// How far apart the circle's axis and the turn's may pass and still count as meeting for
+/// [`sphere_wall`]: the wall is then that far from the circle's own, a hundredth of the 1e-6 the
+/// kernel joins edges within.
+const BESIDE: f64 = 1e-8;
 
 /// The room, in radians, [`sphere_wall`] leaves round the arc's wall.
 const ROOM: f64 = 0.05;
@@ -3079,11 +3322,22 @@ mod tests {
             let (q, m) = at_wall(&made.surface, [0.5, 0.5]);
             assert_eq!((dot(p, n) > 0.0) == (dot(q, m) > 0.0), made.natural);
         }
-        // a circle whose axis passes 1 beside the turn's lies on no sphere about it
-        assert_eq!(
-            sphere_wall(&motion, &rim(1.0), &quarter(1.0), [0.0, 1.0]).unwrap(),
-            None
-        );
+        // a circle whose axis passes 1 beside the turn's lies on no sphere about it, nor one 1e-7
+        // beside; one 5e-9 beside is on the sphere to well within what the kernel joins
+        for beside in [1.0, 1e-7] {
+            assert_eq!(
+                sphere_wall(&motion, &rim(beside), &quarter(beside), [0.0, 1.0]).unwrap(),
+                None,
+                "{beside}"
+            );
+        }
+        let made = sphere_wall(&motion, &rim(5e-9), &quarter(5e-9), [0.0, 1.0])
+            .unwrap()
+            .unwrap();
+        for uv in grid(made.domain) {
+            let (p, _) = at_wall(&made.surface, uv);
+            assert!((norm(p) - det::sqrt(109.0)).abs() < 1e-8, "{p:?}");
+        }
         // wherever along it the turn's axis is given: a tenth beside is still beside, and one that
         // meets it still sweeps the sphere
         for z in [0.0, 1e3, -1e12] {
@@ -3512,5 +3766,48 @@ mod tests {
             half_angle: 0.3,
         };
         assert_eq!(characteristic(&cone, &m, reach), Err(Refusal::ScrewOffAxis));
+    }
+
+    /// A box's top edge along +x, the top (normal +z) its first face and the +y side (normal +y)
+    /// its second: the top's boundary, seen from above, runs round it along -x, so with the
+    /// derivative +x it runs against it. Convex either way round; with the side facing -y (a
+    /// floor meeting the wall beyond it) concave; a floor whose neighbour is tangent to it
+    /// (normals equal) tangent, which `edge_convex` takes as convex; a derivative of zero has no
+    /// sense.
+    #[test]
+    fn an_edge_sense_is_convex_concave_or_tangent() {
+        let (top, side, x) = ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let back = [-1.0, 0.0, 0.0];
+        assert_eq!(
+            edge_sense(top, side, x, false, [0.0; 2]),
+            Some(EdgeSense::Convex)
+        );
+        assert_eq!(
+            edge_sense(top, side, back, true, [0.0; 2]),
+            Some(EdgeSense::Convex)
+        );
+        let wall = [0.0, -1.0, 0.0];
+        assert_eq!(
+            edge_sense(top, wall, x, false, [0.0; 2]),
+            Some(EdgeSense::Concave)
+        );
+        assert_eq!(
+            edge_sense(top, top, x, false, [0.0; 2]),
+            Some(EdgeSense::Tangent)
+        );
+        assert!(edge_convex(top, top, x, false));
+        assert!(!edge_convex(top, wall, x, false));
+        // a turn of 1e-6 within normals known to 1e-6 each is tangent, and convex when exact
+        let tilted = [0.0, 1e-6, 1.0];
+        assert_eq!(
+            edge_sense(top, tilted, x, false, [1e-6; 2]),
+            Some(EdgeSense::Tangent)
+        );
+        assert_eq!(
+            edge_sense(top, tilted, x, false, [0.0; 2]),
+            Some(EdgeSense::Convex)
+        );
+        assert_eq!(edge_sense(top, side, [0.0; 3], false, [0.0; 2]), None);
+        assert!(!edge_convex(top, side, [0.0; 3], false));
     }
 }

@@ -12,9 +12,11 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
 use super::measure_shape::{Shape, Slot, add_round, centre};
+use crate::cut_face::StandIns;
 use crate::params::bad;
 use crate::schema::inspect::{
-    MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing, SpacingPattern,
+    EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing,
+    SpacingPattern,
 };
 use crate::{Result, Sel, Session};
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -682,7 +684,12 @@ pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>
 /// `inspect.measure` gives it (length, area, volume, radius…), its direction where it has one
 /// (a planar face's normal, a straight edge's direction) and, for an edge, whether it is a line,
 /// a circle, an arc or another curve.
-pub(super) fn resolve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
+pub(super) fn resolve(s: &Session, st: &std::sync::Arc<solidcraft_doc::ModelState>, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
+    if matches!(sel, Sel::CutFace { .. }) {
+        let mut cuts = StandIns::new(st.clone());
+        let face = cuts.stand_in(s, sel.clone()).ok()?;
+        return resolve(s, &cuts.world(), &face);
+    }
     let item = describe(s, st, sel)?;
     let mut json = item.json;
     if matches!(sel, Sel::Edge { .. }) {
@@ -925,6 +932,50 @@ fn triangle_set(item: &Item) -> TriangleSet {
     TriangleSet::new(&Mesh { positions, triangles, ..Mesh::default() })
 }
 
+/// A point of the axis item `axis` and its direction. Its shape is a segment, but it has no ends.
+fn axis_line(axis: &Item) -> Option<(Vec3, UnitVec3)> {
+    let Geo::Points(p) = &axis.geo else { return None };
+    Some((*p.first()?, UnitVec3::new(axis.dir?)?))
+}
+
+/// Every point an item is drawn with.
+fn points_of(geo: &Geo) -> Vec<Vec3> {
+    match geo {
+        Geo::Points(p) => p.clone(),
+        Geo::Tris(t) => t.iter().flatten().copied().collect(),
+    }
+}
+
+/// An axis has no ends, but it is measured as a segment: the one beside `other`, reaching past
+/// both ends of it. The axis comes nearest any point at that point's own height along it, so
+/// nothing of the axis outside this segment is nearer (#37731). It reaches the centre of a round
+/// item too, which can lie far from the points an arc is drawn with.
+fn segment_beside(axis: &Item, other: &Item) -> Option<Shape> {
+    let (origin, dir) = axis_line(axis)?;
+    let dir = dir.vec();
+    let mut points = points_of(&other.geo);
+    if let Shape::Round { center, .. } = other.shape {
+        points.push(center);
+    }
+    let [lo, hi] = cad_geom::axis_geom::span_along_axis(&points, origin, dir)?;
+    let past = 1.0 + (hi - lo);
+    let (a, b) = (origin + dir * (lo - past), origin + dir * (hi + past));
+    (a.is_finite() && b.is_finite()).then_some(Shape::Line { a, b })
+}
+
+/// How far another item reaches from an axis, which runs on for ever: its point farthest out from
+/// the axis, square to it. Returns the distance, the point on the axis and the point on the item,
+/// read off the display mesh.
+fn farthest_from_axis(axis: &Item, other: &Item) -> Option<(f64, Vec3, Vec3)> {
+    let (origin, dir) = axis_line(axis)?;
+    let dir = dir.vec();
+    let out = points_of(&other.geo).into_iter().map(|p| {
+        let foot = origin + dir * cad_geom::cylinder::station(p.into(), origin.into(), dir.into());
+        (p.dist(foot), foot, p)
+    });
+    out.filter(|(d, foot, _)| d.is_finite() && foot.is_finite()).max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
 /// Closest pair of points between two items: triangles against triangles, so faces that cross
 /// meet and an edge of one face can come nearest an edge of the other.
 fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
@@ -1138,8 +1189,8 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
     })
 }
 
-/// `inspect.measure` with `items`: one or two selections, or three or more round ones for
-/// their spacing.
+/// `inspect.measure` with `items`: one or two selections, three or more round ones for their
+/// spacing, or the edges of a closed flat loop for the area inside.
 pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let cmd = "inspect.measure";
     let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
@@ -1151,10 +1202,15 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     }
     let st = s.world_state()?;
     let mut sels = Vec::new();
+    // A section's cut face is measured as the flat sheet it is.
+    let mut cuts = StandIns::new(st.clone());
     for value in list {
         let sel = match value.get("type").and_then(Value::as_str) {
             Some(kind @ ("face" | "edge")) => resolve_pick(&st, kind == "face", value).map_err(|e| bad(cmd, e))?,
-            _ => serde_json::from_value::<Sel>(value.clone()).map_err(|e| bad(cmd, e.to_string()))?,
+            _ => {
+                let sel = serde_json::from_value::<Sel>(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+                cuts.stand_in(s, sel).map_err(|e| bad(cmd, e))?
+            }
         };
         let duplicate = sels.iter().any(|x| match (x, &sel) {
             (Sel::Edge { body: a, index: i, .. }, Sel::Edge { body: b, index: j, .. })
@@ -1165,8 +1221,8 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             sels.push(sel);
         }
     }
-    // Three or more measure only as round items: one that cannot be round (a body, a vertex, a
-    // plane) is refused before anything is measured, as the third item always was.
+    // Three or more measure only as round items or as a loop of edges: one that can be neither (a
+    // body, a vertex, a plane) is refused before anything is measured, as the third item always was.
     if sels.len() > 2
         && !sels.iter().all(|x| {
             matches!(x, Sel::Edge { .. } | Sel::Face { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } | Sel::Profile { .. })
@@ -1174,7 +1230,7 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, MEASURE_ITEM_COUNT));
     }
-    let world = s.world_state()?;
+    let world = cuts.world();
     let mut described = Vec::new();
     for x in &sels {
         // Nothing finds the exact distance from a spline or a conic to another item yet.
@@ -1189,14 +1245,50 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         described.push(describe(s, &world, x).ok_or_else(|| match (missing_point(&world, x), freeform_curve(s, &world, x)) {
             (Some(why), _) => bad(cmd, why),
             (None, Some(kind)) => bad(cmd, format!("this sketch {kind} can't be measured: its exact length can't be found")),
-            (None, None) => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+            (None, None) => match x {
+                Sel::Body { name } if world.body(name).is_none() => bad(cmd, format!("no body named '{name}'")),
+                _ => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+            },
         })?);
+    }
+    let is_axis = |i: usize| matches!(sels.get(i), Some(Sel::Axis { .. }));
+    let unbounded = |i: usize| matches!(sels.get(i), Some(Sel::Plane { .. } | Sel::Axis { .. }));
+    if let [a, b] = described.as_mut_slice() {
+        if is_axis(0) && !unbounded(1) {
+            a.shape = segment_beside(a, b).unwrap_or(a.shape);
+        } else if is_axis(1) && !unbounded(0) {
+            b.shape = segment_beside(b, a).unwrap_or(b.shape);
+        }
     }
     let mut out =
         MeasuredItems { items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(), ..MeasuredItems::default() };
-    if described.len() > 2 {
-        out.spacing = Some(spacing(cmd, &described)?);
+    if described.len() > 1 {
+        match super::measure_loop::area(&world, &sels) {
+            Some(Ok(area_mm2)) => {
+                let length = |item: &Item| ["length_mm", "circumference", "arc_length"].iter().find_map(|key| item.json[*key].as_f64());
+                out.enclosed = Some(EnclosedArea { area_mm2, perimeter_mm: described.iter().filter_map(length).sum() });
+                // Arcs that close a loop can be holes in a row too: their spacing stays.
+                if described.len() > 2 && described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) {
+                    out.spacing = spacing(cmd, &described).ok();
+                }
+            }
+            // Round edges that make no loop are holes in a row or round a bolt circle.
+            Some(Err(why)) if described.len() > 2 && !described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) => {
+                return Err(bad(cmd, why));
+            }
+            _ if described.len() > 2 => out.spacing = Some(spacing(cmd, &described)?),
+            _ => {}
+        }
     }
+    let moments = |face: &Item, along: Option<Vec3>| match (&face.exact, face.shape) {
+        (Some(Exact::Faces { body, faces }), Shape::Plane { .. }) => super::measure_moments::of_face(world.body(body)?, faces, along),
+        _ => None,
+    };
+    out.area_moments = match described.as_slice() {
+        [face] => moments(face, None),
+        [face, Item { shape: Shape::Line { a, b }, .. }] | [Item { shape: Shape::Line { a, b }, .. }, face] => moments(face, Some(*b - *a)),
+        _ => None,
+    };
     if let [one] = described.as_slice() {
         let copy = |k: &str| one.json.get(k).cloned();
         out.diameter = copy("diameter");
@@ -1212,7 +1304,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         }
     }
     if let [a, b] = described.as_slice() {
-        let near = closest(a, b);
+        let near = match (axis_line(a).filter(|_| is_axis(0)), axis_line(b).filter(|_| is_axis(1))) {
+            (Some((p, d)), Some((q, e))) => Some(super::measure_shape::line_line(p, d, q, e)),
+            _ => closest(a, b),
+        };
         let far = farthest(&a.geo, &b.geo);
         let c = centre(&a.shape, &b.shape);
         // An exact closest or farthest distance stands only where the mesh agrees with it to
@@ -1249,7 +1344,6 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
                 out.closest_note = Some(format!("approximate, from the display mesh: {e}"));
             }
         }
-        let unbounded = |i: usize| matches!(sels.get(i), Some(Sel::Plane { .. } | Sel::Axis { .. }));
         // A datum plane runs on for ever: against anything its drawn point can't stand for (a
         // body, a cylinder or sphere face, a circle), the other item's nearest point.
         let datum = |plane: &Item, other: &Item| match sels.get(if std::ptr::eq(plane, a) { 0 } else { 1 }) {
@@ -1310,15 +1404,19 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             _ => {}
         }
         // Against a datum plane the farthest point is the one highest off the plane, not the one
-        // farthest from where the plane is drawn.
+        // farthest from where the plane is drawn, and against an axis the one farthest out from
+        // it. An axis and another axis or a datum plane have no farthest points.
         let is_plane = |i: usize| matches!(sels.get(i), Some(Sel::Plane { .. }));
-        let off_plane = match (unbounded(0), unbounded(1)) {
+        let off_datum = match (unbounded(0), unbounded(1)) {
             (false, true) if is_plane(1) => farthest_from_datum_plane(&world, b, a).map(|(d, p, q)| (d, q, p)),
             (true, false) if is_plane(0) => farthest_from_datum_plane(&world, a, b),
+            (false, true) => farthest_from_axis(b, a).map(|(d, p, q)| (d, q, p)),
+            (true, false) => farthest_from_axis(a, b),
             _ => None,
         };
-        let (far, max) = match off_plane {
+        let (far, max) = match off_datum {
             Some((d, p, q)) => (Some((p, q)), Some(d)),
+            None if is_axis(0) || is_axis(1) => (None, None),
             None => (far, max),
         };
         if let (Some((p, q)), Some(d)) = (far, max) {
