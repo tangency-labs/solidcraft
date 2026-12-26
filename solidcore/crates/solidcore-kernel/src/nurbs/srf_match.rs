@@ -21,6 +21,8 @@
 //! surface has none (mapped as the stations are); and across the boundary, the first span is
 //! halved until the net has at least `rows + 2` rows, so the rows that move leave the far side
 //! (its position and tangent) where it was. The surface's shape does not change in refinement.
+//! The raise, refinement and halving, and the end coefficients below, are shared with the
+//! attached strips of [`crate::nurbs::srf_attach::strip`] ([`refine_for_rows`]).
 //!
 //! **The row solve.** With `P_0`, `P_1`, `P_2` the rows from the boundary, `u_i` the knots across
 //! (clamped: `u_0 = .. = u_p`), the boundary's derivatives across it are the clamped B-spline's
@@ -73,16 +75,17 @@ use crate::nurbs::crv_basic::Boundary;
 use crate::nurbs::crv_fit::p1::interp_given_params;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::CPoint;
+use crate::nurbs::srf_attach::strip::{
+    clamped, first_coefficient, refine_for_rows, second_coefficients, RowDegrees,
+};
 use crate::nurbs::srf_basic::{Direction, Surface};
-use crate::nurbs::srf_tool::p1::{insert_knot, insert_knots};
-use crate::nurbs::srf_tool::p2::elevate_degree;
+#[cfg(test)]
+use crate::nurbs::srf_tool::p1::insert_knots;
 
 const OP: &str = "nurbs::srf_match::match_boundary";
 
 /// The most knots of the target inserted along the boundary.
 const MAX_INSERTED: usize = 64;
-/// The most halvings of the first span across the boundary.
-const MAX_HALVINGS: usize = 8;
 
 /// The continuity a matched boundary meets the target with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -202,7 +205,7 @@ pub fn match_boundary(
 
     // G1: the row behind it so the boundary leaves into the target's tangent plane
     if k >= 1 {
-        let c1 = p as f64 / span(&u, p + 1, 1)?;
+        let c1 = first_coefficient(&u, p, OP)?;
         let across = stations
             .iter()
             .map(|st| -> Result<Vec3> {
@@ -224,7 +227,7 @@ pub fn match_boundary(
     if k >= 2 {
         carry_into(&mut new, &old, 2)?;
         let trial = with_rows(&s, &new)?;
-        let c2 = (p * (p - 1)) as f64 / (span(&u, p + 1, 2)? * span(&u, p + 2, 2)?);
+        let (c2, _) = second_coefficients(&u, p, OP)?;
         let lift = stations
             .iter()
             .map(|st| -> Result<Vec3> {
@@ -311,7 +314,17 @@ pub fn match_plane(
         .unitize()
         .map_err(|_| invalid("the plane's normal has no length"))?;
     let turned = to_left(srf, side)?;
-    let mut s = halve_across(raise_across(turned, k)?, how.rows)?;
+    let mut s = refine_for_rows(
+        turned,
+        Direction::U,
+        RowDegrees {
+            across: k + 1,
+            along: 0,
+        },
+        |_: &Surface| Ok(Vec::new()),
+        how.rows,
+        OP,
+    )?;
     let plane = Mirror { origin, normal: n };
     let before = plane.measure(&s)?;
 
@@ -422,20 +435,6 @@ impl Mirror {
 }
 
 // ---- the surface turned so its boundary is u = umin ----------------------------------------
-
-/// Whether both knot vectors are clamped: `p + 1` equal knots at each end.
-fn clamped(s: &Surface) -> bool {
-    let (p, q) = s.degrees();
-    let ends = |k: &[f64], d: usize| {
-        let (Some(first), Some(last)) = (k.first(), k.last()) else {
-            return false;
-        };
-        k.len() >= 2 * (d + 1)
-            && k.iter().take(d + 1).all(|x| x == first)
-            && k.iter().rev().take(d + 1).all(|x| x == last)
-    };
-    ends(s.u_knots(), p) && ends(s.v_knots(), q)
-}
 
 /// `s` with u reversed: rows in reverse order, knots `u_0 + u_r - u_(r-i)`.
 fn reverse_u(s: &Surface) -> Result<Surface> {
@@ -653,7 +652,10 @@ fn derivs(s: &Surface, u0: f64, v: f64, vk: &[f64]) -> Result<Vec<Vec<Vec3>>> {
 
 // ---- refinement and stations ------------------------------------------------------------------
 
-/// `s` (turned) raised and refined so it can carry the target at order `k` with `rows` rows.
+/// `s` (turned) raised and refined so it can carry the target at order `k` with `rows` rows
+/// ([`refine_for_rows`]): across to degree at least `k + 1`; along to the target's degree there
+/// (when it is at most 3 above the surface's), with the target's inner knots there inserted where
+/// the surface has none; the first span across halved until `rows` rows move.
 fn refine(
     s: Surface,
     edge: &TargetEdge<'_>,
@@ -661,66 +663,40 @@ fn refine(
     k: usize,
     rows: usize,
 ) -> Result<Surface> {
-    // across: degree at least k + 1
-    let mut s = raise_across(s, k)?;
     let (_, q) = s.degrees();
-    // along: the target's degree, and its inner knots where the surface has none
     let (tq, tk) = edge.along_knots();
-    if tq > q && tq - q <= 3 {
-        s = elevate_degree(&s, tq - q, Direction::V)?;
-    }
-    let (lo, hi) = {
-        let r = s.parameter_bounds();
-        (r.vb, r.vt)
-    };
-    let tol = EFF_ZERO * (1.0 + (hi - lo).abs());
-    let mut add: Vec<f64> = Vec::new();
-    for &t in tk {
-        if !(t > edge.along[0] && t < edge.along[1]) {
-            continue;
-        }
-        let g = edge.unmapped(t, lo, hi, reversed);
-        let present = s.v_knots().iter().any(|x| (x - g).abs() <= tol)
-            || add.iter().any(|x| (x - g).abs() <= tol);
-        if !present && g > lo + tol && g < hi - tol && add.len() < MAX_INSERTED {
-            add.push(g);
-        }
-    }
-    if !add.is_empty() {
-        add.sort_by(f64::total_cmp);
-        s = insert_knots(&s, &add, Direction::V)?;
-    }
-    halve_across(s, rows)
-}
-
-/// `s` (turned) raised across its boundary to degree at least `k + 1`.
-fn raise_across(s: Surface, k: usize) -> Result<Surface> {
-    let (p, _) = s.degrees();
-    if p < k + 1 {
-        elevate_degree(&s, k + 1 - p, Direction::U)
-    } else {
-        Ok(s)
-    }
-}
-
-/// `s` (turned) with the first span across its boundary halved until the `rows` rows that move
-/// leave the far side's two where they were.
-fn halve_across(mut s: Surface, rows: usize) -> Result<Surface> {
-    for _ in 0..MAX_HALVINGS {
-        if s.n() > rows {
-            break;
-        }
-        let (p, _) = s.degrees();
-        let u = s.u_knots();
-        let (Some(&a), Some(&b)) = (u.get(p), u.get(p + 1)) else {
-            return Err(invalid("a knot vector shorter than its degree"));
+    let along = if tq > q && tq - q <= 3 { tq } else { q };
+    let knots = |s: &Surface| -> Result<Vec<f64>> {
+        let (lo, hi) = {
+            let r = s.parameter_bounds();
+            (r.vb, r.vt)
         };
-        s = insert_knot(&s, (a + b) / 2.0, 1, Direction::U)?;
-    }
-    if s.n() < rows + 1 {
-        return Err(invalid("the surface cannot be refined to rows enough"));
-    }
-    Ok(s)
+        let tol = EFF_ZERO * (1.0 + (hi - lo).abs());
+        let mut add: Vec<f64> = Vec::new();
+        for &t in tk {
+            if !(t > edge.along[0] && t < edge.along[1]) {
+                continue;
+            }
+            let g = edge.unmapped(t, lo, hi, reversed);
+            let present = s.v_knots().iter().any(|x| (x - g).abs() <= tol)
+                || add.iter().any(|x| (x - g).abs() <= tol);
+            if !present && g > lo + tol && g < hi - tol && add.len() < MAX_INSERTED {
+                add.push(g);
+            }
+        }
+        Ok(add)
+    };
+    refine_for_rows(
+        s,
+        Direction::U,
+        RowDegrees {
+            across: k + 1,
+            along,
+        },
+        knots,
+        rows,
+        OP,
+    )
 }
 
 /// One station per column of the boundary of `s` (turned), at its Greville abscissa.
@@ -875,19 +851,6 @@ fn u_lo(u: &[f64]) -> Result<f64> {
     u.first()
         .copied()
         .ok_or_else(|| invalid("an empty knot vector"))
-}
-
-/// `u[i] - u[j]`, refused when not positive.
-fn span(u: &[f64], i: usize, j: usize) -> Result<f64> {
-    let (Some(a), Some(b)) = (u.get(i), u.get(j)) else {
-        return Err(invalid("a knot past the vector"));
-    };
-    let d = a - b;
-    if d > 0.0 {
-        Ok(d)
-    } else {
-        Err(invalid("an empty first span across the boundary"))
-    }
 }
 
 #[cfg(test)]

@@ -31,6 +31,7 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::p2 as brep_p2;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face_p2_topology;
+use crate::topology::proto_topology::face_definitions::{Definition, FaceDefinitions};
 use crate::topology::proto_topology::p2::EXACT_TOL_FACTOR;
 use crate::topology::topology as topo;
 use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, FaceId, VertexId};
@@ -2876,6 +2877,10 @@ pub struct ProtoTopologyManager<O> {
     /// Boolean returns it once every proto edge is resolved
     /// ([`ProtoTopologyManager::take_self_loop_refusal`]).
     self_loop_refusal: Option<SolidError>,
+    /// Not upstream (tangency-labs/solidcraft#35333): the definitions by the face they lie on,
+    /// for the splits of the imprint
+    /// ([`ProtoTopologyManager::definitions_a_split_can_move`]).
+    pub(in crate::topology::proto_topology) face_definitions: FaceDefinitions,
     /// Derived `EntityRef`-keyed lookup cache for listed `EdgeDefinition`s and
     /// `VertexDefinition`s (pure cache; ignored by `PartialEq`).
     def_index: DefIndex,
@@ -3772,6 +3777,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             seam_straddles: Vec::new(),
             coincident_edges: Vec::new(),
             self_loop_refusal: None,
+            face_definitions: FaceDefinitions::default(),
             def_index: DefIndex::default(),
             pv_regions: PvRegionIndex::default(),
             pv_spatial: PvSpatialIndex::default(),
@@ -4082,6 +4088,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         self.pvs.push(pv);
+        // (its definitions are now ones a face split can move, `face_definitions`)
+        let made = self.proto_vertex(pv).map(|v| v.vertex_defs.clone());
+        for vd in made.unwrap_or_default() {
+            self.face_definitions.note(Definition::Vertex(vd));
+        }
         if self.pv_spatial.active {
             if !self.pv_spatial.dirty {
                 if self.pv_spatial.is_listed(pv) {
@@ -4128,6 +4139,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         self.pes.push(pe);
+        // (as in `add_proto_vertex`)
+        let made = self.proto_edge(pe).map(|e| e.edge_defs.clone());
+        for ed in made.unwrap_or_default() {
+            self.face_definitions.note(Definition::Edge(ed));
+        }
     }
 
     /// Lists `pf` (`AddProtoFace`).
@@ -4147,6 +4163,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the vertex definition `vd`.
     pub fn vertex_def_mut(&mut self, vd: VertexDefId) -> Option<&mut VertexDefinition<O>> {
+        self.face_definitions.note(Definition::Vertex(vd));
         self.def_index.vd_dirty = true;
         self.vertex_def_store
             .get_mut(vd.0 as usize)
@@ -4156,6 +4173,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Internal mutable access to `vd` for callers that do not change `src_topo` or
     /// `proto_vertex`.
     pub(crate) fn vd_meta_mut(&mut self, vd: VertexDefId) -> Option<&mut VertexDefinition<O>> {
+        self.face_definitions.note(Definition::Vertex(vd));
         self.vertex_def_store
             .get_mut(vd.0 as usize)
             .and_then(Option::as_mut)
@@ -4171,6 +4189,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the edge definition `ed`.
     pub fn edge_def_mut(&mut self, ed: EdgeDefId) -> Option<&mut EdgeDefinition<O>> {
+        self.face_definitions.note(Definition::Edge(ed));
         self.def_index.ed_dirty = true;
         self.edge_def_store
             .get_mut(ed.0 as usize)
@@ -4180,6 +4199,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Internal mutable access to `ed` for callers that do not change `src_topo` or
     /// `proto_edge`.
     pub(crate) fn ed_meta_mut(&mut self, ed: EdgeDefId) -> Option<&mut EdgeDefinition<O>> {
+        self.face_definitions.note(Definition::Edge(ed));
         self.edge_def_store
             .get_mut(ed.0 as usize)
             .and_then(Option::as_mut)
@@ -4704,57 +4724,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         out
     }
 
-    /// All listed `EdgeDefId`s whose `src_topo(which) == Some(target)`, in exact
-    /// [`Self::all_edge_definitions`] order.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Self::all_edge_definitions`] on fallback.
-    pub(crate) fn edge_defs_on_src_topo(
-        &mut self,
-        geometry: &impl ClassGeometry<O>,
-        which: i32,
-        target: O,
-    ) -> Result<Vec<EdgeDefId>> {
-        self.sync_edge_def_index(geometry)?;
-        if self.def_index.ed_dirty {
-            return self.all_edge_definitions();
-        }
-        let Ok(Some(entity)) = resolve_opt_entity(geometry, Some(target)) else {
-            return self.all_edge_definitions();
-        };
-        let mut by_pe: BTreeMap<u64, (ProtoEdgeId, Option<Vec<EdgeDefId>>)> = BTreeMap::new();
-        let mut record_match = |ed: EdgeDefId| {
-            let Some(d) = self.edge_def(ed) else {
-                return;
-            };
-            if d.src_topo(which) != Some(target) {
-                return;
-            }
-            let Some(pe) = d.proto_edge else {
-                return;
-            };
-            let Some(pe_ord) = self.def_index.pe_order(pe) else {
-                return;
-            };
-            if let (_, Some(list)) = by_pe
-                .entry(pe_ord)
-                .or_insert_with(|| (pe, Some(Vec::new())))
-            {
-                list.push(ed);
-            }
-        };
-        if let Some(bucket) = self.def_index.ed_side(which).get(&entity) {
-            for &ed in bucket {
-                record_match(ed);
-            }
-        }
-        for &ed in self.def_index.ed_side_unres(which) {
-            record_match(ed);
-        }
-        Ok(self.order_grouped_edge_defs(by_pe))
-    }
-
     /// All listed `EdgeDefId`s that `update_edges` may act on: every definition of a
     /// proto edge ending at `calling_pv`, union every definition with
     /// `src_topo(which) == Some(old_edge)`, in exact [`Self::all_edge_definitions`] order.
@@ -5047,7 +5016,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] when the store is full.
     pub fn insert_vertex_definition(&mut self, vd: VertexDefinition<O>) -> Result<VertexDefId> {
-        push_store(&mut self.vertex_def_store, vd).map(VertexDefId)
+        let id = push_store(&mut self.vertex_def_store, vd).map(VertexDefId)?;
+        self.face_definitions.note(Definition::Vertex(id));
+        Ok(id)
     }
 
     /// Stores an edge definition (`new (pOwner) SmEdgeDefinition(..)`).
@@ -5056,7 +5027,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] when the store is full.
     pub fn insert_edge_definition(&mut self, ed: EdgeDefinition<O>) -> Result<EdgeDefId> {
-        push_store(&mut self.edge_def_store, ed).map(EdgeDefId)
+        let id = push_store(&mut self.edge_def_store, ed).map(EdgeDefId)?;
+        self.face_definitions.note(Definition::Edge(id));
+        Ok(id)
     }
 
     /// Stores a copy of the edge definition `ed` (the copy constructor
@@ -7448,6 +7421,12 @@ mod tests {
         m.add_proto_vertex(pv0);
         m.add_proto_vertex(pv1);
 
+        // no proto edge ends at it: `edge_defs_for_update_edges` then reads the sides' index alone
+        let lone = m
+            .new_proto_vertex(Point3::new(0.0, 10.0, 0.0), 1e-5)
+            .unwrap();
+        m.add_proto_vertex(lone);
+
         let pe0 = m.new_proto_edge(&k, Some(pv0), Some(pv1), ivl).unwrap();
         let pe1 = m.new_proto_edge(&k, Some(pv0), Some(pv1), ivl).unwrap();
         m.add_proto_edge(pe0);
@@ -7483,15 +7462,18 @@ mod tests {
 
         let unsynced = m.clone();
         assert_eq!(
-            m.edge_defs_on_src_topo(&geom, 1, e1).unwrap(),
+            m.edge_defs_for_update_edges(&geom, 1, e1, Some(lone))
+                .unwrap(),
             vec![ed0, ed1]
         );
         assert_eq!(
-            m.edge_defs_on_src_topo(&geom, 2, f1).unwrap(),
+            m.edge_defs_for_update_edges(&geom, 2, f1, Some(lone))
+                .unwrap(),
             vec![ed0, ed1]
         );
         assert_eq!(
-            m.edge_defs_on_src_topo(&geom, 2, f2).unwrap(),
+            m.edge_defs_for_update_edges(&geom, 2, f2, Some(lone))
+                .unwrap(),
             Vec::<EdgeDefId>::new()
         );
         // Cache sync must not affect logical PartialEq.
@@ -7501,8 +7483,16 @@ mod tests {
         m.set_edge_def_src_topo(ed0, 2, PointClassType::Face, f2, &geom)
             .unwrap();
         m.compact_ed_side_bucket(2, f1, &geom);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 2, f1).unwrap(), vec![ed1]);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 2, f2).unwrap(), vec![ed0]);
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 2, f1, Some(lone))
+                .unwrap(),
+            vec![ed1]
+        );
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 2, f2, Some(lone))
+                .unwrap(),
+            vec![ed0]
+        );
 
         // VertexDef indexing & src_topo move.
         let mut pc1 = PointClassification::new(1e-5);
@@ -7527,12 +7517,22 @@ mod tests {
         m.edge_def_mut(ed1)
             .unwrap()
             .set_src_topo(1, PointClassType::Edge, e2);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 1, e1).unwrap(), vec![ed0]);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 1, e2).unwrap(), vec![ed1]);
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 1, e1, Some(lone))
+                .unwrap(),
+            vec![ed0]
+        );
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 1, e2, Some(lone))
+                .unwrap(),
+            vec![ed1]
+        );
 
         // Deleting a still-listed proto edge preserves dangling-PE InvalidInput error.
         let _ = m.delete_proto_edge_object(pe1);
-        assert!(m.edge_defs_on_src_topo(&geom, 1, e1).is_err());
+        assert!(m
+            .edge_defs_for_update_edges(&geom, 1, e1, Some(lone))
+            .is_err());
     }
 
     #[test]

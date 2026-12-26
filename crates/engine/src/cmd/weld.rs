@@ -224,7 +224,11 @@ fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_
         let mut evaluated = serde_json::Map::new();
         for key in values.keys() {
             let expr = req_expr(cmd, size, key)?;
-            let value = if key == "n" { s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))? } else { length(s, cmd, &expr)? };
+            let value = if key == "n" {
+                super::features::typed_value(&s.doc, &expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?
+            } else {
+                length(s, cmd, &expr)?
+            };
             evaluated.insert(key.clone(), serde_json::json!(value));
         }
         raw.insert("size".into(), Value::Object(evaluated));
@@ -272,7 +276,7 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
             }
         }
     }
-    let (built, notes) = built_to_place(s, CMD, &mut settings)?;
+    let (built, notes) = built_to_place(s, CMD, &mut settings, replace)?;
     // a throat still here in an AWS design has no leg that keeps it, so no callout either (W42)
     if s.doc.weld_standard.as_deref() == Some(AWS) {
         by_leg(s, &mut settings)
@@ -297,6 +301,8 @@ enum BuiltToPlace {
     Placed(std::sync::Arc<solidcraft_doc::ModelState>, Vec<solidcraft_doc::kernel::Body>, std::sync::Arc<[solidcraft_doc::weld_build::WeldNotice]>),
     /// Still being worked out by the weld tool.
     Early(Vec<solidcraft_doc::kernel::Body>),
+    /// None built: the weld edited keeps the beads it has, as its look alone changed.
+    Stands,
 }
 impl BuiltToPlace {
     /// Kept for weld `id`, now saved, so they are not built a second time.
@@ -304,12 +310,14 @@ impl BuiltToPlace {
         match self {
             Self::Placed(world, beads, notices) => s.keep_weld_beads(id, &world, beads, notices),
             Self::Early(beads) => s.keep_early_weld(id, beads),
+            Self::Stands => s.restyle_weld(id),
         }
     }
 }
 /// The checks a weld passes before weld.create or weld.copy (`cmd`) saves it: it has a place and
 /// its bead builds. Its picks get their names. Gives the beads and what the builder tells of them.
-fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings) -> Result<(BuiltToPlace, Vec<String>)> {
+/// `replace` is the weld an edit replaces.
+fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, replace: Option<u64>) -> Result<(BuiltToPlace, Vec<String>)> {
     // A weld with neither picks nor a path (a floating weld's, T79) would only be an annotation:
     // refused, never saved as a symbol only (ruling of 18 Dec).
     if !has_place(settings) {
@@ -327,6 +335,14 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings) -> Re
     solidcraft_doc::weld_path::chain_edge_picks(settings, &state);
     // a seam clicked at the ends of a guide sketch's curves follows them (SE16)
     solidcraft_doc::weld_path::seam_clicks_on_sketch(settings, &state);
+    // an edited weld whose look alone changed keeps its beads and all else as saved: nothing is
+    // built or measured (W120). Asked with every edge its chain brings: with the chain just turned
+    // on it is another weld.
+    let stands = replace.filter(|&old| s.weld_stands(old, settings, &state));
+    if let Some(saved) = stands.and_then(|old| s.doc.welds.iter().find(|w| w.id == old)) {
+        *settings = crate::weld_beads::look_of(&saved.settings, settings);
+        return Ok((BuiltToPlace::Stands, notes));
+    }
     // the bead the weld tool previewed for exactly this weld on this model is placed as it
     // is: building it again here would hold the window for as long as the preview took
     // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)
@@ -397,7 +413,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
     let mut settings = copied(&settings, &params.parts, placing, &state).map_err(|e| bad(CMD, e))?;
-    let (built, notes) = built_to_place(s, CMD, &mut settings)?;
+    let (built, notes) = built_to_place(s, CMD, &mut settings, None)?;
     let (id, number) = add(s, CMD, settings, symbol)?;
     built.keep(s, id);
     serde_json::to_value(WeldCopied { id, number: format!("W{number}"), notes, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
@@ -567,7 +583,7 @@ fn exact_coordinates(cmd: &str, item: &mut Value) -> Result<()> {
 /// `expr` as a length in millimetres, a bare number in the design's unit (an inch design's in
 /// inches), as the rest of the app reads it (item 18, ruling of 18 Dec).
 fn length(s: &Session, cmd: &str, expr: &str) -> Result<f64> {
-    s.doc.eval(&s.doc.with_design_unit(expr, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))
+    super::features::typed_value(&s.doc, &s.doc.with_design_unit(expr, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> {
@@ -625,7 +641,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     if let Some(spans) = raw.get_mut("spans") {
         for key in ["length_mm", "pitch_mm"] {
             let expr = req_expr(cmd, spans, key)?;
-            let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
+            let value = super::features::typed_value(&s.doc, &expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
             spans[key] = serde_json::json!(value);
         }
     }
@@ -650,7 +666,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     }
     if raw.contains_key("density") {
         let expr = req_expr(cmd, p, "density")?;
-        let value = s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?;
+        let value = super::features::typed_value(&s.doc, &expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?;
         raw.insert("density".into(), serde_json::json!(value));
     }
     if raw.contains_key("overlap") {
