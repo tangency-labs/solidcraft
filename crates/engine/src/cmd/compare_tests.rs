@@ -338,6 +338,25 @@ fn edges_of_bodies_are_compared_as_curves() {
     assert!(s.curves_kept().is_some() && !s.distances_stopped());
 }
 
+/// Two boxes side by side share an edge (#40421): no distance there is over a rounding, in the mean
+/// as at the farthest place, whichever of the two is measured.
+#[test]
+fn an_edge_two_boxes_share_has_no_distance_in_the_mean() {
+    let mut s = Session::default();
+    let s = &mut s;
+    for (name, y) in [("P", 0.0), ("Q", -128.983)] {
+        let size = json!({"length": 320.324, "width": 128.983, "height": 291.839, "corner": [0, y, 0], "operation": "new", "body_name": name});
+        run(s, "solid.box", size);
+    }
+    let edge = |body: &str| json!({"edge": [160.162, 0, 291.839], "body": body});
+    for (a, b) in [("P", "Q"), ("Q", "P")] {
+        let r = run(s, "inspect.compare", json!({"a": edge(a), "b": edge(b), "tolerance": 0.01, "map": true}));
+        let [largest, mean, compared, left_out] = apart(&r["curves"]);
+        assert!(largest.abs() < 1e-9 && mean.abs() < 1e-9, "{a} to {b}: {r}");
+        assert!((compared - 320.324).abs() < 1e-6 && left_out == 0.0, "{a} to {b}: {r}");
+    }
+}
+
 /// The colours run along the curve from the range's low end to its high one, as the shader blends
 /// them on a face, and stop where nothing is opposite; the picture has them over the model. View
 /// state only, as for bodies.
