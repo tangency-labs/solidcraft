@@ -12079,6 +12079,43 @@ fn mapped_template_product_of_an_assembly_is_reported() {
     assert_eq!((selected.bodies.len(), selected.template_bodies.len()), (1, 0));
 }
 
+/// A template stays a body of its own when the copies made from it did not come in: "row" sits in
+/// "machine" below four placements, each a usable scale of 1e100, whose product is out of range.
+/// "machine" has a solid of its own, so the template is not all that came in. At a scale of 1 the
+/// copies come in, and the template is one.
+#[test]
+fn a_template_whose_copies_fail_where_the_assembly_places_them_stays() {
+    for (scale, copies) in [("1.E100", 0), ("1.", 3)] {
+        let mut chain = String::from("#102=MANIFOLD_SOLID_BREP('Own',#100);\n");
+        // Each level holds the one before: "row" (#85, its shape #70), then level 1 to 3, "machine".
+        for k in 0..4u64 {
+            let n = 7000 + 20 * k;
+            let (child, child_shape) = if k == 0 { (85, 70) } else { (n - 18, n - 16) };
+            let (name, own) = if k == 3 { ("machine", "#102,") } else { ("level", "") };
+            chain += &format!("#{n}=PRODUCT('{name}','{name}','',(#80));\n#{}=PRODUCT_DEFINITION_FORMATION('','',#{n});\n", n + 1);
+            chain += &format!("#{}=PRODUCT_DEFINITION('design','',#{},#82);\n#{}=PRODUCT_DEFINITION_SHAPE('','',#{});\n", n + 2, n + 1, n + 3, n + 2);
+            chain += &format!("#{}=SHAPE_REPRESENTATION('{name}',({own}#4000),$);\n", n + 4);
+            chain += &format!("#{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{});\n", n + 5, n + 3, n + 4);
+            chain += &format!("#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#{},#{child},$);\n", n + 6, n + 2);
+            chain += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{});\n", n + 7, n + 6);
+            chain += &format!("#{}=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,#4001,{scale},$);\n", n + 8);
+            chain += &format!(
+                "#{}=(REPRESENTATION_RELATIONSHIP('','',#{child_shape},#{})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})SHAPE_REPRESENTATION_RELATIONSHIP());\n",
+                n + 9,
+                n + 4,
+                n + 8
+            );
+            chain += &format!("#{}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{});\n", n + 10, n + 9, n + 7);
+        }
+        let imp = step_import(&mapped_cube_row(&format!("{MAPPED_CUBE_PRODUCT}{chain}"))).unwrap();
+        let mut paths: Vec<&str> = imp.bodies.iter().map(|b| b.path[0].as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, [&["cube"][..], &vec!["machine"; copies + 1]].concat(), "scale {scale}: {:?}", imp.warnings);
+        assert_eq!(imp.template_bodies.len(), usize::from(copies > 0), "scale {scale}: {:?}", imp.warnings);
+        assert_eq!(imp.placed_roots().count(), 2 - imp.template_bodies.len(), "scale {scale}");
+    }
+}
+
 /// Beside an assembly, a product with a shape nothing maps is no template, and neither is one that
 /// no other product uses at all: both stay, or their parts would be lost.
 #[test]

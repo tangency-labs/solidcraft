@@ -2864,12 +2864,18 @@ impl LiveReading {
         for n in &mut tree {
             rd.remap_node(n);
         }
-        let mut template_bodies: Vec<usize> =
-            self.template_roots.iter().filter_map(|root| tree.get(*root)).flat_map(|root| root.bodies.iter().copied()).collect();
+        // The search for templates goes by the shapes alone. What came in decides: a template stays
+        // out only when a product the file places brought in each of its solids, whose placement can
+        // still have failed in that product (an assembly's scales multiplied out of range).
+        let templates: Vec<&StepNode> = self.template_roots.iter().filter_map(|root| tree.get(*root)).collect();
+        let alone: HashSet<usize> = templates.iter().flat_map(|root| root.bodies.iter().copied()).collect();
+        let placed: HashSet<u64> = rd.bodies.iter().enumerate().filter(|(k, _)| !alone.contains(k)).map(|(_, b)| b.source_item).collect();
+        let mut template_bodies: Vec<usize> = templates
+            .iter()
+            .filter(|root| root.items.iter().all(|item| placed.contains(item)))
+            .flat_map(|root| root.bodies.iter().copied())
+            .collect();
         template_bodies.sort_unstable();
-        if template_bodies.len() >= rd.bodies.len() {
-            template_bodies.clear();
-        }
         rd.check_stated();
         // A product whose only solid failed stays, so the tree still says where that solid was.
         tree.retain(|n| !n.bodies.is_empty() || !n.left_out.is_empty() || !n.children.is_empty());
