@@ -1,0 +1,1 @@
+split: where none of the three rays that look for the outside of a body reads it, as at the edges of a sliver narrower than the step its sectors are read at, the rays that meet the body at a clear angle decide it instead of the search failing (#41128)

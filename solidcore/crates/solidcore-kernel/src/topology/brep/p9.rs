@@ -23,7 +23,9 @@
 //! `FindInfiniteRegion` retries a failed `SmShell::RayFire` as upstream, but propagates
 //! errors that have no upstream status (unported, stale id, pending preparation, any
 //! port invariant such as B-rep cache owner/handle resolution) instead of treating them
-//! as a missed ray; so does its `SmBrep::RayFire` fallback.
+//! as a missed ray; so does its `SmBrep::RayFire` fallback. Not upstream: where none of its
+//! rays finds a region, or the one that does meets a curved face at a glancing angle, the rays
+//! that meet the body at a clear angle decide it.
 //! Not upstream (#34987): a body too small for its rays, under about 0.01 in radius, is first
 //! asked for a planar face with the whole body on one side ([`exterior_beside_a_plane`]).
 //! Part 1's `add_*_record` appends a face, edge or vertex to its owning list at
@@ -421,8 +423,16 @@ pub fn find_infinite_region(
                     hit = fire(b, start, ray)?.map(|hit| (hit, ray));
                 }
             }
+            // Not upstream (solidcraft#41128): the three rays aim at edges, and a hit within the
+            // tolerance of an edge is read there. An edge whose faces are narrower than the step
+            // its sectors are read at (a sliver where a flat touches a spline side) says nothing,
+            // and a thin plate turned in its plane puts both starts in that plane, so each ray
+            // can end at such an edge. Then the clear rays are the next rays, as after a ray
+            // that met a curved face at a glancing angle.
             let Some((hit, ray)) = hit else {
-                return Err(failure(TopologyFailure::RayFoundNoRegion));
+                return region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
+                    .map(Some)
+                    .ok_or_else(|| failure(TopologyFailure::RayFoundNoRegion));
             };
             if meets_clearly(k, b, &hit, ray)? == Some(false) {
                 if let Some(region) =
