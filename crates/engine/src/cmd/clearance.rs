@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use cad_geom::affine::translation_between;
+use cad_geom::shared_part::{SharedPiece, make_up, narrowest, turn_onto_z};
 use serde_json::Value;
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
 use solidcraft_geom::prelude::*;
@@ -116,11 +118,19 @@ fn chunk_size_for_memory(avail_bytes: Option<u64>) -> usize {
 }
 
 /// Live `DistanceShape` byte budget, scaled down to at most one eighth of available headroom.
-fn shape_cache_budget(avail_bytes: Option<u64>) -> usize {
+pub(super) fn shape_cache_budget(avail_bytes: Option<u64>) -> usize {
     match avail_bytes {
         Some(avail) => usize::try_from(avail / 8).unwrap_or(MAX_SHAPE_CACHE_BYTES).clamp(MIN_SHAPE_CACHE_BYTES, MAX_SHAPE_CACHE_BYTES),
         None => MAX_SHAPE_CACHE_BYTES,
     }
+}
+
+/// What the triangles of one pair may take (bytes) while it is measured: an eighth of the available
+/// headroom as well, however much that is, and never less than what may be kept
+/// ([`shape_cache_budget`]).
+pub(super) fn pair_shape_budget(avail_bytes: Option<u64>) -> usize {
+    let share = avail_bytes.map_or(0, |avail| usize::try_from(avail / 8).unwrap_or(usize::MAX));
+    share.max(shape_cache_budget(avail_bytes))
 }
 
 /// Refuses to start or continue a clearance batch when host memory or commit headroom has fallen
@@ -1534,6 +1544,49 @@ fn intersect_pair_with(
 fn run_intersect(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> solidcraft_kernel::Result<Option<solidcraft_kernel::Body>> {
     solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Intersect))
         .0
+}
+
+/// Most flat faces of a shared piece, the largest first, tried for two parallel planes near each
+/// other that hold it.
+const WIDTHS_TRIED: usize = 4;
+
+/// The connected pieces of the part that the solids `a` and `b` share, of the volume `volume`
+/// (mm³) as [`clearance`] measured it, each as wide as two parallel planes that hold it are apart:
+/// the nearest found, no nearer ones being looked for than `thin` (mm). `None` where neither order
+/// of the two gives a part that passes the kernel's check and has that volume in its pieces.
+pub(super) fn shared_pieces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, volume: f64, thin: f64) -> Option<Vec<SharedPiece>> {
+    [(a, b), (b, a)].into_iter().find_map(|(x, y)| {
+        if solidcraft_kernel::watch::cancelled() {
+            return None;
+        }
+        let part = run_intersect(x, y).ok()??;
+        // Measured about the origin: far from it a thin piece loses its precision.
+        let to_origin = translation_between(part.exact_bounds().ok()?.center().into(), [0.0; 3]).ok()?;
+        let near = solidcraft_kernel::transform_matrix(&part, to_origin).ok()?;
+        let pieces: Option<Vec<_>> = near.lumps().ok()?.iter().map(|piece| shared_piece(piece, thin)).collect();
+        pieces.filter(|pieces| make_up(pieces, volume))
+    })
+}
+
+fn shared_piece(piece: &solidcraft_kernel::Body, thin: f64) -> Option<SharedPiece> {
+    let m = solidcraft_kernel::measure_mass(piece).ok()?;
+    let mut width = narrowest(&m.bbox);
+    if width > thin {
+        let mut faces: Vec<(f64, usize)> = (0..piece.face_count()).filter_map(|f| Some((piece.face_area(f).ok()??, f))).collect();
+        faces.sort_by(|(x, _), (y, _)| y.total_cmp(x));
+        for (_, f) in faces.into_iter().take(WIDTHS_TRIED) {
+            let Ok(Some(normal)) = piece.face_plane_normal(f) else { continue };
+            let Some((axis, angle)) = turn_onto_z(normal.value.into()) else { continue };
+            let turned = solidcraft_kernel::transform(piece, cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, axis, angle);
+            if let Ok(held) = turned.and_then(|turned| turned.exact_bounds()) {
+                width = width.min(narrowest(&held));
+            }
+            if width <= thin {
+                break;
+            }
+        }
+    }
+    Some(SharedPiece { volume: m.volume, area: m.area, width })
 }
 
 /// Outcome of retrying a failed intersection in recentered and/or rigidly rotated local frames.

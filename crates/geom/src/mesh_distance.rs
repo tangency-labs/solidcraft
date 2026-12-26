@@ -7,6 +7,7 @@ use crate::prelude::*;
 use crate::{Aabb3, Bvh, Mesh};
 use cad_geom::simplify::closest_on_triangle;
 use cad_values::Vec3;
+use std::ops::ControlFlow;
 
 /// A mesh's triangles with their B-rep faces, indexed for distance queries.
 #[derive(Clone, Debug, Default)]
@@ -66,6 +67,12 @@ impl TriangleSet {
         Ok(TriangleSet { bvh, tris, face, bounds })
     }
 
+    /// What [`TriangleSet::estimated_bytes`] gives for a set of `count` triangles, told before it is
+    /// built. One that leaves some out takes no more.
+    pub fn bytes_for(count: usize) -> usize {
+        count.saturating_mul(std::mem::size_of::<[Vec3; 3]>() + std::mem::size_of::<u32>()).saturating_add(Bvh::bytes_for(count))
+    }
+
     /// Rough heap footprint of this triangle set and its BVH in bytes.
     pub fn estimated_bytes(&self) -> usize {
         self.tris
@@ -103,23 +110,38 @@ impl TriangleSet {
     /// they meet. Of pairs at the same distance the first one met is kept, so the walk stops at
     /// the first pair at distance 0: no later pair can replace it.
     pub fn closest(&self, other: &TriangleSet, limit: f64) -> Option<MeshClosest> {
+        match self.closest_until(other, limit, || false) {
+            ControlFlow::Continue(best) => best,
+            ControlFlow::Break(()) => None,
+        }
+    }
+
+    /// [`TriangleSet::closest`], which breaks, without an answer, at the pair of triangles where
+    /// `stop` says so: it is asked before each. Triangles that all lie as near to each other as the
+    /// nearest two leave nothing out, and are looked at each with each.
+    pub fn closest_until(&self, other: &TriangleSet, limit: f64, mut stop: impl FnMut() -> bool) -> ControlFlow<(), Option<MeshClosest>> {
         let mut best: Option<MeshClosest> = None;
         let bound = std::cell::Cell::new(if limit.is_nan() { f64::INFINITY } else { limit });
-        let met = std::cell::Cell::new(false);
-        let mut found = |i: u32, j: u32| {
-            if met.get() {
-                return;
+        let mut stopped = false;
+        let found = |i: u32, j: u32| {
+            if stop() {
+                stopped = true;
+                return ControlFlow::Break(());
             }
-            let (Some(x), Some(y)) = (self.tris.get(i as usize), other.tris.get(j as usize)) else { return };
+            let (Some(x), Some(y)) = (self.tris.get(i as usize), other.tris.get(j as usize)) else { return ControlFlow::Continue(()) };
             let (d, a, b) = triangle_distance(x, y);
             if d <= bound.get() && best.is_none_or(|m| d < m.distance) {
                 best = Some(MeshClosest { distance: d, a, b, tri_a: i, tri_b: j });
                 bound.set(d);
-                met.set(d <= 0.0);
+                if d <= 0.0 {
+                    return ControlFlow::Break(());
+                }
             }
+            ControlFlow::Continue(())
         };
-        self.bvh.visit_pairs(&other.bvh, |x, y| !met.get() && box_gap(x, y) <= bound.get(), &mut found);
-        best
+        // It ends early at distance 0 too, with the answer.
+        let _whole = self.bvh.visit_pairs_until(&other.bvh, |x, y| box_gap(x, y) <= bound.get(), found);
+        if stopped { ControlFlow::Break(()) } else { ControlFlow::Continue(best) }
     }
 
     /// Calls `f` with every pair of triangles, one from this set and one from `other`, that come
@@ -139,6 +161,19 @@ impl TriangleSet {
                 }
             },
         );
+    }
+
+    /// Calls `f` with the pairs of triangles, one from this set and one from `other`, that may meet:
+    /// those whose parts of the two hierarchies have boxes that do. It ends where `f` breaks.
+    pub fn may_meet(&self, other: &TriangleSet, mut f: impl FnMut([Vec3; 3], [Vec3; 3]) -> ControlFlow<()>) -> ControlFlow<()> {
+        self.bvh.visit_pairs_until(
+            &other.bvh,
+            |x, y| box_gap(x, y) <= 0.0,
+            |i, j| match (self.triangle(i), other.triangle(j)) {
+                (Some(x), Some(y)) => f(x, y),
+                _ => ControlFlow::Continue(()),
+            },
+        )
     }
 
     /// The distance from `p` to the nearest of the triangles `tris` (indices into this set).
@@ -300,6 +335,62 @@ mod tests {
         assert_eq!(a.closest(&far, f64::INFINITY).map(|c| c.distance), Some(0.0), "overlapping cubes cross");
     }
 
+    /// The walk over the pairs that may meet gives every pair that does, and ends at the pair it is
+    /// told to, among triangles that all lie in one place too: 300 of them, crossing 300 others.
+    #[test]
+    fn the_walk_over_pairs_that_may_meet_ends_where_told() {
+        let cubes = [cube(Vec3::ZERO, 10.0), cube(Vec3::new(5.0, 5.0, 5.0), 10.0)].map(|m| TriangleSet::new(&m));
+        let mut same = [Mesh::default(), Mesh::default()];
+        same[0].positions = tri([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]).to_vec();
+        same[1].positions = tri([2.0, 2.0, -1.0], [2.0, 2.0, 1.0], [3.0, 2.0, 1.0]).to_vec();
+        for m in &mut same {
+            m.triangles = vec![[0, 1, 2]; 300];
+        }
+        let same = same.map(|m| TriangleSet::new(&m));
+        for ([a, b], least) in [(&cubes, 1), (&same, 300 * 300)] {
+            let (mut meeting, mut all, mut some) = (0, 0, 0);
+            a.within(b, 0.0, |_| meeting += 1);
+            let whole = a.may_meet(b, |x, y| {
+                all += usize::from(triangle_distance(&x, &y).0 <= 0.0);
+                ControlFlow::Continue(())
+            });
+            assert!(whole.is_continue() && all == meeting && all >= least, "{all} of {meeting}");
+            let cut = a.may_meet(b, |_, _| {
+                some += 1;
+                if some == 7 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            });
+            assert!(cut.is_break() && some == 7, "{some}");
+        }
+    }
+
+    /// Told to stop at some pair of triangles, the nearest is not known; told to only after the last,
+    /// it is what `closest` gives. Thirty triangles in one place, 2 mm over thirty others, are looked
+    /// at each with each: 900 pairs.
+    #[test]
+    fn a_search_for_the_nearest_ends_where_told_without_one() {
+        let mut same = [Mesh::default(), Mesh::default()];
+        same[0].positions = tri([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]).to_vec();
+        same[1].positions = tri([0.0, 0.0, 2.0], [10.0, 0.0, 2.0], [0.0, 10.0, 2.0]).to_vec();
+        for m in &mut same {
+            m.triangles = vec![[0, 1, 2]; 30];
+        }
+        let [a, b] = same.map(|m| TriangleSet::new(&m));
+        let after = |pairs: usize| {
+            let mut asked = 0;
+            let end = a.closest_until(&b, f64::INFINITY, || {
+                asked += 1;
+                asked > pairs
+            });
+            (end.map_continue(|c| c.map(|c| c.distance)), asked)
+        };
+        assert_eq!(after(usize::MAX), (ControlFlow::Continue(Some(2.0)), 900));
+        assert_eq!(after(899), (ControlFlow::Break(()), 900));
+        assert_eq!(after(0), (ControlFlow::Break(()), 1));
+        assert_eq!(a.closest(&b, f64::INFINITY).map(|c| c.distance), Some(2.0));
+        // Too far apart for the limit: no pair is near enough to look at.
+        assert_eq!(a.closest_until(&b, 1.0, || true), ControlFlow::Continue(None));
+    }
+
     #[test]
     fn try_from_indexed_with_transform_matches_moved_mesh() {
         let base = cube(Vec3::ZERO, 10.0);
@@ -309,6 +400,21 @@ mod tests {
         assert!(b.estimated_bytes() > 0);
         let c = a.closest(&b, f64::INFINITY).unwrap();
         assert!((c.distance - 5.0).abs() < 1e-12, "{c:?}");
+    }
+
+    /// What a set takes is known from the number of its triangles before it is built, and one that
+    /// leaves a triangle out takes less. No number is too large to tell.
+    #[test]
+    fn what_a_set_takes_is_told_by_its_number_of_triangles() {
+        for n in [1u32, 2, 5, 12] {
+            let mut mesh = grid(Vec3::ZERO, Vec3::X, Vec3::Y, n);
+            let count = 2 * (n * n) as usize;
+            assert_eq!(TriangleSet::new(&mesh).estimated_bytes(), TriangleSet::bytes_for(count), "{count}");
+            mesh.triangles[0] = [u32::MAX; 3];
+            let fewer = TriangleSet::new(&mesh);
+            assert!(fewer.len() == count - 1 && fewer.estimated_bytes() < TriangleSet::bytes_for(count), "{count}");
+        }
+        assert_eq!((TriangleSet::bytes_for(0), TriangleSet::bytes_for(usize::MAX)), (0, usize::MAX));
     }
 
     /// An `n` by `n` grid of square cells from `at`, along `u` and `v`, two triangles a cell.

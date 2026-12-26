@@ -179,6 +179,21 @@ fn segments_near_the_ray_are_all_reported() {
     }
 }
 
+/// A row of boxes has as many nodes as are told for their number, and they take what is told. Halved
+/// until at most four are left, 5 boxes are 2 leaves (2 and 3), 9 are 3 (4, 2 and 3) and 17 are 5 (4, 4,
+/// 4, 2 and 3), under one node fewer. Boxes all in one place are one leaf and take no more.
+#[test]
+fn the_nodes_are_told_by_the_number_of_boxes() {
+    assert_eq!([0, 1, 4, 5, 8, 9, 16, 17].map(Bvh::most_nodes), [0, 1, 1, 3, 3, 5, 7, 9]);
+    let at = |x: f64| Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 0.5, 1.0, 1.0) };
+    for count in 0..600usize {
+        let row = Bvh::new(&(0..count).map(|i| at(i as f64)).collect::<Vec<_>>());
+        assert_eq!((row.nodes.len(), row.estimated_bytes()), (Bvh::most_nodes(count), Bvh::bytes_for(count)), "{count}");
+        let heap = Bvh::new(&vec![at(0.0); count]);
+        assert_eq!((heap.nodes.len(), heap.estimated_bytes()), (count.min(1), Bvh::bytes_for(count)), "{count}");
+    }
+}
+
 #[test]
 fn hostile_boxes_never_panic() {
     let nan = Vec3::new(f64::NAN, 0.0, 0.0);
