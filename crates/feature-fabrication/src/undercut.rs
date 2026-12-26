@@ -1,0 +1,590 @@
+//! Which areas of a body can't come free along a pull direction, how large they are and which
+//! faces block them.
+//!
+//! The areas come from [`cad_geom::shadow_strips`]. This module reads the body's faces for it,
+//! and chooses the tolerances and what to say of each face. A face that can't be read or
+//! trusted is never called free: its area is unchecked, and so is what it may block.
+
+use std::collections::BTreeMap;
+
+use cad_geom::Aabb3;
+use cad_geom::constraint::values::distinct_points;
+use cad_geom::shadow_strips::{Halt, Part, Patch, Poll, Shade, Shaded, Shades, Shape, Tolerances, faces_away, outline_area, outline_offset, shade};
+use cad_values::Vec3;
+use solidcraft_kernel::query::Query;
+use solidcraft_kernel::runtime::{CancelToken, stop_token};
+use solidcraft_kernel::{Body, FaceSurface, KernelError, Result, face_surface, guard};
+use solidcraft_kernel_api::topology::{BodyTopology, TopoLoop, TopoShell};
+use solidcraft_kernel_api::watch;
+
+/// The angle, in radians, within which a face runs along the pull.
+const BACK: f64 = 1e-6;
+/// How far, in mm, an outline drawn in short lines may lie from the edge.
+const SAG: f64 = 1e-3;
+/// How much further along the pull, in mm, a face must lie to block another.
+const HEIGHT: f64 = 1e-6;
+/// How wide, in mm, an overlap must be to count.
+const MIN_OVERLAP: f64 = 2e-3;
+/// How far off the kernel's area an outline's may be: this part of it, and [`AREA_FLOOR`].
+const AREA_OFF: f64 = 1e-3;
+/// An area, in mm², too small to matter.
+const AREA_FLOOR: f64 = 0.01;
+/// How far, in mm, an outline may lie beside its surface. A wall is looked up 3 × [`SAG`] off
+/// its outline and a blocker's outline may end [`SAG`] short, which leaves 2.
+const BESIDE: f64 = 2.0 * SAG;
+/// The parts a sloping stretch of wall is divided into.
+const STEPS: usize = 16;
+/// The same in the coarser pass.
+const COARSE_STEPS: usize = 4;
+/// How much coarser the outlines are in the pass that tells how far off the areas are.
+const COARSER: f64 = 4.0;
+/// The part of a face's area that is taken for rounding.
+const ROUNDING: f64 = 1e-9;
+/// The lines across a round face that are tried for a point inside it.
+const LINES: usize = 16;
+
+/// Why some of a face is unchecked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// It is neither flat nor a round cylinder.
+    CurvedFace,
+    /// The kernel can't read the face or one of its edges, or its outline has a gap.
+    Unreadable,
+    /// Its outline doesn't match its surface or its area.
+    NotCovered,
+    /// A face that is itself unchecked may block it.
+    BehindUnchecked,
+    /// The limit on the work ran out first.
+    WorkLimit,
+}
+
+/// What was found of one face. The areas are in mm², and those from `side_a` to `unchecked` add
+/// up to `area`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FaceUndercut {
+    /// Comes free along the pull.
+    pub side_a: f64,
+    /// Comes free against the pull.
+    pub side_b: f64,
+    /// Runs along the pull and comes free at least one way.
+    pub straight: f64,
+    /// Can't come free.
+    pub undercut: f64,
+    /// An undercut no larger than its `error`: it may be real or the method's own error.
+    pub possible: f64,
+    /// Lies in a hollow without a way out.
+    pub sealed: f64,
+    /// Not known, for `reason`.
+    pub unchecked: f64,
+    /// The face's area as the kernel gives it; `None` where it can't, and then every other
+    /// area is 0.
+    pub area: Option<f64>,
+    /// Why some of it is unchecked.
+    pub reason: Option<Reason>,
+    /// Whether the areas are approximate. A face that is all one thing has the kernel's own area.
+    pub approximate: bool,
+    /// An estimate of how far off the undercut area is, in mm², not a bound: 0 when the areas
+    /// are exact, `None` when it isn't known.
+    pub error: Option<f64>,
+    /// A point of the largest undercut or possible one.
+    pub at: Option<[f64; 3]>,
+    /// The faces that block it, in order.
+    pub blocked_by: Vec<usize>,
+}
+
+/// What [`report_body`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Undercuts {
+    /// One entry a face, in the body's order.
+    pub faces: Vec<FaceUndercut>,
+    /// "Free" means free down to this size, in mm.
+    pub free_tolerance: f64,
+    /// The steps the work took.
+    pub steps: u64,
+    /// The limit ran out, while the areas or while their errors were measured.
+    pub limit_reached: bool,
+}
+
+/// Which areas of `body` can't come free along `direction` or against it. `limit` is the most
+/// steps the work may take; the faces it doesn't reach are unchecked, and those it finished
+/// keep their result.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a direction without a length or not finite, a mesh, a surface
+/// body, a body with an open shell or without faces. [`KernelError::Stopped`] when the work was
+/// asked to stop.
+pub fn report_body(body: &Body, direction: [f64; 3], limit: Option<u64>) -> Result<Undercuts> {
+    body.require_brep("an undercut check")?;
+    let up = cad_geom::vector::unit(direction).filter(|up| up.iter().all(|c| c.is_finite()));
+    let Some(up) = up.filter(|_| direction.iter().all(|c| c.is_finite())) else {
+        return Err(KernelError::Invalid("an undercut check needs a pull direction that is finite and not zero".into()));
+    };
+    if body.is_surface() || !body.topology().open_face_shells().is_empty() {
+        return Err(KernelError::Invalid("an undercut check needs a solid body; a surface body has no inside".into()));
+    }
+    if body.face_count() == 0 {
+        return Err(KernelError::Invalid("an undercut check needs a body with faces".into()));
+    }
+    guard("undercut check", || {
+        let token = stop_token();
+        let stopped = || token.as_ref().is_some_and(CancelToken::is_cancelled) || watch::cancelled();
+        measure(body, up.into(), limit, &stopped)
+    })
+}
+
+fn stop() -> KernelError {
+    KernelError::Stopped("the undercut check was stopped".into())
+}
+
+/// The tolerances of a pass.
+fn tolerances(steps: usize) -> Tolerances {
+    Tolerances { angle: BACK, height: HEIGHT, overlap: MIN_OVERLAP, steps }
+}
+
+/// Whether two areas of one face disagree. True for one that is not a number.
+fn off(found: f64, area: f64) -> bool {
+    !((found - area).abs() <= AREA_OFF * area + AREA_FLOOR)
+}
+
+/// What is known of a face before it is judged.
+struct Face {
+    area: Option<f64>,
+    /// Which of the body's solids it belongs to.
+    solid: usize,
+    /// It lies in a closed hollow.
+    sealed: bool,
+    /// A plane whose edges are all straight.
+    flat: bool,
+    /// Why it isn't measured.
+    reason: Option<Reason>,
+}
+
+fn measure(body: &Body, up: Vec3, limit: Option<u64>, stopped: &dyn Fn() -> bool) -> Result<Undercuts> {
+    let mut faces = Vec::with_capacity(body.face_count());
+    for (f, (solid, sealed)) in places(body).into_iter().enumerate() {
+        if stopped() {
+            return Err(stop());
+        }
+        let area = body.face_area(f).ok().flatten().filter(|a| a.is_finite() && *a > 0.0);
+        let reason = area.is_none().then_some(Reason::Unreadable);
+        faces.push(Face { area, solid, sealed, flat: false, reason });
+    }
+    let mut poll = Poll::new(stopped, limit);
+    let Some(boxes) = body.face_boxes() else {
+        // Nothing can stand in for a face that isn't read.
+        if stopped() {
+            return Err(stop());
+        }
+        return Ok(finish(faces.iter().map(|f| unmeasured(f, Reason::Unreadable)).collect(), &poll, false));
+    };
+
+    let scene = read(body, &mut faces, &boxes, up, &mut poll);
+    // A kernel that was told to stop answers nothing, which must not pass for a face it can't read.
+    if stopped() {
+        return Err(stop());
+    }
+    let mut parts = match scene {
+        Ok(parts) => parts,
+        Err(Halt::Stopped) => return Err(stop()),
+        // Not every face that may block another is known, so no face is.
+        Err(Halt::Spent) => {
+            for face in &mut faces {
+                face.reason = None;
+            }
+            return Ok(finish(faces.iter().map(|f| unmeasured(f, Reason::WorkLimit)).collect(), &poll, true));
+        }
+    };
+    let shades = loop {
+        let shades = shade(&parts, up, &tolerances(STEPS), &mut poll).map_err(|_| stop())?;
+        if !distrust(&mut parts, &shades, &mut faces, &boxes) {
+            break shades;
+        }
+        // The shadow of a face that can't be trusted has fallen on the others too: once more
+        // without it. Each time there is one face less to trust.
+    };
+
+    let mut found: Vec<FaceUndercut> = faces.iter().map(|f| unmeasured(f, Reason::Unreadable)).collect();
+    for (part, shade) in parts.iter().zip(&shades.parts) {
+        let f = face_of(part);
+        let (Some(face), Some(entry)) = (faces.get(f), found.get_mut(f)) else { continue };
+        match (shade, face.area) {
+            (Shade::Measured(shaded), Some(area)) => *entry = judged(shaded, area, &faces, face.flat),
+            (Shade::NotReached, _) => *entry = unmeasured(face, Reason::WorkLimit),
+            _ => {}
+        }
+    }
+    let mut spent = shades.spent;
+    if !spent && found.iter().any(|f| f.approximate) {
+        spent = !estimate(body, &parts, &faces, &boxes, up, &mut found, &mut poll)?;
+    }
+    if stopped() {
+        return Err(stop());
+    }
+    Ok(finish(found, &poll, spent))
+}
+
+fn finish(faces: Vec<FaceUndercut>, poll: &Poll<'_>, limit_reached: bool) -> Undercuts {
+    // Walls are looked up 3 × SAG off their surface, and an outline may lie 1 × SAG inside.
+    Undercuts { faces, free_tolerance: 4.0 * SAG, steps: poll.used(), limit_reached }
+}
+
+/// Of each face, the solid it belongs to and whether it lies in a closed hollow.
+fn places(body: &Body) -> Vec<(usize, bool)> {
+    let topology = body.topology();
+    // The bounded regions: whether each is empty, and its shells. The first one is outside.
+    let regions: Vec<(bool, &[u32])> = match topology {
+        BodyTopology::Record(r) => r.regions.iter().skip(1).map(|r| (r.void, r.shells.as_slice())).collect(),
+        BodyTopology::Held(t) => t.regions.iter().skip(1).map(|r| (r.void, r.shells.as_slice())).collect(),
+    };
+    let shells = topology.shells();
+    // A face of no solid counts as one of its own, which everything may block.
+    let mut places: Vec<(usize, bool)> = (0..body.face_count()).map(|f| (regions.len() + f, false)).collect();
+    for (region, (void, members)) in regions.iter().enumerate() {
+        for shell in members.iter().filter_map(|&s| shells.get(s as usize)) {
+            let TopoShell::Faces { faces, .. } = shell else { continue };
+            for &(face, _) in faces {
+                let Some((solid, sealed)) = places.get_mut(face as usize) else { continue };
+                if *void {
+                    *sealed = true;
+                } else {
+                    *solid = region;
+                }
+            }
+        }
+    }
+    places
+}
+
+/// A face nothing was measured of: sealed, or unchecked for `reason` unless it has its own.
+fn unmeasured(face: &Face, reason: Reason) -> FaceUndercut {
+    let area = face.area.unwrap_or(0.0);
+    let mut entry = FaceUndercut { area: face.area, error: face.area.map(|_| 0.0), ..FaceUndercut::default() };
+    if face.sealed && face.area.is_some() {
+        entry.sealed = area;
+    } else {
+        entry.unchecked = area;
+        entry.reason = Some(face.reason.unwrap_or(reason));
+    }
+    entry
+}
+
+fn face_of(part: &Part) -> usize {
+    match part {
+        Part::Exact(patch) => patch.face,
+        Part::Unread { face, .. } => *face,
+    }
+}
+
+/// The stand-in for a face that isn't measured. A face without a box may be anywhere.
+fn stand_in(f: usize, face: &Face, boxes: &[Aabb3]) -> Part {
+    let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    let [low, high] = boxes.get(f).map_or([nowhere; 2], |b| [b.min, b.max]);
+    Part::Unread { face: f, solid: face.solid, low, high }
+}
+
+/// Every face that isn't sealed, as a part of the scene, each checked by itself.
+fn read(body: &Body, faces: &mut [Face], boxes: &[Aabb3], up: Vec3, poll: &mut Poll<'_>) -> std::result::Result<Vec<Part>, Halt> {
+    let mut edges = Edges::new(body, SAG);
+    let mut parts = Vec::with_capacity(faces.len());
+    for (f, face) in faces.iter_mut().enumerate().filter(|(_, face)| !face.sealed) {
+        poll.tick(1)?;
+        let found = match face.area {
+            Some(area) => read_face(body, f, face.solid, area, &mut edges, poll)?,
+            None => Err(Reason::Unreadable),
+        };
+        parts.push(match found {
+            Ok((patch, flat)) => {
+                face.flat = flat;
+                Part::Exact(patch)
+            }
+            Err(reason) => {
+                face.reason = Some(reason);
+                stand_in(f, face, boxes)
+            }
+        });
+    }
+    // Seen along the pull a face may look too thin to be measured. Finding that out here keeps
+    // its shadow off the others, also when the limit ends the work before its turn.
+    for one in parts.chunks_mut(1).filter(|one| matches!(one, [Part::Exact(_)])) {
+        let alone = shade(one, up, &tolerances(STEPS), poll)?;
+        if alone.spent {
+            return Err(Halt::Spent);
+        }
+        distrust(one, &alone, faces, boxes);
+    }
+    Ok(parts)
+}
+
+/// Replaces each part whose areas don't add up to its face's by a stand-in, and says whether
+/// there was one.
+fn distrust(parts: &mut [Part], shades: &Shades, faces: &mut [Face], boxes: &[Aabb3]) -> bool {
+    let mut any = false;
+    for (part, shade) in parts.iter_mut().zip(&shades.parts) {
+        let Part::Exact(patch) = &*part else { continue };
+        let f = patch.face;
+        let Some(face) = faces.get_mut(f) else { continue };
+        let trusted = match shade {
+            Shade::Measured(s) => {
+                let sum = total(s);
+                sum > 0.0 && face.area.is_some_and(|area| !off(sum, area))
+            }
+            Shade::Unread => false,
+            Shade::NotReached => true,
+        };
+        if !trusted {
+            face.reason = Some(Reason::NotCovered);
+            *part = stand_in(f, face, boxes);
+            any = true;
+        }
+    }
+    any
+}
+
+fn total(s: &Shaded) -> f64 {
+    s.up + s.down + s.edge_on + s.blocked + s.unsure
+}
+
+/// Face `f` as a patch whose outline agrees with its surface and its area, and whether it is
+/// flat with straight edges only; or why there is none.
+fn read_face(
+    body: &Body,
+    f: usize,
+    solid: usize,
+    area: f64,
+    edges: &mut Edges<'_>,
+    poll: &mut Poll<'_>,
+) -> std::result::Result<std::result::Result<(Patch, bool), Reason>, Halt> {
+    let surface = match face_surface(body, f) {
+        Some(s) if !s.well_formed() => return Ok(Err(Reason::Unreadable)),
+        Some(s @ (FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. })) => s,
+        _ => return Ok(Err(Reason::CurvedFace)),
+    };
+    let Some(outline) = edges.outline(f, poll)? else { return Ok(Err(Reason::Unreadable)) };
+    let (shape, on) = match surface {
+        FaceSurface::Plane { normal, point } => (Shape::Plane { normal: normal.vec() }, point),
+        FaceSurface::Cylinder { origin, axis, radius } => {
+            let place = edges.corner_normal(f, &outline).or_else(|| inner_normal(body, f));
+            let Some(away) = place.and_then(|[point, normal]| faces_away(origin, axis.vec(), point, normal)) else {
+                return Ok(Err(Reason::Unreadable));
+            };
+            (Shape::Cylinder { origin, axis: axis.vec(), radius, outward: if away { 1.0 } else { -1.0 } }, origin)
+        }
+        _ => return Ok(Err(Reason::CurvedFace)),
+    };
+    let patch = Patch { face: f, solid, shape, rings: outline.rings, error: SAG };
+    let Some([low, high]) = outline_offset(&patch, on) else { return Ok(Err(Reason::Unreadable)) };
+    // Every corner to one side: the outline is not this surface's. A flat wall is looked up from
+    // its outermost corner, so one loose edge does no harm; a round one is looked up from its
+    // radius, so there no corner may lie further out. Imports have loose edges, 0.008 mm off.
+    let beside = high < -BESIDE || if matches!(shape, Shape::Cylinder { .. }) { high > BESIDE } else { low > BESIDE };
+    if beside || outline_area(&patch).is_none_or(|found| off(found, area)) {
+        return Ok(Err(Reason::NotCovered));
+    }
+    if outline.gap {
+        return Ok(Err(Reason::Unreadable));
+    }
+    let flat = matches!(shape, Shape::Plane { .. }) && outline.straight;
+    Ok(Ok((patch, flat)))
+}
+
+/// A point inside face `f` and the normal there, out of the material. It opens the whole body
+/// each time, which takes milliseconds on a body of a thousand faces, so
+/// [`Edges::corner_normal`] is asked first.
+fn inner_normal(body: &Body, f: usize) -> Option<[Vec3; 2]> {
+    let found = body.with_trimmed_face(f, |surface| {
+        let [[u0, u1], _] = surface.uv_bounds();
+        for line in 0..LINES {
+            let u = u0 + (u1 - u0) * (line as f64 + 0.5) / LINES as f64;
+            if let Some(&[from, to]) = surface.v_spans(u)?.first() {
+                let sample = surface.sample([u, from.midpoint(to)])?;
+                return Some([sample.point.into(), sample.normal.into()]);
+            }
+        }
+        None
+    });
+    found.ok().flatten().flatten()
+}
+
+/// A face's outline.
+struct Outline {
+    rings: Vec<Vec<Vec3>>,
+    /// Every edge is a straight line.
+    straight: bool,
+    /// Two edges that follow each other don't meet.
+    gap: bool,
+}
+
+/// The body's edges as short lines, each read once.
+struct Edges<'a> {
+    query: Query<'a>,
+    /// How far the lines may lie from the edge.
+    sag: f64,
+    /// The widest gap between two edges that still meet.
+    join: f64,
+    read: BTreeMap<u32, Option<Vec<Vec3>>>,
+}
+
+impl<'a> Edges<'a> {
+    fn new(body: &'a Body, sag: f64) -> Edges<'a> {
+        let query = Query::of(body);
+        let join = query.tolerance().max(SAG);
+        Edges { query, sag, join, read: BTreeMap::new() }
+    }
+
+    /// The points of edge `e` from its start to its end.
+    fn points(&mut self, e: u32, poll: &mut Poll<'_>) -> std::result::Result<Option<&[Vec3]>, Halt> {
+        if !self.read.contains_key(&e) {
+            let points = self.query.edge_points(e as usize, self.sag).filter(|p| p.len() > 1);
+            let points: Option<Vec<Vec3>> = points.map(|points| points.into_iter().map(|(_, p)| p).collect());
+            poll.tick(points.as_ref().map_or(1, |p| u32::try_from(p.len()).unwrap_or(u32::MAX)))?;
+            self.read.insert(e, points);
+        }
+        Ok(self.read.get(&e).and_then(Option::as_deref))
+    }
+
+    /// A corner of the outline of face `f` and the face's normal there, out of the material;
+    /// `None` when the corner lies too far off the surface.
+    fn corner_normal(&self, f: usize, outline: &Outline) -> Option<[Vec3; 2]> {
+        let corner = *outline.rings.first()?.first()?;
+        let uv = self.query.face_uv(f, corner, BESIDE)?;
+        Some([corner, self.query.face_normal(f, uv)?])
+    }
+
+    /// The outline of face `f`; `None` when it has none or an edge can't be read.
+    fn outline(&mut self, f: usize, poll: &mut Poll<'_>) -> std::result::Result<Option<Outline>, Halt> {
+        let Some(loops) = self.query.face_loops(f) else { return Ok(None) };
+        let mut outline = Outline { rings: Vec::with_capacity(loops.len()), straight: true, gap: false };
+        for l in loops {
+            // A loop of one vertex bounds nothing.
+            let TopoLoop::Edges(uses) = l else { continue };
+            let mut ring: Vec<Vec3> = Vec::new();
+            for (e, forward) in uses {
+                outline.straight &= self.query.edge_is_line(e as usize);
+                let join = self.join;
+                let Some(points) = self.points(e, poll)? else { return Ok(None) };
+                let mut points = points.to_vec();
+                if !forward {
+                    points.reverse();
+                }
+                // The end of the last edge stands for the start of this one.
+                let mut points = points.into_iter();
+                if let Some(&end) = ring.last()
+                    && let Some(start) = points.next()
+                {
+                    outline.gap |= distinct_points(end, start, join);
+                }
+                ring.extend(points);
+            }
+            // The first point closes the ring.
+            if let (Some(end), Some(&start)) = (ring.pop(), ring.first()) {
+                outline.gap |= distinct_points(end, start, self.join);
+            }
+            outline.rings.push(ring);
+        }
+        Ok((!outline.rings.is_empty()).then_some(outline))
+    }
+}
+
+/// The areas of a face that was measured, scaled to add up to `area`: undercut, unchecked and
+/// the free ones on side A, side B and straight.
+fn scaled(s: &Shaded, area: f64) -> [f64; 5] {
+    if s.whole {
+        return [area, 0.0, 0.0, 0.0, 0.0];
+    }
+    let unsure = if s.unsure > ROUNDING * total(s) { s.unsure } else { 0.0 };
+    let groups = [s.blocked, unsure, s.up, s.down, s.edge_on];
+    if groups.iter().filter(|g| **g > 0.0).count() == 1 {
+        return groups.map(|g| if g > 0.0 { area } else { 0.0 });
+    }
+    let sum: f64 = groups.iter().sum();
+    groups.map(|g| g / sum * area)
+}
+
+/// The entry of a face that was measured.
+fn judged(s: &Shaded, area: f64, faces: &[Face], flat: bool) -> FaceUndercut {
+    let groups = scaled(s, area);
+    let [undercut, unchecked, side_a, side_b, straight] = groups;
+    let all_flat = flat && s.blocked_by.iter().all(|&b| faces.get(b).is_some_and(|f| f.flat));
+    // All of it one thing: its area is the kernel's own.
+    let exact = groups.contains(&area) || (s.level && all_flat);
+    let blocked = undercut > 0.0;
+    FaceUndercut {
+        side_a,
+        side_b,
+        straight,
+        undercut,
+        unchecked,
+        area: Some(area),
+        reason: (unchecked > 0.0).then_some(Reason::BehindUnchecked),
+        approximate: !exact,
+        error: exact.then_some(0.0),
+        at: s.at.filter(|_| blocked).map(Into::into),
+        blocked_by: if blocked { s.blocked_by.clone() } else { Vec::new() },
+        ..FaceUndercut::default()
+    }
+}
+
+/// Measures the body again with coarser outlines, and gives every approximate face the
+/// difference as its error. An undercut no larger than that is only a possible one. `false`
+/// when the limit ran out: then no error is known.
+fn estimate(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Vec3, found: &mut [FaceUndercut], poll: &mut Poll<'_>) -> Result<bool> {
+    let shades = match coarser(body, parts, faces, boxes, up, poll) {
+        Ok(shades) if !shades.spent => shades,
+        Ok(_) | Err(Halt::Spent) => return Ok(false),
+        Err(Halt::Stopped) => return Err(stop()),
+    };
+    for (part, shade) in parts.iter().zip(&shades.parts) {
+        let Some(entry) = found.get_mut(face_of(part)).filter(|entry| entry.approximate) else { continue };
+        let (Shade::Measured(shaded), Some(area)) = (shade, entry.area) else { continue };
+        if !(total(shaded) > 0.0) {
+            continue;
+        }
+        let [undercut, unchecked, ..] = scaled(shaded, area);
+        // With another part of the face unknown, the undercut areas can't be compared.
+        if !((unchecked - entry.unchecked).abs() <= AREA_FLOOR) {
+            continue;
+        }
+        let error = (undercut - entry.undercut).abs();
+        entry.error = Some(error);
+        if entry.undercut <= error {
+            entry.possible = std::mem::take(&mut entry.undercut);
+        }
+    }
+    Ok(true)
+}
+
+fn coarser(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Vec3, poll: &mut Poll<'_>) -> std::result::Result<Shades, Halt> {
+    let sag = COARSER * SAG;
+    let mut edges = Edges::new(body, sag);
+    let mut coarse = Vec::with_capacity(parts.len());
+    for part in parts {
+        poll.tick(1)?;
+        coarse.push(match part {
+            Part::Exact(patch) => match (edges.outline(patch.face, poll)?, faces.get(patch.face)) {
+                (None, Some(face)) => stand_in(patch.face, face, boxes),
+                (Some(outline), _) => Part::Exact(Patch { rings: outline.rings, error: sag, ..patch.clone() }),
+                (None, None) => part.clone(),
+            },
+            Part::Unread { .. } => part.clone(),
+        });
+    }
+    shade(&coarse, up, &tolerances(COARSE_STEPS), poll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::off;
+
+    /// An outline's area may be off by a thousandth of the face's and 0.01 mm² together.
+    #[test]
+    fn an_area_further_off_than_the_limit_is_told() {
+        // 0.1 + 0.01 of 100, 1 + 0.01 of 1000, and next to nothing of a tiny face.
+        for (area, limit) in [(100.0, 0.11), (1000.0, 1.01), (1e-3, 0.010_001)] {
+            for side in [1.0, -1.0] {
+                assert!(!off(area + side * (limit - 1e-6), area), "{area}");
+                assert!(off(area + side * (limit + 1e-6), area), "{area}");
+            }
+        }
+        assert!(off(f64::NAN, 100.0) && off(100.0, f64::NAN) && off(f64::INFINITY, 100.0));
+    }
+}
