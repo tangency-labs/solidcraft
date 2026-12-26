@@ -2699,7 +2699,8 @@ fn not_as_before(body: &Body, out: &Body, alone: &BTreeMap<usize, Body>) -> Resu
 /// has an open edge lying on an edge two other faces of its part of the sheet share, where it had
 /// none before. That edge has its two faces, so the sewing left the third open on it: the face
 /// lies over one of them, or stands on their seam. The sewing split each of the two edges where
-/// the other ends, so one lies on the other only where both end at the same points.
+/// the other ends, so one lies on the other only where both end at the same points, but for a seam
+/// of another face that went back, which may be one edge again since ([`whole_seams`]).
 fn open_along_a_seam(body: &Body, out: &Body, was: &[usize], alone: &BTreeMap<usize, Body>, tol: f64) -> Result<bool> {
     let (r, o) = (body.record(), out.record());
     let open = |r: &brep::Brep, f: usize, name: &dyn Fn(usize) -> Option<usize>| -> Vec<usize> {
@@ -2709,13 +2710,19 @@ fn open_along_a_seam(body: &Body, out: &Body, was: &[usize], alone: &BTreeMap<us
     let (before, now) = (seams(r, Some), seams(o, |f| was.get(f).copied()));
     for group in connected_faces(r) {
         for &f in group.iter().filter(|f| alone.contains_key(*f)) {
-            let others = |pairs: &BTreeMap<(usize, usize), Vec<usize>>| -> Vec<usize> {
-                pairs.iter().filter(|((a, b), _)| *a != f && *b != f && group.contains(a)).flat_map(|(_, edges)| edges.iter().copied()).collect()
+            let others = |pairs: &BTreeMap<(usize, usize), Vec<usize>>| -> Vec<(usize, bool)> {
+                pairs
+                    .iter()
+                    .filter(|((a, b), _)| *a != f && *b != f && group.contains(a))
+                    .flat_map(|((a, b), edges)| edges.iter().map(|e| (*e, alone.contains_key(a) || alone.contains_key(b))))
+                    .collect()
             };
             let theirs = others(&now);
+            let had: Vec<usize> = others(&before).into_iter().map(|(e, _)| e).collect();
             for side in record_edges(o, &open(o, f, &|i| was.get(i).copied()))? {
-                let near: Vec<usize> = theirs.iter().copied().filter(|e| o.edges.get(*e).is_some_and(|e| same_ends(o, side, e, tol))).collect();
-                if lies_on(out, &near, side, tol)? && !any_lies_on(body, &others(&before), &record_edges(r, &open(r, f, &Some))?, tol)? {
+                let ends_there = |e: usize| o.edges.get(e).is_some_and(|e| same_ends(o, side, e, tol));
+                let near: Vec<usize> = theirs.iter().filter(|(e, back)| *back || ends_there(*e)).map(|(e, _)| *e).collect();
+                if lies_on(out, &near, side, tol)? && !any_lies_on(body, &had, &record_edges(r, &open(r, f, &Some))?, tol)? {
                     return Ok(true);
                 }
             }
