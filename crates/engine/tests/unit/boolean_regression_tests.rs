@@ -9447,6 +9447,31 @@ fn half_a_ball_cut_beside_its_poles_by_0_70_0_rebuilds_to_the_right_volume() {
     }
 }
 
+/// #40001: `leaning-barrel-0.73.0.sc` is a STEP barrel between two flats, its side a torus that
+/// leans 3e-8 rad off the rims, inserted and saved by the 0.73.0 release CLI. A build between the
+/// releases left the side out when it read the file again, and showed the open rest. The design
+/// opens closed with its three faces and the volume worked out by hand, and nothing is said.
+#[test]
+fn a_leaning_barrel_saved_by_0_73_0_opens_with_its_side() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/leaning-barrel-0.73.0.sc");
+    for shown_first in [false, true] {
+        let mut opened = crate::session();
+        if shown_first {
+            opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        let answer = opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "reuse_import": false})).unwrap();
+        assert!(!answer.to_string().contains("came out differently"), "shown first {shown_first}: {answer}");
+        let said = opened.settle_recheck(true);
+        assert!(said.is_empty(), "shown first {shown_first}: {said:?}");
+        let m = opened.execute("inspect.measure", &json!({})).unwrap();
+        let bodies = m["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 1, "{m}");
+        assert_eq!((&bodies[0]["closed"], &bodies[0]["faces"]), (&json!(true), &json!(3)), "{m}");
+        let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 150384.381583).abs() < 1e-3, "shown first {shown_first}: {volume}");
+    }
+}
+
 /// #39099: Blend Surface, stitched, from one solid slot's rim to that of another above it, turned a
 /// quarter. `blend-ending-on-a-slot-0.71.0.sc` was saved by the 0.71.0 release CLI. The check
 /// refused the sewn body: two of its edges were left narrower than the next step made them. The

@@ -1105,7 +1105,7 @@ impl Model {
                 {
                     f["pose"] = json!(hex(*pose));
                 }
-                if let Some(w) = &r.warning {
+                if let Some(w) = r.whole_warning() {
                     f["warning"] = json!(w);
                 }
                 if let Some(report) = &r.import_report {
@@ -2166,6 +2166,7 @@ impl Model {
                 error_code: None,
                 internal: false,
                 warning: None,
+                unsettled_warning: None,
                 import_report: None,
                 repair: None,
                 lost_projections: None,
@@ -2205,9 +2206,19 @@ impl Model {
     /// not asked to match; each feature takes the fingerprint this build gives it, so later
     /// evaluations reuse its result. Whether this build computes the same results is the
     /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
-    /// ones, in the same order, and every record is well formed.
+    /// ones, in the same order, and every record is well formed. A sheet feature that could
+    /// have cleared a flat-pattern warning must also match before the model is editable.
     pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
         Self::adopt_inner(doc, saved, false, false)
+    }
+
+    /// Recover the saved bodies of a linked part whose rebuild failed. The link reads
+    /// the final solids and the real feature errors, never the source's flat patterns.
+    /// Keep this model out of the editable cache, even if its feature keys match.
+    pub fn adopt_for_link_recovery(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        let mut model = Self::adopt_inner(doc, saved, false, true)?;
+        model.shown_only = true;
+        Ok(model)
     }
 
     /// [`Model::adopt`] for read-only consumers (such as linked-design loading) that only read
@@ -2367,7 +2378,12 @@ impl Model {
             } else {
                 saved
             };
-            if r.get("id").and_then(Json::as_u64) != Some(f.id) || (fingerprints_match && saved != prev) {
+            // An editable model can export a DXF before the background rebuild finishes.
+            // An old sheet feature may have cleared a different sheet's export warning.
+            // Only a read-only link recovering another build's solids needs no such check.
+            if r.get("id").and_then(Json::as_u64) != Some(f.id)
+                || (saved != prev && (fingerprints_match || (!final_only && i < marker && super::sheet_after_unsupported_edit(f, &before))))
+            {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
@@ -2448,6 +2464,7 @@ impl Model {
                 error_code: error_code.filter(|_| failed),
                 internal: false,
                 warning: r.get("warning").map(|w| text(Some(w))).transpose()?,
+                unsettled_warning: None,
                 import_report: r
                     .get("import_report")
                     .map(|v| serde_json::from_value::<kernel::ImportReport>(v.clone()).map(Arc::new).map_err(|_| bad("saved model: import report")))
@@ -2672,6 +2689,8 @@ impl Model {
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
+        // (the file keeps each warning as its feature gave it)
+        model.settle_cavity_notes();
         model.leave_out_repaired_imports(doc);
         Ok(model)
     }
@@ -2957,7 +2976,7 @@ fn cache_adopted_result(
     let whole = CachedEval {
         error: None,
         error_code: None,
-        warning: crate::eval::without_retained_notes(r.warning.clone()),
+        warning: crate::eval::without_retained_notes(r.whole_warning().clone()),
         import_report: r.import_report.clone(),
         repair: r.repair.clone(),
         lost_projections: None,
