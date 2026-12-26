@@ -320,3 +320,24 @@ fn a_chamfer_clear_of_an_oval_hole_at_an_angle_builds_on_a_long_part() {
         assert!((made[0] - made[1]).abs() < 1e-5, "{length}: {made:?}");
     }
 }
+
+/// An oval hole at an angle through a short pin that a chamfer covers is never filled, however long
+/// the part and however far aside the hole has moved below the face: its way isn't known, so the
+/// chamfer is refused. Up to 0.73.0 the chamfer left the whole pin open.
+#[test]
+fn a_chamfer_over_a_pin_with_an_oval_hole_at_an_angle_is_refused_on_a_long_part_too() {
+    for length in [40, 100, 300] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": length, "width": 30, "height": 10, "operation": "new", "body_name": "S"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": length, "width": 10, "height": 12, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [25, -16.5, 6], "length": 3, "width": 2.7, "height": 40, "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 0.7, "height": 1.4, "base": [10, -12, 9], "axis": [0, 0, 1], "operation": "join"}));
+        // along (0.6, 0, 0.8), through the middle of the pin's foot
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [-8, -12, -14], "x_dir": [0.8, 0, -0.6], "y_dir": [0, 1, 0]}, "name": "Q"}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [0.3, 0], "minor_radius": 0.2}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 60, "operation": "cut"}));
+        let made = s.execute("solid.chamfer", &json!({"edges": [[3, -10, 10]], "distance": 4}));
+        assert!(made.is_err(), "{length}: built");
+    }
+}

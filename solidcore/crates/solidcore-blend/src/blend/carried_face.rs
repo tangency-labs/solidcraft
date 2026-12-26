@@ -1336,8 +1336,6 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     let mut mouths: Vec<Mouth> = Vec::new();
     // the outlines of those not told by their walls to run at an angle
     let mut plain: Vec<Loop2> = Vec::new();
-    // the middles and the ways of the holes at an angle told by their walls
-    let mut told: Vec<(Point2, Vec3)> = Vec::new();
     for &face in &faces {
         let loops = face_get_boundary_loops(b, face)?;
         let mut uses = loops.edges.into_iter().zip(loops.orientations);
@@ -1383,7 +1381,6 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             });
             match hole_way(k, b, c, &faces, &rim)? {
                 Some((d, bore)) if !is_square(d, up) => {
-                    told.push((middle(&mouth), d));
                     let known = if bore.is_some() {
                         out.rims.extend(rim.into_iter().map(|(e, _)| e));
                         None
@@ -1398,7 +1395,6 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 // walls of no plain form can run one way all the same: an oval hole's
                 None => match leaning_rim(k, b, c, &faces, &rim)? {
                     Some(known) if known.way.cross(up).length() > READ_ONE_WAY => {
-                        told.push((middle(&mouth), known.way));
                         out.open_wider.push(outer_region(widened(&mouth, 1))?);
                         out.slanted.push(slanted(mouth, None, Some(known))?);
                     }
@@ -1450,52 +1446,25 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth
     };
     let square = |hole: &Loop2| half.iter().any(|o| still(hole, o, depth));
-    // One that moves aside whole, both its sides by as much. (A pocket with one sloping wall moves
-    // its middle too, but narrows: it is open straight over its mouth, as on its other sides.)
-    let moves_whole = |hole: &Loop2| {
-        let [lo, hi] = box_of(hole);
-        half.iter().any(|o| {
+    // Where the middle of a hole that moves aside whole, both its sides by as much, comes out on the
+    // face: as far on from halfway up as it moved to there, since this far down it may have moved
+    // clear of its mouth. (A pocket with one sloping wall moves its middle too, but narrows: it is
+    // open straight over its mouth, as on its other sides.)
+    let comes_out = |hole: &Loop2| -> Option<Point2> {
+        let ([lo, hi], at) = (box_of(hole), middle(hole));
+        let as_wide = |o: &Loop2| {
             let [olo, ohi] = box_of(o);
-            let as_wide = |i: usize| -> Option<bool> {
-                let size = |lo: &[f64; 2], hi: &[f64; 2]| Some(hi.get(i)? - lo.get(i)?);
-                Some((size(&lo, &hi)? - size(&olo, &ohi)?).abs() <= BORE_ASIDE * depth)
-            };
-            let (a, b) = (middle(hole), middle(o));
-            let near = crate::math::det::hypot(a.x - b.x, a.y - b.y) <= depth / LEAST_STEEP;
-            near && as_wide(0) == Some(true) && as_wide(1) == Some(true)
-        })
-    };
-    // The mouth on the face of such a hole, which may have moved clear of it this far down: as wide
-    // as the hole, and near enough for one that leans.
-    let mouth_of = |hole: &Loop2| {
-        let ([lo, hi], at) = (box_of(hole), middle(hole));
-        let as_wide = |m: &Loop2| {
-            let [mlo, mhi] = box_of(m);
-            let sides = lo.iter().zip(&hi).zip(mlo.iter().zip(&mhi));
-            let within = 2.0 * BORE_ASIDE * depth;
+            let sides = lo.iter().zip(&hi).zip(olo.iter().zip(&ohi));
             sides
-                .map(|((a, z), (ma, mz))| (z - a) - (mz - ma))
-                .all(|d| d.abs() <= within)
+                .map(|((a, z), (oa, oz))| (z - a) - (oz - oa))
+                .all(|d| d.abs() <= BORE_ASIDE * depth)
         };
-        let off = |m: &Loop2| {
-            let m = middle(m);
-            crate::math::det::hypot(at.x - m.x, at.y - m.y)
-        };
-        plain
-            .iter()
-            .filter(|m| m.holds(at) == Some(true) || (as_wide(m) && off(m) <= depth / LEAST_STEEP))
+        let off = |o: &Point2| crate::math::det::hypot(at.x - o.x, at.y - o.y);
+        let up_there = half.iter().filter(|o| as_wide(o)).map(middle);
+        up_there
+            .filter(|o| off(o) <= depth / LEAST_STEEP)
             .min_by(|a, b| off(a).total_cmp(&off(b)))
-    };
-    // Whether its way leads back to the mouth of a hole told by its walls.
-    let is_told = |hole: &Loop2| {
-        let ([lo, hi], at) = (box_of(hole), middle(hole));
-        let size = crate::math::det::hypot(hi[0] - lo[0], hi[1] - lo[1]);
-        told.iter().any(|(m, d)| {
-            let back = depth / d.dot(up);
-            let x = at.x + d.dot(c.along) * back - m.x;
-            let y = at.y + d.dot(c.across) * back - m.y;
-            crate::math::det::hypot(x, y) <= 0.1 * size
-        })
+            .map(|o| Point2::new(2.0 * o.x - at.x, 2.0 * o.y - at.y))
     };
     // Under the mouths the holes are read less far down, by their own size: they may be shallow, or
     // run through a thin lip, however large the part is.
@@ -1582,8 +1551,11 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 outer: widened(&hole.reversed(), FOOT_SAMPLES),
                 holes: Vec::new(),
             });
-        } else if moves_whole(&hole) && !is_told(&hole) {
-            if let Some(mouth) = mouth_of(&hole) {
+        } else if let Some(on) = comes_out(&hole) {
+            // (one told by its walls is on the list already)
+            let over = plain.iter().chain(&feet);
+            let mouth = over.into_iter().find(|m| m.holds(on) == Some(true));
+            if let Some(mouth) = mouth {
                 out.slanted.push(slanted(mouth.clone(), None, None)?);
             }
         }
