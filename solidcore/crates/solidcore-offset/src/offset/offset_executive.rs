@@ -14,6 +14,7 @@ mod breakthrough;
 mod brick;
 pub mod by_shell;
 mod cancel;
+mod cap_trims;
 mod cavity;
 mod clip;
 pub mod closed_thicken;

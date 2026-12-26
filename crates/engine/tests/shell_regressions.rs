@@ -953,6 +953,23 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
     }
 }
 
+/// The hole splits the top. Opening its larger piece leaves the smaller piece solid
+/// where the enlarged bore (radius 6) meets the inset bar (radius 18).
+#[test]
+fn shell_keeps_the_wall_of_a_cross_hole_at_the_open_rim() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30, "axis": "Z", "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-40, 12, 28], "radius": 4, "height": 80, "axis": "X", "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, -18.6, 30]]}));
+    sound(&s);
+    let m = s.execute("inspect.measure", &json!({})).unwrap();
+    let got = m["total"]["volume_mm3"].as_f64().unwrap();
+    // Integrating the two circular segments on either side of the hole, as in
+    // solidcore-ops' test of the same name, gives the cut bar less its cavity.
+    let want = 36_422.812_973 - 26_479.609_337;
+    assert!((got - want).abs() < 0.01, "shell volume {got}, want {want}");
+}
+
 /// #37596: two blocks cut by turned slots, from its review. Both shells are right, and both were
 /// refused once a hollow lost inside a shell was looked for: a slot's grown side reaches several
 /// walls past the edge where it meets the next wall at a small angle, and the solid there was
