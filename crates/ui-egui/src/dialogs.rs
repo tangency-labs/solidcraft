@@ -1319,6 +1319,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     let made = crate::hole_place::holes_made(&replies);
     for (id, reply) in replies {
         let stop = (id == "joint.drive").then(|| crate::dialogs_assembly::drive_stop(&reply)).flatten();
+        // How far a component moved until contact went, and what stopped it.
+        let stop = stop.or_else(|| (id == "occurrence.move").then(|| crate::dialogs_move::contact::status(app, d, &reply)).flatten());
         // Offset Curve's deviation from the true offset (#22414): what the command measured.
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         // The turns and pitch the helix made, which its end angle can round.
@@ -9438,7 +9440,8 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         // Keep the visible Move/Copy settings, but never replay the transform accumulated
         // by switching move types on the next selection (#32956).
         if matches!(d.kind, Kind::Move { .. }) {
-            d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order"));
+            let kept = |key: &str| matches!(key, "object" | "copy" | "capture" | "keep_axes" | "order");
+            d.extra.retain(|key, _| kept(key) || crate::dialogs_move::contact::KEPT.contains(&key.as_str()));
         }
         // The next section starts square to its plane, turning about the view's centre.
         if let Kind::Section { rx, ry, placement, .. } = &mut d.kind {

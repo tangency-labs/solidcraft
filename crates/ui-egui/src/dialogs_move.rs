@@ -10,6 +10,8 @@
 //! Where no sum of angles can make a turn, the turns so far go into the move made so far and the
 //! angle starts over (`bake_turn`).
 
+pub(crate) mod contact;
+
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
@@ -142,10 +144,11 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     }
     let Kind::Move { mode, .. } = d.kind else { return };
     let enabled = matches!(move_constraint, MoveConstraint::Free);
-    let mut m = mode;
+    let mut m = contact::type_chosen(d).filter(|_| enabled).unwrap_or(mode);
     render(host, [Field::choice("move_type", "Move Type", &mut m, &TYPES).enabled(enabled)]);
-    if enabled && m != mode {
+    if !contact::type_after(app, d, m) && enabled && m != mode {
         switch_type(app, d, m);
+        host.request_repaint();
     }
 }
 
@@ -158,7 +161,8 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // goes about the bodies as they stood, then the offset, as in Free Move from the start.
     let carried = match (m, &d.kind) {
         (TRANSLATE, _) => unturned_free_translation(app, d),
-        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
+        // Stopped at contact, the move made so far is as far as it went, not the distances typed.
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) if !contact::active(app, d) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
     };
     // An edited move switched to Point to Point or Point to Position starts again from the
@@ -170,10 +174,10 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.remove("chain");
     }
     // A type whose picks are missing or whose values don't evaluate adds nothing.
+    let made = if contact::active(app, d) { contact::reached(app, d) } else { made(app, d) };
     if carried.is_none()
         && !restart
-        && let Ok(Step::Made(p)) = step(app, d)
-        && let Ok(made) = transform(app, &p)
+        && let Some(made) = made
     {
         let total = chain(d).map_or(made, |c| mat_mul(&made, &c));
         d.extra.insert("chain".into(), json!(total));
@@ -390,8 +394,12 @@ pub(crate) fn dragging(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && d.extra.contains_key("drag0"))
 }
 
-/// The current type's own move, when its picks and values make one.
+/// The current type's own move, when its picks and values make one. Stopped at contact, it is the
+/// one the preview shows, which can be for inputs since changed.
 fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+    if contact::active(app, d) {
+        return contact::drawn(app, d);
+    }
     match step(app, d) {
         Ok(Step::Made(p)) => transform(app, &p).ok(),
         _ => None,
@@ -960,6 +968,9 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
     }
 
     let p = params(app, d)?;
+    if contact::active(app, d) {
+        return contact::commands(app, d, &p);
+    }
     let mut out = Vec::new();
     if !places.is_empty() {
         let m = transform(app, &p)?;
@@ -1043,6 +1054,11 @@ fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
 /// is hidden is left out of the preview (it still moves on OK), so hiding a body or a component
 /// while it moves hides it; with everything hidden there is nothing to preview.
 pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)>) {
+    if contact::active(app, d) {
+        // The command itself, on the preview's worker: only it knows where the component stops.
+        cmds.retain(|(id, _)| id == "occurrence.move");
+        return;
+    }
     let places = placements(d);
     if !places.is_empty() {
         match constraint(app, d) {

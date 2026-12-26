@@ -2548,6 +2548,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if handles {
                 crate::dialogs_move::ask_handles(d);
             }
+            enter |= crate::dialogs_move::contact::rows(app, d, host);
             enter |= crate::dialogs_move::pivot_rows(host, &d.kind, &d.inputs, &mut d.extra);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
             crate::dialogs_move::welded_note(host, app, d);

@@ -1199,6 +1199,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
+            // A component moved until contact: a drag shows each stop found while the next is
+            // looked for, and a distance typed over stops the search for the one before.
+            "occurrence.move" => &["translate"],
             // Each size change can show its result while the next computes. A side
             // swap has its own setup, so the previous side's result is discarded.
             "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
@@ -2526,6 +2529,12 @@ pub fn build(before: &ModelState, after: &ModelState, c: Colors) -> Built {
 /// in their own colours and see-through where they are ([`new_body_looks`]).
 pub(crate) fn build_plugin_run(p: &solidcraft_engine::Preview, c: Colors) -> Built {
     build_as(&p.before, &p.after, c, None, &new_body_looks(p))
+}
+
+/// [`build`], with the body `lit` in the selected colour: the part of a moved component that
+/// limits the move, beside the body that stops it, which the view lights where it stands.
+pub(crate) fn build_lit(before: &ModelState, after: &ModelState, c: Colors, lit: &str) -> Built {
+    build_as(before, after, c, None, &HashMap::from([(lit.to_string(), c.selected)]))
 }
 
 /// [`build`], or as a combine shows its result: in the selected colour (with any piece a cut or

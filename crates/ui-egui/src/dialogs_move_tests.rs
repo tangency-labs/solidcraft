@@ -5267,3 +5267,220 @@ fn clearing_a_following_turns_pivot_follows_the_centre() {
     let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
     assert!((b.min.x - 180.0).abs() < 1e-6 && (b.max.x - 220.0).abs() < 1e-6, "{b:?}");
 }
+
+/// The issue's bodies: a 10 x 4 x 2 mm Slider at the origin and a 10 x 8 x 4 mm Stop with its
+/// corner at (40, 0, 0), each in a component of that name. Move/Copy is open on Translate with
+/// the slider picked. The gap along +X is 40 - 10 = 30 mm.
+fn slider_and_stop() -> (crate::scenario::Harness, u64, u64) {
+    let mut h = crate::scenario::Harness::new();
+    let mut made = Vec::new();
+    for (name, size, x) in [("Slider", [10, 4, 2], 0), ("Stop", [10, 8, 4], 40)] {
+        made.push(h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap()["occurrence"].as_u64().unwrap());
+        let block = json!({"length": size[0], "width": size[1], "height": size[2], "corner": [x, 0, 0], "body_name": format!("{name} body")});
+        h.app.run("solid.box", block).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.inputs = inputs(TRANSLATE);
+    d.inputs[0].items = vec![occurrence(&[made[0]])];
+    h.frames(2);
+    (h, made[0], made[1])
+}
+
+fn stop_at_contact(h: &mut crate::scenario::Harness, clearance: &str) {
+    let d = h.app.dialog.as_mut().unwrap();
+    d.extra.insert("stop_at_contact".into(), json!(true));
+    d.extra.insert("stop_clearance".into(), json!(clearance));
+}
+
+/// Issue 37737: 100 mm along +X ends at the 30 mm gap, at 30 - 2 = 28 mm with 2 mm clearance, and
+/// a longest travel of 20 mm is free. The search ends at most its 0.001 mm tolerance short.
+#[test]
+fn translate_stops_a_component_at_first_contact_or_at_the_clearance() {
+    let text = |id: &str, travel: &str| {
+        let args = [
+            ("travel", travel),
+            ("requested", if id == "move.stop_free" { travel } else { "100.00 mm" }),
+            ("clearance", "2.00 mm"),
+            ("part", "Stop:1"),
+        ];
+        solidcraft_ui_text::format(id, &args)
+    };
+    for (x, clearance, far, says) in [
+        ("100 mm", "0 mm", 30.0, text("move.stop_touches", "30.00 mm")),
+        ("100 mm", "2 mm", 28.0, text("move.stop_clear_of", "28.00 mm")),
+        ("20 mm", "0 mm", 20.0, text("move.stop_free", "20.00 mm")),
+    ] {
+        let stopped = x == "100 mm";
+        let (mut h, slider, _) = slider_and_stop();
+        type_x(&mut h, x);
+        stop_at_contact(&mut h, clearance);
+        h.frames_after_preview(3);
+        assert_eq!(command_ids(&h), ["occurrence.move"], "the command captures it");
+        let reached = |mm: f64| mm <= far + 1e-9 && mm >= far - 0.001 - 1e-9;
+
+        let shown = made(&h.app, h.app.dialog.as_ref().unwrap()).expect("a previewed stop");
+        assert!(reached(shown[3][0]), "{x}, {clearance}: previewed at {}", shown[3][0]);
+        // Both bodies that limit the move are lit: the stop by the view, the slider, a box of 12
+        // triangles, by the preview that draws it where it ends.
+        let lit: Vec<Sel> = if stopped { vec![body("Stop body")] } else { Vec::new() };
+        assert_eq!(contact::highlighted(&h.app), lit, "{x}, {clearance}");
+        let cmds = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let colors = crate::preview::colors(&h.app);
+        let scene = crate::preview::compute(&h.app.session, &cmds, colors).unwrap().scene;
+        let selected = scene.tris.chunks(crate::gpu::TRI_SIZE).filter(|vertex| {
+            let colour = u32::from_le_bytes(vertex[24..28].try_into().unwrap());
+            scene.palette.get(crate::gpu::PaletteIndex(colour)) == Some(colors.selected)
+        });
+        assert_eq!(selected.count(), if stopped { 3 * 12 } else { 0 }, "{x}, {clearance}");
+        assert!(h.widget(&says).is_some(), "the form says: {says}");
+        assert!(placement_x(&h, slider).abs() < 1e-9, "nothing moves until OK");
+
+        press_ok(&mut h);
+        assert!(h.app.dialog.is_none());
+        assert!(reached(placement_x(&h, slider)), "{x}, {clearance}: moved to {}", placement_x(&h, slider));
+        assert!(h.app.session.pending_moves.is_empty(), "captured");
+        assert_eq!(h.app.status.clone().map(|s| s.0), Some(says), "the status line says it too");
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(placement_x(&h, slider).abs() < 1e-9, "one Undo takes it back");
+        assert!(h.app.session.pending_moves.is_empty());
+    }
+}
+
+/// Off when Move/Copy opens, also after a move that stopped at contact: the whole distance is
+/// moved. Cancel leaves the component where it stood.
+#[test]
+fn stop_at_contact_is_off_on_opening_and_cancel_moves_nothing() {
+    let (mut h, slider, _) = slider_and_stop();
+    assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    h.settle();
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert!(h.app.dialog.is_none() && h.app.session.pending_moves.is_empty());
+    assert!(placement_x(&h, slider).abs() < 1e-9);
+
+    h.app.start("solid.move");
+    pick(&mut h, occurrence(&[slider]));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    type_x(&mut h, "100 mm");
+    assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+    press_ok(&mut h);
+    assert!((placement_x(&h, slider) - 100.0).abs() < 1e-9, "{}", placement_x(&h, slider));
+}
+
+/// Bodies, several components and joined components can't stop at contact, and the form says why.
+/// Ticked for one component before, the option then does nothing.
+#[test]
+fn stop_at_contact_needs_one_free_component() {
+    let (mut h, slider, stop) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    let why = |h: &crate::scenario::Harness| contact::unavailable(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!(why(&h), None);
+    for (items, want) in
+        [(vec![body("Slider body")], "move.stop_needs_component"), (vec![occurrence(&[slider]), occurrence(&[stop])], "move.stop_one_component")]
+    {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = items;
+        h.frames(2);
+        assert_eq!(why(&h), Some(want));
+        assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+        let cmds = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(cmds.iter().all(|(_, p)| p.get("until_contact").is_none()), "{cmds:?}");
+        assert!(h.widget(solidcraft_ui_text::tr_by_id(want)).is_some(), "the form says {want}");
+    }
+    let dialog = h.app.dialog.take();
+    h.app.run("joint.rigid_group", json!({"occurrences": [slider, stop]})).unwrap();
+    h.app.dialog = dialog;
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![occurrence(&[slider])];
+    h.frames(2);
+    assert_eq!(why(&h), Some("move.stop_joined"));
+    assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+}
+
+/// A Move Type chosen while the stop is still looked for waits for it, and the switch then keeps
+/// how far the slider goes: the 30 mm gap along +X, and all 100 mm along -X, where nothing is.
+/// The stop found for +100 mm is never kept for the -100 mm typed after it.
+#[test]
+fn changing_the_move_type_waits_for_the_stop_at_contact() {
+    let choose = |h: &mut crate::scenario::Harness| {
+        let mut d = h.app.dialog.take().unwrap();
+        assert!(contact::type_after(&h.app, &mut d, ROTATE), "the stop is not known yet");
+        assert_eq!(contact::reached(&h.app, &d), None);
+        h.app.dialog = Some(d);
+        h.frames_after_preview(5);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Move { mode: ROTATE, .. }), "switched once the stop is found");
+        assert_eq!(contact::type_chosen(d), None);
+        chain(d).expect("the move made so far")[3][0]
+    };
+    let reached = |x: f64| (30.0 - 0.001 - 1e-9..=30.0 + 1e-9).contains(&x);
+
+    // Before any stop is found.
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    let kept = choose(&mut h);
+    assert!(reached(kept), "{kept}");
+
+    // After the distance changed, with the stop found for the last one still shown.
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    h.frames_after_preview(3);
+    let shown = |h: &crate::scenario::Harness| contact::drawn(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[3][0];
+    assert!(reached(shown(&h)), "{}", shown(&h));
+    type_x(&mut h, "-100 mm");
+    assert!(reached(shown(&h)), "drawn there until the next stop is found: {}", shown(&h));
+    let kept = choose(&mut h);
+    assert!((kept + 100.0).abs() < 1e-9, "{kept}");
+}
+
+/// The command keeps no expression for the clearance, so `gap = 2 mm` is refused there as in the
+/// distances beside it, rather than making no parameter without a word. A type is then changed at
+/// once: there is no stop to wait for.
+#[test]
+fn stop_at_contact_refuses_a_definition_in_the_clearance() {
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "gap = 2 mm");
+    let refusal = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(refusal.contains("cannot define `gap`"), "{refusal}");
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(!contact::type_after(&h.app, &mut d, ROTATE));
+}
+
+/// An earlier move of the slider left pending, 5 mm by the parameter `dx`, is captured before the
+/// slider goes on to the stop at 30 mm, so it still follows `dx`: at 8 mm the slider is
+/// 8 - 5 = 3 mm further on. One Undo of the move leaves the earlier one pending again.
+#[test]
+fn stop_at_contact_keeps_the_expression_of_a_move_left_pending() {
+    let (mut h, slider, _) = slider_and_stop();
+    let dialog = h.app.dialog.take();
+    h.app.run("parameters.add", json!({"name": "dx", "expression": "5 mm"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": slider, "translate": ["dx", 0, 0], "capture": false})).unwrap();
+    h.app.dialog = dialog;
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    assert_eq!(command_ids(&h), ["component.capture_position", "occurrence.move"]);
+    h.frames_after_preview(3);
+    press_ok(&mut h);
+    let stands_at = |h: &crate::scenario::Harness, want: f64| {
+        let x = placement_x(h, slider);
+        assert!(x <= want + 1e-9 && x >= want - 0.001 - 1e-9, "at {x}, not {want}");
+    };
+    stands_at(&h, 30.0);
+    assert!(h.app.session.pending_moves.is_empty(), "both are captured");
+    h.app.run("parameters.change", json!({"name": "dx", "expression": "8 mm"})).unwrap();
+    stands_at(&h, 33.0);
+    h.app.run("edit.undo", json!({})).unwrap();
+    stands_at(&h, 30.0);
+    h.app.run("edit.undo", json!({})).unwrap();
+    stands_at(&h, 5.0);
+    assert!(h.app.session.pending_moves.contains_key(&slider));
+}
